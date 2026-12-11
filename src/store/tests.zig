@@ -456,9 +456,15 @@ pub fn expectContent(storage: *Store, reference: ContentReference, expected: []c
     reader.open(try storage.openContent(reference));
     defer reader.close();
     var actual: [128]u8 = undefined;
-    const count = try reader.read(0, &actual);
-    try std.testing.expectEqualStrings(expected, actual[0..count]);
-    try std.testing.expectEqual(@as(usize, 0), try reader.read(count, &actual));
+    var offset: usize = 0;
+    while (offset < expected.len) {
+        const count = try reader.read(offset, &actual);
+        try std.testing.expect(count > 0);
+        try std.testing.expect(count <= expected.len - offset);
+        try std.testing.expectEqualStrings(expected[offset..][0..count], actual[0..count]);
+        offset += count;
+    }
+    try std.testing.expectEqual(@as(usize, 0), try reader.read(offset, &actual));
 }
 
 pub const TestingReportAction = struct {
@@ -1247,6 +1253,7 @@ pub const EntryPoint = enum {
     saveModelFacts,
     readModelCatalogSource,
     readModelCatalog,
+    modelConnectionChoice,
     modelFact,
     readOpenAiModelIds,
     readHostToolSetSet,
@@ -1453,6 +1460,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .saveModelFacts = 2,
     .readModelCatalogSource = 1,
     .readModelCatalog = 1,
+    .modelConnectionChoice = 1,
     .modelFact = 1,
     .readOpenAiModelIds = 1,
     .saveHostToolSet = 1,

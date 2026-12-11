@@ -45,14 +45,14 @@ await configureWitness<{ binary: string; settings: HostSettings; workspace: stri
 	}
 	const parent = await rui.sessions.create({ workspace, connection: "openai", model: "gpt-5.5", permissionMode: "ask" },
 		{ idempotencyKey: "preferences:parent" });
-	for (const [suffix, childPreferences] of [["omitted", undefined], ["bypass", preferences]] as const) {
-		await assert.rejects(
-			rui.sessions.create({ parent: parent.id, model: "gpt-6.1-sol", ...(childPreferences === undefined ? {} : { preferences: childPreferences }) },
-				{ idempotencyKey: `preferences:child:${suffix}` }),
-			(error: unknown) => error instanceof RuiRequestError && error.code === "permission_mode_wider_than_parent",
-		);
-	}
+	await assert.rejects(
+		rui.sessions.create({ parent: parent.id, model: "gpt-6.1-sol", permissionMode: "bypass" },
+			{ idempotencyKey: "preferences:child:explicit-bypass" }),
+		(error: unknown) => error instanceof RuiRequestError && error.code === "permission_mode_wider_than_parent",
+	);
 	for (const [suffix, childSpec, model, effort] of [
+		["omitted", { parent: parent.id, model: "gpt-6.1-sol" }, "gpt-6.1-sol", "low"],
+		["saved-bypass", { parent: parent.id, model: "gpt-6.1-sol", preferences }, "gpt-6.1-sol", "low"],
 		["saved-ask", { parent: parent.id, model: "gpt-6.1-sol", preferences: { reasoningEffort: "max", permissionMode: "ask" } }, "gpt-6.1-sol", "low"],
 		["explicit-ask", { parent: parent.id, model: "gpt-5.5", preferences, permissionMode: "ask" }, "gpt-5.5", "max"],
 	] as const) {

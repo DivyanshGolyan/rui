@@ -227,7 +227,19 @@ pub const StartAgent = struct {
     instructions: ?[]const u8 = null,
     output_schema: ?[]const u8 = null,
     attached: bool,
+    explicit_model: bool = false,
     configuration: wire_request.Configuration,
+
+    pub fn inheritCallingRoute(self: *StartAgent, model: []const u8, name: connection.Name) !void {
+        if (self.configuration.model.state == .omitted) {
+            try self.configuration.model.value.set(model);
+            self.configuration.model.state = .value;
+        }
+        if (!self.explicit_model and self.configuration.provider.state == .omitted) {
+            try self.configuration.provider.value.set(name.slice());
+            self.configuration.provider.state = .value;
+        }
+    }
 };
 
 pub const StartAgentCheck = union(enum) {
@@ -273,6 +285,7 @@ pub fn checkStartAgentWithPresets(arena: std.mem.Allocator, bytes: []const u8, p
         .bool => |value| value,
         else => return refused("attached must be true or false"),
     };
+    out.explicit_model = false;
     var spec: std.json.ObjectMap = .empty;
     if (top.get("preset")) |value| {
         const name = switch (value) {
@@ -284,12 +297,13 @@ pub fn checkStartAgentWithPresets(arena: std.mem.Allocator, bytes: []const u8, p
         } else return refusedField(arena, name, "is an unknown preset (preset). Call list_models for configured preset names, or ask the user for the exact preset name");
         var fields = preset.spec.iterator();
         while (fields.next()) |entry| try spec.put(arena, entry.key_ptr.*, entry.value_ptr.*);
-    } else if (!top.contains("spec")) return refused("spec is required");
+    }
     if (top.get("spec")) |value| {
         const overrides = switch (value) {
             .object => |object| object,
             else => return refused("spec must be an object"),
         };
+        out.explicit_model = overrides.contains("model");
         var fields = overrides.iterator();
         while (fields.next()) |entry| {
             if (std.mem.eql(u8, entry.key_ptr.*, "label")) {
@@ -329,7 +343,7 @@ fn parseAgentSpecFor(arena: std.mem.Allocator, spec: std.json.ObjectMap, configu
     }
     if (try protocol.parseAgentSpec(wire_request.Custody, arena, spec, configuration)) |reason|
         return .{ .rejected = reason };
-    if (protocol.missingCreatingSetting(configuration)) |name|
+    if (!inherits_parent) if (protocol.missingCreatingSetting(configuration)) |name|
         return .{ .rejected = try std.fmt.allocPrint(arena, "spec.{s} is required", .{name}) };
     if (configuration.provider.state == .value and connection.Name.parse(configuration.provider.value.slice()) == null)
         return refused("spec.connection must be a connection name");
@@ -467,7 +481,6 @@ test "a start_agent call's arguments carry a task and a whole spec without a pro
         .{ .arguments = "{\"task\":\"\",\"attached\":true," ++ spec ++ "}", .refusal = "task must be nonempty UTF-8 text, at most 65536 bytes" },
         .{ .arguments = "{\"attached\":true," ++ spec ++ "}", .refusal = "task is required" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":1," ++ spec ++ "}", .refusal = "attached must be true or false" },
-        .{ .arguments = "{\"task\":\"read\",\"attached\":true}", .refusal = "spec is required" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[\"edit.file\"],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.tools must be a list of distinct tool names" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[\"bash\",\"bash\"],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.tools must be a list of distinct tool names" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":0,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.compactAt must be a positive number of tokens" },
@@ -494,6 +507,20 @@ test "a start_agent call's arguments carry a task and a whole spec without a pro
             try std.testing.expectEqualStrings("bash start_agent", start.configuration.tools.names.slice());
             try std.testing.expect(start.configuration.workspace.state != .value and start.configuration.provider.state != .value and start.configuration.label.state != .value);
         }
+    }
+}
+
+test "ordinary child delegation may omit spec and inherits the model" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const start = try arena.allocator().create(StartAgent);
+    for ([_][]const u8{
+        "{\"task\":\"read\",\"attached\":true}",
+        "{\"task\":\"read\",\"attached\":true,\"spec\":{\"tools\":[]}}",
+    }) |arguments| {
+        try std.testing.expect(try checkStartAgent(arena.allocator(), arguments, start) == .accepted);
+        try std.testing.expect(!start.explicit_model);
+        try std.testing.expectEqual(protocol.FieldState.omitted, start.configuration.model.state);
     }
 }
 
@@ -625,11 +652,8 @@ test "core_tools sparse specs preserve every omitted explicit and defaulted Host
                 try checkStartAgentWithPresets(arena, "{\"task\":\"read\",\"attached\":true,\"preset\":\"review\"}", &presets, start)
             else
                 try checkStartAgent(arena, arguments, start);
-            if (!model_present) {
-                try std.testing.expectEqualStrings("spec.model is required", result.rejected);
-                continue;
-            }
             try std.testing.expect(result == .accepted);
+            try std.testing.expectEqual(model_present and !preset, start.explicit_model);
             selector = combination / 2;
             const model_state: protocol.FieldState = if (model_present) .value else .omitted;
             try std.testing.expectEqual(model_state, configuration.model.state);
@@ -669,12 +693,12 @@ test "core_tools sparse specs leave Workspace completeness to Host and preserve 
     const configuration = try arena.create(wire_request.Configuration);
     const start = try arena.create(StartAgent);
     const cases = [_]struct { spec: []const u8, direct: ?[]const u8 = null, agent: ?[]const u8 = null }{
-        .{ .spec = "{}", .direct = "spec.model", .agent = "spec.model" },
+        .{ .spec = "{}", .direct = "spec.model" },
         .{ .spec = "{\"model\":null}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"\"}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"custom\"}" },
         .{ .spec = "{\"model\":\"custom\",\"tools\":[\"bash\"]}" },
-        .{ .spec = "{\"tools\":[\"bash\"]}", .direct = "spec.model", .agent = "spec.model" },
+        .{ .spec = "{\"tools\":[\"bash\"]}", .direct = "spec.model" },
         .{ .spec = "{\"model\":\"custom\",\"tools\":[\"bash\"],\"workspace\":\"/\"}", .agent = "spec.workspace" },
         .{ .spec = "{\"model\":\"custom\",\"workspace\":\"\"}", .direct = "spec.workspace", .agent = "spec.workspace" },
         .{ .spec = "{\"model\":\"custom\",\"connection\":\"openai\"}" },
@@ -948,6 +972,7 @@ test "presets resolve start_agent overrides including explicit null before check
         \\{"task":"read","attached":true,"preset":"review","spec":{"model":"model-b","connection":"codex","effort":null,"tools":[],"outputSchema":null,"label":null}}
     , &presets, start);
     try std.testing.expect(checked == .accepted);
+    try std.testing.expect(start.explicit_model);
     try std.testing.expectEqualStrings("codex", start.configuration.provider.value.slice());
     try std.testing.expectEqualStrings("model-b", start.configuration.model.value.slice());
     try std.testing.expectEqualStrings("1000", start.configuration.compaction_trigger.value.slice());
@@ -961,6 +986,7 @@ test "presets resolve start_agent overrides including explicit null before check
         \\{"task":"read","attached":false,"preset":"review"}
     , &presets, start);
     try std.testing.expect(inherited == .accepted);
+    try std.testing.expect(!start.explicit_model);
     try std.testing.expectEqualStrings("openai", start.configuration.provider.value.slice());
     try std.testing.expectEqualStrings("model-a", start.configuration.model.value.slice());
     try std.testing.expectEqual(@as(u8, 1), start.configuration.tools.count);
