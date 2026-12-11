@@ -517,13 +517,6 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 ctx.redraw = true;
             }
             if (self.signInIsFirstRun()) return;
-            try self.appNext(ctx, try self.event(.{ .list_settled = .{
-                .focused = self.root.input.listFocused(),
-                .on_main = self.root.input.onMain(),
-                .searching = self.search.presentation() != null,
-                .pasting = self.root.input.inPaste(),
-                .click_clock_ms = self.animationMs(),
-            } }));
             while (self.retired.items.len != 0 and self.retired.items[0].frame < self.frames.count()) {
                 self.disposeSession(self.retired.orderedRemove(0).left);
             }
@@ -825,7 +818,7 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerro
         return;
     }
     const upgrade_admitted = if (self.app_session) |shown| (if (shown.frontend) |frontend| frontend.admitsUpgrade() else true) else true;
-    try self.appNext(ctx, try self.event(.{ .clicked = .{ .target = click, .upgrade_admitted = upgrade_admitted, .at_ms = self.animationMs() } }));
+    try self.appNext(ctx, try self.event(.{ .clicked = .{ .target = click, .upgrade_admitted = upgrade_admitted } }));
     ctx.redraw = true;
 }
 
@@ -5876,10 +5869,10 @@ test "a chat row pressed in the list and released on the Archived tab archives i
         const other = shownRow(rig, 3);
         const press = try Find.cell(rig, arena.allocator(), 140, .{ .row = carried });
         try app_events.mouse(&ctx, press.frame, .{ .col = @intCast(press.col), .row = @intCast(press.row), .button = .left, .type = .press, .mods = .{} });
-        try std.testing.expectEqualStrings(&carried, &rig.overview.state.carry.pressed.?);
+        try std.testing.expectEqualStrings(&carried, &rig.overview.state.carry.pressed.?.open);
         const away = try Find.cell(rig, arena.allocator(), 140, .{ .row = other });
         try app_events.mouse(&ctx, away.frame, .{ .col = @intCast(away.col), .row = @intCast(away.row), .button = .left, .type = .drag, .mods = .{} });
-        try std.testing.expect(rig.overview.state.carry.carrying);
+        try std.testing.expect(rig.overview.state.carry.dragging());
         var release = switch (released) {
             .tab => try Find.cell(rig, arena.allocator(), 140, .archived),
             .outside => try Find.cell(rig, arena.allocator(), 140, .{ .row = other }),
@@ -5896,7 +5889,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
         }
         try app_events.mouse(&ctx, release.frame, .{ .col = @intCast(release.col), .row = @intCast(release.row), .button = .left, .type = .drag, .mods = .{} });
         try app_events.mouse(&ctx, release.frame, .{ .col = @intCast(release.col), .row = @intCast(release.row), .button = .left, .type = .release, .mods = .{} });
-        try std.testing.expect(!rig.overview.state.carry.carrying);
+        try std.testing.expect(!rig.overview.state.carry.dragging());
         try std.testing.expect(rig.overview.state.carry.pressed == null);
         if (released == .outside) {
             const tab = try Find.cell(rig, arena.allocator(), 140, .archived);

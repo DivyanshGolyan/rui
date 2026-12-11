@@ -367,15 +367,6 @@ pub const Viewport = struct { first: usize, end: usize };
 const ViewRows = struct { first: Reference, last: Reference };
 const Focus = struct { first: usize, end: usize };
 
-const ParentClick = struct {
-    reference: Reference,
-    deadline_ms: u64,
-    released: bool = false,
-
-    const interval_ms = 300;
-    const responsive_gap_ms = 50;
-};
-
 pub const DefaultsWrite = struct {
     saved: bool,
     written: bool,
@@ -423,7 +414,6 @@ pub const Scene = struct {
 
 pub const Event = union(enum) {
     input: InputDelivery,
-    list_settled: struct { focused: bool, on_main: bool = true, searching: bool = false, pasting: bool = false, click_clock_ms: ?u64 = null },
     list_entered,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
@@ -477,7 +467,7 @@ pub const Event = union(enum) {
     observed: Observed,
     conversation: ?Reference,
 
-    clicked: struct { target: Click, upgrade_admitted: bool = true, at_ms: ?u64 = null },
+    clicked: struct { target: Click, upgrade_admitted: bool = true },
 
     unconfirmed: Unconfirmed,
 };
@@ -491,6 +481,7 @@ pub const HostSeen = struct {
 
 pub const Click = union(enum) {
     open: Reference,
+    fold: Fold,
     pin: PinRequest,
     new_session,
     search,
@@ -502,19 +493,26 @@ pub const Click = union(enum) {
     next_question,
 };
 
+const Fold = struct { reference: Reference, folded: bool };
+
 pub const Unconfirmed = struct { reference: Reference, recovery: submission.Recovery };
 
 pub const Pointer = struct { over: ?Click, phase: enum { held, released, free } };
 
 pub const Carry = struct {
-    pressed: ?Reference = null,
-    open_on_release: bool = false,
-    carrying: bool = false,
+    pressed: ?Press = null,
+    motion: enum { still, crossed, dragging } = .still,
     over: ?Click = null,
 
+    const Press = union(enum) { open: Reference, fold: Fold };
+
+    pub fn dragging(self: Carry) bool {
+        return self.motion == .dragging;
+    }
+
     pub fn dropTarget(self: Carry, state: *const State) ?Click {
-        if (!self.carrying) return null;
-        const row = state.find(self.pressed.?) orelse return null;
+        if (!self.dragging()) return null;
+        const row = state.find(self.pressed.?.open) orelse return null;
         return switch (row.archive_state) {
             .active => .archived,
             .archived => .sessions,
@@ -1583,8 +1581,6 @@ pub const State = struct {
     nodes: Vec(Node) = .{},
     scratch: Vec(u32) = .{},
     folded: Vec(Reference) = .{},
-    parent_click: ?ParentClick = null,
-    click_clock_ms: ?u64 = null,
     pin_end: usize = 0,
     ordered_refs: Vec(Reference) = .{},
     full_order: Vec(u32) = .{},
@@ -1622,59 +1618,6 @@ pub const State = struct {
     pub fn nextStart(self: *const State) ?Default {
         return self.default;
     }
-    fn advanceClickClock(self: *State, at_ms: ?u64) void {
-        const now = at_ms orelse return;
-        const last = self.click_clock_ms;
-        self.click_clock_ms = now;
-        const earlier = last orelse return;
-        if (now <= earlier or now - earlier <= ParentClick.responsive_gap_ms) return;
-        const stall = now - earlier - ParentClick.responsive_gap_ms;
-        if (self.parent_click) |*pending| pending.deadline_ms +|= stall;
-    }
-
-    fn parentPress(self: *State, candidate: ?Reference, at_ms: ?u64) enum { open, wait, toggle } {
-        self.advanceClickClock(at_ms);
-        const pending = self.parent_click;
-        self.cancelParentClick();
-        const reference = candidate orelse return .open;
-        const now = at_ms orelse return .open;
-        if (pending) |prior| {
-            if (prior.released and now < prior.deadline_ms and std.mem.eql(u8, &prior.reference, &reference)) return .toggle;
-        }
-        self.parent_click = .{ .reference = reference, .deadline_ms = now +| ParentClick.interval_ms };
-        return .wait;
-    }
-
-    fn parentPressHeld(self: *const State) bool {
-        const pending = self.parent_click orelse return false;
-        return !pending.released;
-    }
-
-    fn cancelParentClick(self: *State) void {
-        self.parent_click = null;
-    }
-
-    fn releaseParentClick(self: *State, over: ?Reference) void {
-        if (self.parent_click) |*pending| {
-            if (over != null and std.mem.eql(u8, &over.?, &pending.reference)) {
-                pending.released = true;
-            } else self.cancelParentClick();
-        }
-    }
-
-    fn readyParentClick(self: *State, focused: bool, at_ms: ?u64) ?Reference {
-        self.advanceClickClock(at_ms);
-        if (!focused) {
-            self.cancelParentClick();
-            return null;
-        }
-        const pending = self.parent_click orelse return null;
-        const now = at_ms orelse return null;
-        if (!pending.released or now < pending.deadline_ms) return null;
-        self.cancelParentClick();
-        return pending.reference;
-    }
-
     pub fn find(self: *const State, ref: Reference) ?*const Row {
         const at = lookup(self.by_reference.items, ref) orelse return null;
         return &self.rows.items[at];
@@ -2357,7 +2300,7 @@ pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
 
 fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     switch (event) {
-        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_entered, .list_presence => {},
+        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_entered, .list_presence => {},
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
@@ -2368,7 +2311,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     var effects: Effects = .{};
     switch (event) {
         .input => |input| {
-            if (!state.parentPressHeld() or (!input.pasted and input.key != .ignored)) endCarry(state);
+            if (!input.pasted and input.key != .ignored) endCarry(state);
             if (input.list_origin and !input.pasted and !input.under and input.key != .ignored) {
                 const was_held = holding(state);
                 state.now_ms = @max(state.now_ms, input.at_ms orelse state.now_ms);
@@ -2379,7 +2322,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             try listInput(state, input, &effects);
         },
         .viewport => |span| {
-            state.cancelParentClick();
             state.viewport = viewportRows(state, span);
             try archivedReads(state, &effects);
         },
@@ -2388,12 +2330,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.now_ms = @max(state.now_ms, presence.at_ms);
             state.pointer_over = presence.pointer_over;
             if (was_held and !holding(state)) try releaseOrder(state);
-        },
-        .list_settled => |frame| if (!frame.searching) {
-            if (state.readyParentClick(frame.focused and frame.on_main, if (frame.pasting) null else frame.click_clock_ms)) |reference| {
-                state.presentation_revision +%= 1;
-                try clickOpen(state, reference, &effects);
-            }
         },
         .list_entered => {
             const before = state.cursor.selected;
@@ -2414,26 +2350,9 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .clicked => |input| {
             state.started(.engaged);
             endCarry(state);
-            const candidate = if (input.target == .open) input.target.open else null;
-            const parent = if (candidate) |reference|
-                if (position(state, reference) != null and foldable(state, reference)) reference else null
-            else
-                null;
-            const gesture = state.parentPress(parent, input.at_ms);
             switch (input.target) {
-                .open => |reference| {
-                    state.carry.pressed = reference;
-                    switch (gesture) {
-                        .open => state.carry.open_on_release = true,
-                        .wait, .toggle => {
-                            selectCursor(state, .{ .row = reference });
-                            if (gesture == .toggle) {
-                                endCarry(state);
-                                try foldSelected(state, !isFolded(state, reference));
-                            }
-                        },
-                    }
-                },
+                .open => |reference| state.carry.pressed = .{ .open = reference },
+                .fold => |request| state.carry.pressed = .{ .fold = request },
                 .search, .search_result => {},
                 .pin => |request| pinIntent(state, request, &effects),
                 .new_session => {
@@ -3671,10 +3590,8 @@ fn arrange(state: *State) error{OutOfMemory}!void {
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.depth));
         const folded = isFolded(state, rows[index].reference) and node.descendants != 0;
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&folded));
-        if (folded) {
-            hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.descendants));
-            hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.attention));
-        }
+        hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.descendants));
+        if (folded) hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.attention));
     }
     const tree = hash;
     if (state.tree_presentation == null or state.tree_presentation.? != tree) state.presentation_revision +%= 1;
@@ -3704,6 +3621,12 @@ fn foldable(state: *const State, reference: Reference) bool {
 fn foldSelected(state: *State, folded: bool) error{OutOfMemory}!void {
     if (state.cursor.selected != .session) return;
     const reference = state.cursor.selected.session;
+    try foldRow(state, .{ .reference = reference, .folded = folded });
+}
+
+fn foldRow(state: *State, request: Fold) error{OutOfMemory}!void {
+    const reference = request.reference;
+    const folded = request.folded;
     if (!foldable(state, reference)) return;
     for (state.folded.items, 0..) |known, at| {
         if (!std.mem.eql(u8, &known, &reference)) continue;
@@ -3717,6 +3640,10 @@ fn foldSelected(state: *State, folded: bool) error{OutOfMemory}!void {
     if (state.folded.items.len == max_rows and !forgetFold(state)) return;
     try state.folded.append(reference);
     try arrange(state);
+    if (state.cursor.selected != .session) return;
+    const index = lookup(state.by_reference.items, state.cursor.selected.session) orelse return;
+    const representative = state.nodes.items[index].representative orelse return;
+    if (std.mem.eql(u8, &state.rows.items[representative].reference, &reference)) selectCursor(state, .{ .row = reference });
 }
 
 fn forgetFold(state: *State) bool {
@@ -3879,7 +3806,6 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
         effects.add(.open_search);
         return;
     }
-    state.cancelParentClick();
     switch (input) {
         .ignored => unreachable,
         .enter => try activateList(state, .enter, effects),
@@ -4026,44 +3952,55 @@ fn askArchive(state: *State, ref: Reference, work: Kind, archive: ArchiveState, 
 
 fn carryPointer(state: *State, pointer: Pointer, effects: *Effects) error{OutOfMemory}!void {
     const pressed = state.carry.pressed orelse return;
+    const pressed_target: Click = switch (pressed) {
+        .open => |reference| .{ .open = reference },
+        .fold => |request| .{ .fold = request },
+    };
+    const matches = std.meta.eql(pointer.over, @as(?Click, pressed_target));
     if (pointer.phase == .held) {
-        const before = state.carry;
-        if (!state.carry.carrying) {
-            if (pointer.over != null and pointer.over.? == .open and std.mem.eql(u8, &pointer.over.?.open, &pressed)) return;
-            state.cancelParentClick();
-            state.carry.carrying = true;
+        if (!state.carry.dragging() and matches) return;
+        if (pressed == .fold) {
+            endCarry(state);
+            return;
         }
-        state.carry.over = pointer.over;
+        const before = state.carry;
+        if (!state.carry.dragging() and pointer.over != null and pointer.over.? == .fold and
+            std.meta.eql(pointer.over.?.fold.reference, pressed.open))
+        {
+            state.carry.motion = .crossed;
+        } else {
+            state.carry.motion = .dragging;
+            state.carry.over = pointer.over;
+        }
         if (!std.meta.eql(before, state.carry)) state.presentation_revision +%= 1;
         return;
     }
-    if (pointer.phase == .released) {
-        const over = if (pointer.over != null and pointer.over.? == .open) pointer.over.?.open else null;
-        state.releaseParentClick(over);
-        if (state.carry.open_on_release and !state.carry.carrying and std.meta.eql(over, @as(?Reference, pressed))) {
-            endCarry(state);
-            return clickOpen(state, pressed, effects);
-        }
-    } else state.cancelParentClick();
-    const dropped = pointer.phase == .released and state.carry.carrying and blk: {
-        state.carry.over = pointer.over;
-        break :blk state.carry.dropping(state);
-    };
-    const target = state.carry.dropTarget(state);
+    const released = pointer.phase == .released;
+    const activate = released and matches and state.carry.motion == .still;
+    const drop = if (released) state.carry.dropTarget(state) else null;
     endCarry(state);
-    if (!dropped) return;
-    switch (target.?) {
+    if (activate) {
+        switch (pressed) {
+            .open => |reference| try clickOpen(state, reference, effects),
+            .fold => |request| {
+                const index = lookup(state.by_reference.items, request.reference) orelse return;
+                if (state.nodes.items[index].line != null) try foldRow(state, request);
+            },
+        }
+    }
+    if (drop == null or !std.meta.eql(drop, pointer.over)) return;
+    switch (drop.?) {
         .archived => {
-            const row = state.find(pressed).?;
-            archiveIntent(state, .{ .ask = .{ .reference = pressed, .work = (&row.state).asOf(state.now_ms), .archive = row.archive_state } }, effects);
+            const row = state.find(pressed.open).?;
+            archiveIntent(state, .{ .ask = .{ .reference = pressed.open, .work = (&row.state).asOf(state.now_ms), .archive = row.archive_state } }, effects);
         },
-        .sessions => archiveIntent(state, .{ .restore = pressed }, effects),
+        .sessions => archiveIntent(state, .{ .restore = pressed.open }, effects),
         else => unreachable,
     }
 }
 
 fn endCarry(state: *State) void {
-    if (state.carry.carrying) state.presentation_revision +%= 1;
+    if (state.carry.dragging()) state.presentation_revision +%= 1;
     state.carry = .{};
 }
 
@@ -4613,15 +4550,7 @@ pub const Lines = struct {
     pub fn at(arena: Allocator, state: *const State, line: usize, width: u16, caps: Caps, frame: u64) error{OutOfMemory}!?Line {
         if (searchPresentation(state)) |search| return searchLine(arena, search, line, width, caps);
         const entry = kind(state, line) orelse return null;
-        if (entry == .row) {
-            const row = &state.rows.items[state.order.items[entry.row]];
-            return .{
-                .segments = try rowSegments(arena, state, entry.row, width, caps, frame),
-                .target = .{ .open = row.reference },
-                .alternate = .{ .pin = .{ .reference = row.reference, .pinned = row.pin_order == null } },
-                .spins = rowActivity(state, entry.row, caps) == .spin,
-            };
-        }
+        if (entry == .row) return try rowLine(arena, state, entry.row, width, caps, frame);
         var built: Spans = .of(arena, caps, width);
         built.begin();
         if (entry == .loading_older) {
@@ -4780,7 +4709,7 @@ fn rowActivity(state: *const State, at: usize, caps: Caps) Activity {
     return .{ .held = rule.held.? };
 }
 
-fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, caps: Caps, frame: u64) error{OutOfMemory}![]const Segment {
+fn rowLine(arena: Allocator, state: *const State, at: usize, width: u16, caps: Caps, frame: u64) error{OutOfMemory}!Line {
     var built: Spans = .of(arena, caps, width);
     const index = state.order.items[at];
     const row = &state.rows.items[index];
@@ -4802,21 +4731,26 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const mark_and_gap: usize = 2;
     const inset: usize = 1;
     const row_width: usize = width;
-    const folded = isFolded(state, row.reference) and node.descendants != 0;
-    const hidden = if (folded) try std.fmt.allocPrint(arena, " {s} {d}", .{ if (caps.unicode) "▸" else ">", node.descendants }) else "";
+    const parent = node.descendants != 0;
+    const folded = parent and isFolded(state, row.reference);
+    const arrow = if (!parent) "" else if (folded)
+        (if (caps.unicode) "▸" else ">")
+    else
+        (if (caps.unicode) "▾" else "v");
+    const counted = if (parent) try std.fmt.allocPrint(arena, "{s} {d}", .{ arrow, node.descendants }) else "";
     const attention_badge = if (folded and node.attention != 0) try std.fmt.allocPrint(arena, " {s} {d} ?", .{ glyph_set.of(caps.unicode).dot, node.attention }) else "";
     const archived = if (row.archive_state == .archived and state.archive != .archived)
         try std.fmt.allocPrint(arena, " {s} archived", .{glyph_set.of(caps.unicode).dot})
     else
         "";
-    const hidden_cells = built.measure(hidden);
+    const counted_cells = built.measure(counted);
     const attention_cells = built.measure(attention_badge);
     const archived_cells = built.measure(archived);
-    const badge_cells = archived_cells + hidden_cells + attention_cells;
+    const badge_cells = archived_cells + counted_cells + @intFromBool(parent) + attention_cells;
     const depth_budget = (row_width -| (2 * inset + mark_and_gap + title_floor + badge_cells)) / 2;
     const depth: usize = @min(node.depth, depth_budget);
 
-    const tight = folded and row_width < 2 * inset + mark_and_gap + title_floor + badge_cells + 5;
+    const tight = parent and row_width < 2 * inset + mark_and_gap + title_floor + badge_cells + 5;
     const end = row_width -| (if (tight) @as(usize, 0) else inset);
     const origin = if (tight and end < inset + mark_and_gap + title_floor + badge_cells) 0 else inset;
     const mark_at = origin + depth * 2;
@@ -4832,35 +4766,46 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
         .quiet => Colour.quiet,
         .attention => Colour.attention,
     } else rule.colour;
-    _ = try built.put(mark_at, glyph, 1, .{ .colour = colour, .background = background, .dim = quiet });
-    const start_name = mark_at + mark_and_gap;
+    const disclosure = if (counted_cells <= end -| mark_at -| mark_and_gap -| 2) counted else arrow;
+    const disclosure_cells = built.measure(disclosure);
+    const show_mark = !parent or end > mark_at + mark_and_gap + disclosure_cells;
+    if (show_mark) _ = try built.put(mark_at, glyph, 1, .{ .colour = colour, .background = background, .dim = quiet });
+    const start_name = if (show_mark) mark_at + mark_and_gap else 0;
     const room = end -| start_name;
+    const disclosure_gap: usize = @intFromBool(parent and room >= disclosure_cells + 3);
+    const disclosure_room = disclosure_cells + disclosure_gap;
+    const unsuffixed = room -| disclosure_room;
+    const keep_archived = archived_cells <= unsuffixed -| min_title_with_suffix;
+    const remaining = unsuffixed - if (keep_archived) archived_cells else 0;
+    const keep_attention = attention_cells <= remaining -| min_title_with_suffix;
+    const title_room = remaining - if (keep_attention) attention_cells else 0;
     const named = title(state, row).text;
     const name = if (row.archive_state == .archiving) try std.fmt.allocPrint(arena, "[Archiving] {s}", .{named}) else named;
-    const Suffix = struct { text: []const u8, cells: usize, colour: Colour = .quiet };
-    var suffixes = [_]Suffix{
-        .{ .text = archived, .cells = archived_cells },
-        .{ .text = hidden, .cells = hidden_cells },
-        .{ .text = attention_badge, .cells = attention_cells, .colour = .attention },
-    };
-    var suffix_cells: usize = 0;
-    for (&suffixes) |*suffix| {
-        if (suffix.cells > room -| min_title_with_suffix -| suffix_cells) suffix.cells = 0;
-        suffix_cells += suffix.cells;
-    }
-    const title_room = room - suffix_cells;
     const required_title = @min(title_room, title_floor, built.measure(name));
     const age_cells = built.measure(age);
     const show_age = age_cells != 0 and title_room >= required_title + age_cells + 1;
     const name_room = if (show_age) title_room - age_cells - 1 else title_room;
     const used = try built.put(start_name, name, name_room, .{ .colour = if (rowOpen(state, row)) .strong else .normal, .background = background, .dim = quiet });
     var suffix_at = start_name + used;
-    for (suffixes) |suffix| {
-        if (suffix.cells == 0) continue;
-        suffix_at += try built.put(suffix_at, suffix.text, suffix.cells, .{ .colour = suffix.colour, .background = background, .dim = quiet and suffix.colour != .attention });
-    }
-    if (show_age) _ = try built.put(end - age_cells, age, age_cells, .{ .colour = .quiet, .background = background, .dim = quiet });
-    return segmentsOf(arena, try built.finish(), width, .{ .background = background, .dim = quiet });
+    const suffix_style: Style = .{ .colour = .quiet, .background = background, .dim = quiet };
+    if (keep_archived and archived_cells != 0) suffix_at += try built.put(suffix_at, archived, archived_cells, suffix_style);
+    const disclosure_at = suffix_at + disclosure_gap;
+    const disclosure_used = try built.put(disclosure_at, disclosure, disclosure_cells, suffix_style);
+    var regions: []const Region = &.{};
+    if (disclosure_used != 0) regions = try arena.dupe(Region, &.{.{
+        .start = @intCast(disclosure_at),
+        .end = @intCast(disclosure_at + disclosure_used),
+        .target = .{ .fold = .{ .reference = row.reference, .folded = !folded } },
+    }});
+    if (keep_attention and attention_cells != 0) _ = try built.put(disclosure_at + disclosure_used, attention_badge, attention_cells, .{ .colour = .attention, .background = background });
+    if (show_age) _ = try built.put(end - age_cells, age, age_cells, suffix_style);
+    return .{
+        .segments = try segmentsOf(arena, try built.finish(), width, .{ .background = background, .dim = quiet }),
+        .target = .{ .open = row.reference },
+        .alternate = .{ .pin = .{ .reference = row.reference, .pinned = row.pin_order == null } },
+        .regions = regions,
+        .spins = activity == .spin,
+    };
 }
 
 pub fn headerSegments(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}![]const Segment {
@@ -5225,10 +5170,10 @@ fn refresh(state: *State, delta: Delta, since: Token, rows: []const Listed) !Eff
 
 var test_edits: u32 = 0;
 
-fn clickRow(state: *State, reference: Reference, at_ms: ?u64) !Effects {
+fn clickRow(state: *State, reference: Reference) !Effects {
     const selected = state.cursor.selected;
     const target: Click = .{ .open = reference };
-    try expectEffects(&.{}, try step(state, .{ .clicked = .{ .target = target, .at_ms = at_ms } }));
+    try expectEffects(&.{}, try step(state, .{ .clicked = .{ .target = target } }));
     try std.testing.expectEqual(selected, state.cursor.selected);
     return step(state, .{ .pointer = .{ .over = target, .phase = .released } });
 }
@@ -5501,9 +5446,9 @@ test "SUI-100 creator tree uses served subtree facts and disjoint nested pins" {
         session("d4e5f6", .{ .finished = ago(2) }, .{ .label = "Other root" }),
     });
     defer testRelease(&state);
-    _ = try clickRow(&state, "b4n8wd".*, null);
+    _ = try clickRow(&state, "b4n8wd".*);
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
-    _ = try clickRow(&state, "a1b2c3".*, null);
+    _ = try clickRow(&state, "a1b2c3".*);
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     const text = try screenText(&state, 140, 24, .{});
     defer std.testing.allocator.free(text);
@@ -5545,7 +5490,7 @@ fn creatorSnapshotCase() !void {
     defer testRelease(&state);
     _ = try step(&state, .{ .conversation = "b4n8wd".* });
     _ = try step(&state, .{ .observed = .{ .reference = "b4n8wd".*, .read_version = testToken(3), .work = fixtureWork(.{ .state = .{ .working = ago(1) } }), .opening = false } });
-    _ = try clickRow(&state, "a1b2c3".*, null);
+    _ = try clickRow(&state, "a1b2c3".*);
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     const text = try screenText(&state, 140, 24, .{ .depth = .none });
     defer std.testing.allocator.free(text);
@@ -5558,7 +5503,7 @@ fn creatorPagesCase() !void {
     var root = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "Root", .descendant_count = 1 });
     var state = try opened(&.{root});
     defer testRelease(&state);
-    _ = try clickRow(&state, root.reference, null);
+    _ = try clickRow(&state, root.reference);
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     root.read_version = testToken(2);
@@ -5587,36 +5532,7 @@ fn creatorPagesCase() !void {
 
 test "SUI-101 creator tree folding and expansion" {
     try creatorFoldCase();
-    try creatorClickCase();
     try creatorHiddenOpenCase();
-}
-
-test "a released parent click opens on a settled frame only while search is closed, the list is focused on main and no paste is running" {
-    const parent: Reference = "a1b2c3".*;
-    const child: Reference = "b4n8wd".*;
-    const target: Click = .{ .open = parent };
-    const deadline = 100 + ParentClick.interval_ms;
-    for (0..16) |bits| {
-        const searching = bits & 1 != 0;
-        const focused = bits & 2 != 0;
-        const on_main = bits & 4 != 0;
-        const pasting = bits & 8 != 0;
-        var state = try opened(&.{
-            session(&parent, .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 }),
-            session(&child, .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent }),
-        });
-        defer testRelease(&state);
-        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = 100 } }));
-        try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = target } }));
-        var clock: u64 = 100;
-        try expectEffects(&.{}, try settleFrames(&state, &clock, true, deadline - 1));
-        const settled = try step(&state, .{ .list_settled = .{ .focused = focused, .on_main = on_main, .searching = searching, .pasting = pasting, .click_clock_ms = deadline } });
-        const opens = !searching and focused and on_main and !pasting;
-        if (opens) try expectEffects(&.{ .{ .open = parent }, .list_models }, settled) else try expectEffects(&.{}, settled);
-        const later = try step(&state, .{ .list_settled = .{ .focused = true, .click_clock_ms = deadline + 1 } });
-        const kept = !opens and (searching or (focused and on_main));
-        if (kept) try expectEffects(&.{ .{ .open = parent }, .list_models }, later) else try expectEffects(&.{}, later);
-    }
 }
 
 test "a defaults save moves the start once its file is saved, reports writing only a clean write, and fails a departure with its error" {
@@ -5788,94 +5704,197 @@ fn creatorFoldCase() !void {
     try expectOrder(&state, &.{ "A", "Child" });
 }
 
-fn settleFrames(state: *State, clock: *u64, focused: bool, to_ms: u64) !Effects {
-    const frame_ms = 16;
-    while (clock.* + frame_ms < to_ms) {
-        clock.* += frame_ms;
-        try expectEffects(&.{}, try step(state, .{ .list_settled = .{ .focused = focused, .click_clock_ms = clock.* } }));
+test "a creator tree row exposes exactly its drawn disclosure cells, even when only the arrow fits" {
+    const parent = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Parent", .descendant_count = 12 });
+    const child = session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent.reference });
+    for ([_]bool{ false, true }) |use_unicode| {
+        var state = try opened(&.{ parent, child });
+        defer testRelease(&state);
+        const caps: Caps = .{ .unicode = use_unicode };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const leaf = (try Lines.at(a, &state, lineOfReference(&state, child.reference).?, 46, caps, 0)).?;
+        try std.testing.expectEqual(@as(usize, 0), leaf.regions.len);
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .{ .fold = .{ .reference = parent.reference, .folded = true } } } }));
+        for ([_]bool{ false, true }) |folded| {
+            const arrow = if (folded) (if (use_unicode) "▸" else ">") else (if (use_unicode) "▾" else "v");
+            for ([_]u16{ 46, 10, 4, 1 }) |width| {
+                const line = (try Lines.at(a, &state, lineOfReference(&state, parent.reference).?, width, caps, 0)).?;
+                const text = try segmentText(a, line.segments);
+                const drawn = if (width >= 10) try std.fmt.allocPrint(a, "{s} 12", .{arrow}) else arrow;
+                const at = std.mem.indexOf(u8, text, drawn) orelse return error.TestExpectedDisclosure;
+                const start = measured(caps, if (use_unicode) unicode_glyphs else ascii_glyphs, text[0..at]);
+                const cells: u16 = if (width >= 10) 4 else 1;
+                try std.testing.expectEqual(@as(usize, 1), line.regions.len);
+                try std.testing.expectEqual(Region{
+                    .start = @intCast(start),
+                    .end = @intCast(start + cells),
+                    .target = .{ .fold = .{ .reference = parent.reference, .folded = !folded } },
+                }, line.regions[0]);
+                try std.testing.expectEqual(Click{ .pin = .{ .reference = parent.reference, .pinned = true } }, line.alternate.?);
+            }
+            if (!folded) try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = .{ .fold = .{ .reference = parent.reference, .folded = true } } } }));
+        }
     }
-    clock.* = to_ms;
-    return step(state, .{ .list_settled = .{ .focused = focused, .click_clock_ms = to_ms } });
 }
 
-fn creatorClickCase() !void {
-    const parent: Reference = "a1b2c3".*;
-    const child: Reference = "b4n8wd".*;
-    const target: Click = .{ .open = parent };
-    const press_parent = Event{ .clicked = .{ .target = target, .at_ms = 100 } };
-    const release_parent = Event{ .pointer = .{ .phase = .released, .over = target } };
-    const last_before_deadline = 100 + ParentClick.interval_ms - 1;
-    const deadline = last_before_deadline + 1;
-    const stalled_at = deadline + 1500;
-    for (std.enums.values(enum { single, double, childless, focus_left, drag, ignored, paste, navigation, held_single, held_paste, late_drag, release_elsewhere, stalled, stalled_press })) |gesture| {
-        var state = try opened(&.{
-            session(&parent, .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 }),
-            session(&child, .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent }),
-        });
+test "an expanded creator tree row redraws when only the served descendant count changes" {
+    var parent = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Parent" });
+    var state = try opened(&.{parent});
+    defer testRelease(&state);
+    for ([_]u64{ 1, 2, 0 }, 2..) |count, version| {
+        _ = try testWalk(&state);
+        const before = state.revision();
+        parent.descendant_count = count;
+        parent.read_version = testToken(version);
+        _ = try respond(&state, .changed, testToken(version), &.{parent});
+        try std.testing.expect(state.revision() != before);
+        const text = try screenText(&state, 46, 24, .{});
+        defer std.testing.allocator.free(text);
+        switch (count) {
+            0 => try std.testing.expect(std.mem.indexOf(u8, text, "▾") == null),
+            1 => try std.testing.expect(std.mem.indexOf(u8, text, "Parent ▾ 1") != null),
+            2 => try std.testing.expect(std.mem.indexOf(u8, text, "Parent ▾ 2") != null),
+            else => unreachable,
+        }
+    }
+}
+
+test "collapsing a parent with the mouse selects it when the highlighted child becomes hidden" {
+    const parent = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Parent", .descendant_count = 1 });
+    const child = session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent.reference });
+    const other = session("c3d4e5", .{ .finished = ago(2) }, .{ .label = "Other" });
+    const fold: Click = .{ .fold = .{ .reference = parent.reference, .folded = true } };
+    for ([_]Reference{ child.reference, other.reference }) |reference| {
+        var state = try opened(&.{ parent, child, other });
         defer testRelease(&state);
-        if (gesture == .childless) {
-            try expectEffects(&.{ .{ .open = child }, .list_models }, try clickRow(&state, child, 100));
-            continue;
-        }
-        try expectEffects(&.{}, try step(&state, press_parent));
-        try expectOrder(&state, &.{ "Parent", "Child" });
-        var clock: u64 = 100;
-        if (gesture == .stalled or gesture == .stalled_press) {
-            try expectEffects(&.{}, try step(&state, release_parent));
-            if (gesture == .stalled) try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .focused = true, .click_clock_ms = stalled_at } }));
-            try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = stalled_at } }));
-            try expectOrder(&state, &.{"Parent"});
-            clock = stalled_at;
-            try expectEffects(&.{}, try settleFrames(&state, &clock, true, stalled_at + ParentClick.interval_ms));
-            try expectOrder(&state, &.{"Parent"});
-            continue;
-        }
-        switch (gesture) {
-            .held_single, .held_paste, .late_drag, .release_elsewhere => {
-                try expectEffects(&.{}, try settleFrames(&state, &clock, true, deadline + 1));
-                switch (gesture) {
-                    .held_single, .held_paste => {
-                        const ignored = if (gesture == .held_paste) InputDelivery{ .key = .enter, .pasted = true } else InputDelivery{ .key = .ignored };
-                        try expectEffects(&.{}, try step(&state, .{ .input = ignored }));
-                        try expectEffects(&.{}, try step(&state, release_parent));
-                        try expectEffects(&.{ .{ .open = parent }, .list_models }, try settleFrames(&state, &clock, true, deadline + 1));
-                    },
-                    .late_drag => {
-                        try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .held, .over = .archived } }));
-                        try expectEffects(&.{.{ .archive = .{ .reference = parent, .archived = true } }}, try step(&state, .{ .pointer = .{ .phase = .released, .over = .archived } }));
-                    },
-                    .release_elsewhere => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .free, .over = null } })),
-                    else => unreachable,
-                }
-                try expectEffects(&.{}, try settleFrames(&state, &clock, true, deadline + 1));
-                continue;
-            },
-            else => {},
-        }
-        if (gesture == .drag) {
-            _ = try step(&state, .{ .pointer = .{ .phase = .held, .over = .archived } });
-        } else {
-            try expectEffects(&.{}, try step(&state, release_parent));
-        }
-        switch (gesture) {
-            .ignored => try expectEffects(&.{}, try step(&state, .{ .input = .{ .key = .ignored } })),
-            .paste => try expectEffects(&.{}, try step(&state, .{ .input = .{ .key = .enter, .pasted = true } })),
-            .navigation => try expectEffects(&.{}, try press(&state, .select_next)),
-            else => {},
-        }
-        try expectEffects(&.{}, try settleFrames(&state, &clock, gesture != .focus_left, last_before_deadline));
-        if (gesture == .double) {
-            try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = last_before_deadline } }));
-            try expectOrder(&state, &.{"Parent"});
-            try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = deadline } }));
-            try expectEffects(&.{}, try step(&state, release_parent));
-            try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target, .at_ms = deadline + 1 } }));
+        selectCursor(&state, .{ .row = reference });
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = fold } }));
+        try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = fold } }));
+        const selected = if (std.meta.eql(reference, child.reference)) parent.reference else other.reference;
+        try expectSelected(&state, &selected);
+        try expectEffects(&.{ .{ .open = selected }, .list_models }, try submit(&state));
+        try expectEffects(&.{}, try press(&state, .expand_tree));
+        try std.testing.expectEqual(@as(usize, if (std.meta.eql(selected, parent.reference)) 3 else 2), Lines.count(&state));
+    }
+}
+
+test "a parent or leaf opens on matching mouse release and only actionable keys cancel its press" {
+    const parent = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 });
+    const child = session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent.reference });
+    for ([_]Reference{ parent.reference, child.reference }) |reference| {
+        for ([_]InputDelivery{ .{ .key = .ignored }, .{ .key = .enter, .pasted = true }, .{ .key = .{ .action = .select_next } } }) |input| {
+            var state = try opened(&.{ parent, child });
+            defer testRelease(&state);
+            const target: Click = .{ .open = reference };
+            try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target } }));
+            try expectEffects(&.{}, try step(&state, .{ .input = input }));
+            const released = try step(&state, .{ .pointer = .{ .phase = .released, .over = target } });
+            if (input.key == .ignored or input.pasted) {
+                try expectEffects(&.{ .{ .open = reference }, .list_models }, released);
+            } else try expectEffects(&.{}, released);
             try expectOrder(&state, &.{ "Parent", "Child" });
         }
-        if (gesture == .paste) try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .focused = true } }));
-        const settled = try settleFrames(&state, &clock, true, deadline + 1);
-        const open_parent = gesture == .single or gesture == .ignored or gesture == .paste;
-        try expectEffects(if (open_parent) &.{ .{ .open = parent }, .list_models } else &.{}, settled);
+    }
+}
+
+test "a parent title release after list refresh opens only the title pressed" {
+    const initial_parent = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Parent", .descendant_count = 1 });
+    const child = session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = initial_parent.reference });
+    const initial_other = session("c3d4e5", .{ .finished = ago(20) }, .{ .label = "Other" });
+    const Change = enum { same_title, pin_other, shorten_title };
+    for (std.enums.values(Change)) |change| {
+        var state = try opened(&.{ initial_parent, child, initial_other });
+        defer testRelease(&state);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        try expectOrder(&state, &.{ "Parent", "Child", "Other" });
+        _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = true } });
+
+        const line = lineOfReference(&state, initial_parent.reference).?;
+        const before = (try Lines.at(arena.allocator(), &state, line, 46, .{}, 0)).?;
+        const column = before.regions[0].start - 2;
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = before.target.? } }));
+
+        var changed = if (change == .pin_other) initial_other else initial_parent;
+        switch (change) {
+            .same_title => changed.label = "Parent renamed",
+            .pin_other => changed.pin_order = 1,
+            .shorten_title => changed.label = "Root",
+        }
+        _ = try refresh(&state, .changed, testToken(2), &.{changed});
+
+        const after = (try Lines.at(arena.allocator(), &state, line, 46, .{}, 0)).?;
+        var over = after.target.?;
+        for (after.regions) |region| {
+            if (column >= region.start and column < region.end) over = region.target;
+        }
+        const expected: Click = switch (change) {
+            .same_title => .{ .open = initial_parent.reference },
+            .pin_other => .{ .open = initial_other.reference },
+            .shorten_title => .{ .fold = .{ .reference = initial_parent.reference, .folded = true } },
+        };
+        try std.testing.expectEqual(expected, over);
+        const released = try step(&state, .{ .pointer = .{ .phase = .released, .over = over } });
+        if (change == .same_title) {
+            try expectEffects(&.{ .{ .open = initial_parent.reference }, .list_models }, released);
+        } else try expectEffects(&.{}, released);
+        try expectOrder(&state, switch (change) {
+            .same_title => &.{ "Parent renamed", "Child", "Other" },
+            .pin_other => &.{ "Other", "Parent", "Child" },
+            .shorten_title => &.{ "Root", "Child", "Other" },
+        });
+    }
+}
+
+test "a disclosure release applies the action shown on its matching parent and never opens a chat" {
+    const parent = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 });
+    const child = session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent.reference });
+    const fold: Click = .{ .fold = .{ .reference = parent.reference, .folded = true } };
+    const unfold: Click = .{ .fold = .{ .reference = parent.reference, .folded = false } };
+    const open: Click = .{ .open = parent.reference };
+    const other: Click = .{ .fold = .{ .reference = child.reference, .folded = true } };
+    var state = try opened(&.{ parent, child });
+    defer testRelease(&state);
+    for ([_]?Click{ null, .archived, open, other, unfold }) |over| {
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = fold } }));
+        try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = over } }));
+        try expectOrder(&state, &.{ "Parent", "Child" });
+    }
+    for ([_]Click{ fold, fold, unfold }) |target| {
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target } }));
+        try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = target } }));
+        try expectOrder(&state, if (target.fold.folded) &.{"Parent"} else &.{ "Parent", "Child" });
+    }
+    try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = fold } }));
+    var leaf = parent;
+    leaf.descendant_count = 0;
+    _ = try refresh(&state, .full, testToken(2), &.{leaf});
+    try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = fold } }));
+    _ = try refresh(&state, .full, testToken(3), &.{ parent, child });
+    try expectOrder(&state, &.{ "Parent", "Child" });
+}
+
+test "crossing a row disclosure cancels activation and an archive drag must start on the row" {
+    const parent = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 });
+    const child = session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent.reference });
+    const fold: Click = .{ .fold = .{ .reference = parent.reference, .folded = true } };
+    const open: Click = .{ .open = parent.reference };
+    for ([_]Click{ open, fold }) |target| {
+        var state = try opened(&.{ parent, child });
+        defer testRelease(&state);
+        const opposite = if (target == .open) fold else open;
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target } }));
+        try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .held, .over = opposite } }));
+        try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = target } }));
+        try expectOrder(&state, &.{ "Parent", "Child" });
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = target } }));
+        try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .held, .over = .archived } }));
+        const released = try step(&state, .{ .pointer = .{ .phase = .released, .over = .archived } });
+        if (target == .open) {
+            try expectEffects(&.{.{ .archive = .{ .reference = parent.reference } }}, released);
+        } else try expectEffects(&.{}, released);
     }
 }
 
@@ -7126,7 +7145,7 @@ test "Overview cursor decides every selection change" {
             _ = try press(&state, .first);
             var vanished: ?Reference = null;
             if (start == count + 3) {
-                _ = try clickRow(&state, refs[3], null);
+                _ = try clickRow(&state, refs[3]);
                 _ = try refresh(&state, .full, testToken(2), active[0..count]);
                 vanished = refs[3];
             } else {
@@ -7158,9 +7177,9 @@ test "Overview cursor decides every selection change" {
                 .previous => try press(&state, .previous),
                 .left => try step(&state, .{ .input = .{ .key = .left } }),
                 .right => try press(&state, .open_session),
-                .click_first_row => try clickRow(&state, domain[2].session, null),
-                .click_last_row => try clickRow(&state, domain[domain_len - 2].session, null),
-                .click_gone => try clickRow(&state, "gonegn".*, null),
+                .click_first_row => try clickRow(&state, domain[2].session),
+                .click_last_row => try clickRow(&state, domain[domain_len - 2].session),
+                .click_gone => try clickRow(&state, "gonegn".*),
                 .click_new => try step(&state, .{ .clicked = .{ .target = .new_session } }),
                 .click_sessions => try step(&state, .{ .clicked = .{ .target = .sessions } }),
                 .click_archived => try step(&state, .{ .clicked = .{ .target = .archived } }),
@@ -7172,11 +7191,6 @@ test "Overview cursor decides every selection change" {
                 if (std.meta.eql(entry, expected)) break index;
             } else null else null;
             try std.testing.expectEqual(named_at, Lines.named(&state));
-            const settled = try step(&state, .{ .list_settled = .{ .focused = true } });
-            for (settled.slice()) |effect| if (effect == .open) {
-                try std.testing.expect(state.cursor.selected == .session);
-                try std.testing.expectEqualStrings(&state.cursor.selected.session, &effect.open);
-            };
         };
     };
     const Leave = struct { rows: []const Listed, to: ?[6]u8, from: ?[6]u8, expect: Selection };
@@ -7204,10 +7218,10 @@ test "Overview cursor decides every selection change" {
 test "one click on a row opens it, under Enter's rules" {
     var state = try opened(&mixed);
     defer testRelease(&state);
-    try expectEffects(&.{ .{ .open = "b2c3d4".* }, .list_models }, try clickRow(&state, "b2c3d4".*, null));
+    try expectEffects(&.{ .{ .open = "b2c3d4".* }, .list_models }, try clickRow(&state, "b2c3d4".*));
     try expectSelected(&state, "b2c3d4");
     state.upgrade.run = .checking;
-    try expectEffects(&.{}, try clickRow(&state, "g7h8j9".*, null));
+    try expectEffects(&.{}, try clickRow(&state, "g7h8j9".*));
     try expectSelected(&state, "g7h8j9");
 }
 
@@ -7215,7 +7229,7 @@ test "a click that names a Session gone from the list since it was drawn changes
     var state = try opened(&mixed);
     defer testRelease(&state);
     const selected = state.cursor.selected.session;
-    try expectEffects(&.{}, try clickRow(&state, "n0n0n0".*, null));
+    try expectEffects(&.{}, try clickRow(&state, "n0n0n0".*));
     try expectSelected(&state, &selected);
 }
 
@@ -7956,7 +7970,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     archived.archive_state = .archived;
     archived.archive_seq = 11;
     _ = try refresh(&preview, .changed, testToken(2), &.{archived});
-    try expectEffects(&.{}, try step(&preview, .{ .list_settled = .{ .focused = true } }));
     try std.testing.expectEqualStrings("aaaaaa", &preview.conversing.?);
 
     var views = try opened(&rows);
@@ -8044,11 +8057,11 @@ test "a pressed chat dropped on the other tab archives or restores it, and no ot
         try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } }));
         try std.testing.expectEqual(selected, state.cursor.selected);
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .held } }));
-        try std.testing.expect(!state.carry.carrying);
+        try std.testing.expect(!state.carry.dragging());
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .held } }));
-        try std.testing.expect(state.carry.carrying);
+        try std.testing.expect(state.carry.dragging());
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .held } }));
-        try std.testing.expect(state.carry.carrying);
+        try std.testing.expect(state.carry.dragging());
         const target: Click = if (archived_row) .sessions else .archived;
         try std.testing.expectEqual(target, state.carry.dropTarget(&state).?);
         const takes = over != null and std.meta.eql(over.?, target);
@@ -8070,7 +8083,7 @@ test "a chat already being archived takes no drop, as the archive action refuses
     try std.testing.expectEqual(ArchiveState.archiving, state.find(archiving.reference).?.archive_state);
     _ = try step(&state, .{ .clicked = .{ .target = .{ .open = archiving.reference } } });
     _ = try step(&state, .{ .pointer = .{ .over = .archived, .phase = .held } });
-    try std.testing.expect(state.carry.carrying and state.carry.dropTarget(&state) == null);
+    try std.testing.expect(state.carry.dragging() and state.carry.dropTarget(&state) == null);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ((try controls(arena.allocator(), &state, true, 38, .{})).segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
@@ -8091,7 +8104,7 @@ test "only a complete click opens a pressed row when a carry ends without a drop
         if (ending != .no_press) _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
         const moved = ending != .released_in_row and ending != .released_elsewhere;
         if (moved) _ = try step(&state, .{ .pointer = .{ .over = .archived, .phase = .held } });
-        try std.testing.expectEqual(ending != .no_press and moved, state.carry.carrying);
+        try std.testing.expectEqual(ending != .no_press and moved, state.carry.dragging());
         switch (ending) {
             .free => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .archived, .phase = .free } })),
             .key => _ = try step(&state, .{ .input = .{ .key = .{ .action = .select_next } } }),
@@ -8100,7 +8113,7 @@ test "only a complete click opens a pressed row when a carry ends without a drop
             .released_in_row => try expectEffects(&.{ .{ .open = a.reference }, .list_models }, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .released } })),
             .no_press => {},
         }
-        try std.testing.expect(!state.carry.carrying);
+        try std.testing.expect(!state.carry.dragging());
         try std.testing.expect(state.carry.pressed == null);
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .archived, .phase = .released } }));
         try std.testing.expect(state.find(a.reference).?.archive_state == .active);
@@ -9652,7 +9665,7 @@ fn openModelConsumer(state: *State, opening: TestModelOpening) !Effects {
             _ = try press(state, .last);
             break :blk submit(state);
         },
-        .session_click => clickRow(state, "models".*, null),
+        .session_click => clickRow(state, "models".*),
         .session_enter => blk: {
             _ = try press(state, .first);
             _ = try press(state, .next);
@@ -10497,7 +10510,7 @@ test "Overview list Right does not create or open Settings and clicks share resu
         for (effects.slice()) |effect| try std.testing.expect(effect != .compose and effect != .open_settings);
     }
     _ = try step(&state, .{ .conversation = "b2c3d4".* });
-    const effects = try clickRow(&state, "b2c3d4".*, null);
+    const effects = try clickRow(&state, "b2c3d4".*);
     var resumes: usize = 0;
     for (effects.slice()) |effect| {
         if (effect == .focus_chat) resumes += 1;
@@ -10514,7 +10527,7 @@ test "a list move only moves the highlight; Enter, Right, a click and Alt+arrows
     };
     const moves = [_]Action{ .next, .previous, .first, .last, .select_next, .select_previous };
     const starts = [_]Selection{ .new_session, .sessions, .{ .session = "aaaaaa".* }, .{ .session = "bbbbbb".* }, .{ .session = "cccccc".* }, .settings };
-    for ([_]?Reference{ null, "aaaaaa".* }) |conversing| for (starts) |start| for (moves) |action| for ([_]bool{ false, true }) |focused| {
+    for ([_]?Reference{ null, "aaaaaa".* }) |conversing| for (starts) |start| for (moves) |action| {
         var state = try opened(&rows);
         defer testRelease(&state);
         if (conversing) |open| _ = try step(&state, .{ .conversation = open });
@@ -10523,8 +10536,6 @@ test "a list move only moves the highlight; Enter, Right, a click and Alt+arrows
             const moved = try press(&state, action);
             for (moved.slice()) |effect| try std.testing.expect(effect != .open and effect != .compose and effect != .open_settings and effect != .focus_chat and effect != .new_session);
         }
-        const settled = try step(&state, .{ .list_settled = .{ .focused = focused } });
-        try expectEffects(&.{}, settled);
         if (conversing) |open| try std.testing.expectEqualStrings(&open, &state.conversing.?);
     };
     const Opener = enum { enter, right, click, next_session };
@@ -10538,11 +10549,10 @@ test "a list move only moves the highlight; Enter, Right, a click and Alt+arrows
         const effects = switch (opener) {
             .enter => try submit(&state),
             .right => try press(&state, .open_session),
-            .click => try clickRow(&state, "bbbbbb".*, null),
+            .click => try clickRow(&state, "bbbbbb".*),
             .next_session => try press(&state, .next_session),
         };
         try expectEffects(&.{ .{ .open = "bbbbbb".* }, .list_models }, effects);
-        try expectEffects(&.{}, try step(&state, .{ .list_settled = .{ .focused = true } }));
     }
     for ([_]Input{ .enter, .{ .action = .open_session } }) |key| for ([_]Selection{ .new_session, .settings, .{ .session = "aaaaaa".* } }) |selection| {
         var state = try opened(&rows);
@@ -11691,22 +11701,18 @@ fn creatorWidthCase() !void {
         try std.testing.expectEqualStrings("b4n8wd", &row.target.?.open);
         const text = try segmentText(arena.allocator(), row.segments);
         const expected_badges = switch (width) {
-            5, 8 => "",
-            9 => if (use_unicode) "▸ 2" else "> 2",
+            5 => if (use_unicode) "▸" else ">",
+            8, 9 => if (use_unicode) "▸ 2" else "> 2",
             else => if (use_unicode) "▸ 2 · 1 ?" else "> 2 - 1 ?",
         };
-        const badge_at = std.mem.indexOf(u8, text, if (use_unicode) "▸" else ">");
-        if (expected_badges.len == 0) {
-            try std.testing.expectEqual(@as(?usize, null), badge_at);
-        } else {
-            const at = badge_at orelse return error.TestUnexpectedResult;
-            try std.testing.expect(at > 0 and text[at - 1] == ' ');
-            try std.testing.expect(std.mem.startsWith(u8, text[at..], expected_badges));
-        }
+        const at = std.mem.indexOf(u8, text, if (use_unicode) "▸" else ">") orelse return error.TestExpectedDisclosure;
+        if (width > 5) try std.testing.expect(at > 0 and text[at - 1] == ' ');
+        try std.testing.expect(std.mem.startsWith(u8, text[at..], expected_badges));
         if (width <= 9) try std.testing.expect(std.mem.indexOfScalar(u8, text, '?') == null);
         try std.testing.expectEqual(width >= 46, std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), age.text));
         const minimum_title: usize = switch (width) {
-            5, 8, 9 => 2,
+            5, 8 => 1,
+            9 => 2,
             30 => 17,
             32 => 19,
             else => 23,
