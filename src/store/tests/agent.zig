@@ -86,19 +86,20 @@ test "core_tools start_agent persists optional borrowed spec content" {
                 }
             };
             var capture: Capture = .{};
-            const choice: Store.ModelConnectionChoice = .{ .model = "model-a", .connection = "openai" };
+            const choice: Store.ModelConnectionChoice = .{ .model = "model-a", .connection = "codex" };
             try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "model-a")) == null);
             try std.testing.expectError(error.InjectedCommitFailure, storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, null, null, null, choice, .{ .before_commit = true }));
             try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "model-a")) == null);
             try std.testing.expect(try storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, .{ .context = &capture, .call = Capture.call }, null, null, choice, .{}) == .started);
             const saved = (try storage.modelConnectionChoice(parent.slice(), "model-a")).?;
-            try std.testing.expectEqualStrings("openai", saved.slice());
+            try std.testing.expectEqualStrings("codex", saved.slice());
             try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "other")) == null);
             try std.testing.expect((try storage.modelConnectionChoice(capture.child.slice(), "model-a")) == null);
             const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             var reused = try testingAgentSpec(&.{}, "ask");
             reused.provider.state = .value;
             try reused.provider.value.set(saved.slice());
+            reused.reasoning_effort.state = .explicit_null;
             reused.model.state = .value;
             try reused.model.value.set("model-a");
             var second_capture: Capture = .{};
@@ -111,7 +112,7 @@ test "core_tools start_agent persists optional borrowed spec content" {
             try std.testing.expectEqual(historical_domain.ModelOperationKind.compaction, try storage.modelOperationKind(compact));
             try store_testing.settleCompactionForTesting(&storage, &tmp, compact, &.{.compaction});
             const after_compaction = (try storage.modelConnectionChoice(parent.slice(), "model-a")).?;
-            try std.testing.expectEqualStrings("openai", after_compaction.slice());
+            try std.testing.expectEqualStrings("codex", after_compaction.slice());
             const child = (try store_core.readSessionForTesting(&storage, capture.child.slice())).?;
             const instructions = try testingContentReference(&storage, @intCast(child.instructions_id.?));
             const schema = try testingContentReference(&storage, @intCast(child.output_schema_id.?));
@@ -123,7 +124,7 @@ test "core_tools start_agent persists optional borrowed spec content" {
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             opened = true;
             const reopened = (try storage.modelConnectionChoice(parent.slice(), "model-a")).?;
-            try std.testing.expectEqualStrings("openai", reopened.slice());
+            try std.testing.expectEqualStrings("codex", reopened.slice());
         }
     }.run);
 }
