@@ -215,7 +215,7 @@ test "the dispatch work read fences a Store holding a continuation for a Turn wa
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, binding, "premature-config");
             try submitTestMessage(&storage, &tmp, "premature-input", "premature-input", session.slice(), "more");
-            try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=operation_id", .{});
+            try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id<>0", .{});
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
             try std.testing.expect(storage.isFenced());
@@ -227,7 +227,7 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             inline for (.{
-                "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref=?1",
+                "UPDATE session_state SET turn_continues=1 WHERE session_ref=?1",
                 "UPDATE model_output_item SET item_kind=1," ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3",
             }) |edit| {
                 var tmp = std.testing.tmpDir(.{});
@@ -814,9 +814,9 @@ test "the plain reads and the consistency rule judge each open Turn as the scope
             try storage.settleModelAttemptFailure(failed_model, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
 
             const unrecorded = try answered(&storage, &tmp, "unrecorded", "unknown");
-            try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=NULL WHERE session_ref=?1", .{unrecorded.slice()});
+            try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=0 WHERE session_ref=?1", .{unrecorded.slice()});
             const premature = try asking(&storage, &tmp, "premature");
-            try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref=?1", .{premature.slice()});
+            try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE session_ref=?1", .{premature.slice()});
             const unbound = try asking(&storage, &tmp, "unbound");
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=0", .{unbound.slice()});
             const uncalled = try asking(&storage, &tmp, "uncalled");
@@ -1226,11 +1226,11 @@ test "the dispatch work read fences a Store whose blocked Operations are malform
                     .unrecorded => {
                         const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
                         try settleCallsForTesting(&storage, &tmp, first, "malformed-metadata", &calls);
-                        try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=NULL", .{});
+                        try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=0", .{});
                     },
                     .premature => {
                         try settleTwoActionsForTesting(&storage, &tmp, first, "malformed-config");
-                        try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=operation_id", .{});
+                        try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id<>0", .{});
                     },
                 }
                 try std.testing.expect(!storage.isFenced());

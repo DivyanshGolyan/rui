@@ -2373,4 +2373,28 @@ pub const steps = [_]Step{
             "CREATE INDEX session_model_choice_updated_at ON session_model_choice(updated_at)",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN turn_continues INTEGER NOT NULL DEFAULT 0 CHECK(turn_continues IN (0,1))",
+            "UPDATE session_state SET turn_continues=1 WHERE EXISTS(SELECT 1 FROM turn t WHERE t.session_ref=session_state.session_ref AND t.outcome_at=0 AND t.continuation_operation_id=t.operation_id)",
+            "ALTER TABLE turn RENAME TO turn_before_continues",
+            "CREATE TABLE turn(\n turn_id INTEGER PRIMARY KEY NOT NULL CHECK(turn_id>0),\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n first_admission_id INTEGER NOT NULL REFERENCES admission(admission_id),\n input_cutoff INTEGER NOT NULL CHECK(input_cutoff>=first_admission_id),\n operation_id INTEGER NOT NULL,\n outcome_code TEXT CHECK(outcome_code IS NULL OR length(CAST(outcome_code AS BLOB)) BETWEEN 1 AND 96),\n outcome_content_id INTEGER REFERENCES content(content_id),\n outcome_position INTEGER CHECK(outcome_position>0),\n outcome_at INTEGER NOT NULL DEFAULT 0 CHECK(outcome_at>=0), outcome_report_code TEXT CHECK(outcome_report_code IS NULL OR length(CAST(outcome_report_code AS BLOB)) BETWEEN 1 AND 256), outcome_report_message TEXT CHECK(outcome_report_message IS NULL OR length(CAST(outcome_report_message AS BLOB)) BETWEEN 1 AND 520), outcome_report_code_cut INTEGER NOT NULL DEFAULT 0 CHECK(outcome_report_code_cut IN (0,1)), outcome_report_message_cut INTEGER NOT NULL DEFAULT 0 CHECK(outcome_report_message_cut IN (0,1)),\n imported INTEGER CHECK(imported IS NULL OR imported IN (0,1)),\n CHECK((outcome_code IS NULL)=(outcome_at=0))\n) STRICT",
+            "ALTER TABLE turn ADD COLUMN created_at INTEGER",
+            "ALTER TABLE turn ADD COLUMN updated_at INTEGER",
+            "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,outcome_report_code,outcome_report_message,outcome_report_code_cut,outcome_report_message_cut,imported,created_at,updated_at) SELECT turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,outcome_report_code,outcome_report_message,outcome_report_code_cut,outcome_report_message_cut,imported,created_at,updated_at FROM turn_before_continues",
+            "DROP TABLE turn_before_continues",
+            "CREATE INDEX turn_open ON turn(outcome_at,session_ref,turn_id)",
+            "CREATE INDEX turn_open_operation ON turn(outcome_at,operation_id)",
+            "CREATE INDEX turn_outcome_unpositioned ON turn(outcome_position,session_ref)",
+            "CREATE INDEX turn_session_latest ON turn(session_ref,turn_id DESC)",
+            "CREATE INDEX turn_outcome_position ON turn(session_ref,outcome_position)",
+            "CREATE INDEX turn_created_at ON turn(created_at)",
+            "CREATE INDEX turn_updated_at ON turn(updated_at)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN turn_continues TINYINT NOT NULL DEFAULT 0 AFTER detail",
+            "UPDATE session_state SET turn_continues=1 WHERE EXISTS(SELECT 1 FROM turn t WHERE t.session_ref=session_state.session_ref AND t.outcome_at=0 AND t.continuation_operation_id=t.operation_id)",
+            "ALTER TABLE turn DROP COLUMN continuation_operation_id",
+        },
+    },
 };
