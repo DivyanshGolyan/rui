@@ -322,13 +322,14 @@ const ReadyActionRow = struct {
     server: Bounded(tool_defs.max_server_bytes),
     arguments_gone: bool,
     calling_connection: connection_name,
+    calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
 };
 
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
-            "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection " ++
+            "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model " ++
             "FROM action_operation action" ++ from ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
             "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++
@@ -409,6 +410,7 @@ pub const CoreActionInput = struct {
     binding: ActionAttemptBinding,
     tool: CoreTool,
     calling_connection: connection_name,
+    calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
     session: Bounded(session_id.max_reference_bytes),
     arguments: ContentReference,
 };
@@ -583,6 +585,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
                 .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
                 .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
                 .calling_connection = found.calling_connection,
+                .calling_model = found.calling_model,
                 .session = try .from(&found.session.ref),
                 .arguments = actionContent(a, &found.session.ref, found.action_id.get(), .arguments) catch |err| return if (err == error.ContentNotFound) error.CorruptStore else err,
             },

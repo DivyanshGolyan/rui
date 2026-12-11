@@ -2360,6 +2360,21 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "CREATE TABLE session_model_choice(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n model TEXT NOT NULL CHECK(length(CAST(model AS BLOB)) BETWEEN 1 AND 256),\n provider TEXT NOT NULL CHECK(length(CAST(provider AS BLOB)) BETWEEN 1 AND 16 AND provider GLOB '[a-z]*' AND (provider NOT GLOB '*[^a-z0-9_-]*' AND length(provider)=length(CAST(provider AS BLOB)))),\n PRIMARY KEY(session_ref,model)\n) STRICT, WITHOUT ROWID",
+            "ALTER TABLE session_model_choice ADD COLUMN created_at INTEGER",
+            "ALTER TABLE session_model_choice ADD COLUMN updated_at INTEGER",
+            "CREATE INDEX session_model_choice_created_at ON session_model_choice(created_at)",
+            "CREATE INDEX session_model_choice_updated_at ON session_model_choice(updated_at)",
+        },
+        .mysql = &.{
+            "CREATE TABLE session_model_choice(\n session_ref VARCHAR(6) NOT NULL,\n model VARCHAR(256) NOT NULL,\n provider TEXT NOT NULL,\n PRIMARY KEY(session_ref,model)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "ALTER TABLE session_model_choice ADD COLUMN created_at BIGINT AFTER provider, ADD COLUMN updated_at BIGINT AFTER created_at",
+            "CREATE INDEX session_model_choice_created_at ON session_model_choice(created_at)",
+            "CREATE INDEX session_model_choice_updated_at ON session_model_choice(updated_at)",
+        },
+    },
+    .{
+        .sqlite = &.{
             "ALTER TABLE session_state ADD COLUMN turn_continues INTEGER NOT NULL DEFAULT 0 CHECK(turn_continues IN (0,1))",
             "UPDATE session_state SET turn_continues=1 WHERE EXISTS(SELECT 1 FROM turn t WHERE t.session_ref=session_state.session_ref AND t.outcome_at=0 AND t.continuation_operation_id=t.operation_id)",
             "ALTER TABLE turn RENAME TO turn_before_continues",

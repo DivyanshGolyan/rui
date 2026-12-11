@@ -254,6 +254,7 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
     try testing.forEachEngine(struct {
         fn run(engine: *testing.Case) !void {
             const Door = enum { configure, start_agent };
+            const Loaded = enum { inherited, explicit_all, explicit_subset };
             const Intent = struct {
                 tools: u64,
                 loaded: u64,
@@ -264,8 +265,9 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                     };
                 }
             };
-            for (std.enums.values(Door)) |door| for ([_]bool{ false, true }) |subset| {
-                errdefer std.debug.print("parent intent door={s} loaded_subset={}\n", .{ @tagName(door), subset });
+            for (std.enums.values(Door)) |door| for (std.enums.values(Loaded)) |loaded| {
+                const offers_fetch_b = loaded == .explicit_all;
+                errdefer std.debug.print("parent intent door={s} loaded={s}\n", .{ @tagName(door), @tagName(loaded) });
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var rows = records();
@@ -301,7 +303,11 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                 child_spec.configuration.workspace = .{};
                 child_spec.configuration.provider = .{};
                 child_spec.configuration.tools = try .of(&.{ "fetch_b", "find_tools" });
-                if (subset) child_spec.configuration.loaded_tools = try .of(&.{"find_tools"});
+                switch (loaded) {
+                    .inherited => {},
+                    .explicit_all => child_spec.configuration.loaded_tools = child_spec.configuration.tools,
+                    .explicit_subset => child_spec.configuration.loaded_tools = try .of(&.{"find_tools"}),
+                }
                 const child = switch (door) {
                     .configure => child: {
                         child_spec.configuration.parent.state = .value;
@@ -338,11 +344,11 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                 const child_intent = try Intent.read(&storage, child.slice());
                 try std.testing.expect(try intended(&storage, child.slice(), "fetch_b", false));
                 try std.testing.expect(!try intended(&storage, child.slice(), "fetch_a", false));
-                try std.testing.expectEqual(!subset, try intended(&storage, child.slice(), "fetch_b", true));
+                try std.testing.expectEqual(offers_fetch_b, try intended(&storage, child.slice(), "fetch_b", true));
                 try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2", .{ child.slice(), parent.slice() }));
                 const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2", .{ first.operation_id, child.slice() }));
-                try std.testing.expectEqual(!subset, try member(&storage, child.slice(), "fetch_b"));
+                try std.testing.expectEqual(offers_fetch_b, try member(&storage, child.slice(), "fetch_b"));
                 try done(&storage, &tmp, first);
 
                 try store.opening.saveHostToolSet(&storage, &tools.built_in_tool_set);
@@ -357,7 +363,7 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                 try testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = &returned });
                 try testing.submitTestMessage(&storage, &tmp, "child-intent-return", "child-intent-return", child.slice(), "b returned");
                 const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try std.testing.expectEqual(!subset, try member(&storage, child.slice(), "fetch_b"));
+                try std.testing.expectEqual(offers_fetch_b, try member(&storage, child.slice(), "fetch_b"));
                 try std.testing.expect(!try member(&storage, child.slice(), "fetch_a"));
                 try done(&storage, &tmp, next);
                 for ([_]struct { session: []const u8, saved: @TypeOf(child_intent) }{
@@ -369,8 +375,8 @@ test "MCP parent creation narrows configured intent and saves no derived offer a
                     try std.testing.expectEqual(@as(u64, 1), try revisions(&storage, expected.session));
                     try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND tool_set_id=?2 AND coalesce(loaded_tool_set_id,0)=?3", .{ expected.session, saved.tools, saved.loaded }));
                 }
-                try std.testing.expectEqual(@as(u64, if (subset) 0 else 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ first.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("creation b") } }));
-                try std.testing.expectEqual(@as(u64, if (subset) 0 else 1), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ next.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("returned b") } }));
+                try std.testing.expectEqual(@as(u64, @intFromBool(offers_fetch_b)), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ first.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("creation b") } }));
+                try std.testing.expectEqual(@as(u64, @intFromBool(offers_fetch_b)), try testing.queryU64(&storage, "SELECT count(*) FROM model_call o JOIN tool_set_member m ON m.tool_set_id=o.tool_set_id JOIN tool_record t ON t.tool_record_id=m.tool_record_id JOIN content c ON c.content_id=t.description_content_id WHERE o.operation_id=?1 AND t.name='fetch_b' AND c.digest=?2", .{ next.operation_id, testing.Blob{ .bytes = &protocol.contentDigest("returned b") } }));
                 try std.testing.expect(!storage.isFenced());
             };
         }

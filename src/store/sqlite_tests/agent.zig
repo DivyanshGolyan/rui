@@ -2,6 +2,7 @@ const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
+const wire_request = @import("../../wire_request.zig");
 const tool_defs = @import("../../tools.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
@@ -448,6 +449,62 @@ test "a stop that selects a message_agent call's Turn cancels it before it runs"
     try std.testing.expectError(error.StaleActionAttemptBinding, storage.deliverAgentMessage(pending.binding, caller.slice(), "later", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{caller.slice()}));
+}
+
+test "child creation inherits ordered parent tools and permission across scans" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var create = try store_testing.completeConfiguration("inherit-parent", "", try store_testing.canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    create.configuration.tools = try .of(&.{ "bash", "find_tools", "start_agent" });
+    create.configuration.loaded_tools = try .of(&.{ "find_tools", "start_agent" });
+    try create.configuration.permission_mode.value.set("ask");
+    const parent = (try storage.configure(&create, .{})).accepted.session;
+    try store_testing.sqlite_only.exec(&storage, "PRAGMA reverse_unordered_selects=ON", .{});
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT (SELECT group_concat(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=parent.tool_set_id)='start_agent,find_tools,bash' AND " ++
+        "(SELECT group_concat(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=parent.loaded_tool_set_id)='start_agent,find_tools' FROM session parent WHERE parent.session_ref=?1", .{parent.slice()}));
+    var child: wire_request.ConfigureCommand = .{};
+    try child.key.set("inherit-child");
+    child.configuration.parent.state = .value;
+    try child.configuration.parent.value.set(parent.slice());
+    child.configuration.model.state = .value;
+    try child.configuration.model.value.set("model-a");
+    const result = try storage.configure(&child, .{});
+    try std.testing.expect(result == .accepted);
+    const reference = result.accepted.session;
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session child JOIN session parent ON parent.session_ref=child.parent_ref WHERE child.session_ref=?1 AND child.tool_set_id=parent.tool_set_id AND child.loaded_tool_set_id=parent.loaded_tool_set_id AND child.permission_mode=parent.permission_mode", .{reference.slice()}));
+    try child.key.set("inherit-reachable-child");
+    child.configuration.tools = try .of(&.{ "bash", "find_tools" });
+    const reachable = (try storage.configure(&child, .{})).accepted.session;
+    const reachable_settings = try storage.inspectSessionForTesting(reachable.slice());
+    try tests.expectToolSetNames(&storage, reachable_settings.tool_set_id, &.{ "bash", "find_tools" });
+    const reachable_loaded = try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id FROM session WHERE session_ref=?1", .{reachable.slice()});
+    try tests.expectToolSetNames(&storage, reachable_loaded, &.{"find_tools"});
+
+    try child.key.set("inherit-narrowed-child");
+    child.configuration.tools = try .of(&.{ "bash", "start_agent" });
+    const narrowed = (try storage.configure(&child, .{})).accepted.session;
+    const narrowed_settings = try storage.inspectSessionForTesting(narrowed.slice());
+    try tests.expectToolSetNames(&storage, narrowed_settings.tool_set_id, &.{ "bash", "start_agent" });
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id IS NULL FROM session WHERE session_ref=?1", .{narrowed.slice()}));
+
+    try child.key.set("inherit-empty-child");
+    child.configuration.tools = try .of(&.{});
+    const empty = (try storage.configure(&child, .{})).accepted.session;
+    const empty_settings = try storage.inspectSessionForTesting(empty.slice());
+    try tests.expectToolSetNames(&storage, empty_settings.tool_set_id, &.{});
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id IS NULL FROM session WHERE session_ref=?1", .{empty.slice()}));
+
+    try child.key.set("inherit-empty-parent");
+    try child.configuration.parent.value.set(empty.slice());
+    child.configuration.tools = .{};
+    const inherited_empty = (try storage.configure(&child, .{})).accepted.session;
+    const inherited_empty_settings = try storage.inspectSessionForTesting(inherited_empty.slice());
+    try tests.expectToolSetNames(&storage, inherited_empty_settings.tool_set_id, &.{});
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id IS NULL FROM session WHERE session_ref=?1", .{inherited_empty.slice()}));
 }
 
 test "a start_agent call creates its agent where its caller works, with the task from the caller, and may only narrow" {
