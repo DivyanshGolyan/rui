@@ -1085,7 +1085,13 @@ pub const StartAgent = struct {
         const buffer = t.input.result_buffer;
         if (t.later.taken != null) return t.fail(r, "Rui could not start the agent: its command key is already taken. Nothing was started.");
         if (try configuration_domain.inheritParent(t.parentCreation(), configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
-        if (!creation.servesProvider(t.input.served, configuration)) return t.fail(r, try t.refusalText(configuration_admission.Rejection.connection_unserved));
+        if (creation.connectionRefusal(t.input.served, configuration)) |refusal| {
+            const diagnostic = switch (refusal) {
+                .unknown => |name| try std.fmt.bufPrint(buffer, "Rui could not start the agent: connection '{s}' is not configured on this Host. Nothing was started.", .{name.slice()}),
+                .unavailable => |name| try std.fmt.bufPrint(buffer, "Rui could not start the agent: connection '{s}' is configured but unavailable on this Host. Nothing was started.", .{name.slice()}),
+            };
+            return t.fail(r, diagnostic);
+        }
         if (t.input.captured) |value| if (value.* == .failed)
             return t.fail(r, std.fmt.bufPrint(buffer, "{s} Nothing was started.", .{@import("../../excerpt.zig").bytePrefix(value.failed.skill.bytes, 150)}) catch unreachable);
         t.later = .{ .saved = undefined };

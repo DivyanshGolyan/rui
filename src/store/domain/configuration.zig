@@ -509,6 +509,15 @@ pub const ConfigurationReads = struct {
     fresh: struct { row: fresh_selection_read.Row = undefined, found: store_access.Found = .missing, checked: bool = false } = .{},
 
     pub fn servesProvider(reads: *const ConfigurationReads, served: *const provider_route.Served, configuration: *const content_custody.Configuration) bool {
+        return reads.connectionRefusal(served, configuration) == null;
+    }
+
+    pub const ConnectionRefusal = union(enum) {
+        unknown: connection.Name,
+        unavailable: connection.Name,
+    };
+
+    pub fn connectionRefusal(reads: *const ConfigurationReads, served: *const provider_route.Served, configuration: *const content_custody.Configuration) ?ConnectionRefusal {
         const saved: ?connection.Name = if (reads.found.get())
             reads.next.provider
         else if (reads.inherits_parent and reads.parent_found.get())
@@ -516,10 +525,12 @@ pub const ConfigurationReads = struct {
         else
             null;
         const provider = if (configuration.provider.state == .value)
-            connection.Name.parse(configuration.provider.value.slice()) orelse return true
+            connection.Name.parse(configuration.provider.value.slice()) orelse return null
         else
-            saved orelse required_settings.resolveProvider(null, served) orelse return true;
-        return served.route(provider.slice()) != .unserved;
+            saved orelse required_settings.resolveProvider(null, served) orelse return null;
+        if (served.of(provider.slice())) |entry| return if (entry.route == .unserved) .{ .unavailable = provider } else null;
+        for (served.configured) |*entry| if (entry.value.name.eql(provider)) return .{ .unavailable = provider };
+        return .{ .unknown = provider };
     }
 
     pub fn missingTool(reads: *const ConfigurationReads, code: anytype) ?tool_defs.HostToolSet.MissingTool {
