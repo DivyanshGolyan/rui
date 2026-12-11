@@ -43,42 +43,28 @@ pub const OpenError = Error || mysql.OptionsError || tls.ContextError || error{
     SystemResources,
 };
 
-const Answer = struct {
-    step: enum { deliver, settings_done, lost },
-    in_transaction: ?bool,
-};
+const Answer = enum { deliver, settings_done, lost };
 
 fn readAnswer(event: mysql.Event, settings_due: bool) Answer {
-    const in_transaction: ?bool = switch (event) {
-        .ok => |ok| ok.status.in_transaction,
-        .rows_end => |status| status.in_transaction,
-        .err => false,
-        else => null,
-    };
-    const step: @FieldType(Answer, "step") = if (!settings_due) .deliver else if (event == .ok) .settings_done else .lost;
-    return .{ .step = step, .in_transaction = in_transaction };
+    return if (!settings_due) .deliver else if (event == .ok) .settings_done else .lost;
 }
 
-test "an answer swallows the settings' OK, loses the message on anything else first, and tracks the transaction" {
-    const open: mysql.Status = .{ .in_transaction = true, .autocommit = false, ._unused = false, .more_results = false, ._index_and_cursor = 0, .no_backslash_escapes = false, ._rest = 0 };
-    const ok_open: mysql.Event = .{ .ok = .{ .affected_rows = 0, .status = open } };
+test "an answer swallows the settings' OK and loses the message on anything else first" {
+    const status: mysql.Status = .{ .in_transaction = false, .autocommit = true, ._unused = false, .more_results = false, ._index_and_cursor = 0, .no_backslash_escapes = false, ._rest = 0 };
+    const ok: mysql.Event = .{ .ok = .{ .affected_rows = 0, .status = status } };
     const err: mysql.Event = .{ .err = .{ .code = 1213, .sql_state = "40001".*, .message = "" } };
-    const Case = struct { event: mysql.Event, due: bool, step: @FieldType(Answer, "step"), in_transaction: ?bool };
+    const Case = struct { event: mysql.Event, due: bool, answer: Answer };
     const cases = [_]Case{
-        .{ .event = ok_open, .due = true, .step = .settings_done, .in_transaction = true },
-        .{ .event = ok_open, .due = false, .step = .deliver, .in_transaction = true },
-        .{ .event = .{ .rows_end = open }, .due = false, .step = .deliver, .in_transaction = true },
-        .{ .event = .{ .rows_end = open }, .due = true, .step = .lost, .in_transaction = true },
-        .{ .event = err, .due = false, .step = .deliver, .in_transaction = false },
-        .{ .event = err, .due = true, .step = .lost, .in_transaction = false },
-        .{ .event = .row, .due = false, .step = .deliver, .in_transaction = null },
-        .{ .event = .row, .due = true, .step = .lost, .in_transaction = null },
+        .{ .event = ok, .due = true, .answer = .settings_done },
+        .{ .event = ok, .due = false, .answer = .deliver },
+        .{ .event = .{ .rows_end = status }, .due = false, .answer = .deliver },
+        .{ .event = .{ .rows_end = status }, .due = true, .answer = .lost },
+        .{ .event = err, .due = false, .answer = .deliver },
+        .{ .event = err, .due = true, .answer = .lost },
+        .{ .event = .row, .due = false, .answer = .deliver },
+        .{ .event = .row, .due = true, .answer = .lost },
     };
-    for (cases) |case| {
-        const answer = readAnswer(case.event, case.due);
-        try std.testing.expectEqual(case.step, answer.step);
-        try std.testing.expectEqual(case.in_transaction, answer.in_transaction);
-    }
+    for (cases) |case| try std.testing.expectEqual(case.answer, readAnswer(case.event, case.due));
 }
 
 pub const Connection = struct {
@@ -101,8 +87,7 @@ pub const Connection = struct {
     stream_left: ?usize,
     batch_limit: usize,
     settings: []const u8,
-    // MySQL: a pool keeps one server connection for an open transaction, so the next message may skip the settings.
-    in_transaction: bool,
+    settings_applied: bool,
     head: usize,
     settings_due: bool,
     context: ?tls.Context,
@@ -140,7 +125,7 @@ pub const Connection = struct {
         self.batch_limit = batch_bytes;
         self.settings = "";
         self.settings_due = false;
-        self.in_transaction = false;
+        self.settings_applied = false;
         self.head = prefix_len;
         self.session = null;
         self.tls_active = false;
@@ -199,11 +184,12 @@ pub const Connection = struct {
                 },
                 .start_tls => |n| try self.startTls(n),
                 else => {
-                    const answer = readAnswer(event, self.settings_due);
-                    self.in_transaction = answer.in_transaction orelse self.in_transaction;
-                    switch (answer.step) {
+                    switch (readAnswer(event, self.settings_due)) {
                         .deliver => return event,
-                        .settings_done => self.settings_due = false,
+                        .settings_done => {
+                            self.settings_due = false;
+                            self.settings_applied = true;
+                        },
                         .lost => return error.ConnectionLost,
                     }
                 },
@@ -218,10 +204,11 @@ pub const Connection = struct {
     pub fn useSettings(self: *Connection, settings: []const u8) void {
         std.debug.assert(self.writer.end == 0 and settings.len < self.batch_limit);
         self.settings = settings;
+        self.settings_applied = false;
     }
 
     fn messageSettings(self: *const Connection) []const u8 {
-        return if (self.in_transaction) "" else self.settings;
+        return if (self.settings_applied) "" else self.settings;
     }
 
     fn headLen(self: *const Connection) usize {
@@ -927,7 +914,7 @@ fn statusOk(sequence: u8, status: u8) [11]u8 {
     return .{ 7, 0, 0, sequence, 0, 0, 0, status, 0, 0, 0 };
 }
 
-test "a message inside a transaction the server reported open skips the settings, and one after an error sends them" {
+test "only the first message after the settings are set carries them, even after an error" {
     const settings = "SET @s=1;";
     const in_trans = 0x01;
     const more = 0x08;
@@ -937,9 +924,9 @@ test "a message inside a transaction the server reported open skips the settings
         .{ .text = "START TRANSACTION", .sent = settings ++ "START TRANSACTION", .replies = &(statusOk(1, more) ++ statusOk(2, in_trans)) },
         .{ .text = "DO 1", .sent = "DO 1", .replies = &statusOk(1, in_trans) },
         .{ .text = "COMMIT", .sent = "COMMIT", .replies = &statusOk(1, 0) },
-        .{ .text = "START TRANSACTION", .sent = settings ++ "START TRANSACTION", .replies = &(statusOk(1, more) ++ statusOk(2, in_trans)) },
         .{ .text = "DO 2", .sent = "DO 2", .replies = &err_packet },
-        .{ .text = "ROLLBACK", .sent = settings ++ "ROLLBACK", .replies = &(statusOk(1, more) ++ statusOk(2, 0)) },
+        .{ .text = "DO 3", .sent = "DO 3", .replies = &statusOk(1, 0) },
+        .{ .text = "DO 4", .sent = settings ++ "DO 4", .replies = &(statusOk(1, more) ++ statusOk(2, 0)) },
     };
     var steps: [cached_login.len + 2 * messages.len + 1]Peer.Step = undefined;
     var packets: [messages.len][64]u8 = undefined;
@@ -968,7 +955,8 @@ test "a message inside a transaction the server reported open skips the settings
         openCached(connection, path, 10_000) catch |err| break :drive err;
         defer connection.close();
         connection.useSettings(settings);
-        for (messages) |message| {
+        for (messages, 0..) |message, i| {
+            if (i == messages.len - 1) connection.useSettings(settings);
             connection.batch().writeAll(message.text) catch |err| break :drive err;
             connection.sendBatch() catch |err| break :drive err;
             transcript.untilReady(connection) catch |err| break :drive err;
