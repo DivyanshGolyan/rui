@@ -433,7 +433,7 @@ test "an admission weighs uncovered bytes in its write, and admits the compactio
     }.run);
 }
 
-test "compaction pressure anchors only usage of the selected replay recipe across model visits" {
+test "compaction pressure counts only the latest usage, and only when the request shares its binding, across model visits" {
     try store_testing.forEachEngine(struct {
         const Base = enum { none, compatible, incompatible };
         const usage = "{\"input_tokens\":1,\"output_tokens\":0}";
@@ -464,8 +464,10 @@ test "compaction pressure anchors only usage of the selected replay recipe acros
             const base = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(base));
             try settleCompactionForTesting(storage, tmp, base, &.{.compaction});
+            try expectStoredContext(storage, session);
             const successor = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try answer(storage, tmp, successor, saved_usage);
+            try expectStoredContext(storage, session);
         }
 
         fn run(store_case: *store_testing.Case) !void {
@@ -500,7 +502,8 @@ test "compaction pressure anchors only usage of the selected replay recipe acros
                         }
                         try model(&storage, session.slice(), "requested-a", "model-a", "1000");
                         try submitTestMessage(&storage, &tmp, "next", "next", session.slice(), "next");
-                        const compacts = base != .compatible and !(base == .none and returning and saved_usage);
+                        try expectStoredContext(&storage, session.slice());
+                        const compacts = base != .compatible;
                         const estimate = (try testingContextEstimate(&storage, &tmp, session.slice())).?;
                         try std.testing.expectEqual(compacts, estimate >= 1000);
                         const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1159,6 +1162,14 @@ test "built-in instructions contribute to unanchored pressure but not eligible u
             }
         }
     }.run);
+}
+
+fn expectStoredContext(storage: *Store, session: []const u8) !void {
+    const entry = try store_core.enter(storage, .none);
+    defer entry.release();
+    var access: @import("../access.zig").Access(.read, error{}) = .open(&entry);
+    defer access.deinit();
+    try @import("../domain/model_admission.zig").expectStoredContextForTesting(&access, session);
 }
 
 fn compoundPressureForTesting(storage: *Store, session: []const u8) !@import("../../turn_policy.zig").CompactionFacts {
