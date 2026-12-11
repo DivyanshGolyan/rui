@@ -3108,18 +3108,20 @@ pub fn projectMessage(row: anytype, excluding_stop: ?[]const u8) !MessageProject
     return projection;
 }
 
-test "cancelled Actions answer the newest operation's calls by kind and every older one as background" {
+test "cancelled Actions answer the newest operation's calls by kind and every older one as background, and place its tool group at its last foreground call" {
     const Row = struct { operation: u64, background: bool };
-    const Case = struct { rows: []const Row, newest: u64, foreground: u8, background: u8, older: u8 };
+    const Case = struct { rows: []const Row, newest: u64, foreground: u8, background: u8, older: u8, last_foreground: u8 };
     const cases = [_]Case{
-        .{ .rows = &.{}, .newest = 0, .foreground = 0, .background = 0, .older = 0 },
-        .{ .rows = &.{ .{ .operation = 40, .background = false }, .{ .operation = 40, .background = true } }, .newest = 40, .foreground = 1, .background = 1, .older = 0 },
-        .{ .rows = &.{ .{ .operation = 39, .background = false }, .{ .operation = 41, .background = false }, .{ .operation = 40, .background = true }, .{ .operation = 41, .background = true } }, .newest = 41, .foreground = 1, .background = 1, .older = 2 },
-        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 39, .background = false } }, .newest = 41, .foreground = 1, .background = 0, .older = 1 },
+        .{ .rows = &.{}, .newest = 0, .foreground = 0, .background = 0, .older = 0, .last_foreground = 0 },
+        .{ .rows = &.{ .{ .operation = 40, .background = false }, .{ .operation = 40, .background = true } }, .newest = 40, .foreground = 1, .background = 1, .older = 0, .last_foreground = 0 },
+        .{ .rows = &.{ .{ .operation = 39, .background = false }, .{ .operation = 41, .background = false }, .{ .operation = 40, .background = true }, .{ .operation = 41, .background = true } }, .newest = 41, .foreground = 1, .background = 1, .older = 2, .last_foreground = 1 },
+        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 39, .background = false } }, .newest = 41, .foreground = 1, .background = 0, .older = 1, .last_foreground = 0 },
+        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 41, .background = true }, .{ .operation = 41, .background = false } }, .newest = 41, .foreground = 2, .background = 1, .older = 0, .last_foreground = 2 },
     };
     for (cases) |case| {
         var answered: CancelChunk.Answered = .{};
-        for (case.rows) |row| answered.add(row.operation, row.background);
+        for (case.rows, 0..) |row, offset| answered.add(row.operation, row.background, @intCast(offset));
+        try std.testing.expectEqual(case.last_foreground, answered.last_foreground);
         const events = answered.events();
         try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = false, .count = case.foreground } }, events[0]);
         try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = true, .count = case.background } }, events[1]);
