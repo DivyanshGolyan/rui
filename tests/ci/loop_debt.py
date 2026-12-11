@@ -7,28 +7,35 @@ from caller_errors import git
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = "src"
-MARK = ".loop_debt = true"
 RULE = "src/store/rsql.zig"
-MESSAGE = ("statements marked .loop_debt = true grow from {trusted} on trusted main to {current}; "
+MARKS = {
+    "loop_debt": {".loop_debt = true": 1},
+    "plan_debt": {".plan_debt = .mysql": 1, ".plan_debt = .sqlite": 1, ".plan_debt = .both": 2},
+}
+MESSAGE = ("per-call loop debt (.loop_debt and .plan_debt marks) grows from {trusted} on trusted main to {current}; "
            "a statement the per-call loop runs reads or writes one table by key or by one index range")
 
 
-def marks(text):
-    return sum(MARK in line for line in text.splitlines())
+def marks(text, fields=tuple(MARKS)):
+    weights = [(mark, weight) for field in fields for mark, weight in MARKS[field].items()]
+    return sum(weight for line in text.splitlines() for mark, weight in weights if mark in line)
 
 
-def current_marks(root=ROOT):
-    return sum(marks(path.read_text()) for path in (root / SOURCES).rglob("*.zig"))
+def current_marks(fields, root=ROOT):
+    return sum(marks(path.read_text(), fields) for path in (root / SOURCES).rglob("*.zig"))
 
 
-def trusted_marks(root, base):
+def trusted_marks(root, base, fields):
+    patterns = [arg for field in fields for mark in MARKS[field] for arg in ("-e", mark)]
+    if not patterns:
+        return 0
     try:
-        found = git(root, "grep", "-c", "-F", MARK, base, "--", SOURCES)
+        found = git(root, "grep", "-h", "-F", *patterns, base, "--", SOURCES)
     except subprocess.CalledProcessError as failure:
         if failure.returncode == 1:
             return 0
         raise
-    return sum(int(line.rsplit(":", 1)[1]) for line in found.splitlines())
+    return marks(found, fields)
 
 
 def growth(trusted, current):
@@ -37,9 +44,9 @@ def growth(trusted, current):
 
 def debt_growth(root=ROOT):
     base = git(root, "merge-base", "HEAD", "origin/main")
-    if "loop_debt" not in git(root, "show", f"{base}:{RULE}"):
-        return []
-    return growth(trusted_marks(root, base), current_marks(root))
+    rule = git(root, "show", f"{base}:{RULE}")
+    fields = tuple(field for field in MARKS if field in rule)
+    return growth(trusted_marks(root, base, fields), current_marks(fields, root))
 
 
 def main():

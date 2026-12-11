@@ -317,8 +317,23 @@ pub const ReadSpec = struct {
     cardinality: Cardinality,
     compound: bool = false,
     loop_debt: bool = false,
+    plan_debt: PlanDebt = .none,
 };
-pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect, loop_debt: bool = false };
+pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect, loop_debt: bool = false, plan_debt: PlanDebt = .none };
+
+pub const PlanDebt = enum {
+    none,
+    mysql,
+    sqlite,
+    both,
+
+    pub fn owes(debt: PlanDebt, engine: @import("../store_target.zig").Kind) bool {
+        return debt == .both or switch (engine) {
+            .sqlite => debt == .sqlite,
+            .mysql => debt == .mysql,
+        };
+    }
+};
 
 pub fn Read(comptime spec: ReadSpec) type {
     return ReadFrom(statement_table, spec);
@@ -353,9 +368,11 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
         pub const single_row = facts.single_row;
         pub const simple = facts.simple;
         pub const loop_debt = spec.loop_debt;
+        pub const plan_debt = spec.plan_debt;
         pub const text = spec.sql;
     };
     comptime if (facts.simple and spec.loop_debt) @compileError(simple_debt_message ++ spec.sql);
+    comptime if (!facts.simple and spec.plan_debt != .none) @compileError(plan_debt_message ++ spec.sql);
     if (collecting()) collect(.read, spec.sql, signature(.read, spec.Args, spec.Row, spec.compound), Made.sql, Made.mysql, facts);
     return Made;
 }
@@ -368,6 +385,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
     comptime if (shapeExpectError(facts.shape, spec.expect)) |message| @compileError(message ++ ": " ++ spec.sql);
     comptime if (shapeDeleteError(facts.shape, @import("builtin").is_test)) |message| @compileError(message ++ ": " ++ spec.sql);
     comptime if (facts.simple and spec.loop_debt) @compileError(simple_debt_message ++ spec.sql);
+    comptime if (!facts.simple and spec.plan_debt != .none) @compileError(plan_debt_message ++ spec.sql);
     const Made = struct {
         pub const kind: StatementKind = .write;
         pub const made_from = spec;
@@ -381,6 +399,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const sqlite_uses_now = marksNow(written_sqlite);
         pub const simple = facts.simple;
         pub const loop_debt = spec.loop_debt;
+        pub const plan_debt = spec.plan_debt;
         pub const text = spec.sql;
         pub const session_fields: []const []const u8 = sessionFields(Args);
         pub const target: []const u8 = targetOf(spec.sql);
@@ -390,6 +409,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
 }
 
 const simple_debt_message = "rsql: a simple statement owes the per-call loop nothing; drop .loop_debt: ";
+const plan_debt_message = "rsql: .plan_debt names a simple statement's plan; a statement that is not simple owes its shape first, as .loop_debt: ";
 
 pub fn loopError(comptime S: type) ?[]const u8 {
     comptime {
@@ -2892,6 +2912,7 @@ pub const PageSpec = struct {
     Row: type,
     take: u16,
     loop_debt: bool = false,
+    plan_debt: PlanDebt = .none,
 };
 
 pub const Walk = struct {
@@ -2921,6 +2942,7 @@ pub fn Page(comptime spec: PageSpec) type {
         .cardinality = .each,
         .compound = spec.arms.len > 1,
         .loop_debt = spec.loop_debt,
+        .plan_debt = spec.plan_debt,
     });
     return struct {
         pub const kind = R.kind;
@@ -2935,6 +2957,7 @@ pub fn Page(comptime spec: PageSpec) type {
         pub const single_row = R.single_row;
         pub const simple = R.simple;
         pub const loop_debt = R.loop_debt;
+        pub const plan_debt = R.plan_debt;
         pub const text = R.text;
 
         pub const page_walk: Walk = walk;

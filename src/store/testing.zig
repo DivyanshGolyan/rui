@@ -852,7 +852,7 @@ fn refuseCommit(_: ?*anyopaque) callconv(.c) c_int {
     return 1;
 }
 
-pub const TableRows = struct { names: []const []const u8, rows: []const []const ?[]const u8 };
+pub const TableRows = @import("loop_plans.zig").TableRows;
 
 pub fn tableRows(storage: *Store, arena: std.mem.Allocator, table: []const u8) !TableRows {
     if (storage.engine == .mysql) return mysql_testing.tableRows(storage, arena, table);

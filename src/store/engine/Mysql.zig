@@ -187,6 +187,10 @@ fn drainClear(source: *wire.Connection) void {
     if (failed) @panic("touch oracle clear failed");
 }
 
+pub fn loopPlanner(self: *const Mysql, now: i64) @import("../loop_plans.zig").Planner {
+    return .{ .mysql = .{ .bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses }, .plan = self.touchOracle().plan } };
+}
+
 pub fn clearTouchOracleForTesting(self: *Mysql) void {
     const oracle = self.touchOracle();
     oracle.lock();

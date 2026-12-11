@@ -727,6 +727,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.failure = err;
                 return false;
             } else 0;
+            if (comptime @import("builtin").is_test and path == .loop) @import("loop_plans.zig").check(S, switch (a.store.engine) {
+                .sqlite => .sqlite,
+                .mysql => |*mysql| mysql.loopPlanner(now),
+            }, args);
             const fits = a.store.engine.fits(S, args, now) catch |err| {
                 a.failure = err;
                 return false;

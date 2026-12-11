@@ -463,7 +463,7 @@ test "a round's failed step is named by the statement that failed" {
     inline for (.{ .{ Pair.first, error.FirstFailed }, .{ Pair.second, error.SecondFailed } }) |case| {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
-        var a: reads_domain.ReadAccess = .open(&entry);
+        var a: reads_domain.EdgeReadAccess = .open(&entry);
         defer a.deinit();
         var first: Pair.first.Result = undefined;
         var second: Pair.second.Result = undefined;
