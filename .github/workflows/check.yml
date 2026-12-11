@@ -578,6 +578,30 @@ jobs:
       - name: Bind allowance checks to the candidate's verified main parent
         if: ${{ github.event_name == 'pull_request' }}
         run: git update-ref refs/remotes/origin/main HEAD^1
+      - name: Bind the exact stacked PR base for schema checks
+        if: ${{ github.event_name == 'pull_request' && github.base_ref != 'main' }}
+        env:
+          STACK_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base_ref="refs/remotes/origin/$GITHUB_BASE_REF"
+          git check-ref-format "$base_ref"
+          [[ "$STACK_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          pr_head=$(git rev-parse --verify HEAD^2)
+          for depth in 32 128 512; do
+            if git merge-base --is-ancestor "$STACK_BASE_SHA" "$pr_head" 2>/dev/null; then break; fi
+            if [ "$(git rev-parse --is-shallow-repository)" = false ]; then break; fi
+            git fetch --no-tags --filter=blob:none --deepen="$depth" origin "$pr_head"
+          done
+          if ! git merge-base --is-ancestor "$STACK_BASE_SHA" "$pr_head" 2>/dev/null &&
+             [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --no-tags --filter=blob:none --unshallow origin "$pr_head"
+          fi
+          if ! git merge-base --is-ancestor "$STACK_BASE_SHA" "$pr_head"; then
+            echo "Stacked base $STACK_BASE_SHA is not an ancestor of candidate PR head $pr_head" >&2
+            exit 1
+          fi
+          git update-ref --no-deref "$base_ref" "$STACK_BASE_SHA"
       - uses: ./.github/actions/setup
         id: setup
         with:

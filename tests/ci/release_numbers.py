@@ -38,7 +38,7 @@ def main_base(root):
 def stack_bases(root):
     base_ref = os.environ.get("GITHUB_BASE_REF")
     if base_ref and base_ref != "main":
-        return git(root, "merge-base", "--all", "HEAD", f"origin/{base_ref}").split()
+        return git(root, "merge-base", "--all", "HEAD", f"refs/remotes/origin/{base_ref}").split()
     main = main_base(root)
     return [] if main is None else [main]
 
