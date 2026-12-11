@@ -773,8 +773,7 @@ const historical_settings = rsql.Read(.{
     .sql = "SELECT r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
         tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
         operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
-        "(SELECT first.reasoning_effort FROM model_call first JOIN session_revision first_revision ON first_revision.session_ref=first.session_ref AND first_revision.revision=first.settings_revision " ++
-        "WHERE first.session_ref=o.session_ref AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_revision"), replay_wire.revisionSide("r")) ++ " ORDER BY first.admission_position LIMIT 1) AS starting_effort," ++ skills_domain.sourcesConsistentSql("o.session_ref", "catalog_entry.session_position<o.admission_position") ++ " AS catalogs_consistent," ++
+        "o.starting_effort," ++ skills_domain.sourcesConsistentSql("o.session_ref", "catalog_entry.session_position<o.admission_position") ++ " AS catalogs_consistent," ++
         content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
         content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
         content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++ " " ++
