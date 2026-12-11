@@ -627,7 +627,7 @@ const settle_facts = rsql.Read(.{
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         compaction_writer.hostWroteSql("o") ++ " AS host_wrote " ++
         "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
-        "JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
+        "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct {
         turn_id: i64 = undefined,
