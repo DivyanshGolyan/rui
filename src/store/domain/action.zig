@@ -479,6 +479,21 @@ const owed_stop = rsql.Read(.{
     .cardinality = .optional,
 });
 
+const owed_stop_on = rsql.Read(.{
+    .sql = "SELECT inbox_id FROM session_inbox @index(session_inbox_open) WHERE applied_at=0 AND kind='stop' AND target_ref=?1 LIMIT 1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { inbox_id: rsql.Positive },
+    .cardinality = .optional,
+});
+
+pub const OwedStopOn = owed_stop_on.Result;
+
+pub fn queueOwedStopOn(a: anytype, links: *const link_probe.State, session: []const u8, found: *OwedStopOn) void {
+    found.* = null;
+    if (links.stopsQuiet()) return;
+    a.read(owed_stop_on, .{ .session = session }, found);
+}
+
 pub fn owedStopKey(buffer: []u8, child: []const u8, cause: []const u8, position: u64) ![]const u8 {
     return std.fmt.bufPrint(buffer, "rui.core/stop/{s}/{s}/{d}", .{ child, cause, position });
 }

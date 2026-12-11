@@ -1424,6 +1424,7 @@ pub const AdmitModel = struct {
     input: Input,
     found: runnable_selection.Result = undefined,
     plain: PickedReads = .{},
+    owed_stop: action_domain.OwedStopOn = null,
     facts_found: store_access.Found = undefined,
     after_prepared: waiting_after_prepared.Result = undefined,
     admitting: Admitting = undefined,
@@ -1458,6 +1459,7 @@ pub const AdmitModel = struct {
             const facts = &t.input.scratch.read.facts;
             if (t.input.picked) |session| {
                 t.plain.queueReads(r, session);
+                action_domain.queueOwedStopOn(r, t.input.entry.store.links(), session, &t.owed_stop);
                 r.readInto(picked_context, .{ .session = session }, facts, &t.facts_found);
             } else queueSelection(r, t.input.kind, &t.found, facts, &t.facts_found);
             const prepared = t.input.preparation;
@@ -1467,7 +1469,7 @@ pub const AdmitModel = struct {
         switch (at) {
             .select => {
                 const store = t.input.entry.store;
-                if (t.input.picked != null) t.found = try pickedSelection(&t.plain, t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
+                if (t.input.picked != null) t.found = if (t.owed_stop != null) null else try pickedSelection(&t.plain, t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
                 return t.decide(r);
             },
             .floor_facts, .floor_page => {

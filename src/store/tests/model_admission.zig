@@ -46,6 +46,7 @@ const renderTestingEntry = shared_fixtures.renderTestingEntry;
 const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const settleCallsForTestingWithFaults = shared_fixtures.settleCallsForTestingWithFaults;
 const settleTwoActionsForTesting = shared_fixtures.settleTwoActionsForTesting;
+const expectActivityOutcome = shared_fixtures.expectActivityOutcome;
 const testingBytesContent = shared_fixtures.testingBytesContent;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 
@@ -685,6 +686,41 @@ test "the dispatch work read answers as each admission owner does, in every stat
             try applyOwedStops(&storage);
             try std.testing.expect((try storage.nextOwedStop()) == null);
             try WorkParity.core(&storage);
+        }
+    }.run);
+}
+
+test "a stop owed after the pass drained stops keeps the trusted ready set from admitting the stopped child" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "owed-parent");
+            var spawn: wire_request.ConfigureCommand = .{};
+            try spawn.key.set("owed-child");
+            spawn.configuration = try shared_fixtures.testingAgentSpec(&.{}, "ask");
+            spawn.configuration.parent.state = .value;
+            try spawn.configuration.parent.value.set(parent.slice());
+            spawn.configuration.model.state = .value;
+            try spawn.configuration.model.value.set("model-a");
+            const spawned = try storage.configure(&spawn, .{});
+            try std.testing.expect(spawned == .accepted);
+            const child = spawned.accepted.session;
+            try submitTestMessage(&storage, &tmp, "owed-parent-task", "owed-parent-task", parent.slice(), "lead");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            try settleCompactionForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, &.{.compaction});
+            const successor = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try submitTestMessage(&storage, &tmp, "owed-child-task", "owed-child-task", child.slice(), "work");
+            try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).message);
+            try storage.settleModelAttemptFailure(successor, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            try std.testing.expect(storage.identities().ready.trusted());
+            try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
+            try applyOwedStops(&storage);
+            try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
         }
     }.run);
 }
