@@ -134,6 +134,14 @@ fn configuredConnection(self: *const Self, name: connection.Name) ?*const connec
     return null;
 }
 
+pub const ConnectionStatus = enum { served, configured_unavailable, unknown };
+
+pub fn connectionStatus(self: *const Self, name: connection.Name) ConnectionStatus {
+    if (self.providers.get(name) != null) return .served;
+    if (self.configuredConnection(name) != null) return .configured_unavailable;
+    return .unknown;
+}
+
 pub const Query = union(enum) { connection: connection.Name, model: []const u8 };
 
 pub const Availability = struct {
@@ -191,7 +199,7 @@ pub fn writeDiscovery(self: *Self, out: *std.Io.Writer, facts: []const @import("
     switch (query) {
         .connection => |name| {
             const entry = if (self.refreshes.find(name) != null) self.entryLocked(name) else null;
-            if (entry != null or self.configuredConnection(name) != null) {
+            if (self.connectionStatus(name) != .unknown) {
                 try writeAvailability(out, self.availabilityLocked(name, entry));
                 try out.writeAll(",\"models\":[");
                 if (entry) |value| try model_list.writeModels(out, facts, value, refusals);
@@ -414,6 +422,9 @@ test "discovery reports model availability per active connection and names inact
     try served.table.set(beta, config);
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{.{ .value = .{ .name = inactive, .label = "", .base_url = "https://offline.example/v1", .credential = .none, .headers = &.{}, .refusals = &.{}, .formats = &.{}, .assign = &.{}, .models = .{ .list = .catalog, .allow = null } }, .document = .empty }});
     defer lists.deinit();
+    try std.testing.expectEqual(ConnectionStatus.served, lists.connectionStatus(alpha));
+    try std.testing.expectEqual(ConnectionStatus.configured_unavailable, lists.connectionStatus(inactive));
+    try std.testing.expectEqual(ConnectionStatus.unknown, lists.connectionStatus(connection.Name.parse("openai").?));
     lists.publishGeneration(alpha, null, "{\"data\":[{\"id\":\"gpt-6.2-sol\"}]}");
     lists.publishGeneration(beta, null, "{\"data\":[{\"id\":\"gpt-6.2-astra\"}]}");
     _ = lists.request(alpha);

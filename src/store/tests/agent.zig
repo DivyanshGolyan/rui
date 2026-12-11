@@ -256,12 +256,18 @@ test "a start_agent child works in its caller's Workspace with its provider" {
 test "start_agent binds the first request to the selected connection or refuses before creation" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
+            const routes = @import("../../provider_route.zig");
+            var served: routes.Served = .{};
+            try served.put(routes.builtIn(.codex, .endpoint));
+            var custom = routes.builtIn(.openai, .endpoint);
+            custom.name = @import("../../connection.zig").Name.parse("team").?;
+            try served.put(custom);
             for ([_]bool{ true, false }) |attached| {
-                for ([_]?[]const u8{ null, "openai", "unknown" }) |requested| {
+                for ([_]?[]const u8{ null, "team", "openai", "unknown" }) |requested| {
                     var tmp = std.testing.tmpDir(.{});
                     defer tmp.cleanup();
                     var storage: Store = undefined;
-                    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
                     defer storage.close() catch unreachable;
                     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                     var create = try completeConfiguration("routing-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
@@ -285,7 +291,7 @@ test "start_agent binds the first request to the selected connection or refuses 
                     }
                     const result = try storage.startAgent(action.binding, parent.slice(), "reply", attached, &spec, null, .{});
                     const expected = requested orelse "codex";
-                    if (std.mem.eql(u8, expected, "unknown")) {
+                    if (std.mem.eql(u8, expected, "openai") or std.mem.eql(u8, expected, "unknown")) {
                         try std.testing.expectEqual(command_domain.AgentStart.failed, result);
                         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
                         continue;
