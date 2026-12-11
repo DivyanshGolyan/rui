@@ -642,10 +642,18 @@ pub const Store = struct {
         return self.queue().run(closeGroupHeld, .{self});
     }
 
+    pub fn closePass(self: *Store) error{StoreFenced}!void {
+        return self.queue().run(closePassHeld, .{self});
+    }
+
+    fn closePassHeld(self: *Store) error{StoreFenced}!void {
+        try closeGroupHeld(self);
+        if (!self.redoPending()) self.loss().redo_alone = false;
+    }
+
     fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
         std.debug.assert(self.queue().owned());
         self.rewindLost();
-        if (!self.redoPending()) self.loss().redo_alone = false;
         if (!write_batch.outlived(self.batch)) return;
         if (finishBatch(self, false)) return;
         self.rewindLost();
