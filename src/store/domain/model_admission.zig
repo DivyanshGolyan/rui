@@ -1402,6 +1402,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         }, opening.instructions);
     }
     const position = try positions.take(1);
+    positions.opened_call = operation_id;
     const values = &opening.operation;
     switch (values.effort) {
         .derive => |binding| {

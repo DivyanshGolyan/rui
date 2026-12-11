@@ -25,6 +25,7 @@ pub const Positions = struct {
     claim: session_state.Claim = .unread,
     encoded: session_state.detail.Bytes = undefined,
     effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
+    opened_call: u64 = 0,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };

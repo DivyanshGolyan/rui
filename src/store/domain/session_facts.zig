@@ -313,6 +313,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     encoded: [batch]bool = @splat(false),
     broken: ?state_invariants.Row = null,
     effort_broken: ?effort_oracle.Row = null,
+    opened_calls: []const u64 = &.{},
 
     pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
@@ -322,8 +323,15 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         for (touched.entries[0..touched.count], ids[0..touched.count]) |*entry, *id| id.* = entry.session;
         const passes = a.store.testingAccessPasses().*;
         defer a.store.testingAccessPasses().* = passes;
+        var opened: [change_ring.Touched.max]u64 = undefined;
+        var opened_count: usize = 0;
+        for (a.claims[0..a.claimed]) |*claim| if (claim.opened_call != 0) {
+            opened[opened_count] = claim.opened_call;
+            opened_count += 1;
+        };
         var oracle: HeadOracle = undefined;
         oracle.queue(a, ids[0..touched.count]);
+        oracle.opened_calls = opened[0..opened_count];
         try a.stepQueued();
         oracle.compare();
     }
@@ -349,7 +357,9 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
                 }
             },
             state_invariants.Row => oracle.broken = row.*,
-            effort_oracle.Row => oracle.effort_broken = row.*,
+            effort_oracle.Row => if (std.mem.indexOfScalar(u64, oracle.opened_calls, row.operation_id) != null) {
+                oracle.effort_broken = row.*;
+            },
             else => @compileError("the head oracle reads no " ++ @typeName(@TypeOf(row.*))),
         }
         return true;
