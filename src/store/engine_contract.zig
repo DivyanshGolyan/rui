@@ -2380,12 +2380,9 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         try meter.stop(.readProviderTool);
         _ = replies.keep(&tool);
         _ = replies.keep(try view.coverage());
-        var declaration = view.currentDeclaration();
         const declared = ViewRounds.start(storage);
-        try std.testing.expect(!try view.nextDeclaredTool(&declaration, &tool));
-        _ = replies.keep(&declaration);
-        _ = replies.keep(&tool);
-        try std.testing.expectEqual(@as(u16, 1), declared.taken().rounds);
+        try std.testing.expect(view.currentDeclaration() == null);
+        try std.testing.expectEqual(@as(u16, 0), declared.taken().rounds);
         meter.start();
         var entry = (try view.nextEntry(0)).?;
         try meter.stop(.readHistoricalEntry);
