@@ -5,6 +5,8 @@ const std = @import("std");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const tool_defs = @import("../../tools.zig");
+const rsql = @import("../rsql.zig");
+const tool_set_domain = @import("../domain/tool_set.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const historical_domain = @import("../domain/historical.zig");
@@ -100,6 +102,8 @@ test "a tool set at its bound saves and opens again" {
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &host_tool_set);
     defer storage.close() catch unreachable;
     try std.testing.expectEqual(@as(u64, tool_defs.max_host_tool_records), try store_testing.queryU64(&storage, "SELECT max(member_count) FROM tool_set", .{}));
+    const bound_detail = comptime std.fmt.comptimePrint("SELECT count(*) FROM tool_set t WHERE t.member_count={d} AND json(t.detail)=json({s})", .{ tool_defs.max_host_tool_records, rsql.render(.sqlite, tool_set_domain.detailSql("t.tool_set_id")) });
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, bound_detail, .{}));
 }
 
 fn expectHostToolSet(expected: *const tool_defs.HostToolSet, saved: *const store_core.SavedHostToolSet) !void {
