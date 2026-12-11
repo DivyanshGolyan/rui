@@ -82,6 +82,7 @@ pub fn Core(comptime Loan: type) type {
             pub fn pendingNote(self: Facts) bool {
                 const key = self.message_key orelse return false;
                 const message = self.queue.message orelse return false;
+                if (message.phase == .terminal) return false;
                 const watched = message.watched orelse return false;
                 return std.mem.eql(u8, &message.key, &key) and watched.state == .queued;
             }
@@ -379,6 +380,35 @@ test "a send's facts follow its intent, progress and settled message" {
     try std.testing.expectEqualStrings("store", core.facts(false).queue.openingProbe().?.store.slice());
     core.destination = .{ .created = @splat('c') };
     try std.testing.expectEqual(@as(usize, 6), core.facts(false).reference.len);
+}
+
+test "the edge owes the pending note only while the feed has not attached the message" {
+    const key: [36]u8 = @splat('K');
+    const queued: queue_lifecycle.WatchedAdmission = .{ .key = key, .admission = 7, .position = 20, .state = .queued, .end = 40 };
+    const Case = struct { key: [36]u8 = key, phase: queue_lifecycle.Phase, watched: ?queue_lifecycle.WatchedAdmission, want: bool };
+    const cases = [_]Case{
+        .{ .phase = .local, .watched = queued, .want = true },
+        .{ .phase = .represented, .watched = queued, .want = true },
+        .{ .phase = .terminal, .watched = queued, .want = false },
+        .{ .phase = .local, .watched = null, .want = false },
+        .{ .phase = .local, .watched = .{ .key = key, .admission = 7, .position = 20, .state = .applied, .end = 41 }, .want = false },
+        .{ .key = @splat('X'), .phase = .local, .watched = queued, .want = false },
+    };
+    for (cases) |case| {
+        var core: Core(u64) = .{ .destination = .prospective, .intent = .{ .message = 1 }, .key = key };
+        core.queue.message = .{ .key = case.key, .before_newest = null, .phase = case.phase, .watched = case.watched };
+        try std.testing.expectEqual(case.want, core.facts(false).pendingNote());
+    }
+}
+
+test "a send's row attaching ends the edge note even when the watched admission still says queued" {
+    var core: Core(u64) = .{ .destination = .{ .existing = "k7m2qx" } };
+    _ = try core.step(.{ .begin = .{ .intent = .{ .message = 4 }, .before = null } }, false);
+    _ = try core.step(.{ .reserved = @splat('R') }, false);
+    _ = try core.step(.{ .observe = .{ .admission = .{ .key = @splat('R'), .admission = 7, .position = 20, .state = .queued, .end = 40 } } }, false);
+    try std.testing.expect(core.facts(false).pendingNote());
+    _ = try core.step(.{ .observe = .{ .applied = @splat('R') } }, false);
+    try std.testing.expect(!core.facts(false).pendingNote());
 }
 
 test "a send's steps arm retries by key, discard only what may go, and hand back the draft loan" {
