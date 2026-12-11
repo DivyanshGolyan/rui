@@ -1909,9 +1909,9 @@ pub const StopSession = struct {
                     args.session = t.target.?.session;
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
-                    if (chunk.answered.counts[0] > 0) r.write(tool_fulfillment.group_entry, .{ .session = args.session, .operation = chunk.answered.newest, .position = args.first_position + chunk.answered.last_foreground });
                     const positions = try r.positions(t.target.?.session);
                     for (chunk.answered.events()) |answered| positions.event(answered);
+                    if (chunk.answered.counts[0] > 0) tool_fulfillment.placeGroup(r, positions, chunk.answered.newest, args.first_position + chunk.answered.last_foreground);
                 },
                 else => unreachable,
             }
@@ -2557,8 +2557,8 @@ pub const DecidePermission = struct {
                     const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
                     const position = try positions.take(1);
                     r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
-                    if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = head, .operation = found.parent_operation_id.get(), .position = position });
                     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = false } });
+                    if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
                     try t.final_input.admit(r, &found.session, command.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                     try turn_domain.queueContinuation(r, found.turn_id.get(), head);
                 },

@@ -36,6 +36,20 @@ pub const group_entry = rsql.Write(.{
     .expect = .{ .at_most = 1 },
 });
 
+const closed_group_entry = rsql.Write(.{
+    .sql = "INSERT INTO conversation_entry(session_ref,session_position,entry_kind,turn_id,source_operation_id,recorded_at) VALUES(@session(?1),?2,7,?3,?4,@now)",
+    .Args = struct { session: rsql.SessionHead, position: u64, turn_id: u64, operation: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub fn placeGroup(r: anytype, positions: anytype, operation: u64, position: u64) void {
+    const group = positions.claim.group(operation) orelse return r.write(group_entry, .{ .session = positions.head, .operation = operation, .position = position });
+    switch (group) {
+        .open => {},
+        .closed => |turn_id| r.write(closed_group_entry, .{ .session = positions.head, .position = position, .turn_id = turn_id, .operation = operation }),
+    }
+}
+
 test "tool-fulfillment rules render the text the fulfillment statements were built from" {
     try std.testing.expectEqualStrings("coalesce(c.acceptance_position,a.background_position,a.acceptance_position)", comptime rules.render(position("c", "a")));
     try std.testing.expectEqualStrings("coalesce(c.rejection_content_id,a.background_content_id,a.resolution_content_id)", comptime rules.render(content("c", "a")));
