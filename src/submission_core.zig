@@ -51,7 +51,7 @@ pub fn Core(comptime Loan: type) type {
         retry: ?[36]u8 = null,
         retain_message: bool = false,
         queue: queue_lifecycle.State = .{},
-        settled_message: ?struct { ticket: Loan, key: [36]u8, store: protocol.Bounded(protocol.max_store_bytes) = .{} } = null,
+        accepted_loan: ?Loan = null,
 
         const Self = @This();
 
@@ -65,7 +65,6 @@ pub fn Core(comptime Loan: type) type {
             message_key: ?[36]u8,
             last_key: ?[36]u8,
             admission: ?u64,
-            probe: ?Probe,
             message_settled: bool,
             reference: []const u8,
             recovery: original_state.Recovery,
@@ -103,7 +102,7 @@ pub fn Core(comptime Loan: type) type {
 
         pub fn facts(self: *const Self, running: bool) Facts {
             const intent_loan = if (self.intent) |intent| intent.ticket() else null;
-            const message_key: ?[36]u8 = if (intent_loan != null) self.key else if (self.settled_message) |settled| settled.key else null;
+            const message_key: ?[36]u8 = if (intent_loan != null) self.key else if (self.accepted_loan != null) queue_lifecycle.lastKey(self.queue) else null;
             const retryable = self.intent != null and original_state.retries(self.progress.state);
             return .{
                 .running = running,
@@ -119,11 +118,7 @@ pub fn Core(comptime Loan: type) type {
                     const message = self.queue.message orelse break :admission null;
                     break :admission if (std.mem.eql(u8, &key, &message.key)) message.admission orelse if (message.watched) |watched| watched.admission else null else null;
                 },
-                .probe = probe: {
-                    const settled = self.settled_message orelse break :probe null;
-                    break :probe if (settled.store.len == 0) null else .{ .store = settled.store, .key = settled.key };
-                },
-                .message_settled = self.settled_message != null,
+                .message_settled = self.accepted_loan != null,
                 .reference = self.reference(),
                 .recovery = self.recovery(),
                 .queue = self.queue,
@@ -164,8 +159,8 @@ pub fn Core(comptime Loan: type) type {
                 },
                 .observe => |queue_event| return self.observe(queue_event),
                 .settle => |asked| {
-                    const settled = self.settled_message orelse return .{};
-                    if (!std.mem.eql(u8, &settled.key, &asked.probe.key)) return .{};
+                    const live = self.queue.openingProbe() orelse return .{};
+                    if (!std.mem.eql(u8, &live.key, &asked.probe.key) or !live.store.eql(asked.probe.store.slice())) return .{};
                     var effect: Effect = switch (asked.verdict) {
                         .taken => self.observe(.{ .applied = asked.probe.key }),
                         .stopped => self.observe(.{ .excluded = asked.probe.key }),
@@ -175,9 +170,10 @@ pub fn Core(comptime Loan: type) type {
                     return effect;
                 },
                 .dispose => {
-                    const settled = self.settled_message orelse return .{};
-                    self.settled_message = null;
-                    return .{ .release = settled.ticket };
+                    const loan = self.accepted_loan;
+                    self.accepted_loan = null;
+                    if (self.queue.message) |*message| message.store = .{};
+                    return .{ .release = loan };
                 },
                 .discard => {
                     const intent = self.intent orelse return .{};
@@ -194,7 +190,7 @@ pub fn Core(comptime Loan: type) type {
                 .retire => return self.retire(),
                 .begin => |start| {
                     std.debug.assert(self.intent == null and !running);
-                    std.debug.assert(start.intent.ticket() == null or self.settled_message == null);
+                    std.debug.assert(start.intent.ticket() == null or self.accepted_loan == null);
                     std.debug.assert((start.intent == .first_message) == (self.destination == .prospective));
                     self.intent = start.intent;
                     self.progress.update(.begin);
@@ -259,15 +255,13 @@ pub fn Core(comptime Loan: type) type {
                     else => null,
                 };
                 const denies: ?u64 = if (intent == .message_then_deny) intent.message_then_deny.action else null;
-                if (intent.ticket() != null) self.queue = queue_lifecycle.step(self.queue, .{ .receipt = .{ .key = self.key, .admission = admission } }).state;
-                var effect: Effect = if (self.retain_message and intent.ticket() != null and !queue_lifecycle.accounted(self.queue, self.key)) hold: {
-                    self.settled_message = .{ .ticket = intent.ticket().?, .key = self.key, .store = answered.store };
-                    break :hold self.retire();
-                } else release: {
-                    var released = self.retire();
-                    released.release = intent.ticket();
-                    break :release released;
-                };
+                var effect = self.retire();
+                if (intent.ticket()) |loan| {
+                    self.queue = queue_lifecycle.step(self.queue, .{ .receipt = .{ .key = self.key, .admission = admission, .store = if (self.retain_message) answered.store else .{} } }).state;
+                    if (self.retain_message and !queue_lifecycle.accounted(self.queue, self.key)) {
+                        self.accepted_loan = loan;
+                    } else effect.release = loan;
+                }
                 effect.end = .{ .accepted = .{ .kind = kind, .confirmed = confirmed, .admission = admission, .denies = denies, .created = created } };
                 return effect;
             }
@@ -291,15 +285,9 @@ pub fn Core(comptime Loan: type) type {
         fn observe(self: *Self, event: queue_lifecycle.Event) Effect {
             const next = queue_lifecycle.step(self.queue, event);
             self.queue = next.state;
-            var release: ?Loan = null;
-            if (next.accounted) if (self.settled_message) |settled| {
-                if (self.queue.message) |message| if (std.mem.eql(u8, &message.key, &settled.key)) {
-                    release = settled.ticket;
-                    self.settled_message = null;
-                };
-            };
-            const stopped = next.stopped;
-            return .{ .release = release, .stopped = stopped };
+            const release = if (next.accounted) self.accepted_loan else null;
+            if (next.accounted) self.accepted_loan = null;
+            return .{ .release = release, .stopped = next.stopped };
         }
 
         fn retire(self: *Self) Effect {
@@ -312,7 +300,7 @@ pub fn Core(comptime Loan: type) type {
 
         fn held(self: *const Self) ?Loan {
             const loan = if (self.intent) |intent| intent.ticket() else null;
-            return loan orelse if (self.settled_message) |settled| settled.ticket else null;
+            return loan orelse self.accepted_loan;
         }
     };
 }
@@ -353,7 +341,7 @@ pub const Request = union(enum) {
 };
 
 pub const Verdict = enum { taken, queued, stopped, unverified, elsewhere };
-pub const Probe = struct { store: protocol.Bounded(protocol.max_store_bytes), key: [36]u8 };
+pub const Probe = queue_lifecycle.Probe;
 
 test "an intent names its kind and the draft loan it carries" {
     const Test = Intent(u64);
@@ -371,7 +359,7 @@ test "a send's facts follow its intent, progress and settled message" {
     var core: Core(u64) = .{ .destination = .prospective };
     try std.testing.expectEqualStrings("", core.facts(false).reference);
     var facts = core.facts(false);
-    try std.testing.expect(facts.view == null and !facts.retryable and facts.held == null and facts.message_key == null and facts.probe == null);
+    try std.testing.expect(facts.view == null and !facts.retryable and facts.held == null and facts.message_key == null and facts.queue.openingProbe() == null);
     core.intent = .{ .message = 7 };
     core.key = @splat('K');
     core.progress.state = .unconfirmed;
@@ -381,13 +369,14 @@ test "a send's facts follow its intent, progress and settled message" {
     try std.testing.expect(facts.retryable and facts.unconfirmed);
     try std.testing.expect(!core.facts(true).unconfirmed);
     core.intent = null;
-    core.settled_message = .{ .ticket = 8, .key = @splat('S') };
+    core.accepted_loan = 8;
+    core.queue.message = .{ .key = @splat('S'), .before_newest = null };
     facts = core.facts(false);
     try std.testing.expectEqual(@as(?u64, 8), facts.held);
     try std.testing.expectEqual(@as(?[36]u8, @splat('S')), facts.message_key);
-    try std.testing.expect(facts.message_settled and facts.probe == null and facts.view == null);
-    try core.settled_message.?.store.set("store");
-    try std.testing.expectEqualStrings("store", core.facts(false).probe.?.store.slice());
+    try std.testing.expect(facts.message_settled and facts.queue.openingProbe() == null and facts.view == null);
+    try core.queue.message.?.store.set("store");
+    try std.testing.expectEqualStrings("store", core.facts(false).queue.openingProbe().?.store.slice());
     core.destination = .{ .created = @splat('c') };
     try std.testing.expectEqual(@as(usize, 6), core.facts(false).reference.len);
 }
@@ -411,11 +400,12 @@ test "a send's steps arm retries by key, discard only what may go, and hand back
     try std.testing.expect(discarded.retired and core.intent == null and core.retry == null);
     try std.testing.expectEqual(Core(u64).Effect{}, try core.step(.discard, false));
 
-    core.settled_message = .{ .ticket = 5, .key = @splat('S') };
+    core.accepted_loan = 5;
+    core.queue.message = .{ .key = @splat('S'), .before_newest = null, .store = try .from("store") };
     try std.testing.expect(!(try core.step(.{ .settle = .{ .probe = .{ .store = .{}, .key = @splat('X') }, .verdict = .taken } }, false)).settled);
-    try std.testing.expect((try core.step(.{ .settle = .{ .probe = .{ .store = .{}, .key = @splat('S') }, .verdict = .queued } }, false)).settled);
+    try std.testing.expect((try core.step(.{ .settle = .{ .probe = core.facts(false).queue.openingProbe().?, .verdict = .queued } }, false)).settled);
     try std.testing.expectEqual(@as(?u64, 5), (try core.step(.dispose, false)).release);
-    try std.testing.expect(core.settled_message == null);
+    try std.testing.expect(core.accepted_loan == null);
     try std.testing.expectEqual(@as(?u64, null), (try core.step(.dispose, false)).release);
 }
 
@@ -455,5 +445,56 @@ test "a joined send ends accepted, held, rejected or failed, and hands back the 
         try std.testing.expectEqual(!sealed, ended.end.failed.first_not_sent);
         try std.testing.expectEqual(@as(?u64, if (sealed) null else 8), ended.restore);
         try std.testing.expectEqual(sealed, first.intent != null);
+    }
+}
+
+test "represented sends keep Opening recovery through either receipt order until the first terminal handoff" {
+    const key: [36]u8 = @splat('A');
+    const accepted: Joined = .{ .result = .{ .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 7 } } } }, .session = "k7m2qx", .store = try .from("origin") }, .sealed = true };
+    const queue: queue_lifecycle.Queue = .{ .count = 1, .oldest = 10, .newest = 7, .position = 10, .line_matches = true, .cutoff = 10 };
+    for ([_]bool{ false, true }) |receipt_first| for ([_]Verdict{ .taken, .stopped }) |verdict| for ([_]bool{ false, true }) |row_attached| {
+        var core: Core(u64) = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = true };
+        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 4 }, .before = null } }, false);
+        _ = try core.step(.{ .reserved = key }, false);
+        if (receipt_first) try std.testing.expect((try core.step(.{ .joined = accepted }, false)).release == null);
+        _ = try core.step(.{ .observe = .{ .admission = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 } } }, false);
+        const snapshot = try core.step(.{ .observe = .{ .snapshot = .{ .queue = queue, .preview = try .from("original") } } }, false);
+        try std.testing.expectEqual(@as(?u64, if (receipt_first) 4 else null), snapshot.release);
+        if (!receipt_first) {
+            try std.testing.expect(core.facts(false).queue.openingProbe() == null);
+            try std.testing.expectEqual(@as(?u64, 4), (try core.step(.{ .joined = accepted }, false)).release);
+        }
+        const probe = core.facts(false).queue.openingProbe() orelse return error.MissingOpeningProbe;
+        try std.testing.expectEqualStrings("origin", probe.store.slice());
+        try std.testing.expectEqual(key, probe.key);
+        try std.testing.expect(core.facts(false).held == null);
+        _ = try core.step(.{ .observe = .{ .admission = .{ .key = key, .admission = 7, .position = 10, .state = if (verdict == .taken) .applied else .excluded, .end = 12 } } }, false);
+        _ = try core.step(.{ .observe = .{ .snapshot = .{ .queue = null, .preview = null } } }, false);
+        try std.testing.expect(core.facts(false).queueView(null, true).local);
+        const terminal: queue_lifecycle.Event = if (verdict == .taken) .{ .applied = key } else .{ .excluded = key };
+        if (row_attached) try std.testing.expectEqual(verdict == .stopped, (try core.step(.{ .observe = terminal }, false)).stopped);
+        const recovered = try core.step(.{ .settle = .{ .probe = probe, .verdict = verdict } }, false);
+        try std.testing.expectEqual(!row_attached, recovered.settled);
+        try std.testing.expectEqual(!row_attached and verdict == .stopped, recovered.stopped);
+        try std.testing.expect(recovered.release == null and core.facts(false).queue.openingProbe() == null);
+        try std.testing.expect(!core.facts(false).queueView(null, true).local);
+        try std.testing.expect(!(try core.step(.{ .observe = terminal }, false)).stopped);
+    };
+}
+
+test "an Opening answer cannot settle a different accepted send" {
+    var core: Core(u64) = .{ .destination = .{ .existing = "k7m2qx" }, .retain_message = true };
+    const accepted: Joined = .{ .result = .{ .answer = .{ .replayed = false, .result = .{ .accepted = .{ .message = .{ .admission = 7 } } } }, .session = "k7m2qx", .store = try .from("origin") }, .sealed = true };
+    var previous: ?Probe = null;
+    for ([_]u8{ 'A', 'B' }) |byte| {
+        _ = try core.step(.{ .begin = .{ .intent = .{ .message = 3 }, .before = null } }, false);
+        _ = try core.step(.{ .reserved = @splat(byte) }, false);
+        _ = try core.step(.{ .joined = accepted }, false);
+        const probe = core.facts(false).queue.openingProbe().?;
+        const stale = previous orelse Probe{ .key = probe.key, .store = try .from("elsewhere") };
+        try std.testing.expect(!(try core.step(.{ .settle = .{ .probe = stale, .verdict = .stopped } }, false)).settled);
+        try std.testing.expectEqual(@as(?u64, 3), core.facts(false).held);
+        try std.testing.expectEqual(@as(?u64, 3), (try core.step(.{ .settle = .{ .probe = probe, .verdict = .taken } }, false)).release);
+        previous = probe;
     }
 }

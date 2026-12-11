@@ -1,7 +1,10 @@
 const std = @import("std");
 const queued_line = @import("queued_line.zig");
+const protocol = @import("protocol.zig");
 
 pub const Key = [36]u8;
+const Store = protocol.Bounded(protocol.max_store_bytes);
+pub const Probe = struct { store: Store, key: Key };
 pub const WatchedAdmission = struct { key: Key, admission: u64, position: u64, state: enum { queued, applied, excluded }, end: u64 };
 pub const Queue = struct { count: u64, oldest: u64, newest: u64, position: u64, line_matches: bool, cutoff: u64 = 0 };
 pub fn admissionInSnapshot(admission: WatchedAdmission, cutoff: u64, queue: Queue) bool {
@@ -18,12 +21,21 @@ pub const Message = struct {
     phase: Phase = .local,
     watched: ?WatchedAdmission = null,
     preview: ?queued_line.Line = null,
+    store: Store = .{},
 };
-pub const State = struct { message: ?Message = null };
+pub const State = struct {
+    message: ?Message = null,
+
+    pub fn openingProbe(self: *const State) ?Probe {
+        const message = if (self.message) |*value| value else return null;
+        if (message.phase == .terminal or message.store.len == 0) return null;
+        return .{ .key = message.key, .store = message.store };
+    }
+};
 pub const Event = union(enum) {
     begin: struct { key: Key, before: ?Queue },
     reserved: struct { before: Key, key: Key },
-    receipt: struct { key: Key, admission: ?u64 },
+    receipt: struct { key: Key, admission: ?u64, store: Store = .{} },
     admission: WatchedAdmission,
     snapshot: struct { queue: ?Queue, preview: ?queued_line.Line },
     applied: Key,
@@ -55,6 +67,7 @@ pub fn step(previous: State, event: Event) Transition {
         .receipt => |value| if (same(message.key, value.key)) {
             result.matched = true;
             if (value.admission) |admission| message.admission = admission;
+            if (value.store.len != 0) message.store = value.store;
         },
         .admission => |value| if (same(message.key, value.key) and message.phase != .terminal) {
             if (message.watched == null or value.end >= message.watched.?.end) {

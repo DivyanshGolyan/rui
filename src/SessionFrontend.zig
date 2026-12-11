@@ -268,7 +268,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     const job = &self.job;
     job.request.local_message_key = self.watchedMessageKey();
-    if (self.reading.opening.feedRead(phase == .activity) == .opening) job.request.accepted = self.submission.facts().probe;
+    if (self.reading.opening.feedRead(phase == .activity) == .opening) job.request.accepted = self.submission.facts().queue.openingProbe();
     if (phase == .inspection and self.inspection.kind() == .requests) if (self.lender.configure_keys) |keys| {
         job.request.configure_count = keys(self.lender.context, &job.request.configure_keys);
     };
@@ -3961,33 +3961,22 @@ fn heldFailure(self: *const Self) ?@TypeOf(self.failures).Kept {
     return self.failures.current(held.key, held.state);
 }
 
-fn answerChatRead(self: *Self, joined: Joined) !void {
+fn answerChatRead(self: *Self, joined: Joined, end: ReadEnd) !void {
     const ticket = joined.answers orelse return;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = joined.end == .complete } });
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
 }
 
 fn settleReader(self: *Self) !void {
-    var joined = self.joinReader();
+    const joined = self.joinReader();
     const request = &self.job.request;
-    if (joined.end == .complete and request.feed_page != null and (request.phase == .activity or request.phase == .fill) and
-        !std.meta.eql(request.local_message_key, self.watchedMessageKey()))
-    {
-        joined.end = .{ .cancelled = .{ .phase = request.phase, .rendering = self.job.result.rendering } };
-        try self.answerChatRead(joined);
-        if (request.reveal) |key| if (self.asks.reveal == .reading) {
-            _ = self.asks.update(.{ .reveal = key });
-        };
-        self.pace.update(.poll_now);
-        return;
-    }
-    try self.answerChatRead(joined);
-    const end = joined.end;
     const phase = request.phase;
     const fenced = self.reading.diagnostic.fenced();
     const inspection = self.readInspection();
     const plan = reader_policy.settle(.{
-        .end = end,
+        .end = joined.end,
         .phase = phase,
+        .watch_valid = joined.end != .complete or request.feed_page == null or (phase != .activity and phase != .fill) or
+            std.meta.eql(request.local_message_key, self.watchedMessageKey()),
         .fenced = fenced,
         .transport_failed = self.reader.result.failure_origin == .host_transport,
         .host_linked = self.app_hooks.host != null,
@@ -4001,6 +3990,8 @@ fn settleReader(self: *Self) !void {
         .quiescing = self.upgradePhase() == .quiescing,
         .inspection_queued = self.inspectionQueued(),
     });
+    const end = plan.end;
+    try self.answerChatRead(joined, end);
     if (plan.lose_host) _ = self.hostFailure();
     if (plan.abandon_recall) self.input.abandonStep();
     switch (plan.panel) {
@@ -4022,10 +4013,12 @@ fn settleReader(self: *Self) !void {
             self.pace.update(.poll_now);
         },
         .reveal => |reveal| {
+            const retry_reveal = plan.retry and self.asks.reveal == .reading;
             if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
                 try self.showStaged();
                 self.landOn(self.job.result.landed, self.job.result.near);
             }
+            if (retry_reveal) _ = self.asks.update(.{ .reveal = request.reveal.? });
             if (reveal.unavailable) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
         },
         .show => |show| {
@@ -4042,6 +4035,7 @@ fn settleReader(self: *Self) !void {
             try self.applyReader(end);
         },
     }
+    if (plan.retry) self.pace.update(.poll_now);
 }
 
 fn readInspection(self: *const Self) reader_policy.Inspection {
@@ -9002,6 +8996,7 @@ test "a scan answers the read host_link owes only if it started after host_link 
 const FeedFixture = struct {
     held: *HeldFrontend,
     file: std.Io.File,
+    opening_verdict: ?Submission.Verdict = null,
     const Row = struct { key: u64, text: []const u8, admission: bool = false, joins_group: bool = false, target: ?View.Collapsed = null, message_key: ?[36]u8 = null, excluded_key: ?[36]u8 = null, queue_terminal: bool = false };
 
     fn create() !FeedFixture {
@@ -9027,6 +9022,7 @@ const FeedFixture = struct {
         if (read == .opening) frontend.reading.opening.on(.created);
         const job = frontend.freeze(if (read == .fill_above or read == .fill_below) .fill else .activity);
         frontend.job.request.feed_read = read;
+        if (job.request.accepted != null) job.result.accepted = self.opening_verdict;
         job.request.feed_page = FeedPolicy.request(read, frontend.feedState());
         frontend.job.result.row_count = 0;
         if (snapshot) |value| {
@@ -9160,6 +9156,38 @@ test "SessionFrontend a watched send appears once while a snapshot empties befor
         const terminal = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, terminal, "waiting original"));
         if (stopped) try std.testing.expect(std.mem.indexOf(u8, terminal, "Stopped before it ran") != null);
+    };
+}
+
+test "SessionFrontend Opening settles a represented preview after a detached terminal scan" {
+    const key: [36]u8 = @splat('K');
+    for ([_]Submission.Verdict{ .taken, .stopped }) |verdict| for ([_]bool{ false, true }) |inside| {
+        var fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const self = &fixture.held.self;
+        self.submission.holdAccepted(self.input.submitText("waiting original"), key, try .from("origin"));
+        defer _ = self.submission.send(.dispose) catch unreachable;
+        try fixture.pageWithQueue(.opening, &.{.{ .key = 10, .text = "", .admission = true, .message_key = key }}, false, false, .{
+            .queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 7, .newest_position = 10 },
+            .shown = .{ .admission = 7, .line = try .from("waiting original") },
+        });
+        try std.testing.expect(!self.input.lent());
+        try fixture.page(.fill_below, &.{.{ .key = 11, .text = "earlier\n" }}, false, false);
+        const terminal: FeedFixture.Row = if (verdict == .stopped)
+            .{ .key = 12, .text = "◌ not sent\nwaiting original\n", .excluded_key = key, .queue_terminal = true }
+        else
+            .{ .key = 12, .text = "waiting original\n", .message_key = key, .queue_terminal = true };
+        try fixture.page(.scan, &.{terminal}, false, true);
+        try std.testing.expect(self.screen.feed.indexOf(.{ .position = 12 }) == null);
+        fixture.opening_verdict = verdict;
+        try fixture.page(.opening, &.{.{ .key = 11, .text = "earlier\n" }}, false, false);
+        try std.testing.expect(self.submission.facts().queueView(null, true).local);
+        const later: FeedFixture.Row = .{ .key = 13, .text = "later\n" };
+        try fixture.page(.opening, if (inside) &.{ terminal, later } else &.{later}, false, true);
+        const shown = try fixture.held.shown();
+        try std.testing.expectEqual(@as(usize, @intFromBool(inside)), std.mem.count(u8, shown, "waiting original"));
+        try std.testing.expectEqual(verdict == .stopped, std.mem.indexOf(u8, shown, "Stopped before it ran") != null);
+        try std.testing.expect(self.submission.facts().queue.openingProbe() == null);
     };
 }
 
