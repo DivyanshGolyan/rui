@@ -89,6 +89,11 @@ test "core_tools start_agent persists optional borrowed spec content" {
             const choice: Store.ModelConnectionChoice = .{ .model = "model-a", .connection = "codex" };
             try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "model-a")) == null);
             try std.testing.expectError(error.InjectedCommitFailure, storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, null, null, null, choice, .{ .before_commit = true }));
+            try std.testing.expect(storage.isFenced());
+            try storage.close();
+            opened = false;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            opened = true;
             try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "model-a")) == null);
             try std.testing.expect(try storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, .{ .context = &capture, .call = Capture.call }, null, null, choice, .{}) == .started);
             const saved = (try storage.modelConnectionChoice(parent.slice(), "model-a")).?;
