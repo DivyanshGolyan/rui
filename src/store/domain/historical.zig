@@ -1120,24 +1120,7 @@ pub const RecordSeal = struct {
     pub fn committed(_: *const RecordSeal) Result {}
 };
 
-pub fn newestBaseSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
-    return "(SELECT selected.operation_id FROM model_call selected @index(model_call_compaction_bases) " ++
-        "WHERE selected.session_ref=" ++ session ++ " AND @seek(selected, model_call_compaction_bases, " ++ session ++ ") AND selected.purpose=1 AND " ++
-        store_schema.resolutionIs("selected.resolution_code", .compacted) ++ " AND selected.admission_position<" ++ boundary ++
-        " ORDER BY selected.admission_position DESC LIMIT 1)";
-}
-const selected_base_sql = newestBaseSql("current.session_ref", "current.admission_position");
-
-pub fn effortBeforeSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side, comptime own_floor: []const u8, comptime first_effort: []const u8) []const u8 {
-    const same = compaction_writer.replaysSql("effort_base", replay_wire.revisionSide("effort_base_model"), request);
-    const floor = replay_recipe.Recipe.floorSql(same, "effort_base.history_floor", own_floor);
-    const anchor = replay_recipe.Recipe.anchorSql(same, "(SELECT min(anchor.session_position) FROM model_output_item anchor @index(model_output_compaction_anchor) WHERE anchor.operation_id=effort_base.operation_id AND anchor.session_ref=" ++ session ++ " AND anchor.session_position>effort_base.admission_position AND anchor.item_kind=" ++ compaction_writer.itemKindSql("effort_base") ++ ")");
-    return "(SELECT CASE WHEN retained.operation_id IS NOT NULL THEN " ++ operation_effort.effectiveSql("retained") ++ " WHEN first_effort.operation_id IS NOT NULL THEN first_effort.reasoning_effort ELSE " ++ first_effort ++ " END FROM session effort_seed " ++
-        "LEFT JOIN model_call effort_base ON effort_base.operation_id=" ++ newestBaseSql(session, boundary) ++ " AND effort_base.session_ref=" ++ session ++ " " ++
-        "LEFT JOIN session_revision effort_base_model ON effort_base_model.session_ref=effort_base.session_ref AND effort_base_model.revision=effort_base.settings_revision " ++
-        "LEFT JOIN model_call retained ON retained.operation_id=(SELECT earlier.operation_id FROM model_call earlier @index(model_call_admission) WHERE earlier.session_ref=" ++ session ++ " AND (SELECT 1 FROM session_revision earlier_model WHERE earlier_model.session_ref=earlier.session_ref AND earlier_model.revision=earlier.settings_revision AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("earlier_model"), request) ++ ") IS NOT NULL AND earlier.admission_position<" ++ boundary ++ " AND earlier.admission_position>" ++ floor ++ " AND earlier.admission_position>=" ++ anchor ++ " ORDER BY earlier.admission_position DESC LIMIT 1) AND retained.session_ref=" ++ session ++ " " ++
-        "LEFT JOIN model_call first_effort ON first_effort.operation_id=(SELECT first.operation_id FROM model_call first @index(model_call_admission) WHERE first.session_ref=" ++ session ++ " AND (SELECT 1 FROM session_revision first_model WHERE first_model.session_ref=first.session_ref AND first_model.revision=first.settings_revision AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_model"), request) ++ ") IS NOT NULL AND first.admission_position<" ++ boundary ++ " ORDER BY first.admission_position LIMIT 1) AND first_effort.session_ref=" ++ session ++ " WHERE effort_seed.session_ref=" ++ session ++ ")";
-}
+const selected_base_sql = compaction_writer.newestBaseSql("current.session_ref", "current.admission_position");
 
 const base_anchors_from = "FROM model_output_item anchor @index(model_output_compaction_anchor) ";
 const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base");
