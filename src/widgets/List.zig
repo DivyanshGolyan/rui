@@ -64,6 +64,7 @@ pub fn List(comptime Target: type) type {
         pub const Range = struct { first: u32 = 0, end: u32 = 0 };
         pub const Presence = struct { userdata: *anyopaque, changed: *const fn (*anyopaque, *vxfw.EventContext, bool) anyerror!void };
         pub const Scroll = struct { top: u32, height: u32, pointer_row: i16 };
+        const Drawn = struct { surface: vxfw.Surface, scroll: ?Scroll = null };
         pub const Edge = enum { above, below };
         pub const Counts = struct { above: u32, below: u32 };
         pub const Marker = struct { line: Line, target: ?Target = null };
@@ -88,10 +89,7 @@ pub fn List(comptime Target: type) type {
         selected: ?u32 = null,
         anchor: ?struct { index: u32, row: u16 } = null,
         on_presence: ?Presence = null,
-        wheel_due: bool = false,
-        wheel_drawn: bool = false,
-        wheel_row: i16 = 0,
-        wheel_applied: bool = false,
+        wheel_row: ?i16 = null,
         edges: ?Edges = null,
         on_press: ?Press = null,
         on_pointer: ?Pointer = null,
@@ -156,10 +154,7 @@ pub fn List(comptime Target: type) type {
                 }
             }
             try self.list.handleEvent(ctx, input);
-            if (mouse.button == .wheel_up or mouse.button == .wheel_down) {
-                self.wheel_due = true;
-                self.wheel_row = mouse.row;
-            }
+            if (mouse.button == .wheel_up or mouse.button == .wheel_down) self.wheel_row = mouse.row;
         }
 
         fn spanAt(self: *const Self, mouse: vaxis.Mouse) ?Span {
@@ -179,13 +174,6 @@ pub fn List(comptime Target: type) type {
         fn targetIn(span: Span, col: i16) ?Target {
             for (span.regions) |region| if (col >= region.start and col < region.end) return region.target;
             return span.target;
-        }
-
-        pub fn scrollReport(self: *Self) ?Scroll {
-            if (!self.wheel_drawn) return null;
-            self.wheel_due = false;
-            self.wheel_drawn = false;
-            return .{ .top = self.list.scroll.top, .height = self.shown.end -| self.shown.first, .pointer_row = self.wheel_row };
         }
 
         const Cells = struct { start: u16, end: u16 };
@@ -343,10 +331,19 @@ pub fn List(comptime Target: type) type {
 
         fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
             const self: *Self = @ptrCast(@alignCast(raw));
-            self.wheel_applied = self.list.scroll.pending_lines != 0;
-            defer if (self.wheel_due) {
-                self.wheel_drawn = true;
-            };
+            return (try self.drawWithScroll(ctx)).surface;
+        }
+
+        pub fn drawWithScroll(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!Drawn {
+            const surface = try self.drawRows(ctx);
+            const row = self.wheel_row orelse return .{ .surface = surface };
+            if (self.list.scroll.pending_lines != 0) return .{ .surface = surface };
+            self.wheel_row = null;
+            return .{ .surface = surface, .scroll = .{ .top = self.list.scroll.top, .height = self.shown.end -| self.shown.first, .pointer_row = row } };
+        }
+
+        fn drawRows(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            const wheel_applied = self.list.scroll.pending_lines != 0;
             if (self.selected) |selected| std.debug.assert(selected < self.rows.count);
             const size = ctx.max.size();
             const previously_shown = self.shown;
@@ -390,7 +387,7 @@ pub fn List(comptime Target: type) type {
                     window = try self.measure(&building, window.first + 1, size.height, true);
                 }
             }
-            if (self.anchor != null and !self.wheel_applied) {
+            if (self.anchor != null and !wheel_applied) {
                 const anchor = self.anchor.?;
                 var best = window;
                 var best_distance: u32 = std.math.maxInt(u32);
@@ -806,24 +803,29 @@ test "List wheel scrolls without changing selection and presses match the visibl
     try std.testing.expect(checked);
 }
 
-test "List reports a wheel scroll after the draw applies it, even when the content surface takes the wheel" {
+test "List reports one viewport for coalesced wheel input on the content surface" {
     const rows: []const TestRow = &Testing.mixed;
     var list: TestList = .{ .looks = Testing.looks, .rows = .of(&rows), .belowFn = Testing.below };
+    list.list.wheel_scroll = 1;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 4);
-    const drawn = try list.widget().draw(ctx);
-    try std.testing.expectEqual(@as(?TestList.Scroll, null), list.scrollReport());
+    const drawn = try list.drawWithScroll(ctx);
+    try std.testing.expectEqual(@as(?TestList.Scroll, null), drawn.scroll);
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    try Testing.content(drawn).widget.handleEvent(&events, .{ .mouse = .{ .col = 0, .row = 1, .button = .wheel_down, .type = .press, .mods = .{} } });
-    try std.testing.expect(events.consume_event);
-    try std.testing.expectEqual(@as(?TestList.Scroll, null), list.scrollReport());
-    _ = try list.widget().draw(ctx);
-    const report = list.scrollReport() orelse return error.TestExpectedEqual;
-    try std.testing.expect(report.top > 0);
-    try std.testing.expectEqual(list.list.scroll.top, report.top);
-    try std.testing.expectEqual(list.shown.end -| list.shown.first, report.height);
-    try std.testing.expectEqual(@as(?TestList.Scroll, null), list.scrollReport());
+    const content = Testing.content(drawn.surface);
+    for (0..2) |row| {
+        events.consume_event = false;
+        try content.widget.handleEvent(&events, .{ .mouse = .{ .col = 0, .row = @intCast(row), .button = .wheel_down, .type = .press, .mods = .{} } });
+        try std.testing.expect(events.consume_event);
+    }
+    const clipped = try list.drawWithScroll(ctx.withConstraints(.{}, .{ .width = 20, .height = 0 }));
+    try std.testing.expectEqual(@as(?TestList.Scroll, null), clipped.scroll);
+    const scrolled = try list.drawWithScroll(ctx);
+    const report = scrolled.scroll orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(TestList.Scroll{ .top = 2, .height = 3, .pointer_row = 1 }, report);
+    const next = try list.drawWithScroll(ctx);
+    try std.testing.expectEqual(@as(?TestList.Scroll, null), next.scroll);
 }
 
 test "List wheel moves past an anchored top row, and the anchor then follows the new top" {
@@ -858,8 +860,7 @@ test "List under an above marker maps the rows surface's mouse rows to the rows 
     var drawn = try list.widget().draw(ctx);
     while (list.content_row == 0) {
         try Testing.content(drawn).widget.handleEvent(&events, .{ .mouse = .{ .col = 0, .row = 0, .button = .wheel_down, .type = .press, .mods = .{} } });
-        drawn = try list.widget().draw(ctx);
-        _ = list.scrollReport();
+        drawn = (try list.drawWithScroll(ctx)).surface;
     }
     const rows_surface = Testing.content(drawn);
     try std.testing.expect(rows_surface.widget.eventHandler != list.widget().eventHandler);
@@ -873,8 +874,8 @@ test "List under an above marker maps the rows surface's mouse rows to the rows 
         try rows_surface.widget.handleEvent(&events, Testing.left(@intCast(local)));
         try std.testing.expectEqual(span.target, pressed.target);
         try rows_surface.widget.handleEvent(&events, .{ .mouse = .{ .col = 0, .row = @intCast(local), .button = .wheel_down, .type = .press, .mods = .{} } });
-        _ = try list.widget().draw(ctx);
-        const report = list.scrollReport() orelse return error.TestExpectedEqual;
+        const scrolled = try list.drawWithScroll(ctx);
+        const report = scrolled.scroll orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(@as(i16, @intCast(screen)), report.pointer_row);
         drawn = try list.widget().draw(ctx);
     }

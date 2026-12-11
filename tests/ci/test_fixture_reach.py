@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -122,6 +123,30 @@ class LoadTest(unittest.TestCase):
             found.write_text('{"fixtures": {"a": {}}}')
             self.assertEqual(fixture_reach.load(found), {"fixtures": {"a": {}}})
             self.assertIs(fixture_reach.load(Path(directory, "absent.json")), fixture_reach.UNKNOWN)
+
+    def test_the_fetched_map_is_cached_and_a_failed_or_timed_out_fetch_is_unknown(self):
+        def wrote(repository, out, member):
+            Path(out).write_text('{"fixtures": {"a": {}}}')
+            return True
+
+        def timed_out(repository, out, member):
+            raise subprocess.TimeoutExpired(["gh"], 60)
+
+        def refused(repository, out, member):
+            raise subprocess.CalledProcessError(1, ["gh"])
+
+        for fetch, expected in ((wrote, {"fixtures": {"a": {}}}), (lambda *_: False, fixture_reach.UNKNOWN),
+                                (timed_out, fixture_reach.UNKNOWN), (refused, fixture_reach.UNKNOWN)):
+            with self.subTest(fetch=fetch), tempfile.TemporaryDirectory() as directory:
+                self.assertEqual(fixture_reach.load(cache=Path(directory), fetch=fetch), expected)
+
+    def test_a_fresh_cached_map_is_read_without_fetching(self):
+        def unreachable(*_):
+            raise AssertionError("fetched although the cached map is fresh")
+
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "fixture-reach.json").write_text('{"fixtures": {}}')
+            self.assertEqual(fixture_reach.load(cache=Path(directory), fetch=unreachable), {"fixtures": {}})
 
 
 class RecordingsTest(unittest.TestCase):

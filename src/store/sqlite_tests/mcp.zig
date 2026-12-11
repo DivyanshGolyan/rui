@@ -105,7 +105,7 @@ test "the ready pick walks the ready index in order and seeks each call without 
             if (length < 0) return error.InvalidQueryPlan;
             const detail = pointer[0..@intCast(length)];
             seeks_call = seeks_call or std.mem.indexOf(u8, detail, "SEARCH tool_call") != null;
-            executable_index = executable_index or std.mem.indexOf(u8, detail, "action_operation_executable") != null;
+            executable_index = executable_index or std.mem.indexOf(u8, detail, "action_operation_ready") != null;
             try std.testing.expect(std.mem.indexOf(u8, detail, "SCAN tool_call") == null);
             try std.testing.expect(std.mem.indexOf(u8, detail, "SCAN turn") == null);
             try std.testing.expect(std.mem.indexOf(u8, detail, "TEMP B-TREE") == null);
