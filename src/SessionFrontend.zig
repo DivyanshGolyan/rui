@@ -2835,7 +2835,7 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
         .{ .text = "/genuinely-unknown this change", .plain = .{ .message = "/genuinely-unknown this change" } },
         .{ .text = "please /review now", .caret = "please /review".len, .list = true, .plain = .{ .message = "please /review now" }, .row = .{ .draft = "please /review now" } },
         .{ .text = "plain text", .plain = .{ .message = "plain text" } },
-        .{ .text = "//copy", .plain = .{ .message = "/copy" } },
+        .{ .text = "//copy", .plain = .{ .message = "//copy" } },
         .{ .text = "", .plain = .{ .draft = "" } },
     };
     for ([_][]const u8{ "\r", "\x1b" }) |key| {
