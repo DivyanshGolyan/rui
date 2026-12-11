@@ -2278,6 +2278,30 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "DROP INDEX admission_pending",
+            "DROP INDEX admission_session_pending",
+            "DROP INDEX admission_person",
+            "DROP INDEX admission_unpositioned",
+            "DROP INDEX command_stop_unpositioned",
+            "DROP INDEX session_parent",
+            "CREATE INDEX admission_pending ON admission(turn_id,admission_id)",
+            "CREATE INDEX session_parent ON session(parent_ref)",
+        },
+        .mysql = &.{
+            "ALTER TABLE admission DROP INDEX admission_pending, DROP INDEX admission_session_pending, DROP INDEX admission_person, DROP INDEX admission_unpositioned",
+            "CREATE INDEX admission_pending ON admission(turn_id,admission_id)",
+            "ALTER TABLE admission DROP INDEX turn_id",
+            "ALTER TABLE admission DROP COLUMN admission_pending_lead, DROP COLUMN admission_session_pending_lead, DROP COLUMN admission_person_lead, DROP COLUMN admission_unpositioned_lead",
+            "ALTER TABLE command DROP INDEX command_stop_unpositioned",
+            "ALTER TABLE command DROP COLUMN command_stop_unpositioned_lead",
+            "ALTER TABLE session DROP INDEX session_parent",
+            "ALTER TABLE session DROP COLUMN session_parent_lead",
+            "CREATE INDEX session_parent ON session(parent_ref)",
+            "ALTER TABLE session DROP INDEX parent_ref",
+        },
+    },
+    .{
+        .sqlite = &.{
             "ALTER TABLE conversation_entry RENAME TO conversation_entry_before_tool_groups",
             "CREATE TABLE conversation_entry(\n session_ref TEXT NOT NULL,\n entry_ordinal INTEGER CHECK(entry_ordinal IS NULL OR entry_ordinal>0),\n session_position INTEGER NOT NULL CHECK(session_position>0),\n entry_kind INTEGER NOT NULL CHECK(entry_kind BETWEEN 1 AND 7),\n turn_id INTEGER REFERENCES turn(turn_id),\n source_admission_id INTEGER UNIQUE REFERENCES admission(admission_id),\n source_kind INTEGER,\n source_revision INTEGER,\n catalog_content_id INTEGER REFERENCES content(content_id),\n source_skill_admission_id INTEGER,\n source_skill_position INTEGER,\n source_operation_id INTEGER REFERENCES model_call(operation_id),\n source_item_ordinal INTEGER CHECK(source_item_ordinal IS NULL OR source_item_ordinal>=0),\n content_id INTEGER REFERENCES content(content_id),\n recorded_at INTEGER NOT NULL CHECK(recorded_at>0),\n source_capture_sequence INTEGER,\n item_kind INTEGER CHECK(item_kind IS NULL OR item_kind BETWEEN 1 AND 5),\n item_phase INTEGER CHECK(item_phase IN (0,1,2) AND (item_phase=0 OR item_kind=2)),\n item_omits_reasoning_text INTEGER CHECK(item_omits_reasoning_text IS NULL OR (item_omits_reasoning_text IN (0,1) AND (item_omits_reasoning_text=0 OR item_kind=1))),\n item_attempt_ordinal INTEGER CHECK(item_attempt_ordinal IS NULL OR item_attempt_ordinal>0),\n item_extras_content_id INTEGER REFERENCES content(content_id),\n item_part_count INTEGER CHECK(item_part_count>=0 AND (item_part_count=0 OR item_kind IN (1,2))),\n call_name_content_id INTEGER REFERENCES content(content_id),\n call_id_content_id INTEGER REFERENCES content(content_id),\n call_arguments_content_id INTEGER REFERENCES content(content_id),\n PRIMARY KEY(session_ref,session_position),\n UNIQUE(session_ref,source_revision),\n UNIQUE(source_skill_admission_id,source_skill_position),\n UNIQUE(session_ref,source_capture_sequence),\n FOREIGN KEY(source_admission_id,source_kind) REFERENCES admission(admission_id,source_kind),\n FOREIGN KEY(session_ref,source_revision) REFERENCES session_revision(session_ref,revision),\n FOREIGN KEY(source_skill_admission_id,source_skill_position) REFERENCES context_capture(admission_id,position),\n FOREIGN KEY(session_ref,source_capture_sequence) REFERENCES context_capture(session_ref,sequence),\n FOREIGN KEY(source_operation_id,source_item_ordinal) REFERENCES model_output_item(operation_id,item_ordinal),\n CHECK((entry_kind=1)=(source_kind IS NOT NULL)),\n CHECK((entry_kind IN (3,6))=(source_item_ordinal IS NOT NULL)),\n CHECK((entry_ordinal IS NULL)=(entry_kind IN (6,7))),\n CHECK((content_id IS NULL)=((entry_kind=6 AND item_kind<>2) OR entry_kind=7)),\n CHECK((entry_kind IN (3,6))=(item_kind IS NOT NULL) AND (item_kind IS NULL)=(item_phase IS NULL) AND (item_kind IS NULL)=(item_omits_reasoning_text IS NULL)),\n CHECK((item_kind IS NULL)=(item_attempt_ordinal IS NULL) AND (item_kind IS NULL)=(item_extras_content_id IS NULL) AND (item_kind IS NULL)=(item_part_count IS NULL)),\n CHECK((call_name_content_id IS NULL OR item_kind=3) AND (call_name_content_id IS NULL)=(call_id_content_id IS NULL) AND (call_name_content_id IS NULL)=(call_arguments_content_id IS NULL)),\n CHECK((turn_id IS NULL)=(catalog_content_id IS NOT NULL)),\n CHECK((source_skill_admission_id IS NULL)=(source_skill_position IS NULL)),\n CHECK((entry_kind=4)=(source_skill_position IS NOT NULL)),\n CHECK((entry_kind=5)=(source_capture_sequence IS NOT NULL)),\n CHECK((entry_kind=1 AND source_admission_id IS NOT NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NULL) OR (entry_kind=2 AND source_admission_id IS NULL AND ((source_revision IS NOT NULL AND catalog_content_id IS NULL) OR (source_revision IS NULL AND catalog_content_id IS NOT NULL)) AND source_operation_id IS NULL) OR (entry_kind IN (3,6) AND source_admission_id IS NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NOT NULL) OR (entry_kind=4 AND source_admission_id IS NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NULL) OR (entry_kind=5 AND source_admission_id IS NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NULL) OR (entry_kind=7 AND source_admission_id IS NULL AND source_revision IS NULL AND catalog_content_id IS NULL AND source_operation_id IS NOT NULL))\n) STRICT, WITHOUT ROWID",
             "ALTER TABLE conversation_entry ADD COLUMN created_at INTEGER",

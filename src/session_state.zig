@@ -179,6 +179,16 @@ pub const Claim = union(enum) {
         };
     }
 
+    pub fn continues(claim: Claim, turn: u64) ?bool {
+        const state = switch (claim) {
+            .folded => |folded| folded.state,
+            .derived => |state| state,
+            .unread, .unread_moved, .underived, .forgotten => return null,
+        };
+        const open = state.turn orelse return false;
+        return open.id == turn and open.facts.continues;
+    }
+
     pub fn openActions(claim: Claim) ?bool {
         return switch (claim) {
             .folded => |folded| folded.state.open_actions != 0,
@@ -547,6 +557,29 @@ test "a claim forgets the state only when a take disagrees with the input it kno
     try std.testing.expectEqual(Claim.Write{ .set = .{ .queue = .{ .first = 8, .last = 8 } } }, Claim.of(true, null).after(.{ .derived = waiting }).after(partial).write());
     try std.testing.expectEqual(Claim.Write{ .set = .idle }, Claim.of(true, waiting).after(whole).write());
     try std.testing.expectEqual(Claim.Write.unknown, Claim.of(true, waiting).after(unnamed).write());
+}
+
+test "a claim knows whether its Session's open Turn continues only once it holds a state" {
+    const answered = transition(openState(), .{ .resolved = .{ .operation = 40, .code = .answer } });
+    const recorded: Claim.Change = .{ .stated = .{ .continuation_recorded = .{ .turn = 5 } } };
+    const Case = struct { claim: Claim, changes: []const Claim.Change, turn: u64, continues: ?bool };
+    const cases = [_]Case{
+        .{ .claim = .of(false, null), .changes = &.{}, .turn = 5, .continues = null },
+        .{ .claim = .of(false, null), .changes = &.{recorded}, .turn = 5, .continues = null },
+        .{ .claim = .of(true, null), .changes = &.{}, .turn = 5, .continues = null },
+        .{ .claim = .of(true, answered), .changes = &.{disagreeing}, .turn = 5, .continues = null },
+        .{ .claim = .of(true, .idle), .changes = &.{}, .turn = 5, .continues = false },
+        .{ .claim = .of(true, answered), .changes = &.{}, .turn = 5, .continues = false },
+        .{ .claim = .of(true, answered), .changes = &.{recorded}, .turn = 5, .continues = true },
+        .{ .claim = .of(true, answered), .changes = &.{recorded}, .turn = 6, .continues = false },
+        .{ .claim = .of(true, openState()), .changes = &.{recorded}, .turn = 5, .continues = false },
+        .{ .claim = .of(true, null), .changes = &.{ .{ .derived = answered }, recorded }, .turn = 5, .continues = true },
+    };
+    for (cases) |case| {
+        var claim = case.claim;
+        for (case.changes) |change| claim = claim.after(change);
+        try std.testing.expectEqual(case.continues, claim.continues(case.turn));
+    }
 }
 
 test "a Session's open Turn, model call and Action count come from its state" {
