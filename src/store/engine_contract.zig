@@ -139,7 +139,7 @@ const TestingDatingState = struct {
 
     fn of(storage: *Store) !TestingDatingState {
         return .{
-            .next_position = try store_testing.queryU64(storage, "SELECT next_position FROM session", .{}),
+            .next_position = try store_testing.queryU64(storage, "SELECT next_position FROM session_state", .{}),
             .contents = try store_testing.queryU64(storage, "SELECT count(*) FROM content", .{}),
             .content_id = storage.identities().next.get(.content_id),
             .updated_at = try store_testing.queryU64(storage, "SELECT updated_at FROM session", .{}),
@@ -2791,31 +2791,31 @@ fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case) 
 }
 
 const cardinality_one = rsql.Read(.{
-    .sql = "SELECT next_position FROM session",
+    .sql = "SELECT next_position FROM session_state",
     .Args = struct {},
     .Row = struct { next_position: u64 },
     .cardinality = .one,
 });
 const cardinality_optional = rsql.Read(.{
-    .sql = "SELECT next_position FROM session",
+    .sql = "SELECT next_position FROM session_state",
     .Args = struct {},
     .Row = struct { next_position: u64 },
     .cardinality = .optional,
 });
 const cardinality_at_most = rsql.Read(.{
-    .sql = "SELECT next_position FROM session",
+    .sql = "SELECT next_position FROM session_state",
     .Args = struct {},
     .Row = struct { next_position: u64 },
     .cardinality = .{ .at_most = 2 },
 });
 const cardinality_at_most_one = rsql.Read(.{
-    .sql = "SELECT next_position FROM session",
+    .sql = "SELECT next_position FROM session_state",
     .Args = struct {},
     .Row = struct { next_position: u64 },
     .cardinality = .{ .at_most = 1 },
 });
 const cardinality_each = rsql.Read(.{
-    .sql = "SELECT next_position FROM session",
+    .sql = "SELECT next_position FROM session_state",
     .Args = struct {},
     .Row = struct { next_position: u64 },
     .cardinality = .each,
@@ -2866,7 +2866,7 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
     try std.testing.expectEqual(@as(u64, 0), visitor.visited);
     _ = try configureTestSession(&storage, "cardinality-one");
     try runCardinalityRead(&storage, cardinality_one, &one);
-    try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position FROM session", .{}), one.next_position);
+    try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{}), one.next_position);
     try runCardinalityRead(&storage, cardinality_optional, &optional);
     try std.testing.expect(optional != null);
     try runCardinalityRead(&storage, cardinality_at_most, &at_most);

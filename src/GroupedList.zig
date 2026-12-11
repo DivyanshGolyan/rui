@@ -12,7 +12,7 @@ const Background = @import("overview_style.zig").Background;
 
 pub const Segment = overview_view.Segment;
 pub const Target = overview_view.Target;
-pub const Region = struct { start: u16, end: u16, target: Target };
+pub const Region = overview_view.Region;
 pub const Row = struct {
     segments: []const Segment,
     heading: bool = false,

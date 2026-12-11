@@ -16,18 +16,28 @@ pub fn openParent(io: std.Io, path: []const u8) !std.Io.Dir {
 }
 
 pub fn read(io: std.Io, path: []const u8, buffer: []u8) !?[]u8 {
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    return try readAlloc(io, path, fixed.allocator(), buffer.len);
+}
+
+pub fn readAlloc(io: std.Io, path: []const u8, allocator: std.mem.Allocator, capacity: usize) !?[:0]u8 {
     var parent = openParent(io, path) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer parent.close(io);
-    return readAt(io, parent, std.fs.path.basename(path), buffer) catch |err| switch (err) {
+    return readAllocAt(io, parent, std.fs.path.basename(path), allocator, capacity) catch |err| switch (err) {
         error.FileNotFound => null,
         else => err,
     };
 }
 
 pub fn readAt(io: std.Io, parent: std.Io.Dir, name: []const u8, buffer: []u8) ![]u8 {
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    return try readAllocAt(io, parent, name, fixed.allocator(), buffer.len);
+}
+
+fn readAllocAt(io: std.Io, parent: std.Io.Dir, name: []const u8, allocator: std.mem.Allocator, capacity: usize) ![:0]u8 {
     const file: std.Io.File = .{ .handle = try std.posix.openat(parent.handle, name, .{
         .ACCMODE = .RDONLY,
         .NONBLOCK = true,
@@ -37,13 +47,17 @@ pub fn readAt(io: std.Io, parent: std.Io.Dir, name: []const u8, buffer: []u8) ![
     defer file.close(io);
     try validateFile(io, file);
     const stat = try file.stat(io);
-    if (stat.size >= buffer.len) return error.CredentialFileTooLarge;
-    const bytes = buffer[0..@intCast(stat.size + 1)];
-    errdefer std.crypto.secureZero(u8, bytes);
+    if (stat.size >= capacity) return error.CredentialFileTooLarge;
+    return readSized(io, file, @intCast(stat.size), allocator);
+}
+
+fn readSized(io: std.Io, file: std.Io.File, size: usize, allocator: std.mem.Allocator) ![:0]u8 {
+    const bytes = try allocator.alloc(u8, size + 1);
+    errdefer @import("secret_value.zig").wipeAndFree(allocator, bytes, .of(u8), @returnAddress());
     const count = try file.readPositionalAll(io, bytes, 0);
-    if (count != stat.size) return error.CredentialFileChanged;
-    std.crypto.secureZero(u8, bytes[count..]);
-    return bytes[0..count];
+    if (count != size) return error.CredentialFileChanged;
+    bytes[count] = 0;
+    return bytes[0..count :0];
 }
 
 pub fn validateDirectory(io: std.Io, dir: std.Io.Dir) !void {
@@ -65,4 +79,35 @@ fn validateOwner(handle: anytype) !void {
     var stat: c.struct_stat = undefined;
     if (c.fstat(handle, &stat) != 0) return error.StatFailed;
     if (stat.st_uid != c.geteuid()) return error.NotOwnedByCurrentUser;
+}
+
+test "private file read detects growth and shrinkage and wipes the attempted read" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "secret", .{ .read = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, "secret");
+    for ([_]usize{ 5, 7 }) |size| {
+        var storage: [8]u8 = @splat(0xa5);
+        var fixed: std.heap.FixedBufferAllocator = .init(&storage);
+        try std.testing.expectError(error.CredentialFileChanged, readSized(io, file, size, fixed.allocator()));
+        try std.testing.expect(std.mem.allEqual(u8, storage[0 .. size + 1], 0));
+    }
+}
+
+test "private file storage includes one byte beyond the document even when empty" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "document", .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    for ([_][]const u8{ "", "{}" }) |document| {
+        try file.writeStreamingAll(io, document);
+        var bytes: [3]u8 = undefined;
+        try std.testing.expectError(error.CredentialFileTooLarge, readAt(io, tmp.dir, "document", bytes[0..document.len]));
+        const result = try readAt(io, tmp.dir, "document", bytes[0 .. document.len + 1]);
+        try std.testing.expectEqualStrings(document, result);
+        try std.testing.expectEqual(@as(u8, 0), bytes[document.len]);
+    }
 }

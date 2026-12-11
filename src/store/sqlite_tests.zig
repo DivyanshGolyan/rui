@@ -222,7 +222,7 @@ pub fn expectDenseSessionPositions(storage: *Store, session: []const u8) !void {
         "UNION ALL SELECT position FROM session_inbox WHERE target_ref=?1 AND position IS NOT NULL), " ++
         "claimed(position) AS (SELECT position FROM messages UNION ALL SELECT position FROM model UNION ALL SELECT position FROM settled) " ++
         "SELECT count(*),count(DISTINCT position),coalesce(min(position),1),coalesce(max(position),0)," ++
-        "(SELECT next_position FROM session WHERE session_ref=?1) FROM claimed");
+        "(SELECT next_position FROM session_state WHERE session_ref=?1) FROM claimed");
     defer _ = c.sqlite3_finalize(statement);
     try sqlite.bindText(statement, 1, session);
     try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));

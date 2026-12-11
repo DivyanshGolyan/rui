@@ -147,11 +147,10 @@
         "Deep worker 6"
       ],
       "expect_regex": [
-        "(?m)^ {5}. Attached worker"
+        "(?m)^│ {7}Attached worker"
       ],
-      "absent": [
-        "│",
-        "╰"
+      "absent_regex": [
+        "(?m)^│[^\\n]*[│╰][^\\n]*│$"
       ],
       "comparison": {
         "before": {
@@ -161,7 +160,7 @@
             "Detached lead"
           ],
           "expect_regex": [],
-          "absent": []
+          "absent_regex": []
         }
       },
       "note": "Real attached, detached and deep creator births; overview at both sizes"
@@ -207,6 +206,294 @@
         }
       },
       "note": "ASCII overview; depth is limited by the available title width"
+    },
+    {
+      "name": "disclosure-unicode",
+      "theme": "night",
+      "full_overview": true,
+      "env": {
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8"
+      },
+      "open": "overview",
+      "needs": [
+        "tree-unicode"
+      ],
+      "steps": [
+        {
+          "wait": "Tree root ▾ 10"
+        },
+        {
+          "mouse": {
+            "at": "▾ 10",
+            "do": "press"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "Tree root",
+            "do": "move"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "▾ 10",
+            "do": "release"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "Attached worker"
+        },
+        {
+          "mouse": {
+            "at": "▾ 10",
+            "do": "press"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "Tree root",
+            "do": "release"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "Attached worker"
+        },
+        {
+          "mouse": {
+            "at": "▾ 10",
+            "do": "click"
+          },
+          "repaint": false
+        },
+        {
+          "gone": "Attached worker"
+        },
+        {
+          "wait": "Tree root ▸ 10"
+        },
+        {
+          "mouse": {
+            "at": "10",
+            "do": "click"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "Attached worker"
+        },
+        {
+          "mouse": {
+            "at": "Tree root",
+            "do": "press"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "Tree root",
+            "do": "release"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "─ Tree root ─"
+        }
+      ],
+      "expect": [
+        "─ Tree root ─"
+      ],
+      "final_full_overview": false,
+      "note": "Exercise the drawn disclosure and open the parent on mouse release"
+    },
+    {
+      "name": "leaf-release-unicode",
+      "theme": "night",
+      "full_overview": true,
+      "env": {
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8"
+      },
+      "open": "overview",
+      "needs": [
+        "tree-unicode"
+      ],
+      "steps": [
+        {
+          "wait": "Attached worker"
+        },
+        {
+          "mouse": {
+            "at": "Attached worker",
+            "do": "press"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "Attached worker",
+            "do": "release"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "─ Attached worker ─"
+        }
+      ],
+      "expect": [
+        "─ Attached worker ─"
+      ],
+      "final_full_overview": false,
+      "note": "Open a leaf on mouse release"
+    },
+    {
+      "name": "disclosure-ascii",
+      "theme": "night",
+      "full_overview": true,
+      "env": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "open": "overview",
+      "needs": [
+        "tree-unicode"
+      ],
+      "steps": [
+        {
+          "wait": "Tree root v 10"
+        },
+        {
+          "mouse": {
+            "at": "v 10",
+            "do": "press"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "Tree root",
+            "do": "move"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "v 10",
+            "do": "release"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "Attached worker"
+        },
+        {
+          "mouse": {
+            "at": "v 10",
+            "do": "press"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "Tree root",
+            "do": "release"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "Attached worker"
+        },
+        {
+          "mouse": {
+            "at": "v 10",
+            "do": "click"
+          },
+          "repaint": false
+        },
+        {
+          "gone": "Attached worker"
+        },
+        {
+          "wait": "Tree root > 10"
+        },
+        {
+          "mouse": {
+            "at": "10",
+            "do": "click"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "Attached worker"
+        },
+        {
+          "mouse": {
+            "at": "Tree root",
+            "do": "press"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "Tree root",
+            "do": "release"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "- Tree root -"
+        }
+      ],
+      "expect": [
+        "- Tree root -"
+      ],
+      "final_full_overview": false,
+      "note": "Exercise the drawn disclosure and open the parent on mouse release"
+    },
+    {
+      "name": "leaf-release-ascii",
+      "theme": "night",
+      "full_overview": true,
+      "env": {
+        "LC_ALL": "C",
+        "LANG": "C"
+      },
+      "open": "overview",
+      "needs": [
+        "tree-unicode"
+      ],
+      "steps": [
+        {
+          "wait": "Attached worker"
+        },
+        {
+          "mouse": {
+            "at": "Attached worker",
+            "do": "press"
+          },
+          "repaint": false
+        },
+        {
+          "mouse": {
+            "at": "Attached worker",
+            "do": "release"
+          },
+          "repaint": false
+        },
+        {
+          "wait": "- Attached worker -"
+        }
+      ],
+      "expect": [
+        "- Attached worker -"
+      ],
+      "final_full_overview": false,
+      "note": "Open a leaf on mouse release"
     },
     {
       "name": "hidden-question-unicode",
