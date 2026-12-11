@@ -26,6 +26,7 @@ const memory_budget = @import("memory_budget.zig");
 const model_adapter = @import("model_adapter.zig");
 const models_dev = @import("models_dev.zig");
 const model_list = @import("model_list.zig");
+const model_observation = @import("model_observation.zig");
 const named_scratch = @import("named_scratch.zig");
 const output_decode = @import("output_decode.zig");
 const output_format = @import("output_format.zig");
@@ -422,7 +423,7 @@ test "child route refusal admission follows served outcomes and credential epoch
     var model: model_refusals.Model = .{};
     try model.set("gpt-6.1-terra");
     const routed: ?provider.TurnStateKey = .{ .provider = name, .turn_id = 9, .epoch = 4 };
-    const candidates: []const ModelLists.Availability = &.{.{
+    const candidates: []const model_observation.Availability = &.{.{
         .connection = name,
         .source = .live,
         .refresh = .succeeded,
@@ -2599,7 +2600,7 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
         connection.Name.parse(start.configuration.provider.value.slice()).?
     else
         null;
-    var buffer: [connection.max_served]ModelLists.Availability = undefined;
+    var buffer: [connection.max_served]model_observation.Availability = undefined;
     const request: child_model_choice.Request = if (!start.explicit_model)
         .{ .inherited_or_preset = configured orelse input.calling_connection }
     else if (configured) |name|

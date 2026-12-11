@@ -1,13 +1,13 @@
 const std = @import("std");
 const connection = @import("connection.zig");
-const ModelLists = @import("ModelLists.zig");
+const Availability = @import("model_observation.zig").Availability;
 
 pub const Request = union(enum) {
     explicit: connection.Name,
     inherited_or_preset: connection.Name,
     lookup: struct {
         saved: ?connection.Name,
-        candidates: []const ModelLists.Availability,
+        candidates: []const Availability,
     },
 };
 
@@ -129,7 +129,7 @@ test "child selection gives the saved connection precedence across model observa
     const saved = connection.Name.parse("alpha").?;
     const other = connection.Name.parse("beta").?;
     const model = "test-model";
-    const rows = [_]ModelLists.Availability{
+    const rows = [_]Availability{
         .{ .connection = saved, .source = .live, .refresh = .unknown, .listed = true },
         .{ .connection = saved, .source = .live, .refresh = .pending, .listed = true },
         .{ .connection = saved, .source = .live, .refresh = .succeeded, .listed = true },
@@ -141,7 +141,7 @@ test "child selection gives the saved connection precedence across model observa
     };
     const expected = [_]?Failure{ .pending, .pending, null, .saved_unavailable, null, .saved_unavailable, .saved_unavailable, .saved_unavailable };
     for (rows, expected) |row, failure| {
-        const candidates = [_]ModelLists.Availability{
+        const candidates = [_]Availability{
             .{ .connection = other, .source = .live, .refresh = .succeeded, .listed = true },
             row,
         };
@@ -161,7 +161,7 @@ test "child selection gives the saved connection precedence across model observa
             try std.testing.expect(result.start.remember.?.eql(saved));
         }
     }
-    var unrelated: ModelLists.Availability = .{ .connection = other, .source = .catalog, .refresh = .unknown };
+    var unrelated: Availability = .{ .connection = other, .source = .catalog, .refresh = .unknown };
     const missing: Request = .{ .lookup = .{ .saved = saved, .candidates = &.{unrelated} } };
     const result = transition(missing, model, TestRefusals{});
     try std.testing.expectEqual(Failure.saved_unavailable, result.fail.kind);
@@ -181,7 +181,7 @@ test "child selection without a saved choice refreshes unknown connections then 
     const third = connection.Name.parse("gamma").?;
     const model = "test-model";
     const refusals: TestRefusals = .{};
-    var candidates = [_]ModelLists.Availability{
+    var candidates = [_]Availability{
         .{ .connection = first, .source = .live, .refresh = .pending, .listed = true },
         .{ .connection = second, .source = .live, .refresh = .unknown, .listed = true },
         .{ .connection = third, .source = .catalog, .refresh = .unknown, .listed = true },

@@ -93,7 +93,9 @@ pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, b
     self.live.set(name, .{ .live = .{ .bytes = bytes } }) catch unreachable;
 }
 
-pub const Observation = @import("model_observation.zig").Observation;
+const model_observation = @import("model_observation.zig");
+pub const Observation = model_observation.Observation;
+const Availability = model_observation.Availability;
 
 pub const Selector = struct { name: connection.Name, generation: u64 };
 pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, selector: ?Selector) !Observation {
@@ -135,18 +137,6 @@ fn configuredConnection(self: *const Self, name: connection.Name) ?*const connec
 }
 
 pub const Query = union(enum) { connection: connection.Name, model: []const u8 };
-
-pub const Availability = struct {
-    connection: connection.Name,
-    source: ?model_list.Source,
-    refresh: Observation,
-    listed: bool = false,
-    refused: bool = false,
-
-    pub fn confirmed(self: Availability) bool {
-        return self.listed and !self.refused and self.source == .live and self.refresh == .succeeded;
-    }
-};
 
 fn availabilityLocked(self: *Self, name: connection.Name, entry: ?model_list.Entry) Availability {
     return .{
