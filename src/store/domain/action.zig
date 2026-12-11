@@ -221,7 +221,7 @@ fn sessionStop(comptime action: []const u8, comptime operation: []const u8) rule
 }
 
 pub fn sessionStopped(comptime session: rules.Expr, comptime selected: rules.Expr) rules.Expr {
-    return rules.of("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref={session} AND {selected}) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref={session}))", .{ .session = session, .selected = selected });
+    return rules.of("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref={session} AND {selected}) OR " ++ session_inbox.stopOwed("{session}") ++ ")", .{ .session = session, .selected = selected });
 }
 
 pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
@@ -475,11 +475,26 @@ const owed_ending = rsql.Read(.{
 });
 
 const owed_stop = rsql.Read(.{
-    .sql = "SELECT inbox_id,target_ref,source_ref AS cause_ref,cause_position FROM session_inbox @index(session_inbox_open) WHERE applied_at=0 AND kind='stop' ORDER BY target_ref,inbox_id LIMIT 1",
+    .sql = "SELECT inbox_id,target_ref,source_ref AS cause_ref,cause_position FROM session_inbox @index(session_inbox_open) WHERE " ++ session_inbox.openStop("") ++ " ORDER BY target_ref,inbox_id LIMIT 1",
     .Args = struct {},
     .Row = struct { inbox_id: rsql.Positive, target_ref: Bounded(session_id.bytes), cause_ref: Bounded(session_id.bytes), cause_position: u64 },
     .cardinality = .optional,
 });
+
+const owed_stop_on = rsql.Read(.{
+    .sql = "SELECT inbox_id FROM session_inbox @index(session_inbox_open) WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1 LIMIT 1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { inbox_id: rsql.Positive },
+    .cardinality = .optional,
+});
+
+pub const OwedStopOn = owed_stop_on.Result;
+
+pub fn queueOwedStopOn(a: anytype, links: *const link_probe.State, session: []const u8, found: *OwedStopOn) void {
+    found.* = null;
+    if (links.stopsQuiet()) return;
+    a.read(owed_stop_on, .{ .session = session }, found);
+}
 
 pub fn owedStopKey(buffer: []u8, child: []const u8, cause: []const u8, position: u64) ![]const u8 {
     return std.fmt.bufPrint(buffer, "rui.core/stop/{s}/{s}/{d}", .{ child, cause, position });

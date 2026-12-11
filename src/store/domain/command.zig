@@ -1578,7 +1578,7 @@ const stop_target = rsql.Read(.{
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=1) AS in_flight," ++
         turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++
-        "(SELECT source_ref FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref=?1) AS owed_cause,(SELECT cause_position FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref=?1) AS owed_position " ++
+        "(SELECT source_ref FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_cause,(SELECT cause_position FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_position " ++
         "FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -1621,13 +1621,13 @@ const cancellable_actions = rsql.Read(.{
 });
 
 const settle_owed_stop = rsql.Write(.{
-    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='applied' WHERE applied_at=0 AND kind='stop' AND target_ref=?1",
+    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='applied' WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1",
     .Args = struct { session: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 const close_gone_stop = rsql.Write(.{
-    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='gone' WHERE applied_at=0 AND kind='stop' AND target_ref=?1",
+    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='gone' WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1",
     .Args = struct { session: []const u8 },
     .expect = .{ .at_most = 1 },
 });

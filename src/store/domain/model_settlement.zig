@@ -784,8 +784,9 @@ const insert_part = rsql.Write(.{
 
 const insert_item = rsql.Write(.{
     .sql = "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest," ++
-        "replay_omits_reasoning_text,phase,extras_content_id,part_count,message_content_id,hosted_action,hosted_pattern_content_id,call_failed) " ++
-        "VALUES(?1,?2,@session(?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        "replay_omits_reasoning_text,phase,extras_content_id,part_count,message_content_id,hosted_action,hosted_pattern_content_id,call_failed," ++
+        "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,rejection_code,rejection_content_id,acceptance_position,action_kind,call_label,call_subject,field_metadata) " ++
+        "VALUES(?1,?2,@session(?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
     .Args = struct {
         operation_id: u64,
         item_ordinal: u64,
@@ -802,6 +803,17 @@ const insert_item = rsql.Write(.{
         hosted_action: ?u64,
         hosted_pattern_content_id: ?u64,
         call_failed: bool,
+        call_ordinal: ?u64,
+        name_content_id: ?u64,
+        call_id_content_id: ?u64,
+        arguments_content_id: ?u64,
+        rejection_code: ?tool_proposal.Rejection,
+        rejection_content_id: ?u64,
+        acceptance_position: ?u64,
+        action_kind: ?u64,
+        label: ?tool_record.Description,
+        subject: ?tool_record.Description,
+        field_metadata: ?FieldCertificate.Bytes,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -815,8 +827,8 @@ const insert_hosted_target = rsql.Write(.{
 
 const insert_entry = rsql.Write(.{
     .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
-        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,?8,@now,?9,?10,?11,?12,?13,?14)",
+        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count,call_name_content_id,call_id_content_id,call_arguments_content_id) " ++
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,?8,@now,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
     .Args = struct {
         session: rsql.SessionHead,
         ordinal: ?u64,
@@ -832,36 +844,9 @@ const insert_entry = rsql.Write(.{
         attempt_ordinal: u64,
         extras_content_id: u64,
         part_count: u64,
-    },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-const update_entry_call = rsql.Write(.{
-    .sql = "UPDATE conversation_entry SET call_name_content_id=?3,call_id_content_id=?4,call_arguments_content_id=?5 " ++
-        "WHERE session_ref=@session(?1) AND session_position=?2 AND item_kind=3 AND call_name_content_id IS NULL",
-    .Args = struct { session: rsql.SessionHead, position: u64, name_content_id: u64, call_id_content_id: u64, arguments_content_id: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-const update_call = rsql.Write(.{
-    .sql = "UPDATE model_output_item SET call_ordinal=?2,name_content_id=?4,call_id_content_id=?5,arguments_content_id=?6," ++
-        "rejection_code=?7,rejection_content_id=?8,acceptance_position=?9,action_kind=?10,call_label=?11,call_subject=?12,field_metadata=?13 " ++
-        "WHERE operation_id=?1 AND item_ordinal=?3 AND session_ref=@session(?14) AND item_kind=3 AND call_ordinal IS NULL",
-    .Args = struct {
-        operation_id: u64,
-        call_ordinal: u64,
-        item_ordinal: u64,
-        name_content_id: u64,
-        call_id_content_id: u64,
-        arguments_content_id: u64,
-        rejection_code: ?tool_proposal.Rejection,
-        rejection_content_id: ?u64,
-        acceptance_position: ?u64,
-        action_kind: ?u64,
-        label: ?tool_record.Description,
-        subject: ?tool_record.Description,
-        field_metadata: FieldCertificate.Bytes,
-        session: rsql.SessionHead,
+        name_content_id: ?u64,
+        call_id_content_id: ?u64,
+        arguments_content_id: ?u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -938,7 +923,8 @@ const LookupVisitor = struct {
 };
 
 const DuplicateVisitor = struct {
-    batch: *Batch,
+    ids: *const DuplicateIds,
+    count: *const u8,
     rows: u8 = 0,
     overflow: bool = false,
     lowest: ?u8 = null,
@@ -949,7 +935,7 @@ const DuplicateVisitor = struct {
             return false;
         }
         visitor.rows += 1;
-        for (visitor.batch.ids.digests[0..visitor.batch.digest_count], 0..) |*candidate, index| {
+        for (visitor.ids.digests[0..visitor.count.*], 0..) |*candidate, index| {
             if (!std.mem.eql(u8, candidate, &row.digest)) continue;
             if (visitor.lowest == null or index < visitor.lowest.?) visitor.lowest = @intCast(index);
             break;
@@ -1003,7 +989,7 @@ pub const Batch = struct {
     withdrawn: [batch_identities]bool,
     history_visitor: HistoryVisitor,
     history_needed: bool,
-    kind: enum { items, calls },
+    inspected: bool,
     start: u64,
     end: u64,
     stopped: ?anyerror,
@@ -1013,9 +999,12 @@ pub const Batch = struct {
     identity_count: u16,
     ids: DuplicateIds,
     digest_count: u8,
+    call_ids: DuplicateIds,
+    call_count: u8,
     lookups: [max_lookups]LookupVisitor,
     lookup_count: u8,
     duplicates: DuplicateVisitor,
+    call_duplicates: DuplicateVisitor,
 
     noinline fn queueHistory(batch: *Batch, a: anytype, operation_id: u64, output: *const ValidatedOutput, io: std.Io) !void {
         @setEvalBranchQuota(20_000);
@@ -1034,7 +1023,7 @@ pub const Batch = struct {
         var reader = try OutputMetadataReader.init(io, output.metadata);
         reader.offset = batch.start;
         var index: usize = 0;
-        while (index < batch.digest_count) {
+        while (index < batch.call_count) {
             const record = try reader.next() orelse return error.CorruptOutputMetadata;
             switch (record.tag) {
                 .name => if (record.decoded_length <= tool_record.max_name_bytes) {
@@ -1049,8 +1038,7 @@ pub const Batch = struct {
         a.readEachFrom(historical_names, args, batch_items, &batch.history_visitor);
     }
 
-    fn reset(batch: *Batch, kind: @FieldType(Batch, "kind"), start: u64) void {
-        batch.kind = kind;
+    fn reset(batch: *Batch, start: u64) void {
         batch.withdrawn = @splat(false);
         batch.history_needed = false;
         batch.start = start;
@@ -1059,8 +1047,10 @@ pub const Batch = struct {
         batch.last = false;
         batch.identity_count = 0;
         batch.digest_count = 0;
+        batch.call_count = 0;
         batch.lookup_count = 0;
-        batch.duplicates = .{ .batch = batch };
+        batch.duplicates = .{ .ids = &batch.ids, .count = &batch.digest_count };
+        batch.call_duplicates = .{ .ids = &batch.call_ids, .count = &batch.call_count };
     }
 
     fn stop(batch: *Batch, failure: ?anyerror, at: u64) void {
@@ -1133,35 +1123,32 @@ pub const Batch = struct {
         }
     }
 
-    fn queueReads(batch: *Batch, a: anytype, operation_id: u64, output: *const ValidatedOutput, io: std.Io) !void {
-        @setEvalBranchQuota(20_000);
+    fn queueReads(batch: *Batch, a: anytype, operation_id: u64, output: *const ValidatedOutput, io: std.Io, written: bool) !void {
         batch.queueContentReads(a);
-        if (batch.digest_count == 0) return;
-        if (batch.kind == .calls and batch.history_needed) try batch.queueHistory(a, operation_id, output, io);
-        batch.ids.operation_id = operation_id;
-        if (batch.digest_count <= narrow_width) {
-            const args = batch.ids.args(duplicate_items, narrow_width, batch.digest_count);
-            switch (batch.kind) {
-                .items => a.readEachFrom(duplicate_items, args, batch_items + 1, &batch.duplicates),
-                .calls => a.readEachFrom(duplicate_calls, args, batch_items + 1, &batch.duplicates),
-            }
-        } else {
-            const args = batch.ids.args(duplicate_items_wide, batch_items, batch.digest_count);
-            switch (batch.kind) {
-                .items => a.readEachFrom(duplicate_items_wide, args, batch_items + 1, &batch.duplicates),
-                .calls => a.readEachFrom(duplicate_calls_wide, args, batch_items + 1, &batch.duplicates),
-            }
-        }
+        if (batch.history_needed) try batch.queueHistory(a, operation_id, output, io);
+        if (!written) return;
+        queueDuplicates(a, &batch.ids, batch.digest_count, operation_id, .{ duplicate_items, duplicate_items_wide }, &batch.duplicates);
+        queueDuplicates(a, &batch.call_ids, batch.call_count, operation_id, .{ duplicate_calls, duplicate_calls_wide }, &batch.call_duplicates);
+    }
+
+    fn queueDuplicates(a: anytype, ids: *DuplicateIds, count: u8, operation_id: u64, comptime reads: anytype, visitor: *DuplicateVisitor) void {
+        @setEvalBranchQuota(20_000);
+        if (count == 0) return;
+        ids.operation_id = operation_id;
+        if (count <= narrow_width) {
+            a.readEachFrom(reads[0], ids.args(reads[0], narrow_width, count), batch_items + 1, visitor);
+        } else a.readEachFrom(reads[1], ids.args(reads[1], batch_items, count), batch_items + 1, visitor);
     }
 
     fn checkReads(batch: *const Batch) error{CorruptStore}!void {
         for (batch.lookups[0..batch.lookup_count]) |visitor| if (visitor.overflow) return error.CorruptStore;
-        if (batch.duplicates.overflow) return error.CorruptStore;
+        if (batch.duplicates.overflow or batch.call_duplicates.overflow) return error.CorruptStore;
     }
 
-    fn duplicate(batch: *const Batch, index: u8) bool {
-        if (batch.duplicates.lowest) |lowest| if (lowest == index) return true;
-        for (batch.ids.digests[0..index]) |*earlier| if (std.mem.eql(u8, earlier, &batch.ids.digests[index])) return true;
+    fn duplicate(visitor: *const DuplicateVisitor, index: u8) bool {
+        if (visitor.lowest) |lowest| if (lowest == index) return true;
+        const digests = &visitor.ids.digests;
+        for (digests[0..index]) |*earlier| if (std.mem.eql(u8, earlier, &digests[index])) return true;
         return false;
     }
 };
@@ -1180,8 +1167,9 @@ fn recordImport(record: *const OutputMetadataRecord) ?content_domain.Import {
     return .{ .digest = record.content_digest, .length = length, .private = private };
 }
 
-noinline fn collectItems(batch: *Batch, output: *const ValidatedOutput, io: std.Io, start: u64, resuming: bool, cut: *?u64) void {
-    var units: ItemUnits = .start(batch, start, resuming, output.answer_length, output.answer_item_ordinal);
+noinline fn collectItems(batch: *Batch, output: *const ValidatedOutput, io: std.Io, start: u64, resuming: bool, offered: ?*const tool_record.Offered, cut: *?u64) void {
+    const empty_answer = if (output.answer_length == 0) output.answer_item_ordinal else null;
+    var units: ItemUnits = .start(batch, start, resuming, empty_answer, if (offered) |tools| .{ .output = output, .io = io, .offered = tools } else null);
     defer cut.* = units.cut;
     var reader = OutputMetadataReader.init(io, output.metadata) catch |err| return batch.stop(err, start);
     reader.offset = start;
@@ -1199,25 +1187,36 @@ noinline fn collectItems(batch: *Batch, output: *const ValidatedOutput, io: std.
 
 const ItemUnits = struct {
     batch: *Batch,
+    inspection: ?Inspection,
     empty_answer: ?u64,
     resuming: bool,
     unit_start: u64,
     unit_identities: u16,
+    unit_calls: u8,
+    unit_history: bool,
     unfit: bool,
     boundary: ?PartBoundary,
     cut: ?u64,
+    call: CallShape,
 
-    fn start(batch: *Batch, offset: u64, resuming: bool, answer_length: u64, answer_item_ordinal: ?u64) ItemUnits {
-        batch.reset(.items, offset);
+    const Inspection = struct { output: *const ValidatedOutput, io: std.Io, offered: *const tool_record.Offered };
+
+    fn start(batch: *Batch, offset: u64, resuming: bool, empty_answer: ?u64, inspection: ?Inspection) ItemUnits {
+        batch.reset(offset);
+        batch.inspected = inspection != null;
         return .{
             .batch = batch,
-            .empty_answer = if (answer_length == 0) answer_item_ordinal else null,
+            .inspection = inspection,
+            .empty_answer = empty_answer,
             .resuming = resuming,
             .unit_start = offset,
             .unit_identities = batch.identity_count,
+            .unit_calls = 0,
+            .unit_history = false,
             .unfit = false,
             .boundary = null,
             .cut = null,
+            .call = .{},
         };
     }
 
@@ -1227,6 +1226,8 @@ const ItemUnits = struct {
             if (record.tag == .item and !units.unfit and units.empty_answer == record.ordinal and !batch.add(content_domain.empty_content)) units.markUnfit();
             if (units.unfit and batch.digest_count != 0) {
                 batch.identity_count = units.unit_identities;
+                batch.call_count = units.unit_calls;
+                batch.history_needed = units.unit_history;
                 return units.unit_start;
             }
             if (record.tag == .item and !units.resuming) {
@@ -1235,9 +1236,15 @@ const ItemUnits = struct {
             }
             units.unit_start = after;
             units.unit_identities = batch.identity_count;
+            units.unit_calls = batch.call_count;
+            units.unit_history = batch.history_needed;
             return if (units.unfit or units.resuming or batch.digest_count == batch_items) after else null;
         }
-        if (record.tag == .name or record.tag == .call_id or record.tag == .arguments) return null;
+        if (record.tag == .name or record.tag == .call_id or record.tag == .arguments) {
+            const fields = (units.call.accept(record.*) catch return null) orelse return null;
+            if (!units.unfit) units.takeCall(&fields);
+            return null;
+        }
         const value = recordImport(record) orelse return null;
         if (units.unfit) return null;
         if (!batch.add(value)) {
@@ -1246,6 +1253,29 @@ const ItemUnits = struct {
         }
         if (record.tag == .extras and record.scope == .part) units.boundary = .{ .offset = after, .identities = batch.identity_count };
         return null;
+    }
+
+    fn takeCall(units: *ItemUnits, fields: *const CallShape.Fields) void {
+        const batch = units.batch;
+        const name, const call_id, const arguments = fields.*;
+        for (fields) |*field| if (!batch.add(recordImport(field).?)) return units.markUnfit();
+        defer {
+            batch.call_ids.digests[batch.call_count] = call_id.content_digest;
+            batch.call_count += 1;
+        }
+        const inspection = units.inspection orelse return;
+        if (inspectOutputCall(inspection.io, inspection.output.source, name, arguments, inspection.offered)) |facts| {
+            if (facts.tool == null and !facts.removed) {
+                batch.history_needed = true;
+                if (!batch.add(.ofBytes(tool_defs.removed_tool_result, false))) return units.markUnfit();
+            }
+            if (tool_defs.classifyCall(&facts)) |code| {
+                var buffer: [192]u8 = undefined;
+                if (rejectionText(inspection.io, inspection.output, code, &facts, name, &buffer)) |text| {
+                    if (!batch.add(.ofBytes(text, false))) return units.markUnfit();
+                } else |_| {}
+            }
+        } else |_| {}
     }
 
     fn markUnfit(units: *ItemUnits) void {
@@ -1258,50 +1288,6 @@ const ItemUnits = struct {
 };
 
 const PartBoundary = struct { offset: u64, identities: u16 };
-
-noinline fn collectCalls(batch: *Batch, output: *const ValidatedOutput, io: std.Io, start: u64, offered: *const tool_record.Offered) void {
-    @setEvalBranchQuota(20_000);
-    comptime std.debug.assert(batch_identities >= 4 * batch_items + 1);
-    batch.reset(.calls, start);
-    var reader = OutputMetadataReader.init(io, output.metadata) catch |err| return batch.stop(err, start);
-    reader.offset = start;
-    var shape: CallShape = .{};
-    while (true) {
-        const record_start = reader.offset;
-        const record = (reader.next() catch |err| return batch.stop(err, record_start)) orelse {
-            batch.end = reader.offset;
-            batch.last = true;
-            return;
-        };
-        const fields = (shape.accept(record) catch return batch.stop(null, record_start)) orelse continue;
-        const name_record, const call_id_record, _ = fields;
-        for (&fields) |*field| {
-            const fits = batch.add(recordImport(field).?);
-            std.debug.assert(fits);
-        }
-        if (inspectOutputCall(io, output.source, name_record, record, offered)) |facts| {
-            const provisional = facts.tool == null and !facts.removed;
-            if (provisional) {
-                batch.history_needed = true;
-                const fits = batch.add(.ofBytes(tool_defs.removed_tool_result, false));
-                std.debug.assert(fits);
-            }
-            if (tool_defs.classifyCall(&facts)) |code| {
-                var buffer: [192]u8 = undefined;
-                if (rejectionText(io, output, code, &facts, name_record, &buffer)) |text| {
-                    const fits = batch.add(.ofBytes(text, false));
-                    std.debug.assert(fits);
-                } else |_| {}
-            }
-        } else |_| {}
-        batch.ids.digests[batch.digest_count] = call_id_record.content_digest;
-        batch.digest_count += 1;
-        if (batch.digest_count == batch_items) {
-            batch.end = reader.offset;
-            return;
-        }
-    }
-}
 
 fn rejectionText(io: std.Io, output: *const ValidatedOutput, code: tool_proposal.Rejection, facts: *const tool_defs.CallFacts, name: OutputMetadataRecord, buffer: *[192]u8) ![]const u8 {
     var rejected_name: output_format.NameReader = .{ .io = io, .file = output.source, .position = name.start, .end = try name.end() };
@@ -1405,8 +1391,8 @@ pub const SettleSuccess = struct {
         r.read(pending_messages, .{ .operation_id = operation_id }, &t.pending);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
-        collectItems(batch, t.input.output, t.input.io, 0, false, &t.oversized.cut);
-        try batch.queueReads(r, operation_id, t.input.output, t.input.io);
+        collectItems(batch, t.input.output, t.input.io, 0, false, null, &t.oversized.cut);
+        try batch.queueReads(r, operation_id, t.input.output, t.input.io, false);
         return .{ .round = .facts };
     }
 
@@ -1430,7 +1416,6 @@ pub const SettleSuccess = struct {
         const batch = t.input.batch;
         const positions = try r.positions(row.session);
         const first_item_position = try positions.take(output.item_count);
-        const call_items = try OutputMetadataReader.init(io, output.metadata);
         t.settlement = .{
             .io = io,
             .binding = binding,
@@ -1444,9 +1429,7 @@ pub const SettleSuccess = struct {
             .entry_base = t.facts.entry_base,
             .permission_mode = t.facts.permission_mode,
             .revision = t.facts.revision.get(),
-            .call_items = call_items,
         };
-        t.settlement.call_item = try t.settlement.call_items.nextItem();
     }
 
     noinline fn finish(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
@@ -1542,39 +1525,25 @@ const Settlement = struct {
     answer_id: ?u64 = null,
     usage_seen: bool = false,
     usage: ?output_format.Usage = null,
-    call_items: OutputMetadataReader,
-    call_item: ?OutputMetadataRecord = null,
 
     fn advance(s: *Settlement, a: anytype, batch: *Batch, oversized: *Oversized) !bool {
         while (true) {
-            switch (batch.kind) {
-                .items => {
-                    try s.writeItems(a, batch, oversized);
-                    if (oversized.paused) |paused| {
-                        collectItems(batch, s.output, s.io, paused.progress.offset, true, &oversized.cut);
-                    } else if (batch.last) {
-                        try s.itemsDone();
-                        oversized.cut = null;
-                        collectCalls(batch, s.output, s.io, 0, &s.tools);
-                    } else collectItems(batch, s.output, s.io, batch.end, false, &oversized.cut);
-                },
-                .calls => {
-                    try s.writeCalls(a, batch);
-                    if (batch.last) break;
-                    collectCalls(batch, s.output, s.io, batch.end, &s.tools);
-                },
-            }
+            try s.writeItems(a, batch, oversized);
+            if (oversized.paused) |paused| {
+                collectItems(batch, s.output, s.io, paused.progress.offset, true, &s.tools, &oversized.cut);
+            } else if (batch.last) {
+                try s.itemsDone();
+                return false;
+            } else collectItems(batch, s.output, s.io, batch.end, false, &s.tools, &oversized.cut);
             if (batch.identity_count != 0 or batch.digest_count != 0) {
-                try batch.queueReads(a, s.binding.operation_id, s.output, s.io);
+                try batch.queueReads(a, s.binding.operation_id, s.output, s.io, true);
                 return true;
             }
         }
-        if (s.imported_calls != s.output.call_count) return error.CorruptOutputMetadata;
-        return false;
     }
 
     fn itemsDone(s: *Settlement) !void {
-        if (s.imported_items != s.output.item_count) return error.CorruptOutputMetadata;
+        if (s.imported_items != s.output.item_count or s.imported_calls != s.output.call_count) return error.CorruptOutputMetadata;
         if (s.purpose == .assistant_response and s.output.answer_length != 0 and s.answer_id == null) return error.CorruptOutputMetadata;
     }
 
@@ -1597,6 +1566,7 @@ const Settlement = struct {
         reader.offset = batch.start;
         var region_start = batch.start;
         var index: u8 = 0;
+        var call_index: u8 = 0;
         while (reader.offset < batch.end) {
             const record_start = reader.offset;
             const record = try reader.next() orelse break;
@@ -1609,13 +1579,20 @@ const Settlement = struct {
             if (record.tag != .item) continue;
             defer region_start = reader.offset;
             try BatchOrder.item(record.ordinal, s.imported_items, index, batch.digest_count);
-            if (batch.duplicate(index)) return error.InvalidProviderEnvelope;
+            if (Batch.duplicate(&batch.duplicates, index)) return error.InvalidProviderEnvelope;
+            if (record.kind == .function_call and !batch.inspected and try s.callNeedsReads(region_start, reader.offset)) {
+                batch.end = region_start;
+                batch.last = false;
+                batch.stopped = null;
+                return;
+            }
             var progress: ItemProgress = .{ .offset = region_start };
             const neutral = try s.importItem(a, batch, record, region_start, reader.offset, &progress, oversized.cut) orelse {
                 oversized.paused = .{ .item_at = record_start, .region_start = region_start, .progress = progress };
                 return;
             };
-            try s.recordItem(a, batch, record, batch.ids.digests[index], neutral, .{ .start = region_start, .end = reader.offset });
+            try s.recordItem(a, batch, record, batch.ids.digests[index], neutral, .{ .start = region_start, .end = reader.offset }, call_index);
+            if (neutral.call != null) call_index += 1;
             index += 1;
         }
         if (batch.stopped) |err| return err;
@@ -1629,10 +1606,26 @@ const Settlement = struct {
         const record = try reader.next() orelse return error.CorruptOutputMetadata;
         const neutral = try s.importItem(a, batch, record, paused.region_start, reader.offset, &paused.progress, oversized.cut) orelse return;
         oversized.paused = null;
-        try s.recordItem(a, batch, record, record.id_digest, neutral, .{ .start = paused.region_start, .end = reader.offset });
+        try s.recordItem(a, batch, record, record.id_digest, neutral, .{ .start = paused.region_start, .end = reader.offset }, 0);
     }
 
-    fn recordItem(s: *Settlement, a: anytype, batch: *Batch, record: OutputMetadataRecord, id_digest: [32]u8, neutral: ImportedNeutral, region: struct { start: u64, end: u64 }) !void {
+    fn callNeedsReads(s: *Settlement, start: u64, end: u64) !bool {
+        var metadata = try OutputMetadataReader.init(s.io, s.output.metadata);
+        metadata.offset = start;
+        metadata.length = end;
+        var shape: CallShape = .{};
+        while (try metadata.next()) |record| {
+            if (record.tag == .item) break;
+            const name, _, const arguments = try shape.accept(record) orelse continue;
+            const facts = try inspectOutputCall(s.io, s.output.source, name, arguments, &s.tools);
+            return (facts.tool == null and !facts.removed) or tool_defs.classifyCall(&facts) != null;
+        }
+        return error.CorruptOutputMetadata;
+    }
+
+    fn recordItem(s: *Settlement, a: anytype, batch: *Batch, record: OutputMetadataRecord, id_digest: [32]u8, neutral: ImportedNeutral, region: struct { start: u64, end: u64 }, call_index: u8) !void {
+        const call: ?CallRow = if (neutral.call) |fields| try s.settleCall(a, batch, call_index, &fields) else null;
+        const call_ids: [3]?u64 = if (call) |row| row.content_ids else @splat(null);
         a.write(insert_item, .{
             .operation_id = s.binding.operation_id,
             .item_ordinal = record.ordinal,
@@ -1649,6 +1642,17 @@ const Settlement = struct {
             .hosted_action = neutral.hosted_action,
             .hosted_pattern_content_id = neutral.pattern,
             .call_failed = neutral.call_failed,
+            .call_ordinal = if (call != null) s.imported_calls else null,
+            .name_content_id = call_ids[0],
+            .call_id_content_id = call_ids[1],
+            .arguments_content_id = call_ids[2],
+            .rejection_code = if (call) |row| row.settled.rejection() else null,
+            .rejection_content_id = if (call) |row| row.rejection_content_id else null,
+            .acceptance_position = if (call) |row| row.acceptance_position else null,
+            .action_kind = if (call) |row| (if (row.settled.accepted() != null) @as(u64, 1) else null) else null,
+            .label = if (call) |row| row.label else null,
+            .subject = if (call) |row| row.subject else null,
+            .field_metadata = if (call) |row| row.field_metadata else null,
         });
         s.positions.event(session_state.proposed(s.binding.operation_id, record.kind == .function_call));
         const publication = output_item.Publication.of(s.purpose, record.kind, neutral.hosted_action != null);
@@ -1677,8 +1681,15 @@ const Settlement = struct {
             .attempt_ordinal = s.binding.attempt_ordinal,
             .extras_content_id = neutral.bag,
             .part_count = neutral.part_count,
+            .name_content_id = call_ids[0],
+            .call_id_content_id = call_ids[1],
+            .arguments_content_id = call_ids[2],
         });
         if (publication.entry) try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .assistant);
+        if (call) |*row| {
+            try s.bindCall(a, row);
+            s.imported_calls += 1;
+        }
     }
 
     noinline fn recordTargets(s: *Settlement, a: anytype, batch: *Batch, item_ordinal: u64, expected: u64, start: u64, end: u64) !void {
@@ -1701,6 +1712,8 @@ const Settlement = struct {
         metadata.offset = progress.offset;
         metadata.length = metadata_end;
         var shape: ItemShape = .{ .item = item, .text_length = progress.text_length, .part_count = progress.part_count };
+        var call_shape: CallShape = .{};
+        var call: ?CallShape.Fields = null;
         while (true) {
             if (cut) |at| if (metadata.offset == at) {
                 std.debug.assert(shape.idle());
@@ -1709,6 +1722,10 @@ const Settlement = struct {
             };
             const record = try metadata.next() orelse break;
             if (record.tag == .item) break;
+            if (try call_shape.accept(record)) |fields| {
+                if (call != null or fields[2].ordinal != item.ordinal) return error.CorruptOutputMetadata;
+                call = fields;
+            }
             const import = try shape.accept(record, metadata.offset);
             const id = switch (import) {
                 .none => continue,
@@ -1729,7 +1746,10 @@ const Settlement = struct {
                 .extras_content_id = part.extras,
             });
         }
-        return try shape.finish();
+        if (!call_shape.whole() or (call != null) != (item.kind == .function_call)) return error.CorruptOutputMetadata;
+        var neutral = try shape.finish();
+        neutral.call = call;
+        return neutral;
     }
 
     fn importMessageText(s: *Settlement, a: anytype, batch: *Batch, text: OutputMetadataRecord, start: u64, end: u64) !u64 {
@@ -1756,30 +1776,12 @@ const Settlement = struct {
         return row.id;
     }
 
-    noinline fn writeCalls(s: *Settlement, a: anytype, batch: *Batch) !void {
-        var reader = try OutputMetadataReader.init(s.io, s.output.metadata);
-        reader.offset = batch.start;
-        var shape: CallShape = .{};
-        var index: u8 = 0;
-        while (reader.offset < batch.end) {
-            const record = try reader.next() orelse break;
-            const fields = try shape.accept(record) orelse continue;
-            while (s.call_item != null and s.call_item.?.ordinal < record.ordinal) s.call_item = try s.call_items.nextItem();
-            try BatchOrder.call(s.call_item, record.ordinal, index, batch.digest_count);
-            try s.importCall(a, batch, index, fields);
-            index += 1;
-            s.imported_calls += 1;
-        }
-        if (batch.stopped) |err| return err;
-        if (batch.last and !shape.whole()) return error.CorruptOutputMetadata;
-    }
-
-    fn importCall(s: *Settlement, a: anytype, batch: *Batch, index: u8, fields: [3]OutputMetadataRecord) !void {
-        const name, const call_id, const record = fields;
+    fn settleCall(s: *Settlement, a: anytype, batch: *Batch, index: u8, fields: *const CallShape.Fields) !CallRow {
+        const name, const call_id, const record = fields.*;
         const name_content_id = try s.importDecoded(a, batch, name);
         const call_id_content_id = try s.importDecoded(a, batch, call_id);
         const arguments_content_id = try s.importDecoded(a, batch, record);
-        if (batch.duplicate(index)) return error.InvalidProviderEnvelope;
+        if (Batch.duplicate(&batch.call_duplicates, index)) return error.InvalidProviderEnvelope;
         const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
         const settled = tool_defs.CallSettlement.of(&call_facts, s.permission_mode, s.first_item_position + record.ordinal);
         const rejection_content_id: ?u64 = if (settled.rejection()) |code| id: {
@@ -1794,43 +1796,25 @@ const Settlement = struct {
             }
             break :id row.id;
         } else null;
-        try s.recordCall(a, &fields, .{ name_content_id, call_id_content_id, arguments_content_id }, &call_facts, settled, rejection_content_id);
-    }
-
-    noinline fn recordCall(s: *Settlement, a: anytype, fields: *const [3]OutputMetadataRecord, content_ids: [3]u64, call_facts: *const tool_defs.CallFacts, settled: tool_defs.CallSettlement, rejection_content_id: ?u64) !void {
-        const record = fields[2];
-        const name_content_id, const call_id_content_id, const arguments_content_id = content_ids;
         var field_metadata: FieldCertificate.Bytes = undefined;
         for (fields.*, 0..) |field, at| FieldCertificate.write(&field_metadata, at, .{ .length = field.decoded_length, .digest = field.content_digest });
-        const label = try callLabel(call_facts, s.io, s.output.source, record);
         var subject: ?tool_record.Description = null;
         if (call_facts.subject()) |text| subject = try tool_record.Description.from(text);
-
-        a.write(update_call, .{
-            .operation_id = s.binding.operation_id,
-            .call_ordinal = s.imported_calls,
-            .item_ordinal = record.ordinal,
-            .name_content_id = name_content_id,
-            .call_id_content_id = call_id_content_id,
-            .arguments_content_id = arguments_content_id,
-            .rejection_code = settled.rejection(),
+        return .{
+            .content_ids = .{ name_content_id, call_id_content_id, arguments_content_id },
+            .facts = call_facts,
+            .settled = settled,
             .rejection_content_id = rejection_content_id,
             .acceptance_position = if (settled.rejection() != null) try s.positions.take(1) else null,
-            .action_kind = if (settled.accepted() != null) 1 else null,
-            .label = label,
+            .label = try callLabel(&call_facts, s.io, s.output.source, record),
             .subject = subject,
             .field_metadata = field_metadata,
-            .session = s.session,
-        });
-        a.write(update_entry_call, .{
-            .session = s.session,
-            .position = s.first_item_position + record.ordinal,
-            .name_content_id = name_content_id,
-            .call_id_content_id = call_id_content_id,
-            .arguments_content_id = arguments_content_id,
-        });
-        s.positions.event(.{ .call_recorded = .{ .operation = s.binding.operation_id, .rejected = settled.rejection() != null } });
-        const action = settled.accepted() orelse return;
+        };
+    }
+
+    noinline fn bindCall(s: *Settlement, a: anytype, call: *const CallRow) !void {
+        s.positions.event(.{ .call_recorded = .{ .operation = s.binding.operation_id, .rejected = call.settled.rejection() != null } });
+        const action = call.settled.accepted() orelse return;
         const action_id = try a.identity(.action_id);
         a.write(insert_action, .{
             .action_id = action_id,
@@ -1843,19 +1827,25 @@ const Settlement = struct {
             .approval_position = action.approval_position,
         });
         s.positions.event(.{ .call_bound = .{ .operation = s.binding.operation_id } });
-        if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call_facts.tool.?.name, action.authorized);
+        if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
         if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
     }
+};
+
+const CallRow = struct {
+    content_ids: [3]?u64,
+    facts: tool_defs.CallFacts,
+    settled: tool_defs.CallSettlement,
+    rejection_content_id: ?u64,
+    acceptance_position: ?u64,
+    label: ?tool_record.Description,
+    subject: ?tool_record.Description,
+    field_metadata: FieldCertificate.Bytes,
 };
 
 const BatchOrder = struct {
     fn item(ordinal: u64, imported: u64, index: u8, collected: u8) error{CorruptOutputMetadata}!void {
         if (ordinal != imported or index == collected) return error.CorruptOutputMetadata;
-    }
-
-    fn call(owner: ?OutputMetadataRecord, ordinal: u64, index: u8, collected: u8) error{CorruptOutputMetadata}!void {
-        const item_record = owner orelse return error.CorruptOutputMetadata;
-        if (item_record.ordinal != ordinal or item_record.kind != .function_call or index == collected) return error.CorruptOutputMetadata;
     }
 };
 
@@ -1889,7 +1879,7 @@ const CallShape = struct {
     }
 };
 
-const ImportedNeutral = struct { bag: u64, part_count: u64, text: ?u64, text_length: u64, text_digest: [32]u8, hosted_action: ?u64, pattern: ?u64, target_count: u64, call_failed: bool };
+const ImportedNeutral = struct { bag: u64, part_count: u64, text: ?u64, text_length: u64, text_digest: [32]u8, hosted_action: ?u64, pattern: ?u64, target_count: u64, call_failed: bool, call: ?CallShape.Fields = null };
 
 const ItemShape = struct {
     item: OutputMetadataRecord,
@@ -2035,7 +2025,7 @@ test "an item batch closes at a whole unit: when it is full, resuming, or a unit
     const cases = [_]Case{
         .{ .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.bag(2, .part) }, .{ .record = record.bag(3, .item) }, .{ .record = record.item(0) }, .{ .record = record.usage } }, .identities = 3, .digests = 1 },
         .{ .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.part(1) }, .{ .record = record.opaquePart(2) }, .{ .record = record.item(0) } }, .identities = 1, .digests = 1 },
-        .{ .steps = &.{ .{ .record = record.field(.name, 1) }, .{ .record = record.field(.call_id, 2) }, .{ .record = record.field(.arguments, 3) }, .{ .record = record.item(0) } }, .identities = 0, .digests = 1 },
+        .{ .steps = &.{ .{ .record = record.field(.name, 1) }, .{ .record = record.field(.call_id, 2) }, .{ .record = record.field(.arguments, 3) }, .{ .record = record.item(0) } }, .identities = 3, .digests = 1 },
         .{ .resuming = true, .steps = &.{ .{ .record = record.part(1) }, .{ .record = record.item(0), .closes = 20 } }, .identities = 1, .digests = 0 },
         .{ .resuming = true, .steps = &.{.{ .record = record.usage, .closes = 10 }}, .identities = 0, .digests = 0 },
         .{ .prefill = batch_identities - 1, .steps = &.{ .{ .record = record.item(0) }, .{ .record = record.part(1) }, .{ .record = record.part(2) }, .{ .record = record.part(3) }, .{ .record = record.item(1), .closes = 10 } }, .identities = batch_identities - 1, .digests = 1 },
@@ -2055,7 +2045,7 @@ test "an item batch closes at a whole unit: when it is full, resuming, or a unit
     defer std.testing.allocator.destroy(batch);
     for (cases, 0..) |case, at| {
         errdefer std.debug.print("case {d}\n", .{at});
-        var units: ItemUnits = .start(batch, 0, case.resuming, case.answer_length, case.answer_item_ordinal);
+        var units: ItemUnits = .start(batch, 0, case.resuming, if (case.answer_length == 0) case.answer_item_ordinal else null, null);
         for (0..case.prefill) |index| {
             var digest: [32]u8 = @splat(0xff);
             std.mem.writeInt(u16, digest[0..2], @intCast(index), .little);
@@ -2072,7 +2062,7 @@ test "an item batch closes at a whole unit: when it is full, resuming, or a unit
 test "an item batch closes at its item limit" {
     const batch = try std.testing.allocator.create(Batch);
     defer std.testing.allocator.destroy(batch);
-    var units: ItemUnits = .start(batch, 7, false, 1, null);
+    var units: ItemUnits = .start(batch, 7, false, null, null);
     for (1..batch_items + 1) |index| {
         const item: OutputMetadataRecord = .{ .tag = .item, .kind = .message, .ordinal = index, .start = 0, .length = 0 };
         try std.testing.expectEqual(if (index == batch_items) @as(?u64, index) else null, units.take(&item, index));
@@ -2127,8 +2117,7 @@ test "a call's name and call id, in either order, close with arguments of the sa
     }
 }
 
-test "a written record is the next one its batch collected: an item in ordinal order, a call under its own function call item" {
-    const R = OutputMetadataRecord;
+test "a written item is the next one its batch collected, in ordinal order" {
     const item_cases = [_]struct { ordinal: u64, imported: u64, index: u8, collected: u8, ok: bool }{
         .{ .ordinal = 0, .imported = 0, .index = 0, .collected = 1, .ok = true },
         .{ .ordinal = 4, .imported = 4, .index = 2, .collected = 3, .ok = true },
@@ -2140,21 +2129,6 @@ test "a written record is the next one its batch collected: an item in ordinal o
     };
     for (item_cases) |case| {
         const judged = BatchOrder.item(case.ordinal, case.imported, case.index, case.collected);
-        if (case.ok) try judged else try std.testing.expectError(error.CorruptOutputMetadata, judged);
-    }
-    const call_item: R = .{ .tag = .item, .kind = .function_call, .ordinal = 2, .start = 0, .length = 0 };
-    const message: R = .{ .tag = .item, .kind = .message, .ordinal = 2, .start = 0, .length = 0 };
-    const call_cases = [_]struct { owner: ?R, ordinal: u64, index: u8, collected: u8, ok: bool }{
-        .{ .owner = call_item, .ordinal = 2, .index = 0, .collected = 1, .ok = true },
-        .{ .owner = call_item, .ordinal = 2, .index = 15, .collected = 16, .ok = true },
-        .{ .owner = call_item, .ordinal = 2, .index = 1, .collected = 1, .ok = false },
-        .{ .owner = null, .ordinal = 2, .index = 0, .collected = 1, .ok = false },
-        .{ .owner = call_item, .ordinal = 3, .index = 0, .collected = 1, .ok = false },
-        .{ .owner = call_item, .ordinal = 1, .index = 0, .collected = 1, .ok = false },
-        .{ .owner = message, .ordinal = 2, .index = 0, .collected = 1, .ok = false },
-    };
-    for (call_cases) |case| {
-        const judged = BatchOrder.call(case.owner, case.ordinal, case.index, case.collected);
         if (case.ok) try judged else try std.testing.expectError(error.CorruptOutputMetadata, judged);
     }
 }

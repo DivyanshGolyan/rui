@@ -1,4 +1,5 @@
 const std = @import("std");
+const session_inbox = @import("session_inbox.zig");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
 const connection = @import("../../connection.zig");
@@ -208,7 +209,7 @@ const retrying_attempt = rsql.Read(.{
 });
 
 const owed_children = rsql.Read(.{
-    .sql = "SELECT target_ref AS child_ref FROM session_inbox @index(session_inbox_open) WHERE applied_at=0 AND kind='stop'",
+    .sql = "SELECT target_ref AS child_ref FROM session_inbox @index(session_inbox_open) WHERE " ++ session_inbox.openStop(""),
     .Args = struct {},
     .Row = struct { child_ref: Bounded(session_id.bytes) },
     .cardinality = .each,
