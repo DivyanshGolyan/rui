@@ -1848,7 +1848,6 @@ const Parser = struct {
             return .{ .session = k };
         }
         const arity = (expressionMarker(marker_name) orelse return p.refuseWith("rsql: unknown marker " ++ written)).arity;
-        if (std.mem.eql(u8, marker_name, "payload")) p.notSimple("@payload, a subquery on MySQL");
         try p.expectSymbol("(");
         const arguments = try p.expressions();
         try p.expectSymbol(")");
@@ -2372,7 +2371,7 @@ const expression_markers = [_]ExpressionMarker{
         .name = "payload",
         .arity = 1,
         .sqlite = arg_a ++ ".payload",
-        .mysql = "CASE WHEN " ++ arg_a ++ ".content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=" ++ arg_a ++ ".content_id AND content_chunk.chunk_index=0),X'') END",
+        .mysql = "CASE WHEN " ++ arg_a ++ ".content_id IS NOT NULL THEN coalesce(" ++ arg_a ++ ".head,X'') END",
     },
 };
 
@@ -3361,7 +3360,7 @@ test "@admits is rui_admits on SQLite and a slot per served position on MySQL, a
     try std.testing.expectEqualDeep(slots ++ &[_]Slot{.{ .argument = 0 }}, S.mysql.slots);
 }
 
-test "@payload is content's payload on SQLite and its one chunk on MySQL, NULL on both when the row is absent" {
+test "@payload is content's payload on SQLite and its head on MySQL, NULL on both when the row is absent" {
     const S = Read(.{
         .sql = "SELECT (SELECT @payload(content) FROM content WHERE content_id=t.outcome_content_id AND byte_length<=512) AS bytes FROM turn t WHERE t.turn_id=?1",
         .Args = struct { turn_id: u64 },
@@ -3370,7 +3369,7 @@ test "@payload is content's payload on SQLite and its one chunk on MySQL, NULL o
     });
     try std.testing.expectEqualStrings("SELECT (SELECT content.payload FROM content WHERE content_id=t.outcome_content_id AND byte_length<=512) AS bytes FROM turn t WHERE t.turn_id=?1", S.sql);
     try std.testing.expectEqualStrings(
-        "SELECT (SELECT CASE WHEN content.content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=content.content_id AND content_chunk.chunk_index=0),X'') END " ++
+        "SELECT (SELECT CASE WHEN content.content_id IS NOT NULL THEN coalesce(content.head,X'') END " ++
             "FROM content WHERE content_id=t.outcome_content_id AND byte_length<=512) AS bytes FROM turn t WHERE t.turn_id=?",
         comptime S.mysql.prepared(),
     );
@@ -3419,7 +3418,7 @@ test "a statement calls only the functions every engine spells, by argument coun
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT created_seq FROM session WHERE created_seq BETWEEN 1 AND 2", struct {}, Seq));
     try std.testing.expectEqualStrings("payload=REPEAT(X'00',byte_length)", comptime render(.mysql, "payload=zeroblob(byte_length)"));
     try std.testing.expectEqualStrings("substr(content.payload,1,1024)", comptime render(.sqlite, "substr(@payload(content),1,1024)"));
-    try std.testing.expectEqualStrings("SUBSTRING(CASE WHEN content.content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=content.content_id AND content_chunk.chunk_index=0),X'') END,1,1024)", comptime render(.mysql, "substr(@payload(content),1,1024)"));
+    try std.testing.expectEqualStrings("SUBSTRING(CASE WHEN content.content_id IS NOT NULL THEN coalesce(content.head,X'') END,1,1024)", comptime render(.mysql, "substr(@payload(content),1,1024)"));
     const text = "INSERT INTO turn(turn_id) WITH recent(turn_id) AS (SELECT count(*) AS n FROM turn) SELECT turn_id FROM recent";
     try std.testing.expectEqualStrings(text, comptime mysqlRendering(text).rendered.parts[0]);
 }
@@ -4422,7 +4421,7 @@ test "SQLite-only spellings MySQL would refuse at PREPARE are refused at build t
 test "bytes marker compares text with content payload across dialects" {
     try std.testing.expectEqualStrings("CAST(tool.name AS BLOB)=name.payload", comptime render(.sqlite, "@bytes(tool.name)=@payload(name)"));
     try std.testing.expectEqualStrings(
-        "CAST(tool.name AS BINARY)=CASE WHEN name.content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=name.content_id AND content_chunk.chunk_index=0),X'') END",
+        "CAST(tool.name AS BINARY)=CASE WHEN name.content_id IS NOT NULL THEN coalesce(name.head,X'') END",
         comptime render(.mysql, "@bytes(tool.name)=@payload(name)"),
     );
 }
@@ -4567,7 +4566,7 @@ test "a loop statement reads or writes one table by key or one index range, and 
         .{ .sql = "SELECT session_ref,count(*) AS turns FROM turn GROUP BY session_ref", .holds = "GROUP BY" },
         .{ .sql = "SELECT row_number() OVER (ORDER BY turn_id) AS rank FROM turn WHERE session_ref=?1", .holds = "a window" },
         .{ .sql = "SELECT DISTINCT session_ref FROM turn WHERE outcome_code IS NULL", .holds = "DISTINCT" },
-        .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .holds = "@payload, a subquery on MySQL" },
+        .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .holds = null },
         .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) SELECT ?1,action_id,?2 FROM action_operation WHERE action_id=?3", .holds = "an INSERT ... SELECT" },
         .{ .sql = "DELETE FROM action_stop WHERE stop_key=?1", .holds = "a DELETE" },
         .{ .sql = "SELECT turn_id FROM turn", .holds = "no WHERE, so it reads every row" },

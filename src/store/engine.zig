@@ -46,6 +46,8 @@ pub const Failure = error{
     CheckFailedAfterCommit,
 };
 
+pub const ContentRow = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8 };
+
 pub const ContentHost = struct {
     context: *anyopaque,
     chunk: *const fn (context: *anyopaque, id: u64, index: u64, n: usize) error{ContentWriteFailed}!*std.Io.Writer,
@@ -287,6 +289,13 @@ pub const Engine = union(Kind) {
         return switch (e.*) {
             .sqlite => unreachable,
             .mysql => |*s| s.beginChunk(id, index, now),
+        };
+    }
+
+    pub inline fn beginHead(e: *Engine, row: *const ContentRow, now: i64) Failure!*std.Io.Writer {
+        return switch (e.*) {
+            .sqlite => unreachable,
+            .mysql => |*s| s.beginHead(row, now),
         };
     }
 
