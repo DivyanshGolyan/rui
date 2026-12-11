@@ -798,6 +798,11 @@ pub fn recover(self: *Mysql) bool {
     return true;
 }
 
+pub fn rolledBackGroup(self: *const Mysql) bool {
+    const err = self.state.failure orelse return false;
+    return err == error.GroupRolledBack;
+}
+
 pub fn rewinds(self: *const Mysql) bool {
     return mysql_commit.rewinds(commitFacts(self.state));
 }

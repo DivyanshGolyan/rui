@@ -696,7 +696,7 @@ pub const Store = struct {
         if (!self.loss().rewind_pending) return;
         std.debug.assert(self.queue().owned());
         self.loss().rewind_pending = false;
-        const rolled_back = self.engine.mysql.state.failure == error.GroupRolledBack;
+        const rolled_back = self.engine.mysql.rolledBackGroup();
         if (!self.engine.mysql.rewind()) {
             stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
             self.loss().fence(&self.fenced);
@@ -3170,7 +3170,7 @@ fn settleBatch(context: *anyopaque) Queue.Settlement {
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
     if (self.engine == .mysql and self.engine.mysql.rewinds()) {
-        if (self.engine.mysql.state.failure == error.GroupRolledBack) self.loss().redo_alone = true;
+        if (self.engine.mysql.rolledBackGroup()) self.loss().redo_alone = true;
         self.loss().rewind_pending = true;
         self.loss().redo.store(true, .release);
         return err;
