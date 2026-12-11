@@ -222,7 +222,7 @@ class MatrixTest(unittest.TestCase):
         def worlds():
             yield [("sqlite", sqlite), ("mysql", mysql)]
 
-        names = ("fresh_callers", "model_discovery", "restrictions", "discovery", "attached_child")
+        names = ("fresh_callers", "model_discovery", "restrictions", "discovery", "attached_child", "child_model_refusal")
         mocks = {name: Mock() for name in names}
         with patch.object(cases, "profile_worlds", worlds), patch.multiple(cases, **mocks):
             cases.main()
