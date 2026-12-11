@@ -1758,22 +1758,15 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null });
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null, null });
         defer self.queue().release();
         try handoff(context);
     }
 
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionLaunchHandoffHeld, .{ self, binding, ticket, admission });
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket, admission });
         defer self.queue().release();
         try handoff(context, watch);
-    }
-
-    fn withActionLaunchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
-        const known = watch orelse return withActionDispatchHandoffHeld(self, binding, ticket);
-        if (ticket == null or !self.durable(ticket.?)) try self.settle();
-        if (self.mayHaveControl(&known.session, known.generation)) return withActionDispatchHandoffHeld(self, binding, ticket);
-        return known;
     }
 
     fn mayHaveControl(self: *Store, session: *const change_ring.Id, since: u64) bool {
@@ -1783,15 +1776,19 @@ pub const Store = struct {
         return changes.mayHave(session, since, changes.newest, .control);
     }
 
-    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
+    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
         const entry = try enter(self, .none);
         defer entry.release();
+        if (watch) |known| {
+            if (ticket == null or !self.durable(ticket.?)) try self.settle();
+            if (!self.mayHaveControl(&known.session, known.generation)) return known;
+        }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const generation = self.recordedGeneration();
-        const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
+        const facts = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
         if (ticket == null or !self.durable(ticket.?)) try self.settle();
-        return watch;
+        return facts;
     }
 
     pub fn recordedGeneration(self: *Store) u64 {
@@ -2047,7 +2044,7 @@ pub const Store = struct {
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
         const ready = &self.identities().ready;
-        const queued = self.catchUpReady(&access, false);
+        const queued = self.catchUpReady(&access, false, null);
         var oracle: readiness_domain.Oracle = .{};
         defer if (@import("builtin").is_test) oracle.deinit();
         if (@import("builtin").is_test) {
@@ -2082,10 +2079,10 @@ pub const Store = struct {
         return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
-    fn catchUpReady(self: *Store, reader: anytype, touching: bool) ?readiness_domain.Ready.Queued {
+    fn catchUpReady(self: *Store, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) ?readiness_domain.Ready.Queued {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null);
+        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null, committed);
     }
 
     pub fn nextOwedStop(self: *Store) !?action_domain.OwedStop {
@@ -2723,13 +2720,14 @@ const Loss = struct {
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
-const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch));
+const admission_scratch_bytes = 28448;
+const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
 const accepted_settlement_growth = 19760;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != @sizeOf(model_settlement_domain.Batch))
+    if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != admission_scratch_bytes)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -3047,7 +3045,8 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     var survey: model_admission_domain.DispatchSurvey = .{};
     if (surveyed) survey.queue(&reads, false);
     const ready = &self.identities().ready;
-    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
+    const committed: ?*const rsql.HeadsRead = if (comptime @hasField(@TypeOf(writer.*), "heads_read")) writer.heads_read else null;
+    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true, committed) else null;
     const oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();

@@ -370,7 +370,7 @@ pub const FindTools = struct {
     }
 
     noinline fn select(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
-        const selected = try t.later.saved.selection();
+        const selected = try t.later.saved.selection(try t.input.arena.create(tool_set.SelectionDetail));
         t.later = .{ .selected = selected };
         tool_set.lookupSelection(r, &t.later.selected);
         return .{ .round = .selected };

@@ -31,10 +31,31 @@ const insert_record = rsql.Write(.{
 });
 
 const insert_set = rsql.Write(.{
-    .sql = "INSERT INTO tool_set(tool_set_id,digest,member_count) VALUES(?1,?2,?3)",
-    .Args = struct { id: u64, digest: [32]u8, count: u64 },
+    .sql = "INSERT INTO tool_set(tool_set_id,digest,member_count,detail) VALUES(?1,?2,?3,?4)",
+    .Args = struct { id: u64, digest: [32]u8, count: u64, detail: ?[]const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
+
+pub fn detailSql(comptime set_column: []const u8) []const u8 {
+    comptime {
+        var members: []const u8 = "";
+        for (std.enums.values(tool_record.Owner)) |owner| {
+            members = members ++ (if (members.len == 0) "" else ",") ++ "'" ++ @tagName(owner) ++ "',@json(coalesce((SELECT @json_list(tool.name) FROM tool_set_member member " ++
+                "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ " AND tool.owner='" ++ @tagName(owner) ++ "'),'[]'))";
+        }
+        return "json_object(" ++ members ++ ")";
+    }
+}
+
+const write_detail = rsql.Write(.{
+    .sql = "UPDATE tool_set SET detail=" ++ detailSql("?1") ++ " WHERE tool_set_id=?1",
+    .Args = struct { id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub fn providerCountSql(comptime set_alias: []const u8) []const u8 {
+    return "@json_length(" ++ set_alias ++ ".detail,'$.provider')";
+}
 
 pub fn offeredSetSql(comptime revision_alias: []const u8) []const u8 {
     return "coalesce(" ++ revision_alias ++ ".loaded_tool_set_id," ++ revision_alias ++ ".tool_set_id)";
@@ -192,7 +213,8 @@ pub const SaveHostToolSet = struct {
                 return .{ .round = .texts };
             }
             const set_id = try r.identity(.tool_set_id);
-            insertHostToolSet(r, offered, t.input.digest, set_id);
+            insertHostToolSet(r, offered, t.input.digest, set_id, null);
+            r.write(write_detail, .{ .id = set_id });
             if (t.input.point) pointHostToolSet(r, set_id);
             t.set_id = set_id;
             return .commit;
@@ -317,8 +339,8 @@ pub const host_tool_records = rsql.Read(.{
 
 pub const host_tool_record_batch = 16;
 
-pub fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, digest: *const [32]u8, set_id: u64) void {
-    a.write(insert_set, .{ .id = set_id, .digest = digest.*, .count = tool_set.records.len });
+pub fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, digest: *const [32]u8, set_id: u64, detail: ?[]const u8) void {
+    a.write(insert_set, .{ .id = set_id, .digest = digest.*, .count = tool_set.records.len, .detail = detail });
     for (tool_set.records, 0..) |*each, ordinal| {
         const policy = storedPolicy(each);
         a.writeCount(insert_tool_set_member, .{
@@ -348,10 +370,15 @@ pub const AppSet = struct {
     set_id: ?u64 = null,
 };
 
-pub fn insertAppToolSet(a: anytype, saving: *AppSaving, declaration: *const app_tools.Declaration, digest: *const [32]u8) !u64 {
-    try saving.insert(a);
+pub fn insertAppToolSet(a: anytype, apps: *AppSet, detail_arena: std.mem.Allocator) !u64 {
+    try apps.saving.insert(a);
     const set_id = try a.identity(.tool_set_id);
-    insertHostToolSet(a, &declaration.toolSet(), digest, set_id);
+    const declared = apps.declaration.?.toolSet();
+    var members: [app_tools.max_records]tool_record.DetailMember = undefined;
+    if (declared.records.len > members.len) return error.CorruptStore;
+    for (declared.records, members[0..declared.records.len]) |*record, *member| member.* = .{ .owner = record.owner, .name = record.name };
+    const detail = try detail_arena.create([tool_record.setDetailBytes(app_tools.max_records)]u8);
+    insertHostToolSet(a, &declared, &apps.digest, set_id, tool_record.setDetail(detail, members[0..declared.records.len]));
     return set_id;
 }
 
@@ -374,20 +401,43 @@ pub fn storedAppPolicy(owner: tool_record.Owner, replay: []const u8, restart_lim
     return policy;
 }
 
+pub const SelectionDetail = Bounded(tool_record.namesDetailBytes(tool_name.max_names_bytes, tool_name.max_tools));
+
 pub const Selection = struct {
     names: *const command_input.ToolsField,
     digest: [32]u8,
+    detail: []const u8,
     set: lookup_set.Result = null,
 
-    pub fn of(tool_set: *const tool_record.HostToolSet, names: *const command_input.ToolsField) ?Selection {
+    pub fn of(tool_set: *const tool_record.HostToolSet, names: *const command_input.ToolsField, detail: *SelectionDetail) ?Selection {
         var digest: tool_record.SetDigest = .init();
+        var owners: [tool_name.max_tools]tool_record.Owner = undefined;
+        var count: usize = 0;
         var each = names.iterator();
-        while (each.next()) |name| switch (tool_set.resolve(name)) {
-            .found => |index| digest.add(&tool_set.digests[index]),
-            .app => |index| digest.add(&tool_set.app_digests[index]),
-            .unknown_tool, .mcp_server_unavailable => return null,
-        };
-        return .{ .names = names, .digest = digest.final() };
+        while (each.next()) |name| : (count += 1) {
+            if (count == owners.len) return null;
+            const record = switch (tool_set.resolve(name)) {
+                .found => |index| found: {
+                    digest.add(&tool_set.digests[index]);
+                    break :found &tool_set.records[index];
+                },
+                .app => |index| app: {
+                    digest.add(&tool_set.app_digests[index]);
+                    break :app &tool_set.apps[index];
+                },
+                .unknown_tool, .mcp_server_unavailable => return null,
+            };
+            owners[count] = record.owner;
+        }
+        return .init(names, digest.final(), owners[0..count], detail);
+    }
+
+    pub fn init(names: *const command_input.ToolsField, digest: [32]u8, owners: []const tool_record.Owner, detail: *SelectionDetail) Selection {
+        var members: [tool_name.max_tools]tool_record.DetailMember = undefined;
+        var each = names.iterator();
+        for (owners, members[0..owners.len]) |owner, *member| member.* = .{ .owner = owner, .name = each.next().? };
+        detail.len = tool_record.setDetail(&detail.bytes, members[0..owners.len]).len;
+        return .{ .names = names, .digest = digest, .detail = detail.slice() };
     }
 };
 
@@ -415,6 +465,8 @@ const selection_records = rsql.Read(.{
 pub const SavedSelection = struct {
     names: *const command_input.ToolsField,
     digest: tool_record.SetDigest = .init(),
+    owner_bits: [owner_tag_bits]Positions = @splat(.empty),
+    matched: Positions = .empty,
     count: usize = 0,
     invalid: bool = false,
 
@@ -426,14 +478,30 @@ pub const SavedSelection = struct {
         a.readEach(selection_records, .{ .set = source_set }, tool_name.max_tools + 1, self);
     }
 
-    pub fn selection(self: *SavedSelection) !Selection {
-        if (self.invalid or self.count != self.names.count) return error.CorruptStore;
-        return .{ .names = self.names, .digest = self.digest.final() };
+    const owner_tag_bits = @bitSizeOf(@typeInfo(tool_record.Owner).@"enum".tag_type);
+    const Positions = std.bit_set.IntegerBitSet(tool_name.max_tools);
+
+    pub fn selection(self: *SavedSelection, detail: *SelectionDetail) !Selection {
+        if (self.invalid or self.count != self.names.count or self.matched.count() != self.count) return error.CorruptStore;
+        var owners: [tool_name.max_tools]tool_record.Owner = undefined;
+        for (owners[0..self.count], 0..) |*owner, position| {
+            var tag: @typeInfo(tool_record.Owner).@"enum".tag_type = 0;
+            for (self.owner_bits, 0..) |bits, bit| tag |= @as(@TypeOf(tag), @intFromBool(bits.isSet(position))) << @intCast(bit);
+            owner.* = std.enums.fromInt(tool_record.Owner, tag) orelse return error.CorruptStore;
+        }
+        return .init(self.names, self.digest.final(), owners[0..self.count], detail);
     }
 
     pub fn visit(self: *SavedSelection, row: *const selection_records.Row) bool {
         var names = self.names.iterator();
-        while (names.next()) |name| if (std.mem.eql(u8, name, row.name.slice())) {
+        var position: usize = 0;
+        while (names.next()) |name| : (position += 1) if (std.mem.eql(u8, name, row.name.slice())) {
+            if (position == tool_name.max_tools) {
+                self.invalid = true;
+                return false;
+            }
+            self.matched.set(position);
+            for (&self.owner_bits, 0..) |*bits, bit| bits.setValue(position, (@backingInt(row.owner) >> @intCast(bit)) & 1 == 1);
             const app = storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms) catch {
                 self.invalid = true;
                 return false;
@@ -462,7 +530,7 @@ pub fn lookupSelection(a: anytype, selection: *Selection) void {
 pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64, app_set: u64) !u64 {
     if (selection.set) |row| return row.tool_set_id.get();
     const set_id = try a.identity(.tool_set_id);
-    a.write(insert_set, .{ .id = set_id, .digest = selection.digest, .count = selection.names.count });
+    a.write(insert_set, .{ .id = set_id, .digest = selection.digest, .count = selection.names.count, .detail = selection.detail });
     var names = selection.names.iterator();
     var ordinal: u64 = 0;
     while (names.next()) |name| : (ordinal += 1) a.writeCount(insert_selected_member, .{ .set = set_id, .ordinal = ordinal, .source = source_set, .name = name, .app = app_set }, 1);
@@ -575,12 +643,14 @@ pub const LaneApps = struct {
 
 pub const Member = struct {
     name: Bounded(tool_record.max_name_bytes),
+    owner: tool_record.Owner,
     source: u64,
     digest: [32]u8,
 };
 
 pub const Interning = struct {
     digest: [32]u8 = undefined,
+    detail: Bounded(tool_record.setDetailBytes(tool_name.max_offered_tools)) = .{},
     saved: lookup_set.Result = null,
     inserted: bool = false,
 
@@ -594,7 +664,11 @@ pub const Interning = struct {
     pub fn finish(interning: *Interning, a: anytype, members: []const Member) !u64 {
         if (interning.saved) |row| return row.tool_set_id.get();
         const id = try a.identity(.tool_set_id);
-        a.write(insert_set, .{ .id = id, .digest = interning.digest, .count = members.len });
+        var named: [tool_name.max_offered_tools]tool_record.DetailMember = undefined;
+        if (members.len > named.len) return error.CorruptStore;
+        for (members, named[0..members.len]) |*member, *each| each.* = .{ .owner = member.owner, .name = member.name.slice() };
+        interning.detail.len = tool_record.setDetail(&interning.detail.bytes, named[0..members.len]).len;
+        a.write(insert_set, .{ .id = id, .digest = interning.digest, .count = members.len, .detail = interning.detail.slice() });
         var ordinal: u64 = 0;
         for (members) |*member| {
             a.writeCount(insert_selected_member, .{ .set = id, .ordinal = ordinal, .source = member.source, .name = member.name.slice(), .app = 0 }, 1);
@@ -638,7 +712,8 @@ const SelectedMemberRecorder = struct {
 
 test "Selection finishSelection writes each selected member with the given source set and app set in name order" {
     var names = try command_input.ToolsField.of(&.{ "ask", "read_transcript" });
-    const selection: Selection = .{ .names = &names, .digest = @splat(0) };
+    var detail: SelectionDetail = .{};
+    const selection: Selection = .init(&names, @splat(0), &.{ .rui, .rui }, &detail);
     var recorder: SelectedMemberRecorder = .{};
 
     const set_id = try finishSelection(&recorder, &selection, 17, 23);
@@ -657,7 +732,8 @@ test "Selection finishSelection writes each selected member with the given sourc
 
 test "Selection finishSelection writes app set zero for a selection that names no app lane" {
     var names = try command_input.ToolsField.of(&.{"ask"});
-    const selection: Selection = .{ .names = &names, .digest = @splat(0) };
+    var detail: SelectionDetail = .{};
+    const selection: Selection = .init(&names, @splat(0), &.{.rui}, &detail);
     var recorder: SelectedMemberRecorder = .{};
 
     _ = try finishSelection(&recorder, &selection, 17, 0);
@@ -670,6 +746,7 @@ test "Selection finishSelection writes app set zero for a selection that names n
 test "a saved selection built from names is corrupt until the store has read the rows it names" {
     const names = try command_input.ToolsField.of(&.{"ask"});
     var saved = SavedSelection.of(&names);
+    var detail: SelectionDetail = .{};
 
-    try std.testing.expectError(error.CorruptStore, saved.selection());
+    try std.testing.expectError(error.CorruptStore, saved.selection(&detail));
 }

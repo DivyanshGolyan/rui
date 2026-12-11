@@ -29,7 +29,7 @@ const AttemptBinding = store_core.AttemptBinding;
 const testingAgentSpec = shared_fixtures.testingAgentSpec;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 
-test "loaded tools configure defaults equality membership and reachability" {
+test "loaded tools configure defaults equality membership and reachability, and every tool set's detail lists its members by owner" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -98,8 +98,23 @@ test "loaded tools configure defaults equality membership and reachability" {
             const rejected_create = try storage.configure(&equal, .{});
             try std.testing.expect(rejected_create == .rejected);
             try std.testing.expectEqual(protocol.ConfigurationRejection.loaded_tools_unreachable, rejected_create.rejected.code);
+            try expectDetailsMatchMembers(&storage);
         }
     }.run);
+}
+
+const detail_mismatches = blk: {
+    var terms: []const u8 = "";
+    for (std.enums.values(tool_record.Owner)) |owner| {
+        terms = terms ++ " OR @json_length(t.detail,'$." ++ @tagName(owner) ++ "')<>(SELECT count(*) FROM tool_set_member m JOIN tool_record r ON r.tool_record_id=m.tool_record_id " ++
+            "WHERE m.tool_set_id=t.tool_set_id AND r.owner='" ++ @tagName(owner) ++ "')";
+    }
+    break :blk "SELECT count(*) FROM tool_set t WHERE t.detail IS NULL" ++ terms;
+};
+
+fn expectDetailsMatchMembers(storage: *Store) !void {
+    try std.testing.expect(try store_testing.queryU64(storage, "SELECT count(*) FROM tool_set", .{}) >= 3);
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, detail_mismatches, .{}));
 }
 
 test "loaded tools preserve and intersect a saved subset through the tool set" {
@@ -1164,7 +1179,8 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
             var expected_set: tool_record.SetDigest = .init();
             expected_set.add(&saved_digest);
             const expected_selection = expected_set.final();
-            try std.testing.expectEqualSlices(u8, &expected_selection, &(try selection.selection()).digest);
+            var scratch_detail: tool_set_domain.SelectionDetail = .{};
+            try std.testing.expectEqualSlices(u8, &expected_selection, &(try selection.selection(&scratch_detail)).digest);
         }
     }.run);
 }
@@ -1212,7 +1228,8 @@ test "a host tool whose description and schema a database team deleted reads bac
             try std.testing.expectEqualSlices(u8, &saved.digests[at], &(offered orelse return error.TestUnexpectedResult));
             var expected: tool_record.SetDigest = .init();
             expected.add(&saved.digests[at]);
-            try std.testing.expectEqualSlices(u8, &expected.final(), &(try selection.selection()).digest);
+            var scratch_detail: tool_set_domain.SelectionDetail = .{};
+            try std.testing.expectEqualSlices(u8, &expected.final(), &(try selection.selection(&scratch_detail)).digest);
         }
     }.run);
 }
@@ -1252,7 +1269,8 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             var offer: tool_offer_domain.Freeze = .{};
             var selection: tool_set_domain.SavedSelection = .of(&set_names);
             try storage.readToolDigestsForTesting(first_set, &offer, &selection);
-            try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection()).digest);
+            var scratch_detail: tool_set_domain.SelectionDetail = .{};
+            try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection(&scratch_detail)).digest);
             const replay = try storage.configure(&create, .{});
             try std.testing.expect(replay.accepted.replayed);
             try std.testing.expectEqual(first_set, try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{root}));
@@ -1334,7 +1352,8 @@ fn expectAppSetReadsBack(storage: *Store, root: []const u8, document: []const u8
     var offer: tool_offer_domain.Freeze = .{};
     var selection: tool_set_domain.SavedSelection = .of(&set_names);
     try storage.readToolDigestsForTesting(set, &offer, &selection);
-    try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection()).digest);
+    var scratch_detail: tool_set_domain.SelectionDetail = .{};
+    try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection(&scratch_detail)).digest);
 }
 
 test "SH-145 a lane root saves a declared app tool set of every supported size on create and configure, fresh or with stored texts" {

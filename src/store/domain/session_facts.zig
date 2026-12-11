@@ -122,6 +122,27 @@ test "only writes to what an attempted Action's stop or resolution reads move it
     inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesControl(case.sql));
 }
 
+const head_inputs = [_]rsql.Input{
+    .{ .table = "session", .columns = &.{ "provider", "import_id", "import_sealed_at" } },
+    .{ .table = "session_state", .columns = &.{"detail"} },
+};
+
+pub fn movesHead(comptime sql: []const u8) bool {
+    return comptime rsql.writesInput(sql, &head_inputs);
+}
+
+test "only writes to a Session's provider, import or state row move the head a commit read" {
+    const cases = [_]struct { sql: []const u8, moves: bool }{
+        .{ .sql = "UPDATE session SET provider=?2 WHERE session_ref=@session(?1)", .moves = true },
+        .{ .sql = "UPDATE session SET import_sealed_at=@now WHERE session_ref=@session(?1)", .moves = true },
+        .{ .sql = "UPDATE session SET updated_at=?2,label=label WHERE session_ref=@session(?1)", .moves = false },
+        .{ .sql = "UPDATE session_state SET detail=?2 WHERE session_ref=?1", .moves = true },
+        .{ .sql = "UPDATE session_state SET next_position=next_position+1 WHERE session_ref=?1", .moves = false },
+        .{ .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref) VALUES(?1,?2,@session(?3))", .moves = false },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesHead(case.sql));
+}
+
 test "only writes to what a Session's readiness reads move it" {
     const cases = [_]struct { sql: []const u8, moves: bool }{
         .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = true },
@@ -149,6 +170,15 @@ pub const session_heads = rsql.Read(.{
     .cardinality = .each,
 });
 
+pub fn readinessOf(importing: bool, head: session_state.State) readiness_rule.Session {
+    return .{
+        .provider = null,
+        .importing = importing,
+        .queued = if (head.queue) |queue| queue.first else null,
+        .turn = if (head.turn) |turn| turn.facts else null,
+    };
+}
+
 pub const HeadRow = struct {
     session_ref: Ref,
     provider: connection.Name,
@@ -161,12 +191,7 @@ pub const HeadRow = struct {
     }
 
     pub fn session(row: *const HeadRow, head: session_state.State) readiness_rule.Session {
-        return .{
-            .provider = null,
-            .importing = row.importing,
-            .queued = if (head.queue) |queue| queue.first else null,
-            .turn = if (head.turn) |turn| turn.facts else null,
-        };
+        return readinessOf(row.importing, head);
     }
 };
 
