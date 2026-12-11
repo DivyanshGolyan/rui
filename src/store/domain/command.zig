@@ -1146,11 +1146,10 @@ pub const StartAgent = struct {
         };
         t.applied = applied;
         if (t.input.choice) |choice| {
-            const args = .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection };
             if (t.previous_choice) |previous| {
-                if (!previous.matches) r.write(update_model_connection_choice, args);
+                if (!previous.matches) r.write(update_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection });
             } else {
-                r.write(insert_model_connection_choice, args);
+                r.write(insert_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection });
             }
         }
         t.result = std.fmt.bufPrint(t.input.result_buffer, "Started {s}.", .{applied.session.slice()}) catch unreachable;
