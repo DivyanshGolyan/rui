@@ -32,7 +32,7 @@ pub const Touched = struct {
     }
 
     pub fn same(self: *const Touched, other: *const Touched) bool {
-        if (self.everything != other.everything or self.count != other.count) return false;
+        if (self.everything != other.everything or self.count != other.count or !self.messaged.eql(other.messaged)) return false;
         for (self.listed(), other.listed()) |a, b| if (!std.meta.eql(a, b)) return false;
         return true;
     }

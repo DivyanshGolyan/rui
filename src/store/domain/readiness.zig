@@ -875,7 +875,9 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
     var covered: change_ring.Touched = .{};
     covered.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
     var other = covered;
-    other.know(&"s00001".*, true);
+    other.mark(&"s00001".*, .{ .actions = true });
+    var messaged = covered;
+    messaged.mark(&"s00001".*, .{ .messaged = true });
     var grown = covered;
     grown.add(.{ .session = "s00002".*, .workspace = 1, .moved = true });
     const Case = struct { through: ?u64, covered: ?change_ring.Touched, generation: u64, recorded: *const change_ring.Touched, after: ?u64 };
@@ -884,6 +886,7 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
         .{ .through = 7, .covered = covered, .generation = 9, .recorded = &covered, .after = 7 },
         .{ .through = 7, .covered = covered, .generation = 8, .recorded = &other, .after = 7 },
         .{ .through = 7, .covered = covered, .generation = 8, .recorded = &grown, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &messaged, .after = 7 },
         .{ .through = 7, .covered = null, .generation = 8, .recorded = &covered, .after = 7 },
         .{ .through = null, .covered = covered, .generation = 8, .recorded = &covered, .after = null },
     };
