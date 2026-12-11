@@ -875,7 +875,7 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
     var covered: change_ring.Touched = .{};
     covered.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
     var other = covered;
-    other.moved(&"s00001".*, false);
+    other.know(&"s00001".*, true);
     var grown = covered;
     grown.add(.{ .session = "s00002".*, .workspace = 1, .moved = true });
     const Case = struct { through: ?u64, covered: ?change_ring.Touched, generation: u64, recorded: *const change_ring.Touched, after: ?u64 };
