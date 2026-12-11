@@ -77,6 +77,12 @@ pub fn chatgpt(init: std.process.Init, owner: location.Record, issuer: plan_logi
     }, display, paste, cancelled, &room.record, Publish{ .path = path, .scratch = &room.work.credentials, .gate = publish }, Publish.install);
 }
 
+pub fn logoutBuiltin(init: std.process.Init, method: plan_login.BuiltinMethod) plan_login.Ended {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = location.recordFile(init.environ_map, .{ .provider = method.provider() }, &buffer) catch null;
+    return plan_login.logoutMethod(init.io, method, path, .openai);
+}
+
 pub fn key(init: std.process.Init, bytes: []const u8) !void {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try location.default(init.environ_map, .openai, &buffer);

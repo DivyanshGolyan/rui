@@ -4949,7 +4949,7 @@
         "retry.zig",
         "design sketch",
         "pub fn next",
-        "Late request  waits 30 s  fails at once",
+        "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],
       "absent": ["[design sketch]"],
@@ -4977,7 +4977,7 @@
       "expect": [
         "return null; //",
         "expired",
-        "Late request  waits 30 s  fails at once",
+        "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],
       "absent_sidebar_regex": [
@@ -6314,6 +6314,59 @@
         "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-sign-out",
+      "note": "The built-in device-code row asks before signing out of the local credential.",
+      "open": "overview",
+      "steps": [
+        {"host": "restart", "signed_in": true},
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"keys": ["End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "7d 47%"},
+        {"keys": ["Enter"]},
+        {"wait": "47% used"},
+        {"wait": "Sign out"},
+        {"mouse": {"at": "Sign out", "do": "click"}},
+        {"wait": "Sign out?"}
+      ],
+      "expect": ["Sign out?", "Local sign-in via device code.", "Cancel"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-signed-out",
+      "note": "Keyboard confirmation signs out of the fixture credential. Escape first returns to the connection.",
+      "open": "overview",
+      "steps": [
+        {"host": "restart", "signed_in": true},
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"keys": ["End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "7d 47%"},
+        {"keys": ["Enter"]},
+        {"wait": "47% used"},
+        {"wait": "Sign out"},
+        {"mouse": {"at": "Sign out", "do": "click"}},
+        {"wait": "Sign out?"},
+        {"keys": ["Esc"]},
+        {"wait": "47% used"},
+        {"mouse": {"at": "Sign out", "do": "click"}},
+        {"wait": "Sign out?"},
+        {"keys": ["Tab", "Enter"]},
+        {"wait": "Codex local sign-in cleared."}
+      ],
+      "expect": ["Codex local sign-in cleared."],
+      "absent": ["Sign out?"],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
@@ -7823,7 +7876,7 @@
         "What I changed",
         "retry.zig",
         "pub fn next",
-        "Late request  waits 30 s  fails at once",
+        "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],
       "absent_sidebar_regex": [
@@ -7870,7 +7923,7 @@
         "What I changed",
         "retry.zig",
         "pub fn next",
-        "Late request  waits 30 s  fails at once",
+        "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],
       "absent_sidebar_regex": [
@@ -9024,6 +9077,129 @@
       ]
     },
     {
+      "name": "drag-to-archive",
+      "note": "A chat pressed and dragged onto Archived: the tab is shaded and the tabs line says drop here; L1 SGR press and drag",
+      "open": "Sidebar drag control",
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ],
+      "steps": [
+        {
+          "wait": "Archive this chat"
+        },
+        {
+          "mouse": {
+            "at": "Archive this chat",
+            "do": "press"
+          }
+        },
+        {
+          "mouse": {
+            "at": "Sidebar drag control",
+            "do": "move"
+          }
+        },
+        {
+          "mouse": {
+            "at": "Archived",
+            "do": "move"
+          }
+        }
+      ],
+      "expect": [
+        "Archived",
+        "drop here",
+        "Archive this chat",
+        "Keep this conversation on screen."
+      ],
+      "cast": [
+        {
+          "label": "Sidebar drag control",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Keep this conversation on screen."
+          ]
+        },
+        {
+          "label": "Archive this chat",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Finished work to archive."
+          ]
+        }
+      ]
+    },
+    {
+      "name": "drag-dropped",
+      "note": "Releasing the carried chat on Archived archives it through the archive request",
+      "open": "Sidebar drag control",
+      "needs": [
+        "drag-to-archive"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ],
+      "steps": [
+        {
+          "wait": "Archive this chat"
+        },
+        {
+          "mouse": {
+            "at": "Archive this chat",
+            "do": "press"
+          }
+        },
+        {
+          "mouse": {
+            "at": "Sidebar drag control",
+            "do": "move"
+          }
+        },
+        {
+          "mouse": {
+            "at": "Archived",
+            "do": "move"
+          }
+        },
+        {
+          "mouse": {
+            "at": "Archived",
+            "do": "release"
+          }
+        },
+        {
+          "gone": "Archive this chat"
+        },
+        {
+          "mouse": {
+            "at": "Archived",
+            "do": "click"
+          }
+        },
+        {
+          "wait": "Archive this chat"
+        }
+      ],
+      "expect": [
+        "Archive this chat",
+        "Keep this conversation on screen."
+      ],
+      "absent": [
+        "drop here",
+        "Finished work to archive."
+      ]
+    },
+    {
       "name": "chatfeed-night-empty",
       "note": "Real user messages across a recorded minute boundary, a Bash tool row and a bottom-anchored input",
       "theme": "night",
@@ -9278,96 +9454,6 @@
       "sizes": [
         "140x40",
         "46x30"
-      ]
-    },
-    {
-      "name": "drag-to-archive",
-      "note": "A chat pressed and dragged onto Archived: the tab is shaded and the tabs line says drop here; L1 SGR press and drag",
-      "open": "Sidebar chat",
-      "needs": ["many-sessions", "chat-no-new-session"],
-      "sizes": [
-        "140x40"
-      ],
-      "absent_sidebar_regex": [
-        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
-      ],
-      "steps": [
-        {
-          "wait": "Batch job 24"
-        },
-        {
-          "mouse": {
-            "at": "Batch job 24",
-            "do": "press"
-          }
-        },
-        {
-          "mouse": {
-            "at": "Sidebar chat",
-            "do": "move"
-          }
-        },
-        {
-          "mouse": {
-            "at": "Archived",
-            "do": "move"
-          }
-        }
-      ],
-      "expect": [
-        "Archived",
-        "drop here",
-        "Batch job 24"
-      ]
-    },
-    {
-      "name": "drag-dropped",
-      "note": "Releasing the carried chat on Archived archives it through the archive request",
-      "open": "Sidebar chat",
-      "needs": ["many-sessions", "chat-no-new-session"],
-      "sizes": [
-        "140x40"
-      ],
-      "absent_sidebar_regex": [
-        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
-      ],
-      "steps": [
-        {
-          "wait": "Batch job 23"
-        },
-        {
-          "mouse": {
-            "at": "Batch job 23",
-            "do": "press"
-          }
-        },
-        {
-          "mouse": {
-            "at": "Sidebar chat",
-            "do": "move"
-          }
-        },
-        {
-          "mouse": {
-            "at": "Archived",
-            "do": "move"
-          }
-        },
-        {
-          "mouse": {
-            "at": "Archived",
-            "do": "release"
-          }
-        },
-        {
-          "wait": "· Archived"
-        }
-      ],
-      "expect": [
-        "· Archived"
-      ],
-      "absent": [
-        "drop here"
       ]
     },
     {

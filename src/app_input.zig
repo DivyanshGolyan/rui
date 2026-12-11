@@ -255,6 +255,7 @@ pub const Effects = struct {
     field: ?Field = null,
     activate: ?Target = null,
     footer: ?FooterDecision = null,
+    cancel_footer_choice: bool = false,
 
     pub const Page = enum {
         keep,
@@ -484,27 +485,30 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         }
     }
 
-    if (state.layer == .main and input == .mouse and !facts.frame.modal and facts.mouse_target != null and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click)) {
-        const target = facts.mouse_target.?;
-        const focus = focusFor(if (target == .connection or target == .model or target == .effort or target == .feed) .input else target, .{ .redraw = true });
-        state.area = focus.area;
-        return focus.effects;
-    }
+    if (state.layer == .main and input == .mouse and !facts.frame.modal) switch (input.mouse) {
+        .click, .list_click, .chat_click => {
+            const hit = facts.mouse_target orelse switch (input.mouse) {
+                .list_click => if (facts.session_open) Target.list else return .{},
+                .chat_click => Target.feed,
+                else => return .{},
+            };
+            const target: ?Target = switch (hit) {
+                .feed, .connection, .model, .effort, .info => if (facts.session_open and !state.chatKeys()) .feed else null,
+                else => hit,
+            };
+            if (target) |destination| {
+                const focus = focusFor(destination, .{ .redraw = true });
+                state.area = focus.area;
+                return focus.effects;
+            }
+            return .{ .cancel_footer_choice = true };
+        },
+        else => {},
+    };
     if (state.layer == .main and input == .paste_start and !facts.frame.modal and (state.area == .button or state.area == .settings_row)) {
         state.area = .main;
         return .{ .field = .input, .focus = .main, .redraw = true, .route = if (facts.session_open) .{ .session = .{ .under = .main, .pasted = true } } else .{ .overview = .{ .under = .main, .pasted = true } } };
     }
-    if (state.layer == .main and input == .mouse and facts.session_open and !facts.frame.modal) switch (input.mouse) {
-        .list_click => {
-            state.area = .list;
-            return .{ .focus = .list, .redraw = true };
-        },
-        .chat_click => {
-            state.area = .main;
-            return .{ .field = .input, .focus = .main, .redraw = true };
-        },
-        else => {},
-    };
     if (state.layer != .main or input == .mouse) return .{};
     const delivery: Effects.Delivery = .{ .under = .main, .pasted = state.pasting };
     if (facts.frame.modal and facts.session_open) return .{ .route = .{ .session = delivery } };
@@ -752,7 +756,9 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
         .{ .events = &.{ .footer_tab, .footer_text }, .area = .main },
         .{ .layers = &.{.main}, .events = &.{ .back_to_list, .list_click, .click_list }, .area = .list },
         .{ .events = &.{.session_closed}, .area = .list },
-        .{ .layers = &.{.main}, .events = &.{ .focus_input, .focus_feed, .chat_click, .focus_chat, .show_main }, .area = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .list, .settings_row }, .events = &.{.chat_click}, .area = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .main, .button }, .events = &.{.chat_click} },
+        .{ .layers = &.{.main}, .events = &.{ .focus_input, .focus_feed, .focus_chat, .show_main }, .area = .main },
         .{ .layers = &.{ .main, .settings }, .events = &.{.open_settings}, .layer = .settings, .area = .main },
         .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{.open_settings}, .layer = .sign_in_over_settings, .area = .main },
         .{ .layers = &.{ .main, .sign_in_over_main }, .events = &.{.open_sign_in}, .layer = .sign_in_over_main, .area = .main },
@@ -899,7 +905,7 @@ test "App input list activation routes unchanged to its semantic owner" {
     }
 }
 
-test "App input list activation and chat-pane click share one focus transition that keeps the chat's presentation" {
+test "App input list activation restores chat focus and a blank pane press crosses from the sidebar to the feed" {
     const layers = [_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } }, .{ .sign_in = .{ .over = .settings } } };
     for (layers) |layer| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |session_open| for ([_]bool{ false, true }) |list_focused| {
         const facts: Facts = .{ .session_open = session_open, .wide = wide };
@@ -919,11 +925,49 @@ test "App input list activation and chat-pane click share one focus transition t
         if (!session_open or !wide) continue;
         var clicked: State = .{ .layer = layer, .area = if (list_focused) .list else .main };
         const click_effects = step(&clicked, facts, .{ .mouse = .chat_click });
-        try std.testing.expectEqual(@as(?Field, .input), click_effects.field);
-        try std.testing.expectEqual(resume_effects.focus, click_effects.focus);
+        try std.testing.expectEqual(if (list_focused) @as(?Field, .feed) else null, click_effects.field);
+        try std.testing.expectEqual(if (list_focused) @as(?Effects.Focus, .main) else null, click_effects.focus);
         try std.testing.expectEqual(resume_effects.page, click_effects.page);
-        try std.testing.expectEqualDeep(activated, clicked);
+        try std.testing.expect(!clicked.listFocused());
     };
+}
+
+test "App input leaves chat gestures to their widgets while the composer takes focus on press" {
+    for ([_]?Target{ null, .feed, .connection, .model, .effort, .info }) |target| {
+        for ([_]Area{ .main, .{ .button = .stop }, .list, .settings_row }) |area| for (std.enums.values(Field)) |field| {
+            var state: State = .{ .area = area, .field = field };
+            const original = state;
+            const facts: Facts = .{ .session_open = true, .mouse_target = target };
+            const press = step(&state, facts, .{ .mouse = .chat_click });
+            switch (area) {
+                .main, .button => {
+                    try std.testing.expectEqual(Effects{ .cancel_footer_choice = true }, press);
+                    try std.testing.expectEqualDeep(original, state);
+                },
+                .list, .settings_row => {
+                    try std.testing.expectEqual(Target.feed, currentFocus(state));
+                    try std.testing.expectEqual(@as(?Effects.Focus, .main), press.focus);
+                },
+            }
+            const pressed = state;
+            for ([_]Input.Mouse{ .motion, .click }) |mouse| {
+                try std.testing.expectEqual(Effects{}, step(&state, .{ .session_open = true }, .{ .mouse = mouse }));
+                try std.testing.expectEqualDeep(pressed, state);
+            }
+            const composer = step(&state, .{ .session_open = true, .mouse_target = .input }, .{ .mouse = .chat_click });
+            try std.testing.expectEqual(@as(?Field, .input), composer.field);
+            try std.testing.expect(state.draftFocused());
+        };
+    }
+}
+
+test "App input sends presses on drawn controls to their own focus targets" {
+    for ([_]Target{ .list, .settings_row, .input, .back, .latest, .details, .needs, .tools, .stop }) |target| {
+        var state: State = .{ .area = .list, .field = .feed };
+        const effects = step(&state, .{ .session_open = true, .mouse_target = target }, .{ .mouse = .chat_click });
+        try std.testing.expectEqual(target, currentFocus(state));
+        try std.testing.expectEqual(Effects.Route.pass, effects.route);
+    }
 }
 
 test "App input admits the sidebar divider only in a wide chat without a cover, modal or paste" {
