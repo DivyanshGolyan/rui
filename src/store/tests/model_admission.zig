@@ -333,6 +333,9 @@ test "production turn preserves skipped continuation preference through actual S
                 pub fn modelPreparationOpen(self: *@This()) bool {
                     return self.preparation_open;
                 }
+                pub fn applyOwedStops(_: *@This()) error{Fence}!bool {
+                    return false;
+                }
                 pub fn recoverUncertainAction(_: *@This()) error{Fence}!bool {
                     return false;
                 }

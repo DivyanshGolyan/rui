@@ -2231,7 +2231,9 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     while (try replies.keep(storage.admitNextModelAttempt(.{}))) |_| {}
     var stop = try completeSessionStop("budget-core-stop", session.slice());
     try std.testing.expect(replies.keep(storage.stopSession(&stop, .{})) == .accepted);
-    const owed = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.stop;
+    meter.start();
+    const owed = (try replies.keep(storage.nextOwedStop())).?;
+    try meter.stop(.nextOwedStop);
     var owed_stop: protocol.SessionStopCommand = .{ .key = owed.key };
     try owed_stop.session.set(owed.session.slice());
     meter.start();

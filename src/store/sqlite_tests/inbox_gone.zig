@@ -134,15 +134,15 @@ test "an owed stop of a gone child is closed as gone and later core work runs" {
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), second.slice() });
     var stop = try completeSessionStop("inbox-gone-skip-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-    const picked = (try nextWork(&storage)).?.stop;
+    const picked = (try storage.nextOwedStop()).?;
     const later = if (std.mem.eql(u8, picked.session.slice(), first.slice())) second else first;
     try deleteSessionRow(&storage, picked.session.slice());
-    const gone = (try nextWork(&storage)).?.stop;
+    const gone = (try storage.nextOwedStop()).?;
     try std.testing.expectEqualStrings(picked.session.slice(), gone.session.slice());
     var gone_stop = try completeSessionStop(gone.key.slice(), gone.session.slice());
     try std.testing.expectEqualStrings("rejected", @tagName(storage.stopOwedSession(&gone_stop, .{})));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND kind='stop' AND outcome='gone'", .{picked.session.slice()}));
-    const next = (try nextWork(&storage)).?.stop;
+    const next = (try storage.nextOwedStop()).?;
     try std.testing.expectEqualStrings(later.slice(), next.session.slice());
     var later_stop = try completeSessionStop(next.key.slice(), next.session.slice());
     try std.testing.expect(storage.stopOwedSession(&later_stop, .{}) == .accepted);
@@ -162,7 +162,7 @@ test "an owed stop whose cause is gone still stops the child" {
     var stop = try completeSessionStop("inbox-gone-cause-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     try deleteSessionRow(&storage, parent.slice());
-    const owed = (try nextWork(&storage)).?.stop;
+    const owed = (try storage.nextOwedStop()).?;
     try std.testing.expectEqualStrings(child.slice(), owed.session.slice());
     var child_stop = try completeSessionStop(owed.key.slice(), owed.session.slice());
     const reply = storage.stopOwedSession(&child_stop, .{});

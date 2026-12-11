@@ -5,7 +5,6 @@ pub const Kind = enum { message, open_turn_message, tool_continuation };
 
 pub const Facts = struct {
     importing: bool,
-    owed: bool,
     turn: ?Turn,
 };
 
@@ -71,7 +70,6 @@ pub fn select(kind: Kind, picked: Picked) ?Selection {
     const ready = readiness_rule.readiness(.{
         .provider = null,
         .importing = picked.facts.importing,
-        .owed = picked.facts.owed,
         .queued = if (oldest) |input| input.admission else null,
         .turn = if (picked.facts.turn) |turn| turn.state else null,
     }, .{});
@@ -114,7 +112,7 @@ fn retried(admission: u64, skills: u64) Queued {
 }
 
 fn picking(turn: ?Turn, inputs: []const Queued) Picked {
-    var picked: Picked = .{ .admitted = true, .facts = .{ .importing = false, .owed = false, .turn = turn }, .queue = .{} };
+    var picked: Picked = .{ .admitted = true, .facts = .{ .importing = false, .turn = turn }, .queue = .{} };
     for (inputs) |input| picked.queue.add(input);
     return picked;
 }
@@ -151,7 +149,7 @@ test "an oldest retry admission is taken alone and leaves the next input waiting
     try std.testing.expectEqual(@as(?Selection, joined), select(.message, picking(null, &.{ retried(11, 4), queued(10, 1) })));
 }
 
-test "a Session whose connection is not admitted, that imports, or that is owed a stop takes nothing" {
+test "a Session whose connection is not admitted or that imports takes nothing" {
     var continuing = openTurn(.unresolved);
     continuing.state.continues = true;
     for ([_]?Turn{ null, continuing }) |turn| {
@@ -159,9 +157,7 @@ test "a Session whose connection is not admitted, that imports, or that is owed 
         unadmitted.admitted = false;
         var importing = picking(turn, &.{});
         importing.facts.importing = true;
-        var owed = picking(turn, &.{});
-        owed.facts.owed = true;
-        for ([_]Picked{ unadmitted, importing, owed }) |held| {
+        for ([_]Picked{ unadmitted, importing }) |held| {
             var with_input = held;
             with_input.queue.add(queued(9, 0));
             for (std.enums.values(Kind)) |kind| {
