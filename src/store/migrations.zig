@@ -2446,4 +2446,14 @@ pub const steps = [_]Step{
             "ALTER TABLE session DROP COLUMN prefix_seal",
         },
     },
+    .{
+        .sqlite = &.{
+            "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":2}' AND session_ref IN (SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)",
+            "UPDATE session_state SET detail='{\"v\":3}' WHERE detail='{\"v\":2}'",
+        },
+        .mysql = &.{
+            "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":2}' AND session_ref IN (SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)",
+            "UPDATE session_state SET detail='{\"v\":3}' WHERE detail='{\"v\":2}'",
+        },
+    },
 };

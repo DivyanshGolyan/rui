@@ -7,17 +7,22 @@ pub const State = struct {
     open_actions: u64 = 0,
     unattempted: u64 = 0,
     queue: ?Queue = null,
+    tree: bool = false,
 
     pub const idle: State = .{};
+    pub const in_tree: State = .{ .tree = true };
 };
 
-pub const Queue = struct { first: u64, last: u64 };
+pub const Queue = struct { first: u64, last: u64, at: ?Admitted = null };
+
+pub const Admitted = struct { first: u64, earliest: u64 };
 
 pub const Turn = struct {
     id: u64,
     first_admission: u64,
     input_cutoff: u64,
     facts: readiness_rule.Turn,
+    admitted: ?u64 = null,
 };
 
 pub const Event = union(enum) {
@@ -37,7 +42,8 @@ pub const Event = union(enum) {
     call_backgrounded: struct { operation: u64 },
     continuation_recorded: struct { turn: u64 },
     turn_selected: struct { turn: u64 },
-    input_admitted: struct { admission: u64 },
+    input_admitted: struct { admission: u64, at: u64 },
+    child_started,
     inputs_taken: struct { through: u64, next: ?u64 },
 };
 
@@ -53,6 +59,7 @@ pub fn transition(state: State, event: Event) State {
             .first_admission = opened.first_admission,
             .input_cutoff = opened.input_cutoff,
             .facts = .{ .operation = opened.operation, .continues = false, .selected = false, .retry_start = opened.retry_start, .responded = false, .current = null },
+            .admitted = firstAdmitted(state.queue, opened.first_admission),
         },
         .turn_continued => |continued| if (next.turn) |*turn| {
             turn.input_cutoff = continued.input_cutoff;
@@ -122,13 +129,47 @@ pub fn transition(state: State, event: Event) State {
         .turn_selected => |selected| if (next.turn) |*turn| if (turn.id == selected.turn) {
             turn.facts.selected = true;
         },
-        .input_admitted => |admitted| next.queue = if (next.queue) |queue|
-            .{ .first = @min(queue.first, admitted.admission), .last = @max(queue.last, admitted.admission) }
-        else
-            .{ .first = admitted.admission, .last = admitted.admission },
+        .input_admitted => |admitted| next.queue = if (next.queue) |queue| .{
+            .first = @min(queue.first, admitted.admission),
+            .last = @max(queue.last, admitted.admission),
+            .at = if (queue.at) |at| .{
+                .first = if (admitted.admission < queue.first) admitted.at else at.first,
+                .earliest = @min(at.earliest, admitted.at),
+            } else null,
+        } else .{ .first = admitted.admission, .last = admitted.admission, .at = .{ .first = admitted.at, .earliest = admitted.at } },
         .inputs_taken => |taken| next.queue = if (taken.next) |first| .{ .first = first, .last = if (next.queue) |queue| queue.last else first } else null,
+        .child_started => next.tree = true,
     }
     return next;
+}
+
+fn firstAdmitted(queue: ?Queue, first_admission: u64) ?u64 {
+    const held = queue orelse return null;
+    const at = held.at orelse return null;
+    return if (held.first == first_admission) at.first else null;
+}
+
+pub const Owed = struct { since: ?u64 };
+
+pub fn owed(state: State) ?Owed {
+    if (state.tree) return null;
+    const turn: ?u64 = if (state.turn) |turn| turn.admitted orelse return null else null;
+    const queued: ?u64 = if (state.queue) |queue| (queue.at orelse return null).earliest else null;
+    if (turn == null) return .{ .since = queued };
+    if (queued == null) return .{ .since = turn };
+    return .{ .since = @min(turn.?, queued.?) };
+}
+
+pub fn agrees(stored: State, derived: State) bool {
+    var known = derived;
+    known.tree = known.tree or stored.tree;
+    if (stored.queue) |queue| if (queue.at == null) if (known.queue) |*held| {
+        held.at = null;
+    };
+    if (stored.turn) |turn| if (turn.admitted == null) if (known.turn) |*held| {
+        held.admitted = null;
+    };
+    return std.meta.eql(stored, known);
 }
 
 pub fn knows(state: State, event: Event) bool {
@@ -232,9 +273,10 @@ pub const Open = struct {
 };
 
 pub const detail = struct {
-    pub const version = 2;
+    pub const version = 3;
     pub const max_bytes = 768;
-    pub const idle_text = "{\"v\":2}";
+    pub const idle_text = "{\"v\":3}";
+    pub const tree_text = "{\"v\":3,\"tree\":true}";
 
     pub const Bytes = struct {
         buffer: [max_bytes]u8 = undefined,
@@ -255,14 +297,20 @@ pub const detail = struct {
 
     fn write(state: State, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{{\"v\":{d}", .{version});
+        if (state.tree) try w.writeAll(",\"tree\":true");
         if (state.open_actions != 0) try w.print(",\"open_actions\":{d}", .{state.open_actions});
         if (state.unattempted != 0) try w.print(",\"unattempted\":{d}", .{state.unattempted});
-        if (state.queue) |queue| try w.print(",\"queue\":{{\"first\":{d},\"last\":{d}}}", .{ queue.first, queue.last });
+        if (state.queue) |queue| {
+            try w.print(",\"queue\":{{\"first\":{d},\"last\":{d}", .{ queue.first, queue.last });
+            if (queue.at) |at| try w.print(",\"first_at\":{d},\"earliest_at\":{d}", .{ at.first, at.earliest });
+            try w.writeAll("}");
+        }
         if (state.turn) |turn| {
             const facts = turn.facts;
             try w.print(",\"turn\":{{\"id\":{d},\"first_admission\":{d},\"input_cutoff\":{d},\"operation\":{d},\"continues\":{},\"selected\":{},\"retry_start\":{},\"responded\":{}", .{
                 turn.id, turn.first_admission, turn.input_cutoff, facts.operation, facts.continues, facts.selected, facts.retry_start, facts.responded,
             });
+            if (turn.admitted) |at| try w.print(",\"admitted_at\":{d}", .{at});
             if (facts.current) |current| {
                 try w.print(",\"current\":{{\"resolution\":\"{s}\"", .{resolutionName(current.resolution)});
                 if (current.retry_due_at_ms) |due| try w.print(",\"retry_due_at_ms\":{d}", .{due});
@@ -277,9 +325,10 @@ pub const detail = struct {
 
     const Stored = struct {
         v: u64,
+        tree: bool = false,
         open_actions: u64 = 0,
         unattempted: u64 = 0,
-        queue: ?struct { first: u64, last: u64 } = null,
+        queue: ?struct { first: u64, last: u64, first_at: ?u64 = null, earliest_at: ?u64 = null } = null,
         turn: ?struct {
             id: u64,
             first_admission: u64,
@@ -289,6 +338,7 @@ pub const detail = struct {
             selected: bool,
             retry_start: bool,
             responded: bool,
+            admitted_at: ?u64 = null,
             current: ?struct {
                 resolution: []const u8,
                 retry_due_at_ms: ?u64 = null,
@@ -307,15 +357,17 @@ pub const detail = struct {
         var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
         const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
         if (stored.v != version) return null;
-        var state: State = .{ .open_actions = stored.open_actions, .unattempted = stored.unattempted };
+        var state: State = .{ .open_actions = stored.open_actions, .unattempted = stored.unattempted, .tree = stored.tree };
         if (stored.queue) |queue| {
             if (queue.first == 0 or queue.first > queue.last) return null;
-            state.queue = .{ .first = queue.first, .last = queue.last };
+            if ((queue.first_at == null) != (queue.earliest_at == null)) return null;
+            state.queue = .{ .first = queue.first, .last = queue.last, .at = if (queue.first_at) |first| .{ .first = first, .earliest = queue.earliest_at.? } else null };
         }
         if (stored.turn) |turn| state.turn = .{
             .id = turn.id,
             .first_admission = turn.first_admission,
             .input_cutoff = turn.input_cutoff,
+            .admitted = turn.admitted_at,
             .facts = .{
                 .operation = turn.operation,
                 .continues = turn.continues,
@@ -556,7 +608,7 @@ test "a claim knows whether input waits only once it holds a state" {
         .{ .claim = .of(true, .idle), .changes = &.{}, .waiting = false },
         .{ .claim = .of(true, waiting), .changes = &.{}, .waiting = true },
         .{ .claim = .of(true, waiting), .changes = &.{.{ .stated = .{ .inputs_taken = .{ .through = 8, .next = null } } }}, .waiting = false },
-        .{ .claim = .of(true, .idle), .changes = &.{.{ .stated = .{ .input_admitted = .{ .admission = 9 } } }}, .waiting = true },
+        .{ .claim = .of(true, .idle), .changes = &.{.{ .stated = .{ .input_admitted = .{ .admission = 9, .at = 109 } } }}, .waiting = true },
         .{ .claim = .of(true, waiting), .changes = &.{.{ .stated = .{ .inputs_taken = .{ .through = 6, .next = null } } }}, .waiting = null },
         .{ .claim = .of(true, null), .changes = &.{.{ .derived = waiting }}, .waiting = true },
     };
@@ -571,17 +623,17 @@ test "input waits from its admission until a Turn binds it or a stop excludes it
     const Step = struct { event: Event, queue: ?Queue, knows: bool = true };
     const steps = [_]Step{
         .{ .event = .{ .inputs_taken = .{ .through = 4, .next = null } }, .queue = null },
-        .{ .event = .{ .input_admitted = .{ .admission = 5 } }, .queue = .{ .first = 5, .last = 5 } },
-        .{ .event = .{ .input_admitted = .{ .admission = 8 } }, .queue = .{ .first = 5, .last = 8 } },
+        .{ .event = .{ .input_admitted = .{ .admission = 5, .at = 105 } }, .queue = .{ .first = 5, .last = 5 } },
+        .{ .event = .{ .input_admitted = .{ .admission = 8, .at = 108 } }, .queue = .{ .first = 5, .last = 8 } },
         .{ .event = .{ .inputs_taken = .{ .through = 4, .next = 5 } }, .queue = .{ .first = 5, .last = 8 } },
         .{ .event = .{ .inputs_taken = .{ .through = 5, .next = 8 } }, .queue = .{ .first = 8, .last = 8 } },
-        .{ .event = .{ .input_admitted = .{ .admission = 9 } }, .queue = .{ .first = 8, .last = 9 } },
+        .{ .event = .{ .input_admitted = .{ .admission = 9, .at = 109 } }, .queue = .{ .first = 8, .last = 9 } },
         .{ .event = .{ .inputs_taken = .{ .through = 8, .next = null } }, .queue = .{ .first = 8, .last = 9 }, .knows = false },
         .{ .event = .{ .inputs_taken = .{ .through = 8, .next = 10 } }, .queue = .{ .first = 8, .last = 9 }, .knows = false },
         .{ .event = .{ .inputs_taken = .{ .through = 8, .next = 8 } }, .queue = .{ .first = 8, .last = 9 }, .knows = false },
         .{ .event = .{ .inputs_taken = .{ .through = 9, .next = null } }, .queue = null },
         .{ .event = .{ .inputs_taken = .{ .through = 9, .next = 11 } }, .queue = null, .knows = false },
-        .{ .event = .{ .input_admitted = .{ .admission = 12 } }, .queue = .{ .first = 12, .last = 12 } },
+        .{ .event = .{ .input_admitted = .{ .admission = 12, .at = 112 } }, .queue = .{ .first = 12, .last = 12 } },
         .{ .event = .turn_closed, .queue = .{ .first = 12, .last = 12 } },
         .{ .event = .{ .inputs_taken = .{ .through = 30, .next = null } }, .queue = null },
     };
@@ -589,9 +641,13 @@ test "input waits from its admission until a Turn binds it or a stop excludes it
     for (steps) |step| {
         try std.testing.expectEqual(step.knows, knows(state, step.event));
         if (step.knows) state = transition(state, step.event);
-        try std.testing.expectEqual(step.queue, state.queue);
+        try std.testing.expectEqual(bounds(step.queue), bounds(state.queue));
     }
     try std.testing.expectEqual(State.idle, state);
+}
+
+fn bounds(queue: ?Queue) ?[2]u64 {
+    return if (queue) |held| .{ held.first, held.last } else null;
 }
 
 test "a claim forgets the state only when a take disagrees with the input it knows" {
@@ -727,7 +783,8 @@ test "every event moves a Session's state as its row in this table says" {
         .{ .before = open, .event = .{ .call_backgrounded = .{ .operation = 40 } }, .after = open },
         .{ .before = open, .event = .{ .continuation_recorded = .{ .turn = 5 } }, .after = open },
         .{ .before = open, .event = .{ .turn_selected = .{ .turn = 5 } }, .after = after.turn(after.selected) },
-        .{ .before = .idle, .event = .{ .input_admitted = .{ .admission = 6 } }, .after = .{ .queue = .{ .first = 6, .last = 6 } } },
+        .{ .before = .idle, .event = .{ .input_admitted = .{ .admission = 6, .at = 106 } }, .after = .{ .queue = .{ .first = 6, .last = 6, .at = .{ .first = 106, .earliest = 106 } } } },
+        .{ .before = .idle, .event = .child_started, .after = .in_tree },
         .{ .before = .{ .queue = .{ .first = 6, .last = 6 } }, .event = .{ .inputs_taken = .{ .through = 6, .next = null } }, .after = .idle },
         .{ .before = .{ .queue = .{ .first = 6, .last = 9 } }, .event = .{ .inputs_taken = .{ .through = 6, .next = 9 } }, .after = .{ .queue = .{ .first = 9, .last = 9 } } },
     };
@@ -748,7 +805,9 @@ test "every state survives its detail, and text of another version or shape is n
     states[5].turn.?.facts.current.?.retry_due_at_ms = null;
     states[7].open_actions = 2;
     states[7].unattempted = 1;
-    states[7].queue = .{ .first = 9, .last = std.math.maxInt(u64) };
+    states[7].queue = .{ .first = 9, .last = std.math.maxInt(u64), .at = .{ .first = 4, .earliest = 2 } };
+    states[7].turn.?.admitted = 3;
+    states[6].tree = true;
     states[7].turn.?.facts.current.?.retry_due_at_ms = 1_800_000_000_000;
     for (states) |state| {
         const text = detail.encode(state);
@@ -756,7 +815,7 @@ test "every state survives its detail, and text of another version or shape is n
     }
     try std.testing.expectEqualStrings(detail.idle_text, detail.encode(.idle).slice());
     const most = std.math.maxInt(u64);
-    const widest: State = .{ .open_actions = most, .unattempted = most, .queue = .{ .first = most, .last = most }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .facts = .{
+    const widest: State = .{ .tree = true, .open_actions = most, .unattempted = most, .queue = .{ .first = most, .last = most, .at = .{ .first = most, .earliest = most } }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .admitted = most, .facts = .{
         .operation = most,
         .continues = false,
         .selected = false,
@@ -769,12 +828,58 @@ test "every state survives its detail, and text of another version or shape is n
         "",
         "{}",
         "{\"v\":1}",
-        "{\"v\":2,\"extra\":1}",
-        "{\"v\":2,\"queue\":{\"first\":0,\"last\":3}}",
-        "{\"v\":2,\"queue\":{\"first\":4,\"last\":3}}",
-        "{\"v\":2,\"open_actions\":-1}",
-        "{\"v\":2,\"turn\":{\"id\":5}}",
-        "{\"v\":2,\"turn\":{\"id\":5,\"first_admission\":3,\"input_cutoff\":4,\"operation\":40,\"continues\":false,\"selected\":false,\"retry_start\":false,\"responded\":false,\"current\":{\"resolution\":\"shrug\",\"attempt\":1,\"proposals\":0,\"calls\":0,\"unanswered\":0,\"unbound\":0}}}",
+        "{\"v\":2}",
+        "{\"v\":3,\"extra\":1}",
+        "{\"v\":3,\"queue\":{\"first\":3,\"last\":3,\"first_at\":9}}",
+        "{\"v\":3,\"queue\":{\"first\":0,\"last\":3}}",
+        "{\"v\":3,\"queue\":{\"first\":4,\"last\":3}}",
+        "{\"v\":3,\"open_actions\":-1}",
+        "{\"v\":3,\"turn\":{\"id\":5}}",
+        "{\"v\":3,\"turn\":{\"id\":5,\"first_admission\":3,\"input_cutoff\":4,\"operation\":40,\"continues\":false,\"selected\":false,\"retry_start\":false,\"responded\":false,\"current\":{\"resolution\":\"shrug\",\"attempt\":1,\"proposals\":0,\"calls\":0,\"unanswered\":0,\"unbound\":0}}}",
     };
     for (refused) |text| try std.testing.expectEqual(@as(?State, null), detail.decode(text));
+}
+
+test "a lone Session owes from its open Turn's first input or its earliest queued input, whatever their admission order" {
+    var state = transition(State.idle, .{ .input_admitted = .{ .admission = 5, .at = 200 } });
+    state = transition(state, .{ .input_admitted = .{ .admission = 6, .at = 100 } });
+    try std.testing.expectEqual(Admitted{ .first = 200, .earliest = 100 }, state.queue.?.at.?);
+    try std.testing.expectEqual(Owed{ .since = 100 }, owed(state).?);
+    state = transition(state, .{ .input_admitted = .{ .admission = 4, .at = 300 } });
+    try std.testing.expectEqual(Admitted{ .first = 300, .earliest = 100 }, state.queue.?.at.?);
+    state = transition(state, .{ .turn_opened = .{ .turn = 9, .first_admission = 4, .input_cutoff = 6, .operation = 40, .retry_start = false } });
+    try std.testing.expectEqual(@as(?u64, 300), state.turn.?.admitted);
+    state = transition(state, .{ .inputs_taken = .{ .through = 6, .next = null } });
+    try std.testing.expectEqual(Owed{ .since = 300 }, owed(state).?);
+    try std.testing.expectEqual(Owed{ .since = null }, owed(transition(state, .turn_closed)).?);
+    try std.testing.expectEqual(Owed{ .since = null }, owed(.idle).?);
+}
+
+test "a Session in a tree or holding input whose admitted_at it lost owes nothing it can name" {
+    var queued = transition(State.idle, .{ .input_admitted = .{ .admission = 5, .at = 200 } });
+    queued = transition(queued, .{ .input_admitted = .{ .admission = 6, .at = 100 } });
+    const partial = transition(queued, .{ .inputs_taken = .{ .through = 5, .next = 6 } });
+    try std.testing.expectEqual(@as(?Owed, null), owed(partial));
+    try std.testing.expectEqual(@as(?Owed, null), owed(transition(partial, .{ .input_admitted = .{ .admission = 7, .at = 50 } })));
+    const unnamed_turn = transition(partial, .{ .turn_opened = .{ .turn = 9, .first_admission = 6, .input_cutoff = 6, .operation = 40, .retry_start = false } });
+    try std.testing.expectEqual(@as(?u64, null), unnamed_turn.turn.?.admitted);
+    try std.testing.expectEqual(@as(?Owed, null), owed(transition(unnamed_turn, .{ .inputs_taken = .{ .through = 6, .next = null } })));
+    try std.testing.expectEqual(@as(?Owed, null), owed(transition(queued, .child_started)));
+    try std.testing.expectEqual(@as(?Owed, null), owed(.in_tree));
+}
+
+test "a stored state agrees with a derived one except where it lost an admitted_at" {
+    var queued = transition(State.idle, .{ .input_admitted = .{ .admission = 5, .at = 200 } });
+    queued = transition(queued, .{ .input_admitted = .{ .admission = 6, .at = 100 } });
+    try std.testing.expect(agrees(queued, queued));
+    const lost = transition(queued, .{ .inputs_taken = .{ .through = 5, .next = 6 } });
+    var derived = lost;
+    derived.queue.?.at = .{ .first = 100, .earliest = 100 };
+    try std.testing.expect(agrees(lost, derived));
+    try std.testing.expect(!agrees(derived, lost));
+    var other = queued;
+    other.queue.?.at.?.earliest = 99;
+    try std.testing.expect(!agrees(queued, other));
+    try std.testing.expect(!agrees(.idle, .in_tree));
+    try std.testing.expect(agrees(.in_tree, .idle));
 }

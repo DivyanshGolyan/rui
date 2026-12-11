@@ -27,6 +27,7 @@ pub const Positions = struct {
     effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
     opened_call: u64 = 0,
     messaged: bool = false,
+    owed_written: ?session_state.Owed = null,
     context: ?struct { text: []const u8, base_position: u64 } = null,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
@@ -35,6 +36,15 @@ pub const Positions = struct {
 
     pub fn event(self: *Positions, stated: ?session_state.Event) void {
         self.claim = self.claim.after(.{ .stated = stated orelse return });
+    }
+
+    fn owed(self: *const Positions) ?struct { before: session_state.Owed, after: session_state.Owed } {
+        const folded = switch (self.claim) {
+            .folded => |folded| folded,
+            else => return null,
+        };
+        const before = self.owed_written orelse session_state.owed(folded.stored) orelse return null;
+        return .{ .before = before, .after = session_state.owed(folded.state) orelse return null };
     }
 
     pub fn messageAdmitted(self: *Positions) void {
@@ -421,9 +431,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return &a.claims[a.claimed - 1];
         }
 
-        pub fn created(a: *Self, head: rsql.SessionHead) void {
+        pub fn second(a: *Self) !u64 {
+            return @intCast(try store_core.transactionSecond(a.store));
+        }
+
+        pub fn created(a: *Self, head: rsql.SessionHead, state: session_state.State) void {
             comptime std.debug.assert(!reads_only and mode != .single);
-            a.heads_read.?.record(&head.ref, .idle);
+            a.heads_read.?.record(&head.ref, state);
         }
 
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {
@@ -771,7 +785,23 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.obligation_moved = false;
             a.reconciling = true;
             defer a.reconciling = false;
-            try obligation.reconcile(a, heads[0..count]);
+            var unknown: usize = 0;
+            for (heads[0..count]) |head| {
+                if (a.ownedObligation(head)) |claim| {
+                    const owed = claim.owed().?;
+                    if (owed.before.since != owed.after.since) a.write(obligation.set_since, .{ .session = head, .since = owed.after.since });
+                    claim.owed_written = owed.after;
+                } else {
+                    heads[unknown] = head;
+                    unknown += 1;
+                }
+            }
+            if (unknown != 0) try obligation.reconcile(a, heads[0..unknown]);
+        }
+
+        fn ownedObligation(a: *Self, head: rsql.SessionHead) ?*Positions {
+            for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &head.ref)) return if (claim.owed() != null) claim else null;
+            return null;
         }
 
         fn queueStatement(a: *Self, comptime S: type, args: *const S.Args, runner: Runner, target: @FieldType(Queued, "target")) bool {

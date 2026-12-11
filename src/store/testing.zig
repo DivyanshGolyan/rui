@@ -679,6 +679,9 @@ fn rederiveHeads(storage: *Store) !void {
     const detail_at = columnIndex(states.names, "detail");
     const turn_ref_at = columnIndex(turns.names, "session_ref");
     const outcome_at = columnIndex(turns.names, "outcome_code");
+    const sessions = try tableRows(storage, arena, "session");
+    const session_ref_at = columnIndex(sessions.names, "session_ref");
+    const parent_at = columnIndex(sessions.names, "parent_ref");
     var ids: std.ArrayList(change_ring.Id) = .empty;
     var stored: std.ArrayList(?[]const u8) = .empty;
     for (states.rows) |row| {
@@ -690,7 +693,11 @@ fn rederiveHeads(storage: *Store) !void {
         const waiting = for (admissions.rows) |input| {
             if (input[bound_at] == null and std.mem.eql(u8, input[input_ref_at].?, ref)) break true;
         } else false;
-        if (!open_state and !open_turn and !waiting) continue;
+        const in_tree = for (sessions.rows) |session| {
+            const parent = session[parent_at] orelse continue;
+            if (std.mem.eql(u8, parent, ref) or std.mem.eql(u8, session[session_ref_at].?, ref)) break true;
+        } else false;
+        if (!open_state and !open_turn and !waiting and !in_tree) continue;
         try ids.append(arena, ref[0..change_ring.id_bytes].*);
         try stored.append(arena, row[detail_at]);
     }
@@ -763,7 +770,9 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
         "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1',s.model,s.instructions_content_id," ++
         "0,s.tool_set_id,s.permission_mode,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
     try sqlite.exec(database, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail) " ++
-        "SELECT s.session_ref,1,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,0,'{\"v\":2}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
+        "SELECT s.session_ref,1,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,0,'{\"v\":3}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
+    try sqlite.exec(database, "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":3}' AND session_ref IN " ++
+        "(SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)");
 }
 
 pub fn sqliteExec(database: *sqlite.c.sqlite3, sql: [:0]const u8, args: anytype) !void {
@@ -815,7 +824,8 @@ pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NU
 pub const sqlite_only = struct {
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
         storage.links().forget();
-        return sqliteExec(storage.sqliteDatabase(), sql, args);
+        try sqliteExec(storage.sqliteDatabase(), sql, args);
+        if (std.mem.indexOf(u8, sql, "SET parent_ref") != null) try rederiveHeads(storage);
     }
 
     pub fn queryU64(storage: *Store, sql: [:0]const u8, args: anytype) !u64 {

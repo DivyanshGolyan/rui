@@ -375,12 +375,12 @@ pub const creation_hint = rsql.Read(.{
 
 const parent_settings = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT workspace,provider,permission_mode,session.app_lane," ++
-        "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++
-        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1 " ++
-        "AND session.archive_seq IS NULL",
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("parent") ++ ",parent.workspace,parent.provider,parent.permission_mode,parent.app_lane," ++
+        "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=parent.session_ref AND m.revision=parent.revision) AS metadata_id," ++
+        history_import_domain.importingSql("parent.session_ref") ++ " AS importing FROM session parent JOIN session_state parent_state ON parent_state.session_ref=parent.session_ref WHERE parent.session_ref=?1 " ++
+        "AND parent.archive_seq IS NULL",
     .Args = struct { session: []const u8 },
-    .Row = struct { workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool },
+    .Row = struct { head: rsql.SessionHead, workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool },
     .cardinality = .optional,
 });
 
@@ -408,7 +408,7 @@ pub const ParentFailure = struct {
 
 fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads) void {
     reads.inherits_parent = true;
-    reads.inherited = .{ .workspace = &reads.next.workspace, .provider = undefined, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined };
+    reads.inherited = .{ .head = undefined, .workspace = &reads.next.workspace, .provider = undefined, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined };
     a.readInto(parent_settings, .{ .session = reference }, &reads.inherited, &reads.parent_found);
     reads.parent_names = .{
         .tools = NameSelection.init(&reads.saved_tools, null),
@@ -677,8 +677,9 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .lane = lane,
         .app_tool_set_id = next.app_tool_set_id,
     });
-    a.write(insert_state, .{ .session = head, .detail = session_state.detail.idle_text });
-    a.created(head);
+    const state: session_state.State = if (parent == null) .idle else .in_tree;
+    a.write(insert_state, .{ .session = head, .detail = if (parent == null) session_state.detail.idle_text else session_state.detail.tree_text });
+    a.created(head, state);
 }
 
 const insert_state = rsql.Write(.{
@@ -1525,7 +1526,9 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     };
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
-    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.parent_creation == .standalone_agent) null else creator, creator, lane);
+    const parent = if (request.parent_creation == .standalone_agent) null else creator;
+    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, parent, creator, lane);
+    if (parent != null) (try a.positions(reads.inherited.head)).event(.child_started);
     writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
