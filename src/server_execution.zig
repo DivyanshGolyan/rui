@@ -2530,15 +2530,7 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
             run.shared.lifecycle.fenceDispatch("core tool input", err);
             return .retry_later;
         };
-        const parsed = tools.core_tools.checkStartAgentWithPresets(arena, bytes, run.settings.presets, start) catch return .retry_later;
-        if (parsed == .rejected or start.configuration.provider.state != .value) break :check parsed;
-        const name = connection.Name.parse(start.configuration.provider.value.slice()).?;
-        const reason = switch (run.shared.model_lists.connectionStatus(name)) {
-            .served => break :check parsed,
-            .configured_unavailable => "is configured but unavailable on this Host",
-            .unknown => "is not configured on this Host",
-        };
-        break :check .{ .rejected = std.fmt.allocPrint(arena, "spec.connection '{s}' {s}", .{ name.slice(), reason }) catch return .retry_later };
+        break :check tools.core_tools.checkStartAgentWithPresets(arena, bytes, run.settings.presets, start) catch return .retry_later;
     };
     switch (check) {
         .accepted => {},
