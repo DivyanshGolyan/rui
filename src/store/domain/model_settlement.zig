@@ -602,10 +602,9 @@ pub const RecoverExhausted = struct {
     }
 };
 
-/// The offered names as one JSON list, plus each owner's key; MySQL writes a space after each colon and comma.
+/// MySQL: JSON_OBJECT writes a space after each comma and colon.
 const max_offered_detail_bytes = tool_name.max_offered_names_json_bytes + std.enums.values(tool_record.Owner).len * 24 + tool_name.max_offered_tools;
 
-/// The offered names as comma lists, each a slice of the detail they were read from.
 const OfferedNames = struct {
     rui: []const u8 = "",
     mcp: []const u8 = "",
@@ -614,7 +613,6 @@ const OfferedNames = struct {
     invalid_owner: bool = false,
 };
 
-/// Rewrites `detail` in place: every list's names land comma-joined behind the read cursor, which only moves ahead faster.
 fn offeredNames(detail: []u8) error{CorruptStore}!OfferedNames {
     var stack: [256]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&stack);
