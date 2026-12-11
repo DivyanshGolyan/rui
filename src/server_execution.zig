@@ -3142,9 +3142,9 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
 
 fn takeAuthentication(worker: *AuthWorker, reactor: *provider.Reactor, name: ?connection.Name) ?AuthWorker.Result {
     const result = worker.take() orelse return null;
-    if (result == .failed and result.failed == error.SignedOut) {
-        if (name) |selected| _ = reactor.bindOwner(selected, providers.Credential.routingOwner(.none, null));
-    }
+    if (result == .failed) if (name) |selected| {
+        if (providers.Credential.routingOwnerAfterLeaseFailure(result.failed)) |owner| _ = reactor.bindOwner(selected, owner);
+    };
     return result;
 }
 
