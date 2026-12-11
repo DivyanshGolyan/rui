@@ -365,6 +365,11 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn('fetch-tags: true', pull_request)
         self.assertLess(pull_request.index('run: git update-ref refs/remotes/origin/main HEAD^1'),
                         pull_request.index('Compile only the binaries the selected targets need'))
+        self.assertIn("github.base_ref != 'main' && github.event.pull_request.base.sha", pull_request)
+        self.assertIn("if: ${{ env.RUI_STACK_BASE_SHA != '' }}\n        run: python3 -B tests/ci/release_numbers.py",
+                      pull_request)
+        self.assertLess(pull_request.index('run: python3 -B tests/ci/release_numbers.py'),
+                        pull_request.index('Compile only the binaries the selected targets need'))
         self.assertIn('      run: bash .github/actions/policy/checks.sh\n', POLICY.read_text())
 
     def test_policy_beside_the_compile_keeps_its_status_and_blocks_selected_tests(self):

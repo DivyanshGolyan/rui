@@ -559,6 +559,7 @@ jobs:
       actions: read
     env:
       RUI_FOCUSED_DIAGNOSTIC: ${{ github.event_name == 'workflow_dispatch' }}
+      RUI_STACK_BASE_SHA: ${{ github.event_name == 'pull_request' && github.base_ref != 'main' && github.event.pull_request.base.sha || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -578,6 +579,9 @@ jobs:
       - name: Bind allowance checks to the candidate's verified main parent
         if: ${{ github.event_name == 'pull_request' }}
         run: git update-ref refs/remotes/origin/main HEAD^1
+      - name: Make the exact stacked PR base reachable for schema checks
+        if: ${{ env.RUI_STACK_BASE_SHA != '' }}
+        run: python3 -B tests/ci/release_numbers.py
       - uses: ./.github/actions/setup
         id: setup
         with:

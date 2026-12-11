@@ -421,7 +421,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_select = appSelect, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_focus = appFocusFeed, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -502,13 +502,19 @@ fn cancelPointerSelection(raw: *anyopaque) void {
 fn hiddenFrame(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.app_content.retireFrame();
+    self.app_info.retireFrame();
     _ = self.cancelSelections(.interaction);
+}
+
+fn cancelFooterChoice(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    _ = self.footer.update(.drop);
 }
 
 fn focusChanged(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     _ = self.cancelSelections(.selection);
-    _ = self.footer.update(.drop);
+    cancelFooterChoice(raw);
     self.notice.update(.dismiss);
     self.feedEntered();
 }
@@ -533,7 +539,7 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
     const self: *Self = @ptrCast(@alignCast(raw));
     const candidates = [_]Root.Candidate{
         .{ .target = .feed, .widget = self.app_content.widget() },
-        .{ .target = .input, .widget = self.app_input.composer.widget() },
+        .{ .target = .input, .widget = self.app_input.composer.widget(), .pointer_cover = self.app_input.facts },
         .{ .target = .back, .widget = self.chrome.focusWidget(.back).?, .activate = @import("Chip.zig").activate },
         .{ .target = .connection, .widget = self.chrome.focusWidget(.connection).?, .activate = @import("Chip.zig").activate },
         .{ .target = .model, .widget = self.chrome.focusWidget(.model).?, .activate = @import("Chip.zig").activate },
@@ -552,7 +558,7 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
 pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_hooks = hooks;
     if (hooks.notice) |said| self.notice.update(.{ .post = said }) else self.notice.update(.withdraw);
-    hooks.root.ownSessionFocus(.{ .context = self, .changed = focusChanged, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } });
+    hooks.root.ownSessionFocus(.{ .context = self, .changed = focusChanged, .cancel_footer_choice = cancelFooterChoice, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } });
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
     if (self.prospective == null) if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
@@ -1086,12 +1092,9 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !vo
     try self.afterInput(ctx);
 }
 
-fn appSelect(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !void {
+fn appFocusFeed(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
-    if (self.screen.feed.indexOf(at.key) == null) return;
-    const shown = if (self.app_content.selectedSpot()) |spot| spot.key.order(at.key.item()) == .eq else false;
-    if (!shown) self.app_content.select(.{ .key = at.key.item() });
     _ = @import("app_input.zig").step(self.app_hooks.root.input(), .{}, .focus_feed);
     ctx.redraw = true;
     try self.afterInput(ctx);
@@ -1684,6 +1687,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1), .frame = frame });
         palette = self.app_palette.widget();
     }
+    self.app_info.retireFrame();
     self.app_info.present(self.infoProps(now_ms));
     const said = self.lender.line(self.lender.context, self.live.work.stoppable());
     const browsing = screen.view != .feed or !screen.anchor.following();
@@ -5076,20 +5080,23 @@ test "Root routes message double-clicks to the clipboard across a redraw" {
         .{ .bytes = T.user_message_on ++ T.body_on ++ "User message" ++ T.body_off ++ "\n" ++ T.user_message_off, .text = "User message" },
         .{ .bytes = T.body_on ++ "Assistant answer" ++ T.body_off ++ "\n", .text = "Assistant answer" },
     }) |message| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        held.size = .{ .width = 140, .height = 25 };
-        try seedFeed(held.screen, message.bytes);
-        var ctx = held.context();
-        ctx.io.vtable = &vtable;
-        const arena = held.arena.allocator();
-        for (0..3) |click| {
-            const frame = try held.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = held.size, .cell_size = .{} });
-            const at = screenTextPoint(frame, message.text, 0, 0) orelse return error.MissingMessageCell;
-            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try Pointer.mouse(&ctx, frame, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
-            try std.testing.expectEqual(@as(usize, if (click == 0) 0 else 1), clipboardCount(&ctx));
+        for ([_]bool{ false, true }) |starts_shown| {
+            const held = try HeldFrontend.create();
+            defer held.destroy();
+            held.size = .{ .width = 140, .height = 25 };
+            try seedFeed(held.screen, message.bytes);
+            var ctx = held.context();
+            ctx.io.vtable = &vtable;
+            const arena = held.arena.allocator();
+            if (starts_shown) held.self.app_content.select(held.screen.feed.spot(null, .newest).?);
+            for (0..3) |click| {
+                const frame = try held.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = held.size, .cell_size = .{} });
+                const at = screenTextPoint(frame, message.text, 0, 0) orelse return error.MissingMessageCell;
+                for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try Pointer.mouse(&ctx, frame, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
+                try std.testing.expectEqual(@min(click, 1), clipboardCount(&ctx));
+            }
+            try std.testing.expectEqualStrings(message.text, lastClipboard(&ctx).?);
         }
-        try std.testing.expectEqualStrings(message.text, lastClipboard(&ctx).?);
     }
 }
 
@@ -6507,6 +6514,53 @@ test "chat info opens from the chat line above the input at 140 and 46 columns a
         try std.testing.expectEqual(cursor, held.self.input.composition().cursor);
         try std.testing.expectEqual(Screen.ViewKind.feed, held.screen.view);
     }
+}
+
+test "chat footer separator keeps feed focus until release opens Chat Info" {
+    for ([_]u16{ 46, 140 }) |width| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        held.size = .{ .width = width, .height = 30 };
+        try captureInfo(held, "Chat");
+        held.self.line = .{ .read = .{ .revision = 1, .end = 0 }, .model = try .from("gpt-5.5"), .effort = .high };
+        held.root.input.field = .feed;
+        const draw: vxfw.DrawContext = .{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} };
+        var frame = try held.root.widget().draw(draw);
+        const model = @import("focus_place.zig").find(frame, held.self.chrome.focusWidget(.model).?) orelse return error.TestExpectedModelButton;
+        var ctx = held.context();
+        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+            try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = @intCast(model.row), .col = @intCast(model.col + model.width), .button = .left, .type = kind, .mods = .{} });
+            frame = try held.root.widget().draw(draw);
+            try std.testing.expectEqual(kind == .release, held.self.panel.shown());
+            if (kind == .press) try std.testing.expectEqual(@import("app_input.zig").Target.feed, @import("app_input.zig").currentFocus(held.root.input));
+            try std.testing.expect(!try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, width));
+        }
+    }
+}
+
+test "Session retires the Chat Info panel frame when the root skips the Session" {
+    const Hold = struct {
+        fn held(_: *anyopaque, _: u16) bool {
+            return true;
+        }
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try captureInfo(held, "Chat");
+    try held.clickStatus();
+    const page = &held.self.app_info;
+    try held.frame();
+    try held.keys("\t");
+    const focused = page.panel.selectedIndex();
+    try std.testing.expect(focused != 0);
+    held.root.presentation_hold = .{ .context = held, .held = Hold.held };
+    try held.frame();
+    held.root.presentation_hold = null;
+    try held.keys("\t");
+    try std.testing.expectEqual(focused, page.panel.selectedIndex());
+    try held.frame();
+    try held.keys("\t");
+    try std.testing.expect(page.panel.selectedIndex() != focused);
 }
 
 test "chat footer background click and the status click share natural panel opening and Escape restores the feed" {
@@ -10450,7 +10504,7 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
     try std.testing.expect(held.screen.anchor.following());
 }
 
-test "a click off a row's caret selects the row and puts the keys on the feed; Enter then opens it" {
+test "clicking an ordinary row focuses the feed and the keyboard can open the previous tool" {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
     const held = fixture.held;
@@ -10459,10 +10513,13 @@ test "a click off a row's caret selects the row and puts the keys on the feed; E
         .{ .key = 50, .text = "plain answer\n" },
     }, true, true);
     var ctx = held.context();
-    try appSelect(&held.self, &ctx, .{ .key = .{ .position = 10 }, .offset = 4 });
-    try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = 10 } }, held.self.app_content.selectedSpot().?);
+    const frame = try held.draw();
+    const at = screenTextPoint(frame, "plain answer", 0, 0) orelse return error.MissingFeedRow;
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = at.row, .col = at.col, .button = .left, .type = kind, .mods = .{} });
+    try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = 50 } }, held.self.app_content.selectedSpot().?);
     try std.testing.expectEqual(@import("app_input.zig").Field.feed, held.self.app_hooks.root.input().field);
     try std.testing.expect(held.self.asks.queued == .none);
+    try held.keys("\x1b[A");
     try held.keys("\r");
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 10 }, .open = true } }, held.self.asks.queued.ready.target);
 }
@@ -11812,6 +11869,14 @@ test "chat footer deferred model choice is cancelled by typing or a background c
         if (click) {
             held.size = .{ .width = 140, .height = 24 };
             const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
+            for ([_]vaxis.Mouse{
+                .{ .row = 10, .col = 60, .button = .right, .type = .press, .mods = .{} },
+                .{ .row = 10, .col = 60, .button = .left, .type = .press, .mods = .{ .alt = true } },
+                .{ .row = 10, .col = 60, .button = .left, .type = .release, .mods = .{} },
+            }) |mouse| {
+                try @import("testing/app_events.zig").mouse(&ctx, frame, mouse);
+                try std.testing.expectEqual(@as(?session_chrome.FooterField, .model), self.footer.pending);
+            }
             try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = 10, .col = 60, .button = .left, .type = .press, .mods = .{} });
             try std.testing.expectEqual(@import("app_input.zig").Target.input, @import("app_input.zig").currentFocus(held.root.input));
         } else try held.keys("!");
@@ -11833,7 +11898,7 @@ test "clipboard read drops when focus leaves for a drawn model choice and return
     try held.keys("kept draft");
     const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
     const button = std.mem.indexOfScalar(@import("app_input.zig").Target, held.root.focus_frame.slice(), .model) orelse return error.TestExpectedModelButton;
-    const rect = held.root.focus_rects[button] orelse return error.TestExpectedModelButton;
+    const rect = (held.root.pointer_regions[button] orelse return error.TestExpectedModelButton).bounds;
     var ctx = held.context();
     const root = held.root.widget();
     const generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination;

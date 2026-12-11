@@ -1540,7 +1540,7 @@ while True:
                 self.assertEqual(state["open"], "Markdown retry")
                 self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
                 for text in ("What I changed", "retry.zig", "pub fn next",
-                             "Late request  waits 30 s  fails at once", "retry policy notes"):
+                             "Late request", "waits 30 s", "fails at once", "┼", "retry policy notes"):
                     self.assertIn(text, state["expect"])
         self.assertEqual(states["day-chat"]["theme"], "day")
         self.assertEqual(states["no-color"]["env"]["NO_COLOR"], "1")
@@ -1560,7 +1560,7 @@ while True:
         self.assertEqual(state["open"], "Markdown retry")
         self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
         self.assertIn({"wait": "return null; //\n     expired"}, state["steps"])
-        for text in ("return null; //", "expired", "Late request  waits 30 s  fails at once", "retry policy notes"):
+        for text in ("return null; //", "expired", "Late request", "waits 30 s", "fails at once", "┼", "retry policy notes"):
             self.assertIn(text, state["expect"])
 
     def test_busy_frame_waits_for_work_text_not_a_rotating_spinner(self):

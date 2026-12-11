@@ -1,3 +1,4 @@
+const releasesLeft = @import("mouse_button.zig").releasesLeft;
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
@@ -190,6 +191,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
             ctx.consumeAndRedraw();
         },
         .release => {
+            if (!releasesLeft(value)) return;
             const selection = self.selection orelse return;
             self.selection = null;
             ctx.consumeAndRedraw();
@@ -255,6 +257,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     self.hover.targets = &.{};
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.max.size());
+    defer self.props.document.fitDisplayCells(surface.buffer, surface.size.width);
     self.size = surface.size;
     const shape: viewport.Layout = .{ .width = @max(1, self.size.width), .method = self.look.method };
     self.first = self.props.document.first(shape, self.size.height);
@@ -558,6 +561,8 @@ test "a press and release on one cell is a click, and only a peer's name opens" 
     try std.testing.expectEqualStrings("", h.opened.items);
     try std.testing.expectEqualSlices(viewport.Position, &.{ .{}, .{}, .{}, .{ .offset = h.document.nextLine(0).? } }, h.clicks.items);
     try h.send(.press, 27, 0);
+    try h.transcript.widget().handleEvent(&h.ctx, .{ .mouse = .{ .col = 27, .row = 0, .button = .right, .type = .release, .mods = .{} } });
+    try std.testing.expectEqualStrings("", h.opened.items);
     try h.send(.release, 27, 0);
     try std.testing.expectEqualStrings("k7m2qx", h.opened.items);
     try std.testing.expectEqual(@as(usize, 4), h.clicks.items.len);
