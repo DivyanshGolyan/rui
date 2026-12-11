@@ -366,6 +366,18 @@ def attached_child(world, engine):
     print(f"tool profiles ({engine}): attached children keep narrowed tools and reject widening beyond their parent", flush=True)
 
 
+class RefusalHandler(fixture.SuccessHandler):
+    def request_text(self, request):
+        message = next(item for item in reversed(request["input"]) if item.get("role") == "user")
+        return message["content"][-1]["text"]
+
+
+class RefusalEndpoint(fixture.SuccessEndpoint):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.RequestHandlerClass = RefusalHandler
+
+
 class RefusedChildReplies(dict):
     def __init__(self):
         super().__init__()
@@ -384,10 +396,10 @@ class RefusedChildReplies(dict):
                 arguments = {"task": "refusal child", "attached": True, "spec": {"model": self.model, "connection": "codex"}}
                 return fixture.sse_tool_calls("refusal-start", [("start_agent", "start-child", json.dumps(arguments))])
             return answer("parent-started")
-        if text.startswith(PEER_PREFIX) and "delivered to the sender, your parent Session" in text:
+        if text == "refusal child":
             failure = fixture.ResponseSpec(b'{"error":{"code":"model_not_found","message":"No such model."}}', {}, 404)
             return failure, self.release
-        assert text.startswith(PEER_PREFIX), text
+        assert "Refresh model availability with list_models" in text, text
         self.peer_requests += 1
         if self.peer_requests == 1:
             return fixture.sse_tool_calls("refusal-refresh", [("list_models", "refresh-model", json.dumps({"model": self.model, "refresh": True}))])
@@ -396,7 +408,7 @@ class RefusedChildReplies(dict):
 
 def child_model_refusal(world, engine):
     replies = RefusedChildReplies()
-    with world("child-model-refusal", replies, call_ceiling=2) as w:
+    with world("child-model-refusal", replies, call_ceiling=2, endpoint_factory=RefusalEndpoint) as w:
         parent = w.session("--tools", "start_agent,list_models", "--permission-mode", "ask")
         replies.model = w.inspect(parent)["session"]["model"]
         w.run("session", "send", "--store", w.store, "--session", parent, input="refusal parent")
@@ -408,6 +420,10 @@ def child_model_refusal(world, engine):
             children = [session for session in references(w) if w.inspect(session)["session"]["parent"] == parent]
             child, = children
             assert child in outputs[-1]["output"], outputs
+            child_requests = wait_for(lambda: requests_for(w, child), "child's first model request", ready=bool)
+            child_request, = child_requests
+            message = next(item for item in reversed(child_request["input"]) if item.get("role") == "user")
+            assert message["content"][-1]["text"] == "refusal child", message
             replies.release.set()
             def forwarded():
                 return [item for request in requests_for(w, parent) for item in request["input"]

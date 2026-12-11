@@ -117,6 +117,13 @@ class FailureEndpoint(HeldReplies, TestHTTPServer):
 class FailureHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def request_text(self, request):
+        return next(
+            item["content"][0]["text"]
+            for item in reversed(request["input"])
+            if item.get("role") == "user"
+        )
+
     def do_POST(self):
         length = int(self.headers["Content-Length"])
         body = self.rfile.read(length)
@@ -400,11 +407,7 @@ class SuccessHandler(http.server.BaseHTTPRequestHandler):
             self.server.request_times.append(time.monotonic())
             if self.server.responses_by_input is not None:
                 request = json.loads(body)
-                user_text = next(
-                    item["content"][0]["text"]
-                    for item in reversed(request["input"])
-                    if item.get("role") == "user"
-                )
+                user_text = self.request_text(request)
                 payload = self.server.responses_by_input[user_text]
             else:
                 if not self.server.responses:
