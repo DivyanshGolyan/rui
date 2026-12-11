@@ -163,6 +163,17 @@ def on_target_list(statement: str) -> bool | None:
     return table is not None and (verb, table.group(1).lower()) in TARGET_STATEMENTS
 
 
+def digests_delta(before: list, after: list) -> list:
+    earlier = {d["statement"]: d for d in before}
+    delta = []
+    for d in after:
+        start = earlier.get(d["statement"], {"count": 0, "cpu_ms": 0.0})
+        if d["count"] > start["count"]:
+            delta.append({"count": d["count"] - start["count"], "cpu_ms": d["cpu_ms"] - start["cpu_ms"],
+                          "statement": d["statement"]})
+    return delta
+
+
 def off_list(digests: list, count=15) -> dict:
     off = [d for d in digests if on_target_list(d["statement"]) is False]
     off.sort(key=lambda d: -d["cpu_ms"])
@@ -474,6 +485,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
 
         before_threads = thread_cpu_s(host.pid)
         before_server = mysql.totals() if mysql else None
+        before_digests = mysql.digests() if mysql else None
         started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(agents) as pool:
             for future in [pool.submit(agent, i) for i in range(agents)]:
@@ -493,7 +505,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         if mysql:
             run["server"] = server_delta(before_server, mysql.totals())
             run["top_statements"] = mysql.top()
-            run["off_list"] = off_list(mysql.digests())
+            run["off_list"] = off_list(digests_delta(before_digests, mysql.digests()))
         return run
 
 

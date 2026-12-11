@@ -149,6 +149,16 @@ class TargetListTest(unittest.TestCase):
         self.assertEqual((result["statements"], result["cpu_ms"]), (35, 11.0))
         self.assertEqual([t["count"] for t in result["top"]], [30, 5])
 
+    def test_digests_cover_only_the_workload_interval(self):
+        before = [{"count": 3, "cpu_ms": 1.5, "statement": "SELECT GET_LOCK ( ? , ? )"},
+                  {"count": 2, "cpu_ms": 0.5, "statement": "COMMIT"}]
+        after = [{"count": 3, "cpu_ms": 1.5, "statement": "SELECT GET_LOCK ( ? , ? )"},
+                 {"count": 12, "cpu_ms": 2.5, "statement": "COMMIT"},
+                 {"count": 4, "cpu_ms": 3.0, "statement": "SAVEPOINT `rui_write`"}]
+        self.assertEqual(loop_cost.digests_delta(before, after),
+                         [{"count": 10, "cpu_ms": 2.0, "statement": "COMMIT"},
+                          {"count": 4, "cpu_ms": 3.0, "statement": "SAVEPOINT `rui_write`"}])
+
     def test_compare_fails_any_rise_in_off_list_statements(self):
         def counted(off):
             return run(off_list={"statements": off, "cpu_ms": 100.0, "top": []})
