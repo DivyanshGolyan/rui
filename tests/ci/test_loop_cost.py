@@ -65,14 +65,16 @@ class CostTest(unittest.TestCase):
     def test_per_call_divides_by_model_calls(self):
         self.assertEqual(loop_cost.per_call(run()), {
             "calls": 100, "elapsed_s": 10.0, "calls_per_s": 10.0, "loop_ms_per_call": 4.0, "host_ms_per_call": 8.0,
-            "server_cpu_ms_per_call": 4.0, "server_wait_ms_per_call": 4.8, "statements_per_call": 12.0})
+            "connection_ms_per_call": 100.0, "server_cpu_ms_per_call": 4.0, "server_wait_ms_per_call": 4.8, "statements_per_call": 12.0})
         self.assertNotIn("server_cpu_ms_per_call", loop_cost.per_call(run("sqlite")))
 
-    def test_compare_gates_loop_and_server_cpu_only(self):
+    def test_compare_gates_loop_server_cpu_and_connection_time(self):
         for head, regressed in (({}, []), ({"loop_s": 4.39}, []), ({"loop_s": 4.5}, ["loop_ms_per_call"]),
-                                ({"server_ms": 500.0}, ["server_cpu_ms_per_call"]), ({"elapsed_s": 30.0}, [])):
+                                ({"server_ms": 500.0}, ["server_cpu_ms_per_call"]), ({"elapsed_s": 10.9}, []),
+                                ({"elapsed_s": 30.0}, ["connection_ms_per_call"])):
             with self.subTest(head=head):
                 self.assertEqual(loop_cost.compare([run()], [run(**head)]).regressed, regressed)
+        self.assertEqual(loop_cost.compare([run("sqlite")], [run("sqlite", elapsed_s=30.0)]).regressed, [])
 
     def test_compare_fails_any_rise_in_statements_per_call(self):
         def statements(count):

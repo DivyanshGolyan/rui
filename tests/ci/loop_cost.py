@@ -40,7 +40,7 @@ from urllib.parse import urlsplit, urlunsplit
 ROOT = Path(__file__).resolve().parents[2]
 
 TOLERANCE = 0.10
-GATED = ("loop_ms_per_call", "server_cpu_ms_per_call")
+GATED = ("loop_ms_per_call", "server_cpu_ms_per_call", "connection_ms_per_call")
 STATEMENT_SLACK = 0.5
 CALLS_PER_TURN = 4
 TOOL_SLEEP_S = 2
@@ -121,7 +121,8 @@ def per_call(run: dict) -> dict:
            "host_ms_per_call": round(run["host_cpu_s"] * 1000 / calls, 3)}
     if run.get("server") is not None:
         server = run["server"]
-        row |= {"server_cpu_ms_per_call": round(server["cpu_ms"] / calls, 3),
+        row |= {"connection_ms_per_call": round(run["elapsed_s"] * 1000 / calls, 3),
+                "server_cpu_ms_per_call": round(server["cpu_ms"] / calls, 3),
                 "server_wait_ms_per_call": round(server["wait_ms"] / calls, 3),
                 "statements_per_call": round(server["statements"] / calls, 1)}
     return row
@@ -436,7 +437,7 @@ def main(argv=None):
     comparison = compare([json.loads(p.read_text()) for p in opts.base], [json.loads(p.read_text()) for p in opts.head])
     print("\n".join(comparison.lines))
     if comparison.regressed:
-        print(f"Loop cost regressed (CPU more than {TOLERANCE:.0%}, or more statements per call): "
+        print(f"Loop cost regressed (CPU or connection time per call more than {TOLERANCE:.0%}, or more statements per call): "
               f"{', '.join(comparison.regressed)}")
         return 1
     return 0
