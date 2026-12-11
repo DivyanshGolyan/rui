@@ -359,7 +359,7 @@ const write_effort_refusal_report = rsql.Write(.{
 });
 
 const invalidate_effort_prefix = rsql.Write(.{
-    .sql = "UPDATE session SET prefix_seal=NULL WHERE session_ref=@session(?1)",
+    .sql = "UPDATE session_state SET prefix_seal=NULL WHERE session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });

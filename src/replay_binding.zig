@@ -21,6 +21,17 @@ pub const Binding = struct {
     pub fn eql(self: Binding, other: Binding) bool {
         return self.wire.eql(other.wire) and std.mem.eql(u8, self.model, other.model);
     }
+
+    pub fn digest(self: Binding) [32]u8 {
+        var hasher: std.crypto.hash.sha2.Sha256 = .init(.{});
+        for ([_][]const u8{ self.wire.connection.slice(), @tagName(self.wire.dialect), self.model }) |part| {
+            var length: [8]u8 = undefined;
+            std.mem.writeInt(u64, &length, part.len, .little);
+            hasher.update(&length);
+            hasher.update(part);
+        }
+        return hasher.finalResult();
+    }
 };
 
 pub const Use = output_item.Use;
@@ -106,12 +117,19 @@ test "decide over kind x producing relation x use" {
     };
 }
 
-test "a Binding is equal only on the whole of its wire and model" {
+test "a Binding is equal, and digests alike, only on the whole of its wire and model" {
     const base = binding("marlin", .openai_responses, "model-a");
     try std.testing.expect(base.eql(binding("marlin", .openai_responses, "model-a")));
-    try std.testing.expect(!base.eql(binding("marlin", .openai_responses, "model-b")));
-    try std.testing.expect(!base.eql(binding("chatgpt", .openai_responses, "model-a")));
-    try std.testing.expect(!base.eql(binding("marlin", .anthropic_messages, "model-a")));
+    try std.testing.expectEqual(base.digest(), binding("marlin", .openai_responses, "model-a").digest());
+    for ([_]Binding{
+        binding("marlin", .openai_responses, "model-b"),
+        binding("chatgpt", .openai_responses, "model-a"),
+        binding("marlin", .anthropic_messages, "model-a"),
+        binding("marlin", .openai_responses, "model-a-"),
+    }) |other| {
+        try std.testing.expect(!base.eql(other));
+        try std.testing.expect(!std.mem.eql(u8, &base.digest(), &other.digest()));
+    }
 }
 
 fn binding(text: []const u8, dialect: Dialect, model: []const u8) Binding {

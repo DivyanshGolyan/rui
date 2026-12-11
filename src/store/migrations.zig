@@ -2397,4 +2397,14 @@ pub const steps = [_]Step{
             "ALTER TABLE turn DROP COLUMN continuation_operation_id",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN prefix_seal BLOB CHECK(prefix_seal IS NULL OR length(prefix_seal)=88)",
+            "ALTER TABLE session DROP COLUMN prefix_seal",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN prefix_seal BLOB AFTER turn_continues",
+            "ALTER TABLE session DROP COLUMN prefix_seal",
+        },
+    },
 };
