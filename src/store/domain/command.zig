@@ -964,10 +964,10 @@ pub const model_connection_choice = rsql.Read(.{
     .Row = struct { provider: connection.Name },
     .cardinality = .optional,
 });
-const delete_model_connection_choice = rsql.Write(.{
-    .sql = "DELETE FROM session_model_choice WHERE session_ref=@session(?1) AND model=?2",
-    .Args = struct { session: rsql.SessionHead, model: []const u8 },
-    .expect = .{ .at_most = 1 },
+const update_model_connection_choice = rsql.Write(.{
+    .sql = "UPDATE session_model_choice SET provider=?3 WHERE session_ref=@session(?1) AND model=?2",
+    .Args = struct { session: rsql.SessionHead, model: []const u8, provider: []const u8 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 const insert_model_connection_choice = rsql.Write(.{
     .sql = "INSERT INTO session_model_choice(session_ref,model,provider) VALUES(@session(?1),?2,?3)",
@@ -1019,6 +1019,7 @@ pub const StartAgent = struct {
     key_buffer: [idempotency_key.max_bytes]u8 = undefined,
     key: []const u8 = &.{},
     facts: action_domain.core_facts.Result = undefined,
+    previous_choice: model_connection_choice.Result = null,
     creation: *configuration_domain.ConfigurationReads = undefined,
     result: []const u8 = &.{},
     applied: ?*const configuration_domain.Applied = null,
@@ -1058,6 +1059,7 @@ pub const StartAgent = struct {
         t.key = std.fmt.bufPrint(&t.key_buffer, "rui.core/start_agent/{d}", .{binding.action_id}) catch unreachable;
         const names: action_domain.CoreNames = .of();
         r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
+        if (t.input.choice) |choice| r.read(model_connection_choice, .{ .session = t.input.caller, .model = choice.model }, &t.previous_choice);
         t.later = .{ .taken = undefined };
         lookupCommand(r, t.key, &t.later.taken);
         configuration.parent.state = .value;
@@ -1138,8 +1140,12 @@ pub const StartAgent = struct {
         };
         t.applied = applied;
         if (t.input.choice) |choice| {
-            r.write(delete_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model });
-            r.write(insert_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection });
+            const args = .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection };
+            if (t.previous_choice) |previous| {
+                if (!std.mem.eql(u8, previous.provider.slice(), choice.connection)) r.write(update_model_connection_choice, args);
+            } else {
+                r.write(insert_model_connection_choice, args);
+            }
         }
         t.result = std.fmt.bufPrint(t.input.result_buffer, "Started {s}.", .{applied.session.slice()}) catch unreachable;
         t.message = .ofBytes(t.input.task, false);
