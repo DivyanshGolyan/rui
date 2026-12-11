@@ -828,6 +828,10 @@ pub const Window = struct {
         }
     }
 
+    pub fn fitDisplayCells(self: *const Window, screen: vaxis.Screen) void {
+        self.document.fitDisplayCells(screen.buf, screen.width -| marker_cells);
+    }
+
     pub fn paintRow(self: *const Window, cells: []vaxis.Cell, position: viewport.Position, presentation: Presentation, arena: std.mem.Allocator) !void {
         @memset(cells, .{});
         if (cells.len == 0) return;

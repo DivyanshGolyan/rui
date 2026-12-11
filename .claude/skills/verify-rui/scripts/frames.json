@@ -4949,7 +4949,7 @@
         "retry.zig",
         "design sketch",
         "pub fn next",
-        "Late request  waits 30 s  fails at once",
+        "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],
       "absent": ["[design sketch]"],
@@ -4977,7 +4977,7 @@
       "expect": [
         "return null; //",
         "expired",
-        "Late request  waits 30 s  fails at once",
+        "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],
       "absent_sidebar_regex": [
@@ -7876,7 +7876,7 @@
         "What I changed",
         "retry.zig",
         "pub fn next",
-        "Late request  waits 30 s  fails at once",
+        "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],
       "absent_sidebar_regex": [
@@ -7923,7 +7923,7 @@
         "What I changed",
         "retry.zig",
         "pub fn next",
-        "Late request  waits 30 s  fails at once",
+        "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],
       "absent_sidebar_regex": [

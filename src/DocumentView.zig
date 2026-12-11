@@ -257,6 +257,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     self.hover.targets = &.{};
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.max.size());
+    defer self.props.document.fitDisplayCells(surface.buffer, surface.size.width);
     self.size = surface.size;
     const shape: viewport.Layout = .{ .width = @max(1, self.size.width), .method = self.look.method };
     self.first = self.props.document.first(shape, self.size.height);
