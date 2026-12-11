@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub const Owner = struct { epoch: u64, commit_seq: u64 };
 
-pub const Failure = enum { connection_lost, commit_outcome_unknown, ownership_lost, other };
+pub const Failure = enum { connection_lost, commit_outcome_unknown, ownership_lost, group_rolled_back, other };
 
 pub const Lost = enum { connection_lost, commit_outcome_unknown };
 pub const LostDecision = struct { failure: Lost, rerunnable: bool };
@@ -34,7 +34,7 @@ pub fn recover(f: Facts, replaced: bool) Recover {
 }
 
 pub fn rewinds(f: Facts) bool {
-    return f.login and f.failure == .connection_lost;
+    return f.login and (f.failure == .connection_lost or f.failure == .group_rolled_back);
 }
 
 pub fn rerunAfter(ours: Owner, theirs: Owner) bool {
@@ -73,7 +73,7 @@ test "SH-101 a lost COMMIT is saved, not saved or no longer ours by the owner ro
 }
 
 test "SH-102 a lost batch runs again only while unsaved and still ours, and once" {
-    const failures = [_]?Failure{ null, .connection_lost, .commit_outcome_unknown, .ownership_lost, .other };
+    const failures = [_]?Failure{ null, .connection_lost, .commit_outcome_unknown, .ownership_lost, .group_rolled_back, .other };
     const ours: Owner = .{ .epoch = 5, .commit_seq = 9 };
 
     var deferred: usize = 0;
@@ -132,17 +132,17 @@ test "SH-102 a lost batch runs again only while unsaved and still ours, and once
     try std.testing.expectEqual(Recover.no, recover(facts, true));
 }
 
-test "SH-203 a lost connection is given up and redone exactly when nothing past our last COMMIT can have landed" {
-    const failures = [_]?Failure{ null, .connection_lost, .commit_outcome_unknown, .ownership_lost, .other };
+test "SH-203 a lost connection or a group rolled back is given up and redone exactly when nothing past our last COMMIT can have landed" {
+    const failures = [_]?Failure{ null, .connection_lost, .commit_outcome_unknown, .ownership_lost, .group_rolled_back, .other };
     var rewound: usize = 0;
     for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |rerunnable| for ([_]bool{ false, true }) |login| for (failures) |failure| {
         const facts: Facts = .{ .armed = armed, .rerunnable = rerunnable, .login = login, .failure = failure };
-        const want = login and failure == .connection_lost;
+        const want = login and (failure == .connection_lost or failure == .group_rolled_back);
         try std.testing.expectEqual(want, rewinds(facts));
         if (want) rewound += 1;
         if (defers(facts)) try std.testing.expect(rewinds(facts));
     };
-    try std.testing.expectEqual(@as(usize, 4), rewound);
+    try std.testing.expectEqual(@as(usize, 8), rewound);
     const ours: Owner = .{ .epoch = 5, .commit_seq = 9 };
     try std.testing.expect(rerunAfter(ours, ours));
     try std.testing.expect(!rerunAfter(ours, .{ .epoch = 5, .commit_seq = 10 }));

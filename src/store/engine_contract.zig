@@ -535,7 +535,7 @@ fn sh103_a_transition_s_guard_that_it_does(case: *store_testing.Case) !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-fn sh5_store_mysql_live_reused_savepoint_replaces_its() !void {
+fn sh5_store_mysql_live_joined_access_rolls_back_its_group() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
@@ -544,27 +544,24 @@ fn sh5_store_mysql_live_reused_savepoint_replaces_its() !void {
     const mysql = &storage.engine.mysql;
     defer if (mysql.inTransaction()) mysql.control(.rollback) catch unreachable;
     try mysql.control(.begin);
-    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000001, .digest = protocol.contentDigest("before-savepoint") });
+    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000001, .digest = protocol.contentDigest("group-first") });
     try mysql.control(.savepoint);
-    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000002, .digest = protocol.contentDigest("before-replaced-savepoint") });
-    try mysql.control(.savepoint);
-    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000003, .digest = protocol.contentDigest("after-replaced-savepoint") });
-    try mysql.control(.rollback_to);
+    _ = try mt.liveWrite(&storage, mt.live_noop, .{});
     try mysql.control(.release);
-    try mysql.control(.commit);
-    try std.testing.expectEqual(@as(u64, 2), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000001,9000002)", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000003", .{}));
+    try mysql.control(.savepoint);
+    try mysql.control(.rollback_to);
+    try std.testing.expect(mysql.inTransaction());
+    try mysql.control(.savepoint);
+    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000002, .digest = protocol.contentDigest("group-joined") });
+    try std.testing.expectError(error.GroupRolledBack, mysql.control(.rollback_to));
+    try std.testing.expect(!mysql.inTransaction());
+    try std.testing.expect(mysql.rewinds());
+    try std.testing.expect(mysql.rewind());
+    try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000001,9000002)", .{}));
     try mysql.control(.begin);
-    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000004, .digest = protocol.contentDigest("nesting-probe-first") });
-    try mysql.control(.savepoint);
-    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000005, .digest = protocol.contentDigest("nesting-probe-second") });
-    try mysql.control(.savepoint);
-    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000006, .digest = protocol.contentDigest("nesting-probe-third") });
-    try mt.storeRawExec(&storage, "RELEASE SAVEPOINT rui_write");
-    try std.testing.expectError(error.MysqlFixtureFailed, mt.storeRawExec(&storage, "ROLLBACK TO SAVEPOINT rui_write"));
-    try mysql.control(.rollback);
-    try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000004,9000005,9000006)", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
+    _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000003, .digest = protocol.contentDigest("after-group") });
+    try mysql.control(.commit);
+    try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000003", .{}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -2915,10 +2912,10 @@ test "SH-103 a transition saves all it queued when it commits and nothing otherw
     }.run);
 }
 
-test "SH-5 concurrent commands derive distinct ranks, and a reused savepoint preserves earlier writes" {
+test "SH-5 concurrent commands derive distinct ranks; a reused SQLite savepoint keeps earlier writes, and a MySQL Access that sent writes in a group rolls the group back" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.engine == .mysql and !case.rerun) try sh5_store_mysql_live_reused_savepoint_replaces_its();
+            if (case.engine == .mysql and !case.rerun) try sh5_store_mysql_live_joined_access_rolls_back_its_group();
             if (case.engine == .sqlite) try sh5_store_sqlite_reused_savepoint_nests_its(case);
             try sh5_session_pin_concurrent_commands_derive_distinct_ranks(case);
         }

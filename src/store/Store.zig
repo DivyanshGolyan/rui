@@ -612,7 +612,7 @@ pub const Store = struct {
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
             .announcements = self.identities().admitted_len,
-            .alone = self.loss().loop_alone.load(.acquire),
+            .alone = self.loss().loop_alone.load(.acquire) or self.loss().redo_alone,
         };
     }
 
@@ -645,6 +645,7 @@ pub const Store = struct {
     fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
         std.debug.assert(self.queue().owned());
         self.rewindLost();
+        if (!self.redoPending()) self.loss().redo_alone = false;
         if (!write_batch.outlived(self.batch)) return;
         if (finishBatch(self, false)) return;
         self.rewindLost();
@@ -695,12 +696,16 @@ pub const Store = struct {
         if (!self.loss().rewind_pending) return;
         std.debug.assert(self.queue().owned());
         self.loss().rewind_pending = false;
+        const rolled_back = self.engine.mysql.state.failure == error.GroupRolledBack;
         if (!self.engine.mysql.rewind()) {
             stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
             self.loss().fence(&self.fenced);
             return;
         }
-        stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
+        if (rolled_back)
+            stderr.print("rui: a write failed inside a pass's group; the group was rolled back and its chats are redone from the Store one by one\n", .{})
+        else
+            stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
         self.links().forget();
         self.batch = .none;
         const values = self.identities();
@@ -2643,6 +2648,7 @@ const OutOfLine = struct {
 
 const Loss = struct {
     loop_alone: std.atomic.Value(bool) = .init(false),
+    redo_alone: bool = false,
     rewind_pending: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
 
@@ -3164,6 +3170,7 @@ fn settleBatch(context: *anyopaque) Queue.Settlement {
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
     if (self.engine == .mysql and self.engine.mysql.rewinds()) {
+        if (self.engine.mysql.state.failure == error.GroupRolledBack) self.loss().redo_alone = true;
         self.loss().rewind_pending = true;
         self.loss().redo.store(true, .release);
         return err;
