@@ -997,7 +997,7 @@ test "MySQL discarding an unsent replacement savepoint does not rollback an olde
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined, .begin = .{ .sent = .{ .savepoint = true } }, .replacement = .buffered };
     state.connection.settings = "";
-    state.connection.in_transaction = false;
+    state.connection.settings_applied = true;
     state.connection.head = 5;
     state.connection.writer.end = 20;
     var mysql: Mysql = .{ .state = state };

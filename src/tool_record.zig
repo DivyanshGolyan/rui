@@ -38,7 +38,7 @@ pub const read_transcript_schema = "{\"type\":\"object\",\"properties\":{" ++
     "},\"additionalProperties\":false}";
 
 pub const start_agent_description = "Start another Rui agent on a task. It creates the agent's Session, gives it the task as its first Message and returns the agent's ID at once, before any answer. " ++
-    "An attached agent is your child: it works in your Workspace with your provider and Bash environment, and stops when you are stopped or run out of context. A standalone agent has its own lifetime. " ++
+    "An attached agent is your child: it works in your Workspace with your Bash environment, and stops when you are stopped or run out of context. A standalone agent has its own lifetime. Both inherit your connection unless the spec or preset selects one. " ++
     "Use list_models to find model IDs and configured preset names. If it is unavailable, ask the user for the exact model ID or preset name. The spec may only narrow your own tools and permission mode. " ++
     "An attached agent's final answer arrives as a Message that starts your next turn. A standalone agent's answer stays in its own Session, so ask it in the task to reply with message_agent. Either way, end your turn instead of waiting.";
 pub const start_agent_schema = "{\"type\":\"object\",\"properties\":{" ++
@@ -60,7 +60,7 @@ const agent_required_properties = blk: {
 const agent_spec_properties = blk: {
     var properties: []const u8 = "";
     for (@import("session_settings.zig").entries) |entry| {
-        if (std.mem.eql(u8, entry.field, "workspace") or std.mem.eql(u8, entry.field, "provider") or entry.kind == .app_tools) continue;
+        if (std.mem.eql(u8, entry.field, "workspace") or entry.kind == .app_tools) continue;
         const kind = switch (entry.kind) {
             .tools => "array",
             .decimal_policy => "integer",

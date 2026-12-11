@@ -1265,7 +1265,7 @@ test "an admission's commit reads the request's settings where its message carri
 
 test "an admission's commit reads the first history round from where its caller remembers the Session resuming, and a stale memory costs only that round" {
     try store_testing.forEachEngine(struct {
-        const Variant = enum { right, no_memory, other_position, other_cursor, other_base, other_tools };
+        const Variant = enum { right, no_memory, other_position, other_base, other_tools };
 
         const Memory = struct {
             session: []const u8,
@@ -1277,11 +1277,10 @@ test "an admission's commit reads the first history round from where its caller 
             }
         };
 
-        fn walk(view: *TestingPage, after: u64, cursor: u64, buffer: []u8) ![]const u8 {
+        fn walk(view: *TestingPage, after: u64, buffer: []u8) ![]const u8 {
             while (!try view.validateOutputsStep()) {}
             _ = try view.coverage();
             view.expectTools(.all);
-            if (after != 0) view.resumeToolGroups(cursor);
             var out = std.Io.Writer.fixed(buffer);
             var rendered: [16 * 1024]u8 = undefined;
             var position: TestingHistoryCursor = .{ .position = after };
@@ -1308,13 +1307,12 @@ test "an admission's commit reads the first history round from where its caller 
                 last.open(&storage, binding);
                 try last.settings(&last_settings);
                 var scratch: [8 * 1024]u8 = undefined;
-                _ = try walk(&last, 0, 0, &scratch);
+                _ = try walk(&last, 0, &scratch);
                 var end: u64 = 0;
                 while (try last.nextEntry(end)) |entry| end = entry.position;
                 const right: historical_domain.Resume = .{
                     .after_position = end,
                     .validated = .{ .from = (try last.coverage()).frontier, .before = last.admissionPosition() },
-                    .group_cursor = last.toolGroupCursor(),
                     .keys = last.resumeKeys(),
                     .tool_set = last.currentDeclaration().tool_set_id,
                     .tools = .all,
@@ -1328,7 +1326,6 @@ test "an admission's commit reads the first history round from where its caller 
                 var remembered = right;
                 switch (variant) {
                     .right, .no_memory, .other_position => {},
-                    .other_cursor => remembered.group_cursor += 1,
                     .other_base => remembered.keys.base += 1,
                     .other_tools => remembered.tool_set += 1,
                 }
@@ -1348,7 +1345,7 @@ test "an admission's commit reads the first history round from where its caller 
                 const rounds = ViewRounds.start(&storage);
                 try view.settings(&settings);
                 var buffer: [8 * 1024]u8 = undefined;
-                const read = try walk(&view, after, right.group_cursor, &buffer);
+                const read = try walk(&view, after, &buffer);
                 const ahead: u16 = if (!admitted.request_started) 2 else if (variant == .right) 0 else 1;
                 try std.testing.expectEqual(ahead, rounds.taken().rounds);
 
@@ -1358,10 +1355,9 @@ test "an admission's commit reads the first history round from where its caller 
                 defer plain_view.close();
                 try plain_view.settings(&plain_settings);
                 var plain_buffer: [8 * 1024]u8 = undefined;
-                try std.testing.expectEqualStrings(try walk(&plain_view, after, right.group_cursor, &plain_buffer), read);
+                try std.testing.expectEqualStrings(try walk(&plain_view, after, &plain_buffer), read);
                 try std.testing.expect(std.mem.indexOf(u8, read, "follow-up") != null);
                 try std.testing.expect(std.mem.indexOf(u8, read, "tool ") != null);
-                try std.testing.expectEqual(plain_view.toolGroupCursor(), view.toolGroupCursor());
             }
         }
     }.run);
@@ -1376,7 +1372,7 @@ test "a request validates only outputs after those an earlier request of the run
             fn of(context: *anyopaque, session: []const u8) ?historical_domain.Resume {
                 const memory: *const Memory = @ptrCast(@alignCast(context));
                 if (!std.mem.eql(u8, memory.session, session)) return null;
-                return .{ .after_position = 0, .validated = memory.validated, .group_cursor = 0, .keys = .{}, .tool_set = 0, .tools = .none };
+                return .{ .after_position = 0, .validated = memory.validated, .keys = .{}, .tool_set = 0, .tools = .none };
             }
         };
 

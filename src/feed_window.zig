@@ -550,28 +550,19 @@ pub const Window = struct {
         return entry.offset + @min(point.offset, entry.length);
     }
 
-    pub fn toolAt(self: *const Window, point: Point) ?Key {
-        const offset = self.offsetOf(point) orelse return null;
-        const entry = self.entries[self.indexOf(point.key).?];
-        const line = self.lineStart(entry, offset);
-        if (self.document.toolHeading(line)) return point.key.item();
-        return if (line == self.leadLine(entry) and self.openMessage(entry)) point.key.item() else null;
-    }
-
     fn lineStart(self: *const Window, entry: Stored, offset: usize) usize {
         var line = offset;
         while (line > entry.offset and self.document.bytes[line - 1] != '\n') : (line -= 1) {}
         return line;
     }
 
-    pub fn headingAt(self: *const Window, point: Point) bool {
-        const offset = self.offsetOf(point) orelse return false;
-        const entry = self.entries[self.indexOf(point.key).?];
-        const line = self.lineStart(entry, offset);
-        return self.document.toolHeading(line);
-    }
+    pub const MessageSpan = struct { start: usize, end: usize, target: View.Collapsed };
 
     pub fn messageAt(self: *const Window, point: Point) ?View.Collapsed {
+        return (self.messageSpan(point) orelse return null).target;
+    }
+
+    pub fn messageSpan(self: *const Window, point: Point) ?MessageSpan {
         const offset = self.offsetOf(point) orelse return null;
         const entry = self.entries[self.indexOf(point.key).?];
         const end = self.document.lineEnd(offset);
@@ -579,7 +570,7 @@ pub const Window = struct {
         const mark = self.document.collapsed(line, end).last orelse return null;
         for (self.targets[0..self.target_count]) |target| {
             if (target.point.key.order(point.key) == .eq and entry.offset + target.point.offset == mark)
-                return target.target;
+                return .{ .start = mark, .end = end, .target = target.target };
         }
         return null;
     }
@@ -777,12 +768,16 @@ pub const Window = struct {
     }
 
     pub fn drawWith(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
+        _ = try self.drawWithPin(visible, window, colour, plain, colours, presentation, arena);
+    }
+
+    pub fn drawWithPin(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !?u16 {
         window.fill(.{ .style = plain });
-        if (window.width == 0 or window.height == 0 or visible.first >= self.count) return;
+        if (window.width == 0 or window.height == 0 or visible.first >= self.count) return null;
         std.debug.assert(self.document.width_method == window.screen.width_method);
         const layout: viewport.Layout = .{ .width = window.width, .method = window.screen.width_method };
         try self.drawRows(visible, window, layout, colour, plain, colours, presentation, arena);
-        try self.drawPin(self.pinOf(visible, layout, presentation), window, colour, plain, colours, presentation, arena);
+        return self.drawPin(self.pinOf(visible, layout, presentation), window, colour, plain, colours, presentation, arena);
     }
 
     fn drawRows(self: *const Window, visible: Feed.Visible, window: vaxis.Window, layout: viewport.Layout, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
@@ -806,12 +801,12 @@ pub const Window = struct {
         }
     }
 
-    fn drawPin(self: *const Window, pin: Pin, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
+    fn drawPin(self: *const Window, pin: Pin, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !?u16 {
         for (pin.rows[0..pin.count], 0..) |at, row| {
-            if (row >= window.height) return;
+            if (row >= window.height) return null;
             const line = window.child(.{ .y_off = @intCast(row), .height = 1 });
             line.fill(.{ .style = plain });
-            const point = self.pointAt(at.offset) orelse return;
+            const point = self.pointAt(at.offset) orelse return null;
             const index = self.indexOf(point.key).?;
             const fold = self.foldFor(index, .{ .width = window.width, .method = window.screen.width_method }, presentation);
             _ = try self.drawLine(line, self.entries[index], &fold, at.offset, -@as(i17, @intCast(at.row)), colour, plain, colours, presentation, arena);
@@ -823,9 +818,10 @@ pub const Window = struct {
                 var style = cell.style;
                 if (colour) style.fg = colours.quiet;
                 line.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = if (presentation.unicode) "▾" else "v", .width = 1 }, .style = style });
-                break;
+                return @intCast(col);
             }
         }
+        return null;
     }
 
     pub fn fitDisplayCells(self: *const Window, screen: vaxis.Screen) void {
@@ -1125,6 +1121,7 @@ pub const Window = struct {
 
     pub fn toggleGroup(self: *Window, key: Key) error{Full}!void {
         try self.tools.toggleGroup(key);
+        self.revision +%= 1;
     }
 
     pub fn groupOpen(self: *const Window, key: Key) bool {
@@ -2896,7 +2893,7 @@ test "feed_window pins an open tool's heading and part label over the top rows o
     try testing.expect(std.mem.indexOf(u8, text[label..window.document.lineEnd(label)], "Output") != null);
     const below = rows.next().?.?.offset;
     try testing.expect(std.mem.indexOf(u8, text[below..window.document.lineEnd(below)], "four") != null);
-    try testing.expectEqual(@as(?Key, key), window.toolAt(rows.pin.clicks[0]));
+    try testing.expectEqual(key, rows.pin.clicks[0].key.item());
     try testing.expectEqualDeep(part, window.messageAt(rows.pin.clicks[1]).?);
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -2996,7 +2993,7 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         try testing.expectEqual(@as(usize, 4), window.heights(layout)[0].lines.len);
         const rows = window.rowsWith(.{ .first = 0, .line = 1 }, layout, .{});
         try testing.expectEqual(@as(u2, @intCast(case.pinned.len)), rows.pin.count);
-        try testing.expectEqual(@as(?Key, item), window.toolAt(rows.pin.clicks[0]));
+        try testing.expectEqual(item, rows.pin.clicks[0].key.item());
 
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();

@@ -128,7 +128,7 @@ fn connectedFind(connected: *const Connected, provider: Provider) bool {
 const no_connected: Connected = .{};
 
 pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, connected: *const Connected) Providers {
-    var result: Providers = .{ .ca_file = if (settings.network.ca_file) |*ca| ca.slice() else null };
+    var result: Providers = .{ .configured = settings.connections.entries, .ca_file = if (settings.network.ca_file) |*ca| ca.slice() else null };
     for (connected.entries[0..connected.len]) |*entry| {
         var policy: ?*const connection.Connection = null;
         for (settings.connections.entries) |*configured| {
@@ -450,6 +450,7 @@ pub const Served = struct {
 pub const none: Providers = .{};
 
 pub const Providers = struct {
+    configured: []const connection.Connections.Entry = &.{},
     table: connection_names.NameArray(Served) = .{},
     ca_file: ?[]const u8 = null,
 
@@ -478,7 +479,7 @@ pub const Providers = struct {
     }
 
     pub fn served(self: *const Providers) protocol.Served {
-        var out: protocol.Served = .{};
+        var out: protocol.Served = .{ .configured = self.configured };
         for (self.table.names[0..self.table.len], self.table.values[0..self.table.len]) |name, value| {
             out.put(.{
                 .name = name,

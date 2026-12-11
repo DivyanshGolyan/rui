@@ -2625,6 +2625,65 @@
       ]
     },
     {
+      "name": "draft-image-skill-menu",
+      "note": "A pasted image and the filtered workspace skill menu share the new-chat composer",
+      "open": "overview",
+      "clipboard_image": true,
+      "cast": [
+        {"label": "Earlier skill chat", "workspace": "code/rui", "mode": "bypass", "messages": ["Ready."], "skills": ["review-project"]}
+      ],
+      "steps": [
+        {"wait": "New chat"},
+        {"keys": ["C-v"]},
+        {"wait": "✕"},
+        {"text": "/review-proj"},
+        {"wait": "Verify the project"}
+      ],
+      "expect": ["✕", "/review-project", "Verify the project"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "draft-image-skill-completed",
+      "note": "Completing a skill leaves the image tile and fills the draft without sending it",
+      "open": "overview",
+      "clipboard_image": true,
+      "cast": [
+        {"label": "Earlier completion chat", "workspace": "code/rui", "mode": "bypass", "messages": ["Ready."], "skills": ["review-project"]}
+      ],
+      "steps": [
+        {"wait": "New chat"},
+        {"keys": ["C-v"]},
+        {"wait": "✕"},
+        {"text": "/review-proj"},
+        {"wait": "Verify the project"},
+        {"keys": ["Enter"]},
+        {"gone": "Verify the project"}
+      ],
+      "expect": ["New chat", "✕", "/review-project"],
+      "absent": ["Verify the project"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "chat-draft-image-after-command",
+      "note": "Running a built-in command leaves the pasted image tile in the chat composer",
+      "open": "Copy with attachment",
+      "clipboard_image": true,
+      "cast": [
+        {"label": "Copy with attachment", "workspace": "code/rui", "mode": "bypass", "messages": ["Ready."]}
+      ],
+      "steps": [
+        {"wait": "Ready."},
+        {"keys": ["C-v"]},
+        {"wait": "✕"},
+        {"text": "/copy code"},
+        {"keys": ["Enter"]},
+        {"wait": "No code block"}
+      ],
+      "expect": ["✕", "No code block"],
+      "absent": ["/copy code"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
       "name": "draft-chat-choice-escape",
       "note": "B05: Esc consumes the open choice command without leaving the conversation",
       "open": "Draft lifecycle",
@@ -4328,6 +4387,43 @@
       ],
       "absent": [
         "more lines"
+      ],
+      "sizes": [
+        "140x40"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "message-fold-hover",
+      "note": "Hover the more-lines label of a long sent message. The hover ends at the label edges.",
+      "open": "Hover a long sent message",
+      "cast": [
+        {
+          "label": "Hover a long sent message",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "messages": [
+            "Check these sixteen notes.\nNote line 01\nNote line 02\nNote line 03\nNote line 04\nNote line 05\nNote line 06\nNote line 07\nNote line 08\nNote line 09\nNote line 10\nNote line 11\nNote line 12\nNote line 13\nNote line 14\nNote line 15\nNote line 16"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "more lines"
+        },
+        {
+          "mouse": {"at": "more lines", "do": "move"}
+        }
+      ],
+      "expect": [
+        "Note line 01",
+        "\u2504 15 more lines"
+      ],
+      "absent": [
+        "Note line 16",
+        "show less"
       ],
       "sizes": [
         "140x40"

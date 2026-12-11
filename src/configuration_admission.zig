@@ -135,7 +135,7 @@ pub fn connectionBasis(creation: Creation, served: *const provider_route.Served)
         .model = creation.model,
         .workspace = creation.workspace,
         .parent = creation.parent != null,
-        .provider = creation.parent orelse explicit,
+        .provider = explicit orelse creation.parent,
         .served = served,
     })) {
         .missing => |missing| .{ .missing = missing },
@@ -373,7 +373,7 @@ test "a new Session takes its connection from the request, its parent or the one
         .{ .provider = "ghost", .want = .{ .rejected = .connection_unserved } },
         .{ .provider = "ghost", .model = false, .workspace = false, .want = .{ .rejected = .connection_unserved } },
         .{ .provider = "chatgpt", .want = .{ .created = "chatgpt" } },
-        .{ .provider = "chatgpt", .parent = "openai", .want = .{ .created = "openai" } },
+        .{ .provider = "chatgpt", .parent = "openai", .want = .{ .created = "chatgpt" } },
         .{ .parent = "openai", .workspace = false, .want = .{ .created = "openai" } },
         .{ .parent = "chatgpt", .served = .one, .workspace = false, .want = .{ .created = "chatgpt" } },
         .{ .parent = "chatgpt", .model = false, .workspace = false, .want = .{ .missing = model_bit } },

@@ -253,6 +253,92 @@ test "a start_agent child works in its caller's Workspace with its provider" {
     }.run);
 }
 
+test "start_agent binds the first request to the selected connection or refuses before creation" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const routes = @import("../../provider_route.zig");
+            const connection = @import("../../connection.zig");
+            var offline: connection.Connection = undefined;
+            offline.name = connection.Name.parse("offline").?;
+            var codex: connection.Connection = undefined;
+            codex.name = connection.Name.parse("codex").?;
+            var served: routes.Served = .{ .configured = &.{ .{ .value = offline, .document = .empty }, .{ .value = codex, .document = .empty } } };
+            try served.put(routes.builtIn(.codex, .endpoint));
+            var custom = routes.builtIn(.openai, .endpoint);
+            custom.name = connection.Name.parse("team").?;
+            try served.put(custom);
+            for ([_]bool{ true, false }) |attached| {
+                const Scenario = struct { requested: ?[]const u8 = null, preset: bool = false, withdraw: bool = false, refusal: ?[]const u8 = null };
+                const scenarios = [_]Scenario{
+                    .{},
+                    .{ .requested = "team" },
+                    .{ .requested = "team", .preset = true },
+                    .{ .requested = "openai", .refusal = "is not configured on this Host" },
+                    .{ .requested = "unknown", .refusal = "is not configured on this Host" },
+                    .{ .requested = "offline", .preset = true, .refusal = "is configured but unavailable on this Host" },
+                    .{ .withdraw = true, .refusal = "is configured but unavailable on this Host" },
+                };
+                for (scenarios) |scenario| {
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var storage: Store = undefined;
+                    try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
+                    defer storage.close() catch unreachable;
+                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                    var create = try completeConfiguration("routing-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                    create.configuration.tools = try .of(&.{"start_agent"});
+                    const parent = (try storage.configure(&create, .{})).accepted.session;
+                    try submitTestMessage(&storage, &tmp, "routing-task", "routing-task", parent.slice(), "start an agent");
+                    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try settleCallsForTesting(&storage, &tmp, model, "routing-call", &.{.{
+                        .item_id = "item",
+                        .name = "start_agent",
+                        .encoded_call_id = "call",
+                        .decoded_call_id = "call",
+                        .encoded_arguments = "{}",
+                        .decoded_arguments = "{}",
+                    }});
+                    const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+                    const core_tools = @import("../../core_tools.zig");
+                    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                    defer memory.deinit();
+                    const arena = memory.allocator();
+                    const spec = .{ .model = "gpt-6.1-terra", .connection = scenario.requested, .tools = [_][]const u8{}, .permissionMode = "ask", .effort = "low", .compactAt = 100000 };
+                    const spec_json = try std.json.Stringify.valueAlloc(arena, spec, .{ .emit_null_optional_fields = false });
+                    const presets = [_]core_tools.Preset{.{ .name = "routing", .spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena, spec_json, .{})).object }};
+                    const arguments = if (scenario.preset)
+                        try std.json.Stringify.valueAlloc(arena, .{ .task = "reply", .attached = attached, .preset = "routing" }, .{})
+                    else
+                        try std.json.Stringify.valueAlloc(arena, .{ .task = "reply", .attached = attached, .spec = spec }, .{ .emit_null_optional_fields = false });
+                    const start = try arena.create(core_tools.StartAgent);
+                    try std.testing.expect(try core_tools.checkStartAgentWithPresets(arena, arguments, &presets, start) == .accepted);
+                    if (scenario.withdraw) storage.servedSet().len = 0;
+                    const result = try storage.startAgent(action.binding, parent.slice(), start.task, start.attached, &start.configuration, null, .{});
+                    const expected = scenario.requested orelse "codex";
+                    if (scenario.refusal) |reason| {
+                        try std.testing.expectEqual(command_domain.AgentStart.failed, result);
+                        const diagnostic = try std.fmt.allocPrint(arena, "Rui could not start the agent: connection '{s}' {s}. Nothing was started.", .{ expected, reason });
+                        const content = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{action.binding.action_id});
+                        try expectContent(&storage, try testingContentReference(&storage, content), diagnostic);
+                        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+                        continue;
+                    }
+                    try std.testing.expectEqual(command_domain.AgentStart.started, result);
+                    const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                    var view: TestingPage = undefined;
+                    view.open(&storage, first);
+                    defer view.close();
+                    var settings: HistoricalSettings = undefined;
+                    try view.settings(&settings);
+                    try std.testing.expectEqualStrings(expected, settings.provider.slice());
+                    try std.testing.expectEqualStrings(spec.model, settings.model.slice());
+                    try std.testing.expectEqual(attached, settings.parent != null);
+                }
+            }
+        }
+    }.run);
+}
+
 test "start_agent narrows configured tool names including unloaded MCP members" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

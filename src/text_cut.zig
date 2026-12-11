@@ -34,6 +34,11 @@ pub const max_mark_bytes = max: {
     break :max bytes;
 };
 
+pub fn isMark(text: []const u8, script: glyphs.Script) bool {
+    const mark = glyphs.get(script).ellipsis;
+    return text.len == mark.len and text.ptr == mark.ptr;
+}
+
 pub fn markCells(script: glyphs.Script, method: Method) usize {
     return gwidth.gwidth(glyphs.get(script).ellipsis, method);
 }
