@@ -1,6 +1,6 @@
 import ast
 import contextlib
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -395,6 +395,16 @@ class PrepushTest(unittest.TestCase):
                 if command:
                     self.assertFalse(set(command) & {"test", "test-native", "check", "check-full"}, command)
                     self.assertFalse(any(word.startswith("-Dtest-filter") for word in command))
+
+    def test_only_a_zig_source_edit_loads_the_reach_map_and_an_unknown_map_plans_without_one(self):
+        def unreachable():
+            raise AssertionError("loaded the reach map for an edit outside src/*.zig")
+
+        self.assertIsNone(prepush.reach_map(["AGENTS.md", "tests/ci/prepush.py", "src/c/shim.c"], unreachable))
+        self.assertEqual(prepush.reach_map(["src/Store.zig"], lambda: {"fixtures": {}}), {"fixtures": {}})
+        with redirect_stderr(io.StringIO()) as error:
+            self.assertIsNone(prepush.reach_map(["src/Store.zig"], lambda: prepush.fixture_reach.UNKNOWN))
+        self.assertIn("no fixture reach map", error.getvalue())
 
     def test_mysql_is_reachable_only_through_a_listening_named_socket_with_a_password(self):
         path = str(self.root / "m.sock")
