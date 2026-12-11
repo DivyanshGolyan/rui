@@ -285,7 +285,7 @@ pub const ClaimNext = struct {
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.ActionSelectionChanged;
-        r.write(action.attempt_action, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
+        try action.queueAttempt(r, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
         t.claimed = .{
             .binding = .{ .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },
             .session = found.session,

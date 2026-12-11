@@ -2410,6 +2410,14 @@ pub const steps = [_]Step{
         },
     },
     .{
+        .sqlite = &.{
+            "UPDATE session_state SET detail='{\"v\":2}' WHERE detail='{\"v\":1}'",
+        },
+        .mysql = &.{
+            "UPDATE session_state SET detail='{\"v\":2}' WHERE detail='{\"v\":1}'",
+        },
+    },
+    .{
         .sqlite = &.{},
         .mysql = &.{
             "ALTER TABLE content ADD COLUMN head LONGBLOB",

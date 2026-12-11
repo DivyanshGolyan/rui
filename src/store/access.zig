@@ -634,7 +634,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
             rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
             for (a.claims[0..a.claimed]) |*claim| {
-                a.store.touched.know(&claim.head.ref, claim.claim.openActions());
+                a.store.touched.know(&claim.head.ref, claim.claim.waitingActions());
                 a.store.touched.moved(&claim.head.ref, claim.claim.write() != .keep);
             }
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());

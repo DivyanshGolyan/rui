@@ -281,7 +281,7 @@ pub const HeadsRead = struct {
 
     pub fn tell(heads: ?*const HeadsRead, touched: *change_ring.Touched) void {
         const read = heads orelse return;
-        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.know(ref, session_state.openActions(state));
+        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.know(ref, session_state.waitingActions(state));
     }
 };
 
@@ -4490,9 +4490,9 @@ test "the heads a write reads keep the newest Sessions, each once" {
     try std.testing.expectEqual(@as(?HeadsRead.Found, .{ .state = .idle }), heads.find(&ids[ids.len - 1]));
 }
 
-test "heads read in an Access tell the touched Sessions whether they hold open Actions" {
+test "heads read in an Access tell the touched Sessions whether they hold unattempted Actions" {
     var heads: HeadsRead = .{};
-    heads.record(&"000001".*, .{ .open_actions = 2 });
+    heads.record(&"000001".*, .{ .open_actions = 2, .unattempted = 2 });
     heads.record(&"000002".*, .idle);
     heads.record(&"000003".*, null);
     heads.record(&"000004".*, .idle);

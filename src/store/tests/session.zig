@@ -203,7 +203,7 @@ test "opening derives again a stored head that is neither idle nor decodable" {
             defer arena_state.deinit();
             const session = try store_testing.configureTestSession(&storage, "damaged-head");
             const idle = @import("../../session_state.zig").detail.idle_text;
-            for ([_][]const u8{ "{\"v\":2}", "{\"v\":1,\"extra\":1}", idle }) |stored| {
+            for ([_][]const u8{ "{\"v\":3}", "{\"v\":1,\"extra\":1}", idle }) |stored| {
                 try store_testing.writeHeadForTesting(&storage, session.slice(), stored);
                 try @import("../opening.zig").deriveHeads(&storage);
                 try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena_state.allocator(), session.slice())).?);
