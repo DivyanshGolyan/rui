@@ -58,6 +58,11 @@ pub const Positions = struct {
         } };
     }
 
+    pub fn firstTaken(self: *const Positions) u64 {
+        std.debug.assert(self.taken != 0);
+        return self.head.next_position.get();
+    }
+
     pub fn take(self: *Positions, count: u64) error{SessionPositionExhausted}!u64 {
         const first = self.head.next_position.get() + self.taken;
         if (count > std.math.maxInt(i64) - first) return error.SessionPositionExhausted;

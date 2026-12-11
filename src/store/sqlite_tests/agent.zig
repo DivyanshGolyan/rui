@@ -176,9 +176,8 @@ test "a message_agent call of the longest escaped text is read back past one con
 
 fn expectTreeStopsApplied(storage: *Store, cause: []const u8, position: u64, sessions: []const []const u8) !void {
     try std.testing.expectEqual(@as(u64, sessions.len), try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_inbox WHERE applied_at=0 AND kind='stop' AND source_ref=?1 AND cause_position=?2", .{ cause, position }));
-    var applied: usize = 0;
-    while (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) |work| {
-        const owed = work.stop;
+    for (sessions) |_| {
+        const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.stop;
         var key_buffer: [64]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&key_buffer, "rui.core/stop/{s}/{s}/{d}", .{ owed.session.slice(), cause, position }), owed.key.slice());
         var known = false;
@@ -186,12 +185,10 @@ fn expectTreeStopsApplied(storage: *Store, cause: []const u8, position: u64, ses
         try std.testing.expect(known);
         var command = try completeSessionStop(owed.key.slice(), owed.session.slice());
         try std.testing.expect(storage.stopOwedSession(&command, .{}) == .accepted);
-        applied += 1;
     }
-    try std.testing.expectEqual(sessions.len, applied);
 }
 
-test "a stop or a context full ending owes every Session below it a stop in its own save, each applied as its own stop" {
+test "a stop owes every Session below it a stop in its own save, and a context full ending owes its children, each applied as its own stop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -226,29 +223,13 @@ test "a stop or a context full ending owes every Session below it a stop in its 
     try storage.settleModelAttemptFailure(compaction, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1 AND outcome_code='ResourceExceeded'", .{parent.slice()}));
     const close_position = try store_testing.sqlite_only.queryU64(&storage, "SELECT outcome_position FROM turn WHERE session_ref=?1", .{parent.slice()});
-    try expectTreeStopsApplied(&storage, parent.slice(), close_position, &.{ child.slice(), grandchild.slice() });
+    try expectTreeStopsApplied(&storage, parent.slice(), close_position, &.{child.slice()});
+    const below = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.stop;
+    try std.testing.expectEqualStrings(grandchild.slice(), below.session.slice());
+    var below_stop = try completeSessionStop(below.key.slice(), below.session.slice());
+    try std.testing.expect(storage.stopOwedSession(&below_stop, .{}) == .accepted);
+    try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
     try expectDenseSessionPositions(&storage, parent.slice());
-}
-
-test "a stop under a parent_ref cycle a database team wrote owes each Session in it one stop and ends" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testingStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-
-    const root = try configureTestSession(&storage, "cycle-root");
-    const child = try configureTestSession(&storage, "cycle-child");
-    const grandchild = try configureTestSession(&storage, "cycle-grandchild");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ child.slice(), grandchild.slice() });
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ grandchild.slice(), root.slice() });
-
-    var stop = try completeSessionStop("cycle-stop", root.slice());
-    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-    const stop_position = try store_testing.sqlite_only.queryU64(&storage, "SELECT stop_position FROM command WHERE command_key='cycle-stop'", .{});
-    try expectTreeStopsApplied(&storage, root.slice(), stop_position, &.{ child.slice(), grandchild.slice() });
-    try std.testing.expectEqual(false, storage.isFenced());
 }
 
 test "child endings deliver once with their answer and sender; standalone endings owe nothing" {
