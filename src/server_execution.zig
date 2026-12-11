@@ -2640,7 +2640,7 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
         .origin = origin,
     };
     const admission = @import("child_model_choice.zig").admit(route, run.shared.usage);
-    const refusal = if (admission == .refused)
+    const refusal: ?[]const u8 = if (admission == .refused)
         "this connection refused the model. Sign in again or successfully use this model on the same connection in another Session, then check list_models. Ask the user before switching connections"
     else if (selected_unavailable)
         "The selected connection no longer confirms this model. Call list_models with the model and refresh:true, then poll without refresh until it finishes. Ask the user before switching connections"
