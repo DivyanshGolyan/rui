@@ -63,7 +63,8 @@ class InputsTest(unittest.TestCase):
         with patch.dict(os.environ, SERVER, clear=True), patch.object(fixture.live_engines, "mysql_lease", lease):
             with fixture.profile_worlds() as worlds:
                 self.assertEqual([engine for engine, _ in worlds], ["sqlite", "mysql"])
-                self.assertEqual(worlds[1][1].args, (INPUTS,))
+                expected_inputs = (*INPUTS[:2], str(Path(INPUTS[2]).resolve()))
+                self.assertEqual(worlds[1][1].args, (expected_inputs,))
                 self.assertEqual(events, ["lease"])
         self.assertEqual(events, ["lease", "release"])
 
