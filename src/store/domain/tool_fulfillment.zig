@@ -42,11 +42,11 @@ const closed_group_entry = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub fn placeGroup(r: anytype, positions: anytype, operation: u64, position: u64) void {
-    const group = positions.claim.group(operation) orelse return r.write(group_entry, .{ .session = positions.head, .operation = operation, .position = position });
+pub fn placeGroup(r: anytype, positions: anytype, operation: u64, placed: u64) void {
+    const group = positions.claim.group(operation) orelse return r.write(group_entry, .{ .session = positions.head, .operation = operation, .position = placed });
     switch (group) {
         .open => {},
-        .closed => |turn_id| r.write(closed_group_entry, .{ .session = positions.head, .position = position, .turn_id = turn_id, .operation = operation }),
+        .closed => |turn_id| r.write(closed_group_entry, .{ .session = positions.head, .position = placed, .turn_id = turn_id, .operation = operation }),
     }
 }
 
