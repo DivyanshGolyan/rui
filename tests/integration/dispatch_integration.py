@@ -477,14 +477,19 @@ def compaction_cases(state, processes, endpoints, releases):
         processes.remove(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
             database.execute("DELETE FROM conversation_entry WHERE source_operation_id=(SELECT max(operation_id) FROM model_call) AND source_item_ordinal=0")
+        gone, _, _ = sse_answer(f"{route}-gone", f"{route}-r3", f"{route}-m3", "read without the deleted item")
+        endpoint.responses.append(gone)
         host = start_host(store, url)
         processes.append(host)
-        message(state, store, f"{route}-corrupt-input", session, "do not dispatch incomplete history")
-        result = wait_for(lambda: (value := observe(store, f"{route}-corrupt-input")).get("result") and value,
-                          "missing suffix fails the Turn")
-        assert result["result"] == {"status": "failed", "code": "session_damaged"}, result
+        message(state, store, f"{route}-gone-input", session, "deleted output reads as gone")
+        wait_for(lambda: completed_observation(store, f"{route}-gone-input"), "deleted output item reads as gone")
+        assert read_result(store, f"{route}-gone-input") == b"read without the deleted item"
+        assert len(endpoint.requests) == 5, endpoint.requests
+        without = json.loads(endpoint.requests[4])
+        ids = [item.get("id") for item in history(without["input"])]
+        assert f"{route}-r2" not in ids and f"{route}-m2" in ids, without
+        assert user_texts(without) == ["covered user input", "pending input", "followup input", "deleted output reads as gone"], without
         assert host.poll() is None, host.returncode
-        assert len(endpoint.requests) == 4, endpoint.requests
         stop_host(host)
         processes.remove(host)
         stop_endpoint(endpoint, endpoints)

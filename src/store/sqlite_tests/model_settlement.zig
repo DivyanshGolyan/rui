@@ -238,14 +238,14 @@ fn digestReadsForTesting(storage: *Store) [4]i64 {
     return reads;
 }
 
-test "a settlement batch holds 64 items, read narrow up to sixteen" {
+test "a settlement batch holds 64 items, read narrow up to sixteen, and only a later batch reads for duplicates" {
     inline for (.{
-        .{ 1, .{ 1, 0, 1, 0 } },
-        .{ 16, .{ 1, 0, 3, 0 } },
-        .{ 17, .{ 0, 1, 3, 0 } },
-        .{ 64, .{ 0, 1, 1, 2 } },
-        .{ 65, .{ 1, 1, 2, 2 } },
-        .{ 100, .{ 0, 2, 2, 3 } },
+        .{ 1, .{ 0, 0, 1, 0 } },
+        .{ 16, .{ 0, 0, 3, 0 } },
+        .{ 17, .{ 0, 0, 3, 0 } },
+        .{ 64, .{ 0, 0, 1, 2 } },
+        .{ 65, .{ 1, 0, 2, 2 } },
+        .{ 100, .{ 0, 1, 2, 3 } },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
