@@ -2,125 +2,205 @@ const std = @import("std");
 const connection = @import("connection.zig");
 const ModelLists = @import("ModelLists.zig");
 
-pub const Decision = union(enum) {
-    selected: connection.Name,
-    ambiguous,
+pub const Request = union(enum) {
+    explicit: connection.Name,
+    inherited_or_preset: connection.Name,
+    lookup: struct {
+        saved: ?connection.Name,
+        candidates: []const ModelLists.Availability,
+    },
+};
+
+pub const Failure = enum {
     pending,
+    ambiguous,
     unavailable,
-    selected_unavailable: connection.Name,
-};
-
-pub const Route = struct {
-    connection: connection.Name,
-    model: []const u8,
-    origin: Origin,
-
-    pub const Origin = enum { explicit, saved, discovered, inherited_or_preset };
-};
-
-pub const Admission = union(enum) {
+    saved_unavailable,
     refused,
-    accepted: struct { remember: bool },
+
+    pub fn reason(self: Failure) []const u8 {
+        return switch (self) {
+            .pending => "Model availability is refreshing. Call list_models with the model and no refresh until it finishes, then retry",
+            .ambiguous => "Multiple connections serve this model. Call list_models with the model and ask the user which connection to use",
+            .unavailable => "No connection has confirmed this model. Call list_models with the model and ask the user how to proceed",
+            .saved_unavailable => "The selected connection no longer confirms this model. Call list_models with the model and refresh:true, then poll without refresh until it finishes. Ask the user before switching connections",
+            .refused => "this connection refused the model. Sign in again or successfully use this model on the same connection in another Session, then check list_models. Ask the user before switching connections",
+        };
+    }
 };
 
-pub fn admit(route: Route, refusals: anytype) Admission {
-    if (refusals.modelRefused(route.connection, route.model)) return .refused;
-    return .{ .accepted = .{ .remember = route.origin != .inherited_or_preset } };
-}
+pub const Transition = union(enum) {
+    start: struct { remember: ?connection.Name },
+    fail: struct { kind: Failure, refresh: ?Refresh = null },
+};
 
-test "every resolved child route checks refusal before deciding whether to remember" {
-    const TestRefusals = struct {
-        refused: bool,
-        fn modelRefused(self: @This(), name: connection.Name, model: []const u8) bool {
-            return self.refused and name.eql(connection.Name.parse("codex").?) and std.mem.eql(u8, model, "gpt-6-luna");
-        }
-    };
-    for (std.enums.values(Route.Origin)) |origin| {
-        const route: Route = .{ .connection = connection.Name.parse("codex").?, .model = "gpt-6-luna", .origin = origin };
-        try std.testing.expect(admit(route, TestRefusals{ .refused = true }) == .refused);
-        const accepted = admit(route, TestRefusals{ .refused = false });
-        try std.testing.expectEqual(origin != .inherited_or_preset, accepted.accepted.remember);
-        const other: Route = .{ .connection = connection.Name.parse("openai").?, .model = route.model, .origin = origin };
-        try std.testing.expect(admit(other, TestRefusals{ .refused = true }) == .accepted);
+const Refresh = struct {
+    names: [connection.max_served]connection.Name = undefined,
+    count: usize = 0,
+
+    fn append(self: *Refresh, name: connection.Name) void {
+        self.names[self.count] = name;
+        self.count += 1;
+    }
+
+    pub fn connections(self: *const Refresh) []const connection.Name {
+        return self.names[0..self.count];
+    }
+};
+
+pub fn transition(request: Request, model: []const u8, refusals: anytype) Transition {
+    switch (request) {
+        .explicit => |name| return admit(name, model, refusals, name),
+        .inherited_or_preset => |name| return admit(name, model, refusals, null),
+        .lookup => |lookup| {
+            if (lookup.saved) |saved| {
+                if (refusals.modelRefused(saved, model)) return .{ .fail = .{ .kind = .refused } };
+                for (lookup.candidates) |candidate| {
+                    if (!candidate.connection.eql(saved)) continue;
+                    switch (candidate.refresh) {
+                        .unknown => {
+                            var refresh: Refresh = .{};
+                            refresh.append(saved);
+                            return .{ .fail = .{ .kind = .pending, .refresh = refresh } };
+                        },
+                        .pending => return .{ .fail = .{ .kind = .pending } },
+                        else => {},
+                    }
+                    if (candidate.confirmed() or (candidate.source == .catalog and candidate.listed and !candidate.refused)) {
+                        return .{ .start = .{ .remember = saved } };
+                    }
+                }
+                return .{ .fail = .{ .kind = .saved_unavailable } };
+            }
+            var refresh: Refresh = .{};
+            var pending = false;
+            var selected: ?connection.Name = null;
+            var multiple = false;
+            for (lookup.candidates) |candidate| {
+                switch (candidate.refresh) {
+                    .unknown => refresh.append(candidate.connection),
+                    .pending => pending = true,
+                    else => if (candidate.confirmed()) {
+                        if (selected == null) selected = candidate.connection else multiple = true;
+                    },
+                }
+            }
+            if (refresh.count != 0) return .{ .fail = .{ .kind = .pending, .refresh = refresh } };
+            if (pending) return .{ .fail = .{ .kind = .pending } };
+            if (multiple) return .{ .fail = .{ .kind = .ambiguous } };
+            const name = selected orelse return .{ .fail = .{ .kind = .unavailable } };
+            return admit(name, model, refusals, name);
+        },
     }
 }
 
-pub fn needsInitialRefresh(saved: ?connection.Name, candidates: []const ModelLists.Availability) bool {
-    for (candidates) |candidate| {
-        if (saved) |name| if (!candidate.connection.eql(name)) continue;
-        if (candidate.refresh == .unknown) return true;
-    }
-    return false;
+fn admit(name: connection.Name, model: []const u8, refusals: anytype, remember: ?connection.Name) Transition {
+    if (refusals.modelRefused(name, model)) return .{ .fail = .{ .kind = .refused } };
+    return .{ .start = .{ .remember = remember } };
 }
 
-pub fn decide(saved: ?connection.Name, candidates: []const ModelLists.Availability) Decision {
-    if (saved) |selection| {
-        for (candidates) |candidate| {
-            if (!candidate.connection.eql(selection)) continue;
-            if (candidate.refresh == .pending) return .pending;
-            if (candidate.confirmed() or (candidate.source == .catalog and candidate.listed and !candidate.refused)) return .{ .selected = selection };
-        }
-        return .{ .selected_unavailable = selection };
-    }
-    var only: ?connection.Name = null;
-    var multiple = false;
-    for (candidates) |candidate| {
-        if (candidate.refresh == .pending) return .pending;
-        if (!candidate.confirmed()) continue;
-        if (only != null) multiple = true else only = candidate.connection;
-    }
-    if (multiple) return .ambiguous;
-    return if (only) |name| .{ .selected = name } else .unavailable;
-}
+const TestRefusals = struct {
+    refused: ?connection.Name = null,
 
-test "model selection reuses a valid choice and never silently switches an unavailable one" {
-    const a = connection.Name.parse("alpha").?;
-    const b = connection.Name.parse("beta").?;
-    const rows = [_]ModelLists.Availability{
-        .{ .connection = a, .source = .live, .refresh = .succeeded, .listed = true },
-        .{ .connection = b, .source = .live, .refresh = .succeeded, .listed = true },
-    };
-    try std.testing.expect(decide(null, &rows) == .ambiguous);
-    try std.testing.expect(decide(a, &rows).selected.eql(a));
-    var unrelated_unknown = rows;
-    unrelated_unknown[1].refresh = .unknown;
-    try std.testing.expect(!needsInitialRefresh(a, &unrelated_unknown));
-    try std.testing.expect(decide(a, &unrelated_unknown).selected.eql(a));
-    var stale = rows;
-    stale[0].refresh = .{ .failed = .no_answer };
-    try std.testing.expect(!needsInitialRefresh(a, &stale));
-    try std.testing.expect(decide(a, &stale).selected_unavailable.eql(a));
-    stale[0].refresh = .pending;
-    try std.testing.expect(decide(a, &stale) == .pending);
-    stale[0].refresh = .succeeded;
-    try std.testing.expect(decide(a, &stale).selected.eql(a));
-    var refused = rows;
-    refused[0].refused = true;
-    try std.testing.expect(decide(a, &refused).selected_unavailable.eql(a));
-    try std.testing.expect(decide(null, &refused).selected.eql(b));
-    refused[1].refresh = .pending;
-    try std.testing.expect(decide(null, &refused) == .pending);
-    try std.testing.expect(decide(b, &refused) == .pending);
-    refused[1].refresh = .succeeded;
-    refused[1].source = .catalog;
-    refused[1].refresh = .unlisted;
-    try std.testing.expect(decide(b, &refused).selected.eql(b));
-    try std.testing.expect(decide(null, &refused) == .unavailable);
-    refused[1].listed = false;
-    try std.testing.expect(decide(null, &refused) == .unavailable);
-}
+    fn modelRefused(self: @This(), name: connection.Name, model: []const u8) bool {
+        return if (self.refused) |refused|
+            refused.eql(name) and std.mem.eql(u8, model, "test-model")
+        else
+            false;
+    }
+};
 
-test "model selection requests refresh only for unknown observations" {
+test "child selection checks direct routes and remembers only the explicit choice" {
     const name = connection.Name.parse("alpha").?;
-    var row: ModelLists.Availability = .{ .connection = name, .source = .live, .refresh = .succeeded, .listed = true };
-    try std.testing.expect(!needsInitialRefresh(null, &.{row}));
-    row.refresh = .unknown;
-    try std.testing.expect(needsInitialRefresh(null, &.{row}));
-    row.refresh = .pending;
-    try std.testing.expect(!needsInitialRefresh(null, &.{row}));
-    try std.testing.expect(decide(null, &.{row}) == .pending);
-    row.refresh = .succeeded;
-    row.refused = true;
-    try std.testing.expect(!needsInitialRefresh(null, &.{row}));
-    try std.testing.expect(decide(null, &.{row}) == .unavailable);
+    const other = connection.Name.parse("beta").?;
+    const model = "test-model";
+    const explicit: Request = .{ .explicit = name };
+    const inherited_or_preset: Request = .{ .inherited_or_preset = name };
+    try std.testing.expect(transition(explicit, model, TestRefusals{}).start.remember.?.eql(name));
+    try std.testing.expectEqual(null, transition(inherited_or_preset, model, TestRefusals{}).start.remember);
+    for ([_]Request{ explicit, inherited_or_preset }) |request| {
+        try std.testing.expectEqual(Failure.refused, transition(request, model, TestRefusals{ .refused = name }).fail.kind);
+        try std.testing.expect(transition(request, model, TestRefusals{ .refused = other }) == .start);
+        try std.testing.expect(transition(request, "other-model", TestRefusals{ .refused = name }) == .start);
+    }
+}
+
+test "child selection gives the saved connection precedence across model observations" {
+    const saved = connection.Name.parse("alpha").?;
+    const other = connection.Name.parse("beta").?;
+    const model = "test-model";
+    const rows = [_]ModelLists.Availability{
+        .{ .connection = saved, .source = .live, .refresh = .unknown, .listed = true },
+        .{ .connection = saved, .source = .live, .refresh = .pending, .listed = true },
+        .{ .connection = saved, .source = .live, .refresh = .succeeded, .listed = true },
+        .{ .connection = saved, .source = .live, .refresh = .{ .failed = .no_answer }, .listed = true },
+        .{ .connection = saved, .source = .catalog, .refresh = .unlisted, .listed = true },
+        .{ .connection = saved, .source = .catalog, .refresh = .unlisted },
+        .{ .connection = saved, .source = null, .refresh = .superseded },
+        .{ .connection = saved, .source = .live, .refresh = .succeeded, .listed = true, .refused = true },
+    };
+    const expected = [_]?Failure{ .pending, .pending, null, .saved_unavailable, null, .saved_unavailable, .saved_unavailable, .saved_unavailable };
+    for (rows, expected) |row, failure| {
+        const candidates = [_]ModelLists.Availability{
+            .{ .connection = other, .source = .live, .refresh = .succeeded, .listed = true },
+            row,
+        };
+        const request: Request = .{ .lookup = .{ .saved = saved, .candidates = &candidates } };
+        const refused = transition(request, model, TestRefusals{ .refused = saved });
+        try std.testing.expectEqual(Failure.refused, refused.fail.kind);
+        try std.testing.expectEqual(null, refused.fail.refresh);
+        const result = transition(request, model, TestRefusals{});
+        if (failure) |reason| {
+            try std.testing.expectEqual(reason, result.fail.kind);
+            if (row.refresh == .unknown) {
+                try std.testing.expectEqualSlices(connection.Name, &.{saved}, result.fail.refresh.?.connections());
+            } else {
+                try std.testing.expectEqual(null, result.fail.refresh);
+            }
+        } else {
+            try std.testing.expect(result.start.remember.?.eql(saved));
+        }
+    }
+    var unrelated: ModelLists.Availability = .{ .connection = other, .source = .catalog, .refresh = .unknown };
+    const missing: Request = .{ .lookup = .{ .saved = saved, .candidates = &.{unrelated} } };
+    const result = transition(missing, model, TestRefusals{});
+    try std.testing.expectEqual(Failure.saved_unavailable, result.fail.kind);
+    try std.testing.expectEqual(null, result.fail.refresh);
+    const refused = transition(missing, model, TestRefusals{ .refused = saved });
+    try std.testing.expectEqual(Failure.refused, refused.fail.kind);
+    try std.testing.expectEqual(null, refused.fail.refresh);
+    const known = rows[2];
+    try std.testing.expect(transition(.{ .lookup = .{ .saved = saved, .candidates = &.{ known, unrelated } } }, model, TestRefusals{}).start.remember.?.eql(saved));
+    unrelated.refresh = .pending;
+    try std.testing.expect(transition(.{ .lookup = .{ .saved = saved, .candidates = &.{ known, unrelated } } }, model, TestRefusals{}).start.remember.?.eql(saved));
+}
+
+test "child selection without a saved choice refreshes unknown connections then requires one live confirmation" {
+    const first = connection.Name.parse("alpha").?;
+    const second = connection.Name.parse("beta").?;
+    const third = connection.Name.parse("gamma").?;
+    const model = "test-model";
+    const refusals: TestRefusals = .{};
+    var candidates = [_]ModelLists.Availability{
+        .{ .connection = first, .source = .live, .refresh = .pending, .listed = true },
+        .{ .connection = second, .source = .live, .refresh = .unknown, .listed = true },
+        .{ .connection = third, .source = .catalog, .refresh = .unknown, .listed = true },
+    };
+    const request: Request = .{ .lookup = .{ .saved = null, .candidates = &candidates } };
+    const refreshing = transition(request, model, refusals);
+    try std.testing.expectEqual(Failure.pending, refreshing.fail.kind);
+    try std.testing.expectEqualSlices(connection.Name, &.{ second, third }, refreshing.fail.refresh.?.connections());
+    candidates[1].refresh = .succeeded;
+    candidates[2].refresh = .unlisted;
+    const pending = transition(request, model, refusals);
+    try std.testing.expectEqual(Failure.pending, pending.fail.kind);
+    try std.testing.expectEqual(null, pending.fail.refresh);
+    candidates[0].refresh = .succeeded;
+    try std.testing.expectEqual(Failure.ambiguous, transition(request, model, refusals).fail.kind);
+    candidates[0].refused = true;
+    try std.testing.expect(transition(request, model, refusals).start.remember.?.eql(second));
+    try std.testing.expectEqual(Failure.refused, transition(request, model, TestRefusals{ .refused = second }).fail.kind);
+    candidates[1].refresh = .{ .failed = .no_answer };
+    try std.testing.expectEqual(Failure.unavailable, transition(request, model, refusals).fail.kind);
+    try std.testing.expectEqual(Failure.unavailable, transition(.{ .lookup = .{ .saved = null, .candidates = &.{} } }, model, refusals).fail.kind);
 }

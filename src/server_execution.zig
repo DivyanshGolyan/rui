@@ -59,6 +59,7 @@ const test_poll = @import("test_poll");
 const bash_service = @import("testing/bash_service.zig");
 const environment = @import("environment.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
+const child_model_choice = @import("child_model_choice.zig");
 const child_environment = @import("child_environment.zig");
 const find_tools = @import("find_tools.zig");
 const http = @import("http");
@@ -423,19 +424,29 @@ test "child route refusal admission follows served outcomes and credential epoch
     try model.set("gpt-6.1-terra");
     usage.begin(name, 4);
     const routed: ?provider.TurnStateKey = .{ .provider = name, .turn_id = 9, .epoch = 4 };
-    const choice = @import("child_model_choice.zig");
-    for (std.enums.values(choice.Route.Origin)) |origin| {
-        const route: choice.Route = .{ .connection = name, .model = model.slice(), .origin = origin };
-        try std.testing.expect(choice.admit(route, &usage) == .accepted);
+    const candidates: []const ModelLists.Availability = &.{.{
+        .connection = name,
+        .source = .live,
+        .refresh = .succeeded,
+        .listed = true,
+    }};
+    const requests: []const child_model_choice.Request = &.{
+        .{ .explicit = name },
+        .{ .inherited_or_preset = name },
+        .{ .lookup = .{ .saved = name, .candidates = candidates } },
+        .{ .lookup = .{ .saved = null, .candidates = candidates } },
+    };
+    for (requests) |request| {
+        try std.testing.expect(child_model_choice.transition(request, model.slice(), &usage) == .start);
         noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
-        try std.testing.expect(choice.admit(route, &usage) == .accepted);
+        try std.testing.expect(child_model_choice.transition(request, model.slice(), &usage) == .start);
         noteModelOutcome(&usage, routed, model, .refused);
-        try std.testing.expect(choice.admit(route, &usage) == .refused);
+        try std.testing.expectEqual(child_model_choice.Failure.refused, child_model_choice.transition(request, model.slice(), &usage).fail.kind);
         noteModelOutcome(&usage, routed, model, .served);
-        try std.testing.expect(choice.admit(route, &usage) == .accepted);
+        try std.testing.expect(child_model_choice.transition(request, model.slice(), &usage) == .start);
         noteModelOutcome(&usage, routed, model, .refused);
         usage.begin(name, 5);
-        try std.testing.expect(choice.admit(route, &usage) == .accepted);
+        try std.testing.expect(child_model_choice.transition(request, model.slice(), &usage) == .start);
         usage.begin(name, 4);
     }
 }
@@ -2566,98 +2577,43 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
     };
     switch (check) {
         .accepted => {},
-        .rejected => |reason| {
-            const result = std.fmt.allocPrint(arena, "Rui could not start the agent: {s}. Nothing was started.", .{reason}) catch return .retry_later;
-            _ = run.shared.store.failCoreCall(input.binding, result, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
-                error.StaleActionAttemptBinding => {},
-                else => run.shared.lifecycle.fenceDispatch("core tool command", err),
-            };
-            return .admitted;
-        },
+        .rejected => |reason| return failStartAgent(run, input, arena, reason),
     }
     start.inheritCallingRoute(input.calling_model.slice(), input.calling_connection) catch return .retry_later;
-    var origin: @import("child_model_choice.zig").Route.Origin = .inherited_or_preset;
-    var selected_unavailable = false;
-    if (start.explicit_model) {
-        const model = start.configuration.model.value.slice();
-        if (start.configuration.provider.state == .value) {
-            origin = .explicit;
-        } else {
-            const saved = run.shared.store.modelConnectionChoice(input.session.slice(), model) catch return .retry_later;
-            const facts = run.shared.store.readModelCatalog(arena) catch return .retry_later;
-            var buffer: [connection.max_served]ModelLists.Availability = undefined;
-            const candidates = run.shared.model_lists.observeModel(facts, run.shared.usage, model, &buffer);
-            const known_refused = if (saved) |name| @import("child_model_choice.zig").admit(.{
-                .connection = name,
-                .model = model,
-                .origin = .saved,
-            }, run.shared.usage) == .refused else false;
-            const unknown = !known_refused and @import("child_model_choice.zig").needsInitialRefresh(saved, candidates);
-            if (unknown) {
-                for (candidates) |candidate| {
-                    if (saved) |name| if (!candidate.connection.eql(name)) continue;
-                    if (candidate.refresh == .unknown) _ = run.shared.model_lists.request(candidate.connection);
-                }
+    const model = start.configuration.model.value.slice();
+    const configured = if (start.configuration.provider.state == .value)
+        connection.Name.parse(start.configuration.provider.value.slice()).?
+    else
+        null;
+    var buffer: [connection.max_served]ModelLists.Availability = undefined;
+    const request: child_model_choice.Request = if (!start.explicit_model)
+        .{ .inherited_or_preset = configured orelse input.calling_connection }
+    else if (configured) |name|
+        .{ .explicit = name }
+    else lookup: {
+        const saved = run.shared.store.modelConnectionChoice(input.session.slice(), model) catch return .retry_later;
+        const facts = run.shared.store.readModelCatalog(arena) catch return .retry_later;
+        break :lookup .{ .lookup = .{
+            .saved = saved,
+            .candidates = run.shared.model_lists.observeModel(facts, run.shared.usage, model, &buffer),
+        } };
+    };
+    const transition = child_model_choice.transition(request, model, run.shared.usage);
+    const accepted = switch (transition) {
+        .start => |accepted| accepted,
+        .fail => |*failure| {
+            if (failure.refresh) |*refresh| {
+                for (refresh.connections()) |name| _ = run.shared.model_lists.request(name);
                 run.shared.lifecycle.wakeDispatch();
             }
-            const decision: @import("child_model_choice.zig").Decision = if (known_refused)
-                .{ .selected_unavailable = saved.? }
-            else if (unknown)
-                .pending
-            else
-                @import("child_model_choice.zig").decide(saved, candidates);
-            const reason: ?[]const u8 = switch (decision) {
-                .selected => |name| selected: {
-                    start.configuration.provider.state = .value;
-                    start.configuration.provider.value.set(name.slice()) catch return .retry_later;
-                    origin = if (saved == null) .discovered else .saved;
-                    break :selected null;
-                },
-                .pending => "Model availability is refreshing. Call list_models with the model and no refresh until it finishes, then retry",
-                .ambiguous => "Multiple connections serve this model. Call list_models with the model and ask the user which connection to use",
-                .unavailable => "No connection has confirmed this model. Call list_models with the model and ask the user how to proceed",
-                .selected_unavailable => |name| selected: {
-                    start.configuration.provider.state = .value;
-                    start.configuration.provider.value.set(name.slice()) catch return .retry_later;
-                    origin = .saved;
-                    selected_unavailable = true;
-                    break :selected null;
-                },
-            };
-            if (reason) |text| {
-                const result = std.fmt.allocPrint(arena, "Rui could not start the agent: {s}. Nothing was started.", .{text}) catch return .retry_later;
-                _ = run.shared.store.failCoreCall(input.binding, result, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
-                    error.StaleActionAttemptBinding => {},
-                    else => run.shared.lifecycle.fenceDispatch("core tool command", err),
-                };
-                return .admitted;
-            }
-        }
-    }
-    const route: @import("child_model_choice.zig").Route = .{
-        .connection = if (start.configuration.provider.state == .value) connection.Name.parse(start.configuration.provider.value.slice()).? else input.calling_connection,
-        .model = start.configuration.model.value.slice(),
-        .origin = origin,
+            return failStartAgent(run, input, arena, failure.kind.reason());
+        },
     };
-    const admission = @import("child_model_choice.zig").admit(route, run.shared.usage);
-    const refusal: ?[]const u8 = if (admission == .refused)
-        "this connection refused the model. Sign in again or successfully use this model on the same connection in another Session, then check list_models. Ask the user before switching connections"
-    else if (selected_unavailable)
-        "The selected connection no longer confirms this model. Call list_models with the model and refresh:true, then poll without refresh until it finishes. Ask the user before switching connections"
-    else
-        null;
-    if (refusal) |reason| {
-        const result = std.fmt.allocPrint(arena, "Rui could not start the agent: {s}. Nothing was started.", .{reason}) catch return .retry_later;
-        _ = run.shared.store.failCoreCall(input.binding, result, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
-            error.StaleActionAttemptBinding => {},
-            else => run.shared.lifecycle.fenceDispatch("core tool command", err),
-        };
-        return .admitted;
-    }
-    const choice: ?store_module.Store.ModelConnectionChoice = if (admission.accepted.remember)
-        .{ .model = route.model, .connection = start.configuration.provider.value.slice() }
-    else
-        null;
+    const choice: ?store_module.Store.ModelConnectionChoice = if (accepted.remember) |name| choice: {
+        start.configuration.provider.state = .value;
+        start.configuration.provider.value.set(name.slice()) catch return .retry_later;
+        break :choice .{ .model = model, .connection = start.configuration.provider.value.slice() };
+    } else null;
     var inheritance = child_environment.Inheritance.init(run.shared.environments, input.session.slice(), run.shared.allocator, arena) catch return .retry_later;
     defer inheritance.deinit(run.shared.allocator);
     const committed = inheritance.messageCallback();
@@ -2669,6 +2625,15 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
             run.shared.lifecycle.fenceDispatch("core tool command", err);
             return .retry_later;
         },
+    };
+    return .admitted;
+}
+
+fn failStartAgent(run: *Run, input: *const store_module.CoreActionInput, arena: std.mem.Allocator, reason: []const u8) execution_turn.Admission {
+    const result = std.fmt.allocPrint(arena, "Rui could not start the agent: {s}. Nothing was started.", .{reason}) catch return .retry_later;
+    _ = run.shared.store.failCoreCall(input.binding, result, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+        error.StaleActionAttemptBinding => {},
+        else => run.shared.lifecycle.fenceDispatch("core tool command", err),
     };
     return .admitted;
 }
