@@ -372,6 +372,7 @@ pub fn writeRows(database: *c.sqlite3, out: *std.Io.Writer) !void {
             break :blk text;
         };
         const selected = comptime blk: {
+            @setEvalBranchQuota(10_000);
             const store = std.mem.eql(u8, table.name, "store");
             var names: []const u8 = "";
             for (table.columns) |column| {
