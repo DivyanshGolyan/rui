@@ -97,7 +97,7 @@ pub fn movesReadiness(comptime sql: []const u8) bool {
 
 const head_inputs = [_]rsql.Input{
     .{ .table = "session", .columns = &.{ "provider", "import_id", "import_sealed_at" } },
-    .{ .table = "session_state" },
+    .{ .table = "session_state", .columns = &.{"detail"} },
 };
 
 pub fn movesHead(comptime sql: []const u8) bool {
@@ -110,6 +110,7 @@ test "only writes to a Session's provider, import or state row move the head a c
         .{ .sql = "UPDATE session SET import_sealed_at=@now WHERE session_ref=@session(?1)", .moves = true },
         .{ .sql = "UPDATE session SET updated_at=?2,label=label WHERE session_ref=@session(?1)", .moves = false },
         .{ .sql = "UPDATE session_state SET detail=?2 WHERE session_ref=?1", .moves = true },
+        .{ .sql = "UPDATE session_state SET next_position=next_position+1 WHERE session_ref=?1", .moves = false },
         .{ .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref) VALUES(?1,?2,@session(?3))", .moves = false },
     };
     inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesHead(case.sql));
