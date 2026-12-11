@@ -370,7 +370,6 @@ pub const AppSet = struct {
     set_id: ?u64 = null,
 };
 
-/// The set's detail is written into `detail_arena`, which outlives the Access.
 pub fn insertAppToolSet(a: anytype, apps: *AppSet, detail_arena: std.mem.Allocator) !u64 {
     try apps.saving.insert(a);
     const set_id = try a.identity(.tool_set_id);
@@ -433,7 +432,6 @@ pub const Selection = struct {
         return .init(names, digest.final(), owners[0..count], detail);
     }
 
-    /// `owners` holds each name's owner, in `names` order; the detail is written into `detail`, which the caller keeps until the Access runs.
     pub fn init(names: *const command_input.ToolsField, digest: [32]u8, owners: []const tool_record.Owner, detail: *SelectionDetail) Selection {
         var members: [tool_name.max_tools]tool_record.DetailMember = undefined;
         var each = names.iterator();
@@ -467,7 +465,6 @@ const selection_records = rsql.Read(.{
 pub const SavedSelection = struct {
     names: *const command_input.ToolsField,
     digest: tool_record.SetDigest = .init(),
-    /// Each matched name's owner by its position in `names`: bit k of the owner's tag is set in owner_bits[k].
     owner_bits: [owner_tag_bits]Positions = @splat(.empty),
     matched: Positions = .empty,
     count: usize = 0,
