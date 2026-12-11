@@ -291,15 +291,6 @@ fn pageCursor(job: *const Job, plan: FeedPolicy.Page) protocol_reply.ActivityCur
     if (plan.from) |from| {
         cursor.position = from.position;
         cursor.ordinal = if (from.ordinal == std.math.maxInt(u64)) (if (plan.direction == .backward) @as(u64, std.math.maxInt(i64)) else null) else from.ordinal;
-        if (plan.replace_from != null and !plan.continuing) {
-            std.debug.assert(from.ordinal != std.math.maxInt(u64));
-            if (from.ordinal != 0) {
-                cursor.ordinal = from.ordinal - 1;
-            } else {
-                cursor.position = from.position -| 1;
-                cursor.ordinal = null;
-            }
-        }
     }
     return cursor;
 }
@@ -466,7 +457,10 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    if (plan.kinds == .all) try readPageFacts(job, task, reads, &page.facts);
+    if (plan.kinds == .all) {
+        try readPageFacts(job, task, reads, &page.facts);
+        job.result.watched_admission = watchedAdmission(&page.facts, job.request.local_message_key);
+    }
     try job.env.files.inspection.setLength(task.io, 0);
     const toggled = toggledTool(job.request.target);
     const holds_queue = page.facts.work.work.state.holdsQueue();
@@ -590,11 +584,27 @@ fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *
     }
 }
 
+fn watchedAdmission(page: *const activity_facts.Page, watched: ?[36]u8) ?@import("queue_lifecycle.zig").WatchedAdmission {
+    const key = watched orelse return null;
+    for (page.items[0..page.count]) |item| {
+        const message = switch (item.value) {
+            .admission => |message| message,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, message.key.slice(), &key)) continue;
+        return .{ .key = key, .admission = message.admission, .position = item.position, .state = switch (message.state) {
+            .queued => .queued,
+            .applied => .applied,
+            .excluded => .excluded,
+        }, .end = page.end };
+    }
+    return null;
+}
+
 fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
     if (!FeedScan.considers(shownItem(item), toggled, key)) return null;
     var row = rowOf(item.*, key, offset, job.env.session);
-    const pending = row.provisional;
     const fold = foldOf(job.request, toggled, key);
     var capture: RowCapture = .{
         .task = task,
@@ -602,17 +612,16 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
         .start = offset,
         .row = &row,
         .watch_key = job.request.local_message_key,
-        .pieces = pieceRoom(job, key, fold, pending),
+        .pieces = pieceRoom(job, key, fold),
     };
     const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles);
-    row.provisional = pending;
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
     row.message_key = messageKeyOf(item);
     try capture.finish();
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
-    if (!feed_scan.keeps(row.length, row.provisional)) return null;
+    if (!feed_scan.keeps(row.length)) return null;
     if (job.request.tiles) collectItemImages(job, task, reads, item, fold != .closed, &row);
     return row;
 }
@@ -638,7 +647,6 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
         .offset = offset,
         .length = 0,
         .tight = false,
-        .provisional = item.value == .admission and item.value.admission.state == .queued,
         .at = item.at,
         .ended_turn = switch (item.value) {
             .turn_ended => |ended| if (std.mem.eql(u8, ended.session.slice(), session)) ended.turn else null,
@@ -652,9 +660,9 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
     };
 }
 
-fn pieceRoom(job: *const Job, key: Key, fold: View.Fold, pending: bool) ?RowCapture.Pieced {
+fn pieceRoom(job: *const Job, key: Key, fold: View.Fold) ?RowCapture.Pieced {
     const room = job.env.pieces orelse return null;
-    return if (pending) null else .{ .room = room, .drawn = drawnOf(job, key, fold) };
+    return .{ .room = room, .drawn = drawnOf(job, key, fold) };
 }
 
 fn drawnOf(job: *const Job, key: Key, fold: View.Fold) Env.Drawn {
@@ -1317,11 +1325,6 @@ test "session_reads plain text keeps whole code points within its bound, escapes
             try std.testing.expect(kept.len % unit_len == 0 and kept.len + unit_len + @import("first_line.zig").ellipsis.len > 12);
         }
     };
-}
-
-fn firstProvisional(result: *const @FieldType(Job, "result")) ?Key {
-    for (result.shownRows()) |row| if (row.provisional) return row.key;
-    return null;
 }
 
 const FakeHost = struct {
@@ -2177,12 +2180,30 @@ test "session_reads a failed image content read leaves that image absent and the
     const row = job.result.rows[0];
     try std.testing.expectEqual(@as(u8, 2), row.images.count);
     try std.testing.expect(row.length != 0);
-    try std.testing.expect(!row.provisional);
     try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
 }
 
-test "SUI-50 queued reads preserve invisible replay identities in every work state" {
+test "watched admission retains its state and page cutoff" {
+    const key: [36]u8 = @splat('K');
+    var message = FakeHost.message(7).admission;
+    try message.key.set(&key);
+    var page: activity_facts.Page = .{ .end = 40, .count = 2 };
+    for ([_]@FieldType(activity_facts.Item.Message, "state"){ .queued, .applied, .excluded }) |state| {
+        message.state = state;
+        page.items[0] = .{ .position = 12, .at = 1, .value = .{ .admission = message } };
+        page.items[1] = .{ .position = 13, .at = 1, .value = .{ .user = message } };
+        const found = watchedAdmission(&page, key).?;
+        try std.testing.expect(watchedAdmission(&page, @splat('J')) == null);
+        try std.testing.expectEqual(key, found.key);
+        try std.testing.expectEqual(@as(u64, 7), found.admission);
+        try std.testing.expectEqual(@as(u64, 12), found.position);
+        try std.testing.expectEqualStrings(@tagName(state), @tagName(found.state));
+        try std.testing.expectEqual(@as(u64, 40), found.end);
+    }
+}
+
+test "queued admissions stay out of rows in every work state" {
     var first = FakeHost.message(1).admission;
     var second = FakeHost.message(2).admission;
     try first.key.set("01234567-89ab-4cde-8012-0123456789ab");
@@ -2213,12 +2234,7 @@ test "SUI-50 queued reads preserve invisible replay identities in every work sta
             try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "please wait"));
             try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "for the build"));
             try std.testing.expectEqual(@as(u64, @intCast(count)), job.result.queued.count);
-            try std.testing.expectEqual(count, job.result.row_count);
-            const keys = [_][36]u8{ first.key.slice()[0..36].*, second.key.slice()[0..36].* };
-            for (job.result.rows[0..job.result.row_count], keys[0..count]) |row, key| {
-                try std.testing.expect(row.length == 0 and row.provisional);
-                try std.testing.expectEqual(key, row.message_key.?);
-            }
+            try std.testing.expectEqual(@as(usize, 0), job.result.row_count);
             if (count == 0) {
                 try std.testing.expect(job.result.queued_line == null);
             } else {
@@ -2226,7 +2242,6 @@ test "SUI-50 queued reads preserve invisible replay identities in every work sta
                 try std.testing.expectEqual(@as(u64, @intCast(count)), shown.admission);
                 try std.testing.expectEqualStrings("please wait", shown.line.slice());
             }
-            try std.testing.expectEqualDeep(if (count == 0) @as(?Key, null) else @as(?Key, .{ .position = 21 }), firstProvisional(&job.result));
         }
     }
     try std.testing.expect(seen.eql(.full));
@@ -2528,29 +2543,16 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
     };
 }
 
-test "session_reads policy cursor is inclusive only for a fresh provisional replay" {
+test "session_reads forward request cursor stays exclusive during queue transitions" {
     const job: Job = .{ .request = .{ .cursor = .{ .end = 90, .position = 40, .ordinal = 2 } } };
-    for ([_]u64{ 0, 1, 7 }) |ordinal| {
+    for ([_]u64{ 0, 1, 7, std.math.maxInt(u64) }) |ordinal| for ([_]bool{ false, true }) |continuing| {
         const key: Key = .{ .position = 40, .ordinal = ordinal };
-        for ([_]bool{ false, true }) |continuing| {
-            const cursor = pageCursor(&job, .{ .direction = .forward, .kinds = .all, .started_from = key, .from = key, .replace_from = key, .continuing = continuing });
-            try cursor.validate();
-            try std.testing.expectEqual(if (continuing or ordinal != 0) @as(u64, 40) else 39, cursor.position);
-            try std.testing.expectEqual(if (continuing) @as(?u64, ordinal) else if (ordinal != 0) ordinal - 1 else null, cursor.ordinal);
-            try std.testing.expectEqual(if (continuing) @as(?u64, 90) else null, cursor.end);
-        }
-    }
-    const edge: Key = .{ .position = 40, .ordinal = std.math.maxInt(u64) };
-    const cursor = pageCursor(&job, .{ .direction = .forward, .kinds = .all, .started_from = edge, .from = edge });
-    try cursor.validate();
-    try std.testing.expectEqual(@as(?u64, null), cursor.ordinal);
-    const above = pageCursor(&job, .{ .direction = .backward, .kinds = .visible, .started_from = edge, .from = edge });
-    try above.validate();
-    try std.testing.expect(!above.kinds.contains(.call));
-    try std.testing.expect(!above.kinds.contains(.approval_requested));
-    try std.testing.expect(above.kinds.contains(.session_changed));
-    try std.testing.expect(!above.kinds.contains(.compacted));
-    try std.testing.expect(above.kinds.eql(activity_read.conversation));
+        const cursor = pageCursor(&job, .{ .direction = .forward, .kinds = .all, .started_from = key, .from = key, .continuing = continuing });
+        try cursor.validate();
+        try std.testing.expectEqual(@as(u64, 40), cursor.position);
+        try std.testing.expectEqual(if (ordinal == std.math.maxInt(u64)) @as(?u64, null) else ordinal, cursor.ordinal);
+        try std.testing.expectEqual(if (continuing) @as(?u64, 90) else null, cursor.end);
+    };
 }
 
 test "SUI-51 opening reads expose ordered rows and scan boundaries" {
@@ -2563,7 +2565,7 @@ test "SUI-51 opening reads expose ordered rows and scan boundaries" {
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 2 };
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 2 } } };
     try host.read(&job);
-    try std.testing.expectEqual(@as(usize, 2), job.result.row_count);
+    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     try std.testing.expectEqualDeep(@as(?Key, .{ .position = 1 }), job.result.low);
     try std.testing.expectEqualDeep(@as(?Key, .{ .position = 2, .ordinal = std.math.maxInt(u64) }), job.result.high);
     try std.testing.expectEqual(@as(u64, 2), job.result.cursor.position);
@@ -2571,16 +2573,13 @@ test "SUI-51 opening reads expose ordered rows and scan boundaries" {
     try std.testing.expect(job.result.at_start and job.result.at_end);
     for (job.result.rows[0..job.result.row_count], 0..) |row, index| {
         try std.testing.expectEqual(@as(u64, index + 1), row.key.position);
-        try std.testing.expectEqual(index == 1, row.provisional);
         try std.testing.expectEqual(index == 0, row.tight);
         const body = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
         try std.testing.expect(index == 1 or (body.len != 0 and body[0] != '\n'));
         try std.testing.expectEqual(@as(usize, if (index == 0) 1 else 0), std.mem.count(u8, body, "Received message"));
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, body, "please wait"));
     }
-    try std.testing.expectEqual(job.result.rows[0].length, job.result.rows[1].offset);
     try std.testing.expectEqual(@as(usize, 1), job.result.new_rows);
-    try std.testing.expectEqualDeep(@as(?Key, .{ .position = 2 }), firstProvisional(&job.result));
 
     var empty: FakeHost = .{ .history = 0, .tail = &.{}, .end = 0 };
     job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 0 } } };
@@ -2604,103 +2603,7 @@ test "SUI-52 visible fills leave live read state unchanged" {
     try std.testing.expectEqual(@as(u64, 0), job.result.queued.count);
     try std.testing.expectEqual(@as(u64, 0), job.result.cursor.position);
     try std.testing.expectEqual(@as(u64, 80), job.request.cursor.position);
-    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
-    try std.testing.expect(job.result.rows[0].length == 0);
-    try std.testing.expect(job.result.rows[0].provisional);
-    try std.testing.expectEqualDeep(@as(?Key, .{ .position = 1 }), firstProvisional(&job.result));
-}
-
-test "SUI-53 replay replaces queued rows and counts only new rows" {
-    var peer: protocol.NamedPeer = .{ .session = .{} };
-    try peer.session.set("9f8e7d");
-    var incoming = FakeHost.message(90).admission;
-    incoming.origin = .{ .peer = peer };
-    var applied = FakeHost.message(1).admission;
-    applied.state = .applied;
-    applied.turn = 1;
-    for ([_]bool{ false, true }) |excluded| {
-        const tail = [_]FakeHost.Tail{
-            .{ .value = FakeHost.message(1), .applied_at = if (excluded) null else 24, .excluded_at = if (excluded) 24 else null },
-            .{ .value = .{ .received = incoming } },
-            .{ .value = .{ .received = FakeHost.received(91, peer) } },
-            .{ .value = if (excluded) .{ .stop = .{ .key = .{}, .turn = null, .cutoff = 1, .completion = .completed } } else .{ .user = applied } },
-        };
-        var host: FakeHost = .{ .history = 20, .tail = &tail, .end = 21 };
-        var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 21 } } };
-        try host.read(&job);
-        for ([_]u64{ 23, 24 }) |end| {
-            const previous = job.result.high;
-            const replay = firstProvisional(&job.result);
-            host.end = end;
-            job.request.cursor = job.result.cursor;
-            job.request.opening = false;
-            job.request.feed_page = .{ .direction = .forward, .kinds = .all, .started_from = previous, .from = replay, .replace_from = replay, .novelty_after = previous };
-            job.result = .{};
-            job.request.line_read = .{ .revision = 1, .end = end };
-            try host.read(&job);
-            try std.testing.expectEqual(@as(usize, if (end == 23) 0 else 1), std.mem.count(u8, host.shown, "please wait"));
-            try std.testing.expectEqual(@as(usize, if (end == 23) 2 else 1), job.result.new_rows);
-            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host.shown, "Received message"));
-            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "Messaged"));
-            try std.testing.expectEqualDeep(if (end == 23) @as(?Key, .{ .position = 21 }) else null, firstProvisional(&job.result));
-            if (end == 24) {
-                try std.testing.expect(std.mem.indexOf(u8, host.shown, "Received message").? < std.mem.indexOf(u8, host.shown, "please wait").?);
-                try std.testing.expectEqual(@as(usize, @intFromBool(excluded)), std.mem.count(u8, row_text.visible(host.shown), "◌ not sent"));
-            }
-        }
-    }
-}
-
-test "SUI-54 queued replay retains its starting point across pages" {
-    var peer: protocol.NamedPeer = .{ .session = .{} };
-    try peer.session.set("9f8e7d");
-    var tail: [40]FakeHost.Tail = undefined;
-    tail[0] = .{ .value = FakeHost.message(1) };
-    for (tail[1..], 2..) |*row, admission| row.* = .{ .value = .{ .received = FakeHost.received(admission, peer) } };
-    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1 };
-    var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
-    try host.read(&job);
-    const provisional = firstProvisional(&job.result);
-    const novelty_after = job.result.high;
-    host.end = tail.len;
-    var counted: usize = 0;
-    for ([_]u64{ 16, 32, 40 }, 0..) |expected, page_index| {
-        const edge = job.result.high;
-        job.request.cursor = job.result.cursor;
-        job.request.feed_page = .{ .direction = .forward, .kinds = .all, .started_from = edge, .from = if (page_index == 0) provisional else edge, .replace_from = provisional, .continuing = page_index != 0, .novelty_after = novelty_after };
-        job.request.opening = false;
-        job.result = .{};
-        job.request.line_read = .{ .revision = 1, .end = host.end };
-        try host.read(&job);
-        counted += job.result.new_rows;
-        try std.testing.expectEqual(expected, job.result.cursor.position);
-        try std.testing.expectEqual(page_index == 2, job.result.at_end);
-        try std.testing.expectEqualDeep(@as(?Key, .{ .position = 1 }), job.request.feed_page.?.replace_from);
-        try std.testing.expectEqualDeep(if (page_index == 0) @as(?Key, .{ .position = 1 }) else null, firstProvisional(&job.result));
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "please wait"));
-    }
-    try std.testing.expectEqual(@as(usize, 39), counted);
-}
-
-test "SUI-55 queued Message stays invisible when work becomes idle" {
-    const tail = [_]FakeHost.Tail{.{ .value = FakeHost.message(1) }};
-    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .held = true };
-    var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
-    try host.read(&job);
-    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
-    try std.testing.expect(job.result.rows[0].length == 0);
-    try std.testing.expectEqual(@as(usize, 0), job.result.new_rows);
-    const edge = job.result.high;
-    const replay = firstProvisional(&job.result);
-    job.request.cursor = job.result.cursor;
-    job.request.feed_page = .{ .direction = .forward, .kinds = .all, .started_from = edge, .from = replay, .replace_from = replay, .novelty_after = edge };
-    job.request.opening = false;
-    job.result = .{};
-    host.held = false;
-    try host.read(&job);
-    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "please wait"));
-    try std.testing.expectEqual(@as(usize, 0), job.result.new_rows);
+    try std.testing.expectEqual(@as(usize, 0), job.result.row_count);
 }
 
 test "session_reads row heads are bounded with ordered exact collapsed targets" {
@@ -2710,7 +2613,7 @@ test "session_reads row heads are bounded with ordered exact collapsed targets" 
     const file = try tmp.dir.createFile(io, "row", .{ .read = true });
     defer file.close(io);
     var task: Task = .{ .io = io };
-    var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
+    var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false };
     var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row };
     try capture.feed("head\n");
     for (0..20) |index| try capture.collapsedSummary(.{ .position = index + 1, .ordinal = 0, .content = FakeHost.textValue() }, View.Mark.summary ++ "┄ prior" ++ View.Mark.reset ++ "\n");
@@ -2763,7 +2666,7 @@ test "Activity reveal seeks a bounded window and requires the exact identity" {
     try std.testing.expectError(error.ActivityTargetMissing, host.readWith(&missing, reveal));
 }
 
-test "Activity reveal of a queued admission lands on its row, a running call on the row before it, reading only the feed" {
+test "Activity reveal of an invisible admission or running call lands on the preceding row" {
     const Action = struct {
         pub fn run(_: *@This(), host: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
             const io = std.testing.io;
@@ -2774,9 +2677,8 @@ test "Activity reveal of a queued admission lands on its row, a running call on 
             var job: Job = .{ .env = .{ .store = root, .session = "k7m2qx", .files = .{ .scratch = scratch, .action = display, .inspection = display, .details = display, .actions = .{ display, display }, .parts = display } }, .request = .{ .reveal = .{ .position = 2 } } };
             var task: Task = .{ .io = io };
             try reveal(&job, &task);
-            const running = host.tail[1].value == .call;
-            try std.testing.expectEqual(running, job.result.near);
-            try std.testing.expectEqual(@as(u64, if (running) 1 else 2), job.result.landed.?.position);
+            try std.testing.expect(job.result.near);
+            try std.testing.expectEqual(@as(u64, 1), job.result.landed.?.position);
             try std.testing.expectEqual(@as(usize, 1), host.contents);
         }
     };
@@ -2833,7 +2735,7 @@ test "session_reads row caps never split UTF-8 scalars or presentation controls"
     for ([_][]const u8{ "é", "💚", View.Mark.summary, TerminalText.link_open ++ "file:///tmp/a" ++ TerminalText.link_end, TerminalText.link_open ++ "file:///tmp/" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ TerminalText.link_end }) |piece| {
         for (0..piece.len + 1) |remaining| {
             @memset(bytes, 'x');
-            var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
+            var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false };
             var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row };
             try file.setLength(io, 0);
             try capture.feed(bytes[0 .. feed_window.row_capacity - RowCapture.notice_capacity - remaining]);
@@ -2861,7 +2763,7 @@ test "capped stop row reports the exact excluded identity without changing its p
     @memset(bytes, 'x');
     var task: Task = .{ .io = io };
     const earlier: View.Collapsed = .{ .position = 1, .ordinal = 0, .content = FakeHost.textValue() };
-    var baseline_row: RenderedRow = .{ .key = .{ .position = 9 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
+    var baseline_row: RenderedRow = .{ .key = .{ .position = 9 }, .offset = 0, .length = 0, .tight = false };
     var baseline: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &baseline_row };
     try baseline.feed("earlier stopped input\n");
     try baseline.collapsedSummary(earlier, View.Mark.summary ++ "┄ Earlier full message" ++ View.Mark.reset ++ "\n");
@@ -2871,7 +2773,7 @@ test "capped stop row reports the exact excluded identity without changing its p
     defer std.testing.allocator.free(expected);
     try std.testing.expectEqual(expected.len, try file.readPositionalAll(io, expected, 0));
     try file.setLength(io, 0);
-    var row: RenderedRow = .{ .key = .{ .position = 9 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
+    var row: RenderedRow = .{ .key = .{ .position = 9 }, .offset = 0, .length = 0, .tight = false };
     var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row, .watch_key = @splat('K') };
     try capture.feed("earlier stopped input\n");
     try capture.collapsedSummary(earlier, View.Mark.summary ++ "┄ Earlier full message" ++ View.Mark.reset ++ "\n");
@@ -3039,7 +2941,7 @@ test "session_reads summary byte overflow retains no partial mark, keeps only a 
     for ([_]View.Collapsed{ .{ .position = 37, .ordinal = 2, .content = FakeHost.textValue() }, .{ .position = 39, .ordinal = 3, .content = FakeHost.textValue(), .part = .output } }) |source| {
         try file.setLength(io, 0);
         @memset(bytes, 'x');
-        var row: RenderedRow = .{ .key = .{ .position = source.position }, .offset = 0, .length = 0, .tight = false, .provisional = false };
+        var row: RenderedRow = .{ .key = .{ .position = source.position }, .offset = 0, .length = 0, .tight = false };
         var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row };
         try capture.feed(bytes[0 .. feed_window.row_capacity - RowCapture.notice_capacity - 5]);
         var omitted = source;
@@ -3144,7 +3046,7 @@ test "SUI-56 selection extraction includes shown Messages and excludes undisplay
         var host: FakeHost = .{ .history = 0, .tail = tail[0..if (case == .stopped) 3 else 1], .end = if (case == .stopped) 3 else 1, .content_texts = &.{source} };
         var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = host.end } } };
         try host.read(&job);
-        try std.testing.expectEqual(@as(usize, if (case == .stopped) 2 else 1), job.result.row_count);
+        try std.testing.expectEqual(@as(usize, if (case == .stopped) 2 else if (case == .peer) 1 else 0), job.result.row_count);
         const document = try gpa.create(Viewport.Sized(feed_window.row_capacity, true));
         defer gpa.destroy(document);
         document.* = .{};
@@ -3189,7 +3091,7 @@ test "quote body extraction clears provenance at bounded capture notices and spl
         for (0..piece.len + 1) |remaining| {
             try file.setLength(io, 0);
             @memset(bytes, 'x');
-            var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
+            var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false };
             var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row };
             try capture.body(bytes[0 .. feed_window.row_capacity - RowCapture.notice_capacity - TerminalText.body_on.len - remaining]);
             for (piece) |byte| try capture.body(&.{byte});
@@ -3240,7 +3142,7 @@ test "session_reads native queued personal bands preserve peer presentation and 
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     for (job.result.rows[0..job.result.row_count]) |row| {
         try std.testing.expect(row.length != 0);
-        try std.testing.expect(!row.provisional and row.message_key == null);
+        try std.testing.expect(row.message_key == null);
     }
 }
 
@@ -3300,7 +3202,7 @@ test "session_reads queued summary ignores background Actions among person and p
         }, job.result.queued);
         try std.testing.expectEqual(@as(u64, 2), job.result.queued_line.?.admission);
         try std.testing.expectEqualStrings("update the docs", job.result.queued_line.?.line.slice());
-        try std.testing.expectEqual(@as(usize, 3), job.result.row_count);
+        try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
         try std.testing.expect(std.mem.indexOf(u8, host.shown, "Received message") != null);
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "Background Action"));
     }
@@ -3335,9 +3237,7 @@ test "session_reads advances through pages containing only hidden background Act
     try host.read(&job);
     try std.testing.expectEqual(@as(u64, 21), job.result.cursor.position);
     try std.testing.expect(job.result.at_end);
-    try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
-    try std.testing.expectEqual(@as(u64, 21), job.result.rows[0].key.position);
-    try std.testing.expect(job.result.rows[0].provisional);
+    try std.testing.expectEqual(@as(usize, 0), job.result.row_count);
 }
 
 test "an open tool row shows its input and its output as parts, each whole when short and opening in place when long" {
@@ -3594,7 +3494,7 @@ test "session_reads a row that can go to pieces keeps every summary: past its ma
         defer std.testing.allocator.destroy(cache);
         cache.* = .{};
         const drawn: Env.Drawn = .{ .key = .{ .position = 1 }, .fold = .closed, .colour = true, .width_method = .wcwidth, .tiles = false };
-        var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false, .provisional = false };
+        var row: RenderedRow = .{ .key = .{ .position = 1 }, .offset = 0, .length = 0, .tight = false };
         var capture: RowCapture = .{ .task = &task, .file = file, .start = 0, .row = &row, .pieces = .{ .room = .{ .file = pieces_file, .cache = cache }, .drawn = drawn } };
         try capture.feed("head\n");
         @memset(large, 'x');

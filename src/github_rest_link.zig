@@ -1,5 +1,7 @@
 const std = @import("std");
 
+pub const page_size = 100;
+
 const Relation = enum { next, last, prev, first };
 
 const Link = struct { target: []const u8, relation: Relation };

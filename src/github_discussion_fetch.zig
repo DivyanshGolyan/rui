@@ -28,6 +28,10 @@ pub const Poll = struct {
         return self.scopes[0..self.len];
     }
 
+    pub fn reflects(self: Poll, secret: []const u8) bool {
+        return secret.len != 0 and std.mem.indexOf(u8, self.ids.buffer.?[0..self.ids.used], secret) != null;
+    }
+
     fn add(self: *Poll, sample: compare.Sample) void {
         self.scopes[self.len] = sample;
         self.len += 1;

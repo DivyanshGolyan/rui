@@ -541,7 +541,12 @@ class FramesTest(unittest.TestCase):
     def test_creator_tree_nesting_is_indent_only_in_overview_and_sidebar(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
         frames = {
-            "tree-unicode": ("   ● Tree root\n     ● Attached worker", "   ● Tree root\n   │ ╰ Attached worker", "   ● Tree root\n   ●   Attached worker"),
+            "tree-unicode": (
+                "╭──── Chats  Archived ────╮\n│     Tree root ▾ 10      │\n"
+                "│       Attached worker  │\n╰──── Settings ──────────╯",
+                "│     Tree root ▾ 10      │\n│   │ ╰ Attached worker  │",
+                "│     Tree root ▾ 10      │\n│     ● Attached worker  │",
+            ),
             "tree-ascii": ("   * Tree root\n     * Attached worker", "   * Tree root\n   | ` Attached worker", "   * Tree root\n   *   Attached worker"),
             "sidebar-unicode": ("   ● Tree root\n     ● Attached worker", "   ● Tree root\n   │ ╰ Attached worker", "   ● Tree root\n   ●   Attached worker"),
             "sidebar-ascii": ("   * Tree root\n     * Attached worker", "   * Tree root\n   | ` Attached worker", "   * Tree root\n   *   Attached worker"),
@@ -554,6 +559,13 @@ class FramesTest(unittest.TestCase):
                 self.assertRegex(indented, pattern, name)
                 self.assertNotRegex(guided, pattern, name)
                 self.assertNotRegex(mark_left_behind, pattern, name)
+            if name == "tree-unicode":
+                failure = self.helper["frame_row_failure"]
+                self.assertIsNone(failure(wide, indented))
+                for connector in ("│", "╰"):
+                    with self.subTest(connector=connector):
+                        guided_root = indented.replace("     Tree root", f"   {connector} Tree root")
+                        self.assertIn("unexpected row matching", failure(wide, guided_root) or "")
 
     def test_edge_open_finishes_in_chat_only_on_the_new_version(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))

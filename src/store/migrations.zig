@@ -2352,6 +2352,14 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "ALTER TABLE session DROP COLUMN next_position",
+        },
+        .mysql = &.{
+            "ALTER TABLE session DROP COLUMN next_position",
+        },
+    },
+    .{
+        .sqlite = &.{
             "CREATE TABLE session_model_choice(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n model TEXT NOT NULL CHECK(length(CAST(model AS BLOB)) BETWEEN 1 AND 256),\n provider TEXT NOT NULL CHECK(length(CAST(provider AS BLOB)) BETWEEN 1 AND 16 AND provider GLOB '[a-z]*' AND (provider NOT GLOB '*[^a-z0-9_-]*' AND length(provider)=length(CAST(provider AS BLOB)))),\n PRIMARY KEY(session_ref,model)\n) STRICT, WITHOUT ROWID",
             "ALTER TABLE session_model_choice ADD COLUMN created_at INTEGER",
             "ALTER TABLE session_model_choice ADD COLUMN updated_at INTEGER",

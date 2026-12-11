@@ -4,11 +4,11 @@ Overview lists saved chats under **Chats**, with **Archived**, the **+** new-cha
 
 ## Sub-features
 
-The frame states and the journey below own each sub-feature.
+The frame states and the journey below own each sub-feature. The `disclosure` and `leaf-release` states cover Session clicks.
 
 ## How to get to it (user POV)
 
-Run `rui` in a project. Press Esc from a chat at its latest messages to return to Overview. Select a chat and press Enter, or click its row. Drag the gap beside the list to resize it in a wide chat. At narrow widths the list and chat take turns using the screen.
+Run `rui` in a project. Press Esc from a chat at its latest messages to return to Overview. Select a chat and press Enter, or click and release on its name. Click the arrow or count next to a parent Session to collapse or expand it. Alt-Left and Alt-Right collapse and expand the highlighted parent. Drag the gap beside the list to resize it in a wide chat. At narrow widths the list and chat take turns using the screen.
 
 ## Driving it with verify-rui
 
@@ -23,6 +23,8 @@ Run the ordered browsing fixture with `$V frames FULLSHA --only focus-seed-earli
 Frame states: `focus-seed-earlier`, `focus-browse-wide`, `focus-browse-narrow`
 
 Capture creator nesting with `$V frames FULLSHA --scenario .claude/skills/verify-rui/scripts/creator-tree.json --only tree-unicode,tree-ascii,hidden-question-unicode,hidden-question-ascii,held-arrival-unicode,release-unicode,held-arrival-ascii,sidebar-unicode,sidebar-ascii --sizes 140x40,46x30 --record`. Capture the `edge-below`, `edge-above` and `edge-open` states in Unicode and ASCII separately. Review the recorded frames as well as stills for the release flash.
+
+Run the mouse journey with `$V frames FULLSHA --scenario .claude/skills/verify-rui/scripts/creator-tree.json --only disclosure-unicode,disclosure-ascii,leaf-release-unicode,leaf-release-ascii --sizes 140x40 --record`. Run it again with `--sizes 46x30` to repeat the clicks at the narrow width. It locates the arrow and count on the committed frame, checks that a release over the name leaves the tree expanded, then collapses with the arrow and expands with the count. The final release on a name opens the Session.
 
 The scenario creates descendants through the real StartAgent provider and checks their public creator and lifecycle parent. Its `creator` label names an earlier cast Session; `attached` selects the lifecycle relationship and `birth` creates a child during the terminal run. The sender fixture stays separate.
 

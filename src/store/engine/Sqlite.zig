@@ -738,7 +738,7 @@ const Corpus = struct {
     }
 
     fn labelled(db: *c.sqlite3, words: []const search_cursor.Term, cursor: *CursorState, out: *api.Page) !void {
-        const stmt = try sqlite.prepare(db, "SELECT session_ref,label,next_position-1,archive_seq IS NOT NULL,created_seq FROM session WHERE label IS NOT NULL AND next_position>1 AND created_seq<?1 ORDER BY created_seq DESC");
+        const stmt = try sqlite.prepare(db, "SELECT s.session_ref,s.label,state.next_position-1,s.archive_seq IS NOT NULL,s.created_seq FROM session s JOIN session_state state ON state.session_ref=s.session_ref WHERE s.label IS NOT NULL AND state.next_position>1 AND s.created_seq<?1 ORDER BY s.created_seq DESC");
         defer _ = c.sqlite3_finalize(stmt);
         try sqlite.bindI64(stmt, 1, cursor.labels_before);
         const filter = &cursor.start;
