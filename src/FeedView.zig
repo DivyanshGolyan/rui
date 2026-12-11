@@ -630,7 +630,10 @@ fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: va
             self.tile_press = null;
             ctx.consumeEvent();
             if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return true;
-            if (handler.on_image) |open| try open(handler.userdata, ctx, pressed.opened);
+            const released = self.tileAt(at) orelse return true;
+            if (std.meta.eql(released, pressed.opened)) {
+                if (handler.on_image) |open| try open(handler.userdata, ctx, released);
+            }
             return true;
         },
         .press => self.tile_press = null,
@@ -3099,6 +3102,7 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     defer ctx.cmds.deinit(std.testing.allocator);
 
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .press);
+    _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
     try std.testing.expectEqual(@as(u8, 3), clicks.first);
@@ -3114,6 +3118,21 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
 
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+
+    const cell = Cell{ .row = 2, .col = 45 };
+    try retryMouse(&view, &ctx, cell, .press);
+    window.trim(1, 0);
+    images.shown[2].digest = @splat(42);
+    try window.append(&.{.{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&document), .images = images }});
+    _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
+    try retryMouse(&view, &ctx, cell, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+
+    try retryMouse(&view, &ctx, cell, .press);
+    window.trim(1, 0);
+    _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
+    try retryMouse(&view, &ctx, cell, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
 }
 
