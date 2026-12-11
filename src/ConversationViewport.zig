@@ -834,8 +834,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn cellIsTruncation(_: *const Self, cell: vaxis.Cell) bool {
-            const mark = @import("widgets/glyphs.zig").get(.unicode).ellipsis;
-            return cell.char.grapheme.len != 0 and cell.char.grapheme.ptr == mark.ptr;
+            return text_cut.isMark(cell.char.grapheme, .unicode);
         }
 
         fn printTruncated(self: *const Self, line: vaxis.Window, from: usize, end: usize, colour: bool, plain: vaxis.Style, colours: Colours) void {
