@@ -606,7 +606,7 @@ pub const Interning = struct {
 };
 
 fn listsName(list: []const u8, name: []const u8) bool {
-    var names = std.mem.splitScalar(u8, list, ',');
+    var names = std.mem.tokenizeAny(u8, list, ", ");
     while (names.next()) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
     return false;
 }

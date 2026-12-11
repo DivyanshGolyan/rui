@@ -164,7 +164,7 @@ fn checkParent(parent: Parent, tools: *const input.ToolsField, permission: *cons
 }
 
 fn listsName(list: []const u8, name: []const u8) bool {
-    var members = std.mem.splitScalar(u8, list, ',');
+    var members = std.mem.tokenizeAny(u8, list, ", ");
     while (members.next()) |member| if (std.mem.eql(u8, name, member)) return true;
     return false;
 }

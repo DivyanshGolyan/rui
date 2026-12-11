@@ -495,8 +495,6 @@ pub const ConfigurationReads = struct {
     inherits_parent: bool = false,
     inherited: parent_settings.Row = undefined,
     parent_lane: Bounded(session_id.bytes) = .{},
-    parent_tools: command_input.ToolsField = .{},
-    parent_loaded: command_input.ToolsField = .{},
     parent_found: store_access.Found = .missing,
     compaction_choice: struct { row: compaction_choice.Row = undefined, found: store_access.Found = .missing } = .{},
     compaction_choice_before: ?bool = null,
@@ -1033,8 +1031,8 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
     if (configure_shape.targetSessionRejection(target)) |rejection| return .{ .rejected = rejection };
     reads.lane = .{};
     if (creating and reads.inherits_parent and reads.parent_found.get() and configuration.tools.state == .omitted) {
-        try inheritedNames(reads.inherited.tools.slice(), &reads.parent_tools, null);
-        configuration.tools = &reads.parent_tools;
+        try inheritedNames(&reads.saved_tools, null);
+        configuration.tools = &reads.saved_tools;
     }
     if (!namesLaneTool(request.tools.host_tool_set, configuration.tools)) return validateLane(a, request, reads);
     const app_lane: ?[]const u8 = if (next.app_lane) |*ref| ref.slice() else null;
@@ -1075,8 +1073,8 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     parentApps(reads);
     if (creating and reads.inherits_parent) {
         if (configuration.loaded_tools.state == .omitted) {
-            if (try inheritedLoaded(reads.inherited.loaded_tools.slice(), configuration.tools, &reads.parent_loaded)) {
-                configuration.loaded_tools = &reads.parent_loaded;
+            if (try inheritedLoaded(&reads.saved_loaded, configuration.tools)) {
+                configuration.loaded_tools = &reads.saved_loaded;
             }
         }
     }
@@ -1096,31 +1094,52 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     return .{ .round = .model };
 }
 
-fn inheritedNames(raw: []const u8, out: *command_input.ToolsField, filter: ?*const command_input.ToolsField) !void {
-    out.* = .{ .state = .value };
-    if (raw.len == 0) return;
-    var names = std.mem.splitScalar(u8, raw, ',');
-    while (names.next()) |name| {
+fn inheritedNames(names: *command_input.ToolsField, filter: ?*const command_input.ToolsField) !void {
+    const length = names.names.len;
+    var source: usize = 0;
+    var dest: usize = 0;
+    var previous: ?[]const u8 = null;
+    names.state = .value;
+    names.count = 0;
+    while (source < length) {
+        const start = source;
+        while (source < length and names.names.bytes[source] != ',') : (source += 1) {}
+        const name = names.names.bytes[start..source];
+        source += @intFromBool(source < length);
         if (filter) |allowed| if (!containsName(allowed, name)) continue;
-        out.insert(name) catch return error.CorruptStore;
+        if (name.len == 0 or names.count == @import("../../tool_name.zig").max_tools) return error.CorruptStore;
+        if (previous) |prior| if (std.mem.order(u8, prior, name) != .lt) return error.CorruptStore;
+        if (dest != 0) {
+            names.names.bytes[dest] = ' ';
+            dest += 1;
+        }
+        std.mem.copyForwards(u8, names.names.bytes[dest..][0..name.len], name);
+        previous = names.names.bytes[dest..][0..name.len];
+        dest += name.len;
+        names.count += 1;
     }
+    names.names.len = dest;
 }
 
-fn inheritedLoaded(raw: []const u8, allowed: *const command_input.ToolsField, out: *command_input.ToolsField) !bool {
-    try inheritedNames(raw, out, allowed);
-    return loadedToolsRejection(allowed, out) == null;
+fn inheritedLoaded(names: *command_input.ToolsField, allowed: *const command_input.ToolsField) !bool {
+    try inheritedNames(names, allowed);
+    return loadedToolsRejection(allowed, names) == null;
 }
 
 test "parent loaded tools follow narrowing and retain reachable fallback" {
     var allowed: command_input.ToolsField = .{};
     var loaded: command_input.ToolsField = .{};
-    try inheritedNames("bash,find_tools,start_agent", &allowed, null);
-    try std.testing.expect(try inheritedLoaded("bash,find_tools", &allowed, &loaded));
+    try allowed.names.set("bash,find_tools,start_agent");
+    try inheritedNames(&allowed, null);
+    try loaded.names.set("bash,find_tools");
+    try std.testing.expect(try inheritedLoaded(&loaded, &allowed));
     try std.testing.expectEqualStrings("bash find_tools", loaded.names.slice());
     const narrowed = try command_input.ToolsField.of(&.{ "bash", "start_agent" });
-    try std.testing.expect(!try inheritedLoaded("bash,find_tools", &narrowed, &loaded));
+    try loaded.names.set("bash,find_tools");
+    try std.testing.expect(!try inheritedLoaded(&loaded, &narrowed));
     const only_bash = try command_input.ToolsField.of(&.{"bash"});
-    try std.testing.expect(try inheritedLoaded("bash,find_tools", &only_bash, &loaded));
+    try loaded.names.set("bash,find_tools");
+    try std.testing.expect(try inheritedLoaded(&loaded, &only_bash));
     try std.testing.expectEqualStrings("bash", loaded.names.slice());
 }
 
