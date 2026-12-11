@@ -502,6 +502,7 @@ fn cancelPointerSelection(raw: *anyopaque) void {
 fn hiddenFrame(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.app_content.retireFrame();
+    self.app_info.retireFrame();
     _ = self.cancelSelections(.interaction);
 }
 
@@ -1684,6 +1685,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1), .frame = frame });
         palette = self.app_palette.widget();
     }
+    self.app_info.retireFrame();
     self.app_info.present(self.infoProps(now_ms));
     const said = self.lender.line(self.lender.context, self.live.work.stoppable());
     const browsing = screen.view != .feed or !screen.anchor.following();
@@ -6507,6 +6509,31 @@ test "chat info opens from the chat line above the input at 140 and 46 columns a
         try std.testing.expectEqual(cursor, held.self.input.composition().cursor);
         try std.testing.expectEqual(Screen.ViewKind.feed, held.screen.view);
     }
+}
+
+test "Session retires the Chat Info panel frame when the root skips the Session" {
+    const Hold = struct {
+        fn held(_: *anyopaque, _: u16) bool {
+            return true;
+        }
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try captureInfo(held, "Chat");
+    try held.clickStatus();
+    const page = &held.self.app_info;
+    try held.frame();
+    try held.keys("\t");
+    const focused = page.panel.selectedIndex();
+    try std.testing.expect(focused != 0);
+    held.root.presentation_hold = .{ .context = held, .held = Hold.held };
+    try held.frame();
+    held.root.presentation_hold = null;
+    try held.keys("\t");
+    try std.testing.expectEqual(focused, page.panel.selectedIndex());
+    try held.frame();
+    try held.keys("\t");
+    try std.testing.expect(page.panel.selectedIndex() != focused);
 }
 
 test "chat footer background click and the status click share natural panel opening and Escape restores the feed" {

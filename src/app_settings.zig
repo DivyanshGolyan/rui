@@ -151,6 +151,12 @@ pub fn back(self: *Self) void {
     }
 }
 
+pub fn retireFrame(self: *Self) void {
+    self.panel.retireFrame();
+    self.reference_list.retireFrame();
+    if (self.connection_info) |*info| info.panel.retireFrame();
+}
+
 pub fn hasChoice(self: *const Self) bool {
     return self.panel.choosing() or self.model_choice.isActive();
 }
@@ -371,7 +377,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
             self.refreshStep(.{ .opened = self.clock() });
         }
         self.shown.update(.{ .opened = if (row == .keys) .keys else .connections });
-        self.reference_list.rewind();
+        self.reference_list = .{};
         ctx.consumeAndRedraw();
         return;
     }
@@ -912,13 +918,19 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    switch (self.shownPage()) {
+        .keys, .connections => {
+            self.panel.retireFrame();
+            return self.drawReference(ctx);
+        },
+        else => self.retireFrame(),
+    }
     if (self.connection_editor) |editor| {
         var surface = try editor.widget().draw(ctx);
         surface.widget = self.widget();
         return surface;
     }
     if (self.connection_info) |*info| return self.drawInfo(ctx, info);
-    if (self.shown.referenceOpen()) return self.drawReference(ctx);
     self.bind();
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.widget());
@@ -2008,6 +2020,66 @@ test "SUI-193 an open Connections reference asks its owner for a newer reading o
     fixture.snapshot = null;
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(page.fetched.facts == null);
+}
+
+test "Settings panel frame preserves focus through Keys and a clipped draw" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    var page: Self = .{};
+    try page.refresh();
+    for ([_]bool{ false, true }) |open_keys| {
+        _ = try pageText(&page, a, 46, 30);
+        page.select(.keys);
+        if (open_keys) {
+            try press(&page, &ctx, vaxis.Key.enter);
+            _ = try pageText(&page, a, 46, 30);
+            page.back();
+        } else {
+            _ = try page.widget().draw(.{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 46, .height = 0 }, .cell_size = .{} });
+        }
+        try press(&page, &ctx, vaxis.Key.tab);
+        try std.testing.expectEqual(@as(usize, @backingInt(Row.keys)), page.panel.selectedIndex());
+        _ = try pageText(&page, a, 46, 30);
+        try press(&page, &ctx, vaxis.Key.tab);
+        try std.testing.expectEqual(@as(usize, @backingInt(Row.connections)), page.panel.selectedIndex());
+    }
+}
+
+test "Connections panel frame accepts mouse input only for the visible list" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    var fixture: Fixture = .{};
+    var page: Self = .{ .backend = fixture.backend() };
+    page.select(.connections);
+    try press(&page, &ctx, vaxis.Key.enter);
+    var saved: host_settings.SavedConnections = .{ .len = 1 };
+    saved.entries[0] = .{ .name = connection.Name.parse("work").?, .label = try .from("Work"), .revision = @splat(1), .credential = .sign_in };
+    page.updateConnections(.{ .saved = saved });
+    const click: vxfw.Event = .{ .mouse = .{ .button = .left, .type = .press, .row = 0, .col = 2, .mods = .{} } };
+    for ([_]bool{ true, false }) |from_settings| {
+        _ = try pageText(&page, a, 46, 30);
+        if (from_settings) {
+            page.back();
+            _ = try pageText(&page, a, 46, 30);
+            page.select(.connections);
+            try press(&page, &ctx, vaxis.Key.enter);
+        } else {
+            try page.widget().handleEvent(&ctx, click);
+            try std.testing.expectEqual(Page.connection, page.shownPage());
+            _ = try pageText(&page, a, 46, 30);
+            page.back();
+        }
+        try page.widget().handleEvent(&ctx, click);
+        try std.testing.expectEqual(Page.connections, page.shownPage());
+        _ = try pageText(&page, a, 46, 30);
+        try page.widget().handleEvent(&ctx, click);
+        try std.testing.expectEqual(Page.connection, page.shownPage());
+        page.back();
+    }
 }
 
 test "a connection only the saved file lists opens its own dialog too, with Check idle when the Host cannot check it" {
