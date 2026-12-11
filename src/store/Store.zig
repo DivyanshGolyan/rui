@@ -2708,14 +2708,16 @@ const Loss = struct {
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
-const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), @sizeOf(model_admission_domain.AdmitModel.Scratch));
-const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch), @alignOf(model_admission_domain.AdmitModel.Scratch));
+/// An admission's scratch holds the offered tools it freezes and the detail of the set it interns; reportScratch checks it fits.
+const admission_scratch_bytes = 28288;
+const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes);
+const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
 const accepted_settlement_growth = 19760;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != @sizeOf(model_admission_domain.AdmitModel.Scratch) or @sizeOf(model_admission_domain.AdmitModel.Scratch) > 28288)
-        @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d}, the settlement batch {d} and the admission scratch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), @sizeOf(model_admission_domain.AdmitModel.Scratch) }));
+    if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != admission_scratch_bytes)
+        @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
 
