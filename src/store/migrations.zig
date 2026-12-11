@@ -2300,4 +2300,17 @@ pub const steps = [_]Step{
             "ALTER TABLE session DROP INDEX parent_ref",
         },
     },
+    .{
+        .sqlite = &.{
+            "DROP INDEX session_obligation_parent",
+            "DROP INDEX session_parent",
+            "CREATE INDEX session_obligation_parent ON session(parent_ref,obligation_since,session_ref)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session DROP INDEX session_obligation_parent",
+            "ALTER TABLE session DROP COLUMN session_obligation_parent_lead",
+            "CREATE INDEX session_obligation_parent ON session(parent_ref,obligation_since,session_ref)",
+            "ALTER TABLE session DROP INDEX session_parent",
+        },
+    },
 };

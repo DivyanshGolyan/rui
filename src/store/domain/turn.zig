@@ -179,7 +179,7 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
 }
 
 pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
-    return "(SELECT count(*) FROM session child @index(session_parent) WHERE child.parent_ref=" ++ parent ++ " AND NOT " ++ session_inbox.stopOwed("child.session_ref") ++ ")";
+    return "(SELECT count(*) FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND NOT " ++ session_inbox.stopOwed("child.session_ref") ++ ")";
 }
 
 const owe_child_stops = rsql.Write(.{
