@@ -16,7 +16,7 @@ const target = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.parent_operation_id,op.turn_id,a.attempt_ordinal,a.acceptance_position,a.background_position IS NOT NULL AS background," ++
         rules.render(action.directStop("a")) ++ " AS selected " ++
         "FROM action_operation a JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
-        "JOIN session s ON s.session_ref=a.session_ref WHERE a.action_id=?1",
+        "JOIN session s ON s.session_ref=a.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE a.action_id=?1",
     .Args = struct { action_id: u64 },
     .Row = struct {
         session: rsql.SessionHead,

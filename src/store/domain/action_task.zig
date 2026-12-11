@@ -28,7 +28,7 @@ const hand_facts = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",operation.turn_id,action.background_position IS NOT NULL AS background," ++
         rules.render(action.actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref " ++
+        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND " ++ attempted_sql ++ " AND action.resolution_code IS NULL " ++
         "AND action.task_handed_at IS NULL",
     .Args = struct { action_id: u64, parent_operation_id: u64 },

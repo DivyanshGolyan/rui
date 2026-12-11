@@ -32,7 +32,7 @@ pub const next = rsql.Read(.{
 const pending = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",f.source_ref,f.kind,f.source_id " ++
-        "FROM session_inbox f JOIN session s ON s.session_ref=f.target_ref WHERE f.inbox_id=?1 AND f.applied_at=0 AND f.position IS NULL",
+        "FROM session_inbox f JOIN session s ON s.session_ref=f.target_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE f.inbox_id=?1 AND f.applied_at=0 AND f.position IS NULL",
     .Args = struct { inbox_id: u64 },
     .Row = struct { session: rsql.SessionHead, source_ref: Bounded(session_id.bytes), kind: session_inbox.Kind, source_id: rsql.Positive },
     .cardinality = .optional,

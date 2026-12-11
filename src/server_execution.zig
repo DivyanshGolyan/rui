@@ -2241,13 +2241,7 @@ fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
     var made_progress = false;
     switch (slot.*) {
         .bash => |*active| {
-            const was_running = active.execution.lifecycle.view().phase == .running;
             const service = active.execution.service(bashScratch(run), &workspace.bash_window);
-            if (was_running and active.execution.lifecycle.view().phase != .running) {
-                run.shared.store.revokeActionSender(active.attempt.binding) catch |err| {
-                    _ = failBash(run, slot, "Bash sender retirement", err);
-                };
-            }
             made_progress = made_progress or service.made_progress;
             if (service.cleanup) |cutoff| {
                 @import("stderr.zig").diagnostic("rui: Bash cleanup unconfirmed action={d} original_pid={d} original_pgid={d} reason={t} phase={t} signal_failed={}\n", .{
