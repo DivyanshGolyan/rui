@@ -5799,6 +5799,55 @@ test "a parent or leaf opens on matching mouse release and only actionable keys 
     }
 }
 
+test "a parent title release after list refresh opens only the title pressed" {
+    const initial_parent = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Parent", .descendant_count = 1 });
+    const child = session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = initial_parent.reference });
+    const initial_other = session("c3d4e5", .{ .finished = ago(20) }, .{ .label = "Other" });
+    const Change = enum { same_title, pin_other, shorten_title };
+    for (std.enums.values(Change)) |change| {
+        var state = try opened(&.{ initial_parent, child, initial_other });
+        defer testRelease(&state);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        try expectOrder(&state, &.{ "Parent", "Child", "Other" });
+        _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = true } });
+
+        const line = lineOfReference(&state, initial_parent.reference).?;
+        const before = (try Lines.at(arena.allocator(), &state, line, 46, .{}, 0)).?;
+        const column = before.regions[0].start - 2;
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = before.target.? } }));
+
+        var changed = if (change == .pin_other) initial_other else initial_parent;
+        switch (change) {
+            .same_title => changed.label = "Parent renamed",
+            .pin_other => changed.pin_order = 1,
+            .shorten_title => changed.label = "Root",
+        }
+        _ = try refresh(&state, .changed, testToken(2), &.{changed});
+
+        const after = (try Lines.at(arena.allocator(), &state, line, 46, .{}, 0)).?;
+        var over = after.target.?;
+        for (after.regions) |region| {
+            if (column >= region.start and column < region.end) over = region.target;
+        }
+        const expected: Click = switch (change) {
+            .same_title => .{ .open = initial_parent.reference },
+            .pin_other => .{ .open = initial_other.reference },
+            .shorten_title => .{ .fold = .{ .reference = initial_parent.reference, .folded = true } },
+        };
+        try std.testing.expectEqual(expected, over);
+        const released = try step(&state, .{ .pointer = .{ .phase = .released, .over = over } });
+        if (change == .same_title) {
+            try expectEffects(&.{ .{ .open = initial_parent.reference }, .list_models }, released);
+        } else try expectEffects(&.{}, released);
+        try expectOrder(&state, switch (change) {
+            .same_title => &.{ "Parent renamed", "Child", "Other" },
+            .pin_other => &.{ "Other", "Parent", "Child" },
+            .shorten_title => &.{ "Root", "Child", "Other" },
+        });
+    }
+}
+
 test "a disclosure release applies the action shown on its matching parent and never opens a chat" {
     const parent = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "Parent", .descendant_count = 1 });
     const child = session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = parent.reference });

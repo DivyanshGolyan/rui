@@ -147,11 +147,10 @@
         "Deep worker 6"
       ],
       "expect_regex": [
-        "(?m)^ {5}. Attached worker"
+        "(?m)^│ {7}Attached worker"
       ],
-      "absent": [
-        "│",
-        "╰"
+      "absent_regex": [
+        "(?m)^│[^\\n]*[│╰][^\\n]*│$"
       ],
       "comparison": {
         "before": {
@@ -161,7 +160,7 @@
             "Detached lead"
           ],
           "expect_regex": [],
-          "absent": []
+          "absent_regex": []
         }
       },
       "note": "Real attached, detached and deep creator births; overview at both sizes"
@@ -303,11 +302,11 @@
           "repaint": false
         },
         {
-          "wait": "creator root ready"
+          "wait": "─ Tree root ─"
         }
       ],
       "expect": [
-        "creator root ready"
+        "─ Tree root ─"
       ],
       "final_full_overview": false,
       "note": "Exercise the drawn disclosure and open the parent on mouse release"
@@ -343,11 +342,11 @@
           "repaint": false
         },
         {
-          "wait": "creator witness ready"
+          "wait": "─ Attached worker ─"
         }
       ],
       "expect": [
-        "creator witness ready"
+        "─ Attached worker ─"
       ],
       "final_full_overview": false,
       "note": "Open a leaf on mouse release"
@@ -447,11 +446,11 @@
           "repaint": false
         },
         {
-          "wait": "creator root ready"
+          "wait": "- Tree root -"
         }
       ],
       "expect": [
-        "creator root ready"
+        "- Tree root -"
       ],
       "final_full_overview": false,
       "note": "Exercise the drawn disclosure and open the parent on mouse release"
@@ -487,11 +486,11 @@
           "repaint": false
         },
         {
-          "wait": "creator witness ready"
+          "wait": "- Attached worker -"
         }
       ],
       "expect": [
-        "creator witness ready"
+        "- Attached worker -"
       ],
       "final_full_overview": false,
       "note": "Open a leaf on mouse release"
