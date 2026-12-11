@@ -2709,7 +2709,7 @@ const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
 /// An admission's scratch holds the offered tools it freezes and the detail of the set it interns; reportScratch checks it fits.
-const admission_scratch_bytes = 28288;
+const admission_scratch_bytes = 28448;
 const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
