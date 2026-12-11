@@ -349,6 +349,17 @@ fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, mod
     }
 }
 
+fn explicitModelRefused(usage: *ConnectionUsage, name: connection.Name, model: []const u8) bool {
+    return usage.modelRefused(name, model);
+}
+
+fn refreshRefusedModel(run: *Run, routed: ?provider.TurnStateKey, outcome: ModelOutcome) void {
+    if (outcome != .refused) return;
+    const turn = routed orelse return;
+    _ = run.shared.model_lists.request(turn.provider);
+    run.shared.lifecycle.wakeDispatch();
+}
+
 test "MRF-11 a model outcome is recorded from the captured routed turn: a refusal at its epoch holds until the captured success clears it, and an unrouted attempt records nothing" {
     var usage: ConnectionUsage = .init(std.testing.io);
     const codex = provider_route.nameOf(.codex);
@@ -407,6 +418,25 @@ test "MRF-14 an outcome that is no evidence, or a decoded non-refusal, leaves a 
     try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
     noteModelOutcome(&usage, routed, model, .served);
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
+
+test "child route refusal guard follows served outcomes and credential epochs" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const name = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-terra");
+    usage.begin(name, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = name, .turn_id = 9, .epoch = 4 };
+    try std.testing.expect(!explicitModelRefused(&usage, name, model.slice()));
+    noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
+    try std.testing.expect(!explicitModelRefused(&usage, name, model.slice()));
+    noteModelOutcome(&usage, routed, model, .refused);
+    try std.testing.expect(explicitModelRefused(&usage, name, model.slice()));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!explicitModelRefused(&usage, name, model.slice()));
+    noteModelOutcome(&usage, routed, model, .refused);
+    usage.begin(name, 5);
+    try std.testing.expect(!explicitModelRefused(&usage, name, model.slice()));
 }
 
 const ProviderSlot = struct {
@@ -2543,12 +2573,61 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
             return .admitted;
         },
     }
+    var choice: ?store_module.Store.ModelConnectionChoice = null;
+    if (start.configuration.model.state == .value) {
+        const model = start.configuration.model.value.slice();
+        if (start.configuration.provider.state == .value) {
+            const name = connection.Name.parse(start.configuration.provider.value.slice()).?;
+            if (explicitModelRefused(run.shared.usage, name, model)) {
+                _ = run.shared.store.failCoreCall(input.binding, "Rui could not start the agent: this connection refused the model. Sign in again or successfully use this model on the same connection in another Session, then check list_models. Ask the user before switching connections. Nothing was started.", run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+                    error.StaleActionAttemptBinding => {},
+                    else => run.shared.lifecycle.fenceDispatch("core tool command", err),
+                };
+                return .admitted;
+            }
+            choice = .{ .model = model, .connection = start.configuration.provider.value.slice() };
+        } else {
+            const saved = run.shared.store.modelConnectionChoice(input.session.slice(), model) catch return .retry_later;
+            const facts = run.shared.store.readModelCatalog(arena) catch return .retry_later;
+            var buffer: [connection.max_served]ModelLists.Availability = undefined;
+            const candidates = run.shared.model_lists.observeModel(facts, run.shared.usage, model, &buffer);
+            const unknown = @import("child_model_choice.zig").needsInitialRefresh(saved, candidates);
+            if (unknown) {
+                for (candidates) |candidate| {
+                    if (saved) |name| if (!candidate.connection.eql(name)) continue;
+                    if (candidate.refresh == .unknown) _ = run.shared.model_lists.request(candidate.connection);
+                }
+                run.shared.lifecycle.wakeDispatch();
+            }
+            const decision = if (unknown) @import("child_model_choice.zig").Decision.pending else @import("child_model_choice.zig").decide(saved, candidates);
+            const reason: ?[]const u8 = switch (decision) {
+                .selected => |name| selected: {
+                    start.configuration.provider.state = .value;
+                    start.configuration.provider.value.set(name.slice()) catch return .retry_later;
+                    choice = .{ .model = model, .connection = start.configuration.provider.value.slice() };
+                    break :selected null;
+                },
+                .pending => "Model availability is refreshing. Call list_models with the model and no refresh until it finishes, then retry",
+                .ambiguous => "Multiple connections serve this model. Call list_models with the model and ask the user which connection to use",
+                .unavailable => "No connection has confirmed this model. Call list_models with the model and ask the user how to proceed",
+                .selected_unavailable => "The selected connection no longer confirms this model. Check list_models and ask the user before switching connections",
+            };
+            if (reason) |text| {
+                const result = std.fmt.allocPrint(arena, "Rui could not start the agent: {s}. Nothing was started.", .{text}) catch return .retry_later;
+                _ = run.shared.store.failCoreCall(input.binding, result, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+                    error.StaleActionAttemptBinding => {},
+                    else => run.shared.lifecycle.fenceDispatch("core tool command", err),
+                };
+                return .admitted;
+            }
+        }
+    }
     var inheritance = child_environment.Inheritance.init(run.shared.environments, input.session.slice(), run.shared.allocator, arena) catch return .retry_later;
     defer inheritance.deinit(run.shared.allocator);
     const committed = inheritance.messageCallback();
     const parent_skills = run.shared.store.readSkills(arena, input.session.slice()) catch return .retry_later;
     const prepared = session_skills.prepareCreation(arena, run.shared.allocator, run.shared.io, parent_skills.workspace.slice(), run.settings.bash_facts.home, .{ .bytes = start.task }) catch return .retry_later;
-    _ = run.shared.store.startAgentWithInitialSkills(input.binding, input.session.slice(), start.task, start.attached, &start.configuration, committed, prepared.initial, if (prepared.captured) |*value| value else null, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+    _ = run.shared.store.startAgentWithChoice(input.binding, input.session.slice(), start.task, start.attached, &start.configuration, committed, prepared.initial, if (prepared.captured) |*value| value else null, choice, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
         error.StaleActionAttemptBinding => return .admitted,
         else => {
             run.shared.lifecycle.fenceDispatch("core tool command", err);
@@ -3460,6 +3539,7 @@ fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rou
     const owner = active.owner;
     var completed = completeSuccessfulTransfer(run, workspace, active, http_status);
     noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
+    refreshRefusedModel(run, routed, completed.model);
     if (routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
     switch (completed.next) {
         .cleanup => finishCustodyNow(run, slot),
@@ -3483,6 +3563,7 @@ fn failTransfer(
     const owner = active.owner;
     const code = transferFailureCode(active.rejection, failure, code_buffer);
     noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
+    refreshRefusedModel(run, routed, modelOutcome(code));
     const routed_name = if (routed) |key| key.provider.slice() else null;
     const plan = execution.failurePlan(failure, .{
         .routed = routed_name,

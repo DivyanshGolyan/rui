@@ -1,5 +1,6 @@
 import json
 import pathlib
+import threading
 
 import model_fixture as fixture
 from host_process import wait_for
@@ -260,6 +261,65 @@ def attached_child(world, engine):
     print(f"tool profiles ({engine}): attached children keep narrowed tools and reject widening beyond their parent", flush=True)
 
 
+class RefusedChildReplies(dict):
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.parent_requests = 0
+        self.peer_requests = 0
+        self.model = None
+
+    def __bool__(self):
+        return True
+
+    def __getitem__(self, text):
+        if text == "refusal parent":
+            self.parent_requests += 1
+            if self.parent_requests == 1:
+                arguments = {"task": "refusal child", "attached": True, "spec": {"model": self.model, "connection": "codex"}}
+                return fixture.sse_tool_calls("refusal-start", [("start_agent", "start-child", json.dumps(arguments))])
+            return answer("parent-started")
+        if text == "refusal child":
+            failure = fixture.ResponseSpec(b'{"error":{"code":"model_not_found","message":"No such model."}}', {}, 404)
+            return failure, self.release
+        assert text.startswith(PEER_PREFIX), text
+        self.peer_requests += 1
+        if self.peer_requests == 1:
+            return fixture.sse_tool_calls("refusal-refresh", [("list_models", "refresh-model", json.dumps({"model": self.model, "refresh": True}))])
+        return answer("parent-received-refusal")
+
+
+def child_model_refusal(world, engine):
+    replies = RefusedChildReplies()
+    with world("child-model-refusal", replies, call_ceiling=2) as w:
+        parent = w.session("--tools", "start_agent,list_models", "--permission-mode", "ask")
+        replies.model = w.inspect(parent)["session"]["model"]
+        w.run("session", "send", "--session", parent, input="refusal parent")
+        try:
+            def started():
+                return [item for request in requests_for(w, parent) for item in request["input"]
+                        if item.get("type") == "function_call_output" and item.get("call_id") == "start-child"]
+            outputs = wait_for(started, "parent receives child ID", ready=bool)
+            children = [session for session in references(w) if w.inspect(session)["session"]["parent"] == parent]
+            child, = children
+            assert child in outputs[-1]["output"], outputs
+            replies.release.set()
+            def forwarded():
+                return [item for request in requests_for(w, parent) for item in request["input"]
+                        if item.get("role") == "user" and "Refresh model availability with list_models" in str(item)]
+            received = wait_for(forwarded, "parent receives child refusal guidance", ready=bool)
+            assert "Ask before changing the selected connection" in str(received), received
+            def refreshed():
+                return [item for request in requests_for(w, parent) for item in request["input"]
+                        if item.get("type") == "function_call_output" and item.get("call_id") == "refresh-model"]
+            result = wait_for(refreshed, "refreshed model lookup result", ready=bool)
+            assert "configured_connections" in result[-1]["output"], result
+            assert len(requests_for(w, child)) == 1, requests_for(w, child)
+        finally:
+            replies.release.set()
+    print(f"tool profiles ({engine}): child first model refusal follows returned ID to parent with recovery guidance", flush=True)
+
+
 def main():
     with profile_worlds() as worlds:
         for engine, world in worlds:
@@ -268,3 +328,4 @@ def main():
             restrictions(world, engine)
             discovery(world, engine)
             attached_child(world, engine)
+            child_model_refusal(world, engine)

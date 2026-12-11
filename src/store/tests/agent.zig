@@ -129,6 +129,55 @@ test "core_tools start_agent persists optional borrowed spec content" {
     }.run);
 }
 
+test "first child model refusal reaches the parent after start_agent returns" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var create = try completeConfiguration("refusal-parent", "", workspace, "model-a");
+            create.configuration.tools = try .of(&.{"start_agent"});
+            const parent = (try storage.configure(&create, .{})).accepted.session;
+            try submitTestMessage(&storage, &tmp, "refusal-message", "refusal-key", parent.slice(), "start a child");
+            const parent_model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, parent_model, "refusal-call", &.{.{
+                .item_id = "refusal-item",
+                .name = "start_agent",
+                .encoded_call_id = "refusal-call",
+                .decoded_call_id = "refusal-call",
+                .encoded_arguments = "{}",
+                .decoded_arguments = "{}",
+            }});
+            const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const core_tools = @import("../../core_tools.zig");
+            const start = try arena.allocator().create(core_tools.StartAgent);
+            try std.testing.expect(try core_tools.checkStartAgent(arena.allocator(), "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"model-a\"}}", start) == .accepted);
+            const Capture = struct {
+                child: protocol.Bounded(protocol.session_id_bytes) = .{},
+                fn call(context: *anyopaque, admission: Store.MessageAdmission) void {
+                    const self: *@This() = @ptrCast(@alignCast(context));
+                    self.child.set(admission.session) catch unreachable;
+                }
+            };
+            var capture: Capture = .{};
+            try std.testing.expect(try storage.startAgent(action.binding, parent.slice(), start.task, start.attached, &start.configuration, .{ .context = &capture, .call = Capture.call }, .{}) == .started);
+            try std.testing.expect(capture.child.len > 0);
+            const child_model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND session_ref=?2", .{ child_model.turn_id, capture.child.slice() }));
+            try storage.settleModelAttemptFailure(child_model, .{ .correlated = .{ .code = "provider_model_unavailable", .request_id = .{}, .report = .ofMessage("selected model unavailable") } }, .ordinary, .{});
+            try std.testing.expect(try storage.deliverChildEnding(child_model.turn_id, .{}));
+            const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1 ORDER BY admission_id DESC LIMIT 1", .{parent.slice()});
+            try expectContent(&storage, try testingContentReference(&storage, content_id), "[Rui: this agent's Turn ended without an answer: provider_refused.]\nselected model unavailable\nRefresh model availability with list_models. Ask before changing the selected connection.");
+        }
+    }.run);
+}
+
 test "core_tools start_agent spec refusals fail calls and name the refused setting" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

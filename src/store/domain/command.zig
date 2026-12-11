@@ -858,11 +858,14 @@ const settle_owed_ending = rsql.Write(.{
 
 const unavailable_answer_text = "[Rui: this agent's answer is unavailable.]";
 
-fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8) []const u8 {
-    return std.fmt.bufPrint(buffer, "[Rui: this agent's Turn ended without an answer: {s}.]{s}{s}", .{
+const model_refusal_guidance = "\nRefresh model availability with list_models. Ask before changing the selected connection.";
+
+fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8, model_unavailable: bool) []const u8 {
+    return std.fmt.bufPrint(buffer, "[Rui: this agent's Turn ended without an answer: {s}.]{s}{s}{s}", .{
         @tagName(ending),
         if (report != null) "\n" else "",
         report orelse "",
+        if (model_unavailable) model_refusal_guidance else "",
     }) catch unreachable;
 }
 
@@ -875,7 +878,7 @@ pub const DeliverChildEnding = struct {
 
     pub const Ending = struct {
         owed: owed_ending_facts.Result,
-        text_buffer: [96 + outcome_code.max_report_bytes]u8,
+        text_buffer: [96 + outcome_code.max_report_bytes + model_refusal_guidance.len]u8,
     };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
@@ -907,7 +910,7 @@ pub const DeliverChildEnding = struct {
                 t.outcome = try TurnOutcome.decode(found.outcome_code.slice(), if (found.outcome_content_id) |id| @intCast(id.get()) else null);
                 const report = try t.outcome.decodeReport(&.{ .code = found.outcome_report_code, .message = found.outcome_report_message, .code_cut = found.outcome_report_code_cut, .message_cut = found.outcome_report_message_cut });
                 var line: [outcome_code.max_report_bytes]u8 = undefined;
-                t.text = endingText(&t.input.ending.text_buffer, t.outcome.ending(found.stopped), if (report.isEmpty()) null else report.joined(&line));
+                t.text = endingText(&t.input.ending.text_buffer, t.outcome.ending(found.stopped), if (report.isEmpty()) null else report.joined(&line), std.mem.eql(u8, found.outcome_code.slice(), "provider_model_unavailable"));
                 readTarget(r, found.parent.slice(), &t.receiver);
                 t.answer = try t.outcome.answer(found.byte_length, found.digest);
                 if (t.answer == .unavailable) t.text = unavailable_answer_text;
