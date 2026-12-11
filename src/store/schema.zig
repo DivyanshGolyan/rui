@@ -230,6 +230,7 @@ pub const retryAllowanceOpen = catalog.retryAllowanceOpen;
 pub const retryExhausted = catalog.retryExhausted;
 pub const oneOf = catalog.oneOf;
 pub const accepted_resolutions = catalog.accepted_resolutions;
+pub const session_context_max_bytes = catalog.session_context_max_bytes;
 pub const resolutionIs = catalog.resolutionIs;
 pub const Octets = catalog.Octets;
 pub const Range = catalog.Range;
