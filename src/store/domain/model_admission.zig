@@ -100,8 +100,8 @@ fn openTurnTakesInputSql(comptime continues: []const u8) []const u8 {
         ")";
 }
 const open_turn_takes_input_sql = openTurnTakesInputSql(continues_sql);
-/// `continues` says whether the open Turn continues after its tool calls; a write to session_state
-/// passes its own row's column, since MySQL refuses a subquery on the table a write changes.
+/// MySQL: a write may not read the table it changes in a subquery (error 1093), so a write to
+/// session_state passes its own row's turn_continues as `continues`.
 fn runnableEligibilitySql(comptime continues: []const u8) []const u8 {
     return queued_input_sql ++ " AND (NOT EXISTS(" ++
         " SELECT 1 FROM turn active WHERE active.session_ref=m.session_ref AND active.outcome_at=0" ++
