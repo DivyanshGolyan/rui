@@ -2164,8 +2164,6 @@ const proposal_fields = [3][]const u8{ "name_content_id", "call_id_content_id", 
 pub const proposal_columns = "item.operation_id,op.turn_id,item.call_ordinal,action.action_id,item.rejection_code," ++
     "item.name_content_id,item.call_id_content_id,item.arguments_content_id," ++ certificationColumns("item", "op", "t", "action", .{ "field0", "field1", "field2" });
 
-/// The columns certifiedFields reads: proposal consistency, the call's field certificate and each field's content facts.
-/// The query joins `rejection` on the item's rejection content and each `fields` alias on that field's content.
 pub fn certificationColumns(comptime item: []const u8, comptime op: []const u8, comptime t: []const u8, comptime action: []const u8, comptime fields: [3][]const u8) []const u8 {
     const i = item ++ ".";
     return "CASE WHEN " ++ op ++ ".session_ref=" ++ i ++ "session_ref AND " ++ t ++ ".session_ref=" ++ i ++ "session_ref AND " ++
