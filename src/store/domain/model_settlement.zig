@@ -602,7 +602,8 @@ pub const RecoverExhausted = struct {
     }
 };
 
-const max_offered_detail_bytes = 2 + std.enums.values(tool_record.Owner).len * 16 + tool_name.max_offered_tools * (tool_name.max_bytes + 3);
+/// MySQL writes JSON with a space after each colon and comma.
+const max_offered_detail_bytes = 2 + std.enums.values(tool_record.Owner).len * 24 + tool_name.max_offered_tools * (tool_name.max_bytes + 4);
 
 /// The offered names as comma lists, each a slice of the detail they were read from.
 const OfferedNames = struct {
@@ -686,6 +687,7 @@ test "offered names come from a tool set's detail as the settle facts read them"
         .{ .detail = "{\"provider\":[\"bash\"],\"app\":[\"x\"]}", .app = "x" },
         .{ .detail = "{\"mcp\":[\"a\",\"b\"],\"imported\":[\"c\"]}", .mcp = "a,b", .imported = "c" },
         .{ .detail = "{\"imported\":[\"c\",\"d\"],\"rui\":[\"bash\"]}", .rui = "bash", .imported = "c,d" },
+        .{ .detail = "{\"app\": [], \"mcp\": [\"a\", \"b\"], \"rui\": [\"bash\"]}", .rui = "bash", .mcp = "a,b" },
     };
     for (cases) |case| {
         var buffer: [256]u8 = undefined;
