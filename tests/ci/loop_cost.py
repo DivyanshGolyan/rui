@@ -16,7 +16,8 @@ output (under the Bash excerpt limit, so all of it enters history), 8 calls per 
 The loop is the Host thread that used the most CPU; it is the thread every call passes
 through. MySQL server cost comes from performance_schema (statement CPU, read before and
 after the run, for this run's database only). Each MySQL statement is also matched to the target
-call's statement list: off_list_statements_per_call is the input every v3.1 PR must lower, and
+call's statement list (verb and first table in plain shape: no WITH, no subquery, no
+INSERT ... SELECT, at most one JOIN; schema setup is not counted): off_list_statements_per_call is the input every v3.1 PR must lower, and
 compare prints it beside its target of 0. --mysql-sql names a command that reads SQL
 on stdin and prints tab-separated rows, for example `docker exec -i db mysql -uroot -pPW -N`.
 
@@ -51,9 +52,6 @@ TARGET = {"connection_ms_per_call": 10.0, "statements_per_call": 24.0, "off_list
 GATED = ("loop_ms_per_call", "server_cpu_ms_per_call", "connection_ms_per_call")
 COUNTED = ("statements_per_call", "off_list_statements_per_call")
 STATEMENT_SLACK = 0.5
-# The target call's statements (mysql-redesign/call-design/call-by-call-1211.md): verb and first table.
-# A MySQL statement is on the list only in that plain shape: no WITH, no subquery, no INSERT ... SELECT,
-# at most one JOIN. Everything else is work the redesign deletes or reshapes.
 TARGET_STATEMENTS = (
     ("SELECT", "session_state"), ("SELECT", "session"), ("SELECT", "session_revision"),
     ("SELECT", "conversation_entry"), ("SELECT", "content_chunk"), ("SELECT", "model_call"),
@@ -146,7 +144,6 @@ def sse_events(response_id, with_tool, profile):
 
 
 def on_target_list(statement: str) -> bool | None:
-    """True for a target-call statement shape, False for any other loop statement, None for schema setup."""
     found = STATEMENT_VERB.match(statement)
     if not found:
         return False
