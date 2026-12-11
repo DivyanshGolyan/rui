@@ -13,6 +13,7 @@ const rules = @import("../rules/rule.zig");
 const session_state = @import("../../session_state.zig");
 const operation_effort = @import("operation_effort.zig");
 const replay_wire = @import("replay_wire.zig");
+const model_capability = @import("../../model_capability.zig");
 
 pub const batch = 8;
 
@@ -262,17 +263,39 @@ const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.sessio
 
 const effort_request = replay_wire.revisionSide("selected_revision");
 /// A Session's newest call keeps the effort columns the history SQL gives it.
+const effort_expected = struct {
+    const revision = operation_effort.choiceRevisionSql("selected_revision");
+    const previous = operation_effort.previousSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request);
+    const override = operation_effort.previousOverrideSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request);
+    const update = "(CASE WHEN selected_revision.codec='openai-responses/2' AND touched_oracle.reasoning_effort IS NOT NULL AND NOT @same(touched_oracle.reasoning_effort," ++
+        operation_effort.beforeSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request, "touched_oracle.history_floor", "touched_oracle.reasoning_effort") ++ ") THEN 1 ELSE 0 END)";
+};
+/// A Session's newest call keeps the effort columns the history SQL gives it.
 const effort_oracle = rsql.Read(.{
-    .sql = "SELECT touched_oracle.session_ref,touched_oracle.operation_id FROM model_call touched_oracle JOIN session_revision selected_revision " ++
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.operation_id,touched_oracle.effort_source_revision," ++ effort_expected.revision ++ " AS expected_revision," ++
+        "touched_oracle.previous_reasoning_effort," ++ effort_expected.previous ++ " AS expected_previous," ++
+        "touched_oracle.previous_effort_override," ++ effort_expected.override ++ " AS expected_override," ++
+        "touched_oracle.effort_update," ++ effort_expected.update ++ " AS expected_update " ++
+        "FROM model_call touched_oracle JOIN session_revision selected_revision " ++
         "ON selected_revision.session_ref=touched_oracle.session_ref AND selected_revision.revision=touched_oracle.settings_revision " ++
         "WHERE touched_oracle.session_ref" ++ in_batch ++ " AND touched_oracle.operation_id=(SELECT max(newest.operation_id) FROM model_call newest WHERE newest.session_ref=touched_oracle.session_ref) AND NOT (" ++
-        "touched_oracle.effort_source_revision=" ++ operation_effort.choiceRevisionSql("selected_revision") ++
-        " AND @same(touched_oracle.previous_reasoning_effort," ++ operation_effort.previousSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request) ++ ")" ++
-        " AND @same(touched_oracle.previous_effort_override," ++ operation_effort.previousOverrideSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request) ++ ")" ++
-        " AND touched_oracle.effort_update=(CASE WHEN selected_revision.codec='openai-responses/2' AND touched_oracle.reasoning_effort IS NOT NULL AND NOT @same(touched_oracle.reasoning_effort," ++
-        operation_effort.beforeSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request, "touched_oracle.history_floor", "touched_oracle.reasoning_effort") ++ ") THEN 1 ELSE 0 END))",
+        "touched_oracle.effort_source_revision=" ++ effort_expected.revision ++
+        " AND @same(touched_oracle.previous_reasoning_effort," ++ effort_expected.previous ++ ")" ++
+        " AND @same(touched_oracle.previous_effort_override," ++ effort_expected.override ++ ")" ++
+        " AND touched_oracle.effort_update=" ++ effort_expected.update ++ ")",
     .Args = Named,
-    .Row = struct { session_ref: Ref, operation_id: u64 },
+    .Row = struct {
+        session_ref: Ref,
+        operation_id: u64,
+        effort_source_revision: u64,
+        expected_revision: ?u64,
+        previous_reasoning_effort: ?model_capability.ReasoningEffort,
+        expected_previous: ?model_capability.ReasoningEffort,
+        previous_effort_override: ?model_capability.ReasoningEffort,
+        expected_override: ?model_capability.ReasoningEffort,
+        effort_update: bool,
+        expected_update: bool,
+    },
     .cardinality = .each,
 });
 
@@ -289,7 +312,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     stored: [batch]?session_state.State = @splat(null),
     encoded: [batch]bool = @splat(false),
     broken: ?state_invariants.Row = null,
-    effort_broken: ?u64 = null,
+    effort_broken: ?effort_oracle.Row = null,
 
     pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
@@ -326,7 +349,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
                 }
             },
             state_invariants.Row => oracle.broken = row.*,
-            effort_oracle.Row => oracle.effort_broken = row.operation_id,
+            effort_oracle.Row => oracle.effort_broken = row.*,
             else => @compileError("the head oracle reads no " ++ @typeName(@TypeOf(row.*))),
         }
         return true;
@@ -337,8 +360,8 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
             std.debug.print("session {s}: {any}\n", .{ broken.session_ref.slice(), broken });
             @panic("a Session's session_state row breaks an invariant over its rows");
         }
-        if (oracle.effort_broken) |operation| {
-            std.debug.print("model call {d}\n", .{operation});
+        if (oracle.effort_broken) |broken| {
+            std.debug.print("model call: {any}\n", .{broken});
             @panic("a model call's effort columns differ from what its history gives");
         }
         for (oracle.ids, 0..) |*id, at| {
