@@ -310,7 +310,7 @@ test "a request reads its settings in one round and its history and tools in one
                 for (expected) |entry| try std.testing.expectEqualStrings(entry, try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
                 try std.testing.expect((try cursor.next(&view)) == null);
                 var tool: historical_domain.HistoricalTool = .{};
-                var declaration = view.currentDeclaration();
+                var declaration = if (ahead == .declared) view.currentDeclaration().? else undefined;
                 var tools: usize = 0;
                 while (if (ahead == .declared) try view.nextDeclaredTool(&declaration, &tool) else try view.nextTool(&tool)) : (tools += 1) {
                     out = std.Io.Writer.fixed(&rendered);
@@ -519,7 +519,7 @@ test "a tool walk longer than a page reads the rest from its next member, in ord
                 _ = (try view.nextEntry(0)).?;
                 const rounds = ViewRounds.start(&storage);
                 var tool: historical_domain.HistoricalTool = .{};
-                var declaration = view.currentDeclaration();
+                var declaration = if (ahead == .declared) view.currentDeclaration().? else undefined;
                 var text: [64]u8 = undefined;
                 for (0..count) |index| {
                     try std.testing.expect(if (ahead == .declared) try view.nextDeclaredTool(&declaration, &tool) else try view.nextTool(&tool));
@@ -533,7 +533,7 @@ test "a tool walk longer than a page reads the rest from its next member, in ord
                 try std.testing.expectEqual(@as(u16, 2), rounds.taken().rounds);
                 try std.testing.expectEqual(@as(u16, 0), rounds.taken().content_rounds);
                 if (ahead == .declared) {
-                    var again = view.currentDeclaration();
+                    var again = view.currentDeclaration().?;
                     try std.testing.expect(try view.nextDeclaredTool(&again, &tool));
                     try std.testing.expectEqualStrings(names[0], tool.name.slice());
                     try std.testing.expectEqual(@as(u16, 3), rounds.taken().rounds);

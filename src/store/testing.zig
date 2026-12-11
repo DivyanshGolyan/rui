@@ -182,7 +182,7 @@ pub const TestingPage = struct {
         self.page.expectTools(ahead);
     }
 
-    pub fn currentDeclaration(self: *const TestingPage) historical_domain.Declaration {
+    pub fn currentDeclaration(self: *const TestingPage) ?historical_domain.Declaration {
         return self.page.currentDeclaration();
     }
 

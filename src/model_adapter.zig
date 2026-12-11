@@ -1272,7 +1272,7 @@ pub const Preparation = struct {
 
     fn currentOperationItem(self: *Preparation) !Next {
         self.state.stage = .compaction_trigger;
-        if (codecs.declaresTools(self.settings.codec)) self.declare(self.page.currentDeclaration(), .compaction_trigger);
+        if (codecs.declaresTools(self.settings.codec)) if (self.page.currentDeclaration()) |declaration| self.declare(declaration, .compaction_trigger);
         return self.loadItemHeader(if (self.settings.effort_update)
             .{ .effort_update = effortOf(self.settings.reasoning_effort) orelse return error.SessionDamaged }
         else
@@ -1453,7 +1453,7 @@ pub const Preparation = struct {
             .tool_group_cursor = self.page.toolGroupCursor(),
             .view = view: {
                 const keys = self.page.resumeKeys();
-                break :view .{ .floor = keys.floor, .first_message = keys.first_message, .base = keys.base, .tool_set = self.page.currentDeclaration().tool_set_id, .frontier = (try self.page.coverage()).frontier };
+                break :view .{ .floor = keys.floor, .first_message = keys.first_message, .base = keys.base, .tool_set = self.page.tool_set_id, .frontier = (try self.page.coverage()).frontier };
             },
             .carry = self.carry,
             .length = self.writer.offset - span.start,

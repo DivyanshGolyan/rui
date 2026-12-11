@@ -1300,7 +1300,7 @@ test "an admission's commit reads the first history round from where its caller 
                     .validated = .{ .from = (try last.coverage()).frontier, .before = last.admissionPosition() },
                     .group_cursor = last.toolGroupCursor(),
                     .keys = last.resumeKeys(),
-                    .tool_set = last.currentDeclaration().tool_set_id,
+                    .tool_set = last.page.tool_set_id,
                     .tools = .all,
                 };
                 last.close();

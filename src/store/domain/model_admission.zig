@@ -1664,14 +1664,13 @@ pub const AdmitModel = struct {
                 .import_ordinal = null,
             },
         });
-        const position = opened.position;
         if (t.input.faults.attempt_before_commit) return error.InjectedAttemptCommitFailure;
         t.binding = opened.binding;
         if (t.input.start) |starting| if (starting.start.open(t.binding)) {
             t.opened = true;
             const request = &t.input.scratch.request;
             request.* = .init(starting.start.view, starting.start.settings, starting.selector);
-            request.readAhead(starting.start, &admitting.session.ref, position);
+            request.readAhead(starting.start, &admitting.session.ref);
         };
         return .commit;
     }
