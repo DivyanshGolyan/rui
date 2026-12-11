@@ -228,10 +228,10 @@ fn accept(self: *Self, comptime Action: type, outcome: keymap.Outcome(Action), a
     if (outcome != .submit) return .{ .editor = outcome };
     const bytes = self.composition().bytes;
     if (self.draftEmpty()) return .{ .editor = outcome };
-    if (self.images().len == 0) switch (slash_commands.draftOf(bytes)) {
+    switch (slash_commands.draftOf(bytes)) {
         .command => return if (admits.command) .command else .busy,
         .message, .word => {},
-    };
+    }
     if (!admits.message or self.drafts.lent()) return .busy;
     return .{ .message = self.seal(false, bytes.len) };
 }
@@ -262,8 +262,13 @@ fn seal(self: *Self, literal: bool, length: usize) Ticket {
 }
 
 pub fn clear(self: *Self) void {
+    self.attachments[self.drafts.bank()].deinit();
+    self.clearText();
+}
+
+pub fn clearText(self: *Self) void {
     self.editors[self.drafts.bank()] = self.empty(self.drafts.bank());
-    self.dropImages();
+    self.changed();
 }
 
 pub fn discardDraft(self: *Self) void {
@@ -282,11 +287,6 @@ pub fn dropImage(self: *Self, index: usize) void {
     const held = &self.attachments[self.drafts.bank()];
     if (index >= held.items.items.len) return;
     _ = held.items.orderedRemove(index);
-    self.changed();
-}
-
-fn dropImages(self: *Self) void {
-    self.attachments[self.drafts.bank()].deinit();
     self.changed();
 }
 

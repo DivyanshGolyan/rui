@@ -2625,6 +2625,65 @@
       ]
     },
     {
+      "name": "draft-image-skill-menu",
+      "note": "A pasted image and the filtered workspace skill menu share the new-chat composer",
+      "open": "overview",
+      "clipboard_image": true,
+      "cast": [
+        {"label": "Earlier skill chat", "workspace": "code/rui", "mode": "bypass", "messages": ["Ready."], "skills": ["review-project"]}
+      ],
+      "steps": [
+        {"wait": "New chat"},
+        {"keys": ["C-v"]},
+        {"wait": "✕"},
+        {"text": "/review-proj"},
+        {"wait": "Verify the project"}
+      ],
+      "expect": ["✕", "/review-project", "Verify the project"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "draft-image-skill-completed",
+      "note": "Completing a skill leaves the image tile and fills the draft without sending it",
+      "open": "overview",
+      "clipboard_image": true,
+      "cast": [
+        {"label": "Earlier completion chat", "workspace": "code/rui", "mode": "bypass", "messages": ["Ready."], "skills": ["review-project"]}
+      ],
+      "steps": [
+        {"wait": "New chat"},
+        {"keys": ["C-v"]},
+        {"wait": "✕"},
+        {"text": "/review-proj"},
+        {"wait": "Verify the project"},
+        {"keys": ["Enter"]},
+        {"gone": "Verify the project"}
+      ],
+      "expect": ["New chat", "✕", "/review-project"],
+      "absent": ["Verify the project"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "chat-draft-image-after-command",
+      "note": "Running a built-in command leaves the pasted image tile in the chat composer",
+      "open": "Copy with attachment",
+      "clipboard_image": true,
+      "cast": [
+        {"label": "Copy with attachment", "workspace": "code/rui", "mode": "bypass", "messages": ["Ready."]}
+      ],
+      "steps": [
+        {"wait": "Ready."},
+        {"keys": ["C-v"]},
+        {"wait": "✕"},
+        {"text": "/copy code"},
+        {"keys": ["Enter"]},
+        {"wait": "No code block"}
+      ],
+      "expect": ["✕", "No code block"],
+      "absent": ["/copy code"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
       "name": "draft-chat-choice-escape",
       "note": "B05: Esc consumes the open choice command without leaving the conversation",
       "open": "Draft lifecycle",
