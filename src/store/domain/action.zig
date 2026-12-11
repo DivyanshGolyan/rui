@@ -635,12 +635,17 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
     };
 }
 
-pub const attempt_action = rsql.Write(.{
+const attempt_action = rsql.Write(.{
     .sql = "UPDATE action_operation SET " ++ action_attempted_sql ++ ",attempt_at=@now,attempt_timeout_ms=?2,sender_handle=?3 " ++
         "WHERE action_id=?1 AND session_ref=@session(?4) AND authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0",
     .Args = struct { action_id: u64, timeout_ms: u64, sender_handle: []const u8, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
+
+pub fn queueAttempt(r: anytype, args: attempt_action.Args) !void {
+    r.write(attempt_action, args);
+    (try r.positions(args.session)).event(.action_attempted);
+}
 
 pub const ActionAttemptBinding = attempt.ActionAttemptBinding;
 
@@ -782,7 +787,7 @@ pub const AdmitNextBash = struct {
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(t.input.io, &random);
         t.sender_handle = std.fmt.bytesToHex(random, .lower);
-        r.write(attempt_action, .{
+        try queueAttempt(r, .{
             .action_id = found.action_id.get(),
             .timeout_ms = t.timeoutMs(),
             .sender_handle = &t.sender_handle,
@@ -920,7 +925,7 @@ pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.
         .outcome_completion = if (outcome) |value| @backingInt(value.completion) else null,
     });
     if (!background) a.write(tool_fulfillment.group_entry, .{ .session = session, .operation = binding.parent_operation_id, .position = position });
-    (try a.positions(session)).event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background } });
+    (try a.positions(session)).event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background, .attempted = false } });
     try turn_domain.queueContinuation(a, binding.turn_id, session);
 }
 
@@ -1106,7 +1111,7 @@ pub const SettleAttempt = struct {
                     .session = found.session,
                 });
                 if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = found.session, .operation = binding.parent_operation_id, .position = position });
-                positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background } });
+                positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background, .attempted = true } });
                 try t.final_input.admit(r, &found.session, binding.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                 try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
                 try turn_domain.queueContinuation(r, binding.turn_id, found.session);
@@ -1210,7 +1215,7 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
     const position = try positions.take(1);
     r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = position, .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
     if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = found.session, .operation = found.parent_operation_id.get(), .position = position });
-    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
+    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = true } });
     try final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
     try turn_domain.queueStopCompletion(r, completion, turn_id);
     try turn_domain.queueContinuation(r, turn_id, found.session);
@@ -1277,6 +1282,7 @@ pub const RecoverUncertain = struct {
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(r, action_id, found.session, found.restarts_left);
                 if (t.cut == .offer_again) {
                     r.write(offer_again, .{ .action_id = action_id, .session = found.session });
+                    (try r.positions(found.session)).event(.action_offered_again);
                     return .commit;
                 }
                 t.content = if (found.direct_stop) .ofBytes(stopped_text, false) else if (t.cut == .restart_limit) comptime blk: {
@@ -1418,7 +1424,7 @@ pub const AdmitSelected = struct {
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(t.input.io, &random);
         t.sender = std.fmt.bytesToHex(random, .lower);
-        r.write(attempt_action, .{ .action_id = t.input.selected.action_id, .sender_handle = &t.sender, .session = found.session, .timeout_ms = if (found.timeout_override_ms) |value| value.get() else t.input.timeout_ms });
+        try queueAttempt(r, .{ .action_id = t.input.selected.action_id, .sender_handle = &t.sender, .session = found.session, .timeout_ms = if (found.timeout_override_ms) |value| value.get() else t.input.timeout_ms });
         if (r.faults().attempt_before_commit) return error.InjectedAttemptCommitFailure;
         return .commit;
     }

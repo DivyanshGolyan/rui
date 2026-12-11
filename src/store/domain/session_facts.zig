@@ -55,7 +55,7 @@ pub const session_facts = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
-        "opened AS (SELECT session_ref,count(*) AS actions FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
+        "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN attempt_ordinal=0 THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last," ++
         "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
         "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
@@ -66,7 +66,7 @@ pub const session_facts = rsql.Read(.{
         "(SELECT count(*) FROM model_output_item tool_call WHERE tool_call.operation_id=active.operation_id AND tool_call.session_ref=active.session_ref AND tool_call.call_ordinal IS NOT NULL) AS calls," ++
         "(SELECT coalesce(sum(CASE WHEN item.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unanswered," ++
         "(SELECT coalesce(sum(CASE WHEN item.call_ordinal IS NULL OR (item.rejection_code IS NULL AND action.action_id IS NULL) THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unbound," ++
-        "coalesce(opened.actions,0) AS open_actions " ++
+        "coalesce(opened.actions,0) AS open_actions,coalesce(opened.unattempted,0) AS unattempted " ++
         "FROM session s " ++
         "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
         "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
@@ -167,6 +167,7 @@ pub const SessionRow = struct {
     unanswered: u64,
     unbound: u64,
     open_actions: u64,
+    unattempted: u64,
 };
 
 pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
@@ -196,8 +197,8 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
 
 pub fn headOf(row: *const SessionRow) session_state.State {
     const queue: ?session_state.Queue = if (row.queued) |first| .{ .first = first.get(), .last = row.queued_last.?.get() } else null;
-    const turn = sessionOf(row).turn orelse return .{ .open_actions = row.open_actions, .queue = queue };
-    return .{ .open_actions = row.open_actions, .queue = queue, .turn = .{
+    const turn = sessionOf(row).turn orelse return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue };
+    return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue, .turn = .{
         .id = row.turn_id.?.get(),
         .first_admission = row.first_admission_id.?.get(),
         .input_cutoff = row.input_cutoff.?.get(),

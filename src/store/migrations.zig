@@ -2373,4 +2373,12 @@ pub const steps = [_]Step{
             "CREATE INDEX session_model_choice_updated_at ON session_model_choice(updated_at)",
         },
     },
+    .{
+        .sqlite = &.{
+            "UPDATE session_state SET detail='{\"v\":2}' WHERE detail='{\"v\":1}'",
+        },
+        .mysql = &.{
+            "UPDATE session_state SET detail='{\"v\":2}' WHERE detail='{\"v\":1}'",
+        },
+    },
 };
