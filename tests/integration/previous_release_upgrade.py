@@ -568,12 +568,6 @@ def main():
             for field, value in configuration.items():
                 assert after[dialect.binding_name if field == "binding" else field] == value, (field, value, after)
             assert len(endpoint.requests) == 1, "upgrade replayed completed work"
-            if supported:
-                with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as database:
-                    columns = {row[1] for row in database.execute("PRAGMA table_info(session_model_choice)")}
-                    indexes = {row[1] for row in database.execute("PRAGMA index_list(session_model_choice)")}
-                    assert {"session_ref", "model", "provider", "created_at", "updated_at"} <= columns, columns
-                    assert {"session_model_choice_created_at", "session_model_choice_updated_at"} <= indexes, indexes
             if args.running_host:
                 dialect.message(root, store, "fresh-upgrade-message", session, "Check the retained endpoint.")
                 observed, answer, _ = dialect.wait_for_result_release(
@@ -605,6 +599,12 @@ def main():
             dispose_all(lambda: shutil.rmtree(directory))
         raise
     else:
+        if supported:
+            with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as database:
+                columns = {row[1] for row in database.execute("PRAGMA table_info(session_model_choice)")}
+                indexes = {row[1] for row in database.execute("PRAGMA index_list(session_model_choice)")}
+                assert {"session_ref", "model", "provider", "created_at", "updated_at"} <= columns, columns
+                assert {"session_model_choice_created_at", "session_model_choice_updated_at"} <= indexes, indexes
         shutil.rmtree(directory)
         print(("Running-release plain start passed: candidate host start survived its old Host's process group; candidate Host version/new instance; "
                if args.running_host and args.plain_start else
