@@ -207,17 +207,17 @@ def cover(needs, chosen, reach):
 def fetch(repository, out, member="fixture-reach.json"):
     found = json.loads(subprocess.run(
         ["gh", "api", f"repos/{repository}/actions/workflows/fixture-reach.yml/runs?branch=main&status=success&per_page=1"],
-        capture_output=True, text=True, check=True).stdout)["workflow_runs"]
+        capture_output=True, text=True, check=True, timeout=60).stdout)["workflow_runs"]
     if not found:
         return False
     artifacts = json.loads(subprocess.run(
         ["gh", "api", f"repos/{repository}/actions/runs/{found[0]['id']}/artifacts"],
-        capture_output=True, text=True, check=True).stdout)["artifacts"]
+        capture_output=True, text=True, check=True, timeout=60).stdout)["artifacts"]
     named = [artifact for artifact in artifacts if artifact["name"] == "fixture-reach" and not artifact["expired"]]
     if not named:
         return False
     archive = subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{named[0]['id']}/zip"],
-                             capture_output=True, check=True).stdout
+                             capture_output=True, check=True, timeout=120).stdout
     with zipfile.ZipFile(io.BytesIO(archive)) as unpacked:
         if member not in unpacked.namelist():
             return False
@@ -239,7 +239,7 @@ def load(path=None, repository="DivyanshGolyan/rui", member="fixture-reach.json"
             CACHE.mkdir(parents=True, exist_ok=True)
             if not fetch(repository, cached, member):
                 return UNKNOWN
-        except (OSError, subprocess.CalledProcessError, KeyError, ValueError, zipfile.BadZipFile):
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyError, ValueError, zipfile.BadZipFile):
             return UNKNOWN
     return json.loads(cached.read_text())
 
