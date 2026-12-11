@@ -2300,4 +2300,12 @@ pub const steps = [_]Step{
             "ALTER TABLE session DROP INDEX parent_ref",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session DROP COLUMN next_position",
+        },
+        .mysql = &.{
+            "ALTER TABLE session DROP COLUMN next_position",
+        },
+    },
 };

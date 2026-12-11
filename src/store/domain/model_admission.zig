@@ -676,7 +676,7 @@ const SelectedRow = struct {
 
 fn selectedContextSql(comptime with: []const u8, comptime from: []const u8) []const u8 {
     return "WITH " ++ with ++
-        contextCtesSql("SELECT s.session_ref,s.next_position AS boundary,s.provider,s.model,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec FROM session s " ++ from) ++
+        contextCtesSql("SELECT s.session_ref,(SELECT state.next_position FROM session_state state WHERE state.session_ref=s.session_ref) AS boundary,s.provider,s.model,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec FROM session s " ++ from) ++
         " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++ context_columns_sql ++
         " FROM context_session context CROSS JOIN measured JOIN session s ON s.session_ref=context.session_ref" ++ factsJoinsSql("context.session_ref");
 }
@@ -1003,7 +1003,7 @@ pub const Pressure = turn_policy.Pressure;
 
 const within_pressure = rsql.Write(.{
     .loop_debt = true,
-    .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
+    .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND " ++
         uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, null, "?5") ++ "<?5",
     .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, cutoff: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
@@ -1013,7 +1013,7 @@ const parts_corrected_history_sql = "(" ++ historyBytesSql("@session(?1)", "?2",
 
 const within_compound_pressure = rsql.Write(.{
     .loop_debt = true,
-    .sql = "UPDATE session SET next_position=next_position WHERE session_ref=@session(?1) AND " ++
+    .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND " ++
         uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", parts_corrected_history_sql, null, null) ++ "<?5",
     .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },

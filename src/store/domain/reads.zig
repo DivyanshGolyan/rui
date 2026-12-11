@@ -950,7 +950,7 @@ const HostedRead = struct {
 };
 
 const page_session = rsql.Read(.{
-    .sql = "SELECT model,permission_mode,revision,next_position,compaction_trigger,output_reservation,reasoning_effort,created_at,provider,workspace,creator_ref " ++
+    .sql = "SELECT model,permission_mode,revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,compaction_trigger,output_reservation,reasoning_effort,created_at,provider,workspace,creator_ref " ++
         "FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -969,7 +969,7 @@ const page_session = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub noinline fn activityPage(a: *ReadAccess, request: *const activity_read.ActivityPage, page: *activity_facts.Page) !void {
+pub noinline fn activityPage(a: *EdgeReadAccess, request: *const activity_read.ActivityPage, page: *activity_facts.Page) !void {
     page.* = .{ .end = 0, .direction = request.direction, .work = .{ .workspace = .{ .len = 0 } } };
     const session_ref = request.session.slice();
     var session: page_session.Row = undefined;
@@ -1046,7 +1046,7 @@ const SearchScratch = struct {
     report_line: [outcome_code.max_report_bytes]u8 = undefined,
 };
 
-pub fn searchActivity(a: *ReadAccess, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
+pub fn searchActivity(a: *EdgeReadAccess, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
     out.count = 0;
     out.next = null;
     const mapped = try pages.Mapped(SearchScratch).map();

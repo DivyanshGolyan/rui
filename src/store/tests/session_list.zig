@@ -561,7 +561,7 @@ test "a list row carries its Session's Label, times, first Message, work and pee
                 try std.testing.expectEqualStrings("working", listed.get(&.{ "work", "state", "kind" }).string);
                 try std.testing.expect(listed.get(&.{ "work", "turn" }) != .null and listed.get(&.{ "work", "operation" }) != .null);
                 try std.testing.expectEqual(@as(u64, 2000), try listed.number(&.{ "peers", "from_person_at" }));
-                try std.testing.expectEqual(try listed.number(&.{"end"}), try store_testing.queryU64(&storage, "SELECT next_position-1 FROM session", .{}));
+                try std.testing.expectEqual(try listed.number(&.{"end"}), try store_testing.queryU64(&storage, "SELECT next_position-1 FROM session_state", .{}));
             }
             const current = try testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
             defer std.testing.allocator.free(current);
@@ -912,9 +912,9 @@ test "creating a Session takes the same work however many Sessions exist, in rou
             _ = try configureTestSession(&storage, "creation-rounds-few");
             const few_rounds = few.taken();
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode," ++
-                "output_schema_content_id,revision,next_position,created_at,created_seq,workspace_digest,workspace_key) " ++
+                "output_schema_content_id,revision,created_at,created_seq,workspace_digest,workspace_key) " ++
                 "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<2000) " ++
-                "SELECT 100000+value,'/','codex','model-a',1,1,0,NULL,1,1,1,value+1000000,zeroblob(32),value+1000000 FROM sequence", .{});
+                "SELECT 100000+value,'/','codex','model-a',1,1,0,NULL,1,1,value+1000000,zeroblob(32),value+1000000 FROM sequence", .{});
             const many = TwinRounds.start(&storage);
             _ = try configureTestSession(&storage, "creation-rounds-many");
             try std.testing.expectEqual(few_rounds, many.taken());

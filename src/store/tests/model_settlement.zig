@@ -825,12 +825,12 @@ test "model rejection diagnostic cannot masquerade as assistant content" {
                 const healthy = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initMany(&.{ .user, .assistant }) });
                 try std.testing.expectEqual(@as(usize, 1), healthy.count);
                 try std.testing.expect(healthy.items[0].value == .user);
-                const position = try store_testing.queryU64(&storage, "SELECT next_position FROM session", .{});
+                const position = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
                     "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count) " ++
                     "SELECT o.session_ref,2,s.next_position,3,o.turn_id,o.operation_id,0,o.resolution_content_id,1,2,0,0,1,o.resolution_content_id,0 " ++
-                    "FROM model_call o JOIN session s ON s.session_ref=o.session_ref", .{});
-                try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+1", .{});
+                    "FROM model_call o JOIN session_state s ON s.session_ref=o.session_ref", .{});
+                try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+1", .{});
                 const result: anyerror!void = switch (route) {
                     .activity => if (store_core.activityPageForTesting(&storage, .{ .session = session })) |_| {} else |err| err,
                     .conversation_content => if (storage.openActivityContent(&.{ .session = session, .position = position })) |value| blk: {

@@ -588,7 +588,7 @@ pub fn compacts(current: *const CurrentConfiguration) bool {
 const saved_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT workspace,provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=session.session_ref AND r.revision=session.revision) AS codec,model,instructions_content_id AS instructions_id,tool_set_id,loaded_tool_set_id,permission_mode," ++
-        "output_schema_content_id AS output_schema_id,revision,next_position,compaction_trigger,output_reservation," ++
+        "output_schema_content_id AS output_schema_id,revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,compaction_trigger,output_reservation," ++
         reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id,(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = CurrentConfiguration,
@@ -605,9 +605,9 @@ const creation_facts = rsql.Read(.{
 });
 
 const insert_session = rsql.Write(.{
-    .sql = "INSERT INTO session(session_ref,workspace,model,instructions_content_id,tool_set_id,permission_mode,output_schema_content_id,revision,next_position," ++
+    .sql = "INSERT INTO session(session_ref,workspace,model,instructions_content_id,tool_set_id,permission_mode,output_schema_content_id,revision," ++
         "provider,compaction_trigger,output_reservation,reasoning_effort,label,workspace_digest,created_seq,workspace_key,parent_ref,loaded_tool_set_id,creator_ref,app_lane,app_tool_set_id) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,1,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20)",
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20)",
     .Args = struct {
         session: rsql.SessionHead,
         workspace: []const u8,

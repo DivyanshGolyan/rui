@@ -428,7 +428,7 @@ test "session message writer covers message_agent start_agent and ending with wa
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission m JOIN content c ON c.content_id=m.content_id WHERE m.command_key=?1 AND m.session_ref=?2 AND m.sender_session_ref=?3 AND c.digest=?4", .{ key, receiver.slice(), sender.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
                 const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{key});
                 try expectContent(&storage, try testingContentReference(&storage, content_id), text);
-                try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position-1 FROM session WHERE session_ref=?1", .{receiver.slice()}), try store_testing.queryU64(&storage, "SELECT m.admission_position FROM admission m WHERE m.command_key=?1", .{key}));
+                try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position-1 FROM session_state WHERE session_ref=?1", .{receiver.slice()}), try store_testing.queryU64(&storage, "SELECT m.admission_position FROM admission m WHERE m.command_key=?1", .{key}));
                 if (source == .message_agent) {
                     const missing = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(missing.binding, "zzzzzz", text, .{}));
@@ -841,7 +841,7 @@ test "the step to format 97 drops the sender-side record and keeps the sender of
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission m WHERE m.command_key='sent-peer' AND m.session_ref='d8mv7p' AND m.sender_session_ref='brhkcj' AND m.source_kind=2 AND m.admission_position=6", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key='sent-refused' AND accepted=0 AND code='unknown_session'", .{}));
-            try std.testing.expectEqual(@as(u64, 11), try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref='brhkcj'", .{}));
+            try std.testing.expectEqual(@as(u64, 11), try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref='brhkcj'", .{}));
         }
     }.run);
 }

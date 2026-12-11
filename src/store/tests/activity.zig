@@ -1463,7 +1463,7 @@ test "an Activity page costs the same steps after 10 or 10,000 earlier rows, in 
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "cost-config");
-            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session", .{});
+            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
             const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session", .{});
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
                 sequence_to_first_argument ++
@@ -1478,7 +1478,7 @@ test "an Activity page costs the same steps after 10 or 10,000 earlier rows, in 
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 sequence_to_first_argument ++
                 "SELECT value,?2,value,value,value,'completed',?3+4*(value-1)+3,1 FROM sequence", .{ history, session.slice(), start });
-            try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+4*?1", .{history});
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+4*?1", .{history});
             try store_testing.reloadIdentities(&storage);
             const tail = (try store_core.readSessionForTesting(&storage, session.slice())).?.next_position;
             try submitTestMessage(&storage, &tmp, "cost-input", "input", session.slice(), "propose");
@@ -1527,12 +1527,12 @@ test "a one-row page of a person's Messages costs the same steps after 10 or 10,
             const session = try configureTestSession(&storage, "recall-config");
             const peer = try configureTestSession(&storage, "recall-peer");
             try submitTestMessage(&storage, &tmp, "recall-first", "first", session.slice(), "first");
-            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{session.slice()});
+            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
             const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind) " ++
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,value+1000000,?4,?3+value-1,1,?5,2 FROM sequence", .{ history, session.slice(), start, content, peer.slice() });
-            try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+?1 WHERE session_ref=?2", .{ history, session.slice() });
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+?1 WHERE session_ref=?2", .{ history, session.slice() });
             try store_testing.reloadIdentities(&storage);
             var request: protocol.ActivityPage = .{ .direction = .backward, .kinds = .initOne(.admission), .limit = 1 };
             try request.session.set(session.slice());
@@ -1561,7 +1561,7 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
             try submitTestMessage(&storage, &tmp, "forward-first", "first", session.slice(), "first");
             try submitTestMessage(&storage, &tmp, "forward-second", "second", session.slice(), "second");
             const first = try store_testing.queryU64(&storage, "SELECT min(admission_position) FROM admission", .{});
-            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{session.slice()});
+            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
             const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 sequence_to_first_argument ++
@@ -1573,7 +1573,7 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,1000+value,1000+value,1000+value,'cancelled',?3+3*(value-1)+2,1 FROM sequence", .{ history, session.slice(), start });
-            try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+3*?1 WHERE session_ref=?2", .{ history, session.slice() });
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+3*?1 WHERE session_ref=?2", .{ history, session.slice() });
             try store_testing.reloadIdentities(&storage);
             try submitTestMessage(&storage, &tmp, "forward-third", "third", session.slice(), "third");
             var request: protocol.ActivityPage = .{ .position = first, .kinds = .initOne(.admission), .limit = 1 };
@@ -1601,12 +1601,12 @@ test "a one-row page of a person's Messages costs the same steps past 100 or 10,
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "waiting-config");
-            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{session.slice()});
+            const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
             const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
                 sequence_to_first_argument ++
                 "SELECT 1000+value,?2,value+1000000,?4,?3+value-1,1,1 FROM sequence", .{ history, session.slice(), start, content });
-            try store_testing.exec(&storage, "UPDATE session SET next_position=next_position+?1 WHERE session_ref=?2", .{ history, session.slice() });
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+?1 WHERE session_ref=?2", .{ history, session.slice() });
             try store_testing.reloadIdentities(&storage);
             try submitTestMessage(&storage, &tmp, "waiting-newest", "newest", session.slice(), "newest");
             var request: protocol.ActivityPage = .{ .direction = .backward, .kinds = .initOne(.admission), .limit = 1 };

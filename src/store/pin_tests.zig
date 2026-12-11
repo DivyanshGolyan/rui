@@ -45,7 +45,7 @@ test "Session pin preserves first rank and historical replay through unpin archi
             const first = try testing.configureTestSession(&storage, "pin-first-config");
             const second = try testing.configureTestSession(&storage, "pin-second-config");
             const before = try storage.inspectSessionForTesting(first.slice());
-            const before_position = try testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{first.slice()});
+            const before_position = try testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{first.slice()});
             var no_op = try command("pin-absent-unpin", first.slice(), false);
             try expectAccepted(storage.pinSession(&no_op, .{}), false, false);
             try std.testing.expectEqual(@as(?u64, null), try order(&storage, &tmp, first.slice()));
@@ -64,7 +64,7 @@ test "Session pin preserves first rank and historical replay through unpin archi
             try std.testing.expectEqual(rank, (try order(&storage, &tmp, first.slice())).?);
             const after = try storage.inspectSessionForTesting(first.slice());
             try std.testing.expectEqual(before.revision, after.revision);
-            try std.testing.expectEqual(before_position, try testing.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{first.slice()}));
+            try std.testing.expectEqual(before_position, try testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{first.slice()}));
             var unpin = try command("pin-first-unpin", first.slice(), false);
             try expectAccepted(storage.pinSession(&unpin, .{}), false, false);
             try expectAccepted(storage.pinSession(&pin, .{}), true, true);

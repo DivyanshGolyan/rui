@@ -1488,7 +1488,7 @@ test "model admission work excludes failed historical Operation population, in r
                 const session = try configureTestSession(&storage, "config");
                 try submitTestMessage(&storage, &tmp, "input", "input", session.slice(), "retain");
                 const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try store_testing.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
+                try store_testing.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session_state SET next_position=100001", .{});
                 try store_testing.exec(&storage, failed_purpose_operations_sql, .{ population, current.operation_id });
                 try storage.settleModelAttemptFailure(current, .{ .uncorrelated = if (overflow) "overflow" else "provider_http_422" }, if (overflow) .context_overflow else .ordinary, .{});
                 try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "pending input");
