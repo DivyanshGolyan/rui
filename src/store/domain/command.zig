@@ -1528,7 +1528,7 @@ const stop_target = rsql.Read(.{
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=1) AS in_flight," ++
-        turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++
+        turn_domain.unowedDescendantsSql("?1") ++ " AS unowed_descendants," ++
         "(SELECT source_ref FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref=?1) AS owed_cause,(SELECT cause_position FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref=?1) AS owed_position " ++
         "FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -1538,7 +1538,7 @@ const stop_target = rsql.Read(.{
         action_cutoff: u64,
         cancellable: u64,
         in_flight: bool,
-        unowed_children: u64,
+        unowed_descendants: u64,
         owed_cause: ?Bounded(session_id.bytes),
         owed_position: ?u64,
 
@@ -1815,8 +1815,8 @@ pub const StopSession = struct {
             archive_membership.archive(r, head.*, seq);
             if (t.archive_endings.count != 0) r.writeCount(suppress_archive_endings, .{ .parent = &head.ref }, t.archive_endings.count);
         }
+        try turn_domain.queueTreeStops(r, &head.ref, stop_position, found.unowed_descendants);
         if (found.owed_cause != null) r.write(settle_owed_stop, .{ .session = &head.ref });
-        try turn_domain.queueOwedStops(r, &head.ref, stop_position, found.unowed_children);
         t.trace = r.faults().control_trace;
         t.reply = .{ .accepted = .{ .replayed = false, .selection = selection, .completion = .completed, .interrupted_operation_id = null } };
         if (t.turn) |open| {

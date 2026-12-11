@@ -207,7 +207,7 @@ const attempt_facts = rsql.Read(.{
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) ELSE 0 END AS turn_open," ++
-        "CASE WHEN ?3 THEN " ++ turn_domain.unowedChildrenSql("o.session_ref") ++ " ELSE 0 END AS unowed_children " ++
+        "CASE WHEN ?3 THEN " ++ turn_domain.unowedDescendantsSql("o.session_ref") ++ " ELSE 0 END AS unowed_descendants " ++
         "FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false },
     .Row = struct {
@@ -221,7 +221,7 @@ const attempt_facts = rsql.Read(.{
         refresh_claimed: bool,
         session: rsql.SessionHead,
         turn_open: bool,
-        unowed_children: u64,
+        unowed_descendants: u64,
     },
     .cardinality = .optional,
 });
@@ -514,7 +514,7 @@ pub const SettleFailure = struct {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
                         try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                        if (close.fillsContext()) try turn_domain.queueOwedStops(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
+                        if (close.fillsContext()) try turn_domain.queueTreeStops(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_descendants);
                     },
                 }
             },
