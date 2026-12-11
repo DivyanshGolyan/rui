@@ -770,7 +770,7 @@ fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *Historical
 
 const historical_settings = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
+    .sql = "SELECT " ++ model_settlement_domain.standing_columns ++ ",r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
         "(SELECT count(*) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id=o.tool_set_id AND tool.owner='provider') AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
         operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
@@ -785,6 +785,10 @@ const historical_settings = rsql.Read(.{
         content_domain.Field.join("summary_instructions", compaction_writer.instructionsSql("o.session_ref", "o.settings_revision")) ++ "WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct {
+        turn_id: i64,
+        attempt_ordinal: i64,
+        resolved: bool,
+        interrupted: bool,
         model: *Bounded(model_capability.max_model_bytes),
         tool_set_id: rsql.Positive,
         member_count: u64,
@@ -826,7 +830,11 @@ const historical_settings = rsql.Read(.{
 fn settingsOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalSettings) !void {
     var read: SettingsRead = .init(view, out, &a.store.selector);
     read.queue(a);
-    try store_access.runNamed(a, .{.{ model_settlement_domain.attempt_standing, error.OperationReadFailed }}, error.CorruptStore);
+    try store_access.runAs(a, error.CorruptStore);
+    if (read.count.rows == 0) {
+        model_settlement_domain.queueAttemptKind(a, view.binding, &read.standing);
+        try store_access.runNamed(a, .{.{ model_settlement_domain.attempt_standing, error.OperationReadFailed }}, error.CorruptStore);
+    }
     return read.settle();
 }
 
@@ -887,7 +895,7 @@ pub const SettingsRead = struct {
     view: *RequestPage,
     out: *HistoricalSettings,
     selector: *const Bounded(store_path.max_bytes),
-    standing: model_settlement_domain.attempt_standing.Result = undefined,
+    standing: model_settlement_domain.attempt_standing.Result = null,
     decoded: *historical_settings.Row = undefined,
     count: reads_domain.RowCount = .{},
     first: bool,
@@ -912,7 +920,7 @@ pub const SettingsRead = struct {
         row.session_ref = &read.out.session;
         row.workspace = &read.out.workspace;
         read.decoded = row;
-        model_settlement_domain.queueAttemptKind(a, view.binding, &read.standing);
+        read.standing = null;
         reads_domain.readRow(a, historical_settings, .{ .operation = view.binding.operation_id }, read);
         if (read.first) {
             a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &read.boundary);
@@ -930,6 +938,7 @@ pub const SettingsRead = struct {
     }
 
     pub fn keep(read: *SettingsRead, row: *const historical_settings.Row) error{CorruptStore}!void {
+        read.standing = .{ .turn_id = row.turn_id, .attempt_ordinal = row.attempt_ordinal, .resolved = row.resolved, .interrupted = row.interrupted, .compaction = row.purpose == 1 };
         const view = read.view;
         const out = read.out;
         const page = view.page.?;
