@@ -1215,7 +1215,11 @@ fn outputSourceColumns(comptime boundary: []const u8) []const u8 {
         "AND min(item.session_position-item.source_item_ordinal)=max(item.session_position-item.source_item_ordinal) " ++
         "AND min(item.session_position)>source.admission_position AND max(item.session_position)<" ++ boundary ++ " " ++
         "AND min(item.session_ref=source.session_ref AND item.item_attempt_ordinal=source.attempt_ordinal AND item.entry_kind IN (3,6)),1) " ++
-        "FROM conversation_entry item @index(conversation_entry_item) WHERE item.source_operation_id=source.operation_id AND item.source_item_ordinal IS NOT NULL) AS complete ";
+        "FROM conversation_entry item @index(conversation_entry_item) WHERE item.source_operation_id=source.operation_id AND item.source_item_ordinal IS NOT NULL) " ++
+        "AND (NOT (" ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ ") " ++
+        "OR EXISTS(SELECT 1 FROM conversation_entry tool_group @index(conversation_entry_item) WHERE tool_group.source_operation_id=source.operation_id AND tool_group.source_item_ordinal IS NULL) " ++
+        "OR EXISTS(SELECT 1 FROM model_output_item called LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
+        "WHERE called.operation_id=source.operation_id AND called.item_kind=3 AND coalesce(" ++ rules.render(tool_fulfillment.position("called", "action")) ++ "," ++ boundary ++ ")>=" ++ boundary ++ ")) AS complete ";
 }
 
 const output_source_order = "ORDER BY source.admission_position,source.operation_id LIMIT " ++ std.fmt.comptimePrint("{d}", .{output_source_page});
