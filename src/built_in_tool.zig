@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const BuiltInTool = enum(u4) { bash, find_tools, message_agent, read_image, read_transcript, search_sessions = 11, skill = 5, start_agent, stop_action, timer = 10, watch_github_pr = 8, web_search = 9 };
+pub const BuiltInTool = enum(u4) { bash, find_tools, message_agent, read_image, read_transcript, search_sessions = 11, skill = 5, start_agent, stop_action, timer = 10, watch_github_pr = 8, web_search = 9, list_models = 12 };
 
 pub const Selection = std.enums.EnumSet(BuiltInTool);
 

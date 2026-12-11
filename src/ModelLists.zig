@@ -120,15 +120,102 @@ noinline fn keep(allocator: std.mem.Allocator, listing: providers_module.Listing
 fn renderLocked(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype) !void {
     var entries: [connection.max_served]model_list.Entry = undefined;
     for (self.providers.table.names[0..self.providers.table.len], entries[0..self.providers.table.len]) |name, *entry| {
-        entry.* = .{ .provider = name, .list = self.live.get(name) orelse .catalog };
-        for (self.connections) |*configured| {
-            if (configured.value.name.eql(name)) {
-                entry.policy = &configured.value;
-                break;
-            }
-        }
+        entry.* = self.entryLocked(name);
     }
     try model_list.writeProviders(out, facts, entries[0..self.providers.table.len], refusals);
+}
+
+fn entryLocked(self: *Self, name: connection.Name) model_list.Entry {
+    return .{ .provider = name, .list = self.live.get(name) orelse .catalog, .policy = self.configured(name) };
+}
+
+fn configured(self: *const Self, name: connection.Name) ?*const connection.Connection {
+    for (self.connections) |*entry| if (entry.value.name.eql(name)) return &entry.value;
+    return null;
+}
+
+pub const Query = union(enum) { connection: connection.Name, model: []const u8 };
+
+pub const Availability = struct {
+    connection: connection.Name,
+    source: ?model_list.Source,
+    refresh: Observation,
+    listed: bool = false,
+    refused: bool = false,
+};
+
+fn availabilityLocked(self: *Self, name: connection.Name, entry: ?model_list.Entry) Availability {
+    return .{
+        .connection = name,
+        .source = if (entry) |value| @as(model_list.Source, value.list) else null,
+        .refresh = if (self.refreshes.find(name)) |refresh| refresh.observe(refresh.generation) else .unknown,
+    };
+}
+
+fn observeModelLocked(self: *Self, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, model: []const u8, out: *[connection.max_served]Availability) []const Availability {
+    const names = self.providers.table.names[0..self.providers.table.len];
+    for (names, out[0..names.len]) |name, *row| {
+        const entry = self.entryLocked(name);
+        row.* = self.availabilityLocked(name, entry);
+        var ids = model_list.Iterator.init(entry, facts);
+        while (ids.next()) |id| {
+            if (!std.mem.eql(u8, model, id)) continue;
+            row.listed = true;
+            break;
+        }
+        row.refused = refusals.modelRefused(name, model);
+    }
+    return out[0..names.len];
+}
+
+pub fn observeModel(self: *Self, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, model: []const u8, out: *[connection.max_served]Availability) []const Availability {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    return self.observeModelLocked(facts, refusals, model, out);
+}
+
+pub fn writeDiscovery(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, query: Query) !void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    try out.writeAll("\"configured_connections\":[");
+    var first = true;
+    for (self.connections) |*configured_entry| try writeName(out, &first, configured_entry.value.name);
+    for (self.providers.table.names[0..self.providers.table.len]) |name| {
+        if (self.configured(name) == null) try writeName(out, &first, name);
+    }
+    try out.writeAll("],\"connections\":[");
+    switch (query) {
+        .connection => |name| {
+            const entry = if (self.refreshes.find(name) != null) self.entryLocked(name) else null;
+            if (entry != null or self.configured(name) != null) {
+                try writeAvailability(out, self.availabilityLocked(name, entry));
+                try out.writeAll(",\"models\":[");
+                if (entry) |value| try model_list.writeModels(out, facts, value, refusals);
+                try out.writeAll("]}");
+            }
+        },
+        .model => |id| {
+            var rows: [connection.max_served]Availability = undefined;
+            for (self.observeModelLocked(facts, refusals, id, &rows), 0..) |row, index| {
+                if (index != 0) try out.writeByte(',');
+                try writeAvailability(out, row);
+                try out.print(",\"listed\":{},\"refused\":{}}}", .{ row.listed, row.refused });
+            }
+        },
+    }
+    try out.writeByte(']');
+}
+
+fn writeName(out: *std.Io.Writer, first: *bool, name: connection.Name) !void {
+    if (!first.*) try out.writeByte(',');
+    first.* = false;
+    try std.json.Stringify.encodeJsonString(name.slice(), .{}, out);
+}
+
+fn writeAvailability(out: *std.Io.Writer, row: Availability) !void {
+    try out.print("{{\"connection\":\"{s}\",\"active\":{},\"source\":", .{ row.connection.slice(), row.source != null });
+    if (row.source) |source| try out.print("\"{s}\"", .{@tagName(source)}) else try out.writeAll("null");
+    try out.print(",\"refresh_status\":\"{s}\",\"refresh_cause\":\"{s}\"", .{ @tagName(row.refresh.status()), @tagName(row.refresh.cause()) });
 }
 
 pub fn takeWork(self: *Self) ?bool {
@@ -311,4 +398,35 @@ test "a failed listing tells the person why, one cause per failure and none afte
     lists.publishGeneration(a, generation, "{\"data\":[{\"id\":\"m\"}]}");
     var out = std.Io.Writer.fixed(&bytes);
     try std.testing.expectEqual(Observation.succeeded, try lists.render(&out, &.{}, model_list.unrefused, .{ .name = a, .generation = generation }));
+}
+
+test "discovery reports model availability per active connection and names inactive configurations" {
+    const alpha = connection.Name.parse("alpha").?;
+    const beta = connection.Name.parse("beta").?;
+    const inactive = connection.Name.parse("offline").?;
+    var served: providers_module.Providers = .{};
+    const config: providers_module.Served = .{ .endpoint = "https://example.com/v1/responses", .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai };
+    try served.table.set(alpha, config);
+    try served.table.set(beta, config);
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{.{ .value = .{ .name = inactive, .label = "", .base_url = "https://offline.example/v1", .credential = .none, .headers = &.{}, .refusals = &.{}, .formats = &.{}, .assign = &.{}, .models = .{ .list = .catalog, .allow = null } }, .document = .empty }});
+    defer lists.deinit();
+    lists.publishGeneration(alpha, null, "{\"data\":[{\"id\":\"gpt-6.2-sol\"}]}");
+    lists.publishGeneration(beta, null, "{\"data\":[{\"id\":\"gpt-6.2-astra\"}]}");
+    _ = lists.request(alpha);
+    const generation = lists.startRefresh(alpha).?;
+    lists.publishGeneration(alpha, generation, error.ListingRefused);
+    const refusals = struct {
+        pub fn modelRefused(_: @This(), name: connection.Name, _: []const u8) bool {
+            return std.mem.eql(u8, name.slice(), "alpha");
+        }
+    }{};
+    var buffer: [connection.max_served]Availability = undefined;
+    const rows = lists.observeModel(&.{}, refusals, "gpt-6.2-sol", &buffer);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqual(Availability{ .connection = alpha, .listed = true, .refused = true, .source = .live, .refresh = .{ .failed = .refused } }, rows[0]);
+    try std.testing.expect(!rows[1].listed and !rows[1].refused);
+    var bytes: [2048]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    try lists.writeDiscovery(&out, &.{}, refusals, .{ .connection = inactive });
+    try std.testing.expectEqualStrings("\"configured_connections\":[\"offline\",\"alpha\",\"beta\"],\"connections\":[{\"connection\":\"offline\",\"active\":false,\"source\":null,\"refresh_status\":\"unknown\",\"refresh_cause\":\"none\",\"models\":[]}]", out.buffered());
 }
