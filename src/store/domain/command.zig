@@ -1702,9 +1702,9 @@ const CancelChunk = struct {
 
         fn events(answered: *const Answered) [3]session_state.Event {
             return .{
-                .{ .call_answered = .{ .operation = answered.newest, .background = false, .count = answered.counts[0] } },
-                .{ .call_answered = .{ .operation = answered.newest, .background = true, .count = answered.counts[1] } },
-                .{ .call_answered = .{ .operation = 0, .background = true, .count = answered.older } },
+                .{ .call_answered = .{ .operation = answered.newest, .background = false, .attempted = false, .count = answered.counts[0] } },
+                .{ .call_answered = .{ .operation = answered.newest, .background = true, .attempted = false, .count = answered.counts[1] } },
+                .{ .call_answered = .{ .operation = 0, .background = true, .attempted = false, .count = answered.older } },
             };
         }
     };
@@ -2558,7 +2558,7 @@ pub const DecidePermission = struct {
                     const position = try positions.take(1);
                     r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
                     if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = head, .operation = found.parent_operation_id.get(), .position = position });
-                    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
+                    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = false } });
                     try t.final_input.admit(r, &found.session, command.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                     try turn_domain.queueContinuation(r, found.turn_id.get(), head);
                 },
@@ -3197,8 +3197,8 @@ test "cancelled Actions answer the newest operation's calls by kind and every ol
         for (case.rows, 0..) |row, offset| answered.add(row.operation, row.background, @intCast(offset));
         try std.testing.expectEqual(case.last_foreground, answered.last_foreground);
         const events = answered.events();
-        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = false, .count = case.foreground } }, events[0]);
-        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = true, .count = case.background } }, events[1]);
-        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = 0, .background = true, .count = case.older } }, events[2]);
+        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = false, .attempted = false, .count = case.foreground } }, events[0]);
+        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = true, .attempted = false, .count = case.background } }, events[1]);
+        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = 0, .background = true, .attempted = false, .count = case.older } }, events[2]);
     }
 }
