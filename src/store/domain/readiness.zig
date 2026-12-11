@@ -287,6 +287,7 @@ pub const Ready = struct {
         actions: [scope_room]change_ring.Actions = undefined,
         found: [scope_room]Found = undefined,
         batches: [scope_room / batch]Batch = undefined,
+        head_batches: [scope_room / batch]Batch = undefined,
         filling: Filling = undefined,
 
         committed_check: if (@import("builtin").is_test) CommittedCheck else void = if (@import("builtin").is_test) .{} else {},
@@ -398,21 +399,22 @@ pub const Ready = struct {
         const reading = &ready.reading;
         const known = if (committed) |heads| reading.takeCommitted(scope_sessions.len, heads) else 0;
         if (@import("builtin").is_test) reading.checkCommitted(reader, known);
-        queueRange(reader, reading, 0, known, false);
-        queueRange(reader, reading, known, scope_sessions.len, true);
-        return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
-    }
-
-    fn queueRange(reader: anytype, reading: *Reading, first: usize, last: usize, heads: bool) void {
-        var start = first;
-        while (start < last) : (start += batch) {
-            const end = @min(start + batch, last);
-            const actions = mayHaveActions(reading.actions[start..end]);
-            if (!heads and !actions) continue;
+        var start = known;
+        while (start < scope_sessions.len) : (start += batch) {
+            const end = @min(start + batch, scope_sessions.len);
+            const into = &reading.head_batches[(start - known) / batch];
+            into.* = .{ .sessions = reading.sessions[start..end], .found = reading.found[start..end] };
+            queueBatch(reader, into, true, false);
+        }
+        start = 0;
+        while (start < scope_sessions.len) : (start += batch) {
+            const end = @min(start + batch, scope_sessions.len);
+            if (!mayHaveActions(reading.actions[start..end])) continue;
             const into = &reading.batches[start / batch];
             into.* = .{ .sessions = reading.sessions[start..end], .found = reading.found[start..end] };
-            queueBatch(reader, into, heads, actions);
+            queueBatch(reader, into, false, true);
         }
+        return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
     }
 
     pub fn queueStale(ready: *Ready, reader: anytype, session: change_ring.Id) Queued {
