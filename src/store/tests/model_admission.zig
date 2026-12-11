@@ -333,6 +333,9 @@ test "production turn preserves skipped continuation preference through actual S
                 pub fn modelPreparationOpen(self: *@This()) bool {
                     return self.preparation_open;
                 }
+                pub fn applyOwedStops(_: *@This()) error{Fence}!bool {
+                    return false;
+                }
                 pub fn recoverUncertainAction(_: *@This()) error{Fence}!bool {
                     return false;
                 }
@@ -677,10 +680,21 @@ test "the dispatch work read answers as each admission owner does, in every stat
             _ = (try WorkParity.model(&storage, .message)).?;
             var stop = try completeSessionStop("parity-stop", caller.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).core);
+            try WorkParity.core(&storage);
+            try std.testing.expect((try storage.nextOwedStop()) != null);
+            try applyOwedStops(&storage);
+            try std.testing.expect((try storage.nextOwedStop()) == null);
             try WorkParity.core(&storage);
         }
     }.run);
+}
+
+fn applyOwedStops(storage: *Store) !void {
+    while (try storage.nextOwedStop()) |owed| {
+        var command: protocol.SessionStopCommand = .{ .key = owed.key };
+        try command.session.set(owed.session.slice());
+        try std.testing.expect(storage.stopOwedSession(&command, .{}) == .accepted);
+    }
 }
 
 fn agreedReadiness(storage: *Store, sessions: []const change_ring.Id, out: []?ready_set.Readiness) !void {
@@ -944,6 +958,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             var stop_parent = try completeSessionStop("parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop_parent, .{}) == .accepted);
             for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'", .{owed.slice()}));
+            try applyOwedStops(&storage);
 
             const sessions = [_]change_ring.Id{
                 idOf(lanes),     idOf(gone),       idOf(continuing), idOf(joining),   idOf(declining), idOf(asking), idOf(retrying),
@@ -1105,6 +1120,7 @@ test "the plain reads and the admission rule select what the scoped selection st
             try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
             try stop(&storage, parent, "parent-stop");
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'", .{child.slice()}));
+            try applyOwedStops(&storage);
 
             const importing = try configureTestSession(&storage, "importing");
             const source: history_import_domain.Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "admission/conversation" };
