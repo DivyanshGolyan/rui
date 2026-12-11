@@ -615,7 +615,7 @@ const OfferedNames = struct {
 
 /// Rewrites `detail` in place: every list's names land comma-joined behind the read cursor, which only moves ahead faster.
 fn offeredNames(detail: []u8) error{CorruptStore}!OfferedNames {
-    var stack: [64]u8 = undefined;
+    var stack: [256]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&stack);
     var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), detail);
     var seen: std.EnumSet(tool_record.Owner) = .empty;
