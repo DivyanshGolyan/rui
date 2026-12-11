@@ -108,6 +108,8 @@ If that happens, run your terminal's reset command.
 
 Rui calls a saved conversation a **Session**.
 Select **+ New Session** to start one, or select **Archived** on that row to find archived Sessions.
+Click and release on a Session name to open it. Click the arrow or count next to a parent Session to show or hide its descendants.
+With the parent Session highlighted, press Alt-Left to collapse it or Alt-Right to expand it.
 Leaving an empty chat hides it from the list, but it remains available through CLI list, inspect and resume.
 
 A stop works like `rui session stop`: if its reply is lost, the overview says it is not sure the Session stopped, and prints the `rui request recover` command when you leave.

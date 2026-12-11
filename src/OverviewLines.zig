@@ -69,8 +69,6 @@ pub const SessionControls = struct {
         const GroupedList = @import("GroupedList.zig");
         const width = @import("widgets/RowInset.zig").contentWidth(ctx.max.width.?);
         const line = try overview_view.controls(ctx.arena, self.state, self.keys_in_list, width, self.caps);
-        const regions = try ctx.arena.alloc(GroupedList.Region, line.regions.len);
-        for (line.regions, regions) |region, *target| target.* = .{ .start = region.start, .end = region.end, .target = region.target };
         const field = overview_view.searchField(self.state);
         var caret: ?u16 = null;
         const rows = try ctx.arena.create([]const GroupedList.Row);
@@ -81,9 +79,9 @@ pub const SessionControls = struct {
             const shown = @import("widgets/cell_line.zig").viewport(ctx, text, before, width -| 2, .grapheme);
             caret = shown.caret;
             const query = try overview_view.searchFieldSegments(ctx.arena, shown.text, typed.query.len == 0, width, self.caps);
-            rows.* = try ctx.arena.dupe(GroupedList.Row, &.{ .{ .segments = line.segments, .regions = regions }, .{ .segments = query } });
+            rows.* = try ctx.arena.dupe(GroupedList.Row, &.{ .{ .segments = line.segments, .regions = line.regions }, .{ .segments = query } });
         } else {
-            rows.* = try ctx.arena.dupe(GroupedList.Row, &.{ .{ .segments = line.segments, .regions = regions }, .{ .segments = &.{} } });
+            rows.* = try ctx.arena.dupe(GroupedList.Row, &.{ .{ .segments = line.segments, .regions = line.regions }, .{ .segments = &.{} } });
         }
         self.row.present(.{
             .rows = .of(rows),
