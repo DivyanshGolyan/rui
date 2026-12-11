@@ -367,6 +367,84 @@ test "revoking a sender runs main's statements, with no transaction, and a missi
     try std.testing.expect(!storage.isFenced());
 }
 
+fn admitOneBash(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecutionInput) !protocol.Bounded(protocol.max_session_bytes) {
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var configuration = try completeConfiguration("launch-facts", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+    configuration.configuration.tools = try .of(&.{"bash"});
+    configuration.configuration.permission_mode.state = .value;
+    try configuration.configuration.permission_mode.value.set("bypass");
+    const configured = try storage.configure(&configuration, .{});
+    try std.testing.expect(configured == .accepted);
+    const session = configured.accepted.session;
+    try submitTestMessage(storage, tmp, "launch-facts-input", "launch-facts-message", session.slice(), "run");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleCallsForTesting(storage, tmp, model, "launch-facts-calls", &.{.{
+        .item_id = "launch-item",
+        .name = "bash",
+        .encoded_call_id = "launch-call",
+        .decoded_call_id = "launch-call",
+        .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}",
+        .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}",
+    }});
+    _ = (try storage.admitNextBash(.fromFree(1, false), 300_000, .{}, input)).?;
+    return session;
+}
+
+test "a Bash launch trusts its admission's facts until a stop may have reached its Session or the change ring forgot" {
+    const Between = enum { nothing, session_stop, action_stop, ring_forgot };
+    inline for (.{ Between.nothing, Between.session_stop, Between.action_stop, Between.ring_forgot }) |between| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        var input: ActionExecutionInput = undefined;
+        const allocated = try admitOneBash(&storage, &tmp, &input);
+        const session = allocated.slice();
+        const admitted = input.runner.bash.watch.?;
+        switch (between) {
+            .nothing => {},
+            .session_stop => {
+                var stop = try completeSessionStop("launch-facts-stop", session);
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            },
+            .action_stop => {
+                var stop: @import("../../command_input.zig").ActionStopCommand = .{ .action_id = input.binding.action_id };
+                try stop.key.set("launch-facts-action-stop");
+                try stop.session.set(session);
+                try std.testing.expect(storage.requestActionStop(&stop, .{}) == .accepted);
+            },
+            .ring_forgot => {
+                const changes = storage.lockChanges();
+                changes.forget(changes.newest + 1);
+                storage.unlockChanges();
+            },
+        }
+        const Launch = struct {
+            fn run(launched: *?@import("../../attempt.zig").MessageCutoff, watch: @import("../../attempt.zig").MessageCutoff) !void {
+                launched.* = watch;
+            }
+        };
+        var launched: ?@import("../../attempt.zig").MessageCutoff = null;
+        var statements: TestingStatements = .{};
+        statements.begin(storage.sqliteDatabase());
+        const handed = storage.withActionLaunchHandoff(input.binding, try storage.durableTicket(), admitted, &launched, Launch.run);
+        statements.end(storage.sqliteDatabase());
+        switch (between) {
+            .nothing, .ring_forgot => {
+                try handed;
+                try std.testing.expectEqual(admitted.cutoff, launched.?.cutoff);
+                try std.testing.expectEqualSlices(u8, &admitted.session, &launched.?.session);
+                try std.testing.expectEqual(@as(u64, if (between == .nothing) 0 else 1), statements.count);
+            },
+            .session_stop, .action_stop => {
+                try std.testing.expectError(error.SupersededByControl, handed);
+                try std.testing.expect(launched == null);
+            },
+        }
+    }
+}
+
 test "Bash admission entry points agree on readiness" {
     const Case = enum { ready, unauthorized, resolved, attempted, closed, stopped };
     for (std.enums.values(Case)) |case| {

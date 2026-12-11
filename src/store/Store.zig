@@ -1208,7 +1208,7 @@ pub const Store = struct {
         if (!std.mem.eql(u8, &token.instance, &self.instance) or token.generation > generation) return null;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return if (changes.mayHaveChanged(&token.session, token.generation, generation)) null else token.at(generation);
+        return if (changes.mayHave(&token.session, token.generation, generation, .change)) null else token.at(generation);
     }
 
     fn sessionSince(session: []const u8, since: ?change_ring.SessionToken) ?change_ring.SessionToken {
@@ -1686,7 +1686,7 @@ pub const Store = struct {
         while (true) {
             const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
             const picks: ?action_domain.Picks = if (ready.trusted()) .{ .call = if (answers.call) |pick| pick.key else null, .declined = null } else null;
-            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out } };
+            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out, .generation = store.recordedGeneration() } };
             const outcome = transition.run(entry, action_domain.AdmitNextBash, &admission, faults);
             if (!admission.missed) return outcome;
             if (refreshed) {
@@ -1763,10 +1763,24 @@ pub const Store = struct {
         try handoff(context);
     }
 
-    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket });
+    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, context: anytype, comptime handoff: anytype) !void {
+        const watch = try self.queue().callHeld(withActionLaunchHandoffHeld, .{ self, binding, ticket, admission });
         defer self.queue().release();
         try handoff(context, watch);
+    }
+
+    fn withActionLaunchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
+        const known = watch orelse return withActionDispatchHandoffHeld(self, binding, ticket);
+        if (ticket == null or !self.durable(ticket.?)) try self.settle();
+        if (self.mayHaveControl(&known.session, known.generation)) return withActionDispatchHandoffHeld(self, binding, ticket);
+        return known;
+    }
+
+    fn mayHaveControl(self: *Store, session: *const change_ring.Id, since: u64) bool {
+        if (self.touched.mayHave(session, .control)) return true;
+        const changes = self.lockChanges();
+        defer self.unlockChanges();
+        return changes.mayHave(session, since, changes.newest, .control);
     }
 
     fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
@@ -1789,7 +1803,7 @@ pub const Store = struct {
     pub fn sessionMessaged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return changes.mayHaveMessage(session, since, through);
+        return changes.mayHave(session, since, through, .message);
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {

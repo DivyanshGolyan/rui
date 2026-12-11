@@ -431,6 +431,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.queueWrite(S, &args, .{ .none = {} });
         }
 
+        pub fn stopped(a: *Self, head: rsql.SessionHead) void {
+            const touched = &a.store.touched;
+            if (touched.needsEntry(&head.ref)) touched.add(.{ .session = head.ref, .workspace = head.workspace_key.get() });
+            touched.mark(&head.ref, .{ .controlled = true });
+        }
+
         pub fn writeCount(a: *Self, comptime S: type, args: S.Args, rows: u64) void {
             if (S.expect != .counted) @compileError("rsql: writeCount queues only a .counted write: " ++ S.sql);
             a.queueWrite(S, &args, .{ .counted = rows });
@@ -449,9 +455,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             const moves = comptime obligation.moves(S.sql);
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
+            const controls = comptime session_facts.movesControl(S.sql);
+            if (comptime controls and S.session_fields.len == 0) a.store.touched.mark(null, .{ .controlled = true });
             inline for (S.session_fields) |field| {
                 a.touch(@field(args, field), moves);
-                a.store.touched.mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql) });
+                a.store.touched.mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
             }
             _ = a.queueStatement(S, args, runWrite(S), target);
         }

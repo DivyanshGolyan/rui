@@ -97,6 +97,31 @@ pub fn movesReadiness(comptime sql: []const u8) bool {
     return comptime rsql.writesInput(sql, &readiness_inputs);
 }
 
+const control_inputs = [_]rsql.Input{
+    .{ .table = "command", .columns = &.{ "session_ref", "admission_cutoff", "action_cutoff", "selected_turn_id" } },
+    .{ .table = "session_inbox" },
+    .{ .table = "action_stop" },
+    .{ .table = "action_operation", .columns = &.{ "resolution_code", "resolved_at" } },
+};
+
+pub fn movesControl(comptime sql: []const u8) bool {
+    return comptime rsql.writesInput(sql, &control_inputs);
+}
+
+test "only writes to what an attempted Action's stop or resolution reads move its control" {
+    const cases = [_]struct { sql: []const u8, moves: bool }{
+        .{ .sql = "INSERT INTO command(command_key,session_ref,admission_cutoff) VALUES(?1,@session(?2),?3)", .moves = true },
+        .{ .sql = "INSERT INTO command(command_key,kind,action_id) VALUES(?1,?2,?3)", .moves = false },
+        .{ .sql = "INSERT INTO session_inbox(inbox_id,target_ref,kind) VALUES(?1,?2,?3)", .moves = true },
+        .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES(?1,?2,?3)", .moves = true },
+        .{ .sql = "UPDATE action_operation SET resolution_code=?2,resolved_at=@now WHERE action_id=?1", .moves = true },
+        .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = false },
+        .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = false },
+        .{ .sql = "DELETE FROM command WHERE command_key=?1", .moves = true },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesControl(case.sql));
+}
+
 test "only writes to what a Session's readiness reads move it" {
     const cases = [_]struct { sql: []const u8, moves: bool }{
         .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = true },

@@ -152,6 +152,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             return r.get().writer.positions(head);
         }
 
+        pub fn stopped(r: *Self, head: rsql.SessionHead) void {
+            transacts("marks a stop");
+            r.get().writer.stopped(head);
+        }
+
         pub fn created(r: *Self, head: rsql.SessionHead) void {
             transacts("creates a Session");
             r.get().writer.created(head);
