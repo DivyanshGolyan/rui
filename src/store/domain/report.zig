@@ -662,7 +662,6 @@ const work_queued = rsql.Read(.{
 });
 
 const work_excluded = rsql.Read(.{
-    .plan_debt = .mysql,
     .sql = excludedByCutoffSql("admission_id", "?1", "?2"),
     .Args = struct { session: []const u8, cutoff: u64 },
     .Row = struct { admission_id: rsql.Positive },
