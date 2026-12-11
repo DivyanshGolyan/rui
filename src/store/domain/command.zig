@@ -965,12 +965,12 @@ pub const model_connection_choice = rsql.Read(.{
     .cardinality = .optional,
 });
 const delete_model_connection_choice = rsql.Write(.{
-    .sql = "DELETE FROM session_model_choice WHERE session_ref=?1 AND model=?2",
+    .sql = "DELETE FROM session_model_choice WHERE session_ref=@session(?1) AND model=?2",
     .Args = struct { session: []const u8, model: []const u8 },
     .expect = .{ .at_most = 1 },
 });
 const insert_model_connection_choice = rsql.Write(.{
-    .sql = "INSERT INTO session_model_choice(session_ref,model,provider) VALUES(?1,?2,?3)",
+    .sql = "INSERT INTO session_model_choice(session_ref,model,provider) VALUES(@session(?1),?2,?3)",
     .Args = struct { session: []const u8, model: []const u8, provider: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
