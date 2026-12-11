@@ -40,6 +40,7 @@ from urllib.parse import urlsplit, urlunsplit
 ROOT = Path(__file__).resolve().parents[2]
 
 TOLERANCE = 0.10
+TARGET = {"connection_ms_per_call": 10.0, "statements_per_call": 24.0}
 GATED = ("loop_ms_per_call", "server_cpu_ms_per_call", "connection_ms_per_call")
 STATEMENT_SLACK = 0.5
 CALLS_PER_TURN = 4
@@ -165,7 +166,8 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
         if (key in GATED and change > tolerance) or (key == "statements_per_call" and h > b + STATEMENT_SLACK):
             regressed.append(key)
             flag = "  regressed"
-        lines.append(f"{key:<26}{b:>10g}{h:>10g}{change:>+8.1%}{flag}")
+        target = f"  target {TARGET[key]:g}" if key in TARGET else ""
+        lines.append(f"{key:<26}{b:>10g}{h:>10g}{change:>+8.1%}{flag}{target}")
     return Comparison(lines, regressed)
 
 
