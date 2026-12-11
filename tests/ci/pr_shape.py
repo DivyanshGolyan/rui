@@ -131,7 +131,15 @@ def closing_refusal(body) -> str | None:
             "no push needed.")
 
 
-def refusal(changed_paths, body, *, base=None) -> str | None:
+STATEMENT_TABLE = "src/store/rsql_table.zig"
+STATEMENT_TABLE_BRANCH = "statement-table/main"
+
+
+def refusal(changed_paths, body, *, base=None, head_ref=None) -> str | None:
+    if STATEMENT_TABLE in changed_paths and head_ref != STATEMENT_TABLE_BRANCH:
+        return (f"Only statement-table.yml regenerates {STATEMENT_TABLE} (docs/contracts/store.md); a PR edit "
+                "conflicts with every regeneration. Run `git checkout origin/main -- "
+                f"{STATEMENT_TABLE}` after merging main, commit and push.")
     if not goal_present(body):
         return ("Add a visible line 'Fixes #123 <how this change finishes the issue>' or "
                 "'Goal: #123 <how this change serves the issue>' (or use its full GitHub issue URL), "
@@ -270,7 +278,7 @@ def main():
         if output := os.environ.get("GITHUB_OUTPUT"):
             with open(output, "a", encoding="utf-8") as f:
                 print(f"screens_required={str(required).lower()}", file=f)
-        reason = refusal(paths, body, base=base)
+        reason = refusal(paths, body, base=base, head_ref=os.environ.get("GITHUB_HEAD_REF"))
     if reason:
         print("::error::" + reason.replace("%", "%25").replace("\n", "%0A"), file=sys.stderr)
         return 1

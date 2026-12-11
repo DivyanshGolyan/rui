@@ -19,8 +19,21 @@ pub const Observer = struct {
 pub const insert_prefix = "INSERT INTO content_chunk(content_id,chunk_index,created_at,updated_at,bytes) VALUES({d},{d},{d},{d},X'";
 pub const insert_suffix = "');";
 
+const head_prefix = "INSERT INTO content(content_id,digest,byte_length,private,form,created_at,updated_at,head) VALUES({d},X'";
+const head_middle = "',{d},{d},{d},{d},{d},X'";
+
+pub fn writeHeadPrefix(w: *std.Io.Writer, row: *const ContentRow, now: i64) std.Io.Writer.Error!void {
+    try w.print(head_prefix, .{row.content_id});
+    try literal.writeHex(w, &row.digest);
+    try w.print(head_middle, .{ row.length, @intFromBool(row.private), row.form, now, now });
+}
+
 pub fn chunkStatementBytes(id: u64, index: u64, n: usize, now: i64) usize {
-    return std.fmt.count(insert_prefix, .{ id, index, now, now }) + 2 * n + insert_suffix.len;
+    const prefix = if (index == 0)
+        std.fmt.count(head_prefix, .{id}) + 64 + std.fmt.count(head_middle, .{ std.math.maxInt(u64), 1, std.math.maxInt(u8), now, now })
+    else
+        std.fmt.count(insert_prefix, .{ id, index, now, now });
+    return prefix + 2 * n + insert_suffix.len;
 }
 
 fn serverFailure(code: u16) Failure {
@@ -31,6 +44,7 @@ fn serverFailure(code: u16) Failure {
 }
 
 pub const Host = @import("../engine.zig").ContentHost;
+const ContentRow = @import("../engine.zig").ContentRow;
 
 pub fn openSink(state: *SinkState, id: u64, length: u64, host: Host) ContentSink {
     std.debug.assert(!state.open);
@@ -101,6 +115,22 @@ pub const SinkState = struct {
 };
 
 const select_piece = "SELECT {d} AS chunk_index,(SELECT SUBSTRING(bytes,{d},{d}) FROM content_chunk WHERE content_id={d} AND chunk_index={d}) AS part";
+const select_head = "SELECT 0 AS chunk_index,(SELECT SUBSTRING(head,{d},{d}) FROM content WHERE content_id={d}) AS part";
+
+fn pieceBytes(id: u64, piece: Pieces.Piece) usize {
+    return if (piece.chunk == 0)
+        std.fmt.count(select_head, .{ piece.from, piece.n, id })
+    else
+        std.fmt.count(select_piece, .{ piece.chunk, piece.from, piece.n, id, piece.chunk });
+}
+
+fn writePiece(writer: *std.Io.Writer, id: u64, piece: Pieces.Piece) !void {
+    if (piece.chunk == 0)
+        try writer.print(select_head, .{ piece.from, piece.n, id })
+    else
+        try writer.print(select_piece, .{ piece.chunk, piece.from, piece.n, id, piece.chunk });
+}
+
 const select_start = "SELECT part FROM (";
 const select_end = ") AS chunks ORDER BY chunk_index";
 
@@ -111,7 +141,7 @@ pub fn readRaw(connection: *wire.Connection, id: u64, offset: u64, dest: []u8, o
     var counted: Pieces = .of(offset, dest.len);
     while (counted.next()) |piece| {
         if (piece.position != offset) size += " UNION ALL ".len;
-        size += std.fmt.count(select_piece, .{ piece.chunk, piece.from, piece.n, id, piece.chunk });
+        size += pieceBytes(id, piece);
     }
     observer.content_query(observer.context);
     writeRawQuery(connection, id, offset, dest.len, size) catch return error.StoreConnectionLost;
@@ -141,7 +171,7 @@ fn writeRawQuery(connection: *wire.Connection, id: u64, offset: u64, length: usi
     var pieces: Pieces = .of(offset, length);
     while (pieces.next()) |piece| {
         if (piece.position != offset) try writer.writeAll(" UNION ALL ");
-        try writer.print(select_piece, .{ piece.chunk, piece.from, piece.n, id, piece.chunk });
+        try writePiece(writer, id, piece);
     }
     try writer.writeAll(select_end);
     try connection.endQuery();
@@ -238,7 +268,10 @@ const TestHost = struct {
         const self: *TestHost = @ptrCast(@alignCast(context));
         if (self.chunks == 0) self.writer = .fixed(&self.buffer);
         self.chunks += 1;
-        self.writer.print(insert_prefix, .{ id, index, 9, 9 }) catch unreachable;
+        if (index == 0) {
+            const row: ContentRow = .{ .content_id = id, .digest = @splat(0xab), .length = n, .private = false, .form = 0 };
+            writeHeadPrefix(&self.writer, &row, 9) catch unreachable;
+        } else self.writer.print(insert_prefix, .{ id, index, 9, 9 }) catch unreachable;
         std.debug.assert(n <= self.writer.buffer.len);
         return &self.writer;
     }
@@ -271,14 +304,14 @@ test "content sink rejects nonsequential and oversized writes before queueing" {
     try std.testing.expectEqual(@as(usize, 0), test_host.chunks);
 }
 
-test "a closed sink pads its unfinished chunk into whole text" {
+test "a closed sink pads its unfinished head into the content row's whole text" {
     var test_host: TestHost = .{};
     var state: SinkState = .{};
     const sink = openSink(&state, 7, 3, test_host.host());
     try sink.write("a", 0);
     sink.close();
-    try std.testing.expectEqualStrings("INSERT INTO content_chunk(content_id,chunk_index,created_at,updated_at,bytes) VALUES(7,0,9,9,X'610000');", test_host.writer.buffered());
-    try std.testing.expectEqual(chunkStatementBytes(7, 0, 3, 9), test_host.writer.buffered().len);
+    try std.testing.expectEqualStrings("INSERT INTO content(content_id,digest,byte_length,private,form,created_at,updated_at,head) VALUES(7,X'abababababababababababababababababababababababababababababababab',3,0,0,9,9,X'610000');", test_host.writer.buffered());
+    try std.testing.expect(test_host.writer.buffered().len <= chunkStatementBytes(7, 0, 3, 9));
 }
 
 test "a raw read spans one piece per chunk it touches" {

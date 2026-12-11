@@ -102,6 +102,13 @@ class PrShapeTest(unittest.TestCase):
         self.assertIn("re-run the failed jobs of this run", reason)
         self.assertIn("no push needed", reason)
 
+    def test_only_the_statement_table_branch_edits_the_table(self):
+        body = "No issue: regenerate.\n## Summary\n```\ntable\n```"
+        self.assertIn("git checkout origin/main", refusal(["src/store/rsql_table.zig"], body))
+        self.assertIn("git checkout origin/main",
+                      refusal(["src/store/rsql_table.zig"], body, head_ref="claude/lane"))
+        self.assertIsNone(refusal(["src/store/rsql_table.zig"], body, head_ref="statement-table/main"))
+
     def test_src_changes_need_sketch(self):
         for paths in (["src/cli.zig"], ["src/store/Store.zig"],
                       ["README.md", "src/cli.zig", "tests/ci/test_pr_shape.py"]):
