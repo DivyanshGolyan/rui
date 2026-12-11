@@ -9,6 +9,8 @@ const widget_style = @import("widget_style.zig");
 const targets = [_]Target{
     .{ .open = "k7m2qx".* },
     .{ .open = "rhvzwc".* },
+    .{ .fold = .{ .reference = "k7m2qx".*, .folded = true } },
+    .{ .fold = .{ .reference = "rhvzwc".*, .folded = false } },
     .{ .pin = .{ .reference = "k7m2qx".*, .pinned = true } },
     .{ .pin = .{ .reference = "rhvzwc".*, .pinned = false } },
     .new_session,

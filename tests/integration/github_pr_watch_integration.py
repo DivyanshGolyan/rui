@@ -334,7 +334,7 @@ def prove_watch(state, mode):
         diagnostics = HostDiagnostics(host)
         session = fixture.command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6-sol", "--tools", "watch_github_pr",
+            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6.2-sol", "--tools", "watch_github_pr",
             "--permission-mode", "ask",
         )["context"]["session"]
         fixture.message(case, store, "message", session, "Watch the pull request")

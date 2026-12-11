@@ -2352,6 +2352,14 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "ALTER TABLE session DROP COLUMN next_position",
+        },
+        .mysql = &.{
+            "ALTER TABLE session DROP COLUMN next_position",
+        },
+    },
+    .{
+        .sqlite = &.{
             "ALTER TABLE session_state ADD COLUMN turn_continues INTEGER NOT NULL DEFAULT 0 CHECK(turn_continues IN (0,1))",
             "UPDATE session_state SET turn_continues=1 WHERE EXISTS(SELECT 1 FROM turn t WHERE t.session_ref=session_state.session_ref AND t.outcome_at=0 AND t.continuation_operation_id=t.operation_id)",
             "ALTER TABLE turn RENAME TO turn_before_continues",

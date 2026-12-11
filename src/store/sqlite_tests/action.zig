@@ -180,7 +180,7 @@ test "a stale Action settlement leaves the Store byte-identical" {
     };
     const guarded = try Snapshot.take(&storage, tmp.dir);
     defer guarded.deinit();
-    const unclaimed = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session", .{});
+    const unclaimed = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state", .{});
     {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
@@ -195,10 +195,10 @@ test "a stale Action settlement leaves the Store byte-identical" {
     try std.testing.expectEqualSlices(u8, guarded.database, refused.database);
     try std.testing.expectEqualSlices(u8, guarded.log, refused.log);
     try std.testing.expectEqual(guarded.ids, refused.ids);
-    try std.testing.expectEqual(unclaimed, try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session", .{}));
+    try std.testing.expectEqual(unclaimed, try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM content WHERE CAST(payload AS TEXT)='A result the guard refuses.'", .{}));
 
-    const position = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session", .{});
+    const position = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state", .{});
     const content_id = storage.identities().next.get(.content_id);
     try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(open, .failed, "A later result is stored.", .{})).outcome);
     try std.testing.expectEqual(position, try store_testing.sqlite_only.queryU64(&storage, "SELECT acceptance_position FROM action_operation WHERE resolution_code='failed'", .{}));

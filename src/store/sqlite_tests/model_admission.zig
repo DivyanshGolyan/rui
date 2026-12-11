@@ -267,7 +267,7 @@ test "one committed selection freezes its settings and input prefix" {
     );
 
     try std.testing.expectEqual(@as(i64, 0), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT count(*) FROM conversation_entry"));
-    try std.testing.expectEqual(@as(i64, 4), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT next_position FROM session"));
+    try std.testing.expectEqual(@as(i64, 4), try sqlite.pragmaInt(storage.sqliteDatabase(), "SELECT next_position FROM session_state"));
 
     var admitted = (try storage.admitNextModelAttempt(.{})).?;
     const binding = try admitted.permit.consume();
@@ -595,8 +595,8 @@ test "runnable discovery measures eligible ineligible and history populations in
                 try sqlite.exec(
                     database,
                     "INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode," ++
-                        "output_schema_content_id,revision,next_position,created_at,created_seq,workspace_digest,workspace_key) " ++
-                        "VALUES('st0ped','/','codex','model-a',1,1,0,NULL,1,1,1,1000000,zeroblob(32),1000000)",
+                        "output_schema_content_id,revision,created_at,created_seq,workspace_digest,workspace_key) " ++
+                        "VALUES('st0ped','/','codex','model-a',1,1,0,NULL,1,1,1000000,zeroblob(32),1000000)",
                 );
                 const insert = try std.testing.allocator.printSentinel(
                     "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
@@ -613,8 +613,8 @@ test "runnable discovery measures eligible ineligible and history populations in
             const eligible_insert = try std.testing.allocator.printSentinel(
                 "WITH RECURSIVE sequence(value) AS (VALUES(0) UNION ALL SELECT value+1 FROM sequence WHERE value+1<{0}) " ++
                     "INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode," ++
-                    "output_schema_content_id,revision,next_position,created_at,created_seq,workspace_digest,workspace_key) " ++
-                    "SELECT printf('%06d',value),'/','codex','model-a',1,1,0,NULL,1,1,1,value+1,zeroblob(32),value+1 FROM sequence; " ++
+                    "output_schema_content_id,revision,created_at,created_seq,workspace_digest,workspace_key) " ++
+                    "SELECT printf('%06d',value),'/','codex','model-a',1,1,0,NULL,1,1,value+1,zeroblob(32),value+1 FROM sequence; " ++
                     "WITH RECURSIVE sequence(value) AS (VALUES(0) UNION ALL SELECT value+1 FROM sequence WHERE value+1<{0}) " ++
                     "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admitted_at,source_kind) " ++
                     "SELECT {1}+value,printf('%06d',value),printf('eligible-%d',value),NULL,1,1,1 FROM sequence",
@@ -730,7 +730,7 @@ test "model admission work excludes failed historical Operation population" {
             const session = try configureTestSession(&storage, "config");
             try submitTestMessage(&storage, &tmp, "input", "input", session.slice(), "retain");
             const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try store_testing.sqlite_only.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session SET next_position=100001", .{});
+            try store_testing.sqlite_only.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL; UPDATE session_state SET next_position=100001", .{});
             const insert = try sqlite.prepare(storage.sqliteDatabase(), "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL " ++
                 "SELECT value+1 FROM sequence WHERE value<?1) " ++
                 "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose," ++
@@ -1020,7 +1020,7 @@ test "a model admission whose Session moves between its selection and its facts 
     try submitTestMessage(&storage, &tmp, "moved-head-input", "moved-head-message", session.slice(), "work");
     var interleave: TestingStatementInterleave = .{
         .sql = model_admission_domain.selected_context_sql,
-        .write = "UPDATE session SET next_position=next_position+1",
+        .write = "UPDATE session_state SET next_position=next_position+1",
         .database = storage.sqliteDatabase(),
     };
     interleave.arm();
