@@ -2369,6 +2369,9 @@ const expression_markers = [_]ExpressionMarker{
     .{ .name = "count_where", .arity = 1, .sqlite = "count(*) FILTER (WHERE " ++ arg_a ++ ")", .mysql = "count(CASE WHEN " ++ arg_a ++ " THEN 1 END)" },
     .{ .name = "max_where", .arity = 2, .sqlite = "max(" ++ arg_a ++ ") FILTER (WHERE " ++ arg_b ++ ")", .mysql = "max(CASE WHEN " ++ arg_b ++ " THEN " ++ arg_a ++ " END)" },
     .{ .name = "list", .arity = 1, .sqlite = "group_concat(" ++ arg_a ++ ",',')", .mysql = "GROUP_CONCAT(" ++ arg_a ++ " SEPARATOR ',')" },
+    .{ .name = "json_list", .arity = 1, .sqlite = "json_group_array(" ++ arg_a ++ ")", .mysql = "JSON_ARRAYAGG(" ++ arg_a ++ ")" },
+    .{ .name = "json", .arity = 1, .sqlite = "json(" ++ arg_a ++ ")", .mysql = "CAST(" ++ arg_a ++ " AS JSON)" },
+    .{ .name = "json_length", .arity = 2, .sqlite = "json_array_length(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_LENGTH(" ++ arg_a ++ "," ++ arg_b ++ ")" },
     .{ .name = "served", .arity = 1, .sqlite = "rui_served(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ served_slots ++ "))" },
     .{ .name = "admits", .arity = 1, .sqlite = "rui_admits(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ admits_slots ++ "))" },
     .{
@@ -2504,6 +2507,7 @@ const functions = [_]struct { name: []const u8, arguments: ?usize, mysql: []cons
     .{ .name = "abs", .arguments = 1, .mysql = "abs" },
     .{ .name = "coalesce", .arguments = null, .mysql = "coalesce" },
     .{ .name = "count", .arguments = 1, .mysql = "count" },
+    .{ .name = "json_object", .arguments = null, .mysql = "JSON_OBJECT" },
     .{ .name = "length", .arguments = 1, .mysql = "length" },
     .{ .name = "max", .arguments = 1, .mysql = "max" },
     .{ .name = "max", .arguments = 2, .mysql = "GREATEST" },
@@ -3221,6 +3225,8 @@ test "each marker renders its SQLite spelling" {
     try std.testing.expectEqualStrings("count(*) FILTER (WHERE a.authorized=0 AND (x IS 1))", comptime render(.sqlite, "@count_where(a.authorized=0 AND @same(x,1))"));
     try std.testing.expectEqualStrings("max(a.decided_at) FILTER (WHERE r.permission_mode=0)", comptime render(.sqlite, "@max_where(a.decided_at,r.permission_mode=0)"));
     try std.testing.expectEqualStrings("group_concat(tool.name,',')", comptime render(.sqlite, "@list(tool.name)"));
+    try std.testing.expectEqualStrings("json_group_array(tool.name)", comptime render(.sqlite, "@json_list(tool.name)"));
+    try std.testing.expectEqualStrings("json_array_length(t.detail,'$.provider')", comptime render(.sqlite, "@json_length(t.detail,'$.provider')"));
 }
 
 test "canonical form classification keeps filtered count portable inside an aggregate case" {
@@ -3325,6 +3331,9 @@ test "each marker renders its MySQL spelling" {
     try std.testing.expectEqualStrings("count(CASE WHEN a.authorized=0 AND (x <=> 1) THEN 1 END)", comptime render(.mysql, "@count_where(a.authorized=0 AND @same(x,1))"));
     try std.testing.expectEqualStrings("max(CASE WHEN r.permission_mode=0 THEN a.decided_at END)", comptime render(.mysql, "@max_where(a.decided_at,r.permission_mode=0)"));
     try std.testing.expectEqualStrings("GROUP_CONCAT(tool.name SEPARATOR ',')", comptime render(.mysql, "@list(tool.name)"));
+    try std.testing.expectEqualStrings("JSON_ARRAYAGG(tool.name)", comptime render(.mysql, "@json_list(tool.name)"));
+    try std.testing.expectEqualStrings("CAST(x AS JSON)", comptime render(.mysql, "@json(x)"));
+    try std.testing.expectEqualStrings("JSON_LENGTH(t.detail,'$.provider')", comptime render(.mysql, "@json_length(t.detail,'$.provider')"));
     try std.testing.expectEqualStrings("GREATEST(a, b)>LEAST(c,d) AND max(e)=1 AND f='@octets(g)'", comptime render(.mysql, "max(a, b)>min(c,d) AND max(e)==1 AND f='@octets(g)'"));
 }
 
@@ -3420,6 +3429,7 @@ test "a statement calls only the functions every engine spells, by argument coun
         comptime statementError(.read, "SELECT created_seq FROM session WHERE CAST(provider AS BLOB)=1", struct {}, Seq).?,
     );
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT created_seq FROM session WHERE created_seq BETWEEN 1 AND 2", struct {}, Seq));
+    try std.testing.expectEqualStrings("JSON_OBJECT('rui',CAST('[]' AS JSON))", comptime render(.mysql, "json_object('rui',@json('[]'))"));
     try std.testing.expectEqualStrings("payload=REPEAT(X'00',byte_length)", comptime render(.mysql, "payload=zeroblob(byte_length)"));
     try std.testing.expectEqualStrings("substr(content.payload,1,1024)", comptime render(.sqlite, "substr(@payload(content),1,1024)"));
     try std.testing.expectEqualStrings("SUBSTRING(CASE WHEN content.content_id IS NOT NULL THEN coalesce(content.head,X'') END,1,1024)", comptime render(.mysql, "substr(@payload(content),1,1024)"));
