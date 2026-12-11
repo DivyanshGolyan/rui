@@ -597,7 +597,8 @@ const item_entry_sync = [_][:0]const u8{
     "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,recorded_at) " ++
         "SELECT o.session_ref,NULL," ++ group_position ++ ",7,o.turn_id,o.operation_id,1 FROM model_call o WHERE o.resolution_code='tool_proposals' AND " ++ group_unplaced ++ " " ++
         "AND EXISTS(SELECT 1 FROM model_output_item c WHERE c.operation_id=o.operation_id AND c.item_kind=3) " ++
-        "AND NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=o.session_ref AND e.session_position=" ++ group_position ++ ")",
+        "AND NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=o.session_ref AND e.session_position=" ++ group_position ++ ") " ++
+        "AND NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_operation_id=o.operation_id AND e.entry_kind=7)",
 };
 
 const group_calls_from = "FROM model_output_item c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal WHERE c.operation_id=o.operation_id AND c.item_kind=3";

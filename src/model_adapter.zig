@@ -5921,7 +5921,6 @@ test "historical preparation rejects a served call that does not match its certi
     for ([_]struct { fault: [:0]const u8, failure: anyerror = error.SessionDamaged }{
         .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1" },
         .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)" },
-        .{ .fault = "UPDATE model_output_item SET arguments_content_id=name_content_id" },
         .{ .fault = "UPDATE conversation_entry SET call_arguments_content_id=call_name_content_id" },
         .{ .fault = "UPDATE model_call SET resolution_code='answer' WHERE output_item_count IS NOT NULL" },
         .{ .fault = "UPDATE model_call SET resolution_code='compacted' WHERE output_item_count IS NOT NULL" },

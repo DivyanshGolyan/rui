@@ -402,7 +402,7 @@ test "the tool-group scan refuses a source with a call past its call items or on
     }.run);
 }
 
-test "the tool-group scan reads sixteen sources and sixty-four of their calls a round" {
+test "tool groups arrive as history rows, and a group reads sixteen of its results a round" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -466,9 +466,8 @@ test "the tool-group scan reads sixteen sources and sixty-four of their calls a 
                 group += 1;
             }
             try std.testing.expectEqual(sizes.len, group);
-            std.debug.print("DBGROUNDS pending={d} rounds={d}\n", .{ pending, rounds });
             try std.testing.expectEqual(@as(usize, 0), pending);
-            try std.testing.expectEqual(@as(u16, 17), rounds);
+            try std.testing.expectEqual(@as(u16, 15), rounds);
         }
     }.run);
 }

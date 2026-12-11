@@ -251,6 +251,7 @@ test "historical preparation rejects missing extra and reordered sibling classif
             .{ .sql = "DELETE FROM model_output_item WHERE operation_id IN (SELECT operation_id FROM model_output_item WHERE call_ordinal IS NOT NULL)" },
             .{ .sql = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1", .corrupts_bytes = true },
         }) |fault| {
+            errdefer std.debug.print("fault: {s} covered={}\n", .{ fault.sql, covered });
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
