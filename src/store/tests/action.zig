@@ -680,10 +680,14 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                     try std.testing.expectError(error.CorruptStore, storage.nextCoreWork(capacity));
                 } else {
                     if (runner != .bash) try std.testing.expect(try storage.nextCoreWork(capacity) != null);
-                    const selected = (try storage.nextAction(runner, capacity)).?;
-                    const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                     var input: action_domain.ActionExecutionInput = undefined;
-                    try std.testing.expectError(error.CorruptStore, storage.readActionExecutionInput(runner, binding, &input));
+                    if (runner == .bash) {
+                        try std.testing.expectError(error.CorruptStore, storage.admitNextBash(capacity, 1234, .{}, &input));
+                    } else {
+                        const selected = (try storage.nextAction(runner, capacity)).?;
+                        const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
+                        try std.testing.expectError(error.CorruptStore, storage.readActionExecutionInput(runner, binding, &input));
+                    }
                 }
                 try std.testing.expect(storage.isFenced());
                 return;
@@ -809,21 +813,25 @@ test "runner action seam covers selection admission input settlement stop and re
                         if (runner == .bash) try std.testing.expectEqual(resolve_rounds + write_rounds, storage.testing_content_work.rounds);
                     } else {
                         const admission_rounds = storage.testing_content_work.rounds;
-                        const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
+                        var input: action_domain.ActionExecutionInput = undefined;
+                        const binding = if (runner == .bash)
+                            (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 1234, .{}, &input)).?.permit.binding
+                        else
+                            (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                         if (runner == .bash) try std.testing.expectEqual(admission_rounds + write_rounds, storage.testing_content_work.rounds);
                         try std.testing.expectEqual(selected.action_id, binding.action_id);
-                        var input: action_domain.ActionExecutionInput = undefined;
-                        try storage.readActionExecutionInput(runner, binding, &input);
+                        if (runner != .bash) try storage.readActionExecutionInput(runner, binding, &input);
                         try std.testing.expectEqualDeep(binding, input.binding);
                         try std.testing.expectEqualStrings(session.slice(), input.session.slice());
                         try std.testing.expectEqual(@as(usize, 32), input.sender_handle.slice().len);
                         try std.testing.expectEqual(@as(u64, if (runner == .bash) 5678 else 1234), input.timeout_ms);
                         try std.testing.expectEqual(@as(u64, arguments.len), input.arguments.length);
                         try std.testing.expectEqualSlices(u8, &protocol.contentDigest(arguments), &input.arguments.digest);
-                        inline for (.{ .bash, .mcp, .read_image, .github_pr_watch, .timer }) |other| {
-                            if (runner != other) try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(other, binding, &input));
+                        inline for (.{ .mcp, .read_image, .github_pr_watch, .timer }) |other| {
+                            var other_input: action_domain.ActionExecutionInput = undefined;
+                            if (runner != other) try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(other, binding, &other_input));
                         }
-                        try storage.readActionExecutionInput(runner, binding, &input);
+                        if (runner != .bash) try storage.readActionExecutionInput(runner, binding, &input);
                         if (runner == .bash) {
                             try std.testing.expectEqualStrings(workspace, input.runner.bash.workspace.slice());
                         } else if (runner == .read_image) {
@@ -1007,7 +1015,6 @@ test "read_image exact permission frozen workspace capacity background and stop 
                 const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                 try storage.readActionExecutionInput(.read_image, binding, &input);
                 try std.testing.expectEqualStrings(workspace, input.runner.read_image.workspace.slice());
-                try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.bash, binding, &input));
                 var wrong = binding;
                 wrong.turn_id += 1;
                 try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.read_image, wrong, &input));
@@ -1200,22 +1207,17 @@ test "native promotion keeps one attempted invocation and receipt while final in
             const session = try shared_fixtures.configureTestSessionWithMode(&storage, "configure", "bypass");
             const action = try NativePromotion.propose(&storage, &tmp, session.slice());
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
-            const selected = (try storage.nextAction(.bash, .fromFree(2, true))).?;
-            const binding = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
             var input: action_domain.ActionExecutionInput = undefined;
-            try storage.readActionExecutionInput(.bash, binding, &input);
-            const sender = input.sender_handle;
-            const arguments = input.arguments;
+            const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
+            try std.testing.expectEqual(action, binding.action_id);
 
             var command = try NativePromotion.command(session.slice(), "promote-existing-attempt", action);
             const accepted = storage.backgroundAction(.{ .command = &command }, .{});
             try std.testing.expect(accepted == .accepted and accepted.accepted.selection.kind == .background);
             const receipt_position = accepted.accepted.selection.position;
             const receipt_content = try store_testing.queryU64(&storage, "SELECT background_content_id FROM action_operation WHERE action_id=?1", .{action});
-            try storage.readActionExecutionInput(.bash, binding, &input);
-            try std.testing.expectEqualSlices(u8, sender.slice(), input.sender_handle.slice());
-            try std.testing.expectEqualDeep(arguments, input.arguments);
-            try std.testing.expectEqual(@as(u64, 30_000), input.timeout_ms);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN model_output_item i ON i.operation_id=a.parent_operation_id AND i.call_ordinal=a.call_ordinal " ++
+                "JOIN content c ON c.content_id=i.arguments_content_id WHERE a.action_id=?1 AND a.attempt_ordinal=1 AND a.sender_handle=?2 AND a.attempt_timeout_ms=30000 AND c.byte_length=?3", .{ action, input.sender_handle.slice(), input.arguments.length }));
             const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try NativePromotion.expectCount(&storage, &tmp, session.slice(), "1");
             try NativePromotion.finishModel(&storage, &tmp, continuation);
@@ -2222,10 +2224,9 @@ test "EXR-10 an Action read projects a compound Resolution as its owned parts va
                 try submitTestMessage(&storage, &tmp, "resolution-corruption-input", "resolution-corruption-message", session.slice(), "run");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try settleTwoActionsForTesting(&storage, &tmp, model, "resolution-corruption-calls");
-                const binding = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 30_000, .{})).?.permit.binding;
+                var input: action_domain.ActionExecutionInput = undefined;
+                const binding = (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 30_000, .{}, &input)).?.permit.binding;
                 if (damage == .none) {
-                    var input: action_domain.ActionExecutionInput = undefined;
-                    try storage.readActionExecutionInput(.bash, binding, &input);
                     try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "first", "starting")) == .accepted);
                     try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "雪")) == .accepted);
                 }
@@ -2298,9 +2299,8 @@ test "an Action Resolution or value a database team deleted reads as unavailable
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, "gone-session", "bypass");
                 const action = try NativePromotion.promoted(&storage, &tmp, session.slice());
-                const effect = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
-                try storage.readActionExecutionInput(.bash, effect, &input);
+                const effect = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
                 const handle = input.sender_handle.slice();
                 var next: ?store_core.AttemptBinding = null;
                 const content_id = switch (route) {
@@ -2415,9 +2415,8 @@ test "APV-4 publication rollback leaves no partial rows" {
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-session", "bypass");
                 const action_id = if (background) try NativePromotion.promoted(&storage, &tmp, session.slice()) else try NativePromotion.propose(&storage, &tmp, session.slice());
-                const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
-                try storage.readActionExecutionInput(.bash, binding, &input);
+                _ = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?;
                 const handle = input.sender_handle.slice();
                 const before_rollback = try ValueRowCounts.read(&storage);
                 try std.testing.expectError(error.InjectedCommitFailure, storage.publishActionValueForTesting(handle, "rollback", "rollback payload", .{ .before_commit = true }));
@@ -2439,9 +2438,8 @@ test "APV-5 publication keys replay or conflict across sender lifecycle" {
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-session", "bypass");
                 const action_id = if (background) try NativePromotion.promoted(&storage, &tmp, session.slice()) else try NativePromotion.propose(&storage, &tmp, session.slice());
-                const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
-                try storage.readActionExecutionInput(.bash, binding, &input);
+                const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
                 const handle = input.sender_handle.slice();
                 const first = try storage.publishActionValue(handle, "first", "one");
                 try std.testing.expect(first == .accepted);
@@ -2480,9 +2478,8 @@ test "APV-5 publication keys replay or conflict across sender lifecycle" {
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-resolved", "bypass");
                 _ = try NativePromotion.promoted(&storage, &tmp, session.slice());
-                const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
-                try storage.readActionExecutionInput(.bash, binding, &input);
+                const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
                 const handle = input.sender_handle.slice();
                 const first = try storage.publishActionValue(handle, "saved", "value");
                 try std.testing.expect(first == .accepted);
@@ -2510,9 +2507,8 @@ test "APV-12 publication receipts identify foreground and background values" {
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-session", "bypass");
                 const action_id = if (background) try NativePromotion.promoted(&storage, &tmp, session.slice()) else try NativePromotion.propose(&storage, &tmp, session.slice());
-                const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
-                try storage.readActionExecutionInput(.bash, binding, &input);
+                _ = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?;
                 const handle = input.sender_handle.slice();
                 const first = try storage.publishActionValue(handle, "first", "one");
                 try std.testing.expect(first == .accepted);
@@ -2536,9 +2532,8 @@ test "a publication never finishes the Action or changes its Resolution" {
             defer storage.close() catch unreachable;
             const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-status", "bypass");
             const action_id = try NativePromotion.propose(&storage, &tmp, session.slice());
-            const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
             var input: action_domain.ActionExecutionInput = undefined;
-            try storage.readActionExecutionInput(.bash, binding, &input);
+            const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
             try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "saved", "value")) == .accepted);
             var read: @import("../../action_read.zig").Read = undefined;
             try storage.readAction(&.{ .session = session, .action_id = action_id }, &read);
@@ -2562,9 +2557,8 @@ test "APV-6 oversized values leave no partial rows" {
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-session", "bypass");
                 const action_id = if (background) try NativePromotion.promoted(&storage, &tmp, session.slice()) else try NativePromotion.propose(&storage, &tmp, session.slice());
-                const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
-                try storage.readActionExecutionInput(.bash, binding, &input);
+                _ = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?;
                 const handle = input.sender_handle.slice();
                 try std.testing.expect((try storage.publishActionValue(handle, "first", "one")) == .accepted);
                 const before_oversized = try ValueRowCounts.read(&storage);
@@ -2587,9 +2581,8 @@ test "APV-7 background backlog refuses overflow without partial rows" {
             defer storage.close() catch unreachable;
             const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-session", "bypass");
             const action_id = try NativePromotion.promoted(&storage, &tmp, session.slice());
-            const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
             var input: action_domain.ActionExecutionInput = undefined;
-            try storage.readActionExecutionInput(.bash, binding, &input);
+            _ = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?;
             const handle = input.sender_handle.slice();
             try std.testing.expect((try storage.publishActionValue(handle, "first", "one")) == .accepted);
             for (1..32) |index| {
@@ -2616,9 +2609,8 @@ test "APV-8 stopped and retired senders reject new values" {
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-session", "bypass");
                 const action_id = if (background) try NativePromotion.promoted(&storage, &tmp, session.slice()) else try NativePromotion.propose(&storage, &tmp, session.slice());
-                const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
-                try storage.readActionExecutionInput(.bash, binding, &input);
+                const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
                 const handle = input.sender_handle.slice();
                 try std.testing.expect((try storage.publishActionValue(handle, "first", "one")) == .accepted);
                 if (background) {
@@ -2654,9 +2646,8 @@ test "APV-9 resolved Actions reject fresh publications" {
             defer storage.close() catch unreachable;
             const session = try shared_fixtures.configureTestSessionWithMode(&storage, "values-resolved", "bypass");
             const action_id = try NativePromotion.promoted(&storage, &tmp, session.slice());
-            const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
             var input: action_domain.ActionExecutionInput = undefined;
-            try storage.readActionExecutionInput(.bash, binding, &input);
+            const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
             const handle = input.sender_handle.slice();
             try std.testing.expect((try storage.publishActionValue(handle, "saved", "value")) == .accepted);
             _ = try storage.settleActionAttempt(binding, .succeeded, "done", .{});
@@ -2682,9 +2673,8 @@ test "action value pages preserve delivery state" {
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configureTestSessionWithMode(&storage, "page-session", "bypass");
                 const action_id = if (background) try NativePromotion.promoted(&storage, &tmp, session.slice()) else try NativePromotion.propose(&storage, &tmp, session.slice());
-                const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
-                try storage.readActionExecutionInput(.bash, binding, &input);
+                const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
                 for (0..20) |index| {
                     var key: [32]u8 = undefined;
                     var text: [32]u8 = undefined;
@@ -2764,9 +2754,9 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
             const peer = try shared_fixtures.configurePeerSender(&storage, "value-provenance-peer");
             const peer_send = try shared_fixtures.proposeMessageAgent(&storage, &tmp, peer.slice(), session.slice(), "");
             const action_id = try NativePromotion.promoted(&storage, &tmp, session.slice());
-            const binding = (try storage.admitActionAttempt(.{ .action_id = action_id, .runner = .bash, .background = true }, 30_000, .{})).?.permit.binding;
             var input: action_domain.ActionExecutionInput = undefined;
-            try storage.readActionExecutionInput(.bash, binding, &input);
+            const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
+            try std.testing.expectEqual(action_id, binding.action_id);
             for (0..20) |index| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "value-{d}", .{index});

@@ -777,9 +777,8 @@ test "Full reports every closed Action resolution without fencing" {
             try allow.key.set("shutdown-report-allow");
             try allow.session.set(session.slice());
             try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
-            const action_binding = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
             var input: ActionExecutionInput = undefined;
-            try storage.readActionExecutionInput(.bash, action_binding, &input);
+            const action_binding = (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}, &input)).?.permit.binding;
             try std.testing.expectEqual(@as(u64, 1234), input.timeout_ms);
             try std.testing.expectEqual(
                 ActionSettlement.Outcome.effect,
@@ -1363,7 +1362,8 @@ test "Current lists each unresolved background Action with its start, value coun
             try submitTestMessage(&storage, &tmp, "background-list-file", "background-list-message", session.slice(), "propose");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, model, "background-list-calls");
-            const running = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 30_000, .{})).?.permit.binding;
+            var input: ActionExecutionInput = undefined;
+            const running = (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 30_000, .{}, &input)).?.permit.binding;
             const waiting = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
             try std.testing.expect(waiting != running.action_id);
 
@@ -1405,8 +1405,6 @@ test "Current lists each unresolved background Action with its start, value coun
                 .{ .action = waiting, .attempted = false, .values = 0, .latest = null },
             });
 
-            var input: ActionExecutionInput = undefined;
-            try storage.readActionExecutionInput(.bash, running, &input);
             try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "first", "one")) == .accepted);
             try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "\r\n  second value\nmore detail")) == .accepted);
             try check.report(&storage, &tmp, session.slice(), &.{

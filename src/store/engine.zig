@@ -21,6 +21,7 @@ pub const Failure = error{
     StoreConnectionLost,
     CommitOutcomeUnknown,
     OwnershipLost,
+    GroupRolledBack,
     BindFailed,
     IntegerOutOfRange,
     StatementPrepareFailed,

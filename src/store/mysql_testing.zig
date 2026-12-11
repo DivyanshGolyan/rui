@@ -1465,6 +1465,39 @@ test "store.mysql live a write whose count is a refusal keeps COMMIT out of its 
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000404", .{}));
 }
 
+test "store.mysql live a refusal after writes inside a held group rolls the group back, and the redo pass saves each write alone until the pass closes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    try storage.queue().write(insertHeld, .{ &storage, 9000500 });
+    try std.testing.expect(storage.engine.mysql.inTransaction());
+    try storage.queue().write(insertHeld, .{ &storage, 9000501 });
+    if (storage.queue().write(insertRefused, .{ &storage, 9000502, 9000599 })) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expect(storage.redoPending());
+    try std.testing.expect(!storage.engine.mysql.inTransaction());
+    try std.testing.expect(!storage.isFenced());
+    try storage.closePass();
+    try storage.finishRedo();
+    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 9000500 AND 9000502", .{}));
+    try storage.queue().write(insertHeld, .{ &storage, 9000500 });
+    try std.testing.expect(!storage.engine.mysql.inTransaction());
+    try storage.closeGroup();
+    _ = try storage.durableTicket();
+    try std.testing.expectError(error.LiveGuard, storage.queue().write(insertRefused, .{ &storage, 9000502, 9000599 }));
+    try storage.queue().write(insertHeld, .{ &storage, 9000501 });
+    try std.testing.expect(!storage.engine.mysql.inTransaction());
+    try storage.closePass();
+    try storage.queue().write(insertHeld, .{ &storage, 9000503 });
+    try std.testing.expect(storage.engine.mysql.inTransaction());
+    try storage.closePass();
+    try std.testing.expectEqual(@as(u64, 3), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 9000500 AND 9000503", .{}));
+    try std.testing.expect(!storage.isFenced());
+}
+
 test "store.mysql live a write whose check fails after its COMMIT ran fences the Store, and the save stands" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

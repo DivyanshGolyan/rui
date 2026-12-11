@@ -831,7 +831,7 @@ const owed_ending_facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("child") ++ ",e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
         action_domain.ending_stop_sql ++ " FROM session_inbox e @index(session_inbox_open) JOIN turn t ON t.turn_id=e.source_id " ++
-        "JOIN session child ON child.session_ref=t.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
+        "JOIN session child ON child.session_ref=t.session_ref JOIN session_state child_state ON child_state.session_ref=child.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
         "WHERE e.applied_at=0 AND e.kind='ending' AND e.source_id=?1 AND e.message_delivered=0 AND " ++ session_inbox.present("e.target_ref"),
     .Args = struct { turn_id: u64 },
     .Row = struct {
@@ -1578,8 +1578,8 @@ const stop_target = rsql.Read(.{
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=1) AS in_flight," ++
         turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++
-        "(SELECT source_ref FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref=?1) AS owed_cause,(SELECT cause_position FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref=?1) AS owed_position " ++
-        "FROM session WHERE session_ref=?1",
+        "(SELECT source_ref FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_cause,(SELECT cause_position FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_position " ++
+        "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
         session: rsql.SessionHead,
@@ -1621,13 +1621,13 @@ const cancellable_actions = rsql.Read(.{
 });
 
 const settle_owed_stop = rsql.Write(.{
-    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='applied' WHERE applied_at=0 AND kind='stop' AND target_ref=?1",
+    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='applied' WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1",
     .Args = struct { session: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 const close_gone_stop = rsql.Write(.{
-    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='gone' WHERE applied_at=0 AND kind='stop' AND target_ref=?1",
+    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='gone' WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1",
     .Args = struct { session: []const u8 },
     .expect = .{ .at_most = 1 },
 });
@@ -2117,7 +2117,7 @@ pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) 
 }
 
 const retry_target = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s WHERE s.session_ref=?1",
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, retry_offer: ?rsql.Positive },
     .cardinality = .optional,
@@ -2267,7 +2267,7 @@ const selected_model = rsql.Read(.{
 const target_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
-        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1",
+        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,
@@ -2435,7 +2435,7 @@ pub const InterruptModel = struct {
 const decision_action = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_at=0 OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id," ++
         "EXISTS(SELECT 1 FROM session_inbox f WHERE f.target_ref=?2 AND f.kind='approval' AND f.source_id=a.action_id AND f.position IS NOT NULL) AS forwarded " ++
-        "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref " ++
+        "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
     .Args = struct { action_id: u64, target: []const u8 },
     .Row = struct { session: rsql.SessionHead, authorized: bool, background: bool, stopped: bool, unresolved: bool, turn_open: bool, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, forwarded: bool },
