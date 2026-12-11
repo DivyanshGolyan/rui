@@ -103,14 +103,7 @@ test "loaded tools configure defaults equality membership and reachability, and 
     }.run);
 }
 
-const detail_mismatches = blk: {
-    var terms: []const u8 = "";
-    for (std.enums.values(tool_record.Owner)) |owner| {
-        terms = terms ++ " OR @json_length(t.detail,'$." ++ @tagName(owner) ++ "')<>(SELECT count(*) FROM tool_set_member m JOIN tool_record r ON r.tool_record_id=m.tool_record_id " ++
-            "WHERE m.tool_set_id=t.tool_set_id AND r.owner='" ++ @tagName(owner) ++ "')";
-    }
-    break :blk "SELECT count(*) FROM tool_set t WHERE t.detail IS NULL" ++ terms;
-};
+const detail_mismatches = "SELECT count(*) FROM tool_set t WHERE t.detail IS NULL OR @distinct(@json(t.detail),@json(" ++ tool_set_domain.detailSql("t.tool_set_id") ++ "))";
 
 fn expectDetailsMatchMembers(storage: *Store) !void {
     try std.testing.expect(try store_testing.queryU64(storage, "SELECT count(*) FROM tool_set", .{}) >= 3);
