@@ -105,7 +105,10 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
     };
     if (request.creating) {
         out.tools = creationTools(request.tools, request.model, request.tool_result_images, request.can_read_images);
-        out.permission_mode = creationPermission(request.permission_mode).*;
+        out.permission_mode = if (request.permission_mode.state == .omitted and request.parent != null)
+            choice(.value, @tagName(request.parent.?.permission_mode))
+        else
+            creationPermission(request.permission_mode).*;
         if (request.permission_mode.state == .omitted) if (request.preferences.permission_mode) |saved| {
             if (std.meta.stringToEnum(@import("cli_value.zig").PermissionMode, saved)) |mode| {
                 if (request.parent == null or request.parent.?.permission_mode != .ask or mode == .ask) {
@@ -252,7 +255,7 @@ fn creationFieldCases() !void {
             } else try std.testing.expect(resolved.tools == &tools);
             try std.testing.expect(resolved.loaded_tools == &loaded);
             try std.testing.expectEqual(if (permission_state == .omitted) input.FieldState.value else permission_state, resolved.permission_mode.state);
-            try std.testing.expectEqualStrings(if (permission_state == .omitted) "bypass" else "ask", resolved.permission_mode.value.slice());
+            try std.testing.expectEqualStrings(if (permission_state == .omitted and !has_parent) "bypass" else "ask", resolved.permission_mode.value.slice());
             if (effort_state == .value) {
                 try std.testing.expectEqual(input.FieldState.value, resolved.reasoning_effort.state);
                 try std.testing.expectEqualStrings("high", resolved.reasoning_effort.value.slice());
@@ -264,7 +267,7 @@ fn creationFieldCases() !void {
             try std.testing.expectEqualStrings(if (compact_state == .value) "00042" else model.compact[provider_index], resolved.compaction_trigger.value.slice());
             if (has_parent) {
                 const refusal = resolved.parent_refusal;
-                if (permission_state == .omitted) try std.testing.expect(refusal.? == .permission_mode_wider_than_parent) else try std.testing.expect(refusal == null);
+                try std.testing.expect(refusal == null);
             }
             try std.testing.expectEqual(tools_state, tools.state);
             try std.testing.expectEqual(loaded_state, loaded.state);

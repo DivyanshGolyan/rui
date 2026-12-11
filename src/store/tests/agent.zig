@@ -1201,7 +1201,7 @@ test "received Activity rejects disagreement with their accepted Message source"
     }.run);
 }
 
-test "parent authority refuses omitted defaults across Configure Message and start_agent and preserves refused replay" {
+test "parent authority refuses explicit widening across Configure Message and start_agent and preserves refused replay" {
     try store_testing.forEachEngine(struct {
         const Surface = enum { configure, message, start_agent };
 
@@ -1233,7 +1233,13 @@ test "parent authority refuses omitted defaults across Configure Message and sta
                 try child.key.set("default-child");
                 child.configuration.model.state = .value;
                 try child.configuration.model.value.set("model-a");
-                if (permission_only) child.configuration.tools = try .of(&.{});
+                if (permission_only) {
+                    child.configuration.tools = try .of(&.{});
+                    child.configuration.permission_mode.state = .value;
+                    try child.configuration.permission_mode.value.set("bypass");
+                } else {
+                    child.configuration.tools = try .of(&.{"bash"});
+                }
                 if (surface == .start_agent) {
                     try submitTestMessage(&storage, &tmp, "default-parent-message", "default-parent-message", parent.slice(), "start agents");
                     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1290,6 +1296,34 @@ test "parent authority refuses omitted defaults across Configure Message and sta
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE parent_ref=?1", .{parent.slice()}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE parent_ref=?1 AND model=?2", .{ parent.slice(), "model-a" }));
             };
+        }
+    }.run);
+}
+
+test "child creation inherits restricted parent tools and permission" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("inherit-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            create.configuration.tools = try .of(&.{ "bash", "find_tools", "start_agent" });
+            create.configuration.loaded_tools = try .of(&.{ "find_tools", "start_agent" });
+            try create.configuration.permission_mode.value.set("ask");
+            const parent = (try storage.configure(&create, .{})).accepted.session;
+            var child: wire_request.ConfigureCommand = .{};
+            try child.key.set("inherit-child");
+            child.configuration.parent.state = .value;
+            try child.configuration.parent.value.set(parent.slice());
+            child.configuration.model.state = .value;
+            try child.configuration.model.value.set("model-a");
+            const result = try storage.configure(&child, .{});
+            try std.testing.expect(result == .accepted);
+            const reference = result.accepted.session;
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session child JOIN session parent ON parent.session_ref=child.parent_ref WHERE child.session_ref=?1 AND child.tool_set_id=parent.tool_set_id AND child.loaded_tool_set_id=parent.loaded_tool_set_id AND child.permission_mode=parent.permission_mode", .{reference.slice()}));
         }
     }.run);
 }
