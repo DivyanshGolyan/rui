@@ -1061,6 +1061,8 @@ test "skills schema 56 wire 9 MySQL migration preserves ordinary rows and reache
     try std.testing.expectEqualStrings("\n 1:3", count.written());
     const ordinary_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,e.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,k.chunk_index,HEX(k.bytes) " ++
         "FROM conversation_entry e JOIN content c ON c.content_id=e.content_id LEFT JOIN content_chunk k ON k.content_id=c.content_id ORDER BY e.session_ref,e.entry_ordinal,k.chunk_index";
+    const current_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,e.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,CASE WHEN c.head IS NOT NULL THEN 0 END,HEX(c.head) " ++
+        "FROM conversation_entry e JOIN content c ON c.content_id=e.content_id ORDER BY e.session_ref,e.entry_ordinal";
     var before: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer before.deinit();
     try writeResult(ordinary_rows, &before.writer);
@@ -1072,7 +1074,7 @@ test "skills schema 56 wire 9 MySQL migration preserves ordinary rows and reache
     try std.testing.expectEqualStrings("", result.written());
     var after: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer after.deinit();
-    try writeResult(ordinary_rows, &after.writer);
+    try writeResult(current_rows, &after.writer);
     try std.testing.expectEqualStrings(before.written(), after.written());
     var provenance: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer provenance.deinit();
@@ -1129,6 +1131,8 @@ test "skills schema 58 wire 10 MySQL migration preserves archive refusal and ord
     try std.testing.expectEqualStrings("\n 1:3", count.written());
     const ordinary_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,e.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,k.chunk_index,HEX(k.bytes) " ++
         "FROM conversation_entry e JOIN content c ON c.content_id=e.content_id LEFT JOIN content_chunk k ON k.content_id=c.content_id ORDER BY e.session_ref,e.entry_ordinal,k.chunk_index";
+    const current_rows = "SELECT e.session_ref,e.entry_ordinal,e.session_position,e.entry_kind,e.turn_id,e.source_admission_id,e.source_revision,e.source_operation_id,e.source_item_ordinal,e.content_id,e.recorded_at,HEX(c.digest),c.byte_length,c.private,CASE WHEN c.head IS NOT NULL THEN 0 END,HEX(c.head) " ++
+        "FROM conversation_entry e JOIN content c ON c.content_id=e.content_id ORDER BY e.session_ref,e.entry_ordinal";
     var before: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer before.deinit();
     try writeResult(ordinary_rows, &before.writer);
@@ -1140,7 +1144,7 @@ test "skills schema 58 wire 10 MySQL migration preserves archive refusal and ord
     try std.testing.expectEqualStrings("", result.written());
     var after: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer after.deinit();
-    try writeResult(ordinary_rows, &after.writer);
+    try writeResult(current_rows, &after.writer);
     try std.testing.expectEqualStrings(before.written(), after.written());
     var after_facts: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer after_facts.deinit();

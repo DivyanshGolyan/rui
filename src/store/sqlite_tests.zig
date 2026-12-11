@@ -375,7 +375,7 @@ pub fn writeRows(database: *c.sqlite3, out: *std.Io.Writer) !void {
             const store = std.mem.eql(u8, table.name, "store");
             var names: []const u8 = "";
             for (table.columns) |column| {
-                if (column.stamp or store and (std.mem.eql(u8, column.name, "store_id") or std.mem.startsWith(u8, column.name, "corpus_"))) continue;
+                if (column.stamp or !column.engines.on(.sqlite) or store and (std.mem.eql(u8, column.name, "store_id") or std.mem.startsWith(u8, column.name, "corpus_"))) continue;
                 names = names ++ (if (names.len == 0) "" else ",") ++ column.name;
             }
             break :blk names;
