@@ -579,7 +579,8 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
 fn editsItems(comptime sql: []const u8) bool {
     @setEvalBranchQuota(100 * sql.len + 10_000);
     if (std.mem.startsWith(u8, sql, "SELECT")) return false;
-    for ([_][]const u8{ "model_output_item", "action_operation", "model_call" }) |table| if (std.mem.find(u8, sql, table) != null) return true;
+    for ([_][]const u8{ "INSERT INTO conversation_entry", "UPDATE conversation_entry", "DELETE FROM conversation_entry" }) |write| if (std.mem.startsWith(u8, sql, write)) return false;
+    for ([_][]const u8{ "model_output_item", "action_operation" }) |table| if (std.mem.find(u8, sql, table) != null) return true;
     return false;
 }
 
