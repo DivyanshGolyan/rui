@@ -255,6 +255,7 @@ pub const Effects = struct {
     field: ?Field = null,
     activate: ?Target = null,
     footer: ?FooterDecision = null,
+    cancel_footer_choice: bool = false,
 
     pub const Page = enum {
         keep,
@@ -500,6 +501,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
                 state.area = focus.area;
                 return focus.effects;
             }
+            return .{ .cancel_footer_choice = true };
         },
         else => {},
     };
@@ -939,7 +941,7 @@ test "App input leaves chat gestures to their widgets while the composer takes f
             const press = step(&state, facts, .{ .mouse = .chat_click });
             switch (area) {
                 .main, .button => {
-                    try std.testing.expectEqual(Effects{}, press);
+                    try std.testing.expectEqual(Effects{ .cancel_footer_choice = true }, press);
                     try std.testing.expectEqualDeep(original, state);
                 },
                 .list, .settings_row => {
@@ -949,7 +951,7 @@ test "App input leaves chat gestures to their widgets while the composer takes f
             }
             const pressed = state;
             for ([_]Input.Mouse{ .motion, .click }) |mouse| {
-                try std.testing.expectEqual(Effects{}, step(&state, facts, .{ .mouse = mouse }));
+                try std.testing.expectEqual(Effects{}, step(&state, .{ .session_open = true }, .{ .mouse = mouse }));
                 try std.testing.expectEqualDeep(pressed, state);
             }
             const composer = step(&state, .{ .session_open = true, .mouse_target = .input }, .{ .mouse = .chat_click });

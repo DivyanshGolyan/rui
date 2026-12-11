@@ -24,11 +24,27 @@ pub const Keys = struct {
 };
 
 pub const Activate = *const fn (*anyopaque, *vxfw.EventContext) anyerror!void;
-pub const Candidate = struct { target: app_input.Target, widget: vxfw.Widget, activate: ?Activate = null, activation_context: ?*anyopaque = null };
+pub const Candidate = struct {
+    target: app_input.Target,
+    widget: vxfw.Widget,
+    pointer_cover: ?vxfw.Widget = null,
+    activate: ?Activate = null,
+    activation_context: ?*anyopaque = null,
+};
+const PointerRegion = struct {
+    bounds: focus_place.Rect,
+    cover: ?focus_place.Rect,
+
+    fn contains(self: PointerRegion, row: i32, col: i32) bool {
+        if (self.cover) |cover| if (cover.contains(row, col)) return false;
+        return self.bounds.contains(row, col);
+    }
+};
 pub const Projection = app_input.Projection;
 pub const FocusOwner = struct {
     context: *anyopaque,
     changed: *const fn (*anyopaque) void,
+    cancel_footer_choice: ?*const fn (*anyopaque) void = null,
     hidden_frame: ?*const fn (*anyopaque) void = null,
     cancel_pointer: ?*const fn (*anyopaque) void = null,
     accepts_tab: ?*const fn (*anyopaque) bool = null,
@@ -64,7 +80,7 @@ settings_activate: ?Activate = null,
 settings_activate_context: ?*anyopaque = null,
 focus_frame: app_input.Frame = .{},
 drawn_focus: [std.enums.values(app_input.Target).len]Candidate = undefined,
-focus_rects: [std.enums.values(app_input.Target).len]?focus_place.Rect = @splat(null),
+pointer_regions: [std.enums.values(app_input.Target).len]?PointerRegion = @splat(null),
 list: vxfw.Widget,
 sidebar: SplitView = .{
     .lhs = undefined,
@@ -181,7 +197,7 @@ pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, first_com
 pub fn openSession(self: *Self, ctx: *vxfw.EventContext, session: vxfw.Widget, keys: ?Keys) !void {
     std.debug.assert(self.session == null);
     self.focus_frame = .{};
-    self.focus_rects = @splat(null);
+    self.pointer_regions = @splat(null);
     self.session = session;
     self.session_keys = keys;
     try self.showMain(ctx);
@@ -257,6 +273,9 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
             self.closeSettingsReference();
         },
     }
+    if (effects.cancel_footer_choice) if (self.session_focus) |owner| {
+        if (owner.cancel_footer_choice) |cancel| cancel(owner.context);
+    };
     if (effects.field != null or effects.focus != null) if (self.session_focus) |owner| {
         if (owner.cancel_pointer) |cancel| cancel(owner.context);
         if (effects.field != null or routed != null) owner.changed(owner.context);
@@ -312,7 +331,7 @@ pub fn focusSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
     self.closeMainPresentation();
     self.focus_frame = .{};
-    self.focus_rects = @splat(null);
+    self.pointer_regions = @splat(null);
     self.session = null;
     self.session_keys = null;
     self.session_focus = null;
@@ -355,7 +374,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const key = if (routed == .key_press) routed.key_press else null;
     var input_facts = self.facts(key);
     if (routed == .mouse and input.mouse != .divider_press and routed.mouse.button == .left and routed.mouse.type == .press and !routed.mouse.mods.alt) {
-        for (self.focus_frame.slice(), 0..) |target, i| if (self.focus_rects[i]) |rect| {
+        for (self.focus_frame.slice(), 0..) |target, i| if (self.pointer_regions[i]) |rect| {
             if (rect.contains(routed.mouse.row, routed.mouse.col)) {
                 if (target == .settings_row) {
                     input_facts.mouse_target = null;
@@ -448,11 +467,11 @@ fn focusOwner(self: *const Self) ?FocusOwner {
 
 fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
     self.focus_frame = .{};
-    self.focus_rects = @splat(null);
+    self.pointer_regions = @splat(null);
     if (layout.showsList()) {
         const list = if (layout.split) self.list else self.overview;
-        if (focus_place.find(surface, list) != null) self.appendFocus(.{ .target = .list, .widget = list });
-        if (self.settings_control) |control| if (focus_place.find(surface, control) != null) self.appendFocus(.{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context });
+        if (focus_place.find(surface, list)) |rect| self.appendFocus(surface, .{ .target = .list, .widget = list }, rect);
+        if (self.settings_control) |control| if (focus_place.find(surface, control)) |rect| self.appendFocus(surface, .{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context }, rect);
     }
     if (self.focusOwner()) |owner| {
         var candidates: [std.enums.values(app_input.Target).len]Candidate = undefined;
@@ -471,14 +490,15 @@ fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
             }
         };
         std.mem.sort(Placed, placed[0..count], {}, Order.less);
-        for (placed[0..count]) |item| self.appendFocus(item.candidate);
+        for (placed[0..count]) |item| self.appendFocus(surface, item.candidate, item.rect);
     }
-    for (self.drawn_focus[0..self.focus_frame.count()], 0..) |candidate, i| self.focus_rects[i] = focus_place.find(surface, candidate.widget);
 }
 
-fn appendFocus(self: *Self, candidate: Candidate) void {
+fn appendFocus(self: *Self, surface: vxfw.Surface, candidate: Candidate, bounds: focus_place.Rect) void {
     if (std.mem.indexOfScalar(app_input.Target, self.focus_frame.slice(), candidate.target) != null) return;
-    self.drawn_focus[self.focus_frame.count()] = candidate;
+    const index = self.focus_frame.count();
+    self.drawn_focus[index] = candidate;
+    self.pointer_regions[index] = .{ .bounds = bounds, .cover = if (candidate.pointer_cover) |cover| focus_place.find(surface, cover) else null };
     self.focus_frame.append(candidate.target);
 }
 
@@ -1503,7 +1523,7 @@ test "Root focus projection excludes nested clipped controls and clips negative 
     const surface: vxfw.Surface = .{ .widget = root.widget(), .size = root.size, .buffer = &.{}, .children = &parents };
     root.projectFocus(surface, .{ .split = false, .pane = .session });
     try std.testing.expectEqualSlices(app_input.Target, &.{.effort}, root.focus_frame.slice());
-    try std.testing.expectEqual(focus_place.Rect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.focus_rects[0].?);
+    try std.testing.expectEqual(focus_place.Rect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.pointer_regions[0].?.bounds);
     root.list = fixtures[2].widget();
     root.settings_control = fixtures[3].widget();
     root.session_focus = null;
