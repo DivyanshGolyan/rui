@@ -734,14 +734,13 @@ test "a tree stop owes every descendant below Sessions that already owe a stop, 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            // Each case is a chain below the root, deepest last; true marks a Session that already owes a stop from elsewhere.
-            const Case = struct { name: []const u8, owing: []const bool, sibling: bool };
+            const Case = struct { name: []const u8, chain_already_owing: []const bool, sibling: bool };
             const cases = [_]Case{
-                .{ .name = "child", .owing = &.{ true, false }, .sibling = false },
-                .{ .name = "beside", .owing = &.{ true, false }, .sibling = true },
-                .{ .name = "alternating", .owing = &.{ true, false, true, false }, .sibling = false },
-                .{ .name = "owing-run", .owing = &.{ true, true, true, false }, .sibling = true },
-                .{ .name = "leaf-owes", .owing = &.{ false, false, true }, .sibling = false },
+                .{ .name = "child", .chain_already_owing = &.{ true, false }, .sibling = false },
+                .{ .name = "beside", .chain_already_owing = &.{ true, false }, .sibling = true },
+                .{ .name = "alternating", .chain_already_owing = &.{ true, false, true, false }, .sibling = false },
+                .{ .name = "owing-run", .chain_already_owing = &.{ true, true, true, false }, .sibling = true },
+                .{ .name = "leaf-owes", .chain_already_owing = &.{ false, false, true }, .sibling = false },
             };
             var fixture_id: u64 = 900_000;
             for (cases) |c| {
@@ -750,7 +749,7 @@ test "a tree stop owes every descendant below Sessions that already owe a stop, 
                 var below: [5]Session = undefined;
                 var count: usize = 0;
                 var parent = root;
-                for (c.owing, 0..) |owing, depth| {
+                for (c.chain_already_owing, 0..) |owing, depth| {
                     const session = try configureTestSession(&storage, try std.fmt.bufPrint(&names[1 + depth], "tree-{s}-{d}", .{ c.name, depth }));
                     try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), session.slice() });
                     if (owing) {
