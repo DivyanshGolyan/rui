@@ -656,6 +656,7 @@ pub fn headForTesting(storage: *Store, arena: std.mem.Allocator, session: []cons
 
 pub fn reloadIdentities(storage: *Store) !void {
     try store_core.reloadIdentitiesForTesting(storage);
+    try forgetEffort(storage);
     try rederiveHeads(storage);
 }
 
