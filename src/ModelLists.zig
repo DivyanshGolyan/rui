@@ -98,9 +98,22 @@ pub const Observation = model_observation.Observation;
 const Availability = model_observation.Availability;
 
 pub const Selector = struct { name: connection.Name, generation: u64 };
-pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, selector: ?Selector) !Observation {
+pub const View = union(enum) {
+    providers: ?Selector,
+    discovery: Query,
+};
+
+pub fn write(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, view: View) !Observation {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    switch (view) {
+        .providers => |selector| return self.writeProviders(out, facts, refusals, selector),
+        .discovery => |query| try self.writeDiscovery(out, facts, refusals, query),
+    }
+    return .succeeded;
+}
+
+fn writeProviders(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, selector: ?Selector) !Observation {
     const selected = selector orelse {
         try self.renderLocked(out, facts, refusals);
         return .succeeded;
@@ -168,9 +181,7 @@ pub fn observeModel(self: *Self, facts: []const @import("model_catalog.zig").Ent
     return self.observeModelLocked(facts, refusals, model, out);
 }
 
-pub fn writeDiscovery(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, query: Query) !void {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
+fn writeDiscovery(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, refusals: anytype, query: Query) !void {
     try out.writeAll("\"configured_connections\":[");
     var first = true;
     for (self.connections) |*configured_entry| try writeName(out, &first, configured_entry.value.name);
@@ -235,7 +246,7 @@ test "EXR-100 each connection's model list is published and rendered on its own"
     const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .openai_listed = true }};
     var bytes: [8192]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
-    _ = try lists.render(&out, facts, model_list.unrefused, null);
+    _ = try lists.write(&out, facts, model_list.unrefused, .{ .providers = null });
     const sol = "\"models\":[{\"id\":\"gpt-6-sol\",\"known\":true,\"refused\":[]}]}";
     try std.testing.expectEqualStrings(
         "[{\"connection\":\"codex\",\"source\":\"catalog\"," ++ sol ++ "," ++
@@ -249,7 +260,7 @@ test "EXR-100 each connection's model list is published and rendered on its own"
     lists.publishGeneration(openai, null, error.ListingRefused);
     lists.publishGeneration(alpha, null, "{\"data\":[{\"id\":\"gpt-6-sol\"},{\"id\":\"alpha-only\"}]}");
     out = std.Io.Writer.fixed(&bytes);
-    _ = try lists.render(&out, facts, model_list.unrefused, null);
+    _ = try lists.write(&out, facts, model_list.unrefused, .{ .providers = null });
     try std.testing.expectEqualStrings(
         "[{\"connection\":\"codex\",\"source\":\"catalog\"," ++ sol ++ "," ++
             "{\"connection\":\"openai\",\"source\":\"catalog_fallback\"," ++ sol ++ "," ++
@@ -290,7 +301,7 @@ test "refresh requests coalesce per connection without affecting another" {
     try std.testing.expectEqual(@as(?u64, 1), lists.request(catalog_only));
     var unlisted_bytes: [512]u8 = undefined;
     var unlisted_out = std.Io.Writer.fixed(&unlisted_bytes);
-    try std.testing.expectEqual(Observation.unlisted, try lists.render(&unlisted_out, &.{}, model_list.unrefused, .{ .name = catalog_only, .generation = 1 }));
+    try std.testing.expectEqual(Observation.unlisted, try lists.write(&unlisted_out, &.{}, model_list.unrefused, .{ .providers = .{ .name = catalog_only, .generation = 1 } }));
     try std.testing.expect(std.mem.indexOf(u8, unlisted_out.buffered(), "\"catalog-only\"") != null);
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
     try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
@@ -299,15 +310,15 @@ test "refresh requests coalesce per connection without affecting another" {
     try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
     var other_bytes: [4096]u8 = undefined;
     var other_out = std.Io.Writer.fixed(&other_bytes);
-    try std.testing.expectEqual(Observation.unknown, try lists.render(&other_out, &.{}, model_list.unrefused, .{ .name = b, .generation = 0 }));
+    try std.testing.expectEqual(Observation.unknown, try lists.write(&other_out, &.{}, model_list.unrefused, .{ .providers = .{ .name = b, .generation = 0 } }));
     try std.testing.expectEqual(@as(?u64, 1), lists.request(b));
     try std.testing.expectEqual(@as(?u64, null), lists.startRefresh(a));
     lists.publishGeneration(a, 1, "{\"data\":[{\"id\":\"old\"}]}");
-    try std.testing.expectEqual(Observation.succeeded, try lists.render(&other_out, &.{}, model_list.unrefused, .{ .name = a, .generation = 1 }));
+    try std.testing.expectEqual(Observation.succeeded, try lists.write(&other_out, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = 1 } }));
     try std.testing.expectEqual(@as(?u64, 2), lists.request(a));
     try std.testing.expectEqual(@as(?u64, 2), lists.startRefresh(a));
     lists.publishGeneration(a, 2, error.ListingRefused);
-    try std.testing.expectEqual(Observation{ .failed = .refused }, try lists.render(&other_out, &.{}, model_list.unrefused, .{ .name = a, .generation = 2 }));
+    try std.testing.expectEqual(Observation{ .failed = .refused }, try lists.write(&other_out, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = 2 } }));
     try std.testing.expectEqualStrings("old\n", lists.live.get(a).?.live.bytes);
     try std.testing.expectEqual(@as(?u64, 3), lists.request(a));
     try std.testing.expectEqual(@as(?u64, 3), lists.startRefresh(a));
@@ -315,11 +326,11 @@ test "refresh requests coalesce per connection without affecting another" {
     try std.testing.expectEqualStrings("old\n", lists.live.get(a).?.live.bytes);
     var buf: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    try std.testing.expectEqual(Observation.superseded, try lists.render(&writer, &.{}, model_list.unrefused, .{ .name = a, .generation = 2 }));
+    try std.testing.expectEqual(Observation.superseded, try lists.write(&writer, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = 2 } }));
     try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
-    try std.testing.expectEqual(Observation.pending, try lists.render(&writer, &.{}, model_list.unrefused, .{ .name = a, .generation = 3 }));
+    try std.testing.expectEqual(Observation.pending, try lists.write(&writer, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = 3 } }));
     lists.publishGeneration(a, 3, "{\"data\":[{\"id\":\"fresh\"}]}");
-    try std.testing.expectEqual(Observation.succeeded, try lists.render(&writer, &.{}, model_list.unrefused, .{ .name = a, .generation = 3 }));
+    try std.testing.expectEqual(Observation.succeeded, try lists.write(&writer, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = 3 } }));
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "fresh") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "stale") == null);
 }
@@ -348,17 +359,17 @@ test "each connection filters every list source and observed refresh by its own 
     };
     var buffer: [4096]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
-    _ = try lists.render(&out, facts, model_list.unrefused, null);
+    _ = try lists.write(&out, facts, model_list.unrefused, .{ .providers = null });
     try std.testing.expectEqualStrings("[{\"connection\":\"alpha\",\"source\":\"catalog\",\"models\":[{\"id\":\"shared\",\"known\":true,\"refused\":[]}]},{\"connection\":\"beta\",\"source\":\"pending\",\"models\":[{\"id\":\"shared\",\"known\":true,\"refused\":[]}]}]", out.buffered());
     lists.publishGeneration(beta, null, error.ListingRefused);
     out = std.Io.Writer.fixed(&buffer);
-    _ = try lists.render(&out, facts, model_list.unrefused, null);
+    _ = try lists.write(&out, facts, model_list.unrefused, .{ .providers = null });
     try std.testing.expectEqualStrings("[{\"connection\":\"alpha\",\"source\":\"catalog\",\"models\":[{\"id\":\"shared\",\"known\":true,\"refused\":[]}]},{\"connection\":\"beta\",\"source\":\"catalog_fallback\",\"models\":[{\"id\":\"shared\",\"known\":true,\"refused\":[]}]}]", out.buffered());
     const generation = lists.request(beta).?;
     _ = lists.startRefresh(beta).?;
     lists.publishGeneration(beta, generation, "{\"data\":[{\"id\":\"denied\"},{\"id\":\"unknown-model\"},{\"id\":\"shared\"}]}");
     out = std.Io.Writer.fixed(&buffer);
-    try std.testing.expectEqual(Observation.succeeded, try lists.render(&out, facts, model_list.unrefused, .{ .name = beta, .generation = generation }));
+    try std.testing.expectEqual(Observation.succeeded, try lists.write(&out, facts, model_list.unrefused, .{ .providers = .{ .name = beta, .generation = generation } }));
     try std.testing.expectEqualStrings("[{\"connection\":\"alpha\",\"source\":\"catalog\",\"models\":[{\"id\":\"shared\",\"known\":true,\"refused\":[]}]},{\"connection\":\"beta\",\"source\":\"live\",\"models\":[{\"id\":\"unknown-model\",\"known\":false,\"refused\":[]},{\"id\":\"shared\",\"known\":true,\"refused\":[]}]}]", out.buffered());
 }
 
@@ -384,14 +395,14 @@ test "a failed listing tells the person why, one cause per failure and none afte
         try std.testing.expectEqual(generation, lists.startRefresh(a).?);
         lists.publishGeneration(a, generation, case.err);
         var out = std.Io.Writer.fixed(&bytes);
-        const seen = try lists.render(&out, &.{}, model_list.unrefused, .{ .name = a, .generation = generation });
+        const seen = try lists.write(&out, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = generation } });
         try std.testing.expectEqual(Observation{ .failed = case.cause }, seen);
     }
     generation = lists.request(a).?;
     try std.testing.expectEqual(generation, lists.startRefresh(a).?);
     lists.publishGeneration(a, generation, "{\"data\":[{\"id\":\"m\"}]}");
     var out = std.Io.Writer.fixed(&bytes);
-    try std.testing.expectEqual(Observation.succeeded, try lists.render(&out, &.{}, model_list.unrefused, .{ .name = a, .generation = generation }));
+    try std.testing.expectEqual(Observation.succeeded, try lists.write(&out, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = generation } }));
 }
 
 test "discovery reports model availability per active connection and names inactive configurations" {
@@ -431,6 +442,6 @@ test "discovery reports model availability per active connection and names inact
     try std.testing.expect(refused.listed and refused.refused and !refused.confirmed());
     var bytes: [2048]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
-    try lists.writeDiscovery(&out, &.{}, refusals, .{ .connection = inactive });
+    _ = try lists.write(&out, &.{}, refusals, .{ .discovery = .{ .connection = inactive } });
     try std.testing.expectEqualStrings("\"configured_connections\":[\"offline\",\"alpha\",\"beta\"],\"connections\":[{\"connection\":\"offline\",\"active\":false,\"source\":null,\"refresh_status\":\"unknown\",\"refresh_cause\":\"none\",\"models\":[]}]", out.buffered());
 }

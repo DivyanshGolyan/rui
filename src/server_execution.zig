@@ -344,11 +344,11 @@ fn modelOutcome(code: []const u8) ModelOutcome {
 
 fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
     const turn = routed orelse return;
-    switch (outcome) {
-        .served => usage.succeedModel(turn.provider, model.slice(), turn.epoch),
-        .refused => usage.refuseModel(turn.provider, model.slice(), turn.epoch),
-        .unrelated, .none => {},
-    }
+    usage.noteModelOutcome(turn.provider, model.slice(), turn.epoch, switch (outcome) {
+        .served => .served,
+        .refused => .refused,
+        .unrelated, .none => return,
+    });
 }
 
 fn refreshRefusedModel(run: *Run, routed: ?provider.TurnStateKey, outcome: ModelOutcome) void {
@@ -408,7 +408,7 @@ test "MRF-14 an outcome that is no evidence, or a decoded non-refusal, leaves a 
     const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
     const no_evidence = [_]ModelOutcome{ .none, .unrelated };
     for (no_evidence) |outcome| {
-        usage.refuseModel(codex, "gpt-6.1-sol", 4);
+        usage.noteModelOutcome(codex, "gpt-6.1-sol", 4, .refused);
         noteModelOutcome(&usage, routed, model, outcome);
         try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
     }
@@ -2489,7 +2489,7 @@ const ListModels = struct {
         }
         var out: std.Io.Writer.Allocating = .init(arena);
         try out.writer.writeAll("{");
-        try lists.writeDiscovery(&out.writer, facts, run_state.shared.usage, query);
+        _ = try lists.write(&out.writer, facts, run_state.shared.usage, .{ .discovery = query });
         try out.writer.writeAll(",\"presets\":[");
         for (run_state.settings.presets, 0..) |preset, index| {
             if (index != 0) try out.writer.writeByte(',');
