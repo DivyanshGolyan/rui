@@ -214,8 +214,6 @@ pub const RequestPage = struct {
     anchor: ?u64 = null,
     output_boundary: u64 = 0,
     current_declares: CurrentDeclares = .{},
-    output_cursor: u64 = 0,
-    output_cursor_id: u64 = 0,
     tool_set_id: u64 = 0,
     tool_count: u64 = 0,
     next_tool: u64 = 0,
@@ -231,7 +229,6 @@ pub const RequestPage = struct {
     output_parts: ?OutputPartCursor = null,
     compound_inputs: bool = false,
     message_cursor: ?Mapped(content_parts.Cursor) = null,
-    validated: Validated = .{},
 
     pub const ToolsAhead = enum { none, declared, all };
 
@@ -852,15 +849,9 @@ pub const Start = struct {
 
 pub const Resume = struct {
     after_position: u64,
-    validated: Validated = .{},
     keys: Keys,
     tool_set: u64,
     tools: RequestPage.ToolsAhead,
-};
-
-pub const Validated = struct {
-    from: u64 = 0,
-    before: u64 = 0,
 };
 
 const ReadAhead = struct {
@@ -901,18 +892,16 @@ pub const SettingsRead = struct {
     count: reads_domain.RowCount = .{},
     first: bool,
     boundary: reads_domain.First(output_boundary.Row) = .{},
-    sources: OutputSources,
     ahead: ?ReadAhead = null,
 
     pub fn init(view: *RequestPage, out: *HistoricalSettings, selector: *const Bounded(store_path.max_bytes)) SettingsRead {
-        return .{ .view = view, .out = out, .selector = selector, .first = view.output_frontier == null, .sources = .{ .view = view } };
+        return .{ .view = view, .out = out, .selector = selector, .first = view.output_frontier == null };
     }
 
     pub fn readAhead(read: *SettingsRead, start: Start, session: []const u8) void {
         std.debug.assert(read.first);
         const remembered = start.remembered orelse return;
         const from = remembered.of(remembered.context, session) orelse return;
-        read.view.validated = from.validated;
         read.ahead = .{ .from = from };
     }
 
@@ -927,7 +916,6 @@ pub const SettingsRead = struct {
         reads_domain.readRow(a, historical_settings, .{ .operation = view.binding.operation_id }, read);
         if (read.first) {
             a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &read.boundary);
-            a.readEach(first_output_sources, .{ .operation = view.binding.operation_id, .validated_from = view.validated.from, .validated_before = view.validated.before }, output_source_page, &read.sources);
         }
         if (read.ahead) |*ahead| ahead.queue(a, view);
     }
@@ -999,7 +987,6 @@ pub const SettingsRead = struct {
         _ = try model_settlement_domain.attemptKindOf(read.standing, view.binding);
         if (!try read.count.found()) return error.CorruptStore;
         if (read.first) {
-            try read.sources.finish();
             try keepOutputBoundary(view, &(read.boundary.row orelse return error.CorruptStore));
         }
         if (read.ahead) |*ahead| ahead.settle(view);
@@ -1210,72 +1197,6 @@ const output_boundary = rsql.Read(.{
     .cardinality = .each,
 });
 
-fn outputSourceColumns(comptime boundary: []const u8) []const u8 {
-    return "source.operation_id,source.admission_position,source.output_item_count,source.purpose," ++
-        "(SELECT count(*)=source.output_item_count AND coalesce(min(item.source_item_ordinal)=0 AND max(item.source_item_ordinal)=count(*)-1 " ++
-        "AND min(item.session_position-item.source_item_ordinal)=max(item.session_position-item.source_item_ordinal) " ++
-        "AND min(item.session_position)>source.admission_position AND max(item.session_position)<" ++ boundary ++ " " ++
-        "AND min(item.session_ref=source.session_ref AND item.item_attempt_ordinal=source.attempt_ordinal AND item.entry_kind IN (3,6)),1) " ++
-        "FROM conversation_entry item @index(conversation_entry_item) WHERE item.source_operation_id=source.operation_id AND item.source_item_ordinal IS NOT NULL) " ++
-        "AND (NOT (" ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ ") " ++
-        "OR EXISTS(SELECT 1 FROM conversation_entry tool_group @index(conversation_entry_item) WHERE tool_group.source_operation_id=source.operation_id AND tool_group.source_item_ordinal IS NULL) " ++
-        "OR EXISTS(SELECT 1 FROM model_output_item called LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
-        "WHERE called.operation_id=source.operation_id AND called.item_kind=3 AND coalesce(" ++ rules.render(tool_fulfillment.position("called", "action")) ++ "," ++ boundary ++ ")>=" ++ boundary ++ ")) AS complete ";
-}
-
-const output_source_order = "ORDER BY source.admission_position,source.operation_id LIMIT " ++ std.fmt.comptimePrint("{d}", .{output_source_page});
-
-const OutputSourceRow = struct { operation_id: rsql.Positive, admission_position: rsql.Positive, output_item_count: u64, purpose: u8, complete: bool };
-
-const output_source = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT " ++ outputSourceColumns("?4") ++
-        "FROM model_call current JOIN model_call source @index(model_call_context_history) ON source.session_ref=current.session_ref " ++
-        "WHERE current.operation_id=?1 AND source.admission_position>=?2 AND (source.admission_position>?3 OR (source.admission_position=?3 AND source.operation_id>?5)) " ++
-        "AND source.admission_position<?4 AND " ++ store_schema.oneOf("source.resolution_code", &accepted_resolutions) ++ " " ++ output_source_order,
-    .Args = struct { operation: u64, from: u64, after_position: u64, boundary: u64, after_operation: u64 },
-    .Row = OutputSourceRow,
-    .cardinality = .each,
-});
-
-const first_output_sources = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "WITH bounds AS (SELECT current.session_ref,current.admission_position AS boundary," ++
-        "coalesce((SELECT base.admission_position FROM model_call base WHERE base.operation_id=" ++ selected_base_sql ++ "),0) AS frontier " ++
-        "FROM model_call current WHERE current.operation_id=?1) " ++
-        "SELECT " ++ outputSourceColumns("bounds.boundary") ++
-        "FROM bounds JOIN model_call source @index(model_call_context_history) ON source.session_ref=bounds.session_ref " ++
-        "WHERE source.admission_position>=CASE WHEN bounds.frontier>=?2 THEN max(bounds.frontier,?3) ELSE bounds.frontier END AND source.admission_position<bounds.boundary AND " ++
-        store_schema.oneOf("source.resolution_code", &accepted_resolutions) ++ " " ++ output_source_order,
-    .Args = struct { operation: u64, validated_from: u64, validated_before: u64 },
-    .Row = OutputSourceRow,
-    .cardinality = .each,
-});
-
-const output_source_page = 256;
-
-const OutputSources = struct {
-    view: *RequestPage,
-    rows: u16 = 0,
-    corrupt: bool = false,
-
-    pub fn visit(page: *OutputSources, source: *const OutputSourceRow) bool {
-        page.rows += 1;
-        page.view.output_cursor_id = source.operation_id.get();
-        page.view.output_cursor = source.admission_position.get();
-        if ((source.purpose == 1 and source.output_item_count == 0) or !source.complete) {
-            page.corrupt = true;
-            return false;
-        }
-        return true;
-    }
-
-    fn finish(page: *const OutputSources) error{CorruptStore}!void {
-        if (page.corrupt) return error.CorruptStore;
-        page.view.outputs_validated = page.rows < output_source_page;
-    }
-};
-
 fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error{CorruptStore}!void {
     view.compound_inputs = row.compound_inputs;
     view.output_boundary = row.admission_position.get();
@@ -1296,10 +1217,8 @@ fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error
         view.selected_base = 0;
         view.output_frontier = 0;
         view.anchor = null;
-        view.output_cursor = 0;
-        view.output_cursor_id = 0;
-        view.outputs_validated = false;
     }
+    view.outputs_validated = true;
     const base_floor: u64 = if (compatible) (if (row.base_floor) |floor| floor.get() else 0) else 0;
     const own_floor: u64 = if (row.own_floor) |floor| floor.get() else 0;
     if (own_floor != 0 and own_floor < base_floor) return error.CorruptStore;
@@ -1312,25 +1231,10 @@ fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error
 
 fn checkOutputsStep(a: *ReadAccess, view: *RequestPage) !bool {
     if (view.outputs_validated) return true;
-    if (view.output_frontier == null) {
-        var first: reads_domain.First(output_boundary.Row) = .{};
-        a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &first);
-        try store_access.runAs(a, error.CorruptStore);
-        try keepOutputBoundary(view, &(first.row orelse return error.CorruptStore));
-        return false;
-    }
-    var page: OutputSources = .{ .view = view };
-    a.readEach(output_source, .{
-        .operation = view.binding.operation_id,
-        // SQLite: the planner seeks an index on a range bound, never on
-        // an OR of cursor terms.
-        .from = @max(view.output_frontier.?, view.output_cursor),
-        .after_position = view.output_cursor,
-        .boundary = view.output_boundary,
-        .after_operation = view.output_cursor_id,
-    }, output_source_page, &page);
+    var first: reads_domain.First(output_boundary.Row) = .{};
+    a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &first);
     try store_access.runAs(a, error.CorruptStore);
-    try page.finish();
+    try keepOutputBoundary(view, &(first.row orelse return error.CorruptStore));
     return view.outputs_validated;
 }
 
@@ -1399,7 +1303,10 @@ fn itemFieldJoins() []const u8 {
 const item_consistent_sql = store_schema.oneOf("owner.resolution_code", &accepted_resolutions) ++ " AND owner.session_ref=e.session_ref " ++
     "AND owner_turn.session_ref=e.session_ref AND owner.attempt_ordinal=e.item_attempt_ordinal AND owner.admission_position<e.session_position " ++
     "AND owner.admission_position<current.admission_position AND (e.item_kind!=3 OR " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ") AND " ++
-    "((" ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ")=EXISTS(SELECT 1 FROM model_output_item tool_call WHERE tool_call.operation_id=owner.operation_id AND tool_call.item_kind=3))";
+    "((" ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ")=EXISTS(SELECT 1 FROM model_output_item tool_call WHERE tool_call.operation_id=owner.operation_id AND tool_call.item_kind=3)) AND " ++
+    "(e.item_kind<>3 OR EXISTS(SELECT 1 FROM conversation_entry tool_group @index(conversation_entry_item) WHERE tool_group.source_operation_id=owner.operation_id AND tool_group.source_item_ordinal IS NULL) " ++
+    "OR EXISTS(SELECT 1 FROM model_output_item called LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
+    "WHERE called.operation_id=owner.operation_id AND called.item_kind=3 AND coalesce(" ++ rules.render(tool_fulfillment.position("called", "action")) ++ ",current.admission_position)>=current.admission_position))";
 
 const entry_consistent_sql = "(e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ "))";
 

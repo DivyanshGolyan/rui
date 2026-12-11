@@ -45,7 +45,6 @@ hand-set-flag store/engine/Mysql.State.committing
 hand-set-flag store/engine/Mysql.State.statement_done
 hand-set-flag store/wire/mysql_connection.Connection.lost
 scattered-transition activity_facts.Item.value
-scattered-transition command_input.ToolsField.state
 scattered-transition host_launch.Result.outcome
 scattered-transition model_adapter.Preparation.MemoSpan.source
 scattered-transition model_adapter.Preparation.State.emission

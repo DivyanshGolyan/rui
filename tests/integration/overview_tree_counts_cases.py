@@ -34,7 +34,8 @@ def cases():
     middle_task, leaf_task, sibling_task = "Middle branch", "Leaf behind middle", "Visible sibling"
 
     def start(task, call):
-        spec = {"model": model, "effort": start_effort(model), "compactAt": compaction_trigger("codex", model),
+        spec = {"model": model, "connection": "codex", "effort": start_effort(model),
+                "compactAt": compaction_trigger("codex", model),
                 "permissionMode": "bypass", "tools": ["start_agent"]}
         return "start_agent", call, json.dumps({"task": task, "attached": False, "spec": spec})
 
