@@ -1179,7 +1179,8 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
             var expected_set: tool_record.SetDigest = .init();
             expected_set.add(&saved_digest);
             const expected_selection = expected_set.final();
-            try std.testing.expectEqualSlices(u8, &expected_selection, &(try selection.selection()).digest);
+            var scratch_detail: tool_set_domain.SelectionDetail = .{};
+            try std.testing.expectEqualSlices(u8, &expected_selection, &(try selection.selection(&scratch_detail)).digest);
         }
     }.run);
 }
@@ -1227,7 +1228,8 @@ test "a host tool whose description and schema a database team deleted reads bac
             try std.testing.expectEqualSlices(u8, &saved.digests[at], &(offered orelse return error.TestUnexpectedResult));
             var expected: tool_record.SetDigest = .init();
             expected.add(&saved.digests[at]);
-            try std.testing.expectEqualSlices(u8, &expected.final(), &(try selection.selection()).digest);
+            var scratch_detail: tool_set_domain.SelectionDetail = .{};
+            try std.testing.expectEqualSlices(u8, &expected.final(), &(try selection.selection(&scratch_detail)).digest);
         }
     }.run);
 }
@@ -1267,7 +1269,8 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             var offer: tool_offer_domain.Freeze = .{};
             var selection: tool_set_domain.SavedSelection = .of(&set_names);
             try storage.readToolDigestsForTesting(first_set, &offer, &selection);
-            try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection()).digest);
+            var scratch_detail: tool_set_domain.SelectionDetail = .{};
+            try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection(&scratch_detail)).digest);
             const replay = try storage.configure(&create, .{});
             try std.testing.expect(replay.accepted.replayed);
             try std.testing.expectEqual(first_set, try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{root}));
@@ -1349,7 +1352,8 @@ fn expectAppSetReadsBack(storage: *Store, root: []const u8, document: []const u8
     var offer: tool_offer_domain.Freeze = .{};
     var selection: tool_set_domain.SavedSelection = .of(&set_names);
     try storage.readToolDigestsForTesting(set, &offer, &selection);
-    try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection()).digest);
+    var scratch_detail: tool_set_domain.SelectionDetail = .{};
+    try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection(&scratch_detail)).digest);
 }
 
 test "SH-145 a lane root saves a declared app tool set of every supported size on create and configure, fresh or with stored texts" {
