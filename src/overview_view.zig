@@ -508,6 +508,7 @@ pub const Pointer = struct { over: ?Click, phase: enum { held, released, free } 
 
 pub const Carry = struct {
     pressed: ?Reference = null,
+    open_on_release: bool = false,
     carrying: bool = false,
     over: ?Click = null,
 
@@ -2423,7 +2424,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 .open => |reference| {
                     state.carry.pressed = reference;
                     switch (gesture) {
-                        .open => try clickOpen(state, reference, &effects),
+                        .open => state.carry.open_on_release = true,
                         .wait, .toggle => {
                             selectCursor(state, .{ .row = reference });
                             if (gesture == .toggle) {
@@ -4039,6 +4040,10 @@ fn carryPointer(state: *State, pointer: Pointer, effects: *Effects) error{OutOfM
     if (pointer.phase == .released) {
         const over = if (pointer.over != null and pointer.over.? == .open) pointer.over.?.open else null;
         state.releaseParentClick(over);
+        if (state.carry.open_on_release and !state.carry.carrying and std.meta.eql(over, @as(?Reference, pressed))) {
+            endCarry(state);
+            return clickOpen(state, pressed, effects);
+        }
     } else state.cancelParentClick();
     const dropped = pointer.phase == .released and state.carry.carrying and blk: {
         state.carry.over = pointer.over;
@@ -5220,6 +5225,14 @@ fn refresh(state: *State, delta: Delta, since: Token, rows: []const Listed) !Eff
 
 var test_edits: u32 = 0;
 
+fn clickRow(state: *State, reference: Reference, at_ms: ?u64) !Effects {
+    const selected = state.cursor.selected;
+    const target: Click = .{ .open = reference };
+    try expectEffects(&.{}, try step(state, .{ .clicked = .{ .target = target, .at_ms = at_ms } }));
+    try std.testing.expectEqual(selected, state.cursor.selected);
+    return step(state, .{ .pointer = .{ .over = target, .phase = .released } });
+}
+
 fn press(state: *State, action: Action) !Effects {
     return step(state, .{ .input = .{ .key = .{ .action = action } } });
 }
@@ -5488,9 +5501,9 @@ test "SUI-100 creator tree uses served subtree facts and disjoint nested pins" {
         session("d4e5f6", .{ .finished = ago(2) }, .{ .label = "Other root" }),
     });
     defer testRelease(&state);
-    _ = try step(&state, .{ .clicked = .{ .target = .{ .open = "b4n8wd".* } } });
+    _ = try clickRow(&state, "b4n8wd".*, null);
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
-    _ = try step(&state, .{ .clicked = .{ .target = .{ .open = "a1b2c3".* } } });
+    _ = try clickRow(&state, "a1b2c3".*, null);
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     const text = try screenText(&state, 140, 24, .{});
     defer std.testing.allocator.free(text);
@@ -5532,7 +5545,7 @@ fn creatorSnapshotCase() !void {
     defer testRelease(&state);
     _ = try step(&state, .{ .conversation = "b4n8wd".* });
     _ = try step(&state, .{ .observed = .{ .reference = "b4n8wd".*, .read_version = testToken(3), .work = fixtureWork(.{ .state = .{ .working = ago(1) } }), .opening = false } });
-    _ = try step(&state, .{ .clicked = .{ .target = .{ .open = "a1b2c3".* } } });
+    _ = try clickRow(&state, "a1b2c3".*, null);
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     const text = try screenText(&state, 140, 24, .{ .depth = .none });
     defer std.testing.allocator.free(text);
@@ -5545,7 +5558,7 @@ fn creatorPagesCase() !void {
     var root = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "Root", .descendant_count = 1 });
     var state = try opened(&.{root});
     defer testRelease(&state);
-    _ = try step(&state, .{ .clicked = .{ .target = .{ .open = root.reference } } });
+    _ = try clickRow(&state, root.reference, null);
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     root.read_version = testToken(2);
@@ -5801,7 +5814,7 @@ fn creatorClickCase() !void {
         });
         defer testRelease(&state);
         if (gesture == .childless) {
-            try expectEffects(&.{ .{ .open = child }, .list_models }, try step(&state, .{ .clicked = .{ .target = .{ .open = child }, .at_ms = 100 } }));
+            try expectEffects(&.{ .{ .open = child }, .list_models }, try clickRow(&state, child, 100));
             continue;
         }
         try expectEffects(&.{}, try step(&state, press_parent));
@@ -7113,7 +7126,7 @@ test "Overview cursor decides every selection change" {
             _ = try press(&state, .first);
             var vanished: ?Reference = null;
             if (start == count + 3) {
-                _ = try step(&state, .{ .clicked = .{ .target = .{ .open = refs[3] } } });
+                _ = try clickRow(&state, refs[3], null);
                 _ = try refresh(&state, .full, testToken(2), active[0..count]);
                 vanished = refs[3];
             } else {
@@ -7145,9 +7158,9 @@ test "Overview cursor decides every selection change" {
                 .previous => try press(&state, .previous),
                 .left => try step(&state, .{ .input = .{ .key = .left } }),
                 .right => try press(&state, .open_session),
-                .click_first_row => try step(&state, .{ .clicked = .{ .target = .{ .open = domain[2].session } } }),
-                .click_last_row => try step(&state, .{ .clicked = .{ .target = .{ .open = domain[domain_len - 2].session } } }),
-                .click_gone => try step(&state, .{ .clicked = .{ .target = .{ .open = "gonegn".* } } }),
+                .click_first_row => try clickRow(&state, domain[2].session, null),
+                .click_last_row => try clickRow(&state, domain[domain_len - 2].session, null),
+                .click_gone => try clickRow(&state, "gonegn".*, null),
                 .click_new => try step(&state, .{ .clicked = .{ .target = .new_session } }),
                 .click_sessions => try step(&state, .{ .clicked = .{ .target = .sessions } }),
                 .click_archived => try step(&state, .{ .clicked = .{ .target = .archived } }),
@@ -7191,10 +7204,10 @@ test "Overview cursor decides every selection change" {
 test "one click on a row opens it, under Enter's rules" {
     var state = try opened(&mixed);
     defer testRelease(&state);
-    try expectEffects(&.{ .{ .open = "b2c3d4".* }, .list_models }, try step(&state, .{ .clicked = .{ .target = .{ .open = "b2c3d4".* } } }));
+    try expectEffects(&.{ .{ .open = "b2c3d4".* }, .list_models }, try clickRow(&state, "b2c3d4".*, null));
     try expectSelected(&state, "b2c3d4");
     state.upgrade.run = .checking;
-    try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .{ .open = "g7h8j9".* } } }));
+    try expectEffects(&.{}, try clickRow(&state, "g7h8j9".*, null));
     try expectSelected(&state, "g7h8j9");
 }
 
@@ -7202,7 +7215,7 @@ test "a click that names a Session gone from the list since it was drawn changes
     var state = try opened(&mixed);
     defer testRelease(&state);
     const selected = state.cursor.selected.session;
-    try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .{ .open = "n0n0n0".* } } }));
+    try expectEffects(&.{}, try clickRow(&state, "n0n0n0".*, null));
     try expectSelected(&state, &selected);
 }
 
@@ -8027,7 +8040,9 @@ test "a pressed chat dropped on the other tab archives or restores it, and no ot
         var state = try opened(&.{ a, b });
         defer testRelease(&state);
         if (archived_row) state.rows.items[0].archive_state = .archived;
-        _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
+        const selected = state.cursor.selected;
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } }));
+        try std.testing.expectEqual(selected, state.cursor.selected);
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .held } }));
         try std.testing.expect(!state.carry.carrying);
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .held } }));
@@ -8066,21 +8081,23 @@ test "a chat already being archived takes no drop, as the archive action refuses
     }
 }
 
-test "a carry ends without a request on a free move, a key, another click or a release before any drag" {
+test "only a complete click opens a pressed row when a carry ends without a drop" {
     const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
     const b = session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" });
-    const Ending = enum { free, key, click, released_in_row, no_press };
+    const Ending = enum { free, key, click, released_in_row, released_elsewhere, no_press };
     for (std.enums.values(Ending)) |ending| {
         var state = try opened(&.{ a, b });
         defer testRelease(&state);
         if (ending != .no_press) _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
-        if (ending != .released_in_row) _ = try step(&state, .{ .pointer = .{ .over = .archived, .phase = .held } });
-        try std.testing.expectEqual(ending != .no_press and ending != .released_in_row, state.carry.carrying);
+        const moved = ending != .released_in_row and ending != .released_elsewhere;
+        if (moved) _ = try step(&state, .{ .pointer = .{ .over = .archived, .phase = .held } });
+        try std.testing.expectEqual(ending != .no_press and moved, state.carry.carrying);
         switch (ending) {
             .free => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .archived, .phase = .free } })),
             .key => _ = try step(&state, .{ .input = .{ .key = .{ .action = .select_next } } }),
             .click => _ = try step(&state, .{ .clicked = .{ .target = .new_session } }),
-            .released_in_row => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .released } })),
+            .released_elsewhere => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .released } })),
+            .released_in_row => try expectEffects(&.{ .{ .open = a.reference }, .list_models }, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .released } })),
             .no_press => {},
         }
         try std.testing.expect(!state.carry.carrying);
@@ -9635,7 +9652,7 @@ fn openModelConsumer(state: *State, opening: TestModelOpening) !Effects {
             _ = try press(state, .last);
             break :blk submit(state);
         },
-        .session_click => step(state, .{ .clicked = .{ .target = .{ .open = "models".* } } }),
+        .session_click => clickRow(state, "models".*, null),
         .session_enter => blk: {
             _ = try press(state, .first);
             _ = try press(state, .next);
@@ -10480,7 +10497,7 @@ test "Overview list Right does not create or open Settings and clicks share resu
         for (effects.slice()) |effect| try std.testing.expect(effect != .compose and effect != .open_settings);
     }
     _ = try step(&state, .{ .conversation = "b2c3d4".* });
-    const effects = try step(&state, .{ .clicked = .{ .target = .{ .open = "b2c3d4".* } } });
+    const effects = try clickRow(&state, "b2c3d4".*, null);
     var resumes: usize = 0;
     for (effects.slice()) |effect| {
         if (effect == .focus_chat) resumes += 1;
@@ -10521,7 +10538,7 @@ test "a list move only moves the highlight; Enter, Right, a click and Alt+arrows
         const effects = switch (opener) {
             .enter => try submit(&state),
             .right => try press(&state, .open_session),
-            .click => try step(&state, .{ .clicked = .{ .target = .{ .open = "bbbbbb".* } } }),
+            .click => try clickRow(&state, "bbbbbb".*, null),
             .next_session => try press(&state, .next_session),
         };
         try expectEffects(&.{ .{ .open = "bbbbbb".* }, .list_models }, effects);

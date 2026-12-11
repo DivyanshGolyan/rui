@@ -121,6 +121,10 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
+pub fn retireFrame(self: *Self) void {
+    self.panel.retireFrame();
+}
+
 pub fn bodyWidget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = drawBody };
 }
@@ -169,7 +173,10 @@ pub fn standaloneWidget(self: *Self) vxfw.Widget {
 fn drawStandalone(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.bind();
-    if (!self.standaloneOpen()) return .empty(self.standaloneWidget());
+    if (!self.standaloneOpen()) {
+        self.retireFrame();
+        return .empty(self.standaloneWidget());
+    }
     var surface = try self.panel.drawChoice(ctx, self.rows.standalone.?.row);
     surface.widget = self.standaloneWidget();
     return surface;
@@ -528,7 +535,10 @@ fn safe(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
-    if (size.width == 0 or size.height == 0) return .empty(self.widget());
+    if (size.width == 0 or size.height == 0) {
+        self.retireFrame();
+        return .empty(self.widget());
+    }
     const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = try drawBodyMode(self, ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height - 1 }), true) };
     children[1] = .{ .origin = .{ .row = children[0].surface.size.height, .col = 0 }, .surface = try self.footerWidget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = 1 })) };
@@ -555,6 +565,7 @@ fn folderValue(self: *const Self, ctx: vxfw.DrawContext, room: u16) ![]const u8 
 }
 
 fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.Surface {
+    self.retireFrame();
     self.bind();
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.bodyWidget());
@@ -2225,6 +2236,37 @@ test "Chat info routes horizontal and forward reverse Tab without opening choice
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } });
     try std.testing.expectEqual(@as(usize, 8), page.panel.cursor.selected);
     try std.testing.expect(!page.hasChoice());
+}
+
+test "Chat info panel frame keeps row and model filter focus while clipped" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
+    page.refresh();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+    const full: vxfw.DrawContext = .{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = .{ .width = 99, .height = 20 }, .cell_size = .{} };
+    const clipped = full.withConstraints(.{}, .{ .width = 99, .height = 0 });
+    page.bind();
+    page.panel.select(model_row);
+    _ = try page.bodyWidget().draw(full);
+    _ = try page.bodyWidget().draw(clipped);
+    try press(&page, &ctx, vaxis.Key.tab);
+    try std.testing.expectEqual(model_row, page.panel.selectedIndex());
+    _ = try page.bodyWidget().draw(full);
+    try press(&page, &ctx, vaxis.Key.tab);
+    try std.testing.expectEqual(rename_row, page.panel.selectedIndex());
+
+    page.panel.select(model_row);
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expect((try page.bodyWidget().draw(full)).cursor != null);
+    _ = try page.bodyWidget().draw(clipped);
+    try press(&page, &ctx, vaxis.Key.tab);
+    try std.testing.expect((try page.bodyWidget().draw(full)).cursor != null);
+    try press(&page, &ctx, vaxis.Key.tab);
+    try std.testing.expect((try page.bodyWidget().draw(full)).cursor == null);
 }
 
 test "Chat info focus consumes drawn action layout across pending failures and Context visibility" {

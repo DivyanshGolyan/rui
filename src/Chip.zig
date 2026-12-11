@@ -1,3 +1,4 @@
+const releasesLeft = @import("mouse_button.zig").releasesLeft;
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -37,7 +38,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 self.pressed = true;
                 return ctx.consumeAndRedraw();
             }
-            if (mouse.type == .release and self.pressed) {
+            if (releasesLeft(mouse) and self.pressed) {
                 self.pressed = false;
                 ctx.consumeAndRedraw();
                 return self.on_click(self.userdata, ctx);
@@ -97,6 +98,12 @@ test "a Chip runs its action on press and release over it, and not when the poin
     var release = press;
     release.type = .release;
     try chip.widget().handleEvent(&ctx, .{ .mouse = press });
+    for ([_]vaxis.Mouse.Button{ .middle, .right }) |button| {
+        release.button = button;
+        try chip.widget().handleEvent(&ctx, .{ .mouse = release });
+        try std.testing.expectEqual(@as(usize, 0), count.clicks);
+    }
+    release.button = .none;
     try chip.widget().handleEvent(&ctx, .{ .mouse = release });
     try std.testing.expectEqual(@as(usize, 1), count.clicks);
     try chip.widget().handleEvent(&ctx, .{ .mouse = press });

@@ -2,11 +2,13 @@ from pathlib import Path
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 
-from release_numbers import (BASELINE, STEPS, STEPS_OWNER, check_clause_lint, check_clause_message, format_source, git,
+from release_numbers import (BASELINE, STEPS, STEPS_OWNER, check_clause_lint, check_clause_message, exact_stack_base,
+                             format_source, git,
                              main_base, migration_steps, stack_bases, quoted_check_needles, released_tag, schema_version,
                              touches_mysql_migration)
 
@@ -202,6 +204,53 @@ class StoreSchemaVersionTest(unittest.TestCase):
             finally:
                 os.environ["GITHUB_BASE_REF"] = saved or ""
 
+    def test_exact_schema_base_reaches_the_candidate_pr_parent_in_a_shallow_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, checkout = (Path(directory) / name for name in ('source', 'checkout'))
+
+            def git(root, *args):
+                return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+
+            source.mkdir()
+            git(source, 'init', '-q', '-b', 'main')
+            git(source, 'config', 'user.name', 'CI')
+            git(source, 'config', 'user.email', 'ci@example.com')
+            git(source, 'config', 'commit.gpgsign', 'false')
+            git(source, 'config', 'uploadpack.allowFilter', 'true')
+            git(source, 'commit', '-qm', 'main', '--allow-empty')
+            main = git(source, 'rev-parse', 'HEAD')
+            git(source, 'switch', '-qc', 'stack/parent')
+            git(source, 'commit', '-qm', 'event base', '--allow-empty')
+            base = git(source, 'rev-parse', 'HEAD')
+            git(source, 'switch', '-qc', 'child')
+            for message in ('first child commit', 'PR head'):
+                git(source, 'commit', '-qm', message, '--allow-empty')
+            git(source, 'switch', '-q', 'stack/parent')
+            git(source, 'commit', '-qm', 'advanced base branch', '--allow-empty')
+            advanced = git(source, 'rev-parse', 'HEAD')
+            git(source, 'switch', '-q', 'main')
+            git(source, 'merge', '-q', '--no-ff', '-m', 'candidate', 'child')
+            git(Path(directory), 'clone', '-q', '--depth=2', '--filter=blob:none', source.as_uri(), str(checkout))
+            git(checkout, 'update-ref', 'refs/remotes/origin/main', 'HEAD^1')
+            with self.assertRaisesRegex(AssertionError, 'is not reachable'):
+                stack_bases(checkout, event_base=base)
+            git(checkout, 'fetch', '-q', '--depth=1', 'origin', base)
+            with self.assertRaisesRegex(AssertionError, 'is not reachable'):
+                stack_bases(checkout, event_base=base)
+
+            git(checkout, 'tag', 'origin/stack/parent', main)
+            env = dict(os.environ, RUI_STACK_BASE_SHA=base, GITHUB_BASE_REF='stack/parent')
+            command = [sys.executable, '-B', str(ROOT / 'tests/ci/release_numbers.py')]
+            subprocess.run(command, cwd=checkout, env=env, check=True)
+            self.assertEqual(stack_bases(checkout, event_base=base), [base])
+            self.assertEqual(main_base(checkout), main)
+
+            git(checkout, 'fetch', '-q', '--depth=1', 'origin', advanced)
+            with self.assertRaisesRegex(AssertionError, 'is not reachable'):
+                exact_stack_base(checkout, advanced, recover_history=True)
+            with self.assertRaisesRegex(AssertionError, 'exact commit SHA'):
+                exact_stack_base(checkout, 'HEAD', recover_history=True)
+
     def test_schema_version_appends_without_rewriting_main_or_releases(self):
         base_commit = main_base(ROOT)
         if base_commit is None:
@@ -209,7 +258,7 @@ class StoreSchemaVersionTest(unittest.TestCase):
         source = format_source(ROOT)
         base_source = format_source(ROOT, base_commit)
         base = schema_version(base_source)
-        stacked_on = stack_bases(ROOT)
+        stacked_on = stack_bases(ROOT, event_base=os.environ.get("RUI_STACK_BASE_SHA", ""))
         error = schema_bump_error(schema_version(source),
                                   max(schema_version(format_source(ROOT, commit)) for commit in stacked_on))
         self.assertIsNone(error, f"{error} (base {', '.join(c[:12] for c in stacked_on)}); each format PR appends "
