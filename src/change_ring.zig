@@ -9,6 +9,7 @@ pub const Touched = struct {
 
     entries: [max]Entry = undefined,
     count: u8 = 0,
+    messaged: std.bit_set.Integer(max) = .empty,
     everything: bool = false,
 
     pub fn needsEntry(self: *Touched, id: []const u8) bool {
@@ -49,10 +50,8 @@ pub const Touched = struct {
         }
     }
 
-    pub fn messaged(self: *Touched, id: *const Id, admitted: bool) void {
-        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) {
-            entry.messaged = entry.messaged or admitted;
-        };
+    pub fn messageAdmitted(self: *Touched, id: *const Id, admitted: bool) void {
+        for (self.entries[0..self.count], 0..) |*entry, index| if (admitted and std.mem.eql(u8, &entry.session, id)) self.messaged.set(index);
     }
 
     pub fn actionsOf(self: *const Touched, id: *const Id) Actions {
@@ -63,7 +62,7 @@ pub const Touched = struct {
 
 pub const Actions = enum { unknown, none, some };
 
-pub const Entry = struct { session: Id, workspace: u64, actions: Actions = .unknown, moved: bool = false, messaged: bool = false };
+pub const Entry = struct { session: Id, workspace: u64, actions: Actions = .unknown, moved: bool = false };
 
 pub const Ring = struct {
     generations: [capacity]u64 = @splat(0),
@@ -80,7 +79,7 @@ pub const Ring = struct {
     pub fn record(self: *Ring, generation: u64, touched: *const Touched) void {
         self.newest = @max(self.newest, generation);
         if (touched.everything) return self.forget(generation);
-        for (touched.entries[0..touched.count]) |entry| self.push(generation, entry);
+        for (touched.entries[0..touched.count], 0..) |entry, index| self.push(generation, entry, touched.messaged.isSet(index));
     }
 
     pub const Walk = union(enum) { forgotten, entries: Newer };
@@ -142,7 +141,7 @@ pub const Ring = struct {
         }
     };
 
-    fn push(self: *Ring, generation: u64, entry: Entry) void {
+    fn push(self: *Ring, generation: u64, entry: Entry, messaged: bool) void {
         if (self.len == capacity) {
             self.forget(self.generations[self.next]);
         } else self.len += 1;
@@ -151,7 +150,7 @@ pub const Ring = struct {
         self.workspaces[self.next] = entry.workspace;
         self.actions[self.next] = entry.actions;
         self.moved[self.next] = entry.moved;
-        self.messaged[self.next] = entry.messaged;
+        self.messaged[self.next] = messaged;
         self.next = (self.next + 1) % capacity;
     }
 
@@ -270,7 +269,7 @@ fn recordAll(ring: *Ring, generation: u64, workspace: u64, ids: []const []const 
 
 fn recordMessages(ring: *Ring, generation: u64, workspace: u64, ids: []const []const u8) void {
     var touched = touchedOf(workspace, ids);
-    for (ids) |id| touched.messaged(id[0..id_bytes], true);
+    for (ids) |id| touched.messageAdmitted(id[0..id_bytes], true);
     ring.record(generation, &touched);
 }
 

@@ -26,6 +26,7 @@ pub const Positions = struct {
     encoded: session_state.detail.Bytes = undefined,
     effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
     opened_call: u64 = 0,
+    messaged: bool = false,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
@@ -608,7 +609,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             for (a.claims[0..a.claimed]) |*claim| {
                 a.store.touched.know(&claim.head.ref, claim.claim.waitingActions());
                 a.store.touched.moved(&claim.head.ref, claim.claim.write() != .keep);
-                a.store.touched.messaged(&claim.head.ref, claim.messaged);
+                a.store.touched.messageAdmitted(&claim.head.ref, claim.messaged);
             }
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
             if (comptime mode != .single) if (a.obligation_count != 0) {
