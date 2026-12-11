@@ -503,30 +503,40 @@ pub fn obligationForwardedStart72(comptime ending: ObligationEnding, comptime mu
     return .{ .format = 72, .sql = .{ .per_engine = .{ .sqlite = sqlite, .mysql = mysql } }, .baseline_rows = false };
 }
 
-test "obligation frontier spans ending feed and Message transfers in either order" {
-    try store_testing.forEachEngine(struct {
+test "obligation frontier spans a normal ending's feed and Message transfers in either order" {
+    try store_testing.forEachEngine(ObligationFrontier(.normal).run);
+}
+
+test "obligation frontier spans a quiet ending's feed and Message transfers in either order" {
+    try store_testing.forEachEngine(ObligationFrontier(.quiet).run);
+}
+
+test "obligation frontier spans a stopped ending's feed and Message transfers in either order" {
+    try store_testing.forEachEngine(ObligationFrontier(.stopped).run);
+}
+
+fn ObligationFrontier(comptime ending: ObligationEnding) type {
+    return struct {
         fn run(engine: *store_testing.Case) !void {
-            inline for (std.enums.values(ObligationEnding)) |ending| {
-                inline for ([_]bool{ false, true }) |multi_hop| {
-                    var tmp = std.testing.tmpDir(.{});
-                    defer tmp.cleanup();
-                    var storage: Store = undefined;
-                    const start = comptime obligationStart72(ending, multi_hop);
-                    try history.openAt(engine, &storage, &tmp, std.testing.io, &start);
-                    var opened = true;
-                    defer if (opened) storage.close() catch unreachable;
-                    {
-                        var fork_tmp = std.testing.tmpDir(.{});
-                        defer fork_tmp.cleanup();
-                        var fork_store: Store = undefined;
-                        const fork = try store_testing.StoreFork.open(engine, &storage, &tmp, &fork_store, &fork_tmp);
-                        defer fork.remove();
-                        var fork_opened = true;
-                        defer if (fork_opened) fork_store.close() catch unreachable;
-                        try runOrder(engine, &fork_store, &fork_tmp, &fork_opened, ending, multi_hop, true);
-                    }
-                    try runOrder(engine, &storage, &tmp, &opened, ending, multi_hop, false);
+            inline for ([_]bool{ false, true }) |multi_hop| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                const start = comptime obligationStart72(ending, multi_hop);
+                try history.openAt(engine, &storage, &tmp, std.testing.io, &start);
+                var opened = true;
+                defer if (opened) storage.close() catch unreachable;
+                {
+                    var fork_tmp = std.testing.tmpDir(.{});
+                    defer fork_tmp.cleanup();
+                    var fork_store: Store = undefined;
+                    const fork = try store_testing.StoreFork.open(engine, &storage, &tmp, &fork_store, &fork_tmp);
+                    defer fork.remove();
+                    var fork_opened = true;
+                    defer if (fork_opened) fork_store.close() catch unreachable;
+                    try runOrder(engine, &fork_store, &fork_tmp, &fork_opened, multi_hop, true);
                 }
+                try runOrder(engine, &storage, &tmp, &opened, multi_hop, false);
             }
         }
 
@@ -535,7 +545,6 @@ test "obligation frontier spans ending feed and Message transfers in either orde
             storage: *Store,
             tmp: *std.testing.TmpDir,
             opened: *bool,
-            comptime ending: ObligationEnding,
             comptime multi_hop: bool,
             comptime message_first: bool,
         ) !void {
@@ -590,7 +599,7 @@ test "obligation frontier spans ending feed and Message transfers in either orde
             }
             try std.testing.expect(!storage.isFenced());
         }
-    }.run);
+    };
 }
 
 test "obligation frontier preserves eligible admission times when clocks step backward" {

@@ -181,7 +181,7 @@ fn uncoveredSql(comptime target: []const u8, comptime stopper: []const u8) []con
 }
 
 pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
-    return "(SELECT count(*) FROM session child @index(session_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ uncoveredSql("child.session_ref", parent) ++ ")";
+    return "(SELECT count(*) FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ uncoveredSql("child.session_ref", parent) ++ ")";
 }
 
 const level_sql = "FROM session child WHERE (child.parent_ref=?1 OR child.parent_ref IN (SELECT owed.target_ref FROM session_inbox owed WHERE owed.kind='stop' AND owed.source_ref=?1 AND owed.cause_position=?2)) AND " ++
