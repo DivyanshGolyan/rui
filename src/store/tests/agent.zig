@@ -47,7 +47,8 @@ test "core_tools start_agent persists optional borrowed spec content" {
             defer tmp.cleanup();
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
+            var opened = true;
+            defer if (opened) storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var create = try completeConfiguration("optional-agent-parent", "", workspace, "model-a");
@@ -93,6 +94,12 @@ test "core_tools start_agent persists optional borrowed spec content" {
             try std.testing.expectEqual(@as(u64, "Persist these instructions".len), instructions.length);
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("Persist these instructions"), &instructions.digest);
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"type\":\"object\"}"), &schema.digest);
+            try storage.close();
+            opened = false;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            opened = true;
+            const reopened = (try storage.modelConnectionChoice(parent.slice(), "model-a")).?;
+            try std.testing.expectEqualStrings("openai", reopened.slice());
         }
     }.run);
 }
