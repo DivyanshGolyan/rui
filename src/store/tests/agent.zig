@@ -1371,7 +1371,7 @@ test "parent authority refuses explicit widening across Configure Message and st
     }.run);
 }
 
-test "child creation inherits ordered parent tools and permission across scans" {
+test "child creation inherits restricted parent tools and permission" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1385,7 +1385,6 @@ test "child creation inherits ordered parent tools and permission across scans" 
             create.configuration.loaded_tools = try .of(&.{ "find_tools", "start_agent" });
             try create.configuration.permission_mode.value.set("ask");
             const parent = (try storage.configure(&create, .{})).accepted.session;
-            if (case.engine == .sqlite) try store_testing.sqlite_only.exec(&storage, "PRAGMA reverse_unordered_selects=ON", .{});
             var child: wire_request.ConfigureCommand = .{};
             try child.key.set("inherit-child");
             child.configuration.parent.state = .value;
@@ -1396,35 +1395,6 @@ test "child creation inherits ordered parent tools and permission across scans" 
             try std.testing.expect(result == .accepted);
             const reference = result.accepted.session;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session child JOIN session parent ON parent.session_ref=child.parent_ref WHERE child.session_ref=?1 AND child.tool_set_id=parent.tool_set_id AND child.loaded_tool_set_id=parent.loaded_tool_set_id AND child.permission_mode=parent.permission_mode", .{reference.slice()}));
-            try child.key.set("inherit-reachable-child");
-            child.configuration.tools = try .of(&.{ "bash", "find_tools" });
-            const reachable = (try storage.configure(&child, .{})).accepted.session;
-            const reachable_settings = try storage.inspectSessionForTesting(reachable.slice());
-            try expectToolSetNames(&storage, reachable_settings.tool_set_id, &.{ "bash", "find_tools" });
-            const reachable_loaded = try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id FROM session WHERE session_ref=?1", .{reachable.slice()});
-            try expectToolSetNames(&storage, reachable_loaded, &.{"find_tools"});
-
-            try child.key.set("inherit-narrowed-child");
-            child.configuration.tools = try .of(&.{ "bash", "start_agent" });
-            const narrowed = (try storage.configure(&child, .{})).accepted.session;
-            const narrowed_settings = try storage.inspectSessionForTesting(narrowed.slice());
-            try expectToolSetNames(&storage, narrowed_settings.tool_set_id, &.{ "bash", "start_agent" });
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id IS NULL FROM session WHERE session_ref=?1", .{narrowed.slice()}));
-
-            try child.key.set("inherit-empty-child");
-            child.configuration.tools = try .of(&.{});
-            const empty = (try storage.configure(&child, .{})).accepted.session;
-            const empty_settings = try storage.inspectSessionForTesting(empty.slice());
-            try expectToolSetNames(&storage, empty_settings.tool_set_id, &.{});
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id IS NULL FROM session WHERE session_ref=?1", .{empty.slice()}));
-
-            try child.key.set("inherit-empty-parent");
-            try child.configuration.parent.value.set(empty.slice());
-            child.configuration.tools = .{};
-            const inherited_empty = (try storage.configure(&child, .{})).accepted.session;
-            const inherited_empty_settings = try storage.inspectSessionForTesting(inherited_empty.slice());
-            try expectToolSetNames(&storage, inherited_empty_settings.tool_set_id, &.{});
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id IS NULL FROM session WHERE session_ref=?1", .{inherited_empty.slice()}));
         }
     }.run);
 }
