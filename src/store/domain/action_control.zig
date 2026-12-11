@@ -190,7 +190,7 @@ pub fn background(r: anytype, live: Live, receipt: *content_domain.Import, text:
     const content_id = try content_domain.importBytes(r, receipt, text);
     const position = try (try r.positions(live.session)).take(1);
     r.write(accept_background, .{ .action_id = live.action_id, .session = live.session, .content_id = content_id, .position = position });
-    r.write(tool_fulfillment.group_entry, .{ .session = live.session, .position = position });
+    r.write(tool_fulfillment.group_entry, .{ .session = live.session, .operation = live.operation_id, .position = position });
     (try r.positions(live.session)).event(.{ .call_backgrounded = .{ .operation = live.operation_id } });
     try turn_domain.queueContinuation(r, live.turn_id, live.session);
     return position;

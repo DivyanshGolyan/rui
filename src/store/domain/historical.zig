@@ -158,9 +158,7 @@ pub const HistoricalEntry = struct {
     effort: ?model_capability.ReasoningEffort = null,
     tool_set_id: u64 = 0,
     declares: bool = false,
-    tool_group: ?ToolGroup = null,
-
-    pub const ToolGroup = struct { source_operation_id: u64, calls: u64 };
+    tool_group_source: ?u64 = null,
 
     pub fn producerBinding(entry: *const HistoricalEntry) ?replay_binding.Binding {
         const wire = entry.producer_wire orelse return null;
@@ -208,6 +206,7 @@ pub const RequestPage = struct {
     active_tool_group_source_id: ?u64 = null,
     active_tool_group_count: u64 = 0,
     active_tool_group_item: ?u64 = null,
+    active_tool_group_items: u64 = 0,
     outputs_validated: bool = false,
     output_frontier: ?u64 = null,
     selected_base: u64 = 0,
@@ -216,7 +215,6 @@ pub const RequestPage = struct {
     output_boundary: u64 = 0,
     output_cursor: u64 = 0,
     output_cursor_id: u64 = 0,
-    active_tool_group_expected: u64 = 0,
     tool_set_id: u64 = 0,
     tool_count: u64 = 0,
     next_tool: u64 = 0,
@@ -1337,11 +1335,10 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     } else if (after_position < view.scan_after) view.entries_end = 0;
     view.scan_after = after_position;
     const ordinary = try nextOrdinaryHistoricalEntry(a, view, after_position) orelse return null;
-    if (ordinary.tool_group) |group| {
-        view.active_tool_group_source_id = group.source_operation_id;
+    if (ordinary.tool_group_source) |source| {
+        view.active_tool_group_source_id = source;
         view.active_tool_group_count = 0;
         view.active_tool_group_item = null;
-        view.active_tool_group_expected = group.calls;
         view.page.?.results_end = 0;
         view.page.?.results_next = 0;
         view.page.?.results_complete = false;
@@ -1375,7 +1372,7 @@ const historical_entries = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",NULL AS model,NULL AS provider,NULL AS codec,NULL AS item_kind,(e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ")) AS consistent," ++
         "(SELECT m.sender_session_ref FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
-        "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",NULL AS group_source,NULL AS group_calls " ++
+        "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",NULL AS group_source " ++
         "FROM model_call current JOIN conversation_entry e ON e.session_ref=current.session_ref " ++
         content_domain.Field.join("content", "e.content_id") ++
         "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<current.admission_position " ++
@@ -1387,7 +1384,7 @@ const historical_entries = rsql.Read(.{
         "AND owner.attempt_ordinal=item.item_attempt_ordinal AND owner.admission_position<item.session_position " ++
         "AND owner.admission_position<current.admission_position AND " ++
         "(item.item_kind!=3 OR " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ") AND " ++
-        "((" ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ")=EXISTS(SELECT 1 FROM model_output_item tool_call WHERE tool_call.operation_id=owner.operation_id AND tool_call.item_kind=3)),NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL " ++
+        "((" ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ")=EXISTS(SELECT 1 FROM model_output_item tool_call WHERE tool_call.operation_id=owner.operation_id AND tool_call.item_kind=3)),NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL " ++
         "FROM model_call current JOIN conversation_entry item ON item.session_ref=current.session_ref " ++
         "LEFT JOIN model_call owner ON owner.operation_id=item.source_operation_id " ++
         "LEFT JOIN turn owner_turn ON owner_turn.turn_id=owner.turn_id " ++
@@ -1395,15 +1392,14 @@ const historical_entries = rsql.Read(.{
         "WHERE current.operation_id=?1 AND item.entry_kind IN (3,6) AND item.session_position>?2 AND item.session_position<current.admission_position " ++
         "AND " ++ servedItemSql("?3", "?5") ++ " UNION ALL " ++
         "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
-        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("earlier.tool_set_id", "earlier.admission_position", "?6") ++ "),NULL,NULL,NULL " ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("earlier.tool_set_id", "earlier.admission_position", "?6") ++ "),NULL,NULL " ++
         "FROM model_call current JOIN model_call earlier ON earlier.session_ref=current.session_ref " ++
         "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision " ++
         "WHERE current.operation_id=?1 AND earlier.admission_position>?2 AND earlier.admission_position<current.admission_position " ++
         "AND (earlier.admission_position>?3 OR earlier.operation_id=?5) UNION ALL " ++
         "SELECT g.session_position,7,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL," ++
         "source.session_ref=g.session_ref AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++
-        " AND source.output_item_count=(SELECT count(*) FROM conversation_entry item @index(conversation_entry_item) WHERE item.source_operation_id=g.source_operation_id AND item.source_item_ordinal IS NOT NULL),NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,g.source_operation_id," ++
-        "(SELECT count(*) FROM model_output_item expected WHERE expected.operation_id=g.source_operation_id AND expected.item_kind=3) " ++
+        " AND source.output_item_count=(SELECT count(*) FROM conversation_entry item @index(conversation_entry_item) WHERE item.source_operation_id=g.source_operation_id AND item.source_item_ordinal IS NOT NULL),NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,g.source_operation_id " ++
         "FROM model_call current JOIN conversation_entry g @index(conversation_entry_activity_assistant) ON g.session_ref=current.session_ref AND g.entry_kind=7 " ++
         "JOIN model_call source ON source.operation_id=g.source_operation_id " ++
         "WHERE current.operation_id=?1 AND g.session_position>?2 AND g.session_position<current.admission_position AND source.admission_position>?3 " ++
@@ -1431,7 +1427,6 @@ const historical_entries = rsql.Read(.{
         declares: ?bool,
         bytes: ?InlineBytes,
         group_source: ?rsql.Positive,
-        group_calls: ?u64,
     },
     .cardinality = .each,
     .compound = true,
@@ -1829,8 +1824,10 @@ const Page = struct {
     };
 
     const Result = struct {
-        call_ordinal: u64,
         item_ordinal: u64,
+        is_call: bool,
+        items: ?u64,
+        call_ordinal: ?u64,
         served_consistent: bool,
         call_id_ref: ?rsql.Positive,
         call_id_length: ?u64,
@@ -1947,7 +1944,7 @@ const Page = struct {
         a.readEach(group_results, .{
             .operation = view.binding.operation_id,
             .source = view.active_tool_group_source_id.?,
-            .from = view.active_tool_group_count,
+            .from = if (view.active_tool_group_item) |last| last + 1 else 0,
         }, result_batch, visitor);
     }
 
@@ -2007,7 +2004,7 @@ fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error
         return .{
             .position = row.session_position.get(),
             .kind = .tool_results,
-            .tool_group = .{ .source_operation_id = (row.group_source orelse return error.CorruptStore).get(), .calls = row.group_calls orelse return error.CorruptStore },
+            .tool_group_source = (row.group_source orelse return error.CorruptStore).get(),
         };
     }
     if (kind == .operation) return .{
@@ -2231,22 +2228,24 @@ const output_reference = rules.render(tool_fulfillment.content("tool_call", "act
 
 const group_results = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT tool_call.call_ordinal,tool_call.item_ordinal,coalesce(served.call_name_content_id=tool_call.name_content_id " ++
-        "AND served.call_id_content_id=tool_call.call_id_content_id AND served.call_arguments_content_id=tool_call.arguments_content_id,0) AS served_consistent," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
+    .sql = "SELECT item.source_item_ordinal AS item_ordinal,item.item_kind=3 AS is_call,source.output_item_count AS items,tool_call.call_ordinal," ++
+        "coalesce(item.call_name_content_id=tool_call.name_content_id AND item.call_id_content_id=tool_call.call_id_content_id " ++
+        "AND item.call_arguments_content_id=tool_call.arguments_content_id,0) AS served_consistent," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
         content_domain.Field.columns("output", output_reference) ++ "," ++ pageBytesSql("output", "output_bytes") ++ " " ++
         "FROM model_call current " ++
         "CROSS JOIN model_call source ON source.operation_id=?2 AND source.session_ref=current.session_ref " ++
-        "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=source.operation_id AND tool_call.item_kind=3 LEFT JOIN action_operation action " ++
-        "ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
-        "LEFT JOIN conversation_entry served @index(conversation_entry_item) ON served.source_operation_id=tool_call.operation_id AND served.source_item_ordinal=tool_call.item_ordinal " ++
+        "CROSS JOIN conversation_entry item @index(conversation_entry_item) ON item.source_operation_id=source.operation_id AND item.source_item_ordinal>=?3 " ++
+        "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=item.source_operation_id AND tool_call.item_ordinal=item.source_item_ordinal AND tool_call.item_kind=3 " ++
+        "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
         content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("output", output_reference) ++
         "WHERE current.operation_id=?1 AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
-        "AND " ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ "<current.admission_position " ++
-        "AND tool_call.call_ordinal>=?3 ORDER BY tool_call.call_ordinal LIMIT " ++ std.fmt.comptimePrint("{d}", .{result_batch}),
+        "ORDER BY item.source_item_ordinal LIMIT " ++ std.fmt.comptimePrint("{d}", .{result_batch}),
     .Args = struct { operation: u64, source: u64, from: u64 },
     .Row = struct {
-        call_ordinal: u64,
         item_ordinal: u64,
+        is_call: bool,
+        items: ?u64,
+        call_ordinal: ?u64,
         served_consistent: bool,
         call_id_ref: ?rsql.Positive,
         call_id_length: ?u64,
@@ -2267,23 +2266,29 @@ const group_results = rsql.Read(.{
 fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
     std.debug.assert(view.active_tool_group_source_id != null);
     const page = view.page.?;
-    if (page.results_next == page.results_end and !page.results_complete) {
-        var results: Page.Results = undefined;
-        page.queueResults(a, view, &results);
-        try store_access.runAs(a, error.HistoricalEntryReadFailed);
-        page.results_complete = page.results_end < result_batch;
-    }
-    if (page.results_next == page.results_end) {
-        if (view.active_tool_group_count != view.active_tool_group_expected) return error.CorruptStore;
-        view.active_tool_group_source_id = null;
-        view.active_tool_group_count = 0;
-        return null;
+    while (true) {
+        if (page.results_next == page.results_end and !page.results_complete) {
+            var results: Page.Results = undefined;
+            page.queueResults(a, view, &results);
+            try store_access.runAs(a, error.HistoricalEntryReadFailed);
+            page.results_complete = page.results_end < result_batch;
+        }
+        if (page.results_next == page.results_end) {
+            const read = if (view.active_tool_group_item) |last| last + 1 else 0;
+            if (view.active_tool_group_count == 0 or read != view.active_tool_group_items) return error.CorruptStore;
+            view.active_tool_group_source_id = null;
+            view.active_tool_group_count = 0;
+            return null;
+        }
+        const row = &page.results[page.results_next];
+        if (row.item_ordinal != if (view.active_tool_group_item) |last| last + 1 else 0) return error.CorruptStore;
+        view.active_tool_group_item = row.item_ordinal;
+        view.active_tool_group_items = row.items orelse return error.CorruptStore;
+        if (row.is_call) break;
+        page.results_next += 1;
     }
     const row = &page.results[page.results_next];
-    if (row.call_ordinal != view.active_tool_group_count or view.active_tool_group_count >= view.active_tool_group_expected)
-        return error.CorruptStore;
-    if (!row.served_consistent) return error.CorruptStore;
-    if (view.active_tool_group_item) |last| if (row.item_ordinal <= last) return error.CorruptStore;
+    if (row.call_ordinal != view.active_tool_group_count or !row.served_consistent) return error.CorruptStore;
     const call_id = try HistoricalContent.of(view, try content_domain.Field.maybe(row, "call_id") orelse return error.CorruptStore, false, "");
     var input: ?HistoricalInput = null;
     var output: ?HistoricalContent = null;
@@ -2297,7 +2302,6 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
     }
     page.results_next += 1;
     view.active_tool_group_count += 1;
-    view.active_tool_group_item = row.item_ordinal;
     return .{ .call_id = call_id, .output = output, .input = input };
 }
 

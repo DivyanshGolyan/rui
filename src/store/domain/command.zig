@@ -1635,14 +1635,16 @@ const CancelChunk = struct {
         newest: u64 = 0,
         counts: [2]u8 = .{ 0, 0 },
         older: u8 = 0,
+        last_foreground: u8 = 0,
 
-        fn add(answered: *Answered, operation: u64, background: bool) void {
+        fn add(answered: *Answered, operation: u64, background: bool, offset: u8) void {
             if (operation > answered.newest) {
                 answered.older += answered.counts[0] + answered.counts[1];
                 answered.newest = operation;
                 answered.counts = .{ 0, 0 };
             }
             if (operation == answered.newest) answered.counts[@intFromBool(background)] += 1 else answered.older += 1;
+            if (operation == answered.newest and !background) answered.last_foreground = offset;
         }
 
         fn events(answered: *const Answered) [3]session_state.Event {
@@ -1657,7 +1659,7 @@ const CancelChunk = struct {
     pub fn visit(chunk: *CancelChunk, row: *const cancellable_actions.Row) bool {
         if (chunk.len == 0) chunk.answered = .{};
         chunk.action_ids[chunk.len] = row.action_id.get();
-        chunk.answered.add(row.parent_operation_id.get(), row.background);
+        chunk.answered.add(row.parent_operation_id.get(), row.background, @intCast(chunk.len));
         chunk.len += 1;
         chunk.next = row.action_id.get() + 1;
         return chunk.len < cancel_chunk;
@@ -1835,7 +1837,7 @@ pub const StopSession = struct {
                     args.session = t.target.?.session;
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
-                    for (0..n) |k| r.write(tool_fulfillment.group_entry, .{ .session = args.session, .position = args.first_position + k });
+                    if (chunk.answered.counts[0] > 0) r.write(tool_fulfillment.group_entry, .{ .session = args.session, .operation = chunk.answered.newest, .position = args.first_position + chunk.answered.last_foreground });
                     const positions = try r.positions(t.target.?.session);
                     for (chunk.answered.events()) |answered| positions.event(answered);
                 },
@@ -2481,7 +2483,7 @@ pub const DecidePermission = struct {
                     const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
                     const position = try positions.take(1);
                     r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
-                    r.write(tool_fulfillment.group_entry, .{ .session = head, .position = position });
+                    if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = head, .operation = found.parent_operation_id.get(), .position = position });
                     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
                     try t.final_input.admit(r, &found.session, command.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                     try turn_domain.queueContinuation(r, found.turn_id.get(), head);

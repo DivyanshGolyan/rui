@@ -1433,7 +1433,7 @@ pub const SettleSuccess = struct {
         });
         const rejected_from = s.first_item_position + output.item_count;
         const newest = s.positions.head.next_position.get() + s.positions.taken - 1;
-        if (newest >= rejected_from) r.write(tool_fulfillment.group_entry, .{ .session = row.session, .position = newest });
+        if (newest >= rejected_from) r.write(tool_fulfillment.group_entry, .{ .session = row.session, .operation = binding.operation_id, .position = newest });
         if (turn_policy.completesTurn(output_fact, t.pending.pending)) {
             if (!row.turn_open) return error.StaleAttemptBinding;
             const answer = s.answer_id orelse return error.CorruptOutputMetadata;

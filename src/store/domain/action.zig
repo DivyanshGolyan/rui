@@ -828,7 +828,7 @@ pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.
         .outcome_link_session = if (outcome) |value| value.session else null,
         .outcome_completion = if (outcome) |value| @backingInt(value.completion) else null,
     });
-    a.write(tool_fulfillment.group_entry, .{ .session = session, .position = position });
+    if (!background) a.write(tool_fulfillment.group_entry, .{ .session = session, .operation = binding.parent_operation_id, .position = position });
     (try a.positions(session)).event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background } });
     try turn_domain.queueContinuation(a, binding.turn_id, session);
 }
@@ -1014,7 +1014,7 @@ pub const SettleAttempt = struct {
                     .parent_operation_id = binding.parent_operation_id,
                     .session = found.session,
                 });
-                r.write(tool_fulfillment.group_entry, .{ .session = found.session, .position = position });
+                if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = found.session, .operation = binding.parent_operation_id, .position = position });
                 positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background } });
                 try t.final_input.admit(r, &found.session, binding.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                 try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
@@ -1118,7 +1118,7 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
     const positions = try r.positions(found.session);
     const position = try positions.take(1);
     r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = position, .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
-    r.write(tool_fulfillment.group_entry, .{ .session = found.session, .position = position });
+    if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = found.session, .operation = found.parent_operation_id.get(), .position = position });
     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
     try final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
     try turn_domain.queueStopCompletion(r, completion, turn_id);
