@@ -90,6 +90,7 @@ test "session creator records immediate attached and detached start_agent origin
                 var capture: Capture = .{};
                 try std.testing.expect(try storage.startAgent(action.binding, root.slice(), "child task", attached, &spec, .{ .context = &capture, .call = Capture.call }, .{}) == .started);
                 const child = capture.child;
+                try std.testing.expect((try storage.modelConnectionChoice(root.slice(), "model-a")) == null);
                 const parent: ?[]const u8 = if (attached) root.slice() else null;
                 try expectOrigin(&storage, child.slice(), root.slice(), parent, .all, true);
                 var nested_command = try childCommand("creator-nested", child.slice());

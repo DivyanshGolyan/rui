@@ -68,14 +68,12 @@ fn readOpen(reader: anytype, visitor: anytype) void {
     reader.readEach(readiness, .{ .from = "", .every = false, .limit = std.math.maxInt(u63) }, std.math.maxInt(u64), visitor);
 }
 
-const action_cutoffs_sql = "stopped AS (SELECT session_ref,max(action_cutoff) AS cutoff FROM command WHERE session_ref" ++ in_batch ++ " GROUP BY session_ref)";
-const action_stops_selected = "stopped.cutoff,selecting.command_key IS NOT NULL AS selected," ++ rules.render(action_domain.directStop("action")) ++ " AS direct";
-const action_stops_joins = "LEFT JOIN stopped ON stopped.session_ref=action.session_ref " ++
-    "LEFT JOIN command selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
+const action_stops_selected = "selecting.command_key IS NOT NULL AS selected," ++ rules.render(action_domain.directStop("action")) ++ " AS direct";
+const action_stops_joins = "LEFT JOIN command selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
 
 const unstarted_calls = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH " ++ action_cutoffs_sql ++ " SELECT action.session_ref,action.action_id,arguments.content_id IS NULL AS arguments_gone," ++
+    .sql = "SELECT action.session_ref,action.action_id,arguments.content_id IS NULL AS arguments_gone," ++
         tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,action.background_position IS NOT NULL AS background,active.outcome_code IS NULL AS turn_open," ++
         action_stops_selected ++ ",target.action_id IS NOT NULL AND target.resolution_code IS NULL AS waits " ++
         action_domain.ready_call_from_sql ++ action_stops_joins ++
@@ -93,7 +91,6 @@ const CallRow = struct {
     runner: tool_defs.Runner,
     background: bool,
     turn_open: bool,
-    cutoff: ?u64,
     selected: bool,
     direct: bool,
     waits: bool,
@@ -101,7 +98,7 @@ const CallRow = struct {
 
 const undecided_approvals = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH " ++ action_cutoffs_sql ++ ",said AS (SELECT m.session_ref,max(m.admission_position) AS position FROM admission m " ++
+    .sql = "WITH said AS (SELECT m.session_ref,max(m.admission_position) AS position FROM admission m " ++
         "WHERE m.session_ref" ++ in_batch ++ " AND " ++ rules.render(sourced_input.message("m")) ++ " GROUP BY m.session_ref) " ++
         "SELECT action.session_ref,action.action_id,action.approval_position,action.background_position IS NOT NULL AS background," ++
         "active.outcome_code IS NULL AS turn_open,active.operation_id=operation.operation_id AS current," ++ action_stops_selected ++ ",said.position AS said " ++
@@ -120,7 +117,6 @@ const ApprovalRow = struct {
     background: bool,
     turn_open: bool,
     current: bool,
-    cutoff: ?u64,
     selected: bool,
     direct: bool,
     said: ?rsql.Positive,
@@ -182,7 +178,7 @@ const Batch = struct {
                 .runner = row.runner,
                 .background = row.background,
                 .turn_open = row.turn_open,
-                .stops = .{ .cutoff = row.cutoff, .selected = row.selected, .direct = row.direct },
+                .stops = .{ .selected = row.selected, .direct = row.direct },
                 .waits = row.waits,
             }),
             ApprovalRow => found.work.addApproval(.{
@@ -191,7 +187,7 @@ const Batch = struct {
                 .background = row.background,
                 .turn_open = row.turn_open,
                 .current = row.current,
-                .stops = .{ .cutoff = row.cutoff, .selected = row.selected, .direct = row.direct },
+                .stops = .{ .selected = row.selected, .direct = row.direct },
                 .said = key(row.said),
             }),
             else => @compileError("a batch reads no " ++ @typeName(@TypeOf(row.*))),

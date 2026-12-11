@@ -38,8 +38,8 @@ pub const read_transcript_schema = "{\"type\":\"object\",\"properties\":{" ++
     "},\"additionalProperties\":false}";
 
 pub const start_agent_description = "Start another Rui agent on a task. It creates the agent's Session, gives it the task as its first Message and returns the agent's ID at once, before any answer. " ++
-    "An attached agent is your child: it works in your Workspace with your Bash environment, and stops when you are stopped or run out of context. A standalone agent has its own lifetime. Both inherit your connection unless the spec or preset selects one. " ++
-    "Use list_models to find model IDs and configured preset names. If it is unavailable, ask the user for the exact model ID or preset name. The spec may only narrow your own tools and permission mode. " ++
+    "An attached agent is your child: it works in your Workspace with your Bash environment, and stops when you are stopped or run out of context. A standalone agent has its own lifetime. Without a preset, omit spec.model and spec.connection to inherit your model and connection. " ++
+    "Use list_models to check models and presets. If unavailable, ask for the exact model or preset. If several connections serve a model, ask once which to use. Rui remembers the choice; ask before switching an unavailable choice. The spec may only narrow your own tools and permission mode. " ++
     "An attached agent's final answer arrives as a Message that starts your next turn. A standalone agent's answer stays in its own Session, so ask it in the task to reply with message_agent. Either way, end your turn instead of waiting.";
 pub const start_agent_schema = "{\"type\":\"object\",\"properties\":{" ++
     std.fmt.comptimePrint("\"task\":{{\"type\":\"string\",\"description\":\"The agent's first Message: nonempty UTF-8, at most {d} bytes.\"}},", .{message_agent_max_text_bytes}) ++
@@ -47,15 +47,7 @@ pub const start_agent_schema = "{\"type\":\"object\",\"properties\":{" ++
     "\"preset\":{\"type\":\"string\",\"description\":\"A connect-time preset; spec fields override it.\"}," ++
     "\"spec\":{\"type\":\"object\",\"properties\":{" ++ agent_spec_properties ++
     "},\"additionalProperties\":false}" ++
-    "},\"required\":[\"task\",\"attached\"],\"anyOf\":[{\"required\":[\"spec\"],\"properties\":{\"spec\":{\"required\":[" ++ agent_required_properties ++ "]}}},{\"required\":[\"preset\"]}],\"additionalProperties\":false}";
-
-const agent_required_properties = blk: {
-    var required: []const u8 = "";
-    for (@import("session_settings.zig").entries) |entry| {
-        if (entry.create == .must_value) required = required ++ (if (required.len == 0) "" else ",") ++ "\"" ++ entry.spec ++ "\"";
-    }
-    break :blk required;
-};
+    "},\"required\":[\"task\",\"attached\"],\"additionalProperties\":false}";
 
 const agent_spec_properties = blk: {
     var properties: []const u8 = "";
@@ -954,17 +946,15 @@ test "MCP missing tools tool set resolution covers every empty-server combinatio
     }
 }
 
-test "start_agent schema requires a model unless a preset supplies one" {
+test "start_agent schema allows ordinary delegation without a spec" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), start_agent_schema, .{});
-    const alternatives = schema.object.get("anyOf").?.array.items;
-    const direct = alternatives[0].object;
-    const required = direct.get("properties").?.object.get("spec").?.object.get("required").?.array.items;
-    try std.testing.expectEqual(@as(usize, 1), required.len);
-    try std.testing.expectEqualStrings("model", required[0].string);
-    const preset = alternatives[1].object.get("required").?.array.items;
-    try std.testing.expectEqualStrings("preset", preset[0].string);
+    const required = schema.object.get("required").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), required.len);
+    try std.testing.expectEqualStrings("task", required[0].string);
+    try std.testing.expectEqualStrings("attached", required[1].string);
+    try std.testing.expect(!schema.object.contains("anyOf"));
 }
 
 test "result profiles follow runner and frozen Bash offer" {
