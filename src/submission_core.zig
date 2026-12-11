@@ -74,6 +74,18 @@ pub fn Core(comptime Loan: type) type {
             pub fn queueView(self: Facts, queue: ?queue_lifecycle.Queue, at_latest: bool) queue_lifecycle.Presentation {
                 return queue_lifecycle.view(self.queue, queue, self.held != null, at_latest);
             }
+
+            pub fn retainedPreview(self: Facts) ?@import("queued_line.zig").Line {
+                const message = self.queue.message orelse return null;
+                return message.preview;
+            }
+
+            pub fn pendingNote(self: Facts) bool {
+                const key = self.message_key orelse return false;
+                const message = self.queue.message orelse return false;
+                const watched = message.watched orelse return false;
+                return std.mem.eql(u8, &message.key, &key) and watched.state == .queued;
+            }
         };
 
         fn reference(self: *const Self) []const u8 {
@@ -105,7 +117,7 @@ pub fn Core(comptime Loan: type) type {
                 .admission = admission: {
                     const key = message_key orelse break :admission null;
                     const message = self.queue.message orelse break :admission null;
-                    break :admission if (std.mem.eql(u8, &key, &message.key)) message.admission else null;
+                    break :admission if (std.mem.eql(u8, &key, &message.key)) message.admission orelse if (message.watched) |watched| watched.admission else null else null;
                 },
                 .probe = probe: {
                     const settled = self.settled_message orelse break :probe null;
@@ -136,7 +148,6 @@ pub fn Core(comptime Loan: type) type {
         pub const Effect = struct {
             release: ?Loan = null,
             retired: bool = false,
-            await_adoption: bool = false,
             stopped: bool = false,
             settled: bool = false,
             restore: ?Loan = null,
@@ -278,7 +289,6 @@ pub fn Core(comptime Loan: type) type {
         }
 
         fn observe(self: *Self, event: queue_lifecycle.Event) Effect {
-            const message_key = self.facts(false).message_key;
             const next = queue_lifecycle.step(self.queue, event);
             self.queue = next.state;
             var release: ?Loan = null;
@@ -288,8 +298,8 @@ pub fn Core(comptime Loan: type) type {
                     self.settled_message = null;
                 };
             };
-            const stopped = next.stopped and message_key != null and self.queue.message != null and std.mem.eql(u8, &message_key.?, &self.queue.message.?.key);
-            return .{ .release = release, .await_adoption = next.await_adoption, .stopped = stopped };
+            const stopped = next.stopped;
+            return .{ .release = release, .stopped = stopped };
         }
 
         fn retire(self: *Self) Effect {

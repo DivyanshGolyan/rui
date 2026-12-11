@@ -1,26 +1,36 @@
 const std = @import("std");
+const queued_line = @import("queued_line.zig");
 
 pub const Key = [36]u8;
-pub const Queue = struct { count: u64, oldest: u64, newest: u64, position: u64, line_matches: bool };
+pub const WatchedAdmission = struct { key: Key, admission: u64, position: u64, state: enum { queued, applied, excluded }, end: u64 };
+pub const Queue = struct { count: u64, oldest: u64, newest: u64, position: u64, line_matches: bool, cutoff: u64 = 0 };
+pub fn admissionInSnapshot(admission: WatchedAdmission, cutoff: u64, queue: Queue) bool {
+    if (queue.count == 0 or admission.position < queue.oldest or admission.position > queue.position) return false;
+    if (cutoff < admission.end) return true;
+    return admission.state == .queued;
+}
+
 pub const Phase = enum { local, represented, terminal };
 pub const Message = struct {
     key: Key,
     before_newest: ?u64,
     admission: ?u64 = null,
-    position: ?u64 = null,
     phase: Phase = .local,
+    watched: ?WatchedAdmission = null,
+    preview: ?queued_line.Line = null,
 };
 pub const State = struct { message: ?Message = null };
 pub const Event = union(enum) {
     begin: struct { key: Key, before: ?Queue },
     reserved: struct { before: Key, key: Key },
     receipt: struct { key: Key, admission: ?u64 },
-    pending: struct { key: Key, position: u64, page_all: bool, adopted: bool, queue: ?Queue = null },
+    admission: WatchedAdmission,
+    snapshot: struct { queue: ?Queue, preview: ?queued_line.Line },
     applied: Key,
     excluded: Key,
     discard: Key,
 };
-pub const Transition = struct { state: State, matched: bool = false, await_adoption: bool = false, accounted: bool = false, stopped: bool = false };
+pub const Transition = struct { state: State, matched: bool = false, accounted: bool = false, stopped: bool = false };
 
 fn same(a: Key, b: Key) bool {
     return std.mem.eql(u8, &a, &b);
@@ -44,15 +54,18 @@ pub fn step(previous: State, event: Event) Transition {
         },
         .receipt => |value| if (same(message.key, value.key)) {
             result.matched = true;
-            message.admission = value.admission;
+            if (value.admission) |admission| message.admission = admission;
         },
-        .pending => |value| if (same(message.key, value.key) and message.phase != .terminal) {
+        .admission => |value| if (same(message.key, value.key) and message.phase != .terminal) {
+            if (message.watched == null or value.end >= message.watched.?.end) {
+                message.watched = value;
+            }
             result.matched = true;
-            message.position = value.position;
-            result.await_adoption = value.page_all and !value.adopted;
-            const represented = if (value.queue) |queue| value.page_all and value.adopted and queue.count != 0 and queue.line_matches and
-                value.position >= queue.oldest and value.position <= queue.position else false;
-            if (represented and message.phase == .local) {
+        },
+        .snapshot => |value| if (message.phase != .terminal) {
+            const represented = if (message.watched) |fact| if (value.queue) |queue| admissionInSnapshot(fact, queue.cutoff, queue) else false else false;
+            if (represented and message.phase == .local and value.preview != null) {
+                message.preview = value.preview;
                 message.phase = .represented;
                 result.accounted = true;
             }
@@ -67,16 +80,29 @@ pub fn step(previous: State, event: Event) Transition {
     return result;
 }
 
-pub const Durable = union(enum) { none, line, summary: u64 };
+pub const Durable = union(enum) { none, line, other_line, summary: u64 };
 pub const Presentation = struct { durable: Durable, local: bool, held: bool };
 
 pub fn view(state: State, queue: ?Queue, has_ticket: bool, at_latest: bool) Presentation {
     const message = state.message;
     const held = has_ticket and message != null and message.?.phase == .local;
-    var result: Presentation = .{ .durable = .none, .local = held and at_latest, .held = held };
+    const retained = if (message) |local| local.phase == .represented and local.preview != null else false;
+    var result: Presentation = .{ .durable = .none, .local = (held or retained) and at_latest, .held = held };
     const current = queue orelse return result;
     if (current.count == 0) return result;
     if (!current.line_matches) return result;
+    if (retained and result.local) {
+        const local = message.?;
+        if (isIdentical(local, current)) {
+            result.local = false;
+            result.durable = .line;
+        } else if (local.watched != null and admissionInSnapshot(local.watched.?, current.cutoff, current)) {
+            result.durable = if (current.count > 1) .other_line else .none;
+        } else {
+            result.durable = .line;
+        }
+        return result;
+    }
     if (message) |local| if (local.phase == .terminal and isIdentical(local, current)) {
         result.durable = if (current.count > 1) .{ .summary = current.count - 1 } else .none;
         return result;
@@ -98,8 +124,11 @@ pub fn view(state: State, queue: ?Queue, has_ticket: bool, at_latest: bool) Pres
 }
 
 fn isIdentical(local: Message, current: Queue) bool {
-    return (local.admission != null and local.admission.? == current.newest) or
-        (local.position != null and local.position.? == current.position);
+    if (local.watched) |watched| {
+        if (!admissionInSnapshot(watched, current.cutoff, current)) return false;
+        return watched.admission == current.newest or watched.position == current.position;
+    }
+    return local.admission != null and local.admission.? == current.newest;
 }
 
 pub fn accounted(state: State, key: Key) bool {
@@ -111,87 +140,10 @@ pub fn lastKey(state: State) ?Key {
     return if (state.message) |message| message.key else null;
 }
 
-pub const Row = struct { message_key: ?Key, shown: bool, provisional: bool, position: u64, page_all: bool };
-
-pub fn staged(row: Row) ?Event {
-    const key = row.message_key orelse return null;
-    if (row.shown) return .{ .applied = key };
-    if (!row.provisional) return null;
-    return .{ .pending = .{ .key = key, .position = row.position, .page_all = row.page_all, .adopted = false } };
-}
-
-test "a staged row with text applies its message, an empty provisional row leaves it pending, and any other row says nothing" {
-    const key: Key = @splat('A');
-    const Case = struct { name: []const u8, row: Row, want: ?Event };
-    const cases = [_]Case{
-        .{ .name = "a row with text applies its message", .row = .{ .message_key = key, .shown = true, .provisional = false, .position = 4, .page_all = true }, .want = .{ .applied = key } },
-        .{ .name = "a provisional row with text still applies", .row = .{ .message_key = key, .shown = true, .provisional = true, .position = 4, .page_all = true }, .want = .{ .applied = key } },
-        .{ .name = "an empty provisional row on a whole page is pending", .row = .{ .message_key = key, .shown = false, .provisional = true, .position = 4, .page_all = true }, .want = .{ .pending = .{ .key = key, .position = 4, .page_all = true, .adopted = false } } },
-        .{ .name = "an empty provisional row on a partial page is pending", .row = .{ .message_key = key, .shown = false, .provisional = true, .position = 5, .page_all = false }, .want = .{ .pending = .{ .key = key, .position = 5, .page_all = false, .adopted = false } } },
-        .{ .name = "an empty settled row says nothing", .row = .{ .message_key = key, .shown = false, .provisional = false, .position = 4, .page_all = true }, .want = null },
-        .{ .name = "a row with no message says nothing", .row = .{ .message_key = null, .shown = true, .provisional = true, .position = 4, .page_all = true }, .want = null },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("case: {s}\n", .{case.name});
-        try std.testing.expectEqualDeep(case.want, staged(case.row));
-    }
-}
-
 test "SUI-161 local queue lifecycle accounts only matching represented identities" {
     const a: Key = @splat('A');
     const b: Key = @splat('B');
     const old: Queue = .{ .count = 1, .oldest = 10, .newest = 3, .position = 10, .line_matches = true };
-    const own: Queue = .{ .count = 2, .oldest = 10, .newest = 7, .position = 20, .line_matches = true };
-    for ([_]bool{ false, true }) |receipt_first| {
-        var state = step(.{}, .{ .begin = .{ .key = a, .before = old } }).state;
-        try std.testing.expect(view(state, old, true, true).local);
-        try std.testing.expect(view(state, old, true, true).durable == .line);
-        const unknown = view(state, own, true, true);
-        try std.testing.expect(unknown.local);
-        try std.testing.expectEqual(@as(u64, 2), unknown.durable.summary);
-        if (receipt_first) state = step(state, .{ .receipt = .{ .key = a, .admission = 7 } }).state;
-        var result = step(state, .{ .pending = .{ .key = b, .position = 20, .page_all = true, .adopted = true, .queue = own } });
-        try std.testing.expect(!result.accounted);
-        result = step(result.state, .{ .pending = .{ .key = a, .position = 20, .page_all = true, .adopted = false, .queue = own } });
-        try std.testing.expect(!result.accounted);
-        try std.testing.expect(!view(result.state, own, true, true).local);
-        result = step(result.state, .{ .pending = .{ .key = a, .position = 20, .page_all = true, .adopted = true, .queue = own } });
-        try std.testing.expect(result.accounted and accounted(result.state, a));
-        result = step(result.state, .{ .pending = .{ .key = a, .position = 20, .page_all = true, .adopted = true, .queue = own } });
-        try std.testing.expect(!result.accounted);
-        if (!receipt_first) result = step(result.state, .{ .receipt = .{ .key = a, .admission = 7 } });
-        result = step(result.state, .{ .applied = a });
-        try std.testing.expect(!result.accounted and !result.stopped);
-        const applied = view(result.state, null, false, true);
-        try std.testing.expect(!applied.local and !applied.held);
-        result = step(result.state, .{ .pending = .{ .key = a, .position = 20, .page_all = true, .adopted = true, .queue = own } });
-        try std.testing.expect(!result.accounted and result.state.message.?.phase == .terminal);
-        const next = step(result.state, .{ .begin = .{ .key = b, .before = own } }).state;
-        const beside = view(next, own, true, true);
-        try std.testing.expect(beside.local);
-        try std.testing.expect(beside.durable == .line);
-    }
-    const pending_cases = [_]struct { page_all: bool, adopted: bool, count: u64, line: bool, position: u64, accounted: bool }{
-        .{ .page_all = false, .adopted = true, .count = 2, .line = true, .position = 10, .accounted = false },
-        .{ .page_all = true, .adopted = false, .count = 2, .line = true, .position = 10, .accounted = false },
-        .{ .page_all = true, .adopted = true, .count = 0, .line = true, .position = 10, .accounted = false },
-        .{ .page_all = true, .adopted = true, .count = 2, .line = false, .position = 10, .accounted = false },
-        .{ .page_all = true, .adopted = true, .count = 2, .line = true, .position = 9, .accounted = false },
-        .{ .page_all = true, .adopted = true, .count = 2, .line = true, .position = 10, .accounted = true },
-        .{ .page_all = true, .adopted = true, .count = 2, .line = true, .position = 15, .accounted = true },
-        .{ .page_all = true, .adopted = true, .count = 2, .line = true, .position = 20, .accounted = true },
-        .{ .page_all = true, .adopted = true, .count = 2, .line = true, .position = 21, .accounted = false },
-    };
-    for (pending_cases) |case| {
-        const before = step(.{}, .{ .begin = .{ .key = a, .before = null } }).state;
-        const queue: Queue = .{ .count = case.count, .oldest = 10, .newest = 7, .position = 20, .line_matches = case.line };
-        const result = step(before, .{ .pending = .{ .key = a, .position = case.position, .page_all = case.page_all, .adopted = case.adopted, .queue = queue } });
-        try std.testing.expectEqual(case.accounted, result.accounted);
-        try std.testing.expectEqual(case.accounted, accounted(result.state, a));
-        const frame = view(result.state, queue, true, true);
-        if (!case.line or case.count == 0) try std.testing.expect(frame.local and frame.durable == .none);
-        if (case.accounted) try std.testing.expect(!frame.local and frame.durable == .line);
-    }
     for ([_]bool{ false, true }) |at_latest| for ([_]bool{ false, true }) |has_ticket| {
         const state = step(.{}, .{ .begin = .{ .key = a, .before = old } }).state;
         const shown = view(state, old, has_ticket, at_latest);
@@ -218,4 +170,87 @@ test "SUI-161 local queue lifecycle accounts only matching represented identitie
     try std.testing.expect(!stopped.accounted and !stopped.stopped);
     first = stopped.state;
     try std.testing.expect(!view(first, null, true, true).local);
+}
+
+test "snapshot membership respects the admission state and observation cutoff" {
+    const queue: Queue = .{ .count = 3, .oldest = 10, .newest = 7, .position = 30, .line_matches = true };
+    const Case = struct { position: u64 = 20, admission: u64 = 6, state: @FieldType(WatchedAdmission, "state"), cutoff: u64, want: bool };
+    for ([_]Case{
+        .{ .state = .queued, .cutoff = 39, .want = true },
+        .{ .state = .applied, .cutoff = 39, .want = true },
+        .{ .state = .excluded, .cutoff = 39, .want = true },
+        .{ .state = .queued, .cutoff = 40, .want = true },
+        .{ .state = .applied, .cutoff = 40, .want = false },
+        .{ .state = .excluded, .cutoff = 40, .want = false },
+        .{ .state = .queued, .cutoff = 41, .want = true },
+        .{ .admission = 7, .state = .queued, .cutoff = 41, .want = true },
+        .{ .admission = 7, .state = .applied, .cutoff = 41, .want = false },
+        .{ .admission = 7, .state = .excluded, .cutoff = 41, .want = false },
+        .{ .position = 9, .state = .queued, .cutoff = 39, .want = false },
+        .{ .position = 31, .state = .queued, .cutoff = 39, .want = false },
+    }) |case| {
+        const fact: WatchedAdmission = .{ .key = @splat('K'), .admission = case.admission, .position = case.position, .state = case.state, .end = 40 };
+        try std.testing.expectEqual(case.want, admissionInSnapshot(fact, case.cutoff, queue));
+    }
+}
+
+test "watched admission adoption keeps a preview until a terminal row attaches" {
+    const key: Key = @splat('K');
+    const queue: Queue = .{ .count = 2, .oldest = 10, .newest = 9, .position = 30, .line_matches = true };
+    const fact: WatchedAdmission = .{ .key = key, .admission = 7, .position = 20, .state = .queued, .end = 40 };
+    var line: queued_line.Line = .{};
+    try line.set("waiting");
+    for ([_]bool{ false, true }) |receipt_first| {
+        var state = step(.{}, .{ .begin = .{ .key = key, .before = null } }).state;
+        if (receipt_first) state = step(state, .{ .receipt = .{ .key = key, .admission = 7 } }).state;
+        state = step(state, .{ .admission = fact }).state;
+        const adopted = step(state, .{ .snapshot = .{ .queue = queue, .preview = line } });
+        try std.testing.expect(adopted.accounted);
+        state = adopted.state;
+        if (!receipt_first) state = step(state, .{ .receipt = .{ .key = key, .admission = 7 } }).state;
+        try std.testing.expectEqualStrings("waiting", state.message.?.preview.?.slice());
+        state = step(state, .{ .snapshot = .{ .queue = null, .preview = null } }).state;
+        try std.testing.expectEqual(Phase.represented, state.message.?.phase);
+        try std.testing.expectEqualStrings("waiting", state.message.?.preview.?.slice());
+        const applied = step(state, .{ .applied = key });
+        try std.testing.expectEqual(Phase.terminal, applied.state.message.?.phase);
+        try std.testing.expect(!applied.stopped);
+        const excluded = step(state, .{ .excluded = key });
+        try std.testing.expect(excluded.stopped);
+        try std.testing.expectEqual(Phase.terminal, excluded.state.message.?.phase);
+    }
+}
+
+test "represented preview survives a missing snapshot and avoids a duplicate newest line" {
+    const key: Key = @splat('K');
+    const own: Queue = .{ .count = 1, .oldest = 20, .newest = 7, .position = 20, .line_matches = true };
+    const other: Queue = .{ .count = 2, .oldest = 20, .newest = 9, .position = 30, .line_matches = true };
+    var preview: queued_line.Line = .{};
+    try preview.set("waiting");
+    const fact: WatchedAdmission = .{ .key = key, .admission = 7, .position = 20, .state = .queued, .end = 40 };
+    var state = step(.{}, .{ .begin = .{ .key = key, .before = null } }).state;
+    state = step(state, .{ .admission = fact }).state;
+    state = step(state, .{ .snapshot = .{ .queue = own, .preview = preview } }).state;
+    try std.testing.expect(!view(state, own, false, true).local);
+    try std.testing.expect(view(state, own, false, true).durable == .line);
+    state = step(state, .{ .snapshot = .{ .queue = other, .preview = null } }).state;
+    const alongside = view(state, other, false, true);
+    try std.testing.expect(alongside.local);
+    try std.testing.expect(alongside.durable == .other_line);
+    state = step(state, .{ .snapshot = .{ .queue = null, .preview = null } }).state;
+    try std.testing.expect(view(state, null, false, true).local);
+    try std.testing.expect(!view(state, null, false, false).local);
+    state = step(state, .{ .applied = key }).state;
+    try std.testing.expect(!view(state, null, false, true).local);
+}
+
+test "a terminal admission fact does not identify a later queued snapshot" {
+    const key: Key = @splat('K');
+    const queue: Queue = .{ .count = 1, .oldest = 20, .newest = 7, .position = 20, .line_matches = true, .cutoff = 41 };
+    for ([_]@FieldType(WatchedAdmission, "state"){ .applied, .excluded }) |state| {
+        var watched = step(.{}, .{ .begin = .{ .key = key, .before = null } }).state;
+        watched = step(watched, .{ .admission = .{ .key = key, .admission = 7, .position = 20, .state = state, .end = 40 } }).state;
+        watched = step(watched, .{ .snapshot = .{ .queue = queue, .preview = null } }).state;
+        try std.testing.expect(view(watched, queue, true, true).local);
+    }
 }

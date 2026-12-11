@@ -32,13 +32,14 @@ pub fn update(self: *Self, event: Event) void {
 
 pub fn facts(self: *const Self) ?queue_lifecycle.Queue {
     if (self.queued.count == 0) return null;
-    return .{ .count = self.queued.count, .oldest = self.queued.oldest_position, .newest = self.queued.newest_admission, .position = self.queued.newest_position, .line_matches = self.line != null and self.line.?.admission == self.queued.newest_admission };
+    return .{ .count = self.queued.count, .oldest = self.queued.oldest_position, .newest = self.queued.newest_admission, .position = self.queued.newest_position, .line_matches = self.line != null and self.line.?.admission == self.queued.newest_admission, .cutoff = self.through };
 }
 
 pub fn waiting(self: *const Self, durable: queue_lifecycle.Durable) ?queued_line.Waiting {
     return switch (durable) {
         .none => null,
         .line => .{ .line = self.line.?.line.slice(), .count = self.queued.count },
+        .other_line => .{ .line = self.line.?.line.slice(), .count = self.queued.count - 1 },
         .summary => |count| .{ .line = "in Host queue", .count = count },
     };
 }
@@ -92,7 +93,7 @@ test "the queue the chat shows follows the opening, terminal rows and adopted ag
     try std.testing.expect(state.facts() == null);
 
     state.update(.{ .landed = .{ .cutoff = 30, .queued = two, .line = waiting_line } });
-    try std.testing.expectEqual(queue_lifecycle.Queue{ .count = 2, .oldest = 5, .newest = 22, .position = 24, .line_matches = true }, state.facts().?);
+    try std.testing.expectEqual(queue_lifecycle.Queue{ .count = 2, .oldest = 5, .newest = 22, .position = 24, .line_matches = true, .cutoff = 30 }, state.facts().?);
     try std.testing.expectEqualStrings("still waiting", state.waiting(.line).?.line);
     try std.testing.expectEqual(@as(u64, 2), state.waiting(.line).?.count);
     try std.testing.expectEqualStrings("in Host queue", state.waiting(.{ .summary = 3 }).?.line);
