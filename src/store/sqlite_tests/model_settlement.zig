@@ -309,7 +309,7 @@ test "every Attempt write reads a gone Session or revision as a stale binding wi
                 try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM model_output_item", .{}),
                 try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND coalesce(retry_due_at_ms,0)=0 AND auth_refresh_claimed=0", .{}),
                 try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM turn WHERE outcome_code IS NULL", .{}),
-                try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session WHERE prefix_seal IS NOT NULL", .{}),
+                try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_state WHERE prefix_seal IS NOT NULL", .{}),
             };
         }
     }.of;

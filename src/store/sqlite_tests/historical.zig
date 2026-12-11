@@ -706,7 +706,7 @@ test "a prefix seal on a full disk answers CanonicalStorageFull and fences" {
     const page_count = try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA page_count");
     var limit_buffer: [64:0]u8 = undefined;
     try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&limit_buffer, "PRAGMA max_page_count={d}", .{page_count}, 0));
-    try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER seal_grows AFTER UPDATE OF prefix_seal ON main.session BEGIN INSERT INTO main.ballast VALUES(zeroblob(65536)); END");
+    try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER seal_grows AFTER UPDATE OF prefix_seal ON main.session_state BEGIN INSERT INTO main.ballast VALUES(zeroblob(65536)); END");
     try std.testing.expectError(error.CanonicalStorageFull, view.recordPrefixSeal(&TestingAttempt.seal));
     try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_get_autocommit(storage.sqliteDatabase()));
     try std.testing.expect(storage.isFenced());

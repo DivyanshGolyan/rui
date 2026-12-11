@@ -534,6 +534,23 @@ test "Session control hints name marked Sessions, and a stop naming no Session r
     try std.testing.expect(ring.mayHave(&session, 3, 4, .control));
 }
 
+test "Session message hints distinguish sibling messages, other changes and covered interval boundaries" {
+    var ring: Ring = .{};
+    const session: Id = "k7m2qx".*;
+    try std.testing.expect(!ring.mayHaveMessage(&session, 0, 0));
+    recordMessages(&ring, 1, 1, &.{&session});
+    recordMessages(&ring, 2, 2, &.{"a00000"});
+    recordAll(&ring, 3, 1, &.{&session});
+    recordMessages(&ring, 4, 1, &.{ "a00000", &session });
+    try std.testing.expect(ring.mayHaveMessage(&session, 0, 1));
+    try std.testing.expect(!ring.mayHaveMessage(&session, 1, 3));
+    try std.testing.expect(ring.mayHaveMessage(&session, 3, 4));
+    try std.testing.expect(!ring.mayHaveMessage(&session, 4, 4));
+    ring.forget(5);
+    try std.testing.expect(ring.mayHaveMessage(&session, 4, 5));
+    try std.testing.expect(!ring.mayHaveMessage(&session, 5, 5));
+}
+
 test "a newer walk names every entry after a generation and the newest generation" {
     var ring: Ring = .{};
     const first: Id = "k7m2qx".*;

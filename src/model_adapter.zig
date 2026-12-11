@@ -1634,7 +1634,7 @@ pub const Preparation = struct {
         const next = span.next orelse return;
         if (span.source == .rebuild) {
             const stored = try self.page.prefixSeal();
-            if (prefix_seal.Check.plan(span.start, stored, .{ .anchor = next.key.anchor, .admission_position = next.admission_position, .length = next.length })) |planned| {
+            if (prefix_seal.Check.plan(span.start, stored, .{ .anchor = next.key.anchor, .admission_position = next.admission_position, .length = next.length, .binding = store.historicalRequestBinding(&self.settings).digest() })) |planned| {
                 if (planned.drift) reportDrift();
                 self.state.prefix_check = planned.check;
             }
@@ -5303,8 +5303,11 @@ test "CM-46 a full rebuild replaces a prefix seal its span no longer begins with
     anchored.anchor = 1;
     var later = flipped;
     later.admission_position = std.math.maxInt(u64);
+    var other_model = sealed;
+    other_model.binding[0] ^= 1;
     for ([_]Case{
         .{ .seal = flipped, .outcome = .replaced },
+        .{ .seal = other_model, .outcome = .replaced },
         .{ .seal = longer, .outcome = .replaced },
         .{ .seal = shorter, .outcome = .replaced },
         .{ .seal = anchored, .outcome = .replaced },
