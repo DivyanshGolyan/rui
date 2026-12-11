@@ -2259,6 +2259,7 @@ pub const steps = [_]Step{
             "ALTER TABLE session DROP INDEX session_parent",
             "ALTER TABLE session DROP COLUMN session_parent_lead",
             "CREATE INDEX session_parent ON session(parent_ref)",
+            "ALTER TABLE session DROP INDEX parent_ref",
         },
     },
 };
