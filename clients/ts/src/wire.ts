@@ -3910,7 +3910,7 @@ export interface components {
         domainreportCurrentJsonBackground: {
             action: components["schemas"]["Decimal"];
             /** @enum {string} */
-            tool: "bash" | "find_tools" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
+            tool: "bash" | "find_tools" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
             presentation: components["schemas"]["ToolPresentation"];
             attempted_at: components["schemas"]["Decimal"] | null;
             background_at: components["schemas"]["Decimal"];
@@ -4012,7 +4012,7 @@ export interface components {
             parent_operation: components["schemas"]["Decimal"];
             call_ordinal: components["schemas"]["Decimal"];
             /** @enum {string} */
-            tool: "bash" | "find_tools" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
+            tool: "bash" | "find_tools" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
             permission_revision: components["schemas"]["Decimal"];
             /** @enum {string} */
             authorization: "core" | "pending" | "bypass" | "allow_once";

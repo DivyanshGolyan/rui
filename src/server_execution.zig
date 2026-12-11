@@ -2242,8 +2242,9 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
             .find_tools => runFindTools(run, input),
             .message_agent => runMessageAgent(run, input),
             .stop_action => runStopAction(run, input),
-            .read_transcript => runCoreRead(run, input, read_transcript),
-            .search_sessions => runCoreRead(run, input, search_sessions),
+            .read_transcript => runCoreRead(run, input, run.shared.store, read_transcript),
+            .search_sessions => runCoreRead(run, input, run.shared.store, search_sessions),
+            .list_models => runCoreRead(run, input, run, ListModels),
             .start_agent => runStartAgent(run, input),
             .skill => runSkill(run, input),
         },
@@ -2396,10 +2397,11 @@ fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
     return out.written();
 }
 
-noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, comptime reader: type) execution_turn.Admission {
+noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, context: anytype, comptime reader: type) execution_turn.Admission {
     var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena.deinit();
-    reader.run(run.shared.store, arena.allocator(), input, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+    const faults = run.shared.probes.storeFaults(.action_result);
+    reader.run(context, arena.allocator(), input, faults) catch |err| switch (err) {
         error.OutOfMemory => return .retry_later,
         error.StaleActionAttemptBinding => return .admitted,
         else => {
@@ -2409,6 +2411,64 @@ noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, c
     };
     return .admitted;
 }
+
+const ListModels = struct {
+    fn run(run_state: *Run, arena: std.mem.Allocator, input: *const store_module.CoreActionInput, faults: store_module.Faults) !void {
+        const store = run_state.shared.store;
+        const request = (try read(store, arena, input)) orelse {
+            _ = try store.failCoreCall(input.binding, "Use an optional connection name or model ID, and an optional boolean refresh.", faults);
+            return;
+        };
+        const query: ModelLists.Query = if (request.model) |id| .{ .model = id } else .{ .connection = request.connection orelse input.calling_connection };
+        const facts = try store.readModelCatalog(arena);
+        const lists = run_state.shared.model_lists;
+        if (request.refresh) {
+            _ = lists.request(switch (query) {
+                .connection => |name| name,
+                .model => null,
+            });
+            run_state.shared.lifecycle.wakeDispatch();
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{");
+        try lists.writeDiscovery(&out.writer, facts, run_state.shared.usage, query);
+        try out.writer.writeAll(",\"presets\":[");
+        for (run_state.settings.presets, 0..) |preset, index| {
+            if (index != 0) try out.writer.writeByte(',');
+            try std.json.Stringify.encodeJsonString(preset.name, .{}, &out.writer);
+        }
+        try out.writer.writeAll("]}");
+        _ = try store.succeedCoreCall(input.binding, out.written(), faults);
+    }
+
+    const Request = struct {
+        connection: ?connection.Name = null,
+        model: ?[]const u8 = null,
+        refresh: bool = false,
+    };
+
+    fn read(store: *store_module.Store, arena: std.mem.Allocator, input: *const store_module.CoreActionInput) !?Request {
+        if (input.arguments.length > 4096) return null;
+        const bytes = try arena.alloc(u8, @intCast(input.arguments.length));
+        try store.readCoreArguments(input, bytes);
+        return parse(arena, bytes);
+    }
+
+    fn parse(arena: std.mem.Allocator, bytes: []const u8) !?Request {
+        const Parsed = struct { connection: ?[]const u8 = null, model: ?[]const u8 = null, refresh: bool = false };
+        const parsed = std.json.parseFromSliceLeaky(Parsed, arena, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (parsed.connection != null and parsed.model != null) return null;
+        if (parsed.model) |id| if (!@import("model_capability.zig").validModelSyntax(id)) return null;
+        return .{
+            .connection = if (parsed.connection) |name| connection.Name.parse(name) orelse return null else null,
+            .model = parsed.model,
+            .refresh = parsed.refresh,
+        };
+    }
+};
 
 noinline fn runStopAction(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
     var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
@@ -7452,4 +7512,23 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     try poll.waitUntil(io, poll.after(io, .fromSeconds(30)), &second, Drive.reached);
     try std.testing.expectEqual(@as(usize, 3), script.requests.load(.acquire));
     listening.finish();
+}
+
+test "list_models accepts one selector and a refresh flag" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try std.testing.expectEqual(ListModels.Request{}, (try ListModels.parse(arena, "{}")).?);
+    const explicit = (try ListModels.parse(arena, "{\"connection\":\"work\",\"refresh\":true}")).?;
+    try std.testing.expect(explicit.connection.?.eql(connection.Name.parse("work").?));
+    try std.testing.expect(explicit.refresh);
+    const model = (try ListModels.parse(arena, "{\"model\":\"gpt-6.2-sol\"}")).?;
+    try std.testing.expectEqualStrings("gpt-6.2-sol", model.model.?);
+    for ([_][]const u8{
+        "{\"connection\":\"work\",\"model\":\"gpt-6.2-sol\"}",
+        "{\"connection\":\"bad name\"}",
+        "{\"model\":\"\"}",
+        "{\"refresh\":\"yes\"}",
+        "{\"unknown\":true}",
+    }) |input| try std.testing.expect((try ListModels.parse(arena, input)) == null);
 }
