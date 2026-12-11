@@ -418,11 +418,9 @@ test "MRF-14 an outcome that is no evidence, or a decoded non-refusal, leaves a 
 }
 
 test "child route refusal admission follows served outcomes and credential epochs" {
-    var usage: ConnectionUsage = .init(std.testing.io);
     const name = provider_route.nameOf(.codex);
     var model: model_refusals.Model = .{};
     try model.set("gpt-6.1-terra");
-    usage.begin(name, 4);
     const routed: ?provider.TurnStateKey = .{ .provider = name, .turn_id = 9, .epoch = 4 };
     const candidates: []const ModelLists.Availability = &.{.{
         .connection = name,
@@ -437,6 +435,8 @@ test "child route refusal admission follows served outcomes and credential epoch
         .{ .lookup = .{ .saved = null, .candidates = candidates } },
     };
     for (requests) |request| {
+        var usage: ConnectionUsage = .init(std.testing.io);
+        usage.begin(name, 4);
         try std.testing.expect(child_model_choice.transition(request, model.slice(), &usage) == .start);
         noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
         try std.testing.expect(child_model_choice.transition(request, model.slice(), &usage) == .start);
@@ -447,7 +447,6 @@ test "child route refusal admission follows served outcomes and credential epoch
         noteModelOutcome(&usage, routed, model, .refused);
         usage.begin(name, 5);
         try std.testing.expect(child_model_choice.transition(request, model.slice(), &usage) == .start);
-        usage.begin(name, 4);
     }
 }
 
