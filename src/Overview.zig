@@ -3012,6 +3012,7 @@ const Rig = struct {
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try app_events.mouse(&ctx, frame, .{ .col = @intCast(column), .row = @intCast(row), .button = .left, .type = .press, .mods = .{} });
+        try app_events.mouse(&ctx, frame, .{ .col = @intCast(column), .row = @intCast(row), .button = .left, .type = .release, .mods = .{} });
         rig.noteFocus(&ctx);
         return if (ctx.quit) .overview else null;
     }
@@ -5799,10 +5800,12 @@ test "App overview list press follows only after the open child settles and open
     defer ctx.cmds.deinit(std.testing.allocator);
     const original = overview.root.session.?;
     try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(origin.row + Find.row(overview, "k7m2qx")), .button = .left, .type = .press, .mods = .{} });
+    try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(origin.row + Find.row(overview, "k7m2qx")), .button = .left, .type = .release, .mods = .{} });
     try std.testing.expect(overview.root.session.?.eql(original));
     try std.testing.expect(overview.follow.pending == null);
     try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
     try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(origin.row + Find.row(overview, "b4n8wd")), .button = .left, .type = .press, .mods = .{} });
+    try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(origin.row + Find.row(overview, "b4n8wd")), .button = .left, .type = .release, .mods = .{} });
     try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
     try std.testing.expectEqualStrings("b4n8wd", &Seen.now.conversed);
     try std.testing.expect(overview.follow.pending == null);
@@ -5887,6 +5890,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
             try app_events.mouse(&ctx, tab.frame, .{ .col = @intCast(tab.col), .row = @intCast(tab.row), .button = .left, .type = .release, .mods = .{} });
         }
         try std.testing.expect(try rig.settle() == null);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
         try std.testing.expectEqual(@as(usize, if (on_tab) 1 else 0), Seen.now.archives);
         if (on_tab) {
             try std.testing.expectEqualStrings(&carried, &Seen.now.archive_session);
@@ -6022,6 +6026,7 @@ test "App list click opens its chat and retires the open one" {
         } else unreachable;
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(at.row + row), .button = .left, .type = .press, .mods = .{} });
+        try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(at.row + row), .button = .left, .type = .release, .mods = .{} });
         try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
         try std.testing.expect(overview.follow.pending == null);
         try std.testing.expect(!ctx.quit);
@@ -6138,6 +6143,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                         ctx.cmds.clearRetainingCapacity();
                         ctx.redraw = false;
                         try overview.appNext(&ctx, try overview.event(.{ .clicked = .{ .target = .{ .open = target } } }));
+                        try overview.carryPointer(&ctx, .{ .over = .{ .open = target }, .phase = .released });
                         try std.testing.expect(!ctx.quit);
                         try std.testing.expect(ctx.redraw);
                         try std.testing.expect(!overview.root.input.layer.settingsOpen());
