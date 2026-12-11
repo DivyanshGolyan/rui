@@ -1,5 +1,6 @@
 const rest_link = @import("github_rest_link.zig");
 const std = @import("std");
+const Pool = @import("github_watch_file.zig").Pool;
 const watch = @import("github_pr_watch.zig");
 const parse = @import("github_observation.zig");
 const transport = @import("github_transport.zig");
@@ -90,7 +91,7 @@ fn responseStatus(response: anytype, now: i64, retry_at: *?i64) !void {
 pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, optional: *OptionalState, discussion_window: DiscussionWindow, tracker: *const watch.AttemptTracker, graphql_backoff: *SourceBackoff, retry_at: *?i64) !Result {
     retry_at.* = null;
     var backend: Backend = .{ .cache = cache, .budget = budget, .login = login, .optional = optional, .discussion_window = discussion_window, .tracker = tracker };
-    return fetchInternal(false, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, "", metadata_sets, graphql_backoff, retry_at);
+    return fetchInternal(false, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, "https://api.github.com", metadata_sets, graphql_backoff, retry_at);
 }
 
 pub const fetchForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) fetchLoopback else {};
@@ -112,35 +113,11 @@ const Backend = struct {
         return self.budget.acquireOptional(self.budget.context);
     }
 
-    fn get(self: *Backend, comptime test_mode: bool, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, endpoint: transport.Endpoint, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, scope: ?watch.Digest) !transport.Response {
+    fn get(self: *Backend, comptime test_mode: bool, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, endpoint: transport.Endpoint, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, validator: ?[]const u8) !transport.Response {
         if (cancel.load(.acquire)) return error.Cancelled;
         if (!self.budget.acquire(self.budget.context)) return error.RequestBudgetExhausted;
-        const cached = if (endpoint == .identity) null else self.cache.get(self.login, endpoint, scope);
-        const validator: ?[]const u8 = if (cached) |entry| entry.etag else null;
-        var response = if (comptime test_mode)
-            try transport.getForTest(allocator, io, secret, endpoint, validator, deadline, cancel, origin)
-        else
-            try transport.get(allocator, io, secret, endpoint, validator, deadline, cancel);
-        errdefer response.deinit(allocator);
-        if (response.status == 304) {
-            const entry = cached orelse return error.InvalidResponse;
-            var copy = try pressure.clone(allocator, entry);
-            std.mem.swap(?[]u8, &copy.rate_remaining, &response.rate_remaining);
-            std.mem.swap(?[]u8, &copy.rate_reset, &response.rate_reset);
-            std.mem.swap(?[]u8, &copy.retry_after, &response.retry_after);
-            response.deinit(allocator);
-            return copy;
-        }
-        switch (parse.keep(endpoint != .identity, response.status, parse.reflects(secret.bytes, &.{ response.body, response.etag, response.link }))) {
-            .pass => {},
-            .store => try self.cache.put(allocator, self.login, endpoint, scope, &response),
-            .forget => {
-                var uncached = response;
-                uncached.etag = null;
-                try self.cache.put(allocator, self.login, endpoint, scope, &uncached);
-            },
-        }
-        return response;
+        if (comptime test_mode) return transport.getForTest(allocator, io, secret, endpoint, validator, deadline, cancel, origin);
+        return transport.get(allocator, io, secret, endpoint, validator, deadline, cancel);
     }
 
     fn readGraphql(_: *Backend, comptime test_mode: bool, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, request: transport.GraphqlRequest, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8) !transport.Response {
@@ -169,7 +146,7 @@ fn OptionalGraphql(comptime test_mode: bool, comptime BackendType: type) type {
                 error.Timeout => return null,
             };
             const started: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
-            if (self.stopped or !self.backoff.canRead(started)) return null;
+            if (!self.canRead(started)) return null;
             if (!self.backend.acquireOptional()) {
                 self.stopped = true;
                 return null;
@@ -183,18 +160,26 @@ fn OptionalGraphql(comptime test_mode: bool, comptime BackendType: type) type {
             };
             defer response.deinit(self.allocator);
             const now: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
-            const reply = replyOf(&response);
+            return self.accept(request, &response, now) catch {
+                self.stopped = true;
+                return null;
+            };
+        }
+
+        fn canRead(self: *const @This(), started: i64) bool {
+            return !self.stopped and self.backoff.canRead(started);
+        }
+
+        fn accept(self: *@This(), request: transport.GraphqlRequest, response: anytype, now: i64) error{Refused}!?std.json.Parsed(std.json.Value) {
+            const reply = replyOf(response);
             const verdict = reply.optional(request == .workflow_rollup and parse.reflects(self.secret.bytes, &.{response.body}));
             if (verdict.limited()) self.backoff.limited(reply, now);
             switch (verdict) {
-                .refused => {
-                    self.stopped = true;
-                    return null;
-                },
+                .refused => return error.Refused,
                 .dropped => return null,
                 .kept => {},
             }
-            const parsed = json(self.wiping, &response) catch return null;
+            const parsed = json(self.wiping, response) catch return null;
             if (parse.graphqlRateLimited(parsed.value)) self.backoff.limited(reply, now);
             return parsed;
         }
@@ -218,6 +203,110 @@ fn DiscussionReader(comptime Graphql: type) type {
     };
 }
 
+const PullFacts = struct {
+    pull: parse.Pull,
+    repository_id: ?u64,
+    metadata: watch.Metadata,
+};
+
+const PullRead = struct { facts: PullFacts, workflow_pull: ?workflow.WirePull, cooldown: ?i64 };
+
+fn reflected(secret: *const transport.Secret, response: anytype) bool {
+    return parse.reflects(secret.bytes, &.{ response.body, response.etag, response.link, response.rate_remaining, response.rate_reset, response.retry_after });
+}
+
+fn cachedFacts(comptime T: type, scratch: std.mem.Allocator, entry: *pressure.Entry) !T {
+    return pressure.Cache.decode(T, scratch, entry) catch |err| switch (err) {
+        error.Canceled => error.Cancelled,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.RequestFailed,
+    };
+}
+
+const Conditional = struct {
+    cache: ?*pressure.Cache,
+    key: [32]u8,
+    entry: ?*pressure.Entry,
+
+    fn lookup(cache: ?*pressure.Cache, key: [32]u8) Conditional {
+        return .{ .cache = cache, .key = key, .entry = if (cache) |value| value.get(key) else null };
+    }
+
+    fn validator(self: Conditional) ?[]const u8 {
+        return if (self.entry) |entry| entry.etag else null;
+    }
+
+    fn forget(self: Conditional, allocator: std.mem.Allocator) void {
+        if (self.cache) |cache| cache.forget(allocator, self.key);
+    }
+};
+
+fn liveCooldown(response: anytype, now: i64) ?i64 {
+    const reply = replyOf(response);
+    return if (reply.exhausted()) reply.optionalRetryAt(now) else null;
+}
+
+fn validateNotModified(secret: *const transport.Secret, response: anytype) !void {
+    if (response.body.len != 0 or reflected(secret, response)) return error.InvalidResponse;
+}
+
+fn copyWorkflowPull(scratch: std.mem.Allocator, entry: *pressure.Entry) !?workflow.WirePull {
+    var wire = entry.workflowPull() orelse return null;
+    wire.head.ref = try scratch.dupe(u8, wire.head.ref);
+    wire.head.repo.owner.login = try scratch.dupe(u8, wire.head.repo.owner.login);
+    return wire;
+}
+
+fn readPull(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, scratch: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, metadata_sets: *watch.MetadataSets, retry_at: *?i64) !PullRead {
+    const endpoint: transport.Endpoint = .{ .pr = pr };
+    const cache: ?*pressure.Cache = backend.cache;
+    const key = pressure.makeKey(origin, backend.login, endpoint, null, null);
+    const conditional: Conditional = .lookup(cache, key);
+    var response = try backend.get(test_mode, allocator, io, secret, endpoint, deadline, cancel, origin, conditional.validator());
+    defer response.deinit(allocator);
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const cooldown = liveCooldown(&response, now);
+    if (response.status == 304) {
+        const entry = conditional.entry orelse return error.InvalidResponse;
+        errdefer conditional.forget(allocator);
+        try validateNotModified(secret, &response);
+        const facts = try cachedFacts(PullFacts, scratch, entry);
+        return .{ .facts = facts, .workflow_pull = try copyWorkflowPull(scratch, entry), .cooldown = cooldown };
+    }
+    try responseStatus(&response, now, retry_at);
+    errdefer conditional.forget(allocator);
+    const fresh = try freshPull(allocator, scratch, secret, &response, pr.number, metadata_sets);
+    if (cache) |c| try c.putPull(allocator, key, fresh.validator, fresh.facts, fresh.workflow_pull);
+    return .{ .facts = fresh.facts, .workflow_pull = fresh.workflow_pull, .cooldown = cooldown };
+}
+
+fn freshPull(allocator: std.mem.Allocator, scratch: std.mem.Allocator, secret: *const transport.Secret, response: anytype, number: u64, metadata_sets: *watch.MetadataSets) !struct { facts: PullFacts, workflow_pull: ?workflow.WirePull, validator: ?[]const u8 } {
+    var wiping: secrets.WipingAllocator = .{ .backing = allocator };
+    var parsed = try json(&wiping, response);
+    defer parsed.deinit();
+    const pull = try parse.pull(parsed.value);
+    const workflow_pull = try workflow.pullFromJson(scratch, parsed.value);
+    const facts: PullFacts = .{
+        .pull = pull,
+        .repository_id = parse.pullRepositoryId(parsed.value, number),
+        .metadata = parse.metadata(parsed.value, metadata_sets),
+    };
+    const reflects_workflow = if (workflow_pull) |wire| parse.reflects(secret.bytes, &.{ wire.head.ref, wire.head.repo.owner.login }) else false;
+    return .{ .facts = facts, .workflow_pull = workflow_pull, .validator = if (reflected(secret, response) or reflects_workflow) null else response.etag };
+}
+
+fn finalizePull(first_head: watch.Digest, last_read: PullRead, metadata_sets: *watch.MetadataSets, retry_at: *?i64) !struct { metadata: watch.Metadata, open: bool, rest_exhausted: bool } {
+    const last = last_read.facts.pull;
+    if (!std.mem.eql(u8, &first_head, &last.head)) return error.HeadChanged;
+    const open = last.lifecycle == .open or last.lifecycle == .draft;
+    if (open and last_read.cooldown != null) retry_at.* = last_read.cooldown;
+    return .{ .metadata = last_read.facts.metadata.retainSets(metadata_sets), .open = open, .rest_exhausted = last_read.cooldown != null };
+}
+
+fn discussionSamples(poll: ?discussion.Poll) []const @import("github_discussion_compare.zig").Sample {
+    return if (poll) |value| value.samples() else &.{};
+}
+
 fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, metadata_sets: *watch.MetadataSets, graphql_backoff: *SourceBackoff, retry_at: *?i64) !Result {
     var wiping: secrets.WipingAllocator = .{ .backing = allocator };
     var identity_response = try backend.get(test_mode, allocator, io, secret, .identity, deadline, cancel, origin, null);
@@ -227,13 +316,11 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     defer identity_json.deinit();
     if (!parse.sameLogin(identity_json.value, login)) return error.IdentityMismatch;
 
-    var first_response = try backend.get(test_mode, allocator, io, secret, .{ .pr = pr }, deadline, cancel, origin, null);
-    defer first_response.deinit(allocator);
-    try responseStatus(&first_response, @intCast(std.Io.Clock.real.now(io).toSeconds()), retry_at);
-    var first_json = try json(&wiping, &first_response);
-    defer first_json.deinit();
-    const first = try parse.pull(first_json.value);
-    const repository_id = parse.pullRepositoryId(first_json.value, pr.number);
+    var pull_arena = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer pull_arena.deinit();
+    const first_read = try readPull(test_mode, backend, allocator, pull_arena.allocator(), io, secret, pr, deadline, cancel, origin, metadata_sets, retry_at);
+    const first = first_read.facts.pull;
+    const repository_id = first_read.facts.repository_id;
     const check_buffer = try allocator.alloc(watch.ObservedCheck, 2 * watch.observation_page_limit * watch.observation_page_size);
     errdefer allocator.free(check_buffer);
     const review_buffer = try allocator.alloc(watch.Review, watch.observation_page_limit * watch.observation_page_size);
@@ -243,19 +330,10 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     const runs_coverage = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .runs, &checks, &reviews);
     const statuses_coverage = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .statuses, &checks, &reviews);
     const reviews_coverage = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .reviews, &checks, &reviews);
-    var last_response = try backend.get(test_mode, allocator, io, secret, .{ .pr = pr }, deadline, cancel, origin, null);
-    defer last_response.deinit(allocator);
-    try responseStatus(&last_response, @intCast(std.Io.Clock.real.now(io).toSeconds()), retry_at);
-    var last_json = try json(&wiping, &last_response);
-    defer last_json.deinit();
-    const last = try parse.pull(last_json.value);
-    if (!std.mem.eql(u8, &first.head, &last.head)) return error.HeadChanged;
-    const open = last.lifecycle == .open or last.lifecycle == .draft;
-    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
-    const last_reply = replyOf(&last_response);
-    const rest_exhausted = last_reply.exhausted();
-    if (open and rest_exhausted) retry_at.* = last_reply.optionalRetryAt(now);
-    var metadata = parse.metadata(last_json.value, metadata_sets);
+    const last_read = try readPull(test_mode, backend, allocator, pull_arena.allocator(), io, secret, pr, deadline, cancel, origin, metadata_sets, retry_at);
+    const last = last_read.facts.pull;
+    const final = try finalizePull(first.head, last_read, metadata_sets, retry_at);
+    var metadata = final.metadata;
     var discussion_poll: ?discussion.Poll = null;
     errdefer if (discussion_poll) |*poll| poll.deinit(allocator);
     var attempts: workflow.Sample = .{};
@@ -272,7 +350,7 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     };
     if (@TypeOf(backend.*) == Backend) {
         backend.optional.workflow.selectHead(last.head);
-        const plan: parse.OptionalPlan = .of(.{ .open = open, .rest_exhausted = rest_exhausted, .first = backend.optional.first, .has_base = metadata.base != null, .terminal_discussion = backend.discussion_window == .include_terminal });
+        const plan: parse.OptionalPlan = .of(.{ .open = final.open, .rest_exhausted = final.rest_exhausted, .first = backend.optional.first, .has_base = metadata.base != null, .terminal_discussion = backend.discussion_window == .include_terminal });
         backend.optional.first = plan.next_first;
         for (plan.slice()) |read| switch (read) {
             .queue => |ms| {
@@ -283,10 +361,12 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
                 graphql.deadline = optionalDeadline(io, deadline, ms);
                 discussion_poll = try collectDiscussion(&graphql, pr, last.head, login, &backend.optional.discussion);
             },
-            .attempts => attempts = try optionalAttempts(test_mode, &graphql, pr, last.head, last_json.value, deadline),
+            .attempts => if (last_read.workflow_pull) |pull| {
+                attempts = try optionalAttempts(test_mode, &graphql, pr, last.head, pull, deadline);
+            },
         };
-    } else if (open and !rest_exhausted) {
-        if (metadata.base) |base| metadata.queue = try optionalQueue(&graphql, pr, last.head, base);
+    } else if (queueBase(final.open, final.rest_exhausted, metadata.base)) |base| {
+        metadata.queue = try optionalQueue(&graphql, pr, last.head, base);
     }
     return .{ .checks = check_buffer, .reviews = review_buffer, .discussion_poll = discussion_poll, .attempts = attempts, .observation = .{
         .observed_at = observed_at,
@@ -301,24 +381,37 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
         .review_requested = last.review_requested,
         .metadata = metadata,
         .attempts = attempts,
-        .discussion_samples = if (discussion_poll) |poll| poll.samples() else &.{},
+        .discussion_samples = discussionSamples(discussion_poll),
     } };
 }
 
 noinline fn collectDiscussion(graphql: anytype, pr: watch.PrKey, head: watch.Digest, login: []const u8, schedule: *DiscussionSchedule) error{Cancelled}!?discussion.Poll {
     var reader: DiscussionReader(@TypeOf(graphql)) = .{ .allocator = graphql.allocator, .graphql = graphql, .head = head };
-    return discussion.collect(graphql.allocator, .{ .owner = pr.owner, .repo = pr.repo, .number = pr.number }, std.hash.Wyhash.hash(0, login), schedule, &reader) catch |err| switch (err) {
-        error.Cancelled => error.Cancelled,
-        else => null,
-    };
+    const poll = (discussion.collect(graphql.allocator, .{ .owner = pr.owner, .repo = pr.repo, .number = pr.number }, std.hash.Wyhash.hash(0, login), schedule, &reader) catch |err| switch (err) {
+        error.Cancelled => return error.Cancelled,
+        else => return null,
+    }) orelse return null;
+    if (poll.reflects(graphql.secret.bytes)) {
+        poll.deinit(graphql.allocator);
+        return null;
+    }
+    return poll;
+}
+
+fn queueBase(open: bool, exhausted: bool, base: ?watch.Base) ?watch.Base {
+    return if (open and !exhausted) base else null;
+}
+
+fn earlierDeadline(a: transport.Deadline, b: transport.Deadline) transport.Deadline {
+    return if (a.raw.nanoseconds < b.raw.nanoseconds) a else b;
 }
 
 fn optionalDeadline(io: std.Io, deadline: transport.Deadline, milliseconds: i64) transport.Deadline {
     const local = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(milliseconds), .clock = .awake });
-    return if (deadline.raw.nanoseconds < local.raw.nanoseconds) deadline else local;
+    return earlierDeadline(deadline, local);
 }
 
-noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: watch.PrKey, head: watch.Digest, root: std.json.Value, deadline: transport.Deadline) !workflow.Sample {
+noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: watch.PrKey, head: watch.Digest, pull: workflow.WirePull, deadline: transport.Deadline) !workflow.Sample {
     const allocator = graphql.allocator;
     const io = graphql.io;
     const backend = graphql.backend;
@@ -385,12 +478,16 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
     };
     const start = std.Io.Clock.Timestamp.now(io, .awake);
     const local_deadline = start.addDuration(.{ .raw = .fromMilliseconds(2500), .clock = .awake });
-    var reader: Reader = .{ .budget = backend.budget, .scratch = arena.allocator(), .allocator = allocator, .proof_deadline = start.addDuration(.{ .raw = .fromMilliseconds(1300), .clock = .awake }), .io = io, .secret = graphql.secret, .pr = pr, .deadline = if (deadline.raw.nanoseconds < local_deadline.raw.nanoseconds) deadline else local_deadline, .cancel = graphql.cancel, .origin = graphql.origin, .graphql = graphql, .optional = backend.optional };
+    var reader: Reader = .{ .budget = backend.budget, .scratch = arena.allocator(), .allocator = allocator, .proof_deadline = start.addDuration(.{ .raw = .fromMilliseconds(1300), .clock = .awake }), .io = io, .secret = graphql.secret, .pr = pr, .deadline = earlierDeadline(deadline, local_deadline), .cancel = graphql.cancel, .origin = graphql.origin, .graphql = graphql, .optional = backend.optional };
     defer for (reader.rollups.items) |*parsed| parsed.deinit();
-    const result = workflow.sample(arena.allocator(), &reader, pr, head, root, &backend.optional.workflow, backend.tracker) catch |err| switch (err) {
+    const result = workflow.sample(arena.allocator(), &reader, pr, head, pull, &backend.optional.workflow, backend.tracker) catch |err| switch (err) {
         error.Cancelled => return err,
         else => return .{},
     };
+    return ownAttemptSample(allocator, result);
+}
+
+fn ownAttemptSample(allocator: std.mem.Allocator, result: workflow.Sample) workflow.Sample {
     const current = allocator.dupe(@TypeOf(result.current[0]), result.current) catch return .{};
     const exact = allocator.dupe(@TypeOf(result.exact[0]), result.exact) catch {
         allocator.free(current);
@@ -406,48 +503,138 @@ fn optionalQueue(graphql: anytype, pr: watch.PrKey, head: watch.Digest, base: wa
 }
 
 const Kind = enum { runs, statuses, reviews };
+const PageFacts = struct {
+    page: parse.Page,
+    has_next: bool,
+    checks: []const watch.ObservedCheck,
+    reviews: []const watch.Review,
+};
+
+fn appendPage(facts: PageFacts, kind: Kind, checks: *parse.Checks, reviews: *parse.Reviews) !void {
+    if (facts.page.count > watch.observation_page_size or
+        facts.checks.len > checks.items.len - checks.len or
+        facts.reviews.len > reviews.items.len - reviews.len) return error.InvalidResponse;
+    switch (kind) {
+        .runs, .statuses => {
+            if (facts.reviews.len != 0 or facts.page.count != facts.checks.len or facts.page.total == null) return error.InvalidResponse;
+            for (facts.checks) |item| {
+                const tag = std.meta.activeTag(item.data);
+                const expected: @TypeOf(tag) = if (kind == .runs) .check_run else .commit_status;
+                if (tag != expected) return error.InvalidResponse;
+            }
+        },
+        .reviews => if (facts.checks.len != 0 or facts.reviews.len > facts.page.count or facts.page.total != null) return error.InvalidResponse,
+    }
+    @memcpy(checks.items[checks.len..][0..facts.checks.len], facts.checks);
+    @memcpy(reviews.items[reviews.len..][0..facts.reviews.len], facts.reviews);
+    checks.len += facts.checks.len;
+    reviews.len += facts.reviews.len;
+}
+
+fn pageEndpoint(kind: Kind, pr: watch.PrKey, head: watch.Digest, page: u8) transport.Endpoint {
+    return switch (kind) {
+        .runs => .{ .check_runs = .{ .pr = pr, .head = head, .page = page } },
+        .statuses => .{ .status = .{ .pr = pr, .head = head, .page = page } },
+        .reviews => .{ .reviews = .{ .pr = pr, .page = page } },
+    };
+}
+
+fn conditionalEntry(cached: ?*pressure.Entry, secret: *const transport.Secret, response: anytype) ?*pressure.Entry {
+    const entry = cached orelse return null;
+    validateNotModified(secret, response) catch return null;
+    return entry;
+}
+
+const PageSource = struct {
+    endpoint: transport.Endpoint,
+    repository_id: ?u64,
+    kind: Kind,
+    page: u8,
+    head: watch.Digest,
+
+    fn next(self: PageSource, link: ?[]const u8) !bool {
+        const header = link orelse return false;
+        var buffer: transport.Endpoint.PathBuffer = undefined;
+        const path = try self.endpoint.path(&buffer);
+        const continuation: rest_link.Continuation = if (self.kind == .runs) .{ .sequential = self.page } else .bounded_probe;
+        return rest_link.validate(header, path, self.repository_id, continuation);
+    }
+};
+
+fn validateReplay(source: PageSource, response: anytype, facts: PageFacts, checks: *parse.Checks, reviews: *parse.Reviews) bool {
+    if (response.link != null and (source.next(response.link) catch return false) != facts.has_next) return false;
+    appendPage(facts, source.kind, checks, reviews) catch return false;
+    return true;
+}
+
+fn freshPage(source: PageSource, wiping: *secrets.WipingAllocator, response: anytype, checks: *parse.Checks, reviews: *parse.Reviews) error{OutOfMemory}!?PageFacts {
+    const has_next = source.next(response.link) catch return null;
+    var parsed = json(wiping, response) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    const checks_before = checks.len;
+    const reviews_before = reviews.len;
+    const result = switch (source.kind) {
+        .runs => parse.checks(parsed.value, source.head, checks),
+        .statuses => parse.statuses(parsed.value, source.head, checks),
+        .reviews => parse.reviews(parsed.value, source.head, reviews),
+    } catch return null;
+    return .{ .page = result, .has_next = has_next, .checks = checks.items[checks_before..checks.len], .reviews = reviews.items[reviews_before..reviews.len] };
+}
+
+fn pageVerdict(paging: *parse.Paging, facts: PageFacts, checks: *const parse.Checks, reviews: *const parse.Reviews, checks_before: usize, reviews_before: usize) parse.Paging.Verdict {
+    if (checks.repeatsFrom(checks_before) or reviews.repeatsFrom(reviews_before)) return .broken;
+    return paging.take(facts.page, facts.has_next);
+}
+
+fn writablePage(cache: ?*pressure.Cache, status: u16) ?*pressure.Cache {
+    return if (status == 200) cache else null;
+}
+
+fn pageValidator(secret: *const transport.Secret, response: anytype) ?[]const u8 {
+    return if (reflected(secret, response)) null else response.etag;
+}
+
+fn admitPage(response: anytype, now: i64, retry_at: *?i64) !bool {
+    responseStatus(response, now, retry_at) catch |err| switch (err) {
+        error.AuthenticationFailed, error.RateLimited => return err,
+        else => return false,
+    };
+    return true;
+}
+
 fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, head: watch.Digest, repository_id: ?u64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, retry_at: *?i64, kind: Kind, checks: *parse.Checks, reviews: *parse.Reviews) !watch.Coverage {
     var wiping: secrets.WipingAllocator = .{ .backing = allocator };
+    const cache: ?*pressure.Cache = backend.cache;
     var page: u8 = 1;
     var paging: parse.Paging = .{ .ends_at_total = kind == .runs };
     while (page <= watch.observation_page_limit) : (page += 1) {
-        const endpoint: transport.Endpoint = switch (kind) {
-            .runs => .{ .check_runs = .{ .pr = pr, .head = head, .page = page } },
-            .statuses => .{ .status = .{ .pr = pr, .head = head, .page = page } },
-            .reviews => .{ .reviews = .{ .pr = pr, .page = page } },
-        };
-        var response = backend.get(test_mode, allocator, io, secret, endpoint, deadline, cancel, origin, head) catch |err| switch (err) {
-            else => return err,
-        };
+        const endpoint = pageEndpoint(kind, pr, head, page);
+        const key = pressure.makeKey(origin, backend.login, endpoint, head, repository_id);
+        const conditional: Conditional = .lookup(cache, key);
+        var response = try backend.get(test_mode, allocator, io, secret, endpoint, deadline, cancel, origin, conditional.validator());
         defer response.deinit(allocator);
-        responseStatus(&response, @intCast(std.Io.Clock.real.now(io).toSeconds()), retry_at) catch |err| switch (err) {
-            error.AuthenticationFailed, error.RateLimited => return err,
-            else => return .partial,
-        };
-        const has_next = if (response.link) |link| blk: {
-            var buffer: transport.Endpoint.PathBuffer = undefined;
-            const path = endpoint.path(&buffer) catch return .partial;
-            const continuation: rest_link.Continuation = if (kind == .runs) .{ .sequential = page } else .bounded_probe;
-            break :blk rest_link.validate(link, path, repository_id, continuation) catch return .partial;
-        } else false;
-        var parsed = json(&wiping, &response) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return .partial,
-        };
-        defer parsed.deinit();
+        if (response.status != 304 and !try admitPage(&response, @intCast(std.Io.Clock.real.now(io).toSeconds()), retry_at)) return .partial;
+        var valid = false;
+        defer if (!valid) conditional.forget(allocator);
         const checks_before = checks.len;
         const reviews_before = reviews.len;
-        const result = switch (kind) {
-            .runs => parse.checks(parsed.value, head, checks),
-            .statuses => parse.statuses(parsed.value, head, checks),
-            .reviews => parse.reviews(parsed.value, head, reviews),
-        } catch return .partial;
-        if (checks.repeatsFrom(checks_before) or reviews.repeatsFrom(reviews_before)) return .partial;
-        switch (paging.take(result, has_next)) {
-            .more => {},
-            .whole => return .complete,
-            .broken => return .partial,
-        }
+        var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+        defer scratch.deinit();
+        const source: PageSource = .{ .endpoint = endpoint, .repository_id = repository_id, .kind = kind, .page = page, .head = head };
+        const facts = if (response.status == 304) blk: {
+            const entry = conditionalEntry(conditional.entry, secret, &response) orelse return .partial;
+            const replay = try cachedFacts(PageFacts, scratch.allocator(), entry);
+            if (!validateReplay(source, &response, replay, checks, reviews)) return .partial;
+            break :blk replay;
+        } else (try freshPage(source, &wiping, &response, checks, reviews)) orelse return .partial;
+        const verdict = pageVerdict(&paging, facts, checks, reviews, checks_before, reviews_before);
+        if (verdict == .broken) return .partial;
+        if (writablePage(cache, response.status)) |c| try c.put(allocator, key, pageValidator(secret, &response), facts);
+        valid = true;
+        if (verdict == .whole) return .complete;
     }
     return .partial;
 }
@@ -494,11 +681,16 @@ const Fixture = struct {
         status: u16 = 200,
         body: []const u8,
         link: ?[]const u8 = null,
+        etag: ?[]const u8 = null,
+        expected_validator: ?[]const u8 = null,
         retry_after: ?[]const u8 = null,
         rate_remaining: ?[]const u8 = null,
         rate_reset: ?[]const u8 = null,
         fn deinit(_: *@This(), _: std.mem.Allocator) void {}
     };
+    login: []const u8 = "alice",
+    cache: ?*pressure.Cache = null,
+    scripted: []const Response = &.{},
     mode: Mode,
     full_page: []const u8,
     check_pages: []const []const u8 = &.{},
@@ -515,7 +707,15 @@ const Fixture = struct {
         @panic("legacy REST fixture does not advertise a merge queue target");
     }
 
-    fn get(self: *Fixture, comptime _: bool, _: std.mem.Allocator, _: std.Io, _: *const transport.Secret, endpoint: transport.Endpoint, _: transport.Deadline, _: transport.Cancel, _: []const u8, _: ?watch.Digest) anyerror!Response {
+    fn get(self: *Fixture, comptime _: bool, _: std.mem.Allocator, _: std.Io, _: *const transport.Secret, endpoint: transport.Endpoint, _: transport.Deadline, _: transport.Cancel, _: []const u8, validator: ?[]const u8) anyerror!Response {
+        if (self.scripted.len != 0) {
+            const response = self.scripted[0];
+            self.scripted = self.scripted[1..];
+            if (response.expected_validator) |expected| {
+                try std.testing.expectEqualStrings(expected, validator orelse return error.MissingValidator);
+            } else try std.testing.expect(validator == null);
+            return response;
+        }
         const pr_a = "{\"head\":{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[]}";
         const pr_b = "{\"head\":{\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[]}";
         return switch (endpoint) {
@@ -565,6 +765,147 @@ fn checkPage(allocator: std.mem.Allocator, page: usize, count: usize, total: usi
     return output.toOwnedSlice();
 }
 
+test "conditional pull facts keep live rate headers and invalidate malformed or reflected refreshes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var usage: std.atomic.Value(u64) = .init(0);
+    var pool = try Pool.open(io, tmp.dir, 1, .{ .used = &usage, .limit = 4096 });
+    defer pool.deinit();
+    const file = pool.file(.pages);
+    var cache: pressure.Cache = .{ .file = file };
+    defer cache.deinit(a);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 1 };
+    const secret: transport.Secret = .{ .bytes = @constCast("watch-token") };
+    const deadline = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var sets: watch.MetadataSets = undefined;
+    var retry: ?i64 = null;
+    const head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const start = "{\"head\":{\"sha\":\"" ++ head ++ "\",\"repo\":{\"id\":8,\"owner\":{\"login\":\"workflow-owner-sentinel\"}},\"ref\":\"";
+    const end = "\"},\"base\":{\"repo\":{\"id\":7}},\"number\":1,\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[],\"labels\":[{\"id\":9}]}";
+    const body = start ++ "workflow-ref-sentinel" ++ end;
+    const tag = "\"pull\"";
+    var fixture: Fixture = .{ .mode = .normal, .full_page = "", .cache = &cache, .scripted = &.{
+        .{ .body = body, .etag = tag },
+        .{ .status = 304, .body = "", .expected_validator = tag, .rate_remaining = "0", .retry_after = "120" },
+        .{ .status = 304, .body = "" },
+        .{ .body = "{", .etag = tag, .expected_validator = tag },
+        .{ .body = body, .etag = tag },
+        .{ .body = start ++ "watch-\\u0074oken" ++ end, .etag = tag, .expected_validator = tag },
+        .{ .status = 304, .body = "" },
+        .{ .body = start ++ @as([1025]u8, @splat('x')) ++ end, .etag = tag },
+        .{ .status = 304, .body = "" },
+    } };
+    const origin = "http://127.0.0.1:8000";
+    const first = try readPull(false, &fixture, a, scratch.allocator(), io, &secret, pr, deadline, &cancelled, origin, &sets, &retry);
+    try std.testing.expect(first.cooldown == null);
+    const disk = try a.alloc(u8, @intCast(file.length));
+    defer a.free(disk);
+    try file.readAt(0, disk);
+    try std.testing.expect(disk.len != 0);
+    try std.testing.expect(std.mem.indexOf(u8, disk, "workflow-ref-sentinel") == null);
+    try std.testing.expect(std.mem.indexOf(u8, disk, "workflow-owner-sentinel") == null);
+    const replay = try readPull(false, &fixture, a, scratch.allocator(), io, &secret, pr, deadline, &cancelled, origin, &sets, &retry);
+    try std.testing.expectEqualDeep(first.facts, replay.facts);
+    try std.testing.expectEqualStrings("workflow-ref-sentinel", replay.workflow_pull.?.head.ref);
+    try std.testing.expectEqualStrings("workflow-owner-sentinel", replay.workflow_pull.?.head.repo.owner.login);
+    try std.testing.expectEqualSlices(u64, &.{9}, replay.facts.metadata.labels.?);
+    try std.testing.expect(replay.cooldown != null);
+    const Runs = struct {
+        scratch: std.mem.Allocator,
+        const Reply = struct { value: std.json.Value, link: ?[]const u8 = null };
+
+        pub fn read(self: @This(), request: workflow.Read) !?Reply {
+            try std.testing.expect(request == .rest and request.rest == .runs);
+            const run =
+                "{\"total_count\":1,\"workflow_runs\":[{\"id\":42,\"check_suite_id\":5,\"event\":\"pull_request\",\"created_at\":\"2026-11-11T12:00:00Z\"," ++
+                "\"repository\":{\"id\":7},\"head_repository\":{\"id\":8},\"head_branch\":\"workflow-ref-sentinel\",\"head_sha\":\"" ++ head ++ "\"," ++
+                "\"pull_requests\":[{\"number\":1,\"base\":{\"repo\":{\"id\":7}},\"head\":{\"repo\":{\"id\":8},\"ref\":\"workflow-ref-sentinel\",\"sha\":\"" ++ head ++ "\"}}]," ++
+                "\"run_attempt\":1,\"status\":\"in_progress\",\"conclusion\":null}]}";
+            return .{ .value = try std.json.parseFromSliceLeaky(std.json.Value, self.scratch, run, .{}) };
+        }
+    };
+    var state: workflow.State = .{};
+    const tracker: watch.AttemptTracker = .{};
+    const attempts = try workflow.sample(scratch.allocator(), Runs{ .scratch = scratch.allocator() }, pr, replay.facts.pull.head, replay.workflow_pull.?, &state, &tracker);
+    try std.testing.expectEqual(.complete, attempts.coverage);
+    try std.testing.expectEqual(@as(usize, 1), attempts.current.len);
+    try std.testing.expectEqual(@as(u64, 42), @backingInt(attempts.current[0].key.run));
+    try std.testing.expectError(error.InvalidResponse, readPull(false, &fixture, a, scratch.allocator(), io, &secret, pr, deadline, &cancelled, "http://127.0.0.1:8001", &sets, &retry));
+    try std.testing.expectError(error.InvalidResponse, readPull(false, &fixture, a, scratch.allocator(), io, &secret, pr, deadline, &cancelled, origin, &sets, &retry));
+    _ = try readPull(false, &fixture, a, scratch.allocator(), io, &secret, pr, deadline, &cancelled, origin, &sets, &retry);
+    const reflected_read = try readPull(false, &fixture, a, scratch.allocator(), io, &secret, pr, deadline, &cancelled, origin, &sets, &retry);
+    try std.testing.expectEqualStrings("watch-token", reflected_read.workflow_pull.?.head.ref);
+    try std.testing.expectError(error.InvalidResponse, readPull(false, &fixture, a, scratch.allocator(), io, &secret, pr, deadline, &cancelled, origin, &sets, &retry));
+    const oversized = try readPull(false, &fixture, a, scratch.allocator(), io, &secret, pr, deadline, &cancelled, origin, &sets, &retry);
+    try std.testing.expectEqual(@as(usize, 1025), oversized.workflow_pull.?.head.ref.len);
+    try std.testing.expectError(error.InvalidResponse, readPull(false, &fixture, a, scratch.allocator(), io, &secret, pr, deadline, &cancelled, origin, &sets, &retry));
+    try std.testing.expectEqualStrings("workflow-ref-sentinel", replay.workflow_pull.?.head.ref);
+    try std.testing.expectEqualStrings("workflow-owner-sentinel", replay.workflow_pull.?.head.repo.owner.login);
+    try std.testing.expectEqual(@as(usize, 0), fixture.scripted.len);
+}
+
+test "conditional page replay preserves rows and discards invalid continuations" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var usage: std.atomic.Value(u64) = .init(0);
+    var pool = try Pool.open(io, tmp.dir, 1, .{ .used = &usage, .limit = 64 * 1024 });
+    defer pool.deinit();
+    const file = pool.file(.pages);
+    var cache: pressure.Cache = .{ .file = file };
+    defer cache.deinit(a);
+    const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 1 };
+    const secret: transport.Secret = .{ .bytes = &.{} };
+    const head = @import("github_workflow_attempt.zig").sha("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") catch unreachable;
+    const deadline = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    const first = try checkPage(a, 0, watch.observation_page_size, 101, .exact);
+    defer a.free(first);
+    const second = try checkPage(a, 1, 1, 101, .exact);
+    defer a.free(second);
+    const next = "<https://api.github.com/repositories/7/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100&filter=all&page=2>; rel=\"next\"";
+    const tag = "\"checks\"";
+    var fixture: Fixture = .{ .mode = .normal, .full_page = "", .cache = &cache, .scripted = &.{
+        .{ .body = first, .link = next, .etag = tag },
+        .{ .body = second, .etag = tag },
+        .{ .status = 304, .body = "", .expected_validator = tag },
+        .{ .status = 304, .body = "", .expected_validator = tag },
+        .{ .status = 304, .body = "", .expected_validator = tag },
+        .{ .body = second, .link = next, .etag = tag, .expected_validator = tag },
+        .{ .status = 304, .body = "", .expected_validator = tag },
+        .{ .body = second },
+        .{ .status = 304, .body = "", .expected_validator = tag },
+        .{ .body = first, .link = next },
+        .{ .body = second },
+    } };
+    const origin = "http://127.0.0.1:8000";
+    for ([_]watch.Coverage{ .complete, .complete, .partial, .complete }) |expected| {
+        var check_buffer: [101]watch.ObservedCheck = undefined;
+        var checks: parse.Checks = .{ .items = &check_buffer };
+        var reviews: parse.Reviews = .{ .items = &.{} };
+        var retry: ?i64 = null;
+        const coverage = try pages(false, &fixture, a, io, &secret, pr, head, 7, deadline, &cancelled, origin, &retry, .runs, &checks, &reviews);
+        try std.testing.expectEqual(expected, coverage);
+        try std.testing.expectEqual(@as(usize, if (expected == .complete) 101 else 100), checks.len);
+        for (checks.items[0..checks.len], 1..) |item, id| try std.testing.expectEqual(id, item.id);
+    }
+    try file.truncate(0);
+    var check_buffer: [101]watch.ObservedCheck = undefined;
+    var checks: parse.Checks = .{ .items = &check_buffer };
+    var reviews: parse.Reviews = .{ .items = &.{} };
+    var retry: ?i64 = null;
+    try std.testing.expectError(error.RequestFailed, pages(false, &fixture, a, io, &secret, pr, head, 7, deadline, &cancelled, origin, &retry, .runs, &checks, &reviews));
+    try std.testing.expectEqual(@as(usize, 0), checks.len);
+    try std.testing.expectEqual(.complete, try pages(false, &fixture, a, io, &secret, pr, head, 7, deadline, &cancelled, origin, &retry, .runs, &checks, &reviews));
+    try std.testing.expectEqual(@as(usize, 0), fixture.scripted.len);
+}
+
 test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
     const allocator = std.testing.allocator;
     var full: std.ArrayList(u8) = .empty;
@@ -605,7 +946,10 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
         if (mode == .pages) try std.testing.expectEqual(@as(usize, 10), fixture.review_calls);
         if (mode == .oversized_page) try std.testing.expectEqual(@as(usize, 1), fixture.check_calls);
     }
-    var observer = watch.Watch.init(allocator, .{}, 1);
+    var files: @import("github_watch_history.zig").TestFiles = undefined;
+    try files.init();
+    defer files.deinit();
+    var observer = watch.Watch.init(allocator, .{}, 1, files.history());
     defer observer.deinit();
     const link_prefix = "<https://api.github.com/repos/org/repo/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100&filter=all&page=";
     const next_link = link_prefix ++ "11>; rel=\"next\"";
@@ -825,7 +1169,13 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
 
         fn read(self: *@This(), origin: []const u8, deadline: transport.Deadline, cancelled: *std.atomic.Value(bool), metadata: *watch.MetadataSets, backoff: *SourceBackoff, retry: *?i64) anyerror!Result {
             defer self.done.store(true, .release);
-            var cache: pressure.Cache = .{};
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var usage: std.atomic.Value(u64) = .init(0);
+            var pool = try Pool.open(io, tmp.dir, 1, .{ .used = &usage, .limit = 4096 });
+            defer pool.deinit();
+            const file = pool.file(.pages);
+            var cache: pressure.Cache = .{ .file = file };
             defer cache.deinit(allocator);
             var token = "bound-watch-credential".*;
             const secret: transport.Secret = .{ .bytes = &token };
@@ -901,5 +1251,47 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         try std.testing.expectEqual(case.terminal_discussion and !case.deferred_queue, observed.observation.discussion_samples.len > 0);
         try std.testing.expectEqual(if (case.actions) watch.Coverage.complete else .partial, observed.observation.attempts.coverage);
         try std.testing.expectEqual(case.rate_hint or case.deferred_queue, backoff.retry_at != null);
+    }
+}
+
+test "PRW-5 normalized check reruns publish a typed disk-history transition" {
+    const a = std.testing.allocator;
+    const head: watch.Digest = @splat(0xaa);
+    var files: @import("github_watch_history.zig").TestFiles = undefined;
+    try files.init();
+    defer files.deinit();
+    var watcher = watch.Watch.init(a, .{}, 0, files.history());
+    defer watcher.deinit();
+
+    var rows: [2]watch.ObservedCheck = undefined;
+    var checks: parse.Checks = .{ .items = &rows };
+    var observed: watch.Watch.Event = .{ .observed = .{ .seen_at = 0, .remaining_ms = 60_000, .observation = .{
+        .observed_at = 0,
+        .head_before = head,
+        .head_after = head,
+        .lifecycle = .open,
+        .checks = &.{},
+        .runs_coverage = .complete,
+        .statuses_coverage = .complete,
+        .reviews = &.{},
+        .reviews_coverage = .complete,
+        .review_requested = false,
+    } } };
+    for ([_][]const u8{ "failure", "success" }, 1..) |conclusion, run_id| {
+        const body = try std.fmt.allocPrint(a, "{{\"total_count\":1,\"check_runs\":[{{\"head_sha\":\"{x}\",\"id\":{d},\"app\":{{\"id\":7}},\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"{s}\"}}]}}", .{ &head, run_id, conclusion });
+        defer a.free(body);
+        const doc = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer doc.deinit();
+        _ = try parse.checks(doc.value, head, &checks);
+        observed.observed.observation.checks = rows[0..checks.len];
+        const decision = watcher.step(observed);
+        if (run_id == 1) {
+            try std.testing.expect(decision == .wait_ms);
+        } else {
+            const change = decision.report.detail.check_changed;
+            try std.testing.expectEqual(2, change.check.id);
+            try std.testing.expectEqual(watch.RunConclusion.success, change.check.state.check_run.completed);
+            try std.testing.expectEqual(null, change.previous);
+        }
     }
 }

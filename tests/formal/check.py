@@ -106,7 +106,7 @@ def run(spec, config, invariants, *, jar, switch=None, properties=True):
         (Path(scratch) / f"{spec.stem}.cfg").write_text(config_text(spec, config, invariants, switch, properties))
         result = subprocess.run(
             [os.environ.get("JAVA", "java"), f"-Djava.io.tmpdir={scratch}", "-XX:+UseParallelGC", "-cp", str(jar), "tlc2.TLC",
-             "-workers", "1", "-cleanup", "-metadir", str(Path(scratch) / "states"),
+             "-workers", "1", "-lncheck", "final", "-cleanup", "-metadir", str(Path(scratch) / "states"),
              spec.name],
             capture_output=True, text=True, cwd=scratch, timeout=600)
     output = result.stdout + result.stderr

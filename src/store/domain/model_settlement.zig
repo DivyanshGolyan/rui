@@ -616,9 +616,13 @@ const max_rui_names_bytes = blk: {
     break :blk bytes;
 };
 
-const success_facts = rsql.Read(.{
+const settle_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT r.revision AS frozen_revision,coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .rui) ++ ",'') AS rui_names," ++
+    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
+        "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
+        rsql.session_head_columns ++ "," ++
+        "EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL AND t.operation_id=o.operation_id) AS turn_open," ++
+        "r.revision AS frozen_revision,coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .rui) ++ ",'') AS rui_names," ++
         "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .mcp) ++ "," ++ tool_set.ownerNamesSql("o.tool_set_id", .imported) ++ ",'') AS mcp_names," ++
         "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .app) ++ ",'') AS app_names," ++
         "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=o.tool_set_id AND tool.owner='imported') AS imported_set," ++
@@ -631,7 +635,29 @@ const success_facts = rsql.Read(.{
         "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
-    .Row = struct { frozen_revision: ?rsql.Positive = null, rui_names: *Bounded(max_rui_names_bytes), mcp_names: *Bounded(tool_set.max_names_bytes), app_names: *Bounded(tool_set.max_app_names_bytes), imported_set: bool = false, importing: bool = false, invalid_owner: bool = false, permission_mode: bool = false, revision: rsql.Positive = undefined, entry_base: u64 = 0, host_wrote: bool = false },
+    .Row = struct {
+        turn_id: i64 = undefined,
+        attempt_ordinal: i64 = undefined,
+        resolved: bool = undefined,
+        interrupted: bool = undefined,
+        compaction: bool = undefined,
+        admission_position: rsql.Positive = undefined,
+        retry_waiting: bool = undefined,
+        refresh_claimed: bool = undefined,
+        session: rsql.SessionHead = undefined,
+        turn_open: bool = undefined,
+        frozen_revision: ?rsql.Positive = null,
+        rui_names: *Bounded(max_rui_names_bytes),
+        mcp_names: *Bounded(tool_set.max_names_bytes),
+        app_names: *Bounded(tool_set.max_app_names_bytes),
+        imported_set: bool = false,
+        importing: bool = false,
+        invalid_owner: bool = false,
+        permission_mode: bool = false,
+        revision: rsql.Positive = undefined,
+        entry_base: u64 = 0,
+        host_wrote: bool = false,
+    },
     .cardinality = .optional,
 });
 
@@ -1032,7 +1058,7 @@ pub const Batch = struct {
         };
     }
 
-    fn successFacts(batch: *Batch) success_facts.Row {
+    fn settleFacts(batch: *Batch) settle_facts.Row {
         return .{ .rui_names = &batch.rui_names, .mcp_names = &batch.mcp_names, .app_names = &batch.offered_app_names };
     }
 
@@ -1294,8 +1320,7 @@ pub const ImportedItem = struct {
 
 pub const SettleSuccess = struct {
     const named = .{
-        .{ attempt_facts, error.OperationReadFailed },
-        .{ success_facts, error.OperationReadFailed },
+        .{ settle_facts, error.OperationReadFailed },
         .{ pending_messages, error.SessionStopReadFailed },
         .{ content_batch, error.OutputReadFailed },
         .{ content_batch_wide, error.OutputReadFailed },
@@ -1327,9 +1352,8 @@ pub const SettleSuccess = struct {
     pub const Declined = error{};
 
     input: Input,
-    facts: attempt_facts.Result = undefined,
-    success: success_facts.Row = undefined,
-    success_found: store_access.Found = .missing,
+    facts: settle_facts.Row = undefined,
+    found: store_access.Found = .missing,
     pending: pending_messages.Result = undefined,
     import_next: history_import.Step.Next = .{ .fits = false },
     oversized: Oversized = .{},
@@ -1349,9 +1373,8 @@ pub const SettleSuccess = struct {
     noinline fn queueFacts(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
         const batch = t.input.batch;
         const operation_id = t.input.binding.operation_id;
-        t.success = batch.successFacts();
-        r.read(attempt_facts, .{ .operation_id = operation_id, .closes = true }, &t.facts);
-        r.readInto(success_facts, .{ .operation_id = operation_id }, &t.success, &t.success_found);
+        t.facts = batch.settleFacts();
+        r.readInto(settle_facts, .{ .operation_id = operation_id }, &t.facts, &t.found);
         r.read(pending_messages, .{ .operation_id = operation_id }, &t.pending);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
@@ -1364,15 +1387,17 @@ pub const SettleSuccess = struct {
         const io = t.input.io;
         const output = t.input.output;
         const binding = t.input.binding;
-        const row = try currentAttempt(&t.facts, binding);
+        if (!t.found.get()) return error.StaleAttemptBinding;
+        try attemptStanding(&t.facts, binding);
+        const row = &t.facts;
         try settlement_rule.admits(.{
-            .found = t.success_found.get(),
-            .frozen = t.success.frozen_revision != null,
-            .invalid_owner = t.success.invalid_owner,
-            .importing = t.success.importing,
+            .found = t.found.get(),
+            .frozen = t.facts.frozen_revision != null,
+            .invalid_owner = t.facts.invalid_owner,
+            .importing = t.facts.importing,
         }, if (t.input.imported) |item| .{ .next = t.import_next.fits, .same_session = std.mem.eql(u8, &row.session.ref, item.session) } else null);
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
-        try validateCandidate(io, output, .of(purpose, if (t.success.host_wrote) .host else .provider));
+        try validateCandidate(io, output, .of(purpose, if (t.facts.host_wrote) .host else .provider));
         try t.input.batch.checkReads();
 
         const batch = t.input.batch;
@@ -1387,14 +1412,14 @@ pub const SettleSuccess = struct {
             .positions = positions,
             .first_item_position = first_item_position,
             .purpose = purpose,
-            .tools = batch.offered(t.success.imported_set),
-            .settling = t.success,
+            .tools = batch.offered(t.facts.imported_set),
+            .settling = t.facts,
         };
     }
 
     noinline fn finish(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
         const s = &t.settlement;
-        const row = &t.facts.?;
+        const row = &t.facts;
         const binding = s.binding;
         const output = s.output;
         const output_fact = turn_policy.outputFact(s.purpose, output.call_count);
@@ -1457,7 +1482,7 @@ const Settlement = struct {
     first_item_position: u64,
     purpose: ModelOperationKind,
     tools: tool_record.Offered,
-    settling: success_facts.Row,
+    settling: settle_facts.Row,
     imported_items: u64 = 0,
     imported_calls: u64 = 0,
     entries: u64 = 0,

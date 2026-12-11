@@ -42,5 +42,5 @@ pub fn edge(raw: *const anyopaque, side: @import("widgets/List.zig").List(view.T
 pub fn row(raw: *const anyopaque, index: usize, arena: std.mem.Allocator) std.mem.Allocator.Error!GroupedList.Row {
     const self: *const Self = @ptrCast(@alignCast(raw));
     const built = (try view.Lines.at(arena, self.state, index, self.width, self.caps, self.frame)).?;
-    return .{ .segments = built.segments, .heading = built.heading, .target = built.target, .alternate_target = built.alternate };
+    return .{ .segments = built.segments, .heading = built.heading, .target = built.target, .alternate_target = built.alternate, .regions = built.regions };
 }

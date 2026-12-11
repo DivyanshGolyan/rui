@@ -1281,7 +1281,7 @@ pub const Store = struct {
         defer entry.release();
         const generation = self.commitGeneration();
         if (self.unchangedSessionHeld(activitySince(request), generation)) |token| return .{ .not_modified = token };
-        var access: ReadAccess = .open(&entry);
+        var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         try entry.finishSessionRead(Ordinary.page, reads_domain.activityPage(&access, request, out));
         if (request.direction == .forward and request.end == null and !out.more and
@@ -1335,7 +1335,7 @@ pub const Store = struct {
         try request.validate();
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
+        var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finishSessionRead(Ordinary.page, reads_domain.searchActivity(&access, request, out));
     }

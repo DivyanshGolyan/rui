@@ -403,7 +403,7 @@ test "schema 57 refusal rows migrate to wire 10 without changing command identit
                     "AND c.primary_content_id IS NULL AND c.secondary_content_id IS NULL", .{ case.key, case.target, store_testing.Blob{ .bytes = &digest }, @tagName(case.code), 1000 + index }));
             }
             try std.testing.expectEqual(@as(u64, 12), try store_testing.sqliteQueryU64(database, "SELECT count(*) FROM " ++ table, .{}));
-            try std.testing.expectEqual(@as(u64, 9), try store_testing.sqliteQueryU64(database, "SELECT next_position FROM session WHERE session_ref='brhkcj'", .{}));
+            try std.testing.expectEqual(@as(u64, 9), try store_testing.sqliteQueryU64(database, (if (comptime std.mem.eql(u8, table, "command")) "SELECT next_position FROM session_state" else "SELECT next_position FROM session") ++ " WHERE session_ref='brhkcj'", .{}));
         }
 
         fn expectSaved(database: *c.sqlite3, commands: []const wire_request.MessageCommand) !void {

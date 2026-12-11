@@ -360,7 +360,6 @@ const written_tables = blk: {
                 reasoning_effort_column,
                 label_column,
                 .{ .name = "created_at", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "next_position", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "created_seq", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "workspace_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
                 .{ .name = "workspace_key", .type = .int },

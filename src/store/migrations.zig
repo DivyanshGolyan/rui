@@ -2350,4 +2350,12 @@ pub const steps = [_]Step{
             "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_kind,item_ordinal)",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session DROP COLUMN next_position",
+        },
+        .mysql = &.{
+            "ALTER TABLE session DROP COLUMN next_position",
+        },
+    },
 };
