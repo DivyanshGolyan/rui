@@ -56,6 +56,7 @@ pub const Positions = struct {
             .action_count = open.action_count,
             .writes_open = write == .set,
             .detail = self.encoded.slice(),
+            .continues = open.continues,
             .expected = expected,
             .writes_effort = self.effort != .keep,
             .effort_binding = if (self.effort == .set) self.effort.set.binding else null,
@@ -86,8 +87,8 @@ pub const Positions = struct {
 const record_state = rsql.Write(.{
     .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
-        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,effort_binding=CASE WHEN ?9 THEN ?10 ELSE effort_binding END,effort_revision=CASE WHEN ?9 THEN ?11 ELSE effort_revision END," ++
-        "effort_first=CASE WHEN ?9 THEN ?12 ELSE effort_first END,effort_last=CASE WHEN ?9 THEN ?13 ELSE effort_last END,effort_override=CASE WHEN ?9 THEN ?14 ELSE effort_override END " ++
+        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,turn_continues=CASE WHEN ?6 THEN ?9 ELSE turn_continues END,effort_binding=CASE WHEN ?10 THEN ?11 ELSE effort_binding END,effort_revision=CASE WHEN ?10 THEN ?12 ELSE effort_revision END," ++
+        "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -98,6 +99,7 @@ const record_state = rsql.Write(.{
         writes_open: bool,
         detail: []const u8,
         expected: u64,
+        continues: bool,
         writes_effort: bool,
         effort_binding: ?u64,
         effort_revision: u64,

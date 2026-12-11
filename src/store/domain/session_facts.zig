@@ -60,7 +60,7 @@ pub const session_facts = rsql.Read(.{
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
         "opened AS (SELECT session_ref,count(*) AS actions FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last," ++
-        "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
+        "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce((SELECT continues_state.turn_continues FROM session_state continues_state WHERE continues_state.session_ref=active.session_ref),0)=1 AS continues," ++
         "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
         "initial.retry_turn_id IS NOT NULL AS retry_start," ++
         "EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0) AS responded," ++
@@ -107,7 +107,6 @@ test "only writes to what a Session's readiness reads move it" {
         .{ .sql = "UPDATE session SET provider=?2 WHERE session_ref=@session(?1)", .moves = true },
         .{ .sql = "UPDATE session SET updated_at=?2,label=label WHERE session_ref=@session(?1)", .moves = false },
         .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1", .moves = true },
-        .{ .sql = "UPDATE turn SET continuation_operation_id=operation_id WHERE turn_id=?1", .moves = false },
         .{ .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref) VALUES(?1,?2,@session(?3))", .moves = true },
         .{ .sql = "UPDATE model_call SET latency_ms=?2 WHERE operation_id=?1", .moves = false },
         .{ .sql = "INSERT INTO model_output_item(operation_id,item_ordinal,call_ordinal) VALUES(?1,?2,?3)", .moves = true },
@@ -242,9 +241,9 @@ const oracle_facts = rsql.Read(.{
 });
 
 const stored_heads = rsql.Read(.{
-    .sql = "SELECT touched_oracle.session_ref,touched_oracle.detail FROM session_state touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.detail,touched_oracle.turn_continues FROM session_state touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
     .Args = Named,
-    .Row = struct { session_ref: Ref, detail: ?Bounded(session_state.detail.max_bytes) },
+    .Row = struct { session_ref: Ref, detail: ?Bounded(session_state.detail.max_bytes), turn_continues: bool },
     .cardinality = .each,
 });
 
@@ -309,6 +308,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     derived: [batch]?session_state.State = @splat(null),
     stored: [batch]?session_state.State = @splat(null),
     encoded: [batch]bool = @splat(false),
+    continues: [batch]bool = @splat(false),
     broken: ?state_invariants.Row = null,
     effort_broken: ?effort_oracle.Row = null,
     opened_calls: []const u64 = &.{},
@@ -349,6 +349,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         switch (@TypeOf(row.*)) {
             SessionRow => oracle.derived[at] = headOf(row),
             stored_heads.Row => {
+                oracle.continues[at] = row.turn_continues;
                 if (row.detail) |*text| {
                     oracle.encoded[at] = true;
                     oracle.stored[at] = session_state.detail.decode(text.slice());
@@ -374,6 +375,10 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         }
         for (oracle.ids, 0..) |*id, at| {
             if (!oracle.encoded[at]) continue;
+            if (oracle.stored[at]) |stored| if (session_state.openOf(stored).continues != oracle.continues[at]) {
+                std.debug.print("session {x}: stored head {any}, turn_continues {}\n", .{ id, stored, oracle.continues[at] });
+                @panic("a Session's turn_continues differs from its stored head");
+            };
             const derived = oracle.derived[at] orelse continue;
             if (oracle.stored[at]) |stored| if (std.meta.eql(stored, derived)) continue;
             std.debug.print("session {x}: stored head {any}\nderived head {any}\n", .{ id, oracle.stored[at], derived });
