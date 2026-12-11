@@ -1054,7 +1054,14 @@ pub const StartAgent = struct {
         const configuration = t.input.configuration;
         const buffer = t.input.result_buffer;
         if (t.later.taken != null) return t.fail(r, "Rui could not start the agent: its command key is already taken. Nothing was started.");
-        if (try configuration_domain.inheritParent(configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
+        if (try configuration_domain.inheritParent(t.parentCreation(), configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
+        if (creation.connectionRefusal(t.input.served, configuration)) |refusal| {
+            const diagnostic = switch (refusal) {
+                .unknown => |name| try std.fmt.bufPrint(buffer, "Rui could not start the agent: connection '{s}' is not configured on this Host. Nothing was started.", .{name.slice()}),
+                .unavailable => |name| try std.fmt.bufPrint(buffer, "Rui could not start the agent: connection '{s}' is configured but unavailable on this Host. Nothing was started.", .{name.slice()}),
+            };
+            return t.fail(r, diagnostic);
+        }
         if (t.input.captured) |value| if (value.* == .failed)
             return t.fail(r, std.fmt.bufPrint(buffer, "{s} Nothing was started.", .{@import("../../excerpt.zig").bytePrefix(value.failed.skill.bytes, 150)}) catch unreachable);
         t.later = .{ .saved = undefined };
@@ -1079,6 +1086,10 @@ pub const StartAgent = struct {
         return writer.buffered();
     }
 
+    fn parentCreation(t: *const StartAgent) configuration_domain.ParentCreation {
+        return if (t.input.attached) .attached_agent else .standalone_agent;
+    }
+
     fn request(t: *StartAgent, r: *transition.Round(StartAgent)) configuration_domain.Request {
         return .{
             .declarations = r.declarationArena(),
@@ -1089,7 +1100,7 @@ pub const StartAgent = struct {
             .configuration = t.input.configuration,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
-            .attach_parent = t.input.attached,
+            .parent_creation = t.parentCreation(),
         };
     }
 
