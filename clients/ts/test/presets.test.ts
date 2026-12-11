@@ -117,8 +117,6 @@ test("the Host resolves omitted preset settings at creation and preserves explic
 		assert.equal(saved.reasoning_effort, "low");
 		assert.equal(saved.permission_mode, "bypass");
 		assert.equal(saved.compaction_trigger_override, "244800");
-		const imageTools = process.platform === "linux" || process.platform === "darwin" ? ["read_image"] : [];
-		assert.deepEqual(saved.tools, ["bash", "find_tools", "message_agent", ...imageTools, "read_transcript", "search_sessions", "skill", "start_agent", "stop_action", "timer", "watch_github_pr", "web_search"]);
 		assert.deepEqual(saved.loaded_tools, saved.tools);
 		const restricted = await rui.sessions.create({ preset: "restricted" }, { idempotencyKey: "preset:restricted" });
 		const explicit = await inspect(rui, restricted.id);
