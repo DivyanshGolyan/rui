@@ -584,7 +584,6 @@ fn editsEffort(comptime sql: []const u8) bool {
     return false;
 }
 
-/// A hand edit can change the calls a Session's effort facts summarise.
 fn forgetEffort(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
     try rawExec(storage, "UPDATE session_state SET effort_binding=NULL WHERE effort_binding IS NOT NULL", .{});

@@ -1140,7 +1140,6 @@ pub const RecordSeal = struct {
 
 const selected_base_sql = compaction_writer.newestBaseSql("current.session_ref", "current.admission_position");
 
-
 const base_anchors_from = "FROM model_output_item anchor @index(model_output_compaction_anchor) ";
 const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base");
 

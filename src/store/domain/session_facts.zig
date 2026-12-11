@@ -262,7 +262,6 @@ const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.sessio
     "OR touched_oracle.stored_call<>touched_oracle.open_call OR touched_oracle.stored_actions<>touched_oracle.open_actions";
 
 const effort_request = replay_wire.revisionSide("selected_revision");
-/// A Session's newest call keeps the effort columns the history SQL gives it.
 const effort_expected = struct {
     const revision = operation_effort.choiceRevisionSql("selected_revision");
     const previous = operation_effort.previousSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request);
@@ -270,7 +269,6 @@ const effort_expected = struct {
     const update = "(CASE WHEN selected_revision.codec='openai-responses/2' AND touched_oracle.reasoning_effort IS NOT NULL AND NOT @same(touched_oracle.reasoning_effort," ++
         operation_effort.beforeSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request, "touched_oracle.history_floor", "touched_oracle.reasoning_effort") ++ ") THEN 1 ELSE 0 END)";
 };
-/// A Session's newest call keeps the effort columns the history SQL gives it.
 const effort_oracle = rsql.Read(.{
     .sql = "SELECT touched_oracle.session_ref,touched_oracle.operation_id,touched_oracle.effort_source_revision," ++ effort_expected.revision ++ " AS expected_revision," ++
         "touched_oracle.previous_reasoning_effort," ++ effort_expected.previous ++ " AS expected_previous," ++

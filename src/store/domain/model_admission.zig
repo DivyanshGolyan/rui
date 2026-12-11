@@ -1138,8 +1138,6 @@ const inserted_side: replay_wire.Side = .{
 };
 const inserted_from = " FROM model_call inserted JOIN session_revision inserted_revision ON inserted_revision.session_ref=inserted.session_ref AND inserted_revision.revision=inserted.settings_revision WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)";
 
-/// After the history SQL wrote a call's effort columns, the state row takes
-/// that call as the binding's newest, so the next call needs no history read.
 const reseed_effort = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE session_state SET effort_binding=?3,effort_revision=coalesce((SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)),0)," ++
@@ -1338,7 +1336,6 @@ pub const OperationValues = struct {
     shipped_output_limit: u32,
     import_ordinal: ?u64,
     effort: effort_facts.Plan,
-    /// The model's limits as the catalog gives them; null leaves them to the insert.
     limits: ?Limits,
 };
 

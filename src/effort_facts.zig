@@ -3,18 +3,11 @@ const model_capability = @import("model_capability.zig");
 
 pub const Effort = model_capability.ReasoningEffort;
 
-/// What a Session's state row knows about its newest model call with the
-/// current binding, so the next call's effort columns need no history scan.
 pub const Known = struct {
-    /// `none` while the Session has made no model call.
     binding: u64,
-    /// The `effort_source_revision` of that call; 0 with no call.
     revision: u64,
-    /// The effort the binding's first call asked for.
     first: ?Effort,
-    /// The newest call's effective effort.
     last: ?Effort,
-    /// The effort override that call's source revision carries.
     override: ?Effort,
 
     pub const none: u64 = 0;
@@ -25,9 +18,7 @@ pub const Request = struct {
     binding: u64,
     revision: u64,
     effort: ?Effort,
-    /// The settings' own effort choice, before a refusal fallback.
     override: ?Effort,
-    /// Responses/2 replays effort, so the call says when it changes.
     reports_update: bool,
 };
 
@@ -38,8 +29,6 @@ pub const Columns = struct {
 };
 
 pub const Plan = union(enum) {
-    /// The state row cannot answer: the history SQL writes the columns and
-    /// reseeds the row for this binding, or forgets it when null.
     derive: ?u64,
     known: struct { columns: Columns, next: Known },
 };
@@ -109,7 +98,6 @@ test "the state row answers a call's effort columns or sends it to the history S
             .columns = .{ .previous = .high, .override = .high, .update = true },
             .next = .{ .binding = a, .revision = 3, .first = .low, .last = .medium, .override = .high },
         } } },
-        // Equal to exactly one of last and first: the replay window decides.
         .{ .known = moved, .request = ask.of(a, 3, .high, true), .plan = .{ .derive = a } },
         .{ .known = moved, .request = ask.of(a, 3, .low, true), .plan = .{ .derive = a } },
     };
