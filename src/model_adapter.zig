@@ -5795,12 +5795,14 @@ test "historical accepted assistant output a database team deleted or moved read
         .{ .fault = "DELETE FROM conversation_entry WHERE entry_kind IN (3,6)", .failure = null },
         .{ .fault = "DELETE FROM conversation_entry WHERE source_item_ordinal=0", .failure = null },
         .{ .fault = "DELETE FROM conversation_entry WHERE source_item_ordinal=1", .failure = null },
-        .{ .fault = "UPDATE conversation_entry SET session_position=session_position+100 WHERE source_item_ordinal=1", .failure = null },
+        .{ .fault = "UPDATE conversation_entry SET session_position=session_position+100 WHERE source_item_ordinal=1; " ++
+            "UPDATE session_state SET next_position=next_position+100", .failure = null },
         .{ .fault = "UPDATE conversation_entry SET item_attempt_ordinal=item_attempt_ordinal+1 WHERE entry_kind IN (3,6)" },
         .{ .fault = "DELETE FROM model_output_item", .failure = null },
         .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .failure = null },
         .{ .fault = "UPDATE model_output_item SET item_ordinal=9 WHERE item_ordinal=1" },
-        .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal=1", .failure = null },
+        .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal=1; " ++
+            "UPDATE session_state SET next_position=next_position+100", .failure = null },
         .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal IN (0,1); " ++
             "UPDATE model_output_item SET session_position=session_position-99-2*item_ordinal WHERE item_ordinal IN (0,1)", .failure = null },
         .{ .fault = "UPDATE model_output_item SET attempt_ordinal=attempt_ordinal+1" },
