@@ -2573,8 +2573,12 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
             return .admitted;
         },
     }
+    if (start.configuration.model.state == .omitted) {
+        start.configuration.model.state = .value;
+        start.configuration.model.value.set(input.calling_model.slice()) catch return .retry_later;
+    }
     var choice: ?store_module.Store.ModelConnectionChoice = null;
-    if (start.configuration.model.state == .value) {
+    if (start.explicit_model) {
         const model = start.configuration.model.value.slice();
         if (start.configuration.provider.state == .value) {
             const name = connection.Name.parse(start.configuration.provider.value.slice()).?;
