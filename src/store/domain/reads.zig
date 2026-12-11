@@ -247,7 +247,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             " UNION ALL SELECT item.session_position,part.part_ordinal,19,item.operation_id FROM model_output_item item @index(model_output_reasoning_history) " ++
             "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
             "WHERE item.session_ref=?1 AND item.item_kind=1 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND " ++ on(19) ++ " AND " ++ range("item.session_position", "part.part_ordinal") ++
-            " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @index(model_call_purpose) " ++
+            " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @index(model_call_compaction_bases) " ++
             "JOIN model_output_item summary ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
             "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWroteSql("o") ++
             " AND " ++ on(14) ++ " AND " ++ range("summary.session_position", "0") ++ order,
