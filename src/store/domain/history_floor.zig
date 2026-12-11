@@ -134,7 +134,7 @@ const units = rsql.Read(.{
         "SELECT o.admission_position,NULL,(SELECT max(result.form) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++ "WHERE a.parent_operation_id=o.operation_id),NULL,NULL,(" ++ item_bytes_sql ++ " WHERE i.operation_id=o.operation_id)+" ++
         "coalesce((SELECT sum(result.byte_length) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++
         "WHERE a.parent_operation_id=o.operation_id),0) FROM model_call current " ++
-        "JOIN model_call o @index(model_call_purpose) ON o.session_ref=current.session_ref " ++
+        "JOIN model_call o @index(model_call_context_history) ON o.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND o.admission_position<?2 AND o.admission_position>?3 AND o.admission_position>?5 AND " ++
         store_schema.oneOf("o.resolution_code", &store_schema.accepted_resolutions) ++ " AND o.purpose=0 " ++
         std.fmt.comptimePrint("ORDER BY 1 DESC LIMIT {d}", .{page_rows}),

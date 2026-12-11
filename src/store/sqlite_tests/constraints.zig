@@ -43,8 +43,8 @@ test "lifecycle CHECKs reject null-valued invalid combinations on the CHECK itse
     const Case = struct { valid: [:0]const u8, invalid: [:0]const u8 };
     const cases = [_]Case{
         .{
-            .valid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=0,attempt_at=1,resolved_at=NULL",
-            .invalid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=NULL,attempt_at=1,resolved_at=NULL",
+            .valid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=0,attempt_at=1,resolved_at=0",
+            .invalid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=NULL,attempt_at=1,resolved_at=0",
         },
         .{
             .valid = "UPDATE model_call SET resolution_code='interrupted',retry_due_at_ms=NULL,interrupted_by_command_key=(SELECT min(command_key) FROM command)",
@@ -198,20 +198,20 @@ test "each state-bearing row keeps exactly the time its state owns" {
     const Case = struct { valid: [:0]const u8, invalid: [:0]const u8 };
     const cases = [_]Case{
         .{
-            .valid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=0,attempt_at=1,resolved_at=NULL",
+            .valid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=0,attempt_at=1,resolved_at=0",
             .invalid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=0,attempt_at=1",
         },
         .{
-            .valid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=0,attempt_at=1,resolved_at=NULL",
-            .invalid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=0,resolved_at=NULL",
+            .valid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=0,attempt_at=1,resolved_at=0",
+            .invalid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=0,resolved_at=0",
         },
         .{
-            .valid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=5,retry_scheduled_at=1,resolved_at=NULL",
-            .invalid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=5,retry_scheduled_at=1,attempt_at=1,resolved_at=NULL",
+            .valid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=5,retry_scheduled_at=1,resolved_at=0",
+            .invalid = "UPDATE model_call SET resolution_code=NULL,resolution_content_id=NULL,retry_due_at_ms=5,retry_scheduled_at=1,attempt_at=1,resolved_at=0",
         },
         .{
             .valid = "UPDATE model_call SET resolved_at=2",
-            .invalid = "UPDATE model_call SET resolved_at=NULL",
+            .invalid = "UPDATE model_call SET resolved_at=0",
         },
         .{
             .valid = "UPDATE turn SET outcome_code='cancelled',outcome_position=99,outcome_at=1",

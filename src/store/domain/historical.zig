@@ -1262,7 +1262,7 @@ const OutputSourceRow = struct { operation_id: rsql.Positive, admission_position
 
 const output_source = rsql.Read(.{
     .sql = "SELECT " ++ outputSourceColumns("?4") ++
-        "FROM model_call current JOIN model_call source @index(model_call_admission) ON source.session_ref=current.session_ref " ++
+        "FROM model_call current JOIN model_call source @index(model_call_context_history) ON source.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND source.admission_position>=?2 AND (source.admission_position>?3 OR (source.admission_position=?3 AND source.operation_id>?5)) " ++
         "AND source.admission_position<?4 AND " ++ store_schema.oneOf("source.resolution_code", &accepted_resolutions) ++ " " ++ output_source_order,
     .Args = struct { operation: u64, from: u64, after_position: u64, boundary: u64, after_operation: u64 },
@@ -1275,7 +1275,7 @@ const first_output_sources = rsql.Read(.{
         "coalesce((SELECT base.admission_position FROM model_call base WHERE base.operation_id=" ++ selected_base_sql ++ "),0) AS frontier " ++
         "FROM model_call current WHERE current.operation_id=?1) " ++
         "SELECT " ++ outputSourceColumns("bounds.boundary") ++
-        "FROM bounds JOIN model_call source @index(model_call_admission) ON source.session_ref=bounds.session_ref " ++
+        "FROM bounds JOIN model_call source @index(model_call_context_history) ON source.session_ref=bounds.session_ref " ++
         "WHERE source.admission_position>=CASE WHEN bounds.frontier>=?2 THEN max(bounds.frontier,?3) ELSE bounds.frontier END AND source.admission_position<bounds.boundary AND " ++
         store_schema.oneOf("source.resolution_code", &accepted_resolutions) ++ " " ++ output_source_order,
     .Args = struct { operation: u64, validated_from: u64, validated_before: u64 },

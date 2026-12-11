@@ -37,7 +37,11 @@ pub inline fn oneOf(comptime column: []const u8, comptime set: anytype) []const 
     };
 }
 
-pub const accepted_resolutions = turn_policy.accepted;
+pub const accepted_resolutions = [_]turn_policy.Resolution{ .answer, .compacted, .tool_proposals };
+comptime {
+    if (!std.mem.eql(turn_policy.Resolution, &accepted_resolutions, &turn_policy.accepted))
+        @compileError("turn_policy.accepted changed: change accepted_resolutions and append a step to migrations.zig");
+}
 
 pub inline fn resolutionIs(comptime column: []const u8, comptime resolution: turn_policy.Resolution) []const u8 {
     return column ++ "='" ++ @tagName(resolution) ++ "'";
@@ -998,7 +1002,8 @@ const written_indexes = [_]Index{
     .{ .name = "session_revision_refusal", .table = "session_revision", .columns = &.{ "session_ref", "refused_position" } },
     .{ .name = "model_call_effort_source", .table = "model_call", .columns = &.{ "operation_id", "session_ref", "effort_source_revision" }, .unique = true },
     .{ .name = "model_call_admission", .table = "model_call", .columns = &.{ "session_ref", "admission_position" } },
-    .{ .name = "model_call_purpose", .table = "model_call", .columns = &.{ "session_ref", "purpose", "admission_position" } },
+    .{ .name = "model_call_context_history", .table = "model_call", .columns = &.{ "session_ref", "admission_position" }, .where = oneOf("resolution_code", &accepted_resolutions) },
+    .{ .name = "model_call_purpose", .table = "model_call", .columns = &.{ "session_ref", "purpose", "resolution_code", "admission_position" } },
     .{ .name = "model_call_import_ordinal", .table = "model_call", .columns = &.{ "session_ref", "import_ordinal" } },
     .{ .name = "conversation_entry_history", .table = "conversation_entry", .columns = &.{ "session_ref", "session_position" } },
     .{ .name = "model_output_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" } },
