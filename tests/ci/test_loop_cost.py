@@ -118,6 +118,56 @@ class CostTest(unittest.TestCase):
             with self.subTest(runs=label), self.assertRaises(ValueError):
                 loop_cost.compare(base, head)
 
+class TargetListTest(unittest.TestCase):
+    def test_only_plain_target_statements_are_on_the_list(self):
+        cases = (
+            ("START TRANSACTION", True), ("COMMIT", True),
+            ("UPDATE `store` SET `commit_seq` = IF ( `epoch` = ? AND `commit_seq` = ? , `commit_seq` + ?, ... ) WHERE `slot` = ?", True),
+            ("SELECT `s` . `session_ref` , `state` . `detail` FROM SESSION `s` LEFT JOIN `session_state` `state` ON "
+             "`state` . `session_ref` = `s` . `session_ref` WHERE `s` . `session_ref` IN (...)", True),
+            ("INSERT INTO `conversation_entry` ( `session_ref` , `session_position` ) VALUES (...)", True),
+            ("UPDATE `action_operation` SET `resolution_code` = ? WHERE `action_id` = ?", True),
+            ("WITH `said` AS ( SELECT `m` . `session_ref` FROM `admission` `m` ) SELECT * FROM `said`", False),
+            ("INSERT INTO `conversation_entry` ( `session_ref` ) SELECT `op` . `session_ref` FROM `model_call` `op`", False),
+            ("UPDATE `session_state` SET `state_version` = `state_version` WHERE `session_ref` = ? AND "
+             "( ( SELECT CASE WHEN COUNT ( * ) = ? THEN ? END FROM `content` `c` ) < ? )", False),
+            ("SELECT `a` . `x` FROM `action_operation` `a` JOIN `model_call` `o` ON ? JOIN SESSION `s` ON ?", False),
+            ("INSERT INTO `model_output_item` ( `operation_id` ) VALUES (...)", False),
+            ("SELECT `content_id` FROM `content` WHERE `digest` IN (...)", False),
+            ("SAVEPOINT `rui_write`", False), ("SELECT ?", False),
+            ("CREATE TABLE `store` ( `slot` INT8 NOT NULL )", None), ("ALTER TABLE `turn` ADD COLUMN `x` INT8", None))
+        for statement, expected in cases:
+            with self.subTest(statement=statement[:60]):
+                self.assertIs(loop_cost.on_target_list(statement), expected)
+
+    def test_off_list_sums_only_off_list_statements(self):
+        digests = [{"count": 10, "cpu_ms": 1.0, "statement": "COMMIT"},
+                   {"count": 30, "cpu_ms": 9.0, "statement": "WITH `x` AS ( SELECT ? ) SELECT * FROM `x`"},
+                   {"count": 5, "cpu_ms": 2.0, "statement": "SAVEPOINT `rui_write`"},
+                   {"count": 1, "cpu_ms": 4.0, "statement": "CREATE TABLE `t` ( `a` INT8 )"}]
+        result = loop_cost.off_list(digests)
+        self.assertEqual((result["statements"], result["cpu_ms"]), (35, 11.0))
+        self.assertEqual([t["count"] for t in result["top"]], [30, 5])
+
+    def test_digests_cover_only_the_workload_interval(self):
+        before = [{"count": 3, "cpu_ms": 1.5, "statement": "SELECT GET_LOCK ( ? , ? )"},
+                  {"count": 2, "cpu_ms": 0.5, "statement": "COMMIT"}]
+        after = [{"count": 3, "cpu_ms": 1.5, "statement": "SELECT GET_LOCK ( ? , ? )"},
+                 {"count": 12, "cpu_ms": 2.5, "statement": "COMMIT"},
+                 {"count": 4, "cpu_ms": 3.0, "statement": "SAVEPOINT `rui_write`"}]
+        self.assertEqual(loop_cost.digests_delta(before, after),
+                         [{"count": 10, "cpu_ms": 2.0, "statement": "COMMIT"},
+                          {"count": 4, "cpu_ms": 3.0, "statement": "SAVEPOINT `rui_write`"}])
+
+    def test_compare_fails_any_rise_in_off_list_statements(self):
+        def counted(off):
+            return run(off_list={"statements": off, "cpu_ms": 100.0, "top": []})
+
+        for head, regressed in ((1200, []), (1230, []), (1300, ["off_list_statements_per_call"]), (900, [])):
+            with self.subTest(head=head):
+                self.assertEqual(loop_cost.compare([counted(1200)], [counted(head)]).regressed, regressed)
+
+
 class FailingMysql:
     url = "mysql://unused/rui_loop_cost_x"
 
