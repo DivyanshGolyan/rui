@@ -916,7 +916,8 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, restarted, "restarted-start"), "restarted-calls", &.{
                 .{ .item_id = "reached", .name = "bash", .encoded_call_id = "reached", .decoded_call_id = "reached", .encoded_arguments = "{\\\"description\\\":\\\"Reached\\\",\\\"cmd\\\":\\\"reached\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Reached\",\"cmd\":\"reached\",\"timeout_ms\":null}" },
             });
-            try store_testing.exec(&storage, "UPDATE command SET action_cutoff=?1 WHERE session_ref=?2", .{ try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{}), restarted.slice() });
+            var stop_restarted_again = try completeSessionStop("restarted-stop-again", restarted.slice());
+            try std.testing.expect(storage.stopSession(&stop_restarted_again, .{}) == .accepted);
             const reselected = try configureTestSessionAsk(&storage, "reselected");
             var stop_reselected = try completeSessionStop("reselected-stop", reselected.slice());
             try std.testing.expect(storage.stopSession(&stop_reselected, .{}) == .accepted);

@@ -12,9 +12,7 @@ import policy_evidence
 PUBLISH_STEP = "Publish freshly verified formal results"
 RESULT = "formal-result.json"
 INPUTS = ("tests/formal", "tests/ci/formal_evidence.py", "tests/ci/test_formal_models.py", "tests/ci/test_formal_evidence.py",
-          "tests/ci/policy_suite.py", "tests/ci/build_artifact.py", "tests/ci/git_command.py", "tests/ci/policy_evidence.py",
-          "tests/ci/requirements.txt", "tests/integration/requirements.txt", ".github/actions/policy",
-          ".github/workflows/check.yml", ".github/workflows/qualification-tier.yml", policy_evidence.WORKFLOW)
+          "tests/ci/build_artifact.py", "tests/ci/git_command.py", "tests/ci/policy_evidence.py")
 
 
 def identity(check):

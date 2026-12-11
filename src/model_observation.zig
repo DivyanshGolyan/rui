@@ -1,4 +1,6 @@
 const std = @import("std");
+const connection = @import("connection.zig");
+const model_list = @import("model_list.zig");
 const protocol = @import("protocol.zig");
 
 pub const Observation = union(enum) {
@@ -32,6 +34,18 @@ pub const Observation = union(enum) {
             .failed => |why| why,
             .pending, .succeeded, .unlisted, .superseded, .unknown => .none,
         };
+    }
+};
+
+pub const Availability = struct {
+    connection: connection.Name,
+    source: ?model_list.Source,
+    refresh: Observation,
+    listed: bool = false,
+    refused: bool = false,
+
+    pub fn confirmed(self: Availability) bool {
+        return self.listed and !self.refused and self.source == .live and self.refresh == .succeeded;
     }
 };
 

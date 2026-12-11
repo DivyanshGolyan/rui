@@ -88,20 +88,17 @@ pub fn fact(self: *Self, name: connection.Name) Fact {
     return .{ .reading = kept.reading, .account = if (kept.observed) kept.account.email else .{} };
 }
 
-pub fn refuseModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
-    const state = self.state.lock(self.io);
-    defer self.state.unlock(self.io);
-    const kept = state.latest.find(name) orelse return;
-    if (kept.epoch != epoch) return;
-    state.refusals.observe(name, model, epoch);
-}
+pub const ModelEvidence = enum { served, refused };
 
-pub fn succeedModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
+pub fn noteModelOutcome(self: *Self, name: connection.Name, model: []const u8, epoch: u64, evidence: ModelEvidence) void {
     const state = self.state.lock(self.io);
     defer self.state.unlock(self.io);
     const kept = state.latest.find(name) orelse return;
     if (kept.epoch != epoch) return;
-    state.refusals.succeed(name, model, epoch);
+    switch (evidence) {
+        .served => state.refusals.succeed(name, model, epoch),
+        .refused => state.refusals.observe(name, model, epoch),
+    }
 }
 
 pub fn modelRefused(self: *Self, name: connection.Name, model: []const u8) bool {
@@ -212,38 +209,38 @@ test "MRF-7 a refused model is read at the connection's latest begun epoch: a ne
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
     usage.begin(work, 1);
     usage.begin(home, 1);
-    usage.refuseModel(work, "gpt-a", 1);
+    usage.noteModelOutcome(work, "gpt-a", 1, .refused);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
     try std.testing.expect(!usage.modelRefused(home, "gpt-a"));
     try std.testing.expect(!usage.modelRefused(work, "gpt-b"));
     usage.begin(work, 2);
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
-    usage.refuseModel(work, "gpt-a", 1);
+    usage.noteModelOutcome(work, "gpt-a", 1, .refused);
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
-    usage.refuseModel(work, "gpt-a", 2);
+    usage.noteModelOutcome(work, "gpt-a", 2, .refused);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
-    usage.refuseModel(work, "gpt-a", 1);
+    usage.noteModelOutcome(work, "gpt-a", 1, .refused);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
-    usage.refuseModel(work, "gpt-b", 1);
+    usage.noteModelOutcome(work, "gpt-b", 1, .refused);
     try std.testing.expect(!usage.modelRefused(work, "gpt-b"));
-    usage.refuseModel(work, "gpt-b", 2);
+    usage.noteModelOutcome(work, "gpt-b", 2, .refused);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
     try std.testing.expect(usage.modelRefused(work, "gpt-b"));
-    usage.succeedModel(work, "gpt-a", 1);
+    usage.noteModelOutcome(work, "gpt-a", 1, .served);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
-    usage.succeedModel(work, "gpt-a", 2);
+    usage.noteModelOutcome(work, "gpt-a", 2, .served);
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
     try std.testing.expect(usage.modelRefused(work, "gpt-b"));
-    usage.refuseModel(work, "gpt-a", 2);
+    usage.noteModelOutcome(work, "gpt-a", 2, .refused);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
     usage.begin(work, 3);
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
     try std.testing.expect(!usage.modelRefused(work, "gpt-b"));
-    usage.refuseModel(work, "gpt-a", 2);
+    usage.noteModelOutcome(work, "gpt-a", 2, .refused);
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
-    usage.refuseModel(work, "gpt-a", 3);
+    usage.noteModelOutcome(work, "gpt-a", 3, .refused);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
-    usage.succeedModel(work, "gpt-a", 3);
+    usage.noteModelOutcome(work, "gpt-a", 3, .served);
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
     try std.testing.expect(!usage.modelRefused(connection.Name.parse("codex").?, "gpt-a"));
 }
