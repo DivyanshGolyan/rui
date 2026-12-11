@@ -269,7 +269,7 @@ test "controls wait behind an active model settlement transaction" {
     );
 }
 
-test "a stop cancels its Actions in pages of one write and one tool-group row each, in call order at dense positions" {
+test "a stop cancels its Actions in pages of one write each, in call order at dense positions, and places the tool group once with its last page" {
     inline for (.{ 0, 1, 8, 9, 13, 14, 16, 17, 26, 27 }) |count| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -303,9 +303,11 @@ test "a stop cancels its Actions in pages of one write and one tool-group row ea
         statements.end(storage.sqliteDatabase());
         try std.testing.expect(reply.accepted.completion == .completed);
         const pages = (count + 12) / 13;
-        const expected: u64 = if (count == 0) 13 else 14 + 3 * pages;
+        const expected: u64 = if (count == 0) 13 else 15 + 2 * pages;
         try std.testing.expectEqual(expected, statements.count);
         try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
+        try std.testing.expectEqual(@as(u64, @min(count, 1)), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=7 AND session_position=(SELECT max(acceptance_position) FROM action_operation)", .{}));
+        try std.testing.expectEqual(@as(u64, @min(count, 1)), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=7", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN action_operation b " ++
             "ON b.parent_operation_id=a.parent_operation_id AND a.call_ordinal<b.call_ordinal WHERE a.acceptance_position>=b.acceptance_position", .{}));
         try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_code='cancelled'", .{}));

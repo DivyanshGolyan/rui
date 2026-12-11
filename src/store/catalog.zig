@@ -314,6 +314,7 @@ const written_tables = blk: {
                 .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
                 .{ .name = "member_count", .type = .int, .check = r.of("member_count BETWEEN 0 AND {max_host_tool_records}", .{ .max_host_tool_records = tool_defs.max_host_tool_records }) },
+                .{ .name = "detail", .type = .{ .text = .{ .min = 2, .max = tool_defs.max_set_detail_bytes } }, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"tool_set_id"},
             .uniques = &.{&.{"digest"}},

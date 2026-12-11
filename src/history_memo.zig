@@ -230,7 +230,7 @@ pub const Table = struct {
             if (current) |stale| _ = self.drop(io, stale);
             return null;
         }
-        const slot = current orelse self.free.head orelse self.stranded.head orelse self.lru.head orelse return null;
+        const slot = current orelse self.free.head orelse self.stranded.head orelse self.added() orelse self.lru.head orelse return null;
         self.unhold(slot);
         self.park(.writing, slot);
         const old = self.entries()[slot].file_bytes;
@@ -312,6 +312,14 @@ pub const Table = struct {
     }
 
     const path_capacity = protocol.max_store_bytes + 64;
+    const growth_step = 64;
+
+    fn added(self: *Table) ?u32 {
+        const len = self.entries().len;
+        if (len == self.region.capacity()) return null;
+        self.grow(@min(len + growth_step, self.region.capacity())) catch return null;
+        return self.free.head;
+    }
 
     fn slotOf(self: *Table, memo: *const Memo) ?u32 {
         const slot = self.sessionSlot(memo.key.session.slice()) orelse return null;
@@ -671,6 +679,25 @@ test "memo slots grow past the first size and keep held Sessions findable" {
     try std.testing.expect(table.held("b") != null);
     try std.testing.expect((table.sessionSlot("s67") orelse 0) >= 64);
     try std.testing.expectEqual(@as(u64, 70), table.bytes);
+}
+
+test "a Session's memo grows the table toward its capacity before it evicts another Session's memo" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "abcd", 0);
+    var table = try Table.reserve(3, root);
+    defer table.deinit(std.testing.io);
+    try table.grow(1);
+    for ([_][]const u8{ "a", "b", "c" }) |session| try testKeep(&table, try testMemo(session, "m", null, 2, 1), request, 0, null);
+    try std.testing.expectEqual(@as(usize, 3), table.entries().len);
+    for ([_][]const u8{ "a", "b", "c" }) |session| try std.testing.expect(table.held(session) != null);
+    try testKeep(&table, try testMemo("d", "m", null, 2, 1), request, 0, null);
+    try std.testing.expect(table.held("a") == null);
+    for ([_][]const u8{ "b", "c", "d" }) |session| try std.testing.expect(table.held(session) != null);
 }
 
 test "an unconfirmed removal stays counted until a retry confirms it" {
