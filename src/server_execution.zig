@@ -349,10 +349,6 @@ fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, mod
     }
 }
 
-fn explicitModelRefused(usage: *ConnectionUsage, name: connection.Name, model: []const u8) bool {
-    return usage.modelRefused(name, model);
-}
-
 fn refreshRefusedModel(run: *Run, routed: ?provider.TurnStateKey, outcome: ModelOutcome) void {
     if (outcome != .refused) return;
     const turn = routed orelse return;
@@ -420,23 +416,28 @@ test "MRF-14 an outcome that is no evidence, or a decoded non-refusal, leaves a 
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
 }
 
-test "child route refusal guard follows served outcomes and credential epochs" {
+test "child route refusal admission follows served outcomes and credential epochs" {
     var usage: ConnectionUsage = .init(std.testing.io);
     const name = provider_route.nameOf(.codex);
     var model: model_refusals.Model = .{};
     try model.set("gpt-6.1-terra");
     usage.begin(name, 4);
     const routed: ?provider.TurnStateKey = .{ .provider = name, .turn_id = 9, .epoch = 4 };
-    try std.testing.expect(!explicitModelRefused(&usage, name, model.slice()));
-    noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
-    try std.testing.expect(!explicitModelRefused(&usage, name, model.slice()));
-    noteModelOutcome(&usage, routed, model, .refused);
-    try std.testing.expect(explicitModelRefused(&usage, name, model.slice()));
-    noteModelOutcome(&usage, routed, model, .served);
-    try std.testing.expect(!explicitModelRefused(&usage, name, model.slice()));
-    noteModelOutcome(&usage, routed, model, .refused);
-    usage.begin(name, 5);
-    try std.testing.expect(!explicitModelRefused(&usage, name, model.slice()));
+    const choice = @import("child_model_choice.zig");
+    for (std.enums.values(choice.Route.Origin)) |origin| {
+        const route: choice.Route = .{ .connection = name, .model = model.slice(), .origin = origin };
+        try std.testing.expect(choice.admit(route, &usage) == .accepted);
+        noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
+        try std.testing.expect(choice.admit(route, &usage) == .accepted);
+        noteModelOutcome(&usage, routed, model, .refused);
+        try std.testing.expect(choice.admit(route, &usage) == .refused);
+        noteModelOutcome(&usage, routed, model, .served);
+        try std.testing.expect(choice.admit(route, &usage) == .accepted);
+        noteModelOutcome(&usage, routed, model, .refused);
+        usage.begin(name, 5);
+        try std.testing.expect(choice.admit(route, &usage) == .accepted);
+        usage.begin(name, 4);
+    }
 }
 
 const ProviderSlot = struct {
@@ -2575,19 +2576,12 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
         },
     }
     start.inheritCallingRoute(input.calling_model.slice(), input.calling_connection) catch return .retry_later;
-    var choice: ?store_module.Store.ModelConnectionChoice = null;
+    var origin: @import("child_model_choice.zig").Route.Origin = .inherited_or_preset;
+    var selected_unavailable = false;
     if (start.explicit_model) {
         const model = start.configuration.model.value.slice();
         if (start.configuration.provider.state == .value) {
-            const name = connection.Name.parse(start.configuration.provider.value.slice()).?;
-            if (explicitModelRefused(run.shared.usage, name, model)) {
-                _ = run.shared.store.failCoreCall(input.binding, "Rui could not start the agent: this connection refused the model. Sign in again or successfully use this model on the same connection in another Session, then check list_models. Ask the user before switching connections. Nothing was started.", run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
-                    error.StaleActionAttemptBinding => {},
-                    else => run.shared.lifecycle.fenceDispatch("core tool command", err),
-                };
-                return .admitted;
-            }
-            choice = .{ .model = model, .connection = start.configuration.provider.value.slice() };
+            origin = .explicit;
         } else {
             const saved = run.shared.store.modelConnectionChoice(input.session.slice(), model) catch return .retry_later;
             const facts = run.shared.store.readModelCatalog(arena) catch return .retry_later;
@@ -2606,13 +2600,19 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
                 .selected => |name| selected: {
                     start.configuration.provider.state = .value;
                     start.configuration.provider.value.set(name.slice()) catch return .retry_later;
-                    choice = .{ .model = model, .connection = start.configuration.provider.value.slice() };
+                    origin = if (saved == null) .discovered else .saved;
                     break :selected null;
                 },
                 .pending => "Model availability is refreshing. Call list_models with the model and no refresh until it finishes, then retry",
                 .ambiguous => "Multiple connections serve this model. Call list_models with the model and ask the user which connection to use",
                 .unavailable => "No connection has confirmed this model. Call list_models with the model and ask the user how to proceed",
-                .selected_unavailable => "The selected connection no longer confirms this model. Call list_models with the model and refresh:true, then poll without refresh until it finishes. Ask the user before switching connections",
+                .selected_unavailable => |name| selected: {
+                    start.configuration.provider.state = .value;
+                    start.configuration.provider.value.set(name.slice()) catch return .retry_later;
+                    origin = .saved;
+                    selected_unavailable = true;
+                    break :selected null;
+                },
             };
             if (reason) |text| {
                 const result = std.fmt.allocPrint(arena, "Rui could not start the agent: {s}. Nothing was started.", .{text}) catch return .retry_later;
@@ -2624,6 +2624,30 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
             }
         }
     }
+    const route: @import("child_model_choice.zig").Route = .{
+        .connection = if (start.configuration.provider.state == .value) connection.Name.parse(start.configuration.provider.value.slice()).? else input.calling_connection,
+        .model = start.configuration.model.value.slice(),
+        .origin = origin,
+    };
+    const admission = @import("child_model_choice.zig").admit(route, run.shared.usage);
+    const refusal = if (admission == .refused)
+        "this connection refused the model. Sign in again or successfully use this model on the same connection in another Session, then check list_models. Ask the user before switching connections"
+    else if (selected_unavailable)
+        "The selected connection no longer confirms this model. Call list_models with the model and refresh:true, then poll without refresh until it finishes. Ask the user before switching connections"
+    else
+        null;
+    if (refusal) |reason| {
+        const result = std.fmt.allocPrint(arena, "Rui could not start the agent: {s}. Nothing was started.", .{reason}) catch return .retry_later;
+        _ = run.shared.store.failCoreCall(input.binding, result, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+            error.StaleActionAttemptBinding => {},
+            else => run.shared.lifecycle.fenceDispatch("core tool command", err),
+        };
+        return .admitted;
+    }
+    const choice: ?store_module.Store.ModelConnectionChoice = if (admission.accepted.remember)
+        .{ .model = route.model, .connection = start.configuration.provider.value.slice() }
+    else
+        null;
     var inheritance = child_environment.Inheritance.init(run.shared.environments, input.session.slice(), run.shared.allocator, arena) catch return .retry_later;
     defer inheritance.deinit(run.shared.allocator);
     const committed = inheritance.messageCallback();

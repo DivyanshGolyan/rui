@@ -10,6 +10,41 @@ pub const Decision = union(enum) {
     selected_unavailable: connection.Name,
 };
 
+pub const Route = struct {
+    connection: connection.Name,
+    model: []const u8,
+    origin: Origin,
+
+    pub const Origin = enum { explicit, saved, discovered, inherited_or_preset };
+};
+
+pub const Admission = union(enum) {
+    refused,
+    accepted: struct { remember: bool },
+};
+
+pub fn admit(route: Route, refusals: anytype) Admission {
+    if (refusals.modelRefused(route.connection, route.model)) return .refused;
+    return .{ .accepted = .{ .remember = route.origin != .inherited_or_preset } };
+}
+
+test "every resolved child route checks refusal before deciding whether to remember" {
+    const TestRefusals = struct {
+        refused: bool,
+        fn modelRefused(self: @This(), name: connection.Name, model: []const u8) bool {
+            return self.refused and name.eql(connection.Name.parse("codex").?) and std.mem.eql(u8, model, "gpt-6-luna");
+        }
+    };
+    for (std.enums.values(Route.Origin)) |origin| {
+        const route: Route = .{ .connection = connection.Name.parse("codex").?, .model = "gpt-6-luna", .origin = origin };
+        try std.testing.expect(admit(route, TestRefusals{ .refused = true }) == .refused);
+        const accepted = admit(route, TestRefusals{ .refused = false });
+        try std.testing.expectEqual(origin != .inherited_or_preset, accepted.accepted.remember);
+        const other: Route = .{ .connection = connection.Name.parse("openai").?, .model = route.model, .origin = origin };
+        try std.testing.expect(admit(other, TestRefusals{ .refused = true }) == .accepted);
+    }
+}
+
 pub fn needsInitialRefresh(saved: ?connection.Name, candidates: []const ModelLists.Availability) bool {
     for (candidates) |candidate| {
         if (saved) |name| if (!candidate.connection.eql(name)) continue;
