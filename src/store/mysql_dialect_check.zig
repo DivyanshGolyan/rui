@@ -1076,7 +1076,7 @@ test "skills schema 56 wire 9 MySQL migration preserves ordinary rows and reache
     try std.testing.expectEqualStrings(before.written(), after.written());
     var provenance: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer provenance.deinit();
-    try writeResult("SELECT count(*) FROM conversation_entry WHERE catalog_content_id IS NULL AND turn_id IS NOT NULL", &provenance.writer);
+    try writeResult("SELECT count(*) FROM conversation_entry WHERE entry_kind<>6 AND catalog_content_id IS NULL AND turn_id IS NOT NULL", &provenance.writer);
     try std.testing.expectEqualStrings("\n 1:3", provenance.written());
     try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
@@ -1148,7 +1148,7 @@ test "skills schema 58 wire 10 MySQL migration preserves archive refusal and ord
     try std.testing.expectEqualStrings(before_facts.written(), after_facts.written());
     var provenance: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer provenance.deinit();
-    try writeResult("SELECT count(*) FROM conversation_entry WHERE catalog_content_id IS NULL AND turn_id IS NOT NULL", &provenance.writer);
+    try writeResult("SELECT count(*) FROM conversation_entry WHERE entry_kind<>6 AND catalog_content_id IS NULL AND turn_id IS NOT NULL", &provenance.writer);
     try std.testing.expectEqualStrings("\n 1:3", provenance.written());
     try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;

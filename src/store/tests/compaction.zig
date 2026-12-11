@@ -740,8 +740,8 @@ test "compaction selected newest base damage never falls back to an older base" 
                 const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const newest_operation = try store_testing.queryU64(&storage, "SELECT max(operation_id) FROM model_output_item", .{});
                 switch (corruption) {
-                    .anchor => try store_testing.exec(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND item_kind=4", .{newest_operation}),
-                    .tail => try store_testing.exec(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND item_kind=2", .{newest_operation}),
+                    .anchor => try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND item_kind=4", .{newest_operation}),
+                    .tail => try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE operation_id=?1 AND item_kind=2", .{newest_operation}),
                     .payload => try store_testing.zeroContent(&storage, "SELECT extras_content_id FROM model_output_item WHERE operation_id=(SELECT max(operation_id) FROM model_output_item) AND item_kind=4"),
                 }
                 var view: TestingPage = undefined;

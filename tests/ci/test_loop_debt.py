@@ -23,6 +23,16 @@ class LoopDebtTest(unittest.TestCase):
         self.assertEqual(marks("const a = rsql.Read(.{\n    .loop_debt = false,\n});\n"), 0)
         self.assertEqual(marks("const a = rsql.Read(.{\n    .loop_debt = true,\n});\nconst b = rsql.Write(.{\n    .loop_debt = true,\n});\n"), 2)
 
+    def test_a_plan_owed_weighs_one_per_engine(self):
+        for line, weight in (("    .plan_debt = .mysql,", 1), ("    .plan_debt = .sqlite,", 1), ("    .plan_debt = .both,", 2),
+                             ("    .plan_debt = .none,", 0), ("        .plan_debt = spec.plan_debt,", 0)):
+            with self.subTest(line=line):
+                self.assertEqual(marks(line), weight)
+
+    def test_a_field_trusted_main_lacks_is_not_counted(self):
+        self.assertEqual(marks("    .loop_debt = true,\n    .plan_debt = .both,\n", ("loop_debt",)), 1)
+        self.assertEqual(marks("    .loop_debt = true,\n    .plan_debt = .both,\n", ()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

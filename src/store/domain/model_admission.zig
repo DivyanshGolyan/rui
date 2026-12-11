@@ -429,7 +429,7 @@ fn latestUsageSql(comptime session: []const u8, comptime request: replay_wire.Si
 }
 
 fn historyBytesSql(comptime session: []const u8, comptime usage_position: []const u8, comptime aggregate: []const u8) []const u8 {
-    return "(SELECT " ++ aggregate ++ " FROM conversation_entry e " ++ content_domain.Field.joinStored("c", "e.content_id") ++
+    return "(SELECT " ++ aggregate ++ " FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++ content_domain.Field.joinStored("c", "e.content_id") ++
         "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ usage_position ++ ")";
 }
 
@@ -755,8 +755,8 @@ const pressure_pending = rsql.Read(.{
 const pressure_history = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT e.session_position AS position," ++ content_domain.Field.columns("c", "e.content_id") ++ ",(e.entry_kind=1 AND e.source_admission_id<=?3) AS eligible " ++
-        "FROM conversation_entry e @index(conversation_entry_history) " ++ content_domain.Field.join("c", "e.content_id") ++
-        "WHERE e.session_ref=?1 AND e.session_position>?2 AND e.session_position<?4 ORDER BY e.session_position LIMIT 16",
+        "FROM conversation_entry e " ++ content_domain.Field.join("c", "e.content_id") ++
+        "WHERE e.session_ref=?1 AND e.session_position>?2 AND e.session_position<?4 AND e.entry_kind IN (1,2,3,4,5) ORDER BY e.session_position LIMIT 16",
     .Args = struct { session: []const u8, after: u64, cutoff: u64, boundary: u64 },
     .Row = PressurePart,
     .cardinality = .{ .at_most = 16 },

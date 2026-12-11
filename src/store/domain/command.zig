@@ -850,6 +850,7 @@ const owed_ending_facts = rsql.Read(.{
 });
 
 const settle_owed_ending = rsql.Write(.{
+    .plan_debt = .mysql,
     .sql = "UPDATE session_link SET message_delivered=1 WHERE source_id=?1 AND message_delivered=0",
     .Args = struct { turn_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
@@ -1563,6 +1564,7 @@ const stop_turn = rsql.Read(.{
 });
 
 const cancellable_actions = rsql.Read(.{
+    .plan_debt = .mysql,
     .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0 " ++
         "AND action_id>=?2 AND action_id<=?3 ORDER BY action_id",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
@@ -1672,6 +1674,7 @@ const stop_selection = rsql.Read(.{
 });
 
 const stop_interrupted = rsql.Read(.{
+    .plan_debt = .sqlite,
     .sql = "SELECT operation_id FROM model_call WHERE interrupted_by_command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct { operation_id: rsql.Positive },

@@ -290,7 +290,7 @@ fn readU64(source: *wire.Connection) !u64 {
 }
 
 pub fn touchOracle() @import("Store.zig").TestingOracle {
-    return .{ .lock = lockRoot, .unlock = unlockRoot, .connection = connection };
+    return .{ .lock = lockRoot, .unlock = unlockRoot, .connection = connection, .plan = planRows };
 }
 
 fn lockRoot() void {
@@ -361,7 +361,28 @@ pub fn tableRows(storage: *Store, arena: std.mem.Allocator, table: []const u8) !
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
-    const text = try std.fmt.allocPrint(arena, "SELECT * FROM `{s}`", .{table});
+    return queryRows(arena, try std.fmt.allocPrint(arena, "SELECT * FROM `{s}`", .{table}));
+}
+
+var planning: ?[40]u8 = null;
+
+pub fn planRows(arena: std.mem.Allocator, text: []const u8) !testing.TableRows {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    _ = try connection();
+    var buffer: [160]u8 = undefined;
+    if (planning == null) {
+        var name: [40]u8 = @splat(0);
+        const fresh = try std.fmt.bufPrint(name[0..39], "rui_plan_{x:0>16}", .{std.hash.Wyhash.hash(0, std.mem.asBytes(&std.c.getpid()))});
+        try run(try std.fmt.bufPrint(&buffer, "DROP DATABASE IF EXISTS {s};CREATE DATABASE {s};USE {s}", .{ fresh, fresh, fresh }));
+        for (comptime schema.objects(.mysql)) |object| try run(object.sql);
+        planning = name;
+    }
+    try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{std.mem.sliceTo(&planning.?, 0)}));
+    return queryRows(arena, text);
+}
+
+fn queryRows(arena: std.mem.Allocator, text: []const u8) !testing.TableRows {
     try root.query(text);
     errdefer drainAfterFailure();
     var names: std.ArrayList([]const u8) = .empty;

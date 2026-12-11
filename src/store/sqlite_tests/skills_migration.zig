@@ -56,7 +56,7 @@ test "skills schema 56 wire 9 upgrades populated rows to the current Store" {
         try std.testing.expectEqual(@as(u64, store_schema.schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT format FROM store", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM sqlite_schema WHERE name='store_meta'", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM sqlite_schema WHERE name='session_skill_catalog'", .{}));
-        try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE catalog_content_id IS NULL AND turn_id IS NOT NULL", .{}));
+        try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind<>6 AND catalog_content_id IS NULL AND turn_id IS NOT NULL", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
         const reference = try testingContentReference(&storage, 5);
         var reader: ContentReader = undefined;
@@ -179,7 +179,7 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
         try std.testing.expectEqual(@as(u64, store_schema.schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT format FROM store", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM sqlite_schema WHERE name='store_meta'", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM sqlite_schema WHERE name='session_skill_catalog'", .{}));
-        try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE catalog_content_id IS NULL AND turn_id IS NOT NULL", .{}));
+        try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind<>6 AND catalog_content_id IS NULL AND turn_id IS NOT NULL", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
         const reference = try testingContentReference(&storage, 5);
         var reader: ContentReader = undefined;

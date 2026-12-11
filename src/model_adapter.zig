@@ -5795,6 +5795,12 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
         .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
         .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
         .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
+        .{ .tied_owners = true, .fault = "DELETE FROM conversation_entry WHERE source_operation_id=(SELECT max(operation_id) FROM model_output_item)" },
+        .{ .fault = "DELETE FROM conversation_entry WHERE entry_kind IN (3,6)" },
+        .{ .fault = "DELETE FROM conversation_entry WHERE source_item_ordinal=0" },
+        .{ .fault = "DELETE FROM conversation_entry WHERE source_item_ordinal=1" },
+        .{ .fault = "UPDATE conversation_entry SET session_position=session_position+100 WHERE source_item_ordinal=1" },
+        .{ .fault = "UPDATE conversation_entry SET item_attempt_ordinal=item_attempt_ordinal+1 WHERE entry_kind IN (3,6)" },
         .{ .fault = "DELETE FROM model_output_item" },
         .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1" },
         .{ .fault = "UPDATE model_output_item SET item_ordinal=9 WHERE item_ordinal=1" },
@@ -5812,6 +5818,7 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
         .{ .fault = "UPDATE turn SET session_ref='f0re1g' WHERE turn_id=(SELECT turn_id FROM model_call WHERE output_item_count IS NOT NULL)" },
         .{ .incompatible = .model, .failure = null },
     }) |case| {
+        errdefer std.debug.print("fault: {?s}\n", .{case.fault});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var database: Store = undefined;
@@ -5874,7 +5881,10 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
         if (case.tied_owners) try store.testing.sqlite_only.exec(&database, "UPDATE model_call SET admission_position=" ++
             "(SELECT min(admission_position) FROM model_call WHERE output_item_count IS NOT NULL) WHERE output_item_count IS NOT NULL", .{});
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-        if (case.fault) |fault| try sqlite.exec(database.sqliteDatabase(), fault);
+        if (case.fault) |fault| {
+            try sqlite.exec(database.sqliteDatabase(), fault);
+            if (std.mem.indexOf(u8, fault, "conversation_entry") == null) try store.testing.syncItemEntries(&database);
+        }
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA foreign_keys=ON");
         var preparation: Preparation = undefined;
@@ -5915,10 +5925,12 @@ test "historical preparation rejects a served call that does not match its certi
         .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1" },
         .{ .failure = error.CorruptStore, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)" },
         .{ .fault = "UPDATE model_output_item SET arguments_content_id=name_content_id" },
+        .{ .fault = "UPDATE conversation_entry SET call_arguments_content_id=call_name_content_id" },
         .{ .fault = "UPDATE model_call SET resolution_code='answer' WHERE output_item_count IS NOT NULL" },
         .{ .fault = "UPDATE model_call SET resolution_code='compacted' WHERE output_item_count IS NOT NULL" },
         .{ .fault = "UPDATE model_call SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
     }) |case| {
+        errdefer std.debug.print("fault: {s}\n", .{case.fault});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var database: Store = undefined;
@@ -5934,6 +5946,7 @@ test "historical preparation rejects a served call that does not match its certi
         try settleCallsForTesting(&database, &tmp, source, "incompatible-output", &calls);
         const binding = (try database.admitNextModelAttempt(.{})).?.permit.binding;
         try sqlite.exec(database.sqliteDatabase(), case.fault);
+        if (std.mem.indexOf(u8, case.fault, "conversation_entry") == null) try store.testing.syncItemEntries(&database);
         var root: [protocol.max_store_bytes]u8 = undefined;
         const length = try tmp.dir.realPath(std.testing.io, &root);
         var used: std.atomic.Value(u64) = .init(0);

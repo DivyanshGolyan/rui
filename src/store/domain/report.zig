@@ -689,6 +689,7 @@ const work_queued = rsql.Read(.{
 });
 
 const work_excluded = rsql.Read(.{
+    .plan_debt = .mysql,
     .sql = excludedByCutoffSql("admission_id", "?1", "?2"),
     .Args = struct { session: []const u8, cutoff: u64 },
     .Row = struct { admission_id: rsql.Positive },
@@ -1846,7 +1847,7 @@ fn checkOutcome(code: anytype, content_id: ?rsql.Positive) error{CorruptStore}!v
 
 const full_conversation = rsql.Page(.{
     .arms = &.{.{
-        .on = .{ .primary_key = "conversation_entry" },
+        .on = .{ .index = "conversation_entry_ordinal" },
         .alias = "e",
         .columns = "e.session_position,e.entry_kind,e.turn_id,coalesce(e.source_admission_id,e.source_skill_admission_id) AS source_admission_id,e.source_revision," ++
             "CASE WHEN e.catalog_content_id IS NOT NULL THEN e.session_position END AS source_catalog_position,e.source_skill_position,e.source_operation_id," ++

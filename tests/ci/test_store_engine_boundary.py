@@ -16,6 +16,7 @@ ALLOWED = {
     "schema.zig",
     "testing.zig",
     "history.zig",
+    "loop_plans.zig",
     "sqlite_tests.zig",
     "rsql.zig",
     "column_rules_tests.zig",
