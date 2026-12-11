@@ -741,7 +741,7 @@ test "a tree stop passes through a child that already owes a stop, and owes the 
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ child.slice(), grandchild.slice() });
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), sibling.slice() });
-            try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (900000,?1,?2,'stop',1)", .{ child.slice(), root.slice() });
+            try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (900000,?1,?2,'stop',999)", .{ child.slice(), root.slice() });
 
             var stop_root = try completeSessionStop("covered-root-stop", root.slice());
             try std.testing.expect(storage.stopSession(&stop_root, .{}) == .accepted);
