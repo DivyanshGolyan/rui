@@ -1887,7 +1887,7 @@ pub const StopSession = struct {
         const found = &t.target.?;
         const next = t.unowed orelse return t.afterTree(r);
         const stop_position = (try r.positions(found.session)).firstTaken();
-        try turn_domain.queueOwedStop(r, &found.session.ref, stop_position, &next.session);
+        try turn_domain.queueOwedStop(r, &found.session.ref, stop_position, next.session.slice());
         r.read(turn_domain.next_unowed_descendant, .{ .stopper = t.input.session }, &t.unowed);
         return .{ .round = .tree };
     }
@@ -1967,7 +1967,7 @@ const unattempted_stop_content: content_domain.Import = blk: {
 const archive_ending_count = rsql.Read(.{
     .sql = "SELECT count(*) AS count FROM session_inbox ending WHERE ending.applied_at=0 AND ending.kind='ending' AND ending.target_ref=?1 AND ending.message_delivered=0 AND ending.suppress_message=0",
     .Args = struct { parent: []const u8 },
-    .Row = struct { count: u64 },
+    .Row = struct { count: u32 },
     .cardinality = .one,
 });
 

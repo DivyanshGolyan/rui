@@ -191,7 +191,7 @@ pub const next_unowed_descendant = rsql.Read(.{
         " UNION SELECT child.session_ref FROM session child @index(session_obligation_parent) JOIN tree ON child.parent_ref=tree.session_ref WHERE " ++ guardSql("child.session_ref", "?1") ++ ") " ++
         "SELECT tree.session_ref AS session FROM tree WHERE NOT " ++ session_inbox.stopOwed("tree.session_ref") ++ " ORDER BY tree.session_ref LIMIT 1",
     .Args = struct { stopper: []const u8 },
-    .Row = struct { session: [session_id.bytes]u8 },
+    .Row = struct { session: Bounded(session_id.bytes) },
     .compound = true,
     .cardinality = .optional,
 });
