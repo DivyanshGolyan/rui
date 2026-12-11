@@ -26,6 +26,7 @@ pub const Positions = struct {
     encoded: session_state.detail.Bytes = undefined,
     effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
     opened_call: u64 = 0,
+    context: ?struct { text: []const u8, base_position: u64 } = null,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
@@ -43,7 +44,7 @@ pub const Positions = struct {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
         if (write == .unknown) return error.CorruptStore;
-        if (self.taken == 0 and write == .keep and self.effort == .keep) return null;
+        if (self.taken == 0 and write == .keep and self.effort == .keep and self.context == null) return null;
         const expected = self.head.next_position.get();
         const next = expected + self.taken;
         const open: session_state.Open = if (write == .set) session_state.openOf(write.set) else .none;
@@ -64,7 +65,14 @@ pub const Positions = struct {
             .effort_first = if (self.effort == .set) self.effort.set.first else null,
             .effort_last = if (self.effort == .set) self.effort.set.last else null,
             .effort_override = if (self.effort == .set) self.effort.set.override else null,
+            .writes_context = self.context != null,
+            .context = if (self.context) |context| context.text else "",
+            .context_base_position = if (self.context) |context| context.base_position else 0,
         };
+    }
+
+    pub fn writeContext(self: *Positions, text: []const u8, base_position: u64) void {
+        self.context = .{ .text = text, .base_position = base_position };
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -88,7 +96,8 @@ const record_state = rsql.Write(.{
     .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
         "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,turn_continues=CASE WHEN ?6 THEN ?9 ELSE turn_continues END,effort_binding=CASE WHEN ?10 THEN ?11 ELSE effort_binding END,effort_revision=CASE WHEN ?10 THEN ?12 ELSE effort_revision END," ++
-        "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END " ++
+        "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END," ++
+        "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -106,6 +115,9 @@ const record_state = rsql.Write(.{
         effort_first: ?effort_facts.Effort,
         effort_last: ?effort_facts.Effort,
         effort_override: ?effort_facts.Effort,
+        writes_context: bool,
+        context: []const u8,
+        context_base_position: u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
