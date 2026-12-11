@@ -1847,7 +1847,7 @@ fn checkOutcome(code: anytype, content_id: ?rsql.Positive) error{CorruptStore}!v
 
 const full_conversation = rsql.Page(.{
     .arms = &.{.{
-        .on = .{ .primary_key = "conversation_entry" },
+        .on = .{ .index = "conversation_entry_ordinal" },
         .alias = "e",
         .columns = "e.session_position,e.entry_kind,e.turn_id,coalesce(e.source_admission_id,e.source_skill_admission_id) AS source_admission_id,e.source_revision," ++
             "CASE WHEN e.catalog_content_id IS NOT NULL THEN e.session_position END AS source_catalog_position,e.source_skill_position,e.source_operation_id," ++

@@ -1209,7 +1209,7 @@ const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anch
 
 const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
 const first_message_sql = "CASE WHEN coalesce(current.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
-    "FROM conversation_entry first @index(conversation_entry_history) WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) END";
+    "FROM conversation_entry first @index(conversation_entry_activity_assistant) WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) END";
 
 const output_boundary = rsql.Read(.{
     .loop_debt = true,
@@ -1256,11 +1256,11 @@ const output_boundary = rsql.Read(.{
 
 fn outputSourceColumns(comptime boundary: []const u8) []const u8 {
     return "source.operation_id,source.admission_position,source.output_item_count,source.purpose," ++
-        "(SELECT count(*)=source.output_item_count AND coalesce(min(item.item_ordinal)=0 AND max(item.item_ordinal)=count(*)-1 " ++
-        "AND min(item.session_position-item.item_ordinal)=max(item.session_position-item.item_ordinal) " ++
+        "(SELECT count(*)=source.output_item_count AND coalesce(min(item.source_item_ordinal)=0 AND max(item.source_item_ordinal)=count(*)-1 " ++
+        "AND min(item.session_position-item.source_item_ordinal)=max(item.session_position-item.source_item_ordinal) " ++
         "AND min(item.session_position)>source.admission_position AND max(item.session_position)<" ++ boundary ++ " " ++
-        "AND min(item.session_ref=source.session_ref AND item.attempt_ordinal=source.attempt_ordinal),1) " ++
-        "FROM model_output_item item WHERE item.operation_id=source.operation_id) AS complete ";
+        "AND min(item.session_ref=source.session_ref AND item.item_attempt_ordinal=source.attempt_ordinal AND item.entry_kind IN (3,6)),1) " ++
+        "FROM conversation_entry item @index(conversation_entry_item) WHERE item.source_operation_id=source.operation_id) AS complete ";
 }
 
 const output_source_order = "ORDER BY source.admission_position,source.operation_id LIMIT " ++ std.fmt.comptimePrint("{d}", .{output_source_page});
@@ -1440,7 +1440,7 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
 
 const historical_entries = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",NULL AS model,NULL AS provider,NULL AS codec,NULL AS item_kind,NULL AS item_id_digest,(e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ")) AS consistent," ++
+    .sql = "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",NULL AS model,NULL AS provider,NULL AS codec,NULL AS item_kind,(e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ")) AS consistent," ++
         "(SELECT m.sender_session_ref FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ " " ++
         "FROM model_call current JOIN conversation_entry e ON e.session_ref=current.session_ref " ++
@@ -1448,20 +1448,20 @@ const historical_entries = rsql.Read(.{
         "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<current.admission_position " ++
         "AND e.entry_kind IN (1,2,4,5) AND (e.entry_kind IN (2,5) OR e.session_position>?3 OR e.session_position=?4" ++
         " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ") UNION ALL " ++
-        "SELECT item.session_position,3,NULL,NULL,NULL,NULL,NULL,r.model,r.provider,r.codec,item.item_kind,item.item_id_digest," ++
+        "SELECT item.session_position,3,NULL,NULL,NULL,NULL,NULL,r.model,r.provider,r.codec,item.item_kind," ++
         store_schema.oneOf("owner.resolution_code", &accepted_resolutions) ++ " AND owner.session_ref=item.session_ref " ++
         "AND owner_turn.session_ref=item.session_ref " ++
-        "AND owner.attempt_ordinal=item.attempt_ordinal AND owner.admission_position<item.session_position " ++
+        "AND owner.attempt_ordinal=item.item_attempt_ordinal AND owner.admission_position<item.session_position " ++
         "AND owner.admission_position<current.admission_position AND " ++
         "(item.item_kind!=3 OR " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ") AND " ++
         "((" ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ ")=EXISTS(SELECT 1 FROM model_output_item tool_call WHERE tool_call.operation_id=owner.operation_id AND tool_call.item_kind=3)),NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL " ++
-        "FROM model_call current JOIN model_output_item item ON item.session_ref=current.session_ref " ++
-        "LEFT JOIN model_call owner ON owner.operation_id=item.operation_id " ++
+        "FROM model_call current JOIN conversation_entry item ON item.session_ref=current.session_ref " ++
+        "LEFT JOIN model_call owner ON owner.operation_id=item.source_operation_id " ++
         "LEFT JOIN turn owner_turn ON owner_turn.turn_id=owner.turn_id " ++
         "LEFT JOIN session_revision r ON r.session_ref=owner.session_ref AND r.revision=owner.settings_revision " ++
-        "WHERE current.operation_id=?1 AND item.session_position>?2 AND item.session_position<current.admission_position " ++
+        "WHERE current.operation_id=?1 AND item.entry_kind IN (3,6) AND item.session_position>?2 AND item.session_position<current.admission_position " ++
         "AND " ++ servedItemSql("?3", "?5") ++ " UNION ALL " ++
-        "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
+        "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("earlier.tool_set_id", "earlier.admission_position", "?6") ++ "),NULL " ++
         "FROM model_call current JOIN model_call earlier ON earlier.session_ref=current.session_ref " ++
         "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision " ++
@@ -1481,7 +1481,6 @@ const historical_entries = rsql.Read(.{
         provider: ?connection.Name,
         codec: ?provider_name.Codec,
         item_kind: ?u8,
-        item_id_digest: ?[32]u8,
         consistent: ?bool,
         sender: ?Bounded(session_id.max_reference_bytes),
         source_action: ?rsql.Positive,
@@ -1660,15 +1659,15 @@ fn servedItemSql(comptime floor: []const u8, comptime base: []const u8) []const 
 
 const page_items = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT item.session_position,item.operation_id,item.item_ordinal,item.item_kind,item.phase,item.replay_omits_reasoning_text,item.part_count," ++
-        content_domain.Field.columns("bag", "item.extras_content_id") ++ "," ++ pageBytesSql("bag", "bag_bytes") ++ "," ++ content_domain.Field.columns("message", "item.message_content_id") ++ "," ++ pageBytesSql("message", "message_bytes") ++ "," ++
-        content_domain.Field.columns("name", "item.name_content_id") ++ "," ++ pageBytesSql("name", "name_bytes") ++ "," ++ content_domain.Field.columns("call_id", "item.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
-        content_domain.Field.columns("arguments", "item.arguments_content_id") ++ "," ++ pageBytesSql("arguments", "arguments_bytes") ++ " " ++
-        "FROM model_call current JOIN model_output_item item ON item.session_ref=current.session_ref " ++
-        "LEFT JOIN model_call owner ON owner.operation_id=item.operation_id " ++
-        content_domain.Field.join("bag", "item.extras_content_id") ++ content_domain.Field.join("message", "item.message_content_id") ++ content_domain.Field.join("name", "item.name_content_id") ++
-        content_domain.Field.join("call_id", "item.call_id_content_id") ++ content_domain.Field.join("arguments", "item.arguments_content_id") ++
-        "WHERE current.operation_id=?1 AND item.session_position>?2 AND item.session_position<current.admission_position AND " ++
+    .sql = "SELECT item.session_position,item.source_operation_id AS operation_id,item.source_item_ordinal AS item_ordinal,item.item_kind,item.item_phase AS phase,item.item_omits_reasoning_text AS replay_omits_reasoning_text,item.item_part_count AS part_count," ++
+        content_domain.Field.columns("bag", "item.item_extras_content_id") ++ "," ++ pageBytesSql("bag", "bag_bytes") ++ "," ++ content_domain.Field.columns("message", "item.content_id") ++ "," ++ pageBytesSql("message", "message_bytes") ++ "," ++
+        content_domain.Field.columns("name", "item.call_name_content_id") ++ "," ++ pageBytesSql("name", "name_bytes") ++ "," ++ content_domain.Field.columns("call_id", "item.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
+        content_domain.Field.columns("arguments", "item.call_arguments_content_id") ++ "," ++ pageBytesSql("arguments", "arguments_bytes") ++ " " ++
+        "FROM model_call current JOIN conversation_entry item ON item.session_ref=current.session_ref " ++
+        "LEFT JOIN model_call owner ON owner.operation_id=item.source_operation_id " ++
+        content_domain.Field.join("bag", "item.item_extras_content_id") ++ content_domain.Field.join("message", "item.content_id") ++ content_domain.Field.join("name", "item.call_name_content_id") ++
+        content_domain.Field.join("call_id", "item.call_id_content_id") ++ content_domain.Field.join("arguments", "item.call_arguments_content_id") ++
+        "WHERE current.operation_id=?1 AND item.entry_kind IN (3,6) AND item.session_position>?2 AND item.session_position<current.admission_position AND " ++
         servedItemSql("?3", "?4") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{entry_batch}),
     .Args = struct { operation: u64, after: u64, floor: u64, base: u64 },
     .Row = struct {
@@ -1715,10 +1714,10 @@ const page_items = rsql.Read(.{
 
 const page_parts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH batch AS (SELECT item.operation_id,item.item_ordinal,item.session_position " ++
-        "FROM model_call current JOIN model_output_item item ON item.session_ref=current.session_ref " ++
-        "LEFT JOIN model_call owner ON owner.operation_id=item.operation_id " ++
-        "WHERE current.operation_id=?1 AND item.session_position>=?2 AND item.session_position<current.admission_position AND " ++
+    .sql = "WITH batch AS (SELECT item.source_operation_id AS operation_id,item.source_item_ordinal AS item_ordinal,item.session_position " ++
+        "FROM model_call current JOIN conversation_entry item ON item.session_ref=current.session_ref " ++
+        "LEFT JOIN model_call owner ON owner.operation_id=item.source_operation_id " ++
+        "WHERE current.operation_id=?1 AND item.entry_kind IN (3,6) AND item.session_position>=?2 AND item.session_position<current.admission_position AND " ++
         servedItemSql("?4", "?5") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{entry_batch}) ++ ") " ++
         "SELECT batch.session_position,part.part_ordinal,part.part_array,part.part_kind,part.text_length," ++
         content_domain.Field.columns("own", "part.text_content_id") ++ "," ++ pageBytesSql("own", "own_bytes") ++ "," ++ content_domain.Field.columns("bag", "part.extras_content_id") ++ "," ++ pageBytesSql("bag", "bag_bytes") ++ " " ++
@@ -2084,7 +2083,7 @@ fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error
     if (kind == .provider_output) {
         if (row.consistent != true) return error.CorruptStore;
         const model = row.model orelse return error.CorruptStore;
-        if (model.len == 0 or row.item_id_digest == null) return error.CorruptStore;
+        if (model.len == 0) return error.CorruptStore;
         item_kind = std.enums.fromInt(OutputItemKind, row.item_kind orelse return error.CorruptStore) orelse return error.CorruptStore;
         requested_model = model;
         producer_wire = replay_wire.wireOf(row.provider orelse return error.CorruptStore, row.codec orelse return error.CorruptStore);
@@ -2162,10 +2161,12 @@ const group_calls = rsql.Read(.{
     .sql = "WITH sources AS (SELECT source.operation_id " ++ group_sources_from ++ ") " ++
         "SELECT sources.operation_id AS source,item.call_ordinal AS ordinal,item.item_ordinal,item.item_kind," ++
         "" ++ rules.render(tool_fulfillment.position("item", "action")) ++ " AS accepted_position," ++
-        "CASE WHEN item.rejection_code IS NOT NULL OR (" ++ actionCompleteSql("action") ++ " AND " ++
-        "action.session_ref=op.session_ref AND action.tool_kind=item.action_kind) THEN 1 ELSE 0 END AS outcome_consistent," ++
+        "CASE WHEN (item.rejection_code IS NOT NULL OR (" ++ actionCompleteSql("action") ++ " AND " ++
+        "action.session_ref=op.session_ref AND action.tool_kind=item.action_kind)) AND served.call_name_content_id=item.name_content_id " ++
+        "AND served.call_id_content_id=item.call_id_content_id AND served.call_arguments_content_id=item.arguments_content_id THEN 1 ELSE 0 END AS outcome_consistent," ++
         "result.private AS result_private," ++ reads_domain.proposal_columns ++ " " ++
         "FROM sources JOIN model_output_item item ON item.operation_id=sources.operation_id AND item.item_kind=3 AND item.call_ordinal IS NOT NULL " ++
+        "LEFT JOIN conversation_entry served @index(conversation_entry_item) ON served.source_operation_id=item.operation_id AND served.source_item_ordinal=item.item_ordinal " ++
         reads_domain.proposal_joins ++
         content_domain.Field.join("result", rules.render(tool_fulfillment.content("item", "action"))) ++
         "WHERE sources.operation_id>?2 OR item.call_ordinal>=?4 " ++

@@ -776,9 +776,32 @@ const insert_hosted_target = rsql.Write(.{
 });
 
 const insert_entry = rsql.Write(.{
-    .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at) " ++
-        "VALUES(@session(?1),?2,?3,3,?4,?5,?6,?7,@now)",
-    .Args = struct { session: rsql.SessionHead, ordinal: u64, position: u64, turn_id: u64, operation_id: u64, item_ordinal: u64, content_id: u64 },
+    .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
+        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count) " ++
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,?8,@now,?9,?10,?11,?12,?13,?14)",
+    .Args = struct {
+        session: rsql.SessionHead,
+        ordinal: ?u64,
+        position: u64,
+        entry_kind: u64,
+        turn_id: u64,
+        operation_id: u64,
+        item_ordinal: u64,
+        content_id: ?u64,
+        item_kind: u64,
+        phase: u64,
+        omits_reasoning_text: bool,
+        attempt_ordinal: u64,
+        extras_content_id: u64,
+        part_count: u64,
+    },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const update_entry_call = rsql.Write(.{
+    .sql = "UPDATE conversation_entry SET call_name_content_id=?3,call_id_content_id=?4,call_arguments_content_id=?5 " ++
+        "WHERE session_ref=@session(?1) AND session_position=?2 AND item_kind=3 AND call_name_content_id IS NULL",
+    .Args = struct { session: rsql.SessionHead, position: u64, name_content_id: u64, call_id_content_id: u64, arguments_content_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -1567,23 +1590,30 @@ const Settlement = struct {
         if (publication.call) try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .call);
         if (neutral.hosted_action != null) try s.recordTargets(a, batch, record.ordinal, neutral.target_count, region.start, region.end);
         s.imported_items += 1;
-        if (!publication.entry) return;
-        const text = neutral.text.?;
-        if (try s.output.answerAt(record.ordinal, neutral.text_length, &neutral.text_digest)) |answer| s.answer_id = switch (answer) {
-            .empty => (try content(a, batch, content_domain.empty_content)).id,
-            .text => text,
-        };
-        s.entries += 1;
+        if (publication.entry) {
+            if (try s.output.answerAt(record.ordinal, neutral.text_length, &neutral.text_digest)) |answer| s.answer_id = switch (answer) {
+                .empty => (try content(a, batch, content_domain.empty_content)).id,
+                .text => neutral.text.?,
+            };
+            s.entries += 1;
+        }
         a.write(insert_entry, .{
             .session = s.session,
-            .ordinal = s.settling.entry_base + s.entries,
+            .ordinal = if (publication.entry) s.settling.entry_base + s.entries else null,
             .position = s.first_item_position + record.ordinal,
+            .entry_kind = if (publication.entry) 3 else 6,
             .turn_id = s.binding.turn_id,
             .operation_id = s.binding.operation_id,
             .item_ordinal = record.ordinal,
-            .content_id = text,
+            .content_id = neutral.text,
+            .item_kind = @backingInt(record.kind),
+            .phase = @backingInt(record.phase),
+            .omits_reasoning_text = record.omit_reasoning_text,
+            .attempt_ordinal = s.binding.attempt_ordinal,
+            .extras_content_id = neutral.bag,
+            .part_count = neutral.part_count,
         });
-        try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .assistant);
+        if (publication.entry) try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .assistant);
     }
 
     noinline fn recordTargets(s: *Settlement, a: anytype, batch: *Batch, item_ordinal: u64, expected: u64, start: u64, end: u64) !void {
@@ -1726,6 +1756,13 @@ const Settlement = struct {
             .subject = subject,
             .field_metadata = field_metadata,
             .session = s.session,
+        });
+        a.write(update_entry_call, .{
+            .session = s.session,
+            .position = s.first_item_position + record.ordinal,
+            .name_content_id = name_content_id,
+            .call_id_content_id = call_id_content_id,
+            .arguments_content_id = arguments_content_id,
         });
         s.positions.event(.{ .call_recorded = .{ .operation = s.binding.operation_id, .rejected = settled.rejection() != null } });
         const action = settled.accepted() orelse return;
