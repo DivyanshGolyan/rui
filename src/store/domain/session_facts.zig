@@ -56,7 +56,7 @@ pub const session_facts = rsql.Read(.{
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
         "owed AS (SELECT target_ref AS child_ref FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref" ++ in_batch ++ " GROUP BY target_ref)," ++
-        "opened AS (SELECT session_ref,count(*) AS actions FROM action_operation WHERE session_ref" ++ in_batch ++ " AND resolution_code IS NULL GROUP BY session_ref) " ++
+        "opened AS (SELECT session_ref,count(*) AS actions FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued,queued.last AS queued_last," ++
         "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
         "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
@@ -257,7 +257,7 @@ const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.sessio
     "(SELECT count(*) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_at=0) AS open_turns," ++
     "COALESCE(state.open_call_id,0) AS stored_call,COALESCE((SELECT max(m.operation_id) FROM turn t JOIN model_call m ON m.operation_id=t.operation_id AND m.session_ref=t.session_ref " ++
     "WHERE t.session_ref=s.session_ref AND t.outcome_at=0 AND m.resolution_code IS NULL),0) AS open_call," ++
-    "COALESCE(state.open_action_count,0) AS stored_actions,(SELECT count(*) FROM action_operation a WHERE a.session_ref=s.session_ref AND a.resolution_code IS NULL) AS open_actions " ++
+    "COALESCE(state.open_action_count,0) AS stored_actions,(SELECT count(*) FROM action_operation a WHERE a.resolved_at=0 AND a.session_ref=s.session_ref) AS open_actions " ++
     "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch ++ ") " ++
     "SELECT touched_oracle.session_ref,touched_oracle.has_state,touched_oracle.stored_next,touched_oracle.session_next,touched_oracle.stored_turn,touched_oracle.open_turn,touched_oracle.open_turns," ++
     "touched_oracle.stored_call,touched_oracle.open_call,touched_oracle.stored_actions,touched_oracle.open_actions FROM summary touched_oracle " ++
