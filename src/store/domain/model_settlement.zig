@@ -17,6 +17,9 @@ const mcp_arguments = @import("../../mcp/arguments.zig");
 const mcp_document = @import("../../codecs/json_document.zig");
 const tool_set = @import("tool_set.zig");
 const output_format = @import("../../output_format.zig");
+const connection = @import("../../connection.zig");
+const provider_name = @import("../../provider_name.zig");
+const model_capability = @import("../../model_capability.zig");
 const output_item = @import("../../output_item.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const failure_settlement = @import("../../failure_settlement.zig");
@@ -37,6 +40,8 @@ const content_domain = @import("content.zig");
 const historical_domain = @import("historical.zig");
 const history_floor_domain = @import("history_floor.zig");
 const model_admission_domain = @import("model_admission.zig");
+const StoredContext = model_admission_domain.StoredContext;
+const replay_wire = @import("replay_wire.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const forward_domain = @import("forward.zig");
@@ -353,7 +358,7 @@ const write_effort_refusal_report = rsql.Write(.{
 });
 
 const invalidate_effort_prefix = rsql.Write(.{
-    .sql = "UPDATE session SET prefix_seal=NULL WHERE session_ref=@session(?1)",
+    .sql = "UPDATE session_state SET prefix_seal=NULL WHERE session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
@@ -625,7 +630,8 @@ const settle_facts = rsql.Read(.{
         "WHERE member.tool_set_id=o.tool_set_id AND tool.name NOT IN (" ++ builtin_names_sql ++ ") AND tool.owner NOT IN ('mcp','app','imported') AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ") AS invalid_owner," ++
         "s.permission_mode,s.revision," ++
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
-        compaction_writer.hostWroteSql("o") ++ " AS host_wrote " ++
+        compaction_writer.hostWroteSql("o") ++ " AS host_wrote," ++
+        "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context " ++
         "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
@@ -651,6 +657,11 @@ const settle_facts = rsql.Read(.{
         revision: rsql.Positive = undefined,
         entry_base: u64 = 0,
         host_wrote: bool = false,
+        floor: ?rsql.Positive = null,
+        call_provider: ?connection.Name = null,
+        call_codec: ?provider_name.Codec = null,
+        call_model: *Bounded(model_capability.max_model_bytes),
+        context: *StoredContext.Text,
     },
     .cardinality = .optional,
 });
@@ -958,6 +969,8 @@ pub const Batch = struct {
     rui_names: Bounded(max_rui_names_bytes),
     mcp_names: Bounded(tool_set.max_names_bytes),
     offered_app_names: Bounded(tool_set.max_app_names_bytes),
+    call_model: Bounded(model_capability.max_model_bytes),
+    context: StoredContext.Text,
     withdrawn: [batch_identities]bool,
     history_visitor: HistoryVisitor,
     history_needed: bool,
@@ -1044,7 +1057,7 @@ pub const Batch = struct {
     }
 
     fn settleFacts(batch: *Batch) settle_facts.Row {
-        return .{ .rui_names = &batch.rui_names, .mcp_names = &batch.mcp_names, .app_names = &batch.offered_app_names };
+        return .{ .rui_names = &batch.rui_names, .mcp_names = &batch.mcp_names, .app_names = &batch.offered_app_names, .call_model = &batch.call_model, .context = &batch.context };
     }
 
     fn find(batch: *Batch, value: *const content_domain.Import) ?*Identity {
@@ -1397,7 +1410,9 @@ pub const SettleSuccess = struct {
             .first_item_position = first_item_position,
             .purpose = purpose,
             .tools = batch.offered(t.facts.imported_set),
-            .settling = t.facts,
+            .entry_base = t.facts.entry_base,
+            .permission_mode = t.facts.permission_mode,
+            .revision = t.facts.revision.get(),
         };
     }
 
@@ -1423,6 +1438,11 @@ pub const SettleSuccess = struct {
             .attempt_ordinal = binding.attempt_ordinal,
             .session = row.session,
         });
+        const last_item = if (output.item_count == 0) row.admission_position.get() else s.first_item_position + output.item_count - 1;
+        const context = try settledContext(row, s.purpose, turn_policy.Resolution.of(output_fact), usage, last_item);
+        const batch = t.input.batch;
+        batch.context = context.encode();
+        s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else 0);
         const rejected_from = s.first_item_position + output.item_count;
         const newest = s.positions.head.next_position.get() + s.positions.taken - 1;
         if (newest >= rejected_from) r.write(tool_fulfillment.group_entry, .{ .session = row.session, .operation = binding.operation_id, .position = newest });
@@ -1436,6 +1456,20 @@ pub const SettleSuccess = struct {
         return .commit;
     }
 };
+
+fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, resolution: turn_policy.Resolution, usage: ?output_format.Usage, last_item: u64) error{CorruptStore}!StoredContext {
+    var context = try StoredContext.decode(row.context.slice());
+    const call: StoredContext.Binding = .{
+        .provider = row.call_provider orelse return error.CorruptStore,
+        .codec = row.call_codec orelse return error.CorruptStore,
+        .model = row.call_model.*,
+    };
+    const floor = if (row.floor) |value| value.get() else 0;
+    const admission = row.admission_position.get();
+    context.usage = .{ .counts = usage, .position = last_item, .result = admission, .floor = floor, .binding = call, .base = context.base };
+    if (purpose == .compaction and resolution == .compacted) context.base = .{ .position = admission, .floor = floor, .binding = call, .host = row.host_wrote };
+    return context;
+}
 
 const Oversized = struct {
     cut: ?u64 = null,
@@ -1466,7 +1500,9 @@ const Settlement = struct {
     first_item_position: u64,
     purpose: ModelOperationKind,
     tools: tool_record.Offered,
-    settling: settle_facts.Row,
+    entry_base: u64,
+    permission_mode: bool,
+    revision: u64,
     imported_items: u64 = 0,
     imported_calls: u64 = 0,
     entries: u64 = 0,
@@ -1616,7 +1652,7 @@ const Settlement = struct {
         }
         a.write(insert_entry, .{
             .session = s.session,
-            .ordinal = if (publication.entry) s.settling.entry_base + s.entries else null,
+            .ordinal = if (publication.entry) s.entry_base + s.entries else null,
             .position = s.first_item_position + record.ordinal,
             .entry_kind = if (publication.entry) 3 else 6,
             .turn_id = s.binding.turn_id,
@@ -1731,7 +1767,7 @@ const Settlement = struct {
         const arguments_content_id = try s.importDecoded(a, batch, record);
         if (Batch.duplicate(&batch.call_duplicates, index)) return error.InvalidProviderEnvelope;
         const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
-        const settled = tool_defs.CallSettlement.of(&call_facts, s.settling.permission_mode, s.first_item_position + record.ordinal);
+        const settled = tool_defs.CallSettlement.of(&call_facts, s.permission_mode, s.first_item_position + record.ordinal);
         const rejection_content_id: ?u64 = if (settled.rejection()) |code| id: {
             var buffer: [192]u8 = undefined;
             const text = try rejectionText(s.io, s.output, code, &call_facts, name, &buffer);
@@ -1769,7 +1805,7 @@ const Settlement = struct {
             .operation_id = s.binding.operation_id,
             .call_ordinal = s.imported_calls,
             .session = s.session,
-            .revision = s.settling.revision.get(),
+            .revision = s.revision,
             .authorized = action.authorized,
             .timeout_ms = action.timeout_ms,
             .approval_position = action.approval_position,

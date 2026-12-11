@@ -370,7 +370,7 @@ pub const Ready = struct {
         while (newer.next()) |visit| if (visit.moved and !sessions.add(&visit.session, visit.actions, .older)) return null;
         if (touched) |commit| {
             if (commit.everything) return null;
-            for (commit.entries[0..commit.count]) |*entry| if (entry.moved and !sessions.add(&entry.session, entry.actions, .newest)) return null;
+            for (commit.listed()) |*entry| if (entry.moved and !sessions.add(&entry.session, entry.actions, .newest)) return null;
         }
         return sessions.room[0..sessions.len];
     }
@@ -725,18 +725,18 @@ test "a batch reads only Sessions a write moved, and their Actions unless every 
     earlier.add(.{ .session = "000002".*, .workspace = 1, .moved = true });
     earlier.add(.{ .session = "000004".*, .workspace = 1, .moved = true });
     earlier.add(.{ .session = "000005".*, .workspace = 1 });
-    earlier.know(&"000004".*, true);
+    earlier.mark(&"000004".*, .{ .actions = true });
     ring.record(1, &earlier);
     var later: change_ring.Touched = .{};
     later.add(.{ .session = "000004".*, .workspace = 1, .moved = true });
-    later.know(&"000004".*, false);
+    later.mark(&"000004".*, .{ .actions = false });
     ring.record(2, &later);
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
     touched.add(.{ .session = "000003".*, .workspace = 1, .moved = true });
     touched.add(.{ .session = "000006".*, .workspace = 1 });
-    touched.know(&"000001".*, false);
-    touched.know(&"000003".*, false);
+    touched.mark(&"000001".*, .{ .actions = false });
+    touched.mark(&"000003".*, .{ .actions = false });
     var ready: Ready = .{ .through = 0 };
     const sessions = ready.scope(&ring, &touched).?;
     try std.testing.expectEqual(@as(usize, 4), sessions.len);

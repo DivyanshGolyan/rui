@@ -182,6 +182,8 @@ const store_columns = blk: {
     };
 };
 
+pub const session_context_max_bytes = 2048;
+
 pub const stamp_columns = [_][]const u8{ "created_at", "updated_at" };
 
 pub const tables = blk: {
@@ -348,7 +350,6 @@ const written_tables = blk: {
                 .{ .name = "session_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .charset = "0123456789abcdefghjkmnpqrstvwxyz" },
                 .{ .name = "workspace", .type = .{ .text = .{ .min = 1, .max = 4096 } } },
                 provider_column,
-                .{ .name = "prefix_seal", .type = .{ .bytes = .{ .min = prefix_seal.encoded_bytes, .max = prefix_seal.encoded_bytes } }, .nullable = true },
                 .{ .name = "model", .type = .{ .text = .{ .min = 1, .max = 256 } } },
                 .{ .name = "instructions_content_id", .type = .int },
                 tool_set_column,
@@ -431,6 +432,9 @@ const written_tables = blk: {
                 .{ .name = "effort_first", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
                 .{ .name = "effort_last", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
                 .{ .name = "effort_override", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
+                .{ .name = "context", .type = .{ .text = .{ .min = 2, .max = session_context_max_bytes } }, .nullable = true, .after_stamps = true },
+                .{ .name = "context_base_position", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
+                .{ .name = "prefix_seal", .type = .{ .bytes = .{ .min = prefix_seal.encoded_bytes, .max = prefix_seal.encoded_bytes } }, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
         },

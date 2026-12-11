@@ -133,6 +133,10 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .sender = peer.session,
         }),
     }
+    switch (source) {
+        .person, .peer => positions.messageAdmitted(),
+        .action_final, .action_value => {},
+    }
     if (source == .person) try a.registerCorpusPublication(&target.ref, position, .user);
     return admission_id;
 }

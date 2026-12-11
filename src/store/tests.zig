@@ -1235,7 +1235,7 @@ pub fn testingFullHistory(storage: *Store, tmp: *std.testing.TmpDir, session: []
 pub const TestingAttempt = struct {
     binding: AttemptBinding,
     content: ContentReference,
-    pub const seal: historical_domain.PrefixSeal = .{ .anchor = null, .admission_position = 1, .span_length = 0, .digest = @splat(0) };
+    pub const seal: historical_domain.PrefixSeal = .{ .anchor = null, .admission_position = 1, .span_length = 0, .digest = @splat(0), .binding = @splat(0) };
 
     pub fn admit(storage: *Store, tmp: *std.testing.TmpDir) !TestingAttempt {
         const session = try configureTestSession(storage, "attempt-config");

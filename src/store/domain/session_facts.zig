@@ -342,7 +342,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         const touched = &a.store.touched;
         if (batches or !a.store.testing_head_oracle or touched.everything or touched.count == 0) return;
         var ids: [change_ring.Touched.max]change_ring.Id = undefined;
-        for (touched.entries[0..touched.count], ids[0..touched.count]) |*entry, *id| id.* = entry.session;
+        for (touched.listed(), ids[0..touched.count]) |*entry, *id| id.* = entry.session;
         const passes = a.store.testingAccessPasses().*;
         defer a.store.testingAccessPasses().* = passes;
         var opened: [change_ring.Touched.max]u64 = undefined;
