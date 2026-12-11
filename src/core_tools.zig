@@ -281,7 +281,7 @@ pub fn checkStartAgentWithPresets(arena: std.mem.Allocator, bytes: []const u8, p
         };
         const preset = for (presets) |*entry| {
             if (std.mem.eql(u8, name, entry.name)) break entry;
-        } else return refusedField(arena, name, "is an unknown preset (preset). Call list_models for configured preset names");
+        } else return refusedField(arena, name, "is an unknown preset (preset). Call list_models for configured preset names, or ask the user for the exact preset name");
         var fields = preset.spec.iterator();
         while (fields.next()) |entry| try spec.put(arena, entry.key_ptr.*, entry.value_ptr.*);
     } else if (!top.contains("spec")) return refused("spec is required");

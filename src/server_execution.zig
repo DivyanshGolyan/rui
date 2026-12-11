@@ -2242,9 +2242,9 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
             .find_tools => runFindTools(run, input),
             .message_agent => runMessageAgent(run, input),
             .stop_action => runStopAction(run, input),
-            .read_transcript => runCoreRead(run, input, read_transcript),
-            .search_sessions => runCoreRead(run, input, search_sessions),
-            .list_models => runCoreRead(run, input, ListModels),
+            .read_transcript => runCoreRead(run, input, run.shared.store, read_transcript),
+            .search_sessions => runCoreRead(run, input, run.shared.store, search_sessions),
+            .list_models => runCoreRead(run, input, run, ListModels),
             .start_agent => runStartAgent(run, input),
             .skill => runSkill(run, input),
         },
@@ -2397,12 +2397,11 @@ fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
     return out.written();
 }
 
-noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, comptime reader: type) execution_turn.Admission {
+noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, context: anytype, comptime reader: type) execution_turn.Admission {
     var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena.deinit();
     const faults = run.shared.probes.storeFaults(.action_result);
-    const result = if (reader == ListModels) reader.run(run, arena.allocator(), input, faults) else reader.run(run.shared.store, arena.allocator(), input, faults);
-    result catch |err| switch (err) {
+    reader.run(context, arena.allocator(), input, faults) catch |err| switch (err) {
         error.OutOfMemory => return .retry_later,
         error.StaleActionAttemptBinding => return .admitted,
         else => {

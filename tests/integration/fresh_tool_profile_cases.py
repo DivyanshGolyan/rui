@@ -107,6 +107,34 @@ def model_discovery(world, engine):
         assert candidate["connection"] == "codex" and candidate["source"] == "catalog", matches
         assert not candidate["confirmed"], matches
         assert "unknown preset" in outputs["unknown-preset"] and "list_models" in outputs["unknown-preset"], outputs
+        for name, tools, loaded in (
+            ("saved-default", [tool for tool in DEFAULTS.tools.split(",") if tool != "list_models"], None),
+            ("saved-restricted", ["bash", "find_tools", "start_agent"], ["find_tools", "start_agent"]),
+        ):
+            initial = tools if loaded is None else loaded
+            session = w.session("--model", "gpt-6.2-sol", "--tools", ",".join(tools),
+                                "--loaded-tools", ",".join(initial), "--permission-mode", "ask")
+            saved = profile(w, session, tools, initial, "ask")
+            w.endpoint.responses.append(answer(name + "-before"))
+            w.run("session", "send", "--session", session, input=name + " before opt-in")
+            first_request(w, session, initial)
+
+            allowed_with_discovery = saved["tools"] + ["list_models"]
+            loaded_with_discovery = saved["loaded_tools"] + ["list_models"]
+            w.run("session", "configure", "--session", session,
+                  "--tools", ",".join(allowed_with_discovery), "--loaded-tools", ",".join(loaded_with_discovery))
+            profile(w, session, allowed_with_discovery, loaded_with_discovery, "ask")
+            w.endpoint.responses.extend([
+                fixture.sse_tool_calls(name + "-discovery", [("list_models", name + "-list", "{}")]),
+                answer(name + "-after"),
+            ])
+            w.run("session", "send", "--session", session, input=name + " after opt-in")
+            finished(w, session)
+            _, after, continuation = requests_for(w, session)
+            assert declarations(after) == set(loaded_with_discovery), after
+            result, = [item for item in continuation["input"] if item.get("call_id") == name + "-list"
+                       and item.get("type") == "function_call_output"]
+            assert json.loads(result["output"])["configured_connections"] == ["codex"], result
     print(f"tool profiles ({engine}): list_models is offered and resolves against the caller's catalog", flush=True)
 
 
