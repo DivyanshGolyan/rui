@@ -1436,27 +1436,22 @@ const EntryBatch = struct {
         const page = view.page.?;
         page.keep(.batch, row.content_ref, &row.bytes);
         if (row.entry_kind == 3) {
-            page.items[page.items_end] = itemOf(row) catch |err| {
-                batch.failure = err;
-                return false;
-            };
+            const item = &page.items[page.items_end];
+            const fields = @typeInfo(Page.Item).@"struct";
+            inline for (fields.field_names, fields.field_types) |name, Field| {
+                const column = comptime if (std.mem.startsWith(u8, name, "message_")) "content_" ++ name["message_".len..] else name;
+                const value = @field(row, column);
+                @field(item, name) = if (@typeInfo(@TypeOf(value)) == .optional and @typeInfo(Field) != .optional) value orelse {
+                    batch.failure = error.CorruptStore;
+                    return false;
+                } else value;
+            }
             page.items_end += 1;
             inline for (item_fields) |field| page.keep(.batch, @field(row, field ++ "_ref"), &@field(row, field ++ "_bytes"));
         }
         return true;
     }
 };
-
-fn itemOf(row: *const historical_entries.Row) error{CorruptStore}!Page.Item {
-    var item: Page.Item = undefined;
-    const fields = @typeInfo(Page.Item).@"struct";
-    inline for (fields.field_names, fields.field_types) |name, Field| {
-        const column = comptime if (std.mem.startsWith(u8, name, "message_")) "content_" ++ name["message_".len..] else name;
-        const value = @field(row, column);
-        @field(item, name) = if (@typeInfo(@TypeOf(value)) == .optional and @typeInfo(Field) != .optional) value orelse return error.CorruptStore else value;
-    }
-    return item;
-}
 
 fn bufferedEntry(view: *RequestPage, after_position: u64) ?*const HistoricalEntry {
     while (view.entries_next < view.entries_end) : (view.entries_next += 1) {
