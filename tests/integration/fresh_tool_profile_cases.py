@@ -417,6 +417,7 @@ class ChildReplies(dict):
         super().__init__()
         self.parent_requests = 0
         self.model = None
+        self.connection = None
 
     def __bool__(self):
         return True
@@ -426,7 +427,7 @@ class ChildReplies(dict):
             self.parent_requests += 1
             if self.parent_requests == 1:
                 model = self.model
-                spec = {"model": model, "effort": start_effort(model),
+                spec = {"model": model, "connection": self.connection, "effort": start_effort(model),
                         "compactAt": compaction_trigger("codex", model), "permissionMode": "ask"}
                 calls = []
                 for name, tools in (("narrowed child", ["skill"]), ("forbidden child", ["bash"])):
@@ -444,7 +445,9 @@ def attached_child(world, engine):
     replies = ChildReplies()
     with world("attached-tool-profile", replies, call_ceiling=2) as w:
         parent = w.session("--tools", "skill,start_agent", "--permission-mode", "ask")
-        replies.model = profile(w, parent, ["skill", "start_agent"], ["skill", "start_agent"], "ask")["model"]
+        parent_saved = profile(w, parent, ["skill", "start_agent"], ["skill", "start_agent"], "ask")
+        replies.model = parent_saved["model"]
+        replies.connection = parent_saved["connection"]
         w.run("session", "send", "--session", parent, input="restricted parent")
         finished(w, parent)
         children = [session for session in references(w) if w.inspect(session)["session"]["parent"] == parent]
