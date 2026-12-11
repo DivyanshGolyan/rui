@@ -1,0 +1,41 @@
+[
+  {
+    "name": "sidebar-resize-start",
+    "size": "140x40",
+    "files": {
+      "png": "sidebar-resize-start@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ce671258f14b710f4f5cd06b48c6c8ab08ef7d2",
+    "note": "The open chat starts with a 40-column sidebar.",
+    "cells_sha256": "93f7f29e32240267cbf318a168ebcee7ba6765cbe82707aab1afc626468f3494"
+  },
+  {
+    "name": "focus-browse-wide",
+    "size": "140x40",
+    "files": {
+      "png": "focus-browse-wide@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ce671258f14b710f4f5cd06b48c6c8ab08ef7d2",
+    "note": "Wide keyboard list moves only move the highlight: the open chat stays in the main pane until Enter.",
+    "cells_sha256": "68f42bad438aa4eaf3875a6a4a22e597e0e6b70845d1cb329f7ccf562cd08bd4"
+  },
+  {
+    "name": "focus-browse-narrow",
+    "size": "46x30",
+    "files": {
+      "png": "focus-browse-narrow@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6ce671258f14b710f4f5cd06b48c6c8ab08ef7d2",
+    "note": "Narrow Down selects only: the chat feed stays closed until explicit activation.",
+    "cells_sha256": "3f51c1999157a197eb64575762a295a97caffd7d8f7d1cb2c9abe57d6888bf92"
+  }
+]
