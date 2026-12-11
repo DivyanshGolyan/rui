@@ -2162,16 +2162,22 @@ pub noinline fn activityTool(a: *ReadAccess, request: *const activity_read.ReadA
 const proposal_fields = [3][]const u8{ "name_content_id", "call_id_content_id", "arguments_content_id" };
 
 pub const proposal_columns = "item.operation_id,op.turn_id,item.call_ordinal,action.action_id,item.rejection_code," ++
-    "item.name_content_id,item.call_id_content_id,item.arguments_content_id," ++
-    "CASE WHEN op.session_ref=item.session_ref AND t.session_ref=item.session_ref AND " ++
-    store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " AND op.attempt_ordinal=item.attempt_ordinal AND " ++
-    "((item.rejection_code IS NOT NULL AND action.action_id IS NULL AND item.acceptance_position IS NOT NULL AND " ++
-    "item.rejection_content_id IS NOT NULL AND (rejection.content_id IS NULL OR rejection.private=0)) OR " ++
-    "(item.rejection_code IS NULL AND action.action_id IS NOT NULL AND action.session_ref=item.session_ref)) " ++
-    "THEN 1 ELSE 0 END AS consistent,item.field_metadata," ++
-    "field0.byte_length AS length0,field0.digest AS digest0,field0.private AS private0," ++
-    "field1.byte_length AS length1,field1.digest AS digest1,field1.private AS private1," ++
-    "field2.byte_length AS length2,field2.digest AS digest2,field2.private AS private2";
+    "item.name_content_id,item.call_id_content_id,item.arguments_content_id," ++ certificationColumns("item", "op", "t", "action", .{ "field0", "field1", "field2" });
+
+/// The columns certifiedFields reads: proposal consistency, the call's field certificate and each field's content facts.
+/// The query joins `rejection` on the item's rejection content and each `fields` alias on that field's content.
+pub fn certificationColumns(comptime item: []const u8, comptime op: []const u8, comptime t: []const u8, comptime action: []const u8, comptime fields: [3][]const u8) []const u8 {
+    const i = item ++ ".";
+    return "CASE WHEN " ++ op ++ ".session_ref=" ++ i ++ "session_ref AND " ++ t ++ ".session_ref=" ++ i ++ "session_ref AND " ++
+        store_schema.resolutionIs(op ++ ".resolution_code", .tool_proposals) ++ " AND " ++ op ++ ".attempt_ordinal=" ++ i ++ "attempt_ordinal AND " ++
+        "((" ++ i ++ "rejection_code IS NOT NULL AND " ++ action ++ ".action_id IS NULL AND " ++ i ++ "acceptance_position IS NOT NULL AND " ++
+        i ++ "rejection_content_id IS NOT NULL AND (rejection.content_id IS NULL OR rejection.private=0)) OR " ++
+        "(" ++ i ++ "rejection_code IS NULL AND " ++ action ++ ".action_id IS NOT NULL AND " ++ action ++ ".session_ref=" ++ i ++ "session_ref)) " ++
+        "THEN 1 ELSE 0 END AS consistent," ++ i ++ "field_metadata," ++
+        fields[0] ++ ".byte_length AS length0," ++ fields[0] ++ ".digest AS digest0," ++ fields[0] ++ ".private AS private0," ++
+        fields[1] ++ ".byte_length AS length1," ++ fields[1] ++ ".digest AS digest1," ++ fields[1] ++ ".private AS private1," ++
+        fields[2] ++ ".byte_length AS length2," ++ fields[2] ++ ".digest AS digest2," ++ fields[2] ++ ".private AS private2";
+}
 
 pub const proposal_joins = "LEFT JOIN model_call op ON op.operation_id=item.operation_id LEFT JOIN turn t ON t.turn_id=op.turn_id " ++
     content_domain.Field.join("rejection", "item.rejection_content_id") ++
@@ -2238,7 +2244,7 @@ pub const ProposalRead = struct {
     }
 };
 
-fn certifiedFields(row: *const proposal_row.Row) error{CorruptStore}![3]?activity_read.ProposalFieldReference {
+pub fn certifiedFields(row: anytype) error{CorruptStore}![3]?activity_read.ProposalFieldReference {
     if (!row.consistent) return error.CorruptStore;
     var fields: [3]?activity_read.ProposalFieldReference = undefined;
     inline for (0..3) |index| {

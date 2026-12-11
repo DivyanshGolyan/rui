@@ -255,7 +255,7 @@ test "Action admission never visits an Action waiting for permission" {
 test "local Action execution validates descriptors before runner binding" {
     inline for (.{ .bash, .read_image }) |runner| {
         inline for (.{ false, true }) |wrong_runner| {
-            for ([_]enum { intact, arguments, name }{ .intact, .arguments, .name }) |damage| {
+            for ([_]enum { intact, arguments, name, call_id }{ .intact, .arguments, .name, .call_id }) |damage| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -289,11 +289,12 @@ test "local Action execution validates descriptors before runner binding" {
                         .intact => {},
                         .arguments => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET arguments_content_id=name_content_id"),
                         .name => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET name_content_id=call_id_content_id"),
+                        .call_id => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET call_id_content_id=arguments_content_id"),
                     }
                     var input: ActionExecutionInput = undefined;
                     const admitted = storage.admitNextBash(.fromFree(1, false), 300_000, .{}, &input);
                     switch (damage) {
-                        .arguments => {
+                        .arguments, .call_id => {
                             try std.testing.expectError(error.CorruptStore, admitted);
                             try std.testing.expect(storage.isFenced());
                         },
@@ -315,6 +316,7 @@ test "local Action execution validates descriptors before runner binding" {
                     .intact => {},
                     .arguments => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET arguments_content_id=name_content_id"),
                     .name => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET name_content_id=call_id_content_id"),
+                    .call_id => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET call_id_content_id=arguments_content_id"),
                 }
                 var input: ActionExecutionInput = undefined;
                 const requested: @TypeOf(selected.runner) = comptime if (wrong_runner) .timer else runner;

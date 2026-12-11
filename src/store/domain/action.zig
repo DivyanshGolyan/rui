@@ -340,29 +340,40 @@ const BashReadyRow = struct {
     calling_connection: connection_name,
     calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
     workspace: *Bounded(workspace_path.max_bytes),
-    arguments_length: ?u64,
-    arguments_digest: ?[32]u8,
-    arguments_private: ?bool,
+    consistent: bool,
     field_metadata: activity_read.FieldCertificate.Bytes,
+    length0: ?u64,
+    digest0: ?[32]u8,
+    private0: ?bool,
+    length1: ?u64,
+    digest1: ?[32]u8,
+    private1: ?bool,
+    length2: ?u64,
+    digest2: ?[32]u8,
+    private2: ?bool,
 };
 
-const bash_launch_columns = ",(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=action.session_ref AND permission.revision=action.permission_revision) AS workspace," ++
-    "arguments.byte_length AS arguments_length,arguments.digest AS arguments_digest,arguments.private AS arguments_private,tool_call.field_metadata";
+const LaunchColumns = struct { columns: []const u8, joins: []const u8 };
+const bash_launch: LaunchColumns = .{
+    .columns = ",(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=action.session_ref AND permission.revision=action.permission_revision) AS workspace," ++
+        reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
+    .joins = content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id"),
+};
 
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
-    return ReadyActionRead(from, scope, Args, "", ReadyActionRow);
+    return ReadyActionRead(from, scope, Args, .{ .columns = "", .joins = "" }, ReadyActionRow);
 }
 
-fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime launch_columns: []const u8, comptime Row: type) type {
+fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime launch: LaunchColumns, comptime Row: type) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
-            "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++ launch_columns ++ " " ++
+            "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++ launch.columns ++ " " ++
             "FROM action_operation action" ++ from ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
             "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++
             "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
-            content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
+            content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ launch.joins ++
             "WHERE " ++ scope ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " " ++
             "ORDER BY action.action_id LIMIT 1",
         .Args = Args,
@@ -373,8 +384,8 @@ fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, compti
 const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
 const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 });
 pub const next_ready_action_sql = next_ready_action.sql;
-const next_ready_bash = ReadyActionRead(" @index(action_operation_ready)", runnerIs(.bash) ++ " AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool }, bash_launch_columns, BashReadyRow);
-const ready_bash_at = ReadyActionRead("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 }, bash_launch_columns, BashReadyRow);
+const next_ready_bash = ReadyActionRead(" @index(action_operation_ready)", runnerIs(.bash) ++ " AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool }, bash_launch, BashReadyRow);
+const ready_bash_at = ReadyActionRead("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 }, bash_launch, BashReadyRow);
 
 fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Result) void {
     const work = capacity.workInput();
@@ -745,6 +756,7 @@ pub const AdmitNextBash = struct {
     row: BashReadyRow = undefined,
     found: store_access.Found = .pending,
     sender_handle: [32]u8 = undefined,
+    arguments: ContentReference = undefined,
     missed: bool = false,
 
     pub fn step(t: *AdmitNextBash, r: *transition.Round(AdmitNextBash), ran: ?rounds.At) !transition.Next(AdmitNextBash) {
@@ -764,8 +776,9 @@ pub const AdmitNextBash = struct {
         t.missed = t.input.picks != null and !present;
         if (!present or t.row.runner != .bash or t.row.arguments_gone) return .{ .done = null };
         const found = &t.row;
-        const certified = activity_read.FieldCertificate.read(&found.field_metadata, @backingInt(tool_proposal.Field.arguments));
-        if (found.arguments_private.? or found.arguments_length.? != certified.length or !std.mem.eql(u8, &found.arguments_digest.?, &certified.digest)) return error.CorruptStore;
+        const fields = try reads_domain.certifiedFields(found);
+        const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
+        t.arguments = .{ .length = arguments.length, .digest = arguments.digest };
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(t.input.io, &random);
         t.sender_handle = std.fmt.bytesToHex(random, .lower);
@@ -794,7 +807,7 @@ pub const AdmitNextBash = struct {
         out.binding = binding;
         out.session.set(&found.session.ref) catch unreachable;
         out.sender_handle.set(&t.sender_handle) catch unreachable;
-        out.arguments = .{ .length = found.arguments_length.?, .digest = found.arguments_digest.? };
+        out.arguments = t.arguments;
         out.timeout_ms = t.timeoutMs();
         return .{ .permit = .{ .binding = binding } };
     }
