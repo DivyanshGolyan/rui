@@ -851,8 +851,8 @@ const owed_ending_facts = rsql.Read(.{
 });
 
 const settle_owed_ending = rsql.Write(.{
-    .sql = "UPDATE session_inbox SET message_delivered=1,applied_at=CASE WHEN position IS NULL THEN 0 ELSE @now END,outcome=CASE WHEN position IS NULL THEN NULL ELSE 'applied' END WHERE applied_at=0 AND kind='ending' AND source_id=?1 AND message_delivered=0",
-    .Args = struct { turn_id: u64 },
+    .sql = "UPDATE session_inbox SET message_delivered=1,applied_at=CASE WHEN position IS NULL THEN 0 ELSE @now END,outcome=CASE WHEN position IS NULL THEN NULL ELSE 'applied' END WHERE target_ref=?2 AND kind='ending' AND source_id=?1 AND applied_at=0 AND message_delivered=0",
+    .Args = struct { turn_id: u64, parent: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -902,7 +902,7 @@ pub const DeliverChildEnding = struct {
             .owed => {
                 const found = if (t.input.ending.owed) |*row| row else return .{ .done = false };
                 r.obligationsChanged(found.child);
-                r.write(settle_owed_ending, .{ .turn_id = t.input.turn_id });
+                r.write(settle_owed_ending, .{ .turn_id = t.input.turn_id, .parent = found.parent.slice() });
                 if (found.quiet) return finish(r);
                 t.outcome = try TurnOutcome.decode(found.outcome_code.slice(), if (found.outcome_content_id) |id| @intCast(id.get()) else null);
                 const report = try t.outcome.decodeReport(&.{ .code = found.outcome_report_code, .message = found.outcome_report_message, .code_cut = found.outcome_report_code_cut, .message_cut = found.outcome_report_message_cut });
