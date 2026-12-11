@@ -214,7 +214,7 @@ const attempt_facts = rsql.Read(.{
         "CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) ELSE 0 END AS turn_open," ++
         "CASE WHEN ?3 THEN " ++ turn_domain.unowedChildrenSql("o.session_ref") ++ " ELSE 0 END AS unowed_children " ++
-        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
+        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false },
     .Row = struct {
         turn_id: i64,
@@ -241,7 +241,7 @@ fn currentAttempt(facts: *const attempt_facts.Result, binding: AttemptBinding) e
 const attempt_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ standing_columns ++ "," ++ rsql.session_head_columns ++ " " ++
-        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
+        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct { turn_id: i64, attempt_ordinal: i64, resolved: bool, interrupted: bool, session: rsql.SessionHead },
     .cardinality = .optional,
@@ -548,7 +548,7 @@ const exhausted_attempts = rsql.Read(.{
     .sql = "SELECT o.turn_id,o.operation_id," ++ rsql.session_head_columns ++ "," ++
         "EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) AS turn_open " ++
-        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
+        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " ORDER BY o.operation_id",
     .Args = struct {},
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
@@ -637,9 +637,9 @@ const settle_facts = rsql.Read(.{
         "s.permission_mode,s.revision," ++
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         compaction_writer.hostWroteSql("o") ++ " AS host_wrote," ++
-        "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(state.context,'') AS context " ++
+        "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context " ++
         "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
-        "JOIN session s ON s.session_ref=o.session_ref JOIN session_state state ON state.session_ref=o.session_ref WHERE o.operation_id=?1",
+        "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct {
         turn_id: i64 = undefined,

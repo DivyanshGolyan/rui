@@ -85,8 +85,10 @@ const waiting_after_prepared = rsql.Read(.{
 pub fn firstQueuedAfterSql(comptime session: []const u8, comptime after: []const u8) []const u8 {
     return "(SELECT min(n.admission_id) FROM admission n WHERE n.session_ref=" ++ session ++ " AND n.admission_id>" ++ after ++ " AND " ++ rules.render(queuedInput("n")) ++ ")";
 }
+const continues_flag_sql = "(SELECT continues_state.turn_continues FROM session_state continues_state WHERE continues_state.session_ref=active.session_ref)";
+const continues_sql = continues_flag_sql ++ "=1";
 const takes_later_input_sql = "NOT EXISTS(SELECT 1 FROM admission initial WHERE initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref AND initial.retry_turn_id IS NOT NULL " ++
-    "AND active.continuation_operation_id=active.operation_id AND NOT EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0))";
+    "AND " ++ continues_sql ++ " AND NOT EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0))";
 const open_turn_takes_input_sql =
     "EXISTS(" ++
     " SELECT 1 FROM turn active JOIN model_call current ON current.operation_id=active.operation_id AND current.session_ref=active.session_ref " ++
@@ -133,7 +135,7 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
             "WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
             "FROM candidate chosen JOIN admission m @index(admission_session_order) " ++
-            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end JOIN session s ON s.session_ref=m.session_ref " ++
+            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "WHERE " ++ runnable_eligibility_sql ++
             " GROUP BY m.session_ref,chosen.session_ref,chosen.batch_end",
         .Args = Args,
@@ -167,7 +169,7 @@ pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
         " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
-const continuation_ready_sql = "active.outcome_at=0 AND active.continuation_operation_id=active.operation_id" ++
+const continuation_ready_sql = "active.outcome_at=0 AND " ++ continues_sql ++
     " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
     " AND NOT EXISTS(SELECT 1 FROM admission m " ++
     "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
@@ -185,7 +187,7 @@ pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
 
 fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []const u8 {
     return "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,active.turn_id " ++
-        "FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref " ++
+        "FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE " ++ where ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1";
 }
 
@@ -247,7 +249,7 @@ pub const Probe = if (@import("builtin").is_test) struct {
 pub const retry_admission_page_rows: usize = 101;
 const retry_admission_select_text = std.fmt.comptimePrint(
     "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms," ++ rsql.session_head_columns ++ " " ++
-        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
+        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
         "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.operation_id LIMIT {d}",
@@ -527,7 +529,7 @@ pub fn contextChanged(context: *const context_changed.Row) error{CorruptStore}!b
 
 fn disagreeingContinuationSql(comptime scope: []const u8) []const u8 {
     return "SELECT 1 AS disagrees FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
-        "WHERE " ++ scope ++ "active.outcome_at=0 AND @same(active.continuation_operation_id,active.operation_id)<>" ++
+        "WHERE " ++ scope ++ "active.outcome_at=0 AND " ++ continues_flag_sql ++ "<>" ++
         "(CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END) LIMIT 1";
 }
 
@@ -855,8 +857,8 @@ const SelectedRow = struct {
 fn selectedContextSql(comptime with: []const u8, comptime from: []const u8) []const u8 {
     return "WITH " ++ with ++ "context_session AS (SELECT s.session_ref FROM session s " ++ from ++ ")" ++
         " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++
-        "state.context," ++ changedSinceStoredBaseSql("context.session_ref", "state.context_base_position") ++ " AS changed" ++
-        " FROM context_session context JOIN session s ON s.session_ref=context.session_ref JOIN session_state state ON state.session_ref=context.session_ref" ++ factsJoinsSql("context.session_ref");
+        "s_state.context," ++ changedSinceStoredBaseSql("context.session_ref", "s_state.context_base_position") ++ " AS changed" ++
+        " FROM context_session context JOIN session s ON s.session_ref=context.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref" ++ factsJoinsSql("context.session_ref");
 }
 
 fn changedSinceStoredBaseSql(comptime session: []const u8, comptime base: []const u8) []const u8 {
@@ -1316,12 +1318,12 @@ pub const imported_opening = rsql.Read(.{
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
         "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
         "THEN (CASE WHEN " ++ continues_with_input_sql ++ " THEN 1 ELSE 0 END) " ++
-        "WHEN active.continuation_operation_id=active.operation_id THEN 1 ELSE 0 END " ++
+        "WHEN " ++ continues_sql ++ " THEN 1 ELSE 0 END " ++
         "FROM model_call current WHERE current.operation_id=active.operation_id AND current.session_ref=active.session_ref),0) AS open_continues," ++
         "EXISTS(SELECT 1 FROM tool_set offered WHERE offered.tool_set_id=?2) AND NOT EXISTS(SELECT 1 FROM tool_set_member member " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?2 AND tool.owner<>'imported') AS imported_tools," ++
         "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt " ++
-        "FROM session s LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
+        "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
         "LEFT JOIN model_call pending ON pending.resolved_at=0 AND pending.session_ref=s.session_ref WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, tool_set_id: u64 },
     .Row = struct {

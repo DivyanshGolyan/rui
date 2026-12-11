@@ -114,7 +114,7 @@ pub const SavedReport = struct {
 
 pub const stopped_turn = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM turn t JOIN session s ON s.session_ref=t.session_ref " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM turn t JOIN session s ON s.session_ref=t.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE t.turn_id=?1 AND t.outcome_code IS NULL " ++
         "AND EXISTS(SELECT 1 FROM command stop WHERE stop.selected_turn_id=t.turn_id) " ++
         "AND NOT EXISTS(SELECT 1 FROM action_operation action " ++
@@ -143,12 +143,6 @@ fn CloseTurn(comptime otherwise: anyerror) type {
         .expect = .{ .exact = .{ .rows = 1, .otherwise = otherwise } },
     });
 }
-
-const record_continuation = rsql.Write(.{
-    .sql = "UPDATE turn SET continuation_operation_id=operation_id WHERE turn_id=?1 AND session_ref=@session(?2)",
-    .Args = struct { turn_id: u64, session: rsql.SessionHead },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
 
 pub fn queueClose(a: anytype, positions: *store_access.Positions, turn_id: u64, outcome: TurnOutcome) !void {
     return queueCloseOr(a, positions, turn_id, outcome, &failure_report.Report.empty, error.CorruptStore);
@@ -215,8 +209,5 @@ pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64)
 }
 
 pub fn queueContinuation(a: anytype, turn_id: u64, session: rsql.SessionHead) error{TooManyPositionClaims}!void {
-    const positions = try a.positions(session);
-    const before = positions.claim.continues(turn_id);
-    positions.event(.{ .continuation_recorded = .{ .turn = turn_id } });
-    if (before == false and positions.claim.continues(turn_id) == true) a.write(record_continuation, .{ .turn_id = turn_id, .session = session });
+    (try a.positions(session)).event(.{ .continuation_recorded = .{ .turn = turn_id } });
 }

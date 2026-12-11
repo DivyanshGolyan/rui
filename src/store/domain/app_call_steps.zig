@@ -15,7 +15,7 @@ const ActionAttemptBinding = @import("../../attempt.zig").ActionAttemptBinding;
 
 const oldest_due = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id," ++ rsql.session_head_columns ++ " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++
+    .sql = "SELECT action.action_id," ++ rsql.session_head_columns ++ " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 ORDER BY action.app_wait_until,action.action_id LIMIT 1",
     .Args = struct { now_ms: u64 },
     .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead },
@@ -28,7 +28,7 @@ const oldest_waiting = rsql.Read(.{
         "action.attempt_ordinal<>0 AS claimed," ++ rules.render(action.directStop("action")) ++ " AS direct_stop," ++
         rsql.session_head_columns ++ " " ++
         "FROM action_operation action " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND action.resolution_code IS NULL " ++
         "ORDER BY action.app_wait_until,action.action_id LIMIT 1",
     .Args = struct { now_ms: u64 },
@@ -183,7 +183,7 @@ const claim_facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ " FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref WHERE action.action_id=?1 AND " ++ action.ready_sql,
+        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE action.action_id=?1 AND " ++ action.ready_sql,
     .Args = struct { action_id: u64 },
     .Row = struct { parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead },
     .cardinality = .optional,
@@ -225,7 +225,7 @@ const held_by_handle = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ "," ++
         "(" ++ action.offeredCallSelectSql("action", "operation", "tool.name") ++ " LIMIT 1) AS name FROM action_operation action " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE action.sender_handle=?1 AND action.resolution_code IS NULL AND action.attempt_ordinal=1",
     .Args = struct { handle: []const u8 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, session: rsql.SessionHead, name: ?Bounded(tool_record.max_name_bytes) },
