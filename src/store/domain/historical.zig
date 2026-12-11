@@ -1134,9 +1134,9 @@ const output_boundary = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT current.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
         "current.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
-        "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchors," ++
-        "(SELECT min(anchor.session_position) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchor_position," ++
-        "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ " AND " ++ content_domain.Field.stored("coalesce(anchor.extras_content_id,anchor.message_content_id)") ++ ") AS anchor_bags," ++
+        "CASE WHEN base.operation_id IS NULL THEN 0 ELSE (SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ ") END AS anchors," ++
+        "CASE WHEN base.operation_id IS NOT NULL THEN (SELECT min(anchor.session_position) " ++ base_anchors_from ++ base_anchors_where ++ ") END AS anchor_position," ++
+        "CASE WHEN base.operation_id IS NULL THEN 0 ELSE (SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ " AND " ++ content_domain.Field.stored("coalesce(anchor.extras_content_id,anchor.message_content_id)") ++ ") END AS anchor_bags," ++
         first_message_sql ++ " AS first_message," ++
         "EXISTS(SELECT 1 FROM conversation_entry message " ++
         "WHERE message.session_ref=current.session_ref AND message.entry_kind=1 AND message.session_position<current.admission_position " ++
