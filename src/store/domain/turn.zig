@@ -114,7 +114,7 @@ pub const SavedReport = struct {
 
 pub const stopped_turn = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM turn t JOIN session s ON s.session_ref=t.session_ref " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM turn t JOIN session s ON s.session_ref=t.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE t.turn_id=?1 AND t.outcome_code IS NULL " ++
         "AND EXISTS(SELECT 1 FROM command stop WHERE stop.selected_turn_id=t.turn_id) " ++
         "AND NOT EXISTS(SELECT 1 FROM action_operation action " ++
