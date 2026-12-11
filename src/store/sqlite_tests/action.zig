@@ -243,8 +243,8 @@ test "Action admission never visits an Action waiting for permission" {
         try allow.session.set(session.slice());
         try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
     }
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT count(*) FROM action_operation INDEXED BY action_operation_executable " ++
-        "WHERE authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0", .{}));
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT count(*) FROM action_operation INDEXED BY action_operation_ready " ++
+        "WHERE resolved_at=0 AND attempt_ordinal=0 AND authorized=1", .{}));
     for (allowed) |action_id| {
         const admitted = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?;
         try std.testing.expectEqual(action_id, admitted.permit.binding.action_id);
