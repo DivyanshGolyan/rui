@@ -717,6 +717,8 @@ test "a stop owed after the pass drained stops keeps the trusted ready set from 
             try submitTestMessage(&storage, &tmp, "owed-child-task", "owed-child-task", child.slice(), "work");
             try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).message);
             try storage.settleModelAttemptFailure(successor, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            if (!case.rerun) try std.testing.expect(storage.identities().ready.trusted());
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
             try applyOwedStops(&storage);
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
