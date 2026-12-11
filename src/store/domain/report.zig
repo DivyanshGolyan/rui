@@ -1760,7 +1760,7 @@ pub const full_messages = rsql.Page(.{
 });
 
 const unpositioned_message = rsql.Read(.{
-    .sql = "SELECT 1 AS found FROM admission @index(admission_position) WHERE session_ref=?1 AND source_kind IS NOT NULL AND admission_position IS NULL LIMIT 1",
+    .sql = "SELECT 1 AS found FROM " ++ reads_domain.unpositioned_admission ++ " LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { found: bool },
     .cardinality = .optional,

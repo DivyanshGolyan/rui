@@ -339,9 +339,16 @@ fn ActivityPage(comptime forward: bool) type {
 const activity_forward = ActivityPage(true);
 const activity_backward = ActivityPage(false);
 
+pub const unpositioned_admission = "admission @index(admission_activity) WHERE session_ref=?1 AND source_kind IN (" ++ source_kinds ++ ") AND admission_position IS NULL";
+const source_kinds = kinds: {
+    var list: []const u8 = "";
+    for (std.enums.values(SourceKind), 0..) |kind, at| list = list ++ (if (at == 0) "" else ",") ++ std.fmt.comptimePrint("{d}", .{@backingInt(kind)});
+    break :kinds list;
+};
+
 pub const activity_sequence_guard = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT 1 AS found FROM admission @index(admission_position) WHERE session_ref=?1 AND source_kind IS NOT NULL AND admission_position IS NULL " ++
+    .sql = "SELECT 1 AS found FROM " ++ unpositioned_admission ++ " " ++
         "UNION ALL SELECT 1 FROM command @index(command_stop_position) WHERE session_ref=?1 AND stop_position IS NULL " ++
         "UNION ALL SELECT 1 FROM turn @index(turn_open) WHERE outcome_at=0 AND session_ref=?1 AND outcome_position IS NOT NULL " ++
         "UNION ALL SELECT 1 FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_position IS NULL AND outcome_at<>0 LIMIT 1",
