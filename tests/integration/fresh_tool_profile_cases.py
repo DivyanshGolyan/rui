@@ -64,7 +64,7 @@ def first_request(w, session, loaded):
 
 
 def references(w):
-    return {row["reference"] for row in json.loads(w.run("session", "list", "--all"))["sessions"]}
+    return {row["reference"] for row in json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]}
 
 
 def fresh_callers(world, engine):
@@ -384,7 +384,7 @@ class RefusedChildReplies(dict):
                 arguments = {"task": "refusal child", "attached": True, "spec": {"model": self.model, "connection": "codex"}}
                 return fixture.sse_tool_calls("refusal-start", [("start_agent", "start-child", json.dumps(arguments))])
             return answer("parent-started")
-        if text == "refusal child":
+        if text.startswith(PEER_PREFIX) and "delivered to the sender, your parent Session" in text:
             failure = fixture.ResponseSpec(b'{"error":{"code":"model_not_found","message":"No such model."}}', {}, 404)
             return failure, self.release
         assert text.startswith(PEER_PREFIX), text
@@ -399,7 +399,7 @@ def child_model_refusal(world, engine):
     with world("child-model-refusal", replies, call_ceiling=2) as w:
         parent = w.session("--tools", "start_agent,list_models", "--permission-mode", "ask")
         replies.model = w.inspect(parent)["session"]["model"]
-        w.run("session", "send", "--session", parent, input="refusal parent")
+        w.run("session", "send", "--store", w.store, "--session", parent, input="refusal parent")
         try:
             def started():
                 return [item for request in requests_for(w, parent) for item in request["input"]
