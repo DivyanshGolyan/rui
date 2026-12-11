@@ -253,6 +253,11 @@ fn piecesRoom(self: *Self) ?reads.Env.Pieced {
     return .{ .file = file, .cache = &self.pieces };
 }
 
+fn watchedMessageKey(self: *const Self) ?[36]u8 {
+    const submission = self.submission.facts();
+    return submission.message_key orelse submission.last_key;
+}
+
 fn freeze(self: *Self, phase: ReadPhase) *Job {
     std.debug.assert(self.reader.thread == null);
 
@@ -262,7 +267,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     };
 
     const job = &self.job;
-    job.request.local_message_key = self.submission.facts().message_key orelse self.submission.facts().last_key;
+    job.request.local_message_key = self.watchedMessageKey();
     if (self.reading.opening.feedRead(phase == .activity) == .opening) job.request.accepted = self.submission.facts().probe;
     if (phase == .inspection and self.inspection.kind() == .requests) if (self.lender.configure_keys) |keys| {
         job.request.configure_count = keys(self.lender.context, &job.request.configure_keys);
@@ -3964,8 +3969,9 @@ fn answerChatRead(self: *Self, joined: Joined) !void {
 fn settleReader(self: *Self) !void {
     var joined = self.joinReader();
     const request = &self.job.request;
-    const watched = self.submission.facts().message_key orelse self.submission.facts().last_key;
-    if (joined.end == .complete and request.feed_page != null and (request.phase == .activity or request.phase == .fill) and !std.meta.eql(request.local_message_key, watched)) {
+    if (joined.end == .complete and request.feed_page != null and (request.phase == .activity or request.phase == .fill) and
+        !std.meta.eql(request.local_message_key, self.watchedMessageKey()))
+    {
         joined.end = .{ .cancelled = .{ .phase = request.phase, .rendering = self.job.result.rendering } };
         try self.answerChatRead(joined);
         if (request.reveal) |key| if (self.asks.reveal == .reading) {
