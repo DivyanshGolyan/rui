@@ -240,7 +240,8 @@ pub const isBlob = row_value.isBlob;
 pub const Positive = row_value.Positive;
 
 pub fn sessionHeadColumnsOf(comptime session: []const u8) []const u8 {
-    return session ++ ".session_ref," ++ session ++ ".workspace_key," ++ session ++ ".next_position," ++
+    return session ++ ".session_ref," ++ session ++ ".workspace_key," ++
+        "(SELECT state.next_position FROM session_state state WHERE state.session_ref=" ++ session ++ ".session_ref) AS next_position," ++
         "(SELECT state.detail FROM session_state state WHERE state.session_ref=" ++ session ++ ".session_ref) AS detail";
 }
 

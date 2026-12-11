@@ -147,7 +147,7 @@ test "a compaction's floor read costs the same however long its Session's histor
     };
     try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE conversation_entry SET session_position=session_position+3000 WHERE session_ref=?1", .{session.slice()});
     try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE model_call SET admission_position=admission_position+3000 WHERE session_ref=?1", .{session.slice()});
-    try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE session SET next_position=next_position+3000 WHERE session_ref=?1", .{session.slice()});
+    try store_testing.sqlite_only.withoutForeignKeys(&storage, "UPDATE session_state SET next_position=next_position+3000 WHERE session_ref=?1", .{session.slice()});
     try Walk.addOlder(&storage, session.slice(), 1);
     const thousand = try Walk.steps(&storage, compaction.operation_id);
     try Walk.addOlder(&storage, session.slice(), 1001);

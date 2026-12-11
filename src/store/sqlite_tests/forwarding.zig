@@ -198,8 +198,8 @@ test "K4 forwarded approval hydration steps exclude prior forward history" {
             try submitTestMessage(&storage, &tmp, "k4-cost-input", "k4-cost-input", child.slice(), "propose");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try tests.settleTwoActionsForTesting(&storage, &tmp, model, "k4-cost-calls");
-            const start = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{parent.slice()});
-            const child_start = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{child.slice()});
+            const start = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{parent.slice()});
+            const child_start = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{child.slice()});
             const sequence = "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<?1) ";
             try store_testing.sqlite_only.exec(&storage, sequence ++
                 "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,output_item_count,tool_set_id,context_window) " ++
@@ -216,8 +216,8 @@ test "K4 forwarded approval hydration steps exclude prior forward history" {
             try store_testing.sqlite_only.exec(&storage, sequence ++
                 "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,applied_at,outcome) SELECT value,?2,?3,'approval',value+1000000,?4+value-1,1,'applied' FROM sequence", .{ history, parent.slice(), child.slice(), start });
             try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,applied_at,outcome) SELECT ?1+call_ordinal+1,?2,session_ref,'approval',action_id,?3+?1+call_ordinal,1,'applied' FROM action_operation WHERE parent_operation_id=?4", .{ history, parent.slice(), start, model.operation_id });
-            try store_testing.sqlite_only.exec(&storage, "UPDATE session SET next_position=next_position+?1+2 WHERE session_ref=?2", .{ history, parent.slice() });
-            try store_testing.sqlite_only.exec(&storage, "UPDATE session SET next_position=next_position+3*?1 WHERE session_ref=?2", .{ history, child.slice() });
+            try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=next_position+?1+2 WHERE session_ref=?2", .{ history, parent.slice() });
+            try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=next_position+3*?1 WHERE session_ref=?2", .{ history, child.slice() });
             var verify: protocol.ActivityPage = .{ .session = parent, .kinds = .initOne(.approval_requested) };
             var seen: usize = 0;
             while (true) {
@@ -267,9 +267,9 @@ test "K4 malformed delivered approval forwards damage their Session on page curs
         try tests.settleTwoActionsForTesting(&storage, &tmp, model, "k4-corrupt-calls");
         const action = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE session_ref=?1", .{child.slice()});
         try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND authorized=1 AND approval_position IS NULL", .{action}));
-        const position = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session WHERE session_ref=?1", .{parent.slice()});
+        const position = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{parent.slice()});
         try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,applied_at,outcome) VALUES(1,?1,?2,'approval',?3,?4,1,'applied')", .{ parent.slice(), child.slice(), action, position });
-        try store_testing.sqlite_only.exec(&storage, "UPDATE session SET next_position=next_position+1 WHERE session_ref=?1", .{parent.slice()});
+        try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=next_position+1 WHERE session_ref=?1", .{parent.slice()});
         const result: anyerror!void = switch (route) {
             0 => if (store_core.activityPageForTesting(&storage, .{ .session = parent, .kinds = .initOne(.approval_requested) })) |_| {} else |err| err,
             1 => if (store_core.activityPageForTesting(&storage, .{ .session = parent, .position = position, .ordinal = 0 })) |_| {} else |err| err,
