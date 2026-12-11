@@ -182,6 +182,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.recordContentRow(content_id);
         }
 
+        pub fn pendContentRow(r: *Self, row: *const store_access.ContentRow) bool {
+            transacts("inserts content");
+            return r.get().writer.pendContentRow(row);
+        }
+
         pub fn contentSink(r: *Self, content_id: u64, length: u64) !store_access.ContentSink {
             transacts("streams content");
             return r.get().writer.contentSink(content_id, length);

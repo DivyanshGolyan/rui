@@ -236,6 +236,7 @@ const written_tables = blk: {
                 .{ .name = "private", .type = .flag },
                 .{ .name = "payload", .type = .{ .bytes = null }, .check = r.of("length(payload)=byte_length", .{}), .engines = .sqlite },
                 .{ .name = "form", .type = .int, .default = "0", .check = r.of("form IN (0,1) AND (form=0 OR private=0)", .{}), .sqlite_added = true },
+                .{ .name = "head", .type = .{ .bytes = .{ .min = 1, .max = content_chunk_bytes } }, .nullable = true, .engines = .mysql, .after_stamps = true },
             },
             .primary_key = &.{"content_id"},
             .uniques = &.{&.{ "digest", "byte_length", "private" }},

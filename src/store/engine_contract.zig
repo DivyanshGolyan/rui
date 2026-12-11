@@ -166,7 +166,10 @@ fn TestingPassWidth(comptime width: transition.Pass) type {
 
         pub fn step(_: *Self, r: *transition.Round(Self), ran: ?rounds.At) !transition.Next(Self) {
             if (ran != null) return .{ .done = {} };
-            for (0..text.len) |index| _ = try content_domain.insertRow(r, &.ofBytes(text[index..][0..1], false));
+            for (0..text.len) |index| {
+                var value: content_domain.Import = .ofBytes(text[index..][0..1], false);
+                _ = try content_domain.importSequential(r, &value, text[index..][0..1]);
+            }
             return .{ .round = .write };
         }
 
@@ -1074,11 +1077,6 @@ fn sh107_buffered_payload_boundaries_and_streamed_payloads_preserve(case: *store
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const insert = rsql.Write(.{
-        .sql = "INSERT INTO content(content_id,digest,byte_length,payload,private) VALUES(?1,?2,?3,zeroblob(?3),?4)",
-        .Args = struct { id: u64, digest: [32]u8, length: u64, private: bool },
-        .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-    });
     const chunk = store_schema.content_chunk_bytes;
     const source = try std.testing.allocator.alloc(u8, 9 * chunk + 17);
     defer std.testing.allocator.free(source);
@@ -1093,12 +1091,10 @@ fn sh107_buffered_payload_boundaries_and_streamed_payloads_preserve(case: *store
         pub fn step(b: *@This(), r: anytype, _: u32) !TestingAsk {
             const length = b.bytes.len;
             for (&b.ids, 0..) |*id, method| {
-                id.* = try r.identity(.content_id);
-                r.write(insert, .{ .id = id.*, .digest = protocol.contentDigest("adapter parity fixture"), .length = length, .private = method == 1 });
+                id.* = try content_domain.insertRow(r, &.{ .digest = protocol.contentDigest("adapter parity fixture"), .length = length, .private = method == 1 });
                 if (method == 0) {
                     r.writeContent(id.*, b.bytes);
                 } else {
-                    r.recordContentRow(id.*);
                     const sink = try r.contentSink(id.*, length);
                     defer sink.close();
                     var at: usize = 0;
@@ -1155,6 +1151,7 @@ fn sh107_a_content_sink_opens_only_on_a(case: *store_testing.Case) !void {
         pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
             if (ran != 0) {
                 const again = try r.contentSink(b.last, 4);
+                try again.write("last", 0);
                 again.close();
                 try std.testing.expectError(error.ContentWriteFailed, r.contentSink(b.never, 4));
                 return .done;
@@ -1163,14 +1160,10 @@ fn sh107_a_content_sink_opens_only_on_a(case: *store_testing.Case) !void {
             const before = try store_core.takeIdentity(b.storage, .content_id);
             const digests = [3][32]u8{ protocol.contentDigest("sink0"), protocol.contentDigest("sink1"), protocol.contentDigest("sink2") };
             r.write(TestingRound.insert_content, .{ .content_id = before, .digest = digests[0], .length = 4 });
-            const first = try r.identity(.content_id);
-            r.write(TestingRound.insert_content, .{ .content_id = first, .digest = digests[1], .length = 4 });
-            r.recordContentRow(first);
+            const first = try content_domain.insertRow(r, &.{ .digest = digests[1], .length = 4, .private = false });
             const between = try store_core.takeIdentity(b.storage, .content_id);
             b.never = try r.identity(.content_id);
-            b.last = try r.identity(.content_id);
-            r.write(TestingRound.insert_content, .{ .content_id = b.last, .digest = digests[2], .length = 4 });
-            r.recordContentRow(b.last);
+            b.last = try content_domain.insertRow(r, &.{ .digest = digests[2], .length = 4, .private = false });
             try std.testing.expectEqual(first + 3, b.last);
             try std.testing.expectError(error.ContentNotInserted, r.contentSink(0, 4));
             try std.testing.expectError(error.ContentNotInserted, r.contentSink(b.existing, 4));
@@ -1276,7 +1269,7 @@ fn sh189_a_byte_read_of_deleted_content_answers_not_found(case: *store_testing.C
     defer reader.close();
     const id = try store_testing.queryU64(&storage, "SELECT content_id FROM content WHERE byte_length=?1", .{length});
     if (storage.engine == .mysql) {
-        try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1 AND chunk_index=0", .{id});
+        try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{id});
     } else {
         try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id});
     }

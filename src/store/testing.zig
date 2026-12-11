@@ -774,7 +774,11 @@ pub fn zeroContent(storage: *Store, comptime ids: [:0]const u8) !void {
     _ = fixtureText("UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id IN (" ++ ids ++ ")");
     const sql = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id IN (" ++ ids ++ ")";
     if (comptime rsql.fixtureTextError(sql)) |message| @compileError(message ++ ": " ++ sql);
-    if (storage.engine == .mysql) return mysql_testing.exec(storage, "UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id IN (" ++ ids ++ ")", .{});
+    _ = fixtureText("UPDATE content SET head=zeroblob(length(head)) WHERE content_id IN (" ++ ids ++ ")");
+    if (storage.engine == .mysql) {
+        try mysql_testing.exec(storage, "UPDATE content SET head=zeroblob(length(head)) WHERE content_id IN (" ++ ids ++ ")", .{});
+        return mysql_testing.exec(storage, "UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id IN (" ++ ids ++ ")", .{});
+    }
     return sqliteExec(storage.sqliteDatabase(), sql, .{});
 }
 
