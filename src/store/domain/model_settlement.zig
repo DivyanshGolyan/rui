@@ -602,8 +602,7 @@ pub const RecoverExhausted = struct {
     }
 };
 
-/// MySQL: JSON_OBJECT writes a space after each comma and colon.
-const max_offered_detail_bytes = tool_name.max_offered_names_json_bytes + std.enums.values(tool_record.Owner).len * 24 + tool_name.max_offered_tools;
+const max_offered_detail_bytes = tool_record.namesDetailBytes(tool_name.max_offered_list_name_bytes, tool_name.max_offered_tools);
 
 const OfferedNames = struct {
     rui: []const u8 = "",

@@ -2713,7 +2713,7 @@ const admission_scratch_bytes = 28448;
 const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
-const accepted_settlement_growth = 20240;
+const accepted_settlement_growth = 20184;
 
 comptime {
     if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != admission_scratch_bytes)
