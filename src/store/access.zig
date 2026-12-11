@@ -23,6 +23,11 @@ pub const Positions = struct {
     taken: u64 = 0,
     claim: session_state.Claim = .unread,
     encoded: session_state.detail.Bytes = undefined,
+    context: ?Context = null,
+
+    /// Usage and compaction-base facts for session_state.context; the text is owned by the caller
+    /// until the Access commits.
+    pub const Context = struct { text: []const u8, base_position: u64 };
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
@@ -42,7 +47,7 @@ pub const Positions = struct {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
         if (write == .unknown) return error.CorruptStore;
-        if (self.taken == 0 and write == .keep) return null;
+        if (self.taken == 0 and write == .keep and self.context == null) return null;
         const expected = self.head.next_position.get();
         const next = expected + self.taken;
         const open: session_state.Open = if (write == .set) session_state.openOf(write.set) else .none;
@@ -55,6 +60,9 @@ pub const Positions = struct {
             .action_count = open.action_count,
             .writes_open = write == .set,
             .detail = self.encoded.slice(),
+            .writes_context = self.context != null,
+            .context = if (self.context) |context| context.text else "",
+            .context_base_position = if (self.context) |context| context.base_position else 0,
         } };
     }
 
@@ -84,8 +92,9 @@ const advance = rsql.Write(.{
 const record_state = rsql.Write(.{
     .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
-        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool, detail: []const u8 },
+        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,context=CASE WHEN ?8 THEN ?9 ELSE context END," ++
+        "context_base_position=CASE WHEN ?8 THEN ?10 ELSE context_base_position END WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool, detail: []const u8, writes_context: bool, context: []const u8, context_base_position: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 

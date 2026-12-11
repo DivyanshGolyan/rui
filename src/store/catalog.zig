@@ -182,6 +182,8 @@ const store_columns = blk: {
     };
 };
 
+pub const session_context_max_bytes = 2048;
+
 pub const stamp_columns = [_][]const u8{ "created_at", "updated_at" };
 
 pub const tables = blk: {
@@ -414,6 +416,8 @@ const written_tables = blk: {
                 .{ .name = "open_call_id", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "open_action_count", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "detail", .type = .{ .text = .{ .min = 7, .max = session_state.detail.max_bytes } }, .nullable = true, .after_stamps = true },
+                .{ .name = "context", .type = .{ .text = .{ .min = 2, .max = session_context_max_bytes } }, .nullable = true, .after_stamps = true },
+                .{ .name = "context_base_position", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
         },

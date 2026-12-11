@@ -306,7 +306,7 @@ pub const CompactionRead = struct {
     stage: enum { latest, first, bytes, compound_bytes, done } = .latest,
     latest: latest_turn.Result = undefined,
     first: first_runnable.Result = undefined,
-    context: ContextRow = undefined,
+    context: StoredRow = undefined,
     context_found: store_access.Found = .missing,
     bytes_args: context_bytes.Args = undefined,
     bytes: context_bytes.Result = undefined,
@@ -332,7 +332,7 @@ pub const CompactionRead = struct {
         switch (read.stage) {
             .latest => {
                 a.read(latest_turn, .{ .session = read.session }, &read.latest);
-                a.readInto(admission_context, .{ .session = read.session, .boundary = read.boundary, .provider = read.provider, .codec = read.codec, .model = read.model }, &read.context, &read.context_found);
+                a.readInto(admission_context, .{ .session = read.session }, &read.context, &read.context_found);
             },
             .first => a.read(first_runnable, .{ .session = read.session }, &read.first),
             .bytes => a.read(context_bytes, read.bytes_args, &read.bytes),
@@ -383,8 +383,10 @@ pub const CompactionRead = struct {
             .producer = replay_wire.bindingOf(replay_wire.wireOf(latest.provider, latest.codec), latest.model.slice()),
         }, next_first, replay_wire.bindingOf(read.wire, read.model));
         if (turn_policy.forcedPurpose(read.facts.previous, read.facts.trigger, read.facts.compacts) != null) return .done;
-        const context = if (read.context_found.get()) &read.context else return error.CorruptStore;
-        read.bytes_args = try takeContext(&read.facts, context, replay_wire.bindingOf(read.wire, read.model), read.session) orelse return .done;
+        if (!read.context_found.get()) return error.CorruptStore;
+        const request = replay_wire.bindingOf(read.wire, read.model);
+        const stored = try StoredContext.decode(if (read.context.context) |*text| text.slice() else null);
+        read.bytes_args = try takeContext(&read.facts, &stored.row(read.context.changed, request), request, read.session) orelse return .done;
         return .bytes;
     }
 };
@@ -618,11 +620,210 @@ const ContextRow = struct {
     usage_base_host: bool,
 };
 
+/// The usage and compaction-base facts a settle stores on session_state.context, so admission
+/// reads them by key instead of searching model_call for the newest usage and base.
+pub const StoredContext = struct {
+    usage: ?Usage = null,
+    base: ?Base = null,
+
+    pub const max_bytes = store_schema.session_context_max_bytes;
+    pub const Text = Bounded(max_bytes);
+    const Model = Bounded(model_capability.max_model_bytes);
+
+    pub const Binding = struct {
+        provider: connection.Name,
+        codec: provider_name.Codec,
+        model: Model,
+
+        fn of(self: *const Binding) replay_binding.Binding {
+            return replay_wire.bindingOf(replay_wire.wireOf(self.provider, self.codec), self.model.slice());
+        }
+    };
+
+    pub const Base = struct { position: u64, floor: u64, binding: Binding, host: bool };
+
+    pub const Usage = struct {
+        counts: ?output_format.Usage,
+        position: u64,
+        result: u64,
+        floor: u64,
+        binding: Binding,
+        base: ?Base,
+    };
+
+    const Stored = struct {
+        usage: ?struct {
+            uncached: ?u64 = null,
+            cache_read: ?u64 = null,
+            cache_write: ?u64 = null,
+            output: ?u64 = null,
+            position: u64,
+            result: u64,
+            floor: u64,
+            provider: []const u8,
+            codec: []const u8,
+            model: []const u8,
+            base: ?StoredBase = null,
+        } = null,
+        base: ?StoredBase = null,
+    };
+
+    const StoredBase = struct { position: u64, floor: u64, provider: []const u8, codec: []const u8, model: []const u8, host: u1 };
+
+    pub fn encode(self: *const StoredContext) Text {
+        var out: Text = .{};
+        var writer: std.Io.Writer = .fixed(&out.bytes);
+        self.write(&writer) catch unreachable;
+        out.len = writer.end;
+        return out;
+    }
+
+    fn write(self: *const StoredContext, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll("{");
+        if (self.usage) |usage| {
+            try w.writeAll("\"usage\":{");
+            if (usage.counts) |counts| try w.print("\"uncached\":{d},\"cache_read\":{d},\"cache_write\":{d},\"output\":{d},", .{ counts.uncached, counts.cache_read, counts.cache_write, counts.output });
+            try w.print("\"position\":{d},\"result\":{d},\"floor\":{d},", .{ usage.position, usage.result, usage.floor });
+            try writeBinding(w, &usage.binding);
+            if (usage.base) |*base| {
+                try w.writeAll(",\"base\":");
+                try writeBase(w, base);
+            }
+            try w.writeAll("}");
+        }
+        if (self.base) |*base| {
+            if (self.usage != null) try w.writeAll(",");
+            try w.writeAll("\"base\":");
+            try writeBase(w, base);
+        }
+        try w.writeAll("}");
+    }
+
+    fn writeBase(w: *std.Io.Writer, base: *const Base) std.Io.Writer.Error!void {
+        try w.print("{{\"position\":{d},\"floor\":{d},\"host\":{d},", .{ base.position, base.floor, @intFromBool(base.host) });
+        try writeBinding(w, &base.binding);
+        try w.writeAll("}");
+    }
+
+    fn writeBinding(w: *std.Io.Writer, binding: *const Binding) std.Io.Writer.Error!void {
+        try w.print("\"provider\":\"{s}\",\"codec\":\"{s}\",\"model\":", .{ binding.provider.slice(), @tagName(binding.codec) });
+        try std.json.Stringify.encodeJsonString(binding.model.slice(), .{}, w);
+    }
+
+    pub fn decode(text: ?[]const u8) error{CorruptStore}!StoredContext {
+        const value = text orelse return .{};
+        if (value.len == 0) return .{};
+        var scratch: [4 * max_bytes]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+        const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), value, .{}) catch return error.CorruptStore;
+        var context: StoredContext = .{};
+        if (stored.base) |*base| context.base = try baseOf(base);
+        if (stored.usage) |*usage| context.usage = .{
+            .counts = if (usage.uncached) |uncached| .{
+                .uncached = uncached,
+                .cache_read = usage.cache_read orelse return error.CorruptStore,
+                .cache_write = usage.cache_write orelse return error.CorruptStore,
+                .output = usage.output orelse return error.CorruptStore,
+            } else null,
+            .position = usage.position,
+            .result = usage.result,
+            .floor = usage.floor,
+            .binding = try bindingOf(usage.provider, usage.codec, usage.model),
+            .base = if (usage.base) |*base| try baseOf(base) else null,
+        };
+        return context;
+    }
+
+    fn baseOf(base: *const StoredBase) error{CorruptStore}!Base {
+        return .{ .position = base.position, .floor = base.floor, .binding = try bindingOf(base.provider, base.codec, base.model), .host = base.host == 1 };
+    }
+
+    fn bindingOf(provider: []const u8, codec: []const u8, model: []const u8) error{CorruptStore}!Binding {
+        return .{
+            .provider = connection.Name.parse(provider) orelse return error.CorruptStore,
+            .codec = std.meta.stringToEnum(provider_name.Codec, codec) orelse return error.CorruptStore,
+            .model = Model.from(model) catch return error.CorruptStore,
+        };
+    }
+
+    /// The row the usage and base searches would return for a request: usage from another binding
+    /// counts as unmeasured, as main does when no usage of the request's binding exists.
+    pub fn row(self: *const StoredContext, changed: bool, request: replay_binding.Binding) ContextRow {
+        var out: ContextRow = .{
+            .model = null,
+            .changed = changed,
+            .base_position = null,
+            .base_floor = null,
+            .base_provider = null,
+            .base_codec = null,
+            .base_model = null,
+            .base_host = false,
+            .uncached = null,
+            .cache_read = null,
+            .cache_write = null,
+            .output = null,
+            .usage_position = null,
+            .result_admission = null,
+            .usage_floor = null,
+            .usage_base_position = null,
+            .usage_base_floor = null,
+            .usage_base_provider = null,
+            .usage_base_codec = null,
+            .usage_base_model = null,
+            .usage_base_host = false,
+        };
+        if (self.base) |*base| {
+            out.base_position = .of(base.position);
+            out.base_floor = positive(base.floor);
+            out.base_provider = base.binding.provider;
+            out.base_codec = base.binding.codec;
+            out.base_model = base.binding.model;
+            out.base_host = base.host;
+        }
+        const usage = if (self.usage) |*usage| usage else return out;
+        if (!usage.binding.of().eql(request)) return out;
+        if (usage.counts) |counts| {
+            out.uncached = counts.uncached;
+            out.cache_read = counts.cache_read;
+            out.cache_write = counts.cache_write;
+            out.output = counts.output;
+        }
+        out.usage_position = .of(usage.position);
+        out.result_admission = .of(usage.result);
+        out.usage_floor = positive(usage.floor);
+        if (usage.base) |*base| {
+            out.usage_base_position = .of(base.position);
+            out.usage_base_floor = positive(base.floor);
+            out.usage_base_provider = base.binding.provider;
+            out.usage_base_codec = base.binding.codec;
+            out.usage_base_model = base.binding.model;
+            out.usage_base_host = base.host;
+        }
+        return out;
+    }
+
+    fn positive(value: u64) ?rsql.Positive {
+        return if (value == 0) null else .of(value);
+    }
+};
+
+const StoredRow = struct { context: ?StoredContext.Text, changed: bool };
+
 const admission_context = rsql.Read(.{
-    .sql = "WITH " ++ contextCtesSql("SELECT ?1 AS session_ref,?2 AS boundary,?3 AS provider,?4 AS model,?5 AS codec WHERE EXISTS(SELECT 1 FROM turn latest @index(turn_session_latest) WHERE latest.session_ref=?1)") ++ " SELECT ?4 AS model," ++ context_columns_sql ++ " FROM measured",
+    .sql = "SELECT state.context," ++ changedSinceStoredBaseSql("state.session_ref", "state.context_base_position") ++ " AS changed FROM session_state state " ++
+        "WHERE state.session_ref=?1 AND EXISTS(SELECT 1 FROM turn latest @index(turn_session_latest) WHERE latest.session_ref=?1)",
+    .Args = struct { session: []const u8 },
+    .Row = StoredRow,
+    .cardinality = .optional,
+});
+
+/// The usage and base searches the stored context replaces, kept so tests can check that a
+/// settle stored what they would find.
+const context_oracle = rsql.Read(.{
+    .sql = "WITH " ++ contextCtesSql("SELECT ?1 AS session_ref,?2 AS boundary,?3 AS provider,?4 AS model,?5 AS codec") ++ " SELECT ?4 AS model," ++ context_columns_sql ++ " FROM measured",
     .Args = struct { session: []const u8, boundary: u64, provider: connection.Name, model: []const u8, codec: provider_name.Codec },
     .Row = ContextRow,
-    .cardinality = .optional,
+    .cardinality = .one,
 });
 
 const SelectedRow = struct {
@@ -652,33 +853,24 @@ const SelectedRow = struct {
     latest_host: bool,
     instructions: u64,
     agents_md: u64,
+    context: ?StoredContext.Text,
     changed: bool,
-    base_position: ?rsql.Positive,
-    base_floor: ?rsql.Positive,
-    base_provider: ?connection.Name,
-    base_codec: ?provider_name.Codec,
-    base_model: ?Bounded(model_capability.max_model_bytes),
-    base_host: bool,
-    uncached: ?u64,
-    cache_read: ?u64,
-    cache_write: ?u64,
-    output: ?u64,
-    usage_position: ?rsql.Positive,
-    result_admission: ?rsql.Positive,
-    usage_floor: ?rsql.Positive,
-    usage_base_position: ?rsql.Positive,
-    usage_base_floor: ?rsql.Positive,
-    usage_base_provider: ?connection.Name,
-    usage_base_codec: ?provider_name.Codec,
-    usage_base_model: ?Bounded(model_capability.max_model_bytes),
-    usage_base_host: bool,
 };
 
 fn selectedContextSql(comptime with: []const u8, comptime from: []const u8) []const u8 {
-    return "WITH " ++ with ++
-        contextCtesSql("SELECT s.session_ref,s.next_position AS boundary,s.provider,s.model,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec FROM session s " ++ from) ++
-        " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++ context_columns_sql ++
-        " FROM context_session context CROSS JOIN measured JOIN session s ON s.session_ref=context.session_ref" ++ factsJoinsSql("context.session_ref");
+    return "WITH " ++ with ++ "context_session AS (SELECT s.session_ref FROM session s " ++ from ++ ")" ++
+        " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++
+        "state.context," ++ changedSinceStoredBaseSql("context.session_ref", "state.context_base_position") ++ " AS changed" ++
+        " FROM context_session context JOIN session s ON s.session_ref=context.session_ref JOIN session_state state ON state.session_ref=context.session_ref" ++ factsJoinsSql("context.session_ref");
+}
+
+fn changedSinceStoredBaseSql(comptime session: []const u8, comptime base: []const u8) []const u8 {
+    return "(" ++ base ++ "=0 OR EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
+        "AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ base ++ ") " ++
+        "OR EXISTS(SELECT 1 FROM model_output_item item @index(model_output_history) " ++
+        "CROSS JOIN model_call suffix ON suffix.operation_id=item.operation_id " ++
+        "WHERE item.session_ref=" ++ session ++ " AND suffix.session_ref=" ++ session ++ " AND suffix.purpose=0 " ++
+        "AND item.session_position>" ++ base ++ "))";
 }
 
 fn SelectedContext(comptime candidate_sql: []const u8) type {
@@ -1539,7 +1731,9 @@ pub const AdmitModel = struct {
         }
         var purpose = turn_policy.nextPurpose(compaction);
         var weighed: ?PressureGuard = null;
-        if (try takeContext(&compaction, facts, replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice()), session_ref)) |coverage| {
+        const request = replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice());
+        const stored = try StoredContext.decode(if (facts.context) |*text| text.slice() else null);
+        if (try takeContext(&compaction, &stored.row(facts.changed, request), request, session_ref)) |coverage| {
             purpose = turn_policy.nextPurpose(compaction);
             const prepared = t.input.preparation;
             switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), t.input.pressure, .{
@@ -1923,6 +2117,98 @@ pub const ScopedIdleCheck = if (@import("builtin").is_test) struct {
         return check.disagrees.row == null;
     }
 } else struct {};
+
+const session_binding = rsql.Read(.{
+    .sql = "SELECT s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model FROM session s WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { provider: connection.Name, codec: provider_name.Codec, model: Bounded(model_capability.max_model_bytes) },
+    .cardinality = .one,
+});
+
+/// Fails unless the Session's stored context gives the row the usage and base searches find for
+/// its current binding. Usage of another binding stays unmeasured even where the searches find an
+/// older usage of this one.
+pub fn expectStoredContextForTesting(access: anytype, session: []const u8) !void {
+    var binding: session_binding.Result = undefined;
+    access.read(session_binding, .{ .session = session }, &binding);
+    try store_access.runAs(access, error.CorruptStore);
+    var oracle: context_oracle.Result = undefined;
+    var stored: StoredRow = undefined;
+    var found: store_access.Found = .missing;
+    access.read(context_oracle, .{ .session = session, .boundary = std.math.maxInt(i64), .provider = binding.provider, .model = binding.model.slice(), .codec = binding.codec }, &oracle);
+    access.readInto(admission_context, .{ .session = session }, &stored, &found);
+    try store_access.runAs(access, error.CorruptStore);
+    const request = replay_wire.bindingOf(replay_wire.wireOf(binding.provider, binding.codec), binding.model.slice());
+    const context = try StoredContext.decode(if (found.get()) if (stored.context) |*text| text.slice() else null else null);
+    const row = context.row(if (found.get()) stored.changed else oracle.changed, request);
+    try std.testing.expectEqual(oracle.changed, row.changed);
+    try expectSameBase(&oracle, &row, "base");
+    const measured = if (context.usage) |*usage| usage.binding.of().eql(request) else true;
+    if (!measured) return std.testing.expectEqual(@as(?rsql.Positive, null), row.usage_position);
+    try std.testing.expectEqual(oracle.uncached, row.uncached);
+    try std.testing.expectEqual(oracle.cache_read, row.cache_read);
+    try std.testing.expectEqual(oracle.cache_write, row.cache_write);
+    try std.testing.expectEqual(oracle.output, row.output);
+    try std.testing.expectEqual(oracle.usage_position, row.usage_position);
+    try std.testing.expectEqual(oracle.result_admission, row.result_admission);
+    try std.testing.expectEqual(oracle.usage_floor, row.usage_floor);
+    try expectSameBase(&oracle, &row, "usage_base");
+}
+
+fn expectSameBase(want: *const ContextRow, got: *const ContextRow, comptime prefix: []const u8) !void {
+    try std.testing.expectEqual(@field(want, prefix ++ "_position"), @field(got, prefix ++ "_position"));
+    try std.testing.expectEqual(@field(want, prefix ++ "_floor"), @field(got, prefix ++ "_floor"));
+    try std.testing.expectEqual(@field(want, prefix ++ "_codec"), @field(got, prefix ++ "_codec"));
+    try std.testing.expectEqual(@field(want, prefix ++ "_host"), @field(got, prefix ++ "_host"));
+    const want_provider = if (@field(want, prefix ++ "_provider")) |*name| name.slice() else "";
+    const got_provider = if (@field(got, prefix ++ "_provider")) |*name| name.slice() else "";
+    try std.testing.expectEqualStrings(want_provider, got_provider);
+    const want_model = if (@field(want, prefix ++ "_model")) |*model| model.slice() else "";
+    const got_model = if (@field(got, prefix ++ "_model")) |*model| model.slice() else "";
+    try std.testing.expectEqualStrings(want_model, got_model);
+}
+
+test "a stored context measures a request only with usage of its own binding" {
+    const a: StoredContext.Binding = .{ .provider = connection.Name.parse("codex").?, .codec = .@"openai-responses/2", .model = try .from("model-a") };
+    const b: StoredContext.Binding = .{ .provider = connection.Name.parse("codex").?, .codec = .@"openai-responses/2", .model = try .from("model-b") };
+    const a_dialect: StoredContext.Binding = .{ .provider = connection.Name.parse("codex").?, .codec = .@"openai-responses/1", .model = try .from("model-a") };
+    const base: StoredContext.Base = .{ .position = 4, .floor = 2, .binding = b, .host = true };
+    const counts: output_format.Usage = .{ .uncached = 10, .cache_read = 20, .cache_write = 30, .output = 40 };
+    const cases = [_]struct { usage: ?StoredContext.Binding, request: StoredContext.Binding, measured: bool }{
+        .{ .usage = null, .request = a, .measured = false },
+        .{ .usage = a, .request = a, .measured = true },
+        .{ .usage = a_dialect, .request = a, .measured = true },
+        .{ .usage = b, .request = a, .measured = false },
+        .{ .usage = a, .request = b, .measured = false },
+    };
+    for (cases) |case| {
+        const stored: StoredContext = .{
+            .usage = if (case.usage) |binding| .{ .counts = counts, .position = 9, .result = 7, .floor = 0, .binding = binding, .base = base } else null,
+            .base = base,
+        };
+        const decoded = try StoredContext.decode(stored.encode().slice());
+        const row = decoded.row(true, case.request.of());
+        try std.testing.expectEqual(@as(?rsql.Positive, .of(4)), row.base_position);
+        try std.testing.expectEqual(@as(?rsql.Positive, .of(2)), row.base_floor);
+        try std.testing.expect(row.base_host);
+        try std.testing.expectEqual(if (case.measured) @as(?u64, 10) else null, row.uncached);
+        try std.testing.expectEqual(if (case.measured) @as(?rsql.Positive, .of(9)) else null, row.usage_position);
+        try std.testing.expectEqual(if (case.measured) @as(?rsql.Positive, .of(4)) else null, row.usage_base_position);
+        try std.testing.expectEqual(@as(?rsql.Positive, null), row.usage_floor);
+    }
+}
+
+test "a stored context decodes what it encodes and treats no text as no usage and no base" {
+    const empty = try StoredContext.decode(null);
+    try std.testing.expect(empty.usage == null and empty.base == null);
+    try std.testing.expect((try StoredContext.decode("")).usage == null);
+    try std.testing.expectError(error.CorruptStore, StoredContext.decode("{\"usage\":{\"position\":1}}"));
+    const binding: StoredContext.Binding = .{ .provider = connection.Name.parse("codex").?, .codec = .@"anthropic-messages/1", .model = try .from("m\"odel") };
+    const stored: StoredContext = .{ .usage = .{ .counts = null, .position = 3, .result = 2, .floor = 1, .binding = binding, .base = null } };
+    const decoded = try StoredContext.decode(stored.encode().slice());
+    try std.testing.expectEqualStrings("m\"odel", decoded.usage.?.binding.model.slice());
+    try std.testing.expect(decoded.usage.?.counts == null and decoded.base == null);
+}
 
 test "queued-input rules render the text the admission statements were built from" {
     try std.testing.expectEqualStrings("m.turn_id IS NULL AND NOT (EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=m.session_ref))", comptime rules.render(queuedInput("m")));

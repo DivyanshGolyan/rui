@@ -604,7 +604,7 @@ test "a failed context read answers its reader's name and fences only Turn reads
         }
         try settleCallsForTestingWithFaults(&storage, &tmp, first, "context-fold-output", &.{}, .{}, "{\"input_tokens\":10,\"output_tokens\":0}");
         var fault: TestingStatementFault = .{ .sql = if (report) switch (case.read) {
-            .context => namedStatementForTesting(model_admission_domain.compaction_failures, null, "since AS (SELECT"),
+            .context => namedStatementForTesting(model_admission_domain.compaction_failures, null, "SELECT state.context,"),
             .bytes => model_admission_domain.context_bytes_sql,
             .compound_bytes => model_admission_domain.context_compound_bytes_sql,
         } else switch (case.read) {
