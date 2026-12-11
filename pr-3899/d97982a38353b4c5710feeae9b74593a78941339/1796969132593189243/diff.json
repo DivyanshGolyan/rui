@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "tool-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d97982a38353b4c5710feeae9b74593a78941339",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "d6ff4d67b78bfc0bb7440ce9fb8cdb8b455d2fc9ffa6d1ac0e85f32a8ae29d73"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d97982a38353b4c5710feeae9b74593a78941339",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "d6fc331b4029633497ac592b81b1831a57fa118c97e70c27d6245d426618994c"
+      }
+    },
+    {
+      "name": "chat-info-tools",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info-tools",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info-tools@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d97982a38353b4c5710feeae9b74593a78941339",
+        "note": "Allowed tools is a checklist: each enabled tool's \u2713 sits in the same mark column as Effort's, in quiet ink, and the cursor row is tinted, not the ticked ones",
+        "cells_sha256": "fab21055190af9e0d5a85e4f5b126c9f71e71b80df40f9be9de738daf33d5b25"
+      }
+    },
+    {
+      "name": "chat-info-tools",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info-tools",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info-tools@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "d97982a38353b4c5710feeae9b74593a78941339",
+        "note": "Allowed tools is a checklist: each enabled tool's \u2713 sits in the same mark column as Effort's, in quiet ink, and the cursor row is tinted, not the ticked ones",
+        "cells_sha256": "4d3f083c3bbc9c2f6293aa607974cec1a759463104a214f37cae90932fd86306"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
