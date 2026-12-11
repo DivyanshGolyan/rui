@@ -151,7 +151,8 @@ def model_discovery(world, engine):
 class ChoiceHandler(fixture.SuccessHandler):
     def do_GET(self):
         assert self.path in ("/alpha/v1/models", "/beta/v1/models"), self.path
-        body = json.dumps({"data": [{"id": "gpt-6-luna"}]}).encode()
+        ids = self.server.listed_models(self.path)
+        body = json.dumps({"data": [{"id": model} for model in ids]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -164,6 +165,92 @@ class ChoiceEndpoint(fixture.SuccessEndpoint):
     def __init__(self, *args):
         super().__init__(*args)
         self.RequestHandlerClass = ChoiceHandler
+
+    def listed_models(self, path):
+        return ("gpt-6-luna",)
+
+
+def start_choice_host(store, endpoint, *options, call_ceiling):
+    base = endpoint.removesuffix("/responses")
+    connections = [{"name": name, "label": name.title(), "base_url": f"{base}/{name}/v1",
+                    "credential": {"kind": "none"}, "headers": [], "refusals": [],
+                    "formats": [{"family": "responses", "dialect": "openai-responses/2", "web_search": False}],
+                    "assign": [], "models": {"list": "openai"}} for name in ("alpha", "beta")]
+    args = fixture.host_arguments(store, endpoint, "--set", "connections=" + json.dumps(connections),
+                                  "--set", "models.catalogUrl=http://127.0.0.1:1/catalog",
+                                  *options, call_ceiling=call_ceiling)
+    return start_ready_process(args, required_fields=READY_TRANSPORT)
+
+
+class HeldChoiceEndpoint(ChoiceEndpoint):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.requested = {name: threading.Event() for name in ("alpha", "beta")}
+        self.release = threading.Event()
+
+    def listed_models(self, path):
+        name = path.split("/")[1]
+        self.requested[name].set()
+        assert self.release.wait(timeout=20), path
+        return ("gpt-6-luna",) if name == "alpha" else ()
+
+
+def model_choice_refresh():
+    ready = {}
+
+    def start_host(store, endpoint, *, call_ceiling):
+        host, fields = start_choice_host(store, endpoint, call_ceiling=call_ceiling)
+        ready.update(fields)
+        return host
+
+    class Replies(dict):
+        def __missing__(self, text):
+            if text.startswith(PEER_PREFIX):
+                return answer("selected-child-ending")
+            model = models[text]
+            self[text] = answer(text)
+            args = {"task": "selected child", "attached": False, "spec": {"model": model}}
+            return fixture.sse_tool_calls(text, [("start_agent", text, json.dumps(args))])
+
+    models = {"unknown": "gpt-6-luna", "pending": "gpt-6-luna", "confirmed": "gpt-6-luna",
+              "unavailable": "unlisted-model"}
+    replies = Replies({"selected child": answer("selected-child")})
+    with overview_fixture.world("choice-refresh", replies, host_factory=start_host,
+                                endpoint_factory=HeldChoiceEndpoint, call_ceiling=2) as w:
+        parent = w.session("--tools", "start_agent")
+
+        def select(case):
+            w.run("session", "send", "--store", w.store, "--session", parent, input=case)
+            finished(w, parent)
+            outputs = {item["call_id"]: item["output"] for request in requests_for(w, parent)
+                       for item in request["input"] if item.get("type") == "function_call_output"}
+            return outputs[case]
+
+        try:
+            for case in ("unknown", "pending"):
+                result = select(case)
+                assert "Model availability is refreshing" in result and "Nothing was started" in result, result
+            for name, requested in w.endpoint.requested.items():
+                assert requested.wait(timeout=5), name
+        finally:
+            w.endpoint.release.set()
+
+        def live_lists():
+            listing = h2_fixture.closed_host_request(ready["socket"], w.store, "model_list")
+            live = {row["connection"] for row in listing["connections"] if row["source"] == "live"}
+            return {"alpha", "beta"} <= live
+
+        wait_for(live_lists, "both model lists are live", ready=bool)
+        result = select("unavailable")
+        assert "No connection has confirmed this model" in result and "Nothing was started" in result, result
+        assert references(w) == {parent}
+        result = select("confirmed")
+        child, = references(w) - {parent}
+        assert child in result and "Started " in result, result
+        saved = w.inspect(child)["session"]
+        assert saved["connection"] == "alpha" and saved["model"] == models["confirmed"], saved
+        first_request(w, child, ["start_agent"])
+    print("tool profiles (sqlite): child route selection refreshes unknown listings before starting a confirmed route", flush=True)
 
 
 class InheritedChoiceReplies(dict):
@@ -202,15 +289,9 @@ def inherited_choice_does_not_seed():
     ready = {}
 
     def start_host(store, endpoint, *, call_ceiling):
-        base = endpoint.removesuffix("/responses")
-        connections = [{"name": name, "label": name.title(), "base_url": f"{base}/{name}/v1",
-                        "credential": {"kind": "none"}, "headers": [], "refusals": [],
-                        "formats": [{"family": "responses", "dialect": "openai-responses/2", "web_search": False}],
-                        "assign": [], "models": {"list": "openai"}} for name in ("alpha", "beta")]
-        args = fixture.host_arguments(store, endpoint, "--set", "connections=" + json.dumps(connections),
-                                      "--set", 'presets.inherited={"model":"gpt-6-luna","connection":"codex"}',
-                                      "--set", "models.catalogUrl=http://127.0.0.1:1/catalog", call_ceiling=call_ceiling)
-        host, fields = start_ready_process(args, required_fields=READY_TRANSPORT)
+        host, fields = start_choice_host(store, endpoint,
+                                         "--set", 'presets.inherited={"model":"gpt-6-luna","connection":"codex"}',
+                                         call_ceiling=call_ceiling)
         ready.update(fields)
         return host
 
@@ -521,6 +602,7 @@ def refused_child_routes():
 
 
 def main():
+    model_choice_refresh()
     inherited_choice_does_not_seed()
     refused_child_routes()
     with profile_worlds() as worlds:
