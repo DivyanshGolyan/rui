@@ -41,6 +41,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 TOLERANCE = 0.10
 GATED = ("loop_ms_per_call", "server_cpu_ms_per_call")
+STATEMENT_SLACK = 0.5
 CALLS_PER_TURN = 4
 TOOL_SLEEP_S = 2
 REPLY_TEXT_BYTES = 430
@@ -160,7 +161,7 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
         b, h = (statistics.median(row[key] for row in side) for side in rows)
         change = (h - b) / b if b else 0.0
         flag = ""
-        if key in GATED and change > tolerance:
+        if (key in GATED and change > tolerance) or (key == "statements_per_call" and h > b + STATEMENT_SLACK):
             regressed.append(key)
             flag = "  regressed"
         lines.append(f"{key:<26}{b:>10g}{h:>10g}{change:>+8.1%}{flag}")
@@ -435,7 +436,8 @@ def main(argv=None):
     comparison = compare([json.loads(p.read_text()) for p in opts.base], [json.loads(p.read_text()) for p in opts.head])
     print("\n".join(comparison.lines))
     if comparison.regressed:
-        print(f"Loop cost regressed more than {TOLERANCE:.0%}: {', '.join(comparison.regressed)}")
+        print(f"Loop cost regressed (CPU more than {TOLERANCE:.0%}, or more statements per call): "
+              f"{', '.join(comparison.regressed)}")
         return 1
     return 0
 
