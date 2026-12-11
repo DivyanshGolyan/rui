@@ -379,12 +379,12 @@ pub const creation_hint = rsql.Read(.{
 
 const parent_settings = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT workspace,provider,coalesce(" ++ tool_set.namesSql("session.tool_set_id") ++ ",'') AS tools,coalesce(" ++ tool_set.namesSql("coalesce(session.loaded_tool_set_id,session.tool_set_id)") ++ ",'') AS loaded_tools,permission_mode,session.app_lane," ++
+    .sql = "SELECT workspace,provider,permission_mode,session.app_lane," ++
         "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++
         history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1 " ++
         "AND session.archive_seq IS NULL",
     .Args = struct { session: []const u8 },
-    .Row = struct { workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, tools: *Bounded(tool_set.max_names_bytes), loaded_tools: *Bounded(tool_set.max_names_bytes), permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool },
+    .Row = struct { workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool },
     .cardinality = .optional,
 });
 
@@ -412,8 +412,14 @@ pub const ParentFailure = struct {
 
 fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads) void {
     reads.inherits_parent = true;
-    reads.inherited = .{ .workspace = &reads.next.workspace, .provider = undefined, .tools = &reads.saved_tools.names, .loaded_tools = &reads.saved_loaded.names, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined };
+    reads.inherited = .{ .workspace = &reads.next.workspace, .provider = undefined, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined };
     a.readInto(parent_settings, .{ .session = reference }, &reads.inherited, &reads.parent_found);
+    reads.parent_names = .{
+        .tools = NameSelection.init(&reads.saved_tools, null),
+        .loaded = NameSelection.init(&reads.saved_loaded, null),
+    };
+    reads.parent_names.tools.queue(a, .{ .parent = reference });
+    reads.parent_names.loaded.queue(a, .{ .parent = reference, .loaded = true });
 }
 
 fn preferences(configuration: *const content_custody.Configuration) configuration_defaults.Preferences {
@@ -496,6 +502,7 @@ pub const ConfigurationReads = struct {
     inherited: parent_settings.Row = undefined,
     parent_lane: Bounded(session_id.bytes) = .{},
     parent_found: store_access.Found = .missing,
+    parent_names: struct { tools: NameSelection, loaded: NameSelection } = undefined,
     compaction_choice: struct { row: compaction_choice.Row = undefined, found: store_access.Found = .missing } = .{},
     compaction_choice_before: ?bool = null,
     compaction_choice_after: ?bool = null,
@@ -800,26 +807,34 @@ pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configurat
 const selected_names = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT tool.name FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "WHERE member.tool_set_id=?1 AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++ " ORDER BY tool.name",
-    .Args = struct { set: u64 },
+        "WHERE member.tool_set_id=coalesce(?1,(SELECT CASE WHEN ?3=1 THEN coalesce(loaded_tool_set_id,tool_set_id) ELSE tool_set_id END FROM session WHERE session_ref=?2 AND archive_seq IS NULL)) " ++
+        "AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++ " ORDER BY tool.name",
+    .Args = struct { set: ?u64 = null, parent: ?[]const u8 = null, loaded: bool = false },
     .Row = struct { name: Bounded(tool_defs.max_name_bytes) },
     .cardinality = .each,
 });
-
-fn containsName(names: *const command_input.ToolsField, wanted: []const u8) bool {
-    var each = names.iterator();
-    while (each.next()) |name| if (std.mem.eql(u8, name, wanted)) return true;
-    return false;
-}
 
 const NameSelection = struct {
     names: *command_input.ToolsField,
     filter: ?*const command_input.ToolsField = null,
     invalid: bool = false,
 
+    fn init(names: *command_input.ToolsField, filter: ?*const command_input.ToolsField) NameSelection {
+        names.* = .{ .state = .value };
+        return .{ .names = names, .filter = filter };
+    }
+
+    fn queue(self: *NameSelection, a: anytype, args: selected_names.Args) void {
+        a.readEach(selected_names, args, tool_name.max_tools + 1, self);
+    }
+
     pub fn visit(self: *NameSelection, row: *const selected_names.Row) bool {
-        if (self.filter) |filter| if (!containsName(filter, row.name.slice())) return true;
-        self.names.append(row.name.slice()) catch {
+        return self.keep(row.name.slice());
+    }
+
+    fn keep(self: *NameSelection, name: []const u8) bool {
+        if (self.filter) |filter| if (!filter.contains(name)) return true;
+        self.names.append(name) catch {
             self.invalid = true;
             return false;
         };
@@ -829,8 +844,8 @@ const NameSelection = struct {
 
 fn loadedToolsRejection(tools: *const command_input.ToolsField, loaded: *const command_input.ToolsField) ?configuration_admission.Rejection {
     var names = loaded.iterator();
-    while (names.next()) |name| if (!containsName(tools, name)) return .loaded_tools_not_in_tools;
-    if (loaded.count < tools.count and !containsName(loaded, "find_tools")) return .loaded_tools_unreachable;
+    while (names.next()) |name| if (!tools.contains(name)) return .loaded_tools_not_in_tools;
+    if (loaded.count < tools.count and !loaded.contains("find_tools")) return .loaded_tools_unreachable;
     return null;
 }
 
@@ -845,11 +860,8 @@ fn loadedTools(a: anytype, request: *const Request, reads: *ConfigurationReads) 
         v.tools = requestedNames(requested);
         return loadedNames(a, request, reads);
     }
-    reads.saved_tools.state = .value;
-    reads.saved_tools.count = 0;
-    reads.saved_tools.names.len = 0;
-    v.names = .{ .names = &reads.saved_tools };
-    a.readEach(selected_names, .{ .set = reads.next.tool_set_id }, tool_name.max_tools + 1, &v.names);
+    v.names = NameSelection.init(&reads.saved_tools, null);
+    v.names.queue(a, .{ .set = reads.next.tool_set_id });
     return .{ .round = .saved_tools };
 }
 
@@ -859,11 +871,8 @@ fn loadedNames(a: anytype, request: *const Request, reads: *ConfigurationReads) 
         v.loaded = reads.configuration.loaded_tools;
         return selectLoaded(a, request, reads);
     }
-    reads.saved_loaded.state = .value;
-    reads.saved_loaded.count = 0;
-    reads.saved_loaded.names.len = 0;
-    v.names = .{ .names = &reads.saved_loaded, .filter = v.tools };
-    a.readEach(selected_names, .{ .set = reads.next.loaded_tool_set_id.? }, tool_name.max_tools + 1, &v.names);
+    v.names = NameSelection.init(&reads.saved_loaded, v.tools);
+    v.names.queue(a, .{ .set = reads.next.loaded_tool_set_id.? });
     return .{ .round = .saved_loaded };
 }
 
@@ -1041,9 +1050,9 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
     const target: configure_shape.Target = .{ .creating = creating, .found = reads.found.get(), .parent = configuration.parent.state != .omitted };
     if (configure_shape.targetSessionRejection(target)) |rejection| return .{ .rejected = rejection };
     reads.lane = .{};
-    if (creating and reads.inherits_parent and reads.parent_found.get() and configuration.tools.state == .omitted) {
-        try inheritedNames(&reads.saved_tools, null);
-        configuration.tools = &reads.saved_tools;
+    if (creating and reads.inherits_parent and reads.parent_found.get()) {
+        if (reads.parent_names.tools.invalid or reads.parent_names.loaded.invalid) return error.CorruptStore;
+        if (configuration.tools.state == .omitted) configuration.tools = &reads.saved_tools;
     }
     if (!namesLaneTool(request.tools.host_tool_set, configuration.tools)) return validateLane(a, request, reads);
     const app_lane: ?[]const u8 = if (next.app_lane) |*ref| ref.slice() else null;
@@ -1105,53 +1114,12 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     return .{ .round = .model };
 }
 
-fn inheritedNames(names: *command_input.ToolsField, filter: ?*const command_input.ToolsField) !void {
-    const length = names.names.len;
-    var source: usize = 0;
-    var dest: usize = 0;
-    var previous: ?[]const u8 = null;
-    names.state = .value;
-    names.count = 0;
-    while (source < length) {
-        const start = source;
-        while (source < length and names.names.bytes[source] != ',') : (source += 1) {}
-        const name = names.names.bytes[start..source];
-        source += @intFromBool(source < length);
-        if (filter) |allowed| if (!containsName(allowed, name)) continue;
-        if (name.len == 0 or names.count == @import("../../tool_name.zig").max_tools) return error.CorruptStore;
-        if (previous) |prior| if (std.mem.order(u8, prior, name) != .lt) return error.CorruptStore;
-        if (dest != 0) {
-            names.names.bytes[dest] = ' ';
-            dest += 1;
-        }
-        std.mem.copyForwards(u8, names.names.bytes[dest..][0..name.len], name);
-        previous = names.names.bytes[dest..][0..name.len];
-        dest += name.len;
-        names.count += 1;
-    }
-    names.names.len = dest;
-}
-
 fn inheritedLoaded(names: *command_input.ToolsField, allowed: *const command_input.ToolsField) !bool {
-    try inheritedNames(names, allowed);
+    const available = names.*;
+    var selection = NameSelection.init(names, allowed);
+    var each = available.iterator();
+    while (each.next()) |name| if (!selection.keep(name)) return error.CorruptStore;
     return loadedToolsRejection(allowed, names) == null;
-}
-
-test "parent loaded tools follow narrowing and retain reachable fallback" {
-    var allowed: command_input.ToolsField = .{};
-    var loaded: command_input.ToolsField = .{};
-    try allowed.names.set("bash,find_tools,start_agent");
-    try inheritedNames(&allowed, null);
-    try loaded.names.set("bash,find_tools");
-    try std.testing.expect(try inheritedLoaded(&loaded, &allowed));
-    try std.testing.expectEqualStrings("bash find_tools", loaded.names.slice());
-    const narrowed = try command_input.ToolsField.of(&.{ "bash", "start_agent" });
-    try loaded.names.set("bash,find_tools");
-    try std.testing.expect(!try inheritedLoaded(&loaded, &narrowed));
-    const only_bash = try command_input.ToolsField.of(&.{"bash"});
-    try loaded.names.set("bash,find_tools");
-    try std.testing.expect(try inheritedLoaded(&loaded, &only_bash));
-    try std.testing.expectEqualStrings("bash", loaded.names.slice());
 }
 
 fn toolResultImages(served: *const provider_route.Served, provider: connection.Name) bool {
@@ -1171,7 +1139,7 @@ fn declaredLaneTools(host: *const tool_defs.HostToolSet, declaration: *const app
 fn parentApps(reads: *ConfigurationReads) void {
     reads.parent_apps = .{};
     if (!reads.inherits_parent) return;
-    tool_set.offeredAppNamesTo(&reads.lane_tools, reads.inherited.tools.slice(), &reads.parent_apps);
+    tool_set.offeredAppNamesTo(&reads.lane_tools, reads.saved_tools.names.slice(), &reads.parent_apps);
 }
 
 fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads) !Validation {
@@ -1197,7 +1165,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     reads.compaction_choice_before = if (reads.compaction_choice.found == .found) reads.compaction_choice.row.default_derived else null;
     reads.defaults = configuration_defaults.resolve(v.model.facts(), .{
         .creating = creating,
-        .parent = if (reads.inherits_parent) .{ .tools = reads.inherited.tools.slice(), .apps = reads.parent_apps.slice(), .permission_mode = try permissionMode(reads.inherited.permission_mode) } else null,
+        .parent = if (reads.inherits_parent) .{ .tools = reads.saved_tools.names.slice(), .apps = reads.parent_apps.slice(), .permission_mode = try permissionMode(reads.inherited.permission_mode) } else null,
         .provider = provider,
         .model = model,
         .tool_result_images = toolResultImages(request.served, provider),
