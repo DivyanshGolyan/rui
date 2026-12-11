@@ -330,7 +330,7 @@ pub const Ready = struct {
     };
 
     pub const Queued = union(enum) {
-        sessions: struct { len: usize, through: u64 },
+        sessions: struct { len: usize, through: u64, covers: ?change_ring.Touched = null },
         everything: u64,
     };
 
@@ -365,8 +365,9 @@ pub const Ready = struct {
 
     pub fn catchUp(ready: *Ready, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead) ?Queued {
         if (ready.scope(changes, touched)) |sessions| {
-            ready.covered = if (touched) |commit| commit.* else null;
-            return ready.queue(reader, sessions, changes.newest, committed);
+            var queued = ready.queue(reader, sessions, changes.newest, committed);
+            queued.sessions.covers = if (touched) |commit| commit.* else null;
+            return queued;
         }
         if (touched != null) {
             ready.distrust();
@@ -494,8 +495,10 @@ pub const Ready = struct {
                     ready.set.apply(allocator, id, found.readiness(served)) catch return ready.distrust();
                 }
                 ready.through = read.through;
+                ready.covered = read.covers;
             },
             .everything => |through| {
+                ready.covered = null;
                 if (reading.filling.failed) return;
                 ready.through = through;
                 ready.rebuilds += 1;
@@ -895,5 +898,31 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
         ready.recorded(case.generation, case.recorded);
         try std.testing.expectEqual(case.after, ready.through);
         try std.testing.expectEqual(@as(?change_ring.Touched, null), ready.covered);
+    }
+}
+
+test "only a settled catch-up covers its commit's changes" {
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
+    const served: provider_route.Served = .{};
+    const Shape = enum { settled, damaged, unsettled };
+    for (std.enums.values(Shape)) |shape| {
+        var ready: Ready = .{ .through = 7 };
+        defer ready.deinit();
+        ready.reading.sessions[0] = "s00001".*;
+        ready.reading.found[0] = .{ .damaged = shape == .damaged };
+        const queued: Ready.Queued = .{ .sessions = .{ .len = if (shape == .damaged) 1 else 0, .through = 7, .covers = touched } };
+        ready.entering();
+        switch (shape) {
+            .settled => try ready.settle(queued, &served),
+            .damaged => try std.testing.expectError(error.CorruptStore, ready.settle(queued, &served)),
+            .unsettled => {},
+        }
+        ready.recorded(8, &touched);
+        try std.testing.expectEqual(@as(?u64, switch (shape) {
+            .settled => 8,
+            .damaged => null,
+            .unsettled => 7,
+        }), ready.through);
     }
 }
