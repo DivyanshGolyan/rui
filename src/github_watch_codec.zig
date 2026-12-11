@@ -1,8 +1,19 @@
 const std = @import("std");
-const pr = @import("github_pr_watch.zig");
 const discussion = @import("github_discussion.zig");
 const Writer = std.Io.Writer;
 const Reader = std.Io.Reader;
+
+pub const Encoder = struct {
+    writer: *Writer,
+
+    pub fn write(self: Encoder, value: anytype) !void {
+        try encode(self.writer, value);
+    }
+
+    pub fn count(self: Encoder, n: usize) !void {
+        try self.write(@as(u32, @intCast(n)));
+    }
+};
 
 pub fn encode(w: *Writer, value: anytype) (Writer.Error || error{InvalidBaseline})!void {
     const T = @TypeOf(value);
@@ -45,6 +56,18 @@ pub const Decoder = struct {
     r: *Reader,
     arena: ?std.mem.Allocator = null,
     id_bytes: []u8 = &.{},
+
+    pub fn readBytes(d: *Decoder, bytes: []u8) !void {
+        try d.r.readSliceAll(bytes);
+    }
+
+    pub fn useIdBuffer(d: *Decoder, bytes: []u8) void {
+        d.id_bytes = bytes;
+    }
+
+    pub fn finishIdBuffer(d: *Decoder) !void {
+        if (d.id_bytes.len != 0) return error.InvalidBaseline;
+    }
 
     pub fn read(d: *Decoder, comptime T: type) (Reader.Error || error{ InvalidBaseline, OutOfMemory })!T {
         if (@typeInfo(T) == .@"struct" and @hasDecl(T, "entity")) {
@@ -106,7 +129,7 @@ pub const Decoder = struct {
 };
 
 fn sliceLimit(comptime Child: type) usize {
-    return if (Child == u8) 512 * 1024 else pr.observation_page_size;
+    return if (Child == u8) 512 * 1024 else @import("github_rest_link.zig").page_size;
 }
 
 pub fn decode(comptime T: type, arena: std.mem.Allocator, r: *Reader) !T {
@@ -115,6 +138,7 @@ pub fn decode(comptime T: type, arena: std.mem.Allocator, r: *Reader) !T {
 }
 
 test "normalized watch page codec owns slices and rejects excess row counts" {
+    const pr = @import("github_pr_watch.zig");
     const Page = struct { owner: []const u8, rows: []const pr.ObservedCheck };
     const input: Page = .{ .owner = "fork", .rows = &.{.{ .id = 8, .data = .{ .check_run = .{ .completed = .success } } }} };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

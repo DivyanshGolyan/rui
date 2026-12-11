@@ -57,7 +57,7 @@ pub const RunState = union(enum) {
 };
 pub const CommitState = enum { pending, success, failure, @"error" };
 pub const CheckState = union(enum) { check_run: RunState, commit_status: CommitState };
-pub const observation_page_size = 100;
+pub const observation_page_size = @import("github_rest_link.zig").page_size;
 pub const observation_page_limit = 10;
 
 pub const Check = struct {
@@ -96,6 +96,14 @@ pub const Metadata = struct {
     auto_merge: ?AutoMerge = null,
     queue: ?QueueMembership = null,
 
+    pub fn retainSets(self: Metadata, sets: *MetadataSets) Metadata {
+        var retained = self;
+        inline for (.{ "labels", "assignees" }) |name| {
+            if (@field(self, name)) |ids| @field(retained, name) = sets.retain(name, ids);
+        }
+        return retained;
+    }
+
     fn eventCapacity(self: *const Metadata, next: *const Metadata) usize {
         const scalar_events = 8;
         const queue_replacement_events = 2;
@@ -113,6 +121,12 @@ pub const Metadata = struct {
 pub const MetadataSets = struct {
     labels: [observation_page_size]u64 = undefined,
     assignees: [observation_page_size]u64 = undefined,
+
+    fn retain(self: *MetadataSets, comptime name: []const u8, ids: []const u64) []const u64 {
+        const retained = @field(self, name)[0..ids.len];
+        @memmove(retained, ids);
+        return retained;
+    }
 };
 
 pub const Milestone = union(enum) { none, id: u64 };
@@ -286,9 +300,9 @@ pub const Watch = struct {
 
     const max_discussion_events = 512;
     const max_discussion_pending_bytes = 96 * 1024;
-    pub const max_discussion_scopes = 192;
-    pub const max_discussion_records = 512;
-    pub const max_discussion_baseline_bytes = 192 * 1024;
+    const max_discussion_scopes = 192;
+    const max_discussion_records = 512;
+    const max_discussion_baseline_bytes = 192 * 1024;
 
     pub const max_source_history = 61 * observation_page_size * observation_page_limit;
 
@@ -378,14 +392,59 @@ pub const Watch = struct {
     pub const Decision = union(enum) { wait_ms: u64, retry_ms: u64, report: Change, end: End };
 
     pub fn init(allocator: std.mem.Allocator, pacing: Pacing, seed: u64) Watch {
+        return initWithHistory(allocator, pacing, seed, null);
+    }
+
+    pub fn initWithHistory(allocator: std.mem.Allocator, pacing: Pacing, seed: u64, history: ?History) Watch {
         return .{
             .allocator = allocator,
             .schedule = .init(pacing, seed),
+            .history = history,
             .runs = .init(allocator),
             .run_keys = .init(allocator),
             .statuses = .init(allocator),
             .status_keys = .init(allocator),
         };
+    }
+
+    pub fn writeCheckpoint(self: *const Watch, encoder: anytype) !void {
+        inline for (.{ "pull", "reviews", "workflow_coverage", "runs_seeded", "statuses_seeded" }) |name| try encoder.write(@field(self, name));
+        try encoder.write(self.metadata);
+        try encoder.write(self.attempt_tracker != null);
+        if (self.attempt_tracker) |tracker| {
+            try encoder.write(tracker.head);
+            try encoder.count(tracker.len);
+            for (tracker.entries[0..tracker.len]) |row| try encoder.write(row);
+        }
+        try encoder.write(self.discussion_state != null);
+        if (self.discussion_state) |*state| try state.writeCheckpoint(encoder);
+    }
+
+    pub fn readCheckpoint(self: *Watch, d: anytype) !void {
+        inline for (.{ "pull", "reviews", "workflow_coverage", "runs_seeded", "statuses_seeded" }) |name| @field(self, name) = try d.read(@FieldType(Watch, name));
+        inline for (@typeInfo(Metadata).@"struct".field_names) |name| {
+            const T = @FieldType(Metadata, name);
+            if (T == ?[]const u64) {
+                if (try d.read(bool)) {
+                    const n = try d.count(observation_page_size);
+                    if (self.metadata_sets == null) self.metadata_sets = try self.allocator.create(MetadataSets);
+                    const ids = @field(self.metadata_sets.?, name)[0..n];
+                    for (ids) |*id| id.* = try d.read(u64);
+                    @field(self.metadata, name) = ids;
+                }
+            } else @field(self.metadata, name) = try d.read(T);
+        }
+        if (try d.read(bool)) {
+            const tracker = try self.allocator.create(AttemptTracker);
+            self.attempt_tracker = tracker;
+            tracker.head = try d.read(@TypeOf(tracker.head));
+            tracker.len = try d.count(tracker.entries.len);
+            for (tracker.entries[0..tracker.len]) |*entry| entry.* = try d.read(@TypeOf(entry.*));
+        }
+        if (try d.read(bool)) {
+            const state = try self.discussionState();
+            try state.readCheckpoint(d);
+        }
     }
 
     pub fn deinit(self: *Watch) void {
@@ -560,12 +619,17 @@ pub const Watch = struct {
         if (self.stream == null and capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
         if (self.discussion_events.len == 0) self.discussion_events = try self.allocator.alloc(discussion_compare.Event, max_discussion_events);
         if (self.discussion_ids.buffer == null) self.discussion_ids.buffer = try self.allocator.alloc(u8, max_discussion_pending_bytes);
+        _ = try self.discussionState();
+    }
+
+    fn discussionState(self: *Watch) !*discussion_compare.State {
         if (self.discussion_state == null) self.discussion_state = try discussion_compare.State.init(
             self.allocator,
             max_discussion_scopes,
             max_discussion_records,
             max_discussion_baseline_bytes,
         );
+        return &self.discussion_state.?;
     }
 
     fn observeMetadata(self: *Watch, change: Change, seen: *const Metadata) !void {
@@ -597,15 +661,11 @@ pub const Watch = struct {
         }
         if (seen.labels) |ids| {
             if (self.metadata.labels) |old| try self.stageSetChanges(change, .label_changed, old, ids);
-            const retained = self.metadata_sets.?.labels[0..ids.len];
-            @memcpy(retained, ids);
-            self.metadata.labels = retained;
+            self.metadata.labels = self.metadata_sets.?.retain("labels", ids);
         }
         if (seen.assignees) |ids| {
             if (self.metadata.assignees) |old| try self.stageSetChanges(change, .assignee_changed, old, ids);
-            const retained = self.metadata_sets.?.assignees[0..ids.len];
-            @memcpy(retained, ids);
-            self.metadata.assignees = retained;
+            self.metadata.assignees = self.metadata_sets.?.retain("assignees", ids);
         }
         if (seen.milestone) |milestone| {
             if (self.metadata.milestone) |old| if (!std.meta.eql(old, milestone)) try self.stage(change, .{ .milestone_changed = milestone });
@@ -1333,6 +1393,20 @@ test "PRW-203 the same head reports confirmed conflict, base target and GitHub m
     try std.testing.expect(watch.step(event) == .wait_ms);
     metadata.base.?.repository_id = 8;
     try std.testing.expectEqual(@as(u64, 8), (try expectReport(watch.step(event))).detail.base_retargeted.repository_id);
+}
+
+test "metadata retains overlapping set storage and distinguishes missing from empty" {
+    var sets: MetadataSets = .{};
+    sets.labels[0..3].* = .{ 1, 2, 3 };
+    const observation: Metadata = .{ .labels = sets.labels[1..3], .locked = true };
+    const first = observation.retainSets(&sets);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 3 }, first.labels.?);
+    try std.testing.expectEqual(true, first.locked.?);
+    try std.testing.expect(first.assignees == null);
+    const empty: Metadata = .{ .assignees = &.{} };
+    const next = empty.retainSets(&sets);
+    try std.testing.expect(next.labels == null);
+    try std.testing.expectEqual(0, next.assignees.?.len);
 }
 
 test "PRW-204 complete metadata sets report individual membership changes through terminal delivery" {

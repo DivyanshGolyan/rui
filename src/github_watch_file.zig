@@ -153,14 +153,15 @@ pub const File = struct {
         try pool.trim();
     }
 
-    pub fn reader(self: *const File, offset: u64, buffer: []u8) Reader {
-        return .{ .file = self, .offset = offset, .interface = .{ .vtable = &.{ .stream = Reader.stream }, .buffer = buffer, .seek = 0, .end = 0 } };
-    }
-
     pub const Reader = struct {
         file: *const File,
         offset: u64,
         interface: std.Io.Reader,
+
+        pub fn open(self: *Reader, file: *const File, offset: u64, buffer: []u8) *std.Io.Reader {
+            self.* = .{ .file = file, .offset = offset, .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
+            return &self.interface;
+        }
 
         pub fn logicalPos(self: *const Reader) u64 {
             return self.offset - (self.interface.end - self.interface.seek);
@@ -181,14 +182,20 @@ pub const File = struct {
         }
     };
 
-    pub fn writer(self: *File, offset: u64, buffer: []u8) Writer {
-        return .{ .file = self, .offset = offset, .interface = .{ .vtable = &.{ .drain = Writer.drain }, .buffer = buffer } };
-    }
-
     pub const Writer = struct {
         file: *File,
         offset: u64,
         interface: std.Io.Writer,
+
+        pub fn open(self: *Writer, file: *File, offset: u64, buffer: []u8) *std.Io.Writer {
+            self.* = .{ .file = file, .offset = offset, .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+            return &self.interface;
+        }
+
+        pub fn finish(self: *Writer) !void {
+            try self.interface.flush();
+            try self.file.truncate(self.offset);
+        }
 
         fn put(self: *Writer, bytes: []const u8) std.Io.Writer.Error!void {
             self.file.writeAt(self.offset, bytes) catch return error.WriteFailed;
@@ -262,23 +269,25 @@ test "PR watch scratch zeroes regrowth across translated pages and reports buffe
     try baseline.writeAt(0, "interleaved");
     try events.truncate(page_size - 3);
     var output: [5]u8 = undefined;
-    var writer = events.writer(page_size + 1, &output);
-    try writer.interface.writeAll("new");
-    try writer.interface.flush();
+    var sink: File.Writer = undefined;
+    const writer = sink.open(events, page_size + 1, &output);
+    try writer.writeAll("new");
+    try sink.finish();
 
     var input: [8]u8 = undefined;
-    var reader = events.reader(page_size - 3, &input);
-    try std.testing.expectEqualStrings("\x00\x00", try reader.interface.take(2));
-    try std.testing.expectEqual(page_size - 1, reader.logicalPos());
+    var source: File.Reader = undefined;
+    const reader = source.open(events, page_size - 3, &input);
+    try std.testing.expectEqualStrings("\x00\x00", try reader.take(2));
+    try std.testing.expectEqual(page_size - 1, source.logicalPos());
     var rest: [5]u8 = undefined;
-    try reader.interface.readSliceAll(&rest);
+    try reader.readSliceAll(&rest);
     try std.testing.expectEqualStrings("\x00\x00new", &rest);
-    try std.testing.expectEqual(page_size + 4, reader.logicalPos());
-    try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
+    try std.testing.expectEqual(page_size + 4, source.logicalPos());
+    try std.testing.expectError(error.EndOfStream, reader.takeByte());
     try events.writeAt(page_size - 1, "\x03\x00new");
-    var direct = events.reader(page_size - 1, &.{});
+    const direct = source.open(events, page_size - 1, &.{});
     var bytes: [3]u8 = undefined;
-    const event = try @import("github_watch_events.zig").readEvent(&direct.interface, &bytes);
+    const event = try @import("github_watch_events.zig").readEvent(direct, &bytes);
     try std.testing.expectEqualStrings("new", event);
-    try std.testing.expectEqual(page_size + 4, direct.logicalPos());
+    try std.testing.expectEqual(page_size + 4, source.logicalPos());
 }

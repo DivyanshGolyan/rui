@@ -8,104 +8,17 @@ const Reader = std.Io.Reader;
 const magic = "RUIW\x01";
 
 const codec = @import("github_watch_codec.zig");
-const encode = codec.encode;
 const Decoder = codec.Decoder;
-
-fn count(w: *Writer, n: usize) !void {
-    try encode(w, @as(u32, @intCast(n)));
-}
 
 pub fn save(watch: *Watch, w: *Writer) !void {
     try w.writeAll(magic);
-    inline for (.{ "pull", "reviews", "workflow_coverage", "runs_seeded", "statuses_seeded" }) |name| try encode(w, @field(watch, name));
-    inline for (@typeInfo(pr.Metadata).@"struct".field_names) |name| {
-        const value = @field(watch.metadata, name);
-        if (@TypeOf(value) == ?[]const u64) {
-            try encode(w, value != null);
-            if (value) |ids| {
-                try count(w, ids.len);
-                for (ids) |id| try encode(w, id);
-            }
-        } else try encode(w, value);
-    }
-    try encode(w, watch.attempt_tracker != null);
-    if (watch.attempt_tracker) |tracker| {
-        try encode(w, tracker.head);
-        try count(w, tracker.len);
-        for (tracker.entries[0..tracker.len]) |row| try encode(w, row);
-    }
-    try encode(w, watch.discussion_state != null);
-    if (watch.discussion_state) |state| {
-        try encode(w, state.resource_id != null);
-        if (state.resource_id) |id| {
-            try count(w, id.len);
-            try w.writeAll(id);
-        }
-        try count(w, state.len);
-        for (state.collections[0..state.len]) |collection| {
-            try count(w, collection.ids.len);
-            try encode(w, collection.scope);
-            try encode(w, collection.visibility);
-            try encode(w, collection.baseline);
-            try count(w, collection.records.len);
-            for (collection.records) |row| try encode(w, row);
-        }
-    }
+    try watch.writeCheckpoint(codec.Encoder{ .writer = w });
 }
 
 pub fn load(watch: *Watch, r: *Reader) !void {
     var d: Decoder = .{ .r = r };
     if (!std.mem.eql(u8, &(try d.read([magic.len]u8)), magic)) return error.InvalidBaseline;
-    inline for (.{ "pull", "reviews", "workflow_coverage", "runs_seeded", "statuses_seeded" }) |name| @field(watch, name) = try d.read(@FieldType(Watch, name));
-    inline for (@typeInfo(pr.Metadata).@"struct".field_names) |name| {
-        const T = @FieldType(pr.Metadata, name);
-        if (T == ?[]const u64) {
-            if (try d.read(bool)) {
-                const n = try d.count(pr.observation_page_size);
-                if (watch.metadata_sets == null) watch.metadata_sets = try watch.allocator.create(pr.MetadataSets);
-                const ids = @field(watch.metadata_sets.?, name)[0..n];
-                for (ids) |*id| id.* = try d.read(u64);
-                @field(watch.metadata, name) = ids;
-            }
-        } else @field(watch.metadata, name) = try d.read(T);
-    }
-    if (try d.read(bool)) {
-        const tracker = try watch.allocator.create(pr.AttemptTracker);
-        watch.attempt_tracker = tracker;
-        tracker.head = try d.read(@TypeOf(tracker.head));
-        tracker.len = try d.count(tracker.entries.len);
-        for (tracker.entries[0..tracker.len]) |*entry| entry.* = try d.read(@TypeOf(entry.*));
-    }
-    if (try d.read(bool)) {
-        watch.discussion_state = try compare.State.init(watch.allocator, Watch.max_discussion_scopes, Watch.max_discussion_records, Watch.max_discussion_baseline_bytes);
-        const state = &watch.discussion_state.?;
-        if (try d.read(bool)) {
-            const n = try d.count(discussion.max_node_id_bytes);
-            const id = try watch.allocator.alloc(u8, n);
-            state.resource_id = id;
-            try r.readSliceAll(id);
-            _ = discussion.PullId.parse(id) catch return error.InvalidBaseline;
-        }
-        const n = try d.count(state.collections.len);
-        for (state.collections[0..n]) |*collection| {
-            const size = try d.count(state.byte_limit - state.byte_count);
-            const ids = try watch.allocator.alloc(u8, size);
-            errdefer watch.allocator.free(ids);
-            d.id_bytes = ids;
-            collection.scope = try d.read(compare.Scope);
-            collection.visibility = try d.read(u64);
-            collection.baseline = try d.read(@TypeOf(collection.baseline));
-            const rows = try d.count(state.record_limit - state.record_count);
-            collection.records = try watch.allocator.alloc(compare.Record, rows);
-            errdefer watch.allocator.free(collection.records);
-            for (collection.records) |*row| row.* = try d.read(compare.Record);
-            if (d.id_bytes.len != 0) return error.InvalidBaseline;
-            collection.ids = ids;
-            state.len += 1;
-            state.byte_count += size;
-            state.record_count += rows;
-        }
-    }
+    try watch.readCheckpoint(&d);
 }
 
 test "watch baseline restores typed rows, omitted scope coverage and initialized prefixes" {
@@ -160,10 +73,11 @@ test "watch baseline restores typed rows, omitted scope coverage and initialized
 const workflow_poll = @import("github_workflow_poll.zig");
 
 pub fn saveWorkflow(state: *const workflow_poll.State, w: *Writer) !void {
-    try encode(w, state.head);
-    try encode(w, @as(u64, state.rotation));
-    try count(w, state.len);
-    for (state.confirmed[0..state.len]) |row| try encode(w, row);
+    const encoder: codec.Encoder = .{ .writer = w };
+    try encoder.write(state.head);
+    try encoder.write(@as(u64, state.rotation));
+    try encoder.count(state.len);
+    for (state.confirmed[0..state.len]) |row| try encoder.write(row);
 }
 
 pub fn loadWorkflow(state: *workflow_poll.State, r: *Reader) !void {
@@ -256,18 +170,16 @@ test "watch baseline restores transitions against independent disk histories" {
     var writer: Writer = .fixed(&bytes);
     {
         var history = History.init(runs, statuses);
-        var initial = Watch.init(a, .{}, 7);
+        var initial = Watch.initWithHistory(a, .{}, 7, .of(&history));
         defer initial.deinit();
-        initial.history = .of(&history);
         try std.testing.expect(initial.step(event) == .wait_ms);
         try save(&initial, &writer);
     }
-    var restored = Watch.init(a, .{}, 8);
+    var history = History.init(runs, statuses);
+    var restored = Watch.initWithHistory(a, .{}, 8, .of(&history));
     defer restored.deinit();
     var reader: Reader = .fixed(writer.buffered());
     try load(&restored, &reader);
-    var history = History.init(runs, statuses);
-    restored.history = .of(&history);
     try std.testing.expect(restored.step(event) == .wait_ms);
     checks[0].data.check_run = .{ .completed = .success };
     checks[1].id = 14;

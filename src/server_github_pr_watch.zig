@@ -167,20 +167,22 @@ const Worker = struct {
                         decision = self.schedule.step(.expired);
                         continue;
                     }
-                    var reader = poll_job.events.reader(event_offset, &.{});
+                    var source: WatchFile.Reader = undefined;
+                    const reader = source.open(poll_job.events, event_offset, &.{});
                     var buffer: [watch.max_event_bytes]u8 = undefined;
-                    const event = try watch_events.readEvent(&reader.interface, &buffer);
+                    const event = try watch_events.readEvent(reader, &buffer);
                     const receipt = try self.report(event);
                     const pending = self.schedule.remaining;
                     decision = self.schedule.step(.{ .reported = receipt });
-                    if (self.schedule.remaining < pending) event_offset = reader.logicalPos();
+                    if (self.schedule.remaining < pending) event_offset = source.logicalPos();
                     if (decision == .wait_ms) try poll_job.events.truncate(0);
                 },
                 .end => |ending| {
                     if (ending.outcome != .changed) return self.end(ending);
-                    var reader = poll_job.events.reader(event_offset, &.{});
+                    var source: WatchFile.Reader = undefined;
+                    const reader = source.open(poll_job.events, event_offset, &.{});
                     var buffer: [watch.max_event_bytes]u8 = undefined;
-                    const event = try watch_events.readEvent(&reader.interface, &buffer);
+                    const event = try watch_events.readEvent(reader, &buffer);
                     const text = try watch.encodeDelivery(&self.text, ending, event);
                     return self.finish(.succeeded, text.len);
                 },
@@ -235,8 +237,7 @@ const Worker = struct {
             const allocator = worker.allocator;
             var comparison_arena = std.heap.ArenaAllocator.init(allocator);
             defer comparison_arena.deinit();
-            var comparison = watch.Watch.init(comparison_arena.allocator(), worker.schedule.pacing, worker.schedule.seed);
-            comparison.history = .of(self.history);
+            var comparison = watch.Watch.initWithHistory(comparison_arena.allocator(), worker.schedule.pacing, worker.schedule.seed, .of(self.history));
             defer comparison.deinit();
             var optional: fetch.OptionalState = undefined;
             optional.init();
@@ -245,9 +246,10 @@ const Worker = struct {
             optional.discussion = worker.discussion_schedule;
             var window: [4096]u8 = undefined;
             if (self.checkpoint.length != 0) {
-                var reader = self.checkpoint.reader(0, &window);
-                try baseline.load(&comparison, &reader.interface);
-                try baseline.loadWorkflow(&optional.workflow, &reader.interface);
+                var source: WatchFile.Reader = undefined;
+                const reader = source.open(self.checkpoint, 0, &window);
+                try baseline.load(&comparison, reader);
+                try baseline.loadWorkflow(&optional.workflow, reader);
             }
             var metadata_sets: watch.MetadataSets = undefined;
             var retry_at: ?i64 = null;
@@ -262,20 +264,21 @@ const Worker = struct {
                     comparison.omitDiscussion();
                     break :blk worker.schedule.failed(.transient, null, worker.now(), worker.remainingMs());
                 }
-                var writer = self.events.writer(0, &window);
+                var sink: WatchFile.Writer = undefined;
+                const writer = sink.open(self.events, 0, &window);
                 var count: usize = 0;
-                comparison.stageObservation(observation.*, &writer.interface, &count) catch return worker.schedule.exhausted(count);
+                comparison.stageObservation(observation.*, writer, &count) catch return worker.schedule.exhausted(count);
                 break :blk worker.schedule.observed(observation.lifecycle, retry_at, worker.now(), count);
             };
             worker.next_source = optional.first;
             worker.actions_rest_backoff = optional.actions_rest_backoff;
             worker.discussion_schedule = optional.discussion;
             if (decision != .end and worker.schedule.ending == null) {
-                var writer = self.checkpoint.writer(0, &window);
-                try baseline.save(&comparison, &writer.interface);
-                try baseline.saveWorkflow(&optional.workflow, &writer.interface);
-                try writer.interface.flush();
-                try self.checkpoint.truncate(writer.offset);
+                var sink: WatchFile.Writer = undefined;
+                const writer = sink.open(self.checkpoint, 0, &window);
+                try baseline.save(&comparison, writer);
+                try baseline.saveWorkflow(&optional.workflow, writer);
+                try sink.finish();
             }
             return decision;
         }
