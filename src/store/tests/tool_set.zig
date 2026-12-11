@@ -14,6 +14,7 @@ const Store = store_core.Store;
 const command_domain = @import("../domain/command.zig");
 const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
+const rsql = @import("../rsql.zig");
 const TestingReader = store_testing.TestingReader;
 const TestingPage = store_testing.TestingPage;
 const canonicalCwd = store_testing.canonicalCwd;
@@ -107,7 +108,11 @@ const detail_mismatches = "SELECT count(*) FROM tool_set t WHERE t.detail IS NUL
 
 fn expectDetailsMatchMembers(storage: *Store) !void {
     try std.testing.expect(try store_testing.queryU64(storage, "SELECT count(*) FROM tool_set", .{}) >= 3);
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, detail_mismatches, .{}));
+    const mismatches = switch (storage.engine) {
+        .sqlite => try store_testing.sqliteQueryU64(storage.sqliteDatabase(), comptime std.fmt.comptimePrint("{s}", .{rsql.render(.sqlite, detail_mismatches)}), .{}),
+        .mysql => try store_testing.queryU64(storage, detail_mismatches, .{}),
+    };
+    try std.testing.expectEqual(@as(u64, 0), mismatches);
 }
 
 test "loaded tools preserve and intersect a saved subset through the tool set" {
