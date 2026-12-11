@@ -1,0 +1,28 @@
+[
+  {
+    "name": "tools-steps-running",
+    "size": "140x40",
+    "files": {
+      "png": "tools-steps-running@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ea33e94ffe68dc3d565e92f1868b17bc3bab78fc",
+    "note": "The turn's finished steps fold into one group row while the next call runs on the tail row",
+    "cells_sha256": "99468d07a266f9e0a14da2c8a48074af6953bf947e4cf649d630973aada0429a"
+  },
+  {
+    "name": "tools-steps-running",
+    "size": "46x30",
+    "files": {
+      "png": "tools-steps-running@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ea33e94ffe68dc3d565e92f1868b17bc3bab78fc",
+    "note": "The turn's finished steps fold into one group row while the next call runs on the tail row",
+    "cells_sha256": "7ce60f43ee40f1ca7743a2fd296a009b3ba065acffedb223ce1ef605e3d46e6e"
+  }
+]
