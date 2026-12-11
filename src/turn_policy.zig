@@ -99,8 +99,8 @@ pub fn decodedAs(purpose: Purpose, host_compacts: bool) Purpose {
     return if (purpose == .compaction and !host_compacts) .compaction else .assistant_response;
 }
 
-pub fn completesTurn(output: OutputFact, pending_messages: u64) bool {
-    return output == .answer and pending_messages == 0;
+pub fn completesTurn(output: OutputFact, input_waiting: bool) bool {
+    return output == .answer and !input_waiting;
 }
 
 pub fn recoversOverflow(purpose: Purpose, context_changed: bool, compacts: bool) bool {
@@ -186,8 +186,8 @@ test "output facts do not encode the Turn continuation decision" {
         for ([_]u64{ 0, 2 }) |calls| {
             const fact = outputFact(purpose, calls);
             try std.testing.expectEqual(if (purpose == .compaction) OutputFact.compacted else if (calls != 0) OutputFact.tool_proposals else OutputFact.answer, fact);
-            try std.testing.expectEqual(purpose == .assistant_response and calls == 0, completesTurn(fact, 0));
-            try std.testing.expect(!completesTurn(fact, 3));
+            try std.testing.expectEqual(purpose == .assistant_response and calls == 0, completesTurn(fact, false));
+            try std.testing.expect(!completesTurn(fact, true));
         }
     }
     try std.testing.expect(recoversOverflow(.assistant_response, true, true));

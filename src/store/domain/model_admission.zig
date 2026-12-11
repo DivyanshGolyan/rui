@@ -8,6 +8,9 @@ const attempt = @import("../../attempt.zig");
 const outcome_code = @import("../../outcome_code.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const provider_name = @import("../../provider_name.zig");
+const codecs = @import("../../codecs.zig");
+const effort_facts = @import("../../effort_facts.zig");
+const product_defaults = @import("../../product_defaults.zig");
 const model_catalog = @import("../../model_catalog.zig");
 const model_capability = @import("../../model_capability.zig");
 const output_format = @import("../../output_format.zig");
@@ -478,7 +481,7 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
 
 fn baseCteSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
     return "base AS (SELECT candidate.operation_id,candidate.admission_position,candidate.history_floor,candidate.session_ref,candidate.settings_revision,candidate.import_ordinal FROM context_session context JOIN model_call candidate ON candidate.operation_id=" ++
-        historical_domain.newestBaseSql(session, boundary) ++ ")";
+        compaction_writer.newestBaseSql(session, boundary) ++ ")";
 }
 
 fn changedSinceBaseSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
@@ -569,14 +572,18 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
         compaction_writer.hostWroteSql("current") ++ " AS latest_host," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") AS instructions," ++
-        agents_md_domain.pendingCountSql(session) ++ " AS agents_md";
+        agents_md_domain.pendingCountSql(session) ++ " AS agents_md," ++ operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
+        "s_state.effort_binding,s_state.effort_revision,s_state.effort_first,s_state.effort_last,s_state.effort_override," ++
+        "catalog.slot IS NOT NULL AS catalog_known,catalog_fact.context_window AS catalog_context_window,catalog_fact.output_limit AS catalog_output_limit";
 }
 
 fn factsJoinsSql(comptime session: []const u8) []const u8 {
     return " LEFT JOIN turn latest ON latest.turn_id=(SELECT t.turn_id FROM turn t @index(turn_session_latest) " ++
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1) " ++
         "LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
-        "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision";
+        "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision " ++
+        "LEFT JOIN store catalog ON catalog.slot=1 AND catalog.catalog_generation IS NOT NULL " ++
+        "LEFT JOIN model_fact catalog_fact ON catalog_fact.generation=catalog.catalog_generation AND catalog_fact.model_id=s.model";
 }
 
 fn contextCtesSql(comptime scope: []const u8) []const u8 {
@@ -589,7 +596,7 @@ fn contextCtesSql(comptime scope: []const u8) []const u8 {
         "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ "," ++ compaction_writer.hostWroteSql("usage_base") ++ " AS usage_base_host " ++
         "FROM context_session context CROSS JOIN since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
         "LEFT JOIN latest_usage saved ON 1 LEFT JOIN model_call usage_base ON usage_base.operation_id=" ++
-        historical_domain.newestBaseSql(session, "saved.result_admission") ++
+        compaction_writer.newestBaseSql(session, "saved.result_admission") ++
         " LEFT JOIN session_revision usage_revision ON usage_revision.session_ref=usage_base.session_ref AND usage_revision.revision=usage_base.settings_revision)";
 }
 
@@ -655,6 +662,15 @@ const SelectedRow = struct {
     latest_host: bool,
     instructions: u64,
     agents_md: u64,
+    effort_source_revision: rsql.Positive,
+    effort_binding: ?u64,
+    effort_revision: u64,
+    effort_first: ?model_capability.ReasoningEffort,
+    effort_last: ?model_capability.ReasoningEffort,
+    effort_override: ?model_capability.ReasoningEffort,
+    catalog_known: bool,
+    catalog_context_window: ?u64,
+    catalog_output_limit: ?u32,
     changed: bool,
     base_position: ?rsql.Positive,
     base_floor: ?rsql.Positive,
@@ -1084,14 +1100,15 @@ const project_instructions = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.InstructionSelectionFailed } },
 });
 
+const inserted_effort = operation_effort.Derived("selected_revision", "?6", "?11", "?10");
+
 const insert_operation = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal) " ++
         "SELECT ?1,?2,selected_revision.session_ref,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?17," ++
         model_facts_domain.contextWindowSql("?14", "?15", "?16") ++ "," ++ model_facts_domain.outputLimitSql("?14", "?18", "?19") ++ "," ++
-        configuration_domain.effortChoiceRevisionSql("selected_revision") ++ "," ++ operation_effort.previousSql("selected_revision.session_ref", "?6", replay_wire.revisionSide("selected_revision")) ++ "," ++
-        "selected_revision.codec='openai-responses/2' AND ?10 IS NOT NULL AND NOT @same(?10," ++ historical_domain.effortBeforeSql("selected_revision.session_ref", "?6", replay_wire.revisionSide("selected_revision"), "?11", "?10") ++ ")," ++ operation_effort.previousOverrideSql("selected_revision.session_ref", "?6", replay_wire.revisionSide("selected_revision")) ++ ",?20 " ++
+        inserted_effort.source_revision ++ "," ++ inserted_effort.previous ++ "," ++ inserted_effort.update ++ "," ++ inserted_effort.override ++ ",?20 " ++
         "FROM session_revision selected_revision JOIN session selected_session ON selected_session.session_ref=selected_revision.session_ref WHERE selected_revision.session_ref=@session(?3) AND selected_revision.revision=?4",
     .Args = struct {
         operation_id: u64,
@@ -1113,6 +1130,56 @@ const insert_operation = rsql.Write(.{
         tool_set_id: u64,
         shipped_output_limit: u32,
         unlisted_output_limit: u32,
+        import_ordinal: ?u64,
+    },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const inserted_side: replay_wire.Side = .{
+    .provider = "(SELECT inserted_revision.provider" ++ inserted_from ++ ")",
+    .codec = "(SELECT inserted_revision.codec" ++ inserted_from ++ ")",
+    .model = "(SELECT inserted_revision.model" ++ inserted_from ++ ")",
+};
+const inserted_from = " FROM model_call inserted JOIN session_revision inserted_revision ON inserted_revision.session_ref=inserted.session_ref AND inserted_revision.revision=inserted.settings_revision WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)";
+
+const reseed_effort = rsql.Write(.{
+    .loop_debt = true,
+    .sql = "UPDATE session_state SET effort_binding=?3,effort_revision=coalesce((SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)),0)," ++
+        "effort_last=(SELECT inserted.reasoning_effort FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1))," ++
+        "effort_override=" ++ operation_effort.sourceOverrideSql("session_state.session_ref", "(SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1))") ++ "," ++
+        "effort_first=(SELECT first.reasoning_effort FROM model_call first @index(model_call_admission) WHERE first.session_ref=session_state.session_ref AND " ++
+        "(SELECT 1 FROM session_revision first_model WHERE first_model.session_ref=first.session_ref AND first_model.revision=first.settings_revision AND " ++
+        replay_wire.sameBindingSql(replay_wire.revisionSide("first_model"), inserted_side) ++ ") IS NOT NULL ORDER BY first.admission_position LIMIT 1) " ++
+        "WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, operation_id: u64, binding: ?u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const insert_known_operation = rsql.Write(.{
+    .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
+        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal) " ++
+        "VALUES(?1,?2,@session(?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?14,?15,?16,?17,?18,?19,?20,?21)",
+    .Args = struct {
+        operation_id: u64,
+        turn_id: u64,
+        session: rsql.SessionHead,
+        revision: u64,
+        cutoff: u64,
+        position: u64,
+        compaction: bool,
+        compaction_trigger: ?u64,
+        output_reservation: u64,
+        reasoning_effort: ?model_capability.ReasoningEffort,
+        history_floor: ?u64,
+        history_level: ?u8,
+        history_dropped: ?u64,
+        tool_set_id: u64,
+        context_window: u64,
+        output_limit: u32,
+        effort_source_revision: u64,
+        previous_reasoning_effort: ?model_capability.ReasoningEffort,
+        effort_update: bool,
+        previous_effort_override: ?model_capability.ReasoningEffort,
         import_ordinal: ?u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
@@ -1237,6 +1304,8 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             .tool_set_id = tool_set_id,
             .shipped_output_limit = model_capability.outputLimit(model_catalog.shipped, model),
             .import_ordinal = import_ordinal,
+            .effort = .{ .derive = null },
+            .limits = null,
         },
     });
 }
@@ -1270,7 +1339,28 @@ pub const OperationValues = struct {
     tool_set_id: u64,
     shipped_output_limit: u32,
     import_ordinal: ?u64,
+    effort: effort_facts.Plan,
+    limits: ?Limits,
 };
+
+pub const Limits = struct { context_window: u64, output_limit: u32 };
+
+fn effortPlan(facts: *const SelectedRow) effort_facts.Plan {
+    const known: ?effort_facts.Known = if (facts.effort_binding) |binding| .{
+        .binding = binding,
+        .revision = facts.effort_revision,
+        .first = facts.effort_first,
+        .last = facts.effort_last,
+        .override = facts.effort_override,
+    } else null;
+    return effort_facts.plan(known, .{
+        .binding = effort_facts.binding(facts.provider.slice(), @tagName(codecs.dialect(facts.codec)), facts.model.slice()),
+        .revision = facts.effort_source_revision.get(),
+        .effort = configuration_domain.effectiveReasoningEffort(facts),
+        .override = facts.reasoning_effort,
+        .reports_update = facts.codec == .@"openai-responses/2",
+    });
+}
 
 pub const Opened = struct { binding: AttemptBinding, position: u64 };
 
@@ -1313,29 +1403,62 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         }, opening.instructions);
     }
     const position = try positions.take(1);
+    positions.opened_call = operation_id;
     const values = &opening.operation;
-    r.write(insert_operation, .{
-        .operation_id = operation_id,
-        .turn_id = turn_id,
-        .session = session,
-        .revision = values.revision,
-        .cutoff = opening.cutoff,
-        .position = position,
-        .compaction = values.compaction,
-        .compaction_trigger = values.compaction_trigger,
-        .output_reservation = values.output_reservation,
-        .reasoning_effort = values.reasoning_effort,
-        .history_floor = values.history_floor,
-        .history_level = values.history_level,
-        .history_dropped = values.history_dropped,
-        .model = values.model,
-        .shipped_context_window = values.shipped_context_window,
-        .unlisted_context_window = @import("../../product_defaults.zig").unlisted_context_window,
-        .tool_set_id = values.tool_set_id,
-        .shipped_output_limit = values.shipped_output_limit,
-        .unlisted_output_limit = @import("../../product_defaults.zig").unlisted_output_limit,
-        .import_ordinal = values.import_ordinal,
-    });
+    switch (values.effort) {
+        .derive => |binding| {
+            r.write(insert_operation, .{
+                .operation_id = operation_id,
+                .turn_id = turn_id,
+                .session = session,
+                .revision = values.revision,
+                .cutoff = opening.cutoff,
+                .position = position,
+                .compaction = values.compaction,
+                .compaction_trigger = values.compaction_trigger,
+                .output_reservation = values.output_reservation,
+                .reasoning_effort = values.reasoning_effort,
+                .history_floor = values.history_floor,
+                .history_level = values.history_level,
+                .history_dropped = values.history_dropped,
+                .model = values.model,
+                .shipped_context_window = values.shipped_context_window,
+                .unlisted_context_window = @import("../../product_defaults.zig").unlisted_context_window,
+                .tool_set_id = values.tool_set_id,
+                .shipped_output_limit = values.shipped_output_limit,
+                .unlisted_output_limit = @import("../../product_defaults.zig").unlisted_output_limit,
+                .import_ordinal = values.import_ordinal,
+            });
+            r.write(reseed_effort, .{ .session = session, .operation_id = operation_id, .binding = binding });
+        },
+        .known => |known| {
+            const limits = values.limits orelse return error.CorruptStore;
+            r.write(insert_known_operation, .{
+                .operation_id = operation_id,
+                .turn_id = turn_id,
+                .session = session,
+                .revision = values.revision,
+                .cutoff = opening.cutoff,
+                .position = position,
+                .compaction = values.compaction,
+                .compaction_trigger = values.compaction_trigger,
+                .output_reservation = values.output_reservation,
+                .reasoning_effort = values.reasoning_effort,
+                .history_floor = values.history_floor,
+                .history_level = values.history_level,
+                .history_dropped = values.history_dropped,
+                .tool_set_id = values.tool_set_id,
+                .context_window = limits.context_window,
+                .output_limit = limits.output_limit,
+                .effort_source_revision = known.next.revision,
+                .previous_reasoning_effort = known.columns.previous,
+                .effort_update = known.columns.update,
+                .previous_effort_override = known.columns.override,
+                .import_ordinal = values.import_ordinal,
+            });
+            positions.effort = .{ .set = known.next };
+        },
+    }
     positions.event(.{ .operation_opened = .{ .turn = turn_id, .operation = operation_id, .response = !values.compaction } });
     return .{ .binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
@@ -1454,6 +1577,8 @@ pub const AdmitModel = struct {
         offer_stale: bool,
         compaction: bool,
         weighed: ?PressureGuard,
+        effort: effort_facts.Plan,
+        limits: Limits,
     };
 
     pub fn step(t: *AdmitModel, r: *transition.Round(AdmitModel), ran: ?rounds.At) !transition.Next(AdmitModel) {
@@ -1596,6 +1721,13 @@ pub const AdmitModel = struct {
             .reasoning_effort = configuration_domain.effectiveReasoningEffort(facts),
             .shipped_context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
             .shipped_output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
+            .limits = if (facts.catalog_known) .{
+                .context_window = facts.catalog_context_window orelse product_defaults.unlisted_context_window,
+                .output_limit = facts.catalog_output_limit orelse product_defaults.unlisted_output_limit,
+            } else .{
+                .context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
+                .output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
+            },
             .instructions = if (purpose == .compaction) 0 else facts.instructions,
             .agents_md = if (purpose == .compaction) 0 else facts.agents_md,
             .tool_set_id = facts.tool_set_id.get(),
@@ -1604,6 +1736,7 @@ pub const AdmitModel = struct {
             .offer_stale = facts.offer_stale,
             .compaction = purpose == .compaction,
             .weighed = weighed,
+            .effort = effortPlan(facts),
         };
         switch (compaction_floor.of(purpose, compaction.previous)) {
             .deepen => {
@@ -1669,6 +1802,8 @@ pub const AdmitModel = struct {
                 .tool_set_id = t.offer,
                 .shipped_output_limit = admitting.shipped_output_limit,
                 .import_ordinal = null,
+                .effort = admitting.effort,
+                .limits = admitting.limits,
             },
         });
         if (t.input.faults.attempt_before_commit) return error.InjectedAttemptCommitFailure;

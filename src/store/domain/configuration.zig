@@ -194,17 +194,13 @@ pub fn effectiveReasoningEffort(current: anytype) ?model_capability.ReasoningEff
     return current.reasoning_effort orelse current.previous_reasoning_effort;
 }
 
-pub fn effortChoiceRevisionSql(comptime revision: []const u8) []const u8 {
-    return "(SELECT intent.effort_source_revision FROM session_revision intent WHERE intent.session_ref=" ++ revision ++ ".session_ref AND intent.revision=" ++ revision ++ ".revision)";
-}
-
 /// SQLite: a unary plus keeps a column from constraining an index.
 fn hasEffortRefusalSql(comptime revision: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ revision ++ ".session_ref AND refusal.refused_position IS NOT NULL AND +refusal.revision<=" ++ revision ++ ".revision)";
 }
 
 pub fn reasoningEffortOverrideSql(comptime revision: []const u8) []const u8 {
-    return "CASE WHEN " ++ hasEffortRefusalSql(revision) ++ " THEN " ++ operation_effort.sourceOverrideSql(revision ++ ".session_ref", effortChoiceRevisionSql(revision)) ++ " ELSE " ++ revision ++ ".reasoning_effort END";
+    return "CASE WHEN " ++ hasEffortRefusalSql(revision) ++ " THEN " ++ operation_effort.sourceOverrideSql(revision ++ ".session_ref", operation_effort.choiceRevisionSql(revision)) ++ " ELSE " ++ revision ++ ".reasoning_effort END";
 }
 
 pub fn previousReasoningEffortSql(comptime revision: []const u8) []const u8 {
@@ -686,7 +682,7 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
 }
 
 const insert_state = rsql.Write(.{
-    .sql = "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail) VALUES(@session(?1),1,1,0,0,0,?2)",
+    .sql = "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail,effort_binding) VALUES(@session(?1),1,1,0,0,0,?2,0)",
     .Args = struct { session: rsql.SessionHead, detail: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
