@@ -110,10 +110,10 @@ Memo bytes have their own bound instead of a shared scratch charge, because shar
 ##### Prefix seal
 
 The provider caches by prefix, so a Host that encodes the same history differently after an upgrade or bug would lose a Session's cache without any sign.
-Each Session stores one 56-byte prefix seal: the anchor and admission position of the sealing view, the span length and its SHA-256.
+Each Session stores one 88-byte prefix seal: the anchor and admission position of the sealing view, the span length, its SHA-256, and a SHA-256 of the provider, dialect and model that encoded it.
 A memo copy is this Host's own earlier encoding and is not rehashed.
 A rebuilt span at least twice the sealed length replaces the seal, so writes are logarithmic per anchor.
-A seal of another anchor is replaced; one of a later view, as when an earlier Operation is retried, neither binds nor is replaced.
+A seal of another anchor or another model is replaced; one of a later view, as when an earlier Operation is retried, neither binds nor is replaced.
 The seal covers only the history span, so a legitimate settings change never reads as drift.
 
 ##### Effort inside the history

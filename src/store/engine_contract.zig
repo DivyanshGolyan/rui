@@ -2396,7 +2396,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         try std.testing.expect(seal_read == null);
         _ = replies.keep(seal_read);
         try meter.stop(.readPrefixSeal);
-        const seal: historical_domain.PrefixSeal = .{ .anchor = null, .admission_position = 1, .span_length = 0, .digest = @splat(0) };
+        const seal: historical_domain.PrefixSeal = .{ .anchor = null, .admission_position = 1, .span_length = 0, .digest = @splat(0), .binding = @splat(0) };
         meter.start();
         try view.recordPrefixSeal(&seal);
         try meter.stop(.recordPrefixSeal);

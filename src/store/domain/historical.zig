@@ -1074,21 +1074,9 @@ fn readPrefixSealHeld(self: *Store, binding: AttemptBinding) !?PrefixSeal {
 
 const session_prefix_seal = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT s.prefix_seal,o.admission_position FROM model_call o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
+    .sql = "SELECT state.prefix_seal FROM model_call o JOIN session_state state ON state.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
-    .Row = struct { prefix_seal: ?[prefix_seal.encoded_bytes]u8, admission_position: rsql.Positive },
-    .cardinality = .one,
-});
-
-const seal_model = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("sealed_revision"), replay_wire.revisionSide("current_revision")) ++ " AS same_model " ++
-        "FROM model_call current JOIN session_revision current_revision ON current_revision.session_ref=current.session_ref AND current_revision.revision=current.settings_revision " ++
-        "JOIN model_call sealed ON sealed.session_ref=current.session_ref AND sealed.admission_position=?2 " ++
-        "JOIN session_revision sealed_revision ON sealed_revision.session_ref=sealed.session_ref AND sealed_revision.revision=sealed.settings_revision " ++
-        "WHERE current.operation_id=?1",
-    .Args = struct { operation: u64, admission: u64 },
-    .Row = struct { same_model: bool },
+    .Row = struct { prefix_seal: ?[prefix_seal.encoded_bytes]u8 },
     .cardinality = .one,
 });
 
@@ -1097,16 +1085,11 @@ pub fn prefixSealOf(a: *ReadAccess, binding: AttemptBinding) !?PrefixSeal {
     a.read(session_prefix_seal, .{ .operation = binding.operation_id }, &row);
     try store_access.runAs(a, error.CorruptStore);
     const bytes = row.prefix_seal orelse return null;
-    const seal = try PrefixSeal.decode(&bytes);
-    if (seal.admission_position > row.admission_position.get()) return seal;
-    var identity: seal_model.Row = undefined;
-    a.read(seal_model, .{ .operation = binding.operation_id, .admission = seal.admission_position }, &identity);
-    try store_access.runAs(a, error.CorruptStore);
-    return if (identity.same_model) seal else null;
+    return try PrefixSeal.decode(&bytes);
 }
 
 const record_prefix_seal = rsql.Write(.{
-    .sql = "UPDATE session SET prefix_seal=?2 WHERE session_ref=@session(?1)",
+    .sql = "UPDATE session_state SET prefix_seal=?2 WHERE session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, seal: [prefix_seal.encoded_bytes]u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
