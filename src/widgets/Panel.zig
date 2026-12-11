@@ -1213,10 +1213,6 @@ pub const KeyList = struct {
     fn drawReference(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *KeyList = @ptrCast(@alignCast(raw));
         const available = ctx.max.size();
-        if (available.width == 0 or available.height == 0) {
-            self.retireFrame();
-            return .empty(self.widget());
-        }
         var key_widths = [_]usize{ 0, 0 };
         var value_widths = [_]usize{ 0, 0 };
         for (self.fields, 0..) |field, index| {
@@ -1247,6 +1243,10 @@ pub const KeyList = struct {
         };
         const size: vxfw.Size = .{ .width = @intCast(@min(available.width, @max(natural, ctx.min.width))), .height = @intCast(@min(available.height, @max(self.total_rows, ctx.min.height))) };
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
+        if (size.width == 0 or size.height == 0) {
+            self.retireFrame();
+            return surface;
+        }
         @memset(surface.buffer, .{ .style = self.style.ground });
         const pinned = self.pin_last and columns == 1 and size.height >= 2 and self.total_rows > size.height;
         const scroll_height: u16 = if (pinned) size.height - 1 else size.height;
