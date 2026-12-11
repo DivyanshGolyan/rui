@@ -422,7 +422,7 @@ test "a Bash launch trusts its admission's facts until a stop may have reached i
             .fenced => {},
         }
         const ticket = try storage.durableTicket();
-        if (between == .fenced) _ = store_core.fence(&storage, error.CorruptStore);
+        if (between == .fenced) store_core.fence(&storage, error.CorruptStore) catch {};
         const Launch = struct {
             fn run(launched: *?@import("../../attempt.zig").MessageCutoff, watch: @import("../../attempt.zig").MessageCutoff) !void {
                 launched.* = watch;
