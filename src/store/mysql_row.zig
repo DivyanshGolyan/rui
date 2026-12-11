@@ -278,8 +278,8 @@ test "a row decodes each field type, its values streamed in pieces" {
         into: *Bounded(16),
     };
     const events = [_]mysql.Event{
-        integer_column, integer_column, integer_column, text_column,    bytes_column, text_column, integer_column, integer_column,
-        text_column,    text_column,    integer_column, text_column,    bytes_column, integer_column, text_column, text_column,
+        integer_column, integer_column, integer_column, text_column, bytes_column, text_column,    integer_column, integer_column,
+        text_column,    text_column,    integer_column, text_column, bytes_column, integer_column, text_column,    text_column,
         text_column,
     } ++ testValue("9223372036854775807") ++ testValue("0") ++ testValue("1") ++ testValue("closed_for_good") ++ testValue("\x00\xff\x10") ++
         testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue(session_state.detail.idle_text) ++ testValue("codex") ++ testValue("1") ++ testValue("é!") ++ testValue("") ++
