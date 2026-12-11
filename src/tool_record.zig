@@ -420,7 +420,7 @@ const search = @import("session_search.zig");
 const list_models_record: Record = .{
     .name = "list_models",
     .owner = .rui,
-    .description = "Discover model IDs and start_agent preset names. With no selector, list the calling connection. Set connection to list a named connection or model to check it across active connections. Set refresh to request an update, then call again to read its status.",
+    .description = "Discover model IDs and start_agent preset names. With no selector, list the calling connection. Set connection to list a named connection or model to check it across active connections. Set refresh to request an update, then repeat the query without refresh to read its status. A confirmed match comes from a successful live listing and has no recorded refusal.",
     .input_schema =
     \\{"type":"object","properties":{"connection":{"type":"string"},"model":{"type":"string"},"refresh":{"type":"boolean"}},"additionalProperties":false}
     ,

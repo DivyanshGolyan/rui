@@ -126,10 +126,10 @@ fn renderLocked(self: *Self, out: *std.Io.Writer, facts: []const @import("model_
 }
 
 fn entryLocked(self: *Self, name: connection.Name) model_list.Entry {
-    return .{ .provider = name, .list = self.live.get(name) orelse .catalog, .policy = self.configured(name) };
+    return .{ .provider = name, .list = self.live.get(name) orelse .catalog, .policy = self.configuredConnection(name) };
 }
 
-fn configured(self: *const Self, name: connection.Name) ?*const connection.Connection {
+fn configuredConnection(self: *const Self, name: connection.Name) ?*const connection.Connection {
     for (self.connections) |*entry| if (entry.value.name.eql(name)) return &entry.value;
     return null;
 }
@@ -142,6 +142,10 @@ pub const Availability = struct {
     refresh: Observation,
     listed: bool = false,
     refused: bool = false,
+
+    pub fn confirmed(self: Availability) bool {
+        return self.listed and !self.refused and self.source == .live and self.refresh == .succeeded;
+    }
 };
 
 fn availabilityLocked(self: *Self, name: connection.Name, entry: ?model_list.Entry) Availability {
@@ -181,13 +185,13 @@ pub fn writeDiscovery(self: *Self, out: *std.Io.Writer, facts: []const @import("
     var first = true;
     for (self.connections) |*configured_entry| try writeName(out, &first, configured_entry.value.name);
     for (self.providers.table.names[0..self.providers.table.len]) |name| {
-        if (self.configured(name) == null) try writeName(out, &first, name);
+        if (self.configuredConnection(name) == null) try writeName(out, &first, name);
     }
     try out.writeAll("],\"connections\":[");
     switch (query) {
         .connection => |name| {
             const entry = if (self.refreshes.find(name) != null) self.entryLocked(name) else null;
-            if (entry != null or self.configured(name) != null) {
+            if (entry != null or self.configuredConnection(name) != null) {
                 try writeAvailability(out, self.availabilityLocked(name, entry));
                 try out.writeAll(",\"models\":[");
                 if (entry) |value| try model_list.writeModels(out, facts, value, refusals);
@@ -199,7 +203,7 @@ pub fn writeDiscovery(self: *Self, out: *std.Io.Writer, facts: []const @import("
             for (self.observeModelLocked(facts, refusals, id, &rows), 0..) |row, index| {
                 if (index != 0) try out.writeByte(',');
                 try writeAvailability(out, row);
-                try out.print(",\"listed\":{},\"refused\":{}}}", .{ row.listed, row.refused });
+                try out.print(",\"listed\":{},\"refused\":{},\"confirmed\":{}}}", .{ row.listed, row.refused, row.confirmed() });
             }
         },
     }
@@ -421,10 +425,20 @@ test "discovery reports model availability per active connection and names inact
         }
     }{};
     var buffer: [connection.max_served]Availability = undefined;
-    const rows = lists.observeModel(&.{}, refusals, "gpt-6.2-sol", &buffer);
+    const model = "gpt-6.2-sol";
+    const rows = lists.observeModel(&.{}, refusals, model, &buffer);
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expectEqual(Availability{ .connection = alpha, .listed = true, .refused = true, .source = .live, .refresh = .{ .failed = .refused } }, rows[0]);
-    try std.testing.expect(!rows[1].listed and !rows[1].refused);
+    try std.testing.expect(!rows[0].confirmed() and !rows[1].confirmed() and !rows[1].listed and !rows[1].refused);
+    _ = lists.request(alpha);
+    const pending = lists.observeModel(&.{}, model_list.unrefused, model, &buffer)[0];
+    try std.testing.expect(pending.listed and pending.refresh == .pending and !pending.confirmed());
+    const next_generation = lists.startRefresh(alpha).?;
+    lists.publishGeneration(alpha, next_generation, "{\"data\":[{\"id\":\"gpt-6.2-sol\"}]}");
+    const verified = lists.observeModel(&.{}, model_list.unrefused, model, &buffer)[0];
+    try std.testing.expect(verified.confirmed());
+    const refused = lists.observeModel(&.{}, refusals, model, &buffer)[0];
+    try std.testing.expect(refused.listed and refused.refused and !refused.confirmed());
     var bytes: [2048]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
     try lists.writeDiscovery(&out, &.{}, refusals, .{ .connection = inactive });

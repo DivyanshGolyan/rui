@@ -81,6 +81,35 @@ def fresh_callers(world, engine):
     print(f"tool profiles ({engine}): fresh CLI configure and start save allowed/loaded sets and offer only loaded tools", flush=True)
 
 
+def model_discovery(world, engine):
+    with world("list-models") as w:
+        w.endpoint.responses_by_input = None
+        w.endpoint.responses.extend([
+            fixture.sse_tool_calls("model-discovery", [
+                ("list_models", "calling-connection", "{}"),
+                ("list_models", "named-model", json.dumps({"model": "gpt-6.2-sol"})),
+                ("start_agent", "unknown-preset", json.dumps({"task": "probe", "attached": True, "preset": "missing"})),
+            ]),
+            answer("lists-models"),
+        ])
+        parent = w.session("--model", "gpt-6.2-sol")
+        w.run("session", "send", "--session", parent, input="discover models")
+        finished(w, parent)
+        first, *continuations = requests_for(w, parent)
+        assert "list_models" in declarations(first), first
+        outputs = {item["call_id"]: item["output"] for request in continuations for item in request["input"]
+                   if item.get("type") == "function_call_output"}
+        caller = json.loads(outputs["calling-connection"])
+        assert caller["configured_connections"] == ["codex"] and caller["presets"] == [], caller
+        assert [row["connection"] for row in caller["connections"]] == ["codex"], caller
+        matches = json.loads(outputs["named-model"])
+        candidate, = matches["connections"]
+        assert candidate["connection"] == "codex" and candidate["source"] == "catalog", matches
+        assert not candidate["confirmed"], matches
+        assert "unknown preset" in outputs["unknown-preset"] and "list_models" in outputs["unknown-preset"], outputs
+    print(f"tool profiles ({engine}): list_models is offered and resolves against the caller's catalog", flush=True)
+
+
 def restrictions(world, engine):
     cases = (
         ("none", None, [], []),
@@ -202,6 +231,7 @@ def main():
     with profile_worlds() as worlds:
         for engine, world in worlds:
             fresh_callers(world, engine)
+            model_discovery(world, engine)
             restrictions(world, engine)
             discovery(world, engine)
             attached_child(world, engine)
