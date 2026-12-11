@@ -11,8 +11,8 @@ pub fn readingIndex(order: Order, count: usize, index: usize) usize {
     };
 }
 
-pub fn keeps(length: u64, provisional: bool) bool {
-    return length != 0 or provisional;
+pub fn keeps(length: u64) bool {
+    return length != 0;
 }
 
 pub fn Scan(comptime Cursor: type) type {
@@ -91,15 +91,9 @@ test "a scan considers a shown item, and only the toggled tool's row when one is
     for (cases) |case| try std.testing.expectEqual(case.want, TestScan.considers(case.shown, case.toggled, .{ .position = case.key }));
 }
 
-test "a rendered row is kept when it drew something or is a provisional admission" {
-    const Case = struct { length: u64, provisional: bool, want: bool };
-    const cases = [_]Case{
-        .{ .length = 0, .provisional = false, .want = false },
-        .{ .length = 0, .provisional = true, .want = true },
-        .{ .length = 1, .provisional = false, .want = true },
-        .{ .length = 1, .provisional = true, .want = true },
-    };
-    for (cases) |case| try std.testing.expectEqual(case.want, keeps(case.length, case.provisional));
+test "only rows that drew text are kept" {
+    try std.testing.expect(!keeps(0));
+    try std.testing.expect(keeps(1));
 }
 
 test "a row in pieces stops the scan: forward it ends the page, backward it restarts the window at its last piece" {

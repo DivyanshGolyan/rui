@@ -78,8 +78,6 @@ pub fn Policy(comptime Cursor: type) type {
             low: ?Cursor = null,
             high: ?Cursor = null,
             scan: Cycle = .{},
-            window_provisional: ?Cursor = null,
-            window_continuing: bool = false,
             high_continues: bool = false,
             low_continued: bool = false,
             selection_held: bool = false,
@@ -157,7 +155,6 @@ pub fn Policy(comptime Cursor: type) type {
             started_from: ?Cursor,
             from: ?Cursor,
             novelty_after: ?Cursor = null,
-            replace_from: ?Cursor = null,
             continuing: bool = false,
             piece: bool = false,
         };
@@ -166,10 +163,15 @@ pub fn Policy(comptime Cursor: type) type {
             cursor: ?Cursor = null,
             catchup: ?struct { end: u64, novelty_after: ?Cursor } = null,
 
-            pub fn page(self: Cycle, provisional: ?Cursor) Page {
-                var result = forward(self.cursor, provisional, .all, self.catchup != null);
-                if (self.catchup) |sweep| result.novelty_after = sweep.novelty_after;
-                return result;
+            pub fn page(self: Cycle) Page {
+                return .{
+                    .direction = .forward,
+                    .kinds = .all,
+                    .started_from = self.cursor,
+                    .from = self.cursor,
+                    .novelty_after = if (self.catchup) |sweep| sweep.novelty_after else self.cursor,
+                    .continuing = self.catchup != null,
+                };
             }
 
             pub fn landed(self: Cycle, asked: Page, cursor: ?Cursor, end: ?u64) Cycle {
@@ -247,35 +249,20 @@ pub fn Policy(comptime Cursor: type) type {
             return switch (read) {
                 .opening => .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null },
                 .fill_above => .{ .direction = .backward, .kinds = .visible, .started_from = state.low, .from = state.low, .piece = state.low_continued },
-                .scan => state.scan.page(state.window_provisional),
-                .fill_below => if (state.high_continues)
-                    .{ .direction = .forward, .kinds = .visible, .started_from = state.high, .from = state.high, .novelty_after = state.high, .piece = true }
-                else
-                    forward(state.high, state.window_provisional, .visible, state.window_continuing),
+                .scan => state.scan.page(),
+                .fill_below => .{ .direction = .forward, .kinds = .visible, .started_from = state.high, .from = state.high, .novelty_after = state.high, .piece = state.high_continues },
                 .permission, .hint => null,
             };
         }
 
-        fn forward(edge: ?Cursor, first_provisional: ?Cursor, kinds: @FieldType(Page, "kinds"), continuing: bool) Page {
-            return .{
-                .direction = .forward,
-                .kinds = kinds,
-                .started_from = edge,
-                .from = if (continuing) edge else first_provisional orelse edge,
-                .novelty_after = edge,
-                .replace_from = first_provisional,
-                .continuing = continuing,
-            };
+        pub fn forwardAttaches(started_from: ?Cursor, window_high: ?Cursor) bool {
+            return std.meta.eql(started_from, window_high);
         }
 
-        pub fn forwardAttaches(started_from: ?Cursor, replace_from: ?Cursor, window_high: ?Cursor, window_provisional: ?Cursor) bool {
-            return std.meta.eql(started_from, window_high) and std.meta.eql(replace_from, window_provisional);
-        }
-
-        pub fn applies(read: Read, started_from: ?Cursor, replace_from: ?Cursor, edge_now: ?Cursor, window_provisional: ?Cursor) bool {
+        pub fn applies(read: Read, started_from: ?Cursor, edge_now: ?Cursor) bool {
             return switch (read) {
                 .fill_above => std.meta.eql(started_from, edge_now),
-                .fill_below => forwardAttaches(started_from, replace_from, edge_now, window_provisional),
+                .fill_below => forwardAttaches(started_from, edge_now),
                 .opening, .scan, .permission, .hint => true,
             };
         }
@@ -284,14 +271,14 @@ pub fn Policy(comptime Cursor: type) type {
             rows: union(enum) { append, count_only: usize },
         };
 
-        pub fn applyScan(window_high: ?Cursor, scan_start: ?Cursor, replace_from: ?Cursor, window_provisional: ?Cursor, rows: usize) Scan {
-            return .{ .rows = if (forwardAttaches(scan_start, replace_from, window_high, window_provisional)) .append else .{ .count_only = rows } };
+        pub fn applyScan(window_high: ?Cursor, scan_start: ?Cursor, rows: usize) Scan {
+            return .{ .rows = if (forwardAttaches(scan_start, window_high)) .append else .{ .count_only = rows } };
         }
 
-        pub const Window = struct { low: ?Cursor, high: ?Cursor, provisional: ?Cursor, high_continues: bool = false };
+        pub const Window = struct { low: ?Cursor, high: ?Cursor, high_continues: bool = false };
 
         pub const Stage = struct {
-            start: union(enum) { append, opening, replace_from: Cursor, reveal: Reveal },
+            start: union(enum) { append, opening, reveal: Reveal },
             backward: bool,
 
             pub const Reveal = struct {
@@ -323,8 +310,8 @@ pub fn Policy(comptime Cursor: type) type {
 
         pub fn land(read: Read, page: Page, reveal: ?Cursor, window: Window, rows: anytype) error{ActivityTargetMissing}!Landing {
             const edge = if (read == .fill_above) window.low else window.high;
-            if (reveal == null and !applies(read, page.started_from, page.replace_from, edge, window.provisional)) return .stale;
-            if (read == .scan and (window.high_continues or applyScan(window.high, page.started_from, page.replace_from, window.provisional, 0).rows == .count_only)) return .count_only;
+            if (reveal == null and !applies(read, page.started_from, edge)) return .stale;
+            if (read == .scan and (window.high_continues or applyScan(window.high, page.started_from, 0).rows == .count_only)) return .count_only;
             const backward = page.direction == .backward;
             if (reveal) |key| {
                 for (rows, 0..) |each, index| if (each.key.order(key) == .eq)
@@ -332,7 +319,7 @@ pub fn Policy(comptime Cursor: type) type {
                 return error.ActivityTargetMissing;
             }
             return .{ .stage = .{
-                .start = if (read == .opening) .opening else if (page.replace_from != null and !page.continuing and read != .fill_above) .{ .replace_from = page.replace_from.? } else .append,
+                .start = if (read == .opening) .opening else .append,
                 .backward = backward,
             } };
         }
@@ -446,7 +433,7 @@ test "feed_reads takes the owed opening read only on an activity page" {
     }
 }
 
-test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and provisional replay" {
+test "feed_reads policy: opening, fair fills, stale edges, live scan and jump" {
     const Key = struct {
         position: u64,
         ordinal: u64 = 0,
@@ -459,7 +446,6 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     const F = feed.Feed(Key);
     const low: Key = .{ .position = 10 };
     const high: Key = .{ .position = 30, .ordinal = 2 };
-    const provisional: Key = .{ .position = 20, .ordinal = 1 };
     var state: P.State = .{ .opening = true, .now_ns = 0, .scan_due_ns = 0, .at_end = true, .action_named = true };
 
     for ([_]F.Need{ .none, .{ .viewport = .above }, .{ .viewport = .below }, .{ .margin = .above }, .{ .margin = .below } }) |need| {
@@ -469,10 +455,9 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     state.low = low;
     state.high = high;
     state.scan.cursor = .{ .position = 40 };
-    state.window_provisional = provisional;
     const opening = P.request(.opening, state).?;
     try std.testing.expect(opening.direction == .backward and opening.kinds == .all);
-    try std.testing.expect(opening.from == null and opening.replace_from == null);
+    try std.testing.expect(opening.from == null);
     try std.testing.expectEqual(@as(u8, 16), opening.limit);
 
     state.opening = false;
@@ -486,7 +471,6 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     const above = P.request(.fill_above, state).?;
     try std.testing.expect(above.direction == .backward and above.kinds == .visible);
     try std.testing.expect(std.meta.eql(@as(?Key, low), above.from));
-    try std.testing.expect(above.replace_from == null);
     state.need = view.need(entries, 10, .{ .start = true, .end = true });
     state.action_named = true;
     try std.testing.expectEqual(Read.permission, P.nextRead(state, .allow_margin).?);
@@ -514,23 +498,23 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
     try std.testing.expectEqual(Read.scan, P.nextRead(state, .allow_margin).?);
 
     for ([_]Read{ .fill_above, .fill_below }) |read| {
-        try std.testing.expect(P.applies(read, high, null, high, null));
+        try std.testing.expect(P.applies(read, high, high));
         const changed = [_]?Key{ low, null, .{ .position = 30, .ordinal = 3 } };
-        for (changed) |edge| try std.testing.expect(!P.applies(read, high, null, edge, null));
-        try std.testing.expect(P.applies(read, null, null, null, null));
-        try std.testing.expect(!P.applies(read, null, null, high, null));
+        for (changed) |edge| try std.testing.expect(!P.applies(read, high, edge));
+        try std.testing.expect(P.applies(read, null, null));
+        try std.testing.expect(!P.applies(read, null, high));
     }
-    for ([_]Read{ .scan, .opening, .permission }) |read| try std.testing.expect(P.applies(read, high, null, low, null));
+    for ([_]Read{ .scan, .opening, .permission }) |read| try std.testing.expect(P.applies(read, high, low));
     for ([_]usize{ 0, 7 }) |rows| {
-        const attached = P.applyScan(high, high, null, null, rows);
+        const attached = P.applyScan(high, high, rows);
         try std.testing.expect(attached.rows == .append);
-        const detached = P.applyScan(low, high, null, null, rows);
+        const detached = P.applyScan(low, high, rows);
         try std.testing.expectEqual(rows, detached.rows.count_only);
-        const ordinal_changed = P.applyScan(.{ .position = 30, .ordinal = 1 }, high, null, null, rows);
+        const ordinal_changed = P.applyScan(.{ .position = 30, .ordinal = 1 }, high, rows);
         try std.testing.expectEqual(rows, ordinal_changed.rows.count_only);
     }
-    try std.testing.expect(P.applyScan(null, null, null, null, 0).rows == .append);
-    try std.testing.expectEqual(@as(usize, 7), P.applyScan(null, high, null, null, 7).rows.count_only);
+    try std.testing.expect(P.applyScan(null, null, 0).rows == .append);
+    try std.testing.expectEqual(@as(usize, 7), P.applyScan(null, high, 7).rows.count_only);
     var jumped: Opening = .{ .owed = false };
     _ = jumped.jumpToEnd(false);
     state.opening = jumped.owed;
@@ -538,26 +522,20 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan, jump and p
 
     const independent_scan = P.request(.scan, state).?;
     try std.testing.expect(std.meta.eql(state.scan.cursor, independent_scan.started_from));
-    try std.testing.expect(std.meta.eql(state.window_provisional, independent_scan.from));
-    try std.testing.expectEqual(@as(usize, 2), P.applyScan(state.high, independent_scan.started_from, independent_scan.replace_from, state.window_provisional, 2).rows.count_only);
+    try std.testing.expect(std.meta.eql(state.scan.cursor, independent_scan.from));
+    try std.testing.expectEqual(@as(usize, 2), P.applyScan(state.high, independent_scan.started_from, 2).rows.count_only);
     const independent_fill = P.request(.fill_below, state).?;
     try std.testing.expect(std.meta.eql(state.high, independent_fill.started_from));
-    try std.testing.expect(std.meta.eql(state.window_provisional, independent_fill.from));
+    try std.testing.expect(std.meta.eql(state.high, independent_fill.from));
 
     for ([_]Read{ .scan, .fill_below }) |read| {
         state.scan.cursor = high;
-        state.window_provisional = provisional;
         const page = P.request(read, state).?;
         try std.testing.expect(page.direction == .forward);
         try std.testing.expectEqual(read == .scan, page.kinds == .all);
-        try std.testing.expect(std.meta.eql(@as(?Key, provisional), page.from));
-        try std.testing.expect(std.meta.eql(@as(?Key, provisional), page.replace_from));
+        try std.testing.expect(std.meta.eql(@as(?Key, high), page.from));
         try std.testing.expect(std.meta.eql(@as(?Key, high), page.started_from));
-        try std.testing.expect(P.applyScan(high, page.started_from, page.replace_from, state.window_provisional, 2).rows == .append);
-        state.window_provisional = null;
-        const settled = P.request(read, state).?;
-        try std.testing.expect(std.meta.eql(@as(?Key, high), settled.from));
-        try std.testing.expect(settled.replace_from == null);
+        try std.testing.expect(P.applyScan(high, page.started_from, 2).rows == .append);
     }
     try std.testing.expect(P.request(.permission, state) == null);
 
@@ -597,68 +575,6 @@ test "feed_reads orders measured viewport and hint before margins without starvi
     }
 }
 
-test "feed_reads forward attachment domain for scan and fill_below" {
-    const P = Policy(u64);
-    const cases = [_]struct { replace_from: ?u64 = 20, current: ?u64, high: u64, attach: bool }{
-        .{ .current = 20, .high = 30, .attach = true },
-        .{ .current = 20, .high = 31, .attach = false },
-        .{ .current = null, .high = 30, .attach = false },
-        .{ .current = null, .high = 31, .attach = false },
-        .{ .current = 21, .high = 30, .attach = false },
-        .{ .current = 21, .high = 31, .attach = false },
-        .{ .replace_from = null, .current = null, .high = 30, .attach = true },
-        .{ .replace_from = null, .current = null, .high = 31, .attach = false },
-        .{ .replace_from = null, .current = 20, .high = 30, .attach = false },
-        .{ .replace_from = null, .current = 20, .high = 31, .attach = false },
-    };
-    for (cases, 0..) |case, index| {
-        errdefer std.debug.print("forward attachment case {d}: {any}\n", .{ index, case });
-        try std.testing.expectEqual(case.attach, P.forwardAttaches(30, case.replace_from, case.high, case.current));
-        for ([_]Read{ .scan, .fill_below }) |read| {
-            errdefer std.debug.print("forward read: {s}\n", .{@tagName(read)});
-            const page = P.request(read, .{
-                .opening = false,
-                .now_ns = 0,
-                .scan_due_ns = 0,
-                .at_end = false,
-                .high = 30,
-                .scan = .{ .cursor = 30 },
-                .window_provisional = case.replace_from,
-            }).?;
-            const applies = P.applies(read, page.started_from, page.replace_from, case.high, case.current);
-            switch (read) {
-                .scan => {
-                    try std.testing.expect(applies);
-                    const result = P.applyScan(case.high, page.started_from, page.replace_from, case.current, 7);
-                    try std.testing.expectEqual(case.attach, result.rows == .append);
-                    if (!case.attach) try std.testing.expectEqual(@as(usize, 7), result.rows.count_only);
-                },
-                .fill_below => try std.testing.expectEqual(case.attach, applies),
-                else => unreachable,
-            }
-        }
-        try std.testing.expect(P.applies(.fill_above, 10, case.replace_from, 10, case.current));
-        try std.testing.expect(!P.applies(.fill_above, 10, case.replace_from, 11, case.current));
-    }
-}
-
-test "feed_reads continues a paginated provisional replay without restarting or replacing twice" {
-    const P = Policy(u64);
-    for ([_]Read{ .scan, .fill_below }) |read| {
-        var state: P.State = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .at_end = false, .high = 30, .scan = .{ .cursor = 30 }, .window_provisional = 10 };
-        const first = P.request(read, state).?;
-        try std.testing.expectEqual(@as(?u64, 10), first.from);
-        try std.testing.expect(!first.continuing);
-        state.window_continuing = true;
-        state.scan.catchup = .{ .end = 40, .novelty_after = 30 };
-        const next = P.request(read, state).?;
-        try std.testing.expectEqual(@as(?u64, 30), next.from);
-        try std.testing.expectEqual(@as(?u64, 10), next.replace_from);
-        try std.testing.expect(next.continuing);
-        try std.testing.expect(P.forwardAttaches(next.started_from, next.replace_from, state.high, state.window_provisional));
-    }
-}
-
 test "feed_reads holds fills during selection without holding scans or permission" {
     const P = Policy(u64);
     for (std.enums.values(feed.Feed(u64).Side)) |side| {
@@ -681,7 +597,7 @@ test "feed_reads holds fills during selection without holding scans or permissio
     }
 }
 
-test "feed_reads scan cycle keeps novelty independent of replay pagination" {
+test "feed_reads scan cycle advances each page while keeping its original novelty boundary" {
     const Key = struct {
         position: u64,
         ordinal: u64 = 0,
@@ -693,9 +609,9 @@ test "feed_reads scan cycle keeps novelty independent of replay pagination" {
     const P = Policy(Key);
     for ([_]?Key{ null, .{ .position = 20, .ordinal = 2 } }) |origin| {
         var cycle: P.Cycle = .{ .cursor = origin };
-        const provisional: Key = .{ .position = 1 };
         for ([_]u64{ 8, 16, 24 }, 0..) |position, index| {
-            const page = cycle.page(provisional);
+            const page = cycle.page();
+            try std.testing.expectEqualDeep(cycle.cursor, page.from);
             try std.testing.expectEqualDeep(origin, page.novelty_after);
             try std.testing.expectEqual(index != 0, page.continuing);
             for ([_]Key{ .{ .position = 20, .ordinal = 1 }, .{ .position = 20, .ordinal = 2 }, .{ .position = 20, .ordinal = 3 }, .{ .position = 21 } }) |key| {
@@ -706,9 +622,9 @@ test "feed_reads scan cycle keeps novelty independent of replay pagination" {
             cycle = cycle.landed(page, .{ .position = position }, if (index < 2) 24 else null);
         }
         try std.testing.expect(cycle.catchup == null);
-        try std.testing.expectEqualDeep(@as(?Key, .{ .position = 24 }), cycle.page(provisional).novelty_after);
+        try std.testing.expectEqualDeep(@as(?Key, .{ .position = 24 }), cycle.page().novelty_after);
         cycle = cycle.landed(.{ .direction = .backward, .kinds = .all, .started_from = null, .from = null }, .{ .position = 40 }, null);
-        try std.testing.expectEqualDeep(@as(?Key, .{ .position = 40 }), cycle.page(provisional).novelty_after);
+        try std.testing.expectEqualDeep(@as(?Key, .{ .position = 40 }), cycle.page().novelty_after);
     }
 }
 
@@ -841,25 +757,18 @@ test "feed_reads lands a page: stale or counted pages stay out, and staging name
     const P = Policy(Key);
     const Row = struct { key: Key };
     const rows = [_]Row{ .{ .key = .{ .position = 10 } }, .{ .key = .{ .position = 20 } }, .{ .key = .{ .position = 30 } } };
-    const window: P.Window = .{ .low = .{ .position = 5 }, .high = .{ .position = 8 }, .provisional = null };
-    const provisional: P.Window = .{ .low = window.low, .high = window.high, .provisional = .{ .position = 7 } };
-    const moved: P.Window = .{ .low = .{ .position = 4 }, .high = .{ .position = 9 }, .provisional = null };
+    const window: P.Window = .{ .low = .{ .position = 5 }, .high = .{ .position = 8 } };
+    const moved: P.Window = .{ .low = .{ .position = 4 }, .high = .{ .position = 9 } };
     const forward: P.Page = .{ .direction = .forward, .kinds = .all, .started_from = window.high, .from = window.high };
     const backward: P.Page = .{ .direction = .backward, .kinds = .visible, .started_from = window.low, .from = window.low };
     const opening: P.Page = .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null };
-    var replacing = forward;
-    replacing.replace_from = .{ .position = 7 };
-    var continuing = replacing;
-    continuing.continuing = true;
-    var backward_replacing = backward;
-    backward_replacing.replace_from = .{ .position = 7 };
-    var opening_replacing = opening;
-    opening_replacing.replace_from = .{ .position = 7 };
     const middle: Key = .{ .position = 20 };
 
     try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_below, forward, null, moved, &rows));
     try std.testing.expectEqual(P.Landing.stale, try P.land(.fill_above, backward, null, moved, &rows));
     try std.testing.expectEqual(P.Landing.count_only, try P.land(.scan, forward, null, moved, &rows));
+    try std.testing.expectEqual(P.Landing.count_only, try P.land(.scan, forward, null, .{ .low = window.low, .high = window.high, .high_continues = true }, &rows));
+    try std.testing.expect(try P.land(.scan, forward, null, window, rows[0..0]) == .stage);
     try std.testing.expectEqual(P.Landing.count_only, try P.land(.scan, forward, middle, moved, &rows));
     try std.testing.expect(try P.land(.fill_below, forward, middle, moved, &rows) == .stage);
     try std.testing.expect(try P.land(.fill_above, backward, middle, moved, &rows) == .stage);
@@ -869,18 +778,13 @@ test "feed_reads lands a page: stale or counted pages stay out, and staging name
     const Case = struct { Read, P.Page, ?Key, P.Window, Start, bool, [3]usize, [3]bool };
     for ([_]Case{
         .{ .fill_below, forward, null, window, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
-        .{ .fill_below, replacing, null, provisional, .{ .replace_from = .{ .position = 7 } }, false, .{ 0, 1, 2 }, .{ false, false, false } },
-        .{ .fill_below, continuing, null, provisional, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
         .{ .fill_above, backward, null, window, .append, true, .{ 2, 1, 0 }, .{ true, true, true } },
-        .{ .fill_above, backward_replacing, null, provisional, .append, true, .{ 2, 1, 0 }, .{ true, true, true } },
         .{ .opening, opening, null, window, .opening, true, .{ 2, 1, 0 }, .{ true, true, true } },
-        .{ .opening, opening_replacing, null, provisional, .opening, true, .{ 2, 1, 0 }, .{ true, true, true } },
-        .{ .scan, replacing, null, provisional, .{ .replace_from = .{ .position = 7 } }, false, .{ 0, 1, 2 }, .{ false, false, false } },
-        .{ .scan, continuing, null, provisional, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
+        .{ .scan, forward, null, window, .append, false, .{ 0, 1, 2 }, .{ false, false, false } },
         .{ .fill_below, forward, middle, window, .{ .reveal = .{ .key = middle, .target = 1, .first_page = false } }, false, .{ 1, 0, 2 }, .{ false, true, false } },
         .{ .fill_below, opening, .{ .position = 30 }, window, .{ .reveal = .{ .key = .{ .position = 30 }, .target = 2, .first_page = true } }, true, .{ 2, 1, 0 }, .{ false, true, true } },
         .{ .fill_above, backward, .{ .position = 10 }, window, .{ .reveal = .{ .key = .{ .position = 10 }, .target = 0, .first_page = false } }, true, .{ 0, 1, 2 }, .{ false, false, false } },
-        .{ .opening, opening_replacing, middle, provisional, .{ .reveal = .{ .key = middle, .target = 1, .first_page = true } }, true, .{ 1, 0, 2 }, .{ false, true, false } },
+        .{ .opening, opening, middle, window, .{ .reveal = .{ .key = middle, .target = 1, .first_page = true } }, true, .{ 1, 0, 2 }, .{ false, true, false } },
     }, 0..) |case, index| {
         errdefer std.debug.print("landing case {d}\n", .{index});
         const stage = (try P.land(case[0], case[1], case[2], case[3], &rows)).stage;

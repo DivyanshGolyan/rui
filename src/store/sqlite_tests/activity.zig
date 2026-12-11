@@ -333,7 +333,7 @@ test "an Activity page costs the same steps after 32 or 10,000 earlier rows" {
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "SELECT value,next_position+4*(value-1) AS position,instructions_content_id AS content FROM sequence,session; " ++
+                "SELECT value,next_position+4*(value-1) AS position,instructions_content_id AS content FROM sequence,session JOIN session_state USING(session_ref); " ++
                 "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
                 "SELECT value,'{1s}',printf('history-%d',value),value,content,position,1,1 FROM history; " ++
                 "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
@@ -343,7 +343,7 @@ test "an Activity page costs the same steps after 32 or 10,000 earlier rows" {
                 "SELECT value,0,'{1s}',position+1,3,1,zeroblob(32),0,content,0,0,content,content,content,zeroblob(120),'unknown_tool',content,position+2 FROM history; " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 "SELECT value,'{1s}',value,value,value,'completed',position+3,1 FROM history; " ++
-                "UPDATE session SET next_position=next_position+4*{0}; DROP TABLE history",
+                "UPDATE session_state SET next_position=next_position+4*{0}; DROP TABLE history",
             .{ history, session.slice() },
             0,
         );
@@ -393,10 +393,10 @@ test "a one-row page of a person's Messages costs the same steps after 10 or 10,
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "SELECT value,next_position+value-1 AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
+                "SELECT value,next_position+value-1 AS position,instructions_content_id AS content FROM sequence,session JOIN session_state USING(session_ref) WHERE session_ref='{1s}'; " ++
                 "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind) " ++
                 "SELECT 1000+value,'{1s}',printf('received-%d',value),content,position,1,'{2s}',2 FROM history; " ++
-                "UPDATE session SET next_position=next_position+{0} WHERE session_ref='{1s}'; DROP TABLE history",
+                "UPDATE session_state SET next_position=next_position+{0} WHERE session_ref='{1s}'; DROP TABLE history",
             .{ history, session.slice(), peer.slice() },
             0,
         );
@@ -428,7 +428,7 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "SELECT 1000+value AS value,next_position+3*(value-1) AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
+                "SELECT 1000+value AS value,next_position+3*(value-1) AS position,instructions_content_id AS content FROM sequence,session JOIN session_state USING(session_ref) WHERE session_ref='{1s}'; " ++
                 "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
                 "SELECT value,value,'{1s}',1,value,position,0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref='{1s}'),0 FROM history; " ++
                 "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
@@ -436,7 +436,7 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
                 "SELECT value,0,'{1s}',position,3,1,zeroblob(32),0,content,0,0,content,content,content,zeroblob(120),'unknown_tool',content,position+1 FROM history; " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
                 "SELECT value,'{1s}',value,value,value,'cancelled',position+2,1 FROM history; " ++
-                "UPDATE session SET next_position=next_position+3*{0} WHERE session_ref='{1s}'; DROP TABLE history",
+                "UPDATE session_state SET next_position=next_position+3*{0} WHERE session_ref='{1s}'; DROP TABLE history",
             .{ history, session.slice() },
             0,
         );
@@ -466,10 +466,10 @@ test "a one-row page of a person's Messages costs the same steps past 100 or 10,
         const session = try configureTestSession(&storage, "waiting-config");
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "SELECT value,next_position+value-1 AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
+                "SELECT value,next_position+value-1 AS position,instructions_content_id AS content FROM sequence,session JOIN session_state USING(session_ref) WHERE session_ref='{1s}'; " ++
                 "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
                 "SELECT 1000+value,'{1s}',printf('waiting-%d',value),content,position,1,1 FROM history; " ++
-                "UPDATE session SET next_position=next_position+{0} WHERE session_ref='{1s}'; DROP TABLE history",
+                "UPDATE session_state SET next_position=next_position+{0} WHERE session_ref='{1s}'; DROP TABLE history",
             .{ history, session.slice() },
             0,
         );
@@ -681,10 +681,10 @@ test "a one-row page of a person's Messages costs the same steps after 10 or 10,
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "SELECT value,next_position+value-1 AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
+                "SELECT value,next_position+value-1 AS position,instructions_content_id AS content FROM sequence,session JOIN session_state USING(session_ref) WHERE session_ref='{1s}'; " ++
                 "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_action_id,source_kind) " ++
                 "SELECT 1000+value,'{1s}',printf('received-%d',value),content,position,1,1000+value,3 FROM history; " ++
-                "UPDATE session SET next_position=next_position+{0} WHERE session_ref='{1s}'; DROP TABLE history",
+                "UPDATE session_state SET next_position=next_position+{0} WHERE session_ref='{1s}'; DROP TABLE history",
             .{ history, session.slice() },
             0,
         );
@@ -713,7 +713,7 @@ test "a long history of Action values does not increase one-row Activity page wo
         try submitTestMessage(&storage, &tmp, "seed", "seed", session.slice(), "published value");
         const insert = try std.testing.allocator.printSentinel(
             "CREATE TEMP TABLE value_history AS WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
-                "SELECT value,next_position+2*value-2 AS position,instructions_content_id AS content FROM sequence,session WHERE session_ref='{1s}'; " ++
+                "SELECT value,next_position+2*value-2 AS position,instructions_content_id AS content FROM sequence,session JOIN session_state USING(session_ref) WHERE session_ref='{1s}'; " ++
                 "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,decided_at,background_content_id,background_position,background_at) SELECT 5000,1,1,'{1s}',1,1,1,1,instructions_content_id,1,1 FROM session WHERE session_ref='{1s}'; " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) VALUES(1,'{1s}',1001,1001,1,'cancelled',1,1); " ++
                 "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,primary_content_id) " ++
@@ -724,7 +724,7 @@ test "a long history of Action values does not increase one-row Activity page wo
                 "SELECT 5000,value,printf('%032x',value),printf('value-%d',value),content,1000+value,1 FROM value_history; " ++
                 "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind,content_id,recorded_at) " ++
                 "SELECT '{1s}',value,position+1,1,1,1000+value,4,content,1 FROM value_history; " ++
-                "UPDATE session SET next_position=next_position+2*{0} WHERE session_ref='{1s}'; DROP TABLE value_history",
+                "UPDATE session_state SET next_position=next_position+2*{0} WHERE session_ref='{1s}'; DROP TABLE value_history",
             .{ history, session.slice() },
             0,
         );

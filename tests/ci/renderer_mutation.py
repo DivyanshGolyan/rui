@@ -57,10 +57,10 @@ def native(name):
 
 
 MUTATIONS = (
-    Mutation("conversation-cursor", "inclusive Activity replay starts before its ordinal-zero row", "a68b4c76",
-             "src/session_reads.zig", "cursor.position = from.position -| 1;",
-             "cursor.position = from.position;",
-             native("session_reads policy cursor is inclusive only for a fresh provisional replay")),
+    Mutation("conversation-cursor", "forward Activity reads remain exclusive at the feed cursor", "3928",
+             "src/session_reads.zig", "cursor.position = from.position;",
+             "cursor.position = from.position -| 1;",
+             native("session_reads forward request cursor stays exclusive during queue transitions")),
     Mutation("retry-drawn-offer", "a gesture submits the Host offer from the displayed frame", "session-retry",
              "src/SessionFrontend.zig", "try self.beginSubmission(.{ .session_retry = offer })",
              "try self.beginSubmission(.{ .session_retry = self.live.work.actions.retry_offer orelse offer })",
@@ -77,7 +77,7 @@ MUTATIONS = (
     Mutation("stale-transcript", "a delayed older fill attaches only at its unchanged low edge", "4d5cf8ba",
              "src/feed_reads.zig", ".fill_above => std.meta.eql(started_from, edge_now),",
              ".fill_above => true or std.meta.eql(started_from, edge_now),",
-             logic("feed_reads policy: opening, fair fills, stale edges, live scan, jump and provisional replay")),
+             logic("feed_reads policy: opening, fair fills, stale edges, live scan and jump")),
     Mutation("tool-fold-toggle", "an open tool row shows its bounded saved output under its heading", "s4a-u5",
              "src/session_view.zig", ".parts = if (has_content and self == .open) self.open else null,",
              ".parts = if (has_content and self == .open and false) self.open else null,",

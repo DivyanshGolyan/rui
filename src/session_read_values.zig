@@ -16,7 +16,6 @@ pub const RenderedRow = struct {
     offset: u64,
     length: u64,
     tight: bool,
-    provisional: bool,
     collapsed_targets: [16]View.Collapsed = undefined,
     collapsed_count: usize = 0,
     ended_turn: ?u64 = null,

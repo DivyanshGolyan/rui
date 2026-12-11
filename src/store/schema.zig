@@ -2326,14 +2326,17 @@ test "a step from format 106 on creates each catalog table exactly as a fresh St
     for (steps, 0..) |step, index| {
         for (step.mysql) |statement| for (plain_mysql) |object| {
             if (object.kind == .table and createsTable(statement, object.name) and !recreatedAfter(steps[index + 1 ..], .mysql, object.name)) {
-                const kept = try withoutDroppedColumns(std.testing.allocator, statement, object.name, steps[index + 1 ..]);
+                const kept = try withoutDroppedColumns(std.testing.allocator, statement, .mysql, object.name, steps[index + 1 ..]);
                 defer std.testing.allocator.free(kept);
                 try std.testing.expectEqualStrings(object.sql, kept);
             }
         };
         for (step.sqlite) |statement| for (plain_sqlite, strict_sqlite) |plain, strict| {
-            if (plain.kind == .table and createsTable(statement, plain.name) and !recreatedAfter(steps[index + 1 ..], .sqlite, plain.name))
-                try std.testing.expect(std.mem.eql(u8, plain.sql, statement) or std.mem.eql(u8, strict.sql, statement));
+            if (plain.kind == .table and createsTable(statement, plain.name) and !recreatedAfter(steps[index + 1 ..], .sqlite, plain.name)) {
+                const kept = try withoutDroppedColumns(std.testing.allocator, statement, .sqlite, plain.name, steps[index + 1 ..]);
+                defer std.testing.allocator.free(kept);
+                try std.testing.expect(std.mem.eql(u8, plain.sql, kept) or std.mem.eql(u8, strict.sql, kept));
+            }
         };
     }
 }
@@ -2344,13 +2347,13 @@ fn createsTable(statement: []const u8, name: []const u8) bool {
         statement.len > prefix.len + name.len and statement[prefix.len + name.len] == '(';
 }
 
-fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, table: []const u8, later: []const Migration) ![]u8 {
+fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, engine: Engine, table: []const u8, later: []const Migration) ![]u8 {
     var kept: std.ArrayList(u8) = .empty;
     errdefer kept.deinit(allocator);
     var lines = std.mem.splitScalar(u8, statement, '\n');
     var first = true;
     while (lines.next()) |line| {
-        if (!droppedAfter(later, table, line)) {
+        if (!droppedAfter(later, engine, table, line)) {
             if (!first) try kept.append(allocator, '\n');
             try kept.appendSlice(allocator, line);
             first = false;
@@ -2359,14 +2362,17 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, ta
     return kept.toOwnedSlice(allocator);
 }
 
-fn droppedAfter(later: []const Migration, table: []const u8, line: []const u8) bool {
+fn droppedAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) bool {
     if (line.len == 0 or line[0] != ' ') return false;
     const body = std.mem.trimStart(u8, line, " ");
     const key = std.mem.startsWith(u8, body, "KEY(");
     const column = if (key) std.mem.sliceTo(body["KEY(".len..], ')') else std.mem.sliceTo(body, ' ');
     const clause_prefix = if (key) "DROP INDEX " else "DROP COLUMN ";
     if (column.len == 0) return false;
-    for (later) |step| for (step.mysql) |statement| {
+    for (later) |step| for (switch (engine) {
+        .sqlite => step.sqlite,
+        .mysql => step.mysql,
+    }) |statement| {
         const prefix = "ALTER TABLE ";
         if (!std.mem.startsWith(u8, statement, prefix) or !std.mem.startsWith(u8, statement[prefix.len..], table) or
             statement.len <= prefix.len + table.len or statement[prefix.len + table.len] != ' ') continue;
@@ -2379,7 +2385,9 @@ fn droppedAfter(later: []const Migration, table: []const u8, line: []const u8) b
     return false;
 }
 
-fn recreatedAfter(later: []const Migration, engine: enum { sqlite, mysql }, name: []const u8) bool {
+const Engine = enum { sqlite, mysql };
+
+fn recreatedAfter(later: []const Migration, engine: Engine, name: []const u8) bool {
     for (later) |step| for (switch (engine) {
         .sqlite => step.sqlite,
         .mysql => step.mysql,
@@ -2544,6 +2552,13 @@ pub const unfold_action_for_testing: []const u8 =
     "ALTER TABLE action_operation DROP COLUMN task_id;ALTER TABLE action_operation DROP COLUMN task_server;ALTER TABLE action_operation DROP COLUMN app_restarts_left;" ++
     "ALTER TABLE action_operation DROP COLUMN app_wait_until;ALTER TABLE action_operation DROP COLUMN app_wait_ms;";
 
+pub const unfold_output_items_for_testing: []const u8 =
+    "DROP INDEX model_output_kind_history;DROP INDEX model_output_compaction_anchor;" ++
+    "CREATE INDEX model_output_call_history ON model_output_item(session_ref,session_position) WHERE item_kind=3;" ++
+    "CREATE INDEX model_output_hosted_history ON model_output_item(session_ref,session_position) WHERE item_kind=5;" ++
+    "CREATE INDEX model_output_compaction_history ON model_output_item(session_ref,session_position) WHERE item_kind=4;" ++
+    "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_ordinal) WHERE item_kind=4;";
+
 pub const unfold_model_call_for_testing: []const u8 =
     "ALTER TABLE model_call RENAME TO model_operation;" ++
     "CREATE TABLE model_tool_call(operation_id INTEGER NOT NULL, session_ref TEXT NOT NULL, call_ordinal INTEGER NOT NULL, item_ordinal INTEGER NOT NULL, name_content_id INTEGER NOT NULL, call_id_content_id INTEGER NOT NULL, arguments_content_id INTEGER NOT NULL, label TEXT, subject TEXT, field_metadata BLOB NOT NULL, rejection_code TEXT, rejection_content_id INTEGER, acceptance_position INTEGER, action_kind INTEGER, PRIMARY KEY(operation_id,call_ordinal)) STRICT, WITHOUT ROWID;" ++
@@ -2571,7 +2586,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2594,7 +2609,8 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
+            "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2712,7 +2728,11 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
             if (std.mem.eql(u8, object.name, table.name)) break object;
         } else return error.MissingTable;
         var found = false;
-        for (migrations[table.step - migration_baseline].sqlite) |statement| found = found or std.mem.eql(u8, object.sql, statement);
+        for (migrations[table.step - migration_baseline].sqlite) |statement| {
+            const kept = try withoutDroppedColumns(std.testing.allocator, statement, .sqlite, table.name, migrations[table.step - migration_baseline + 1 ..]);
+            defer std.testing.allocator.free(kept);
+            found = found or std.mem.eql(u8, object.sql, kept);
+        }
         if (!found) std.debug.print("the step from {d} does not create {s} as: {s}\n", .{ table.step, table.name, object.sql });
         try std.testing.expect(found);
     }

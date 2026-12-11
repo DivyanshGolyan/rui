@@ -39,7 +39,7 @@ fn expectDescendantHistoryCost(kind: DescendantHistory) !void {
                 "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
                 "SELECT value,'{1s}',printf('excluded-%d',value),1,value+1,1,1 FROM sequence; " ++
                 "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) VALUES('history-stop',3,'{1s}',zeroblob(32),1,'',0,0,1000000,'{1s}',NULL,{0},0,{0}+2,1,0); " ++
-                "UPDATE session SET next_position={0}+3 WHERE session_ref='{1s}'",
+                "UPDATE session_state SET next_position={0}+3 WHERE session_ref='{1s}'",
             .{ history, child.slice() },
             0,
         );
@@ -111,8 +111,8 @@ test "obligation frontier read cost is flat in finished children" {
         const seed = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode," ++
-                "output_schema_content_id,revision,next_position,created_at,created_seq,workspace_digest,workspace_key,parent_ref) " ++
-                "SELECT printf('%06d',value),'/','codex','model-a',1,1,0,NULL,1,2,1,value+100,zeroblob(32),1,'{1s}' FROM sequence; " ++
+                "output_schema_content_id,revision,created_at,created_seq,workspace_digest,workspace_key,parent_ref) " ++
+                "SELECT printf('%06d',value),'/','codex','model-a',1,1,0,NULL,1,1,value+100,zeroblob(32),1,'{1s}' FROM sequence; " ++
                 "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_at,outcome_position,outcome_content_id) " ++
                 "SELECT value,printf('%06d',value),value,value,1,'completed',1,1,1 FROM sequence",
