@@ -966,12 +966,12 @@ pub const model_connection_choice = rsql.Read(.{
 });
 const delete_model_connection_choice = rsql.Write(.{
     .sql = "DELETE FROM session_model_choice WHERE session_ref=@session(?1) AND model=?2",
-    .Args = struct { session: []const u8, model: []const u8 },
+    .Args = struct { session: rsql.SessionHead, model: []const u8 },
     .expect = .{ .at_most = 1 },
 });
 const insert_model_connection_choice = rsql.Write(.{
     .sql = "INSERT INTO session_model_choice(session_ref,model,provider) VALUES(@session(?1),?2,?3)",
-    .Args = struct { session: []const u8, model: []const u8, provider: []const u8 },
+    .Args = struct { session: rsql.SessionHead, model: []const u8, provider: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -1138,8 +1138,8 @@ pub const StartAgent = struct {
         };
         t.applied = applied;
         if (t.input.choice) |choice| {
-            r.write(delete_model_connection_choice, .{ .session = t.input.caller, .model = choice.model });
-            r.write(insert_model_connection_choice, .{ .session = t.input.caller, .model = choice.model, .provider = choice.connection });
+            r.write(delete_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model });
+            r.write(insert_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection });
         }
         t.result = std.fmt.bufPrint(t.input.result_buffer, "Started {s}.", .{applied.session.slice()}) catch unreachable;
         t.message = .ofBytes(t.input.task, false);
