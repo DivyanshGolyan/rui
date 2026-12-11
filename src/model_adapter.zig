@@ -41,7 +41,6 @@ fn rememberedOf(context: *anyopaque, session: []const u8) ?store.HistoricalResum
     const memo = memos.held(session) orelse return null;
     return .{
         .after_position = memo.history_position,
-        .validated = .{ .from = memo.view.frontier, .before = memo.admission_position },
         .keys = .{ .floor = memo.view.floor, .first_message = memo.view.first_message, .base = memo.view.base, .anchor = memo.key.anchor },
         .tool_set = memo.view.tool_set,
         .tools = if (codecs.declaresTools(memo.carry)) .declared else .all,
