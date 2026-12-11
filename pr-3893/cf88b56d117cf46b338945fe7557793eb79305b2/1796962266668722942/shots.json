@@ -1,0 +1,80 @@
+[
+  {
+    "name": "settings-connections-edit",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-edit@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf88b56d117cf46b338945fe7557793eb79305b2",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "e49acff86430280733ce6173d977d48627b85f7d495a66c4190625f83a02cc1c"
+  },
+  {
+    "name": "settings-connections-edit",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-edit@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf88b56d117cf46b338945fe7557793eb79305b2",
+    "note": "Edit prefills the saved name and endpoint and keeps the credential by default.",
+    "cells_sha256": "847171eba45d0d0937f4f67fa50b70c3052f987c0ff3c040ca8383b35bbfb3ac"
+  },
+  {
+    "name": "settings-connections-remove",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-remove@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf88b56d117cf46b338945fe7557793eb79305b2",
+    "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+    "cells_sha256": "ee4ac7ad1a22c77e3b08e9ef877bb94151a169c99b7157cf24d264a5c0000b70"
+  },
+  {
+    "name": "settings-connections-remove",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-remove@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf88b56d117cf46b338945fe7557793eb79305b2",
+    "note": "A saved edit keeps the stable ID. Removal prompts separately and explains that chats remain readable.",
+    "cells_sha256": "d9812456da950ab639710d1716bf502d62958f086f1089400a5f069ae33222f9"
+  },
+  {
+    "name": "settings-connections-removed",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-removed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf88b56d117cf46b338945fe7557793eb79305b2",
+    "note": "Cancel leaves the saved edit intact. Confirmed removal updates the saved list while the running Host stays in place.",
+    "cells_sha256": "ae52ef4d6c9463e415f16ef8ef9909ff053bd8e93d5f79806bd1cd84523e84c2"
+  },
+  {
+    "name": "settings-connections-removed",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-removed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf88b56d117cf46b338945fe7557793eb79305b2",
+    "note": "Cancel leaves the saved edit intact. Confirmed removal updates the saved list while the running Host stays in place.",
+    "cells_sha256": "95a9ab0b889f7ed13c610407cdb4a2ea631bae70828856fc8b3a190fcbe90a29"
+  }
+]
