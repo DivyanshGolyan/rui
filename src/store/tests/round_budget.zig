@@ -94,7 +94,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/readiness.zig"),
         @embedFile("../domain/reads.zig"),
         @embedFile("../domain/report.zig"),
-        @embedFile("../domain/session_link.zig"),
+        @embedFile("../domain/session_inbox.zig"),
         @embedFile("../domain/session_list_read.zig"),
         @embedFile("../domain/session_obligation.zig"),
         @embedFile("../domain/session_report_read.zig"),

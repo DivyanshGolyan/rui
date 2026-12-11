@@ -5,6 +5,7 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const store_access = @import("../access.zig");
 const rsql = @import("../rsql.zig");
+const session_inbox = @import("session_inbox.zig");
 const model_admission_domain = @import("model_admission.zig");
 const continues_without_input_sql = model_admission_domain.continues_without_input_sql;
 const failure_class = @import("../../failure_class.zig");
@@ -178,25 +179,22 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
 }
 
 pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
-    return "(SELECT count(*) FROM session child @index(session_parent) WHERE child.parent_ref=" ++ parent ++
-        " AND NOT EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=child.session_ref AND owed.settled=0))";
+    return "(SELECT count(*) FROM session child @index(session_parent) WHERE child.parent_ref=" ++ parent ++ " AND NOT " ++ session_inbox.stopOwed("child.session_ref") ++ ")";
 }
 
-const unowed_child = "NOT EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=child.session_ref AND owed.settled=0)";
 const owe_child_stops = rsql.Write(.{
     .loop_debt = true,
-    .sql = "INSERT INTO session_link(link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message,cause_position,settled) " ++
-        "SELECT ?3+(SELECT count(*) FROM session earlier WHERE earlier.parent_ref=?1 AND earlier.session_ref<child.session_ref AND " ++
-        "NOT EXISTS(SELECT 1 FROM session_link earlier_owed WHERE earlier_owed.child_ref=earlier.session_ref AND earlier_owed.settled=0))," ++
-        "?1,child.session_ref,3,NULL,NULL,0,NULL,NULL,0,?2,0 FROM session child WHERE child.parent_ref=?1 AND " ++ unowed_child,
+    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position) " ++
+        "SELECT ?3+(SELECT count(*) FROM session earlier WHERE earlier.parent_ref=?1 AND earlier.session_ref<child.session_ref AND NOT " ++ session_inbox.stopOwed("earlier.session_ref") ++ ")," ++
+        "child.session_ref,?1,'stop',NULL,NULL,NULL,0,?2 FROM session child WHERE child.parent_ref=?1 AND NOT " ++ session_inbox.stopOwed("child.session_ref"),
     .Args = struct { parent: []const u8, position: u64, first_id: u64 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
 pub fn queueOwedStops(a: anytype, parent: *const [session_id.bytes]u8, position: u64, unowed: u64) !void {
     if (unowed == 0) return;
-    const first_id = try a.identity(.link_id);
-    for (1..unowed) |_| _ = try a.identity(.link_id);
+    const first_id = try a.identity(.inbox_id);
+    for (1..unowed) |_| _ = try a.identity(.inbox_id);
     a.writeCount(owe_child_stops, .{ .parent = parent, .position = position, .first_id = first_id }, unowed);
 }
 

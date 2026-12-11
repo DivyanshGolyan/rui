@@ -212,7 +212,7 @@ const retrying_attempt = rsql.Read(.{
 });
 
 const owed_children = rsql.Read(.{
-    .sql = "SELECT child_ref FROM session_link WHERE settled=0",
+    .sql = "SELECT target_ref AS child_ref FROM session_inbox @index(session_inbox_open) WHERE applied_at=0 AND kind='stop'",
     .Args = struct {},
     .Row = struct { child_ref: Bounded(session_id.bytes) },
     .cardinality = .each,

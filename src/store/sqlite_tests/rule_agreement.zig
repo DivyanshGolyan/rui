@@ -62,6 +62,10 @@ fn stopValue(cell: ?i64) evaluator.Value {
 }
 
 pub fn Relation(comptime name: []const u8, comptime columns: []const []const u8, comptime capacity: usize) type {
+    return WordRelation(name, columns, capacity, &@as([columns.len]?[]const []const u8, @splat(null)));
+}
+
+pub fn WordRelation(comptime name: []const u8, comptime columns: []const []const u8, comptime capacity: usize, comptime words: *const [columns.len]?[]const []const u8) type {
     return struct {
         const Self = @This();
         const width = columns.len;
@@ -95,12 +99,15 @@ pub fn Relation(comptime name: []const u8, comptime columns: []const []const u8,
                 _ = c.sqlite3_reset(self.insert);
                 for (row, 0..) |cell, at| {
                     const index: c_int = @intCast(at + 1);
-                    if (cell) |value| {
+                    const word: ?[]const u8 = if (words[at]) |list| if (cell) |value| list[@intCast(value - 1)] else null else null;
+                    if (word) |text| {
+                        try sqlite.bindText(self.insert, index, text);
+                    } else if (cell) |value| {
                         try sqlite.bindI64(self.insert, index, value);
                     } else {
                         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_null(self.insert, index));
                     }
-                    self.values[self.count][at] = stopValue(cell);
+                    self.values[self.count][at] = if (word) |text| .{ .text = text } else stopValue(cell);
                 }
                 try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(self.insert));
                 self.table_rows[self.count] = &self.values[self.count];

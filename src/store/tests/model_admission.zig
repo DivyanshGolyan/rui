@@ -943,7 +943,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try submitTestMessage(&storage, &tmp, "idle-child-message", "idle-child-message", idle_child.slice(), "owed");
             var stop_parent = try completeSessionStop("parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop_parent, .{}) == .accepted);
-            for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE child_ref=?1 AND settled=0", .{owed.slice()}));
+            for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'", .{owed.slice()}));
 
             const sessions = [_]change_ring.Id{
                 idOf(lanes),     idOf(gone),       idOf(continuing), idOf(joining),   idOf(declining), idOf(asking), idOf(retrying),
@@ -1104,7 +1104,7 @@ test "the plain reads and the admission rule select what the scoped selection st
             try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
             try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
             try stop(&storage, parent, "parent-stop");
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE child_ref=?1 AND settled=0", .{child.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'", .{child.slice()}));
 
             const importing = try configureTestSession(&storage, "importing");
             const source: history_import_domain.Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "admission/conversation" };

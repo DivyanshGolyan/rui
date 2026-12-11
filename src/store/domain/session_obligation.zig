@@ -4,7 +4,7 @@ const change_ring = @import("../../change_ring.zig");
 const obligation_rule = @import("../../obligation_rule.zig");
 const session_id = @import("../../session_id.zig");
 const rsql = @import("../rsql.zig");
-const session_link = @import("session_link.zig");
+const session_inbox = @import("session_inbox.zig");
 
 pub const read = rsql.Read(.{
     .loop_debt = true,
@@ -36,24 +36,24 @@ fn queuedInputSql(comptime session: []const u8) []const u8 {
 }
 
 fn publicationSql(comptime session: []const u8) []const u8 {
-    return "(SELECT min(m.admitted_at) FROM session_link f @index(session_link_feed) " ++
-        "LEFT JOIN action_operation a ON f.kind=1 AND a.action_id=f.source_id " ++
+    return "(SELECT min(m.admitted_at) FROM session_inbox f @index(session_inbox_feed) " ++
+        "LEFT JOIN action_operation a ON f.kind='approval' AND a.action_id=f.source_id " ++
         "LEFT JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
-        "JOIN turn t ON t.turn_id=CASE WHEN f.kind=2 THEN f.source_id ELSE op.turn_id END " ++
+        "JOIN turn t ON t.turn_id=CASE WHEN f.kind='ending' THEN f.source_id ELSE op.turn_id END " ++
         "JOIN admission m ON m.admission_id=t.first_admission_id " ++
-        "WHERE f.target_ref=" ++ session ++ " AND f.position IS NULL AND " ++ session_link.forwardPresent("f") ++ ")";
+        "WHERE f.target_ref=" ++ session ++ " AND f.position IS NULL AND f.applied_at=0 AND f.kind IN ('approval','ending') AND " ++ session_inbox.present("f.source_ref") ++ ")";
 }
 
 fn owedMessageSql(comptime session: []const u8) []const u8 {
-    return "(SELECT min(m.admitted_at) FROM session_link f @index(session_link_owed_message) " ++
+    return "(SELECT min(m.admitted_at) FROM session_inbox f @index(session_inbox_open) " ++
         "JOIN turn t ON t.turn_id=f.source_id JOIN admission m ON m.admission_id=t.first_admission_id " ++
-        "WHERE f.target_ref=" ++ session ++ " AND f.message_delivered=0 AND " ++ session_link.forwardPresent("f") ++ ")";
+        "WHERE f.applied_at=0 AND f.kind='ending' AND f.target_ref=" ++ session ++ " AND f.message_delivered=0 AND " ++ session_inbox.present("f.source_ref") ++ ")";
 }
 
 const inputs = [_]rsql.Input{
     .{ .table = "admission" },
     .{ .table = "command" },
-    .{ .table = "session_link" },
+    .{ .table = "session_inbox" },
     .{ .table = "turn", .columns = &.{ "session_ref", "first_admission_id", "outcome_code" } },
     .{ .table = "session", .columns = &.{ "parent_ref", "obligation_since" } },
 };
@@ -66,7 +66,7 @@ test "only writes to what an obligation reads move it" {
     const cases = [_]struct { sql: []const u8, moves: bool }{
         .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = true },
         .{ .sql = "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2)", .moves = true },
-        .{ .sql = "UPDATE session_link SET settled=1 WHERE child_ref=?1 AND settled=0", .moves = true },
+        .{ .sql = "UPDATE session_inbox SET applied_at=1 WHERE target_ref=?1 AND applied_at=0", .moves = true },
         .{ .sql = "INSERT INTO command(command_key,session_ref) VALUES(?1,@session(?2))", .moves = true },
         .{ .sql = "INSERT INTO turn(turn_id,session_ref,outcome_code) VALUES(?1,@session(?2),NULL)", .moves = true },
         .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1", .moves = true },
@@ -194,7 +194,7 @@ fn refOf(value: ?Ref) ?obligation_rule.Ref {
 }
 
 fn parentUnlessGone(comptime column: []const u8) []const u8 {
-    return "CASE WHEN " ++ session_link.present(column) ++ " THEN " ++ column ++ " END";
+    return "CASE WHEN " ++ session_inbox.present(column) ++ " THEN " ++ column ++ " END";
 }
 
 pub const Oracle = if (@import("builtin").is_test) struct {

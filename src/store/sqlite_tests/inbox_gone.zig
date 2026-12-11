@@ -13,7 +13,7 @@ const submitTestMessage = store_testing.submitTestMessage;
 const testingStore = store_testing.testingSqliteStore;
 const expectOnlyForwardsThenIdle = @import("../sqlite_tests.zig").expectOnlyForwardsThenIdle;
 
-const answer_item = "{\"type\":\"message\",\"id\":\"link-absent-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"preserved answer\"}]}";
+const answer_item = "{\"type\":\"message\",\"id\":\"inbox-gone-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"preserved answer\"}]}";
 
 fn nextWork(storage: *Store) !?action_domain.CoreWork {
     return storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true });
@@ -59,15 +59,20 @@ fn forwardPair(storage: *Store, tmp: *std.testing.TmpDir, kind: ForwardKind, com
 fn deliverEndings(storage: *Store) !void {
     while (try nextWork(storage)) |work| {
         if (work != .ending) return;
+        try std.testing.expect(!work.ending.gone);
         try std.testing.expect(try storage.deliverChildEnding(work.ending.turn_id, .{}));
     }
 }
 
-fn unplacedForwardsFrom(storage: *Store, child: []const u8) !u64 {
-    return store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_link WHERE child_ref=?1 AND position IS NULL", .{child});
+fn goneSignalsFrom(storage: *Store, source: []const u8) !u64 {
+    return store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_inbox WHERE source_ref=?1 AND applied_at<>0 AND outcome='gone'", .{source});
 }
 
-test "a forward with a gone endpoint is never picked or delivered and later forwards run" {
+fn unplacedForwardsFrom(storage: *Store, child: []const u8) !u64 {
+    return store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_inbox WHERE source_ref=?1 AND kind IN ('approval','ending') AND position IS NULL AND applied_at=0", .{child});
+}
+
+test "a forward with a gone endpoint is closed as gone once and later forwards run" {
     for (std.enums.values(ForwardKind)) |kind| for (std.enums.values(GoneEnd)) |gone| for (std.enums.values(Deletion)) |deletion| {
         errdefer std.debug.print("kind={s} gone={s} deletion={s}\n", .{ @tagName(kind), @tagName(gone), @tagName(deletion) });
         var tmp = std.testing.tmpDir(.{});
@@ -75,56 +80,68 @@ test "a forward with a gone endpoint is never picked or delivered and later forw
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const absent = try forwardPair(&storage, &tmp, kind, "link-absent-a");
-        const present = try forwardPair(&storage, &tmp, kind, "link-absent-b");
+        const absent = try forwardPair(&storage, &tmp, kind, "inbox-gone-a");
+        const present = try forwardPair(&storage, &tmp, kind, "inbox-gone-b");
         try deliverEndings(&storage);
         const absent_forwards = try unplacedForwardsFrom(&storage, absent.child.slice());
         try std.testing.expect(absent_forwards > 0);
         const picked: ?u64 = if (deletion == .after_pick) (try nextWork(&storage)).?.forward else null;
         if (gone == .target or gone == .both) try deleteSessionRow(&storage, absent.parent.slice());
         if (gone == .child or gone == .both) try deleteSessionRow(&storage, absent.child.slice());
-        if (picked) |forward| try std.testing.expectEqual(gone == .none, try storage.deliverSessionForward(forward, .{}));
+        if (picked) |forward| try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
         try expectOnlyForwardsThenIdle(&storage);
         try std.testing.expectEqual(@as(u64, 0), try unplacedForwardsFrom(&storage, present.child.slice()));
-        try std.testing.expectEqual(if (gone == .none) 0 else absent_forwards, try unplacedForwardsFrom(&storage, absent.child.slice()));
+        try std.testing.expectEqual(@as(u64, 0), try unplacedForwardsFrom(&storage, absent.child.slice()));
+        try std.testing.expectEqual(@as(u64, 0), try goneSignalsFrom(&storage, present.child.slice()));
+        try std.testing.expectEqual(if (gone == .none) 0 else absent_forwards, try goneSignalsFrom(&storage, absent.child.slice()));
         try std.testing.expectEqual(false, storage.isFenced());
     };
 }
 
-test "a child ending owed to a gone parent settles nothing and never fences" {
+test "a child ending owed to a gone parent is closed as gone and never fences" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const parent = try configureTestSession(&storage, "link-absent-ending-parent");
-    const child = try configureTestSession(&storage, "link-absent-ending-child");
+    const parent = try configureTestSession(&storage, "inbox-gone-ending-parent");
+    const child = try configureTestSession(&storage, "inbox-gone-ending-child");
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
-    try settleChildAnswer(&storage, &tmp, "link-absent-input", child.slice());
+    try settleChildAnswer(&storage, &tmp, "inbox-gone-input", child.slice());
     const ending = (try nextWork(&storage)).?.ending;
+    try std.testing.expect(!ending.gone);
     try deleteSessionRow(&storage, parent.slice());
-    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    const gone = (try nextWork(&storage)).?.ending;
+    try std.testing.expect(gone.gone);
+    try std.testing.expectEqual(ending.inbox_id, gone.inbox_id);
+    try std.testing.expect(try storage.deliverSessionForward(gone.inbox_id, .{}));
+    try std.testing.expectEqual(@as(u64, 1), try goneSignalsFrom(&storage, child.slice()));
     try std.testing.expect(!try storage.deliverChildEnding(ending.turn_id, .{}));
     try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expectEqual(false, storage.isFenced());
 }
 
-test "an owed stop of a gone child is skipped and later core work runs" {
+test "an owed stop of a gone child is closed as gone and later core work runs" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const parent = try configureTestSession(&storage, "link-absent-skip-parent");
-    const first = try configureTestSession(&storage, "link-absent-skip-first");
-    const second = try configureTestSession(&storage, "link-absent-skip-second");
+    const parent = try configureTestSession(&storage, "inbox-gone-skip-parent");
+    const first = try configureTestSession(&storage, "inbox-gone-skip-first");
+    const second = try configureTestSession(&storage, "inbox-gone-skip-second");
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), first.slice() });
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), second.slice() });
-    var stop = try completeSessionStop("link-absent-skip-stop", parent.slice());
+    var stop = try completeSessionStop("inbox-gone-skip-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     const picked = (try nextWork(&storage)).?.stop;
     const later = if (std.mem.eql(u8, picked.session.slice(), first.slice())) second else first;
     try deleteSessionRow(&storage, picked.session.slice());
+    const gone = (try nextWork(&storage)).?.stop;
+    try std.testing.expectEqualStrings(picked.session.slice(), gone.session.slice());
+    var gone_stop = try completeSessionStop(gone.key.slice(), gone.session.slice());
+    try std.testing.expectEqualStrings("rejected", @tagName(storage.stopOwedSession(&gone_stop, .{})));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND kind='stop' AND outcome='gone'", .{picked.session.slice()}));
     const next = (try nextWork(&storage)).?.stop;
     try std.testing.expectEqualStrings(later.slice(), next.session.slice());
     var later_stop = try completeSessionStop(next.key.slice(), next.session.slice());
@@ -139,10 +156,10 @@ test "an owed stop whose cause is gone still stops the child" {
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const parent = try configureTestSession(&storage, "link-absent-cause-parent");
-    const child = try configureTestSession(&storage, "link-absent-cause-child");
+    const parent = try configureTestSession(&storage, "inbox-gone-cause-parent");
+    const child = try configureTestSession(&storage, "inbox-gone-cause-child");
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
-    var stop = try completeSessionStop("link-absent-cause-stop", parent.slice());
+    var stop = try completeSessionStop("inbox-gone-cause-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     try deleteSessionRow(&storage, parent.slice());
     const owed = (try nextWork(&storage)).?.stop;
@@ -150,7 +167,7 @@ test "an owed stop whose cause is gone still stops the child" {
     var child_stop = try completeSessionStop(owed.key.slice(), owed.session.slice());
     const reply = storage.stopOwedSession(&child_stop, .{});
     try std.testing.expectEqualStrings("accepted", @tagName(reply));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT settled FROM session_link WHERE child_ref=?1", .{child.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT applied_at<>0 FROM session_inbox WHERE target_ref=?1 AND kind='stop'", .{child.slice()}));
     try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expectEqual(false, storage.isFenced());
 }
@@ -161,14 +178,14 @@ test "a Turn ending under a gone parent queues no forward" {
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const parent = try configureTestSession(&storage, "link-absent-turn-parent");
-    const child = try configureTestSession(&storage, "link-absent-turn-child");
+    const parent = try configureTestSession(&storage, "inbox-gone-turn-parent");
+    const child = try configureTestSession(&storage, "inbox-gone-turn-child");
     try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
-    try submitTestMessage(&storage, &tmp, "link-absent-turn-input", "link-absent-turn-input", child.slice(), "answer");
+    try submitTestMessage(&storage, &tmp, "inbox-gone-turn-input", "inbox-gone-turn-input", child.slice(), "answer");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try deleteSessionRow(&storage, parent.slice());
     try settleItemsForTesting(&storage, &tmp, model, &.{answer_item}, "preserved answer");
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_link", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox", .{}));
     try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expectEqual(false, storage.isFenced());
 }
@@ -185,7 +202,7 @@ test "a pending forward from a gone child no longer holds its target's obligatio
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const pair = try forwardPair(&storage, &tmp, kind, "link-absent-owed");
+        const pair = try forwardPair(&storage, &tmp, kind, "inbox-gone-owed");
         try tests.refreshFrontierForTesting(&storage, pair.parent.slice());
         try std.testing.expect(try obligationOf(&storage, pair.parent.slice()) > 0);
         try deleteSessionRow(&storage, pair.child.slice());
@@ -203,7 +220,7 @@ test "a delivered forward from a gone child stays in its target's feed" {
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const pair = try forwardPair(&storage, &tmp, kind, "link-absent-feed");
+        const pair = try forwardPair(&storage, &tmp, kind, "inbox-gone-feed");
         try deliverEndings(&storage);
         try expectOnlyForwardsThenIdle(&storage);
         const before = try store_core.activityPageForTesting(&storage, .{ .session = pair.parent });

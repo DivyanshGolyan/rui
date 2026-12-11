@@ -1352,8 +1352,8 @@ test "a background Action alone leaves its Session and attached parent settled, 
             try expectWork(&storage, &tmp, root.slice(), "working", true);
             const child_turn = try store_testing.queryU64(&storage, "SELECT max(turn_id) FROM turn WHERE session_ref=?1", .{child.slice()});
             try std.testing.expect(try storage.deliverChildEnding(child_turn, .{}));
-            while (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE position IS NULL", .{}) != 0) {
-                const forward = try store_testing.queryU64(&storage, "SELECT min(link_id) FROM session_link WHERE position IS NULL", .{});
+            while (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind IN ('approval','ending') AND position IS NULL AND applied_at=0", .{}) != 0) {
+                const forward = try store_testing.queryU64(&storage, "SELECT min(inbox_id) FROM session_inbox WHERE kind IN ('approval','ending') AND position IS NULL AND applied_at=0", .{});
                 try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
             }
             while (try storage.admitNextModelAttempt(.{})) |admitted| try NativePromotion.finishModel(&storage, &tmp, admitted.permit.binding);
@@ -1825,7 +1825,7 @@ test "background owed stop suppresses final admission across settlement recovery
                 const binding = if (ending != .deny) (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding else null;
                 var stop = try completeSessionStop("stop-parent", parent.slice());
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_link WHERE child_ref=?1 AND settled=0", .{child.slice()}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'", .{child.slice()}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1", .{child.slice()}));
                 switch (ending) {
                     .settle => {
