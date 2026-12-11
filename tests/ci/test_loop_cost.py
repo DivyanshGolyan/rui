@@ -7,6 +7,8 @@ from pathlib import Path
 
 import loop_cost
 
+BENCH = loop_cost.PROFILES["bench"]
+
 
 def run(engine="mysql", loop_s=4.0, server_ms=400.0, calls=100, **extra):
     result = {"engine": engine, "agents": 25, "turns": 1, "calls": calls, "elapsed_s": 10.0,
@@ -24,17 +26,17 @@ def request(agent, outputs):
 
 class ModelTest(unittest.TestCase):
     def test_classify_names_the_agent_and_the_turns_last_call(self):
-        for outputs, last in ((0, False), (loop_cost.CALLS_PER_TURN - 2, False), (loop_cost.CALLS_PER_TURN - 1, True)):
+        for outputs, last in ((0, False), (BENCH.calls_per_turn - 2, False), (BENCH.calls_per_turn - 1, True)):
             with self.subTest(outputs=outputs):
-                self.assertEqual(loop_cost.classify(request(417, outputs)), loop_cost.Request(417, last))
+                self.assertEqual(loop_cost.classify(request(417, outputs), BENCH.calls_per_turn), loop_cost.Request(417, last))
 
     def test_classify_counts_only_tool_results_after_the_latest_user_message(self):
-        earlier = request(3, loop_cost.CALLS_PER_TURN - 1)[:-2]
+        earlier = request(3, BENCH.calls_per_turn - 1)[:-2]
         body = earlier + b"," + request(3, 0)[len(b'{"input": ['):]
-        self.assertEqual(loop_cost.classify(body), loop_cost.Request(3, False))
+        self.assertEqual(loop_cost.classify(body, BENCH.calls_per_turn), loop_cost.Request(3, False))
 
     def test_classify_leaves_unknown_requests_unowned(self):
-        self.assertEqual(loop_cost.classify(b'{"input":[]}'), loop_cost.Request(None, False))
+        self.assertEqual(loop_cost.classify(b'{"input":[]}', BENCH.calls_per_turn), loop_cost.Request(None, False))
 
     def test_events_wait_for_the_first_token_then_follow_the_token_rate(self):
         first = loop_cost.FIRST_TOKEN_S
@@ -48,9 +50,23 @@ class ModelTest(unittest.TestCase):
             done = [json.loads(e[6:]) for e in events if e.startswith(b"data: {")]
             return [p["item"]["type"] for p in done if p["type"] == "response.output_item.done"]
 
-        self.assertEqual(items(loop_cost.sse_events("r1", True)), ["message", "function_call"])
-        self.assertEqual(items(loop_cost.sse_events("r1", False)), ["message"])
-        self.assertEqual(loop_cost.sse_events("r1", False)[-1], b"data: [DONE]\n\n")
+        self.assertEqual(items(loop_cost.sse_events("r1", True, BENCH, 1)), ["message", "function_call"])
+        self.assertEqual(items(loop_cost.sse_events("r1", False, BENCH, 1)), ["message"])
+        self.assertEqual(loop_cost.sse_events("r1", False, BENCH, 1)[-1], b"data: [DONE]\n\n")
+
+    def test_profiles_size_replies_and_tool_output(self):
+        def done(events, kind):
+            payloads = [json.loads(e[6:]) for e in events if e.startswith(b"data: {")]
+            return next(p["item"] for p in payloads if p["type"] == "response.output_item.done" and p["item"]["type"] == kind)
+
+        real = loop_cost.PROFILES["real"]
+        for profile in (BENCH, real):
+            with self.subTest(profile=profile):
+                message = done(loop_cost.sse_events("r1", True, profile, 1), "message")
+                self.assertEqual(len(message["content"][0]["text"]), profile.reply_bytes)
+        self.assertIn("head -c 4096", real.command(1))
+        self.assertIn(f"head -c {150 * 1024}", real.command(real.big_every))
+        self.assertEqual(BENCH.command(1), BENCH.command(16))
 
 
 class CostTest(unittest.TestCase):
@@ -98,7 +114,8 @@ class CostTest(unittest.TestCase):
     def test_compare_refuses_runs_of_different_workloads(self):
         self.assertEqual(loop_cost.compare([run(), run()], [run(), run()]).regressed, [])
         for base, head in (([run("sqlite")], [run()]), ([run()], [run(agents=1000)]), ([run()], [run(turns=2)]),
-                           ([run(), run(agents=1000)], [run()]), ([run()], [run(), run(turns=2)])):
+                           ([run(), run(agents=1000)], [run()]), ([run()], [run(), run(turns=2)]),
+                           ([run()], [run(profile="real")])):
             label = [loop_cost.workload(r) for r in base + head]
             with self.subTest(runs=label), self.assertRaises(ValueError):
                 loop_cost.compare(base, head)
