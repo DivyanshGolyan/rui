@@ -1651,17 +1651,38 @@ pub const Store = struct {
         timeout_ms: u64,
         faults: Faults,
     ) !?ActionAttemptAdmission {
-        return self.queue().write(admitNextActionAttemptHeld, .{ self, capacity, timeout_ms, faults });
+        var input: ActionExecutionInput = undefined;
+        return self.admitNextBash(capacity, timeout_ms, faults, &input);
     }
 
-    fn admitNextActionAttemptHeld(
-        self: *Store,
-        capacity: action_domain.Capacity,
-        timeout_ms: u64,
-        faults: Faults,
-    ) !?ActionAttemptAdmission {
+    pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+        return self.queue().write(admitNextBashHeld, .{ self, capacity, timeout_ms, faults, out });
+    }
+
+    fn admitNextBashHeld(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
         if (timeout_ms == 0 or timeout_ms > std.math.maxInt(i64)) return error.InvalidActionTimeout;
-        return transition.apply(self, action_domain.AdmitNextAttempt, .{ .io = self.io, .timeout_ms = timeout_ms, .capacity = capacity }, faults);
+        const entry = try enter(self, .none);
+        defer entry.release();
+        return entry.finishTransaction(Ordinary.none, faults, admitBashPicked(&entry, capacity, timeout_ms, faults, out));
+    }
+
+    fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+        const store = entry.store;
+        const ready = &store.identities().ready;
+        var refreshed = false;
+        while (true) {
+            const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
+            const picks: ?action_domain.Picks = if (ready.trusted()) .{ .call = if (answers.call) |pick| pick.key else null, .declined = null } else null;
+            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out } };
+            const outcome = transition.run(entry, action_domain.AdmitNextBash, &admission, faults);
+            if (!admission.missed) return outcome;
+            if (refreshed) {
+                ready.distrust();
+                continue;
+            }
+            try refreshStale(entry, answers.call.?.session);
+            refreshed = true;
+        }
     }
 
     pub fn admitActionAttempt(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {

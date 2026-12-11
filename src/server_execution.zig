@@ -2581,11 +2581,8 @@ fn admitBashAttempt(
     workspace: *Workspace,
 ) execution_turn.Admission {
     if (!coverNextCall(run)) return .retry_later;
-    const selected = (run.shared.store.nextAction(.bash, capacity) catch |err| {
-        run.shared.lifecycle.fenceDispatch("Bash Action selection", err);
-        return .retry_later;
-    }) orelse return .no_work;
-    const attempt = switch (action_attempt.admit(parts, selected, run.settings.bash_timeout_ms, bash_labels)) {
+    const input = &workspace.bash_input;
+    const attempt = switch (action_attempt.admitNextBash(parts, capacity, run.settings.bash_timeout_ms, bash_labels, input)) {
         .attempt => |attempt| attempt,
         .declined => |declined| return declined.answer(.bash),
     };
@@ -2594,13 +2591,6 @@ fn admitBashAttempt(
     moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt });
     const action_binding = attempt.binding;
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, action_binding);
-    const input = &workspace.bash_input;
-    run.shared.store.readActionExecutionInput(.bash, action_binding, input) catch |err| {
-        settleActionFailure(slot, .storage_failed, "Bash input could not be read.");
-        finishCustodyNow(run, slot);
-        if (run.shared.store.isFenced()) run.shared.lifecycle.fenceDispatch("Bash canonical input", err);
-        return .admitted;
-    };
     const arguments = run.shared.store.openContent(input.arguments) catch |err| {
         settleActionFailure(slot, .storage_failed, "Bash input could not be opened.");
         finishCustodyNow(run, slot);
