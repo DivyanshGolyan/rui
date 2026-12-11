@@ -621,7 +621,8 @@ test "tool membership settlement fences an offered nonbuiltin with a corrupt own
                 const session = try configureMembership(&storage, &.{"fetch_page"}, null);
                 try store_testing.submitTestMessage(&storage, &tmp, "membership-input", "membership-message", session.slice(), "classify");
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try store_testing.exec(&storage, "UPDATE tool_record SET owner=?1,server='' WHERE name='fetch_page'", .{owner});
+                var detail: [64]u8 = undefined;
+                try store_testing.exec(&storage, "UPDATE tool_set SET detail=?1", .{try std.fmt.bufPrint(&detail, "{{\"{s}\":[\"fetch_page\"]}}", .{owner})});
                 const calls = [_]TestingCall{membershipCall("fetch_page")};
                 try std.testing.expectError(error.CorruptStore, settleCallsForTesting(&storage, &tmp, binding, "membership-corrupt", &calls));
                 try std.testing.expect(storage.isFenced());
