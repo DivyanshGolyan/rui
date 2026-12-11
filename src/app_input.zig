@@ -492,7 +492,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
                 else => return .{},
             };
             const target: ?Target = switch (hit) {
-                .feed, .connection, .model, .effort, .info => if (facts.session_open and state.listFocused()) .feed else null,
+                .feed, .connection, .model, .effort, .info => if (facts.session_open and !state.chatKeys()) .feed else null,
                 else => hit,
             };
             if (target) |destination| {
@@ -754,8 +754,8 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
         .{ .events = &.{ .footer_tab, .footer_text }, .area = .main },
         .{ .layers = &.{.main}, .events = &.{ .back_to_list, .list_click, .click_list }, .area = .list },
         .{ .events = &.{.session_closed}, .area = .list },
-        .{ .layers = &.{.main}, .areas = &.{.list}, .events = &.{.chat_click}, .area = .main },
-        .{ .layers = &.{.main}, .areas = &.{ .main, .settings_row, .button }, .events = &.{.chat_click} },
+        .{ .layers = &.{.main}, .areas = &.{ .list, .settings_row }, .events = &.{.chat_click}, .area = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .main, .button }, .events = &.{.chat_click} },
         .{ .layers = &.{.main}, .events = &.{ .focus_input, .focus_feed, .focus_chat, .show_main }, .area = .main },
         .{ .layers = &.{ .main, .settings }, .events = &.{.open_settings}, .layer = .settings, .area = .main },
         .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{.open_settings}, .layer = .sign_in_over_settings, .area = .main },
@@ -932,18 +932,30 @@ test "App input list activation restores chat focus and a blank pane press cross
 
 test "App input leaves chat gestures to their widgets while the composer takes focus on press" {
     for ([_]?Target{ null, .feed, .connection, .model, .effort, .info }) |target| {
-        for (std.enums.values(Field)) |field| {
-            var state: State = .{ .field = field };
+        for ([_]Area{ .main, .{ .button = .stop }, .list, .settings_row }) |area| for (std.enums.values(Field)) |field| {
+            var state: State = .{ .area = area, .field = field };
             const original = state;
             const facts: Facts = .{ .session_open = true, .mouse_target = target };
-            for ([_]Input.Mouse{ .chat_click, .motion, .click }) |mouse| {
+            const press = step(&state, facts, .{ .mouse = .chat_click });
+            switch (area) {
+                .main, .button => {
+                    try std.testing.expectEqual(Effects{}, press);
+                    try std.testing.expectEqualDeep(original, state);
+                },
+                .list, .settings_row => {
+                    try std.testing.expectEqual(Target.feed, currentFocus(state));
+                    try std.testing.expectEqual(@as(?Effects.Focus, .main), press.focus);
+                },
+            }
+            const pressed = state;
+            for ([_]Input.Mouse{ .motion, .click }) |mouse| {
                 try std.testing.expectEqual(Effects{}, step(&state, facts, .{ .mouse = mouse }));
-                try std.testing.expectEqualDeep(original, state);
+                try std.testing.expectEqualDeep(pressed, state);
             }
             const composer = step(&state, .{ .session_open = true, .mouse_target = .input }, .{ .mouse = .chat_click });
             try std.testing.expectEqual(@as(?Field, .input), composer.field);
             try std.testing.expect(state.draftFocused());
-        }
+        };
     }
 }
 
