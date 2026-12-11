@@ -2397,4 +2397,16 @@ pub const steps = [_]Step{
             "ALTER TABLE turn DROP COLUMN continuation_operation_id",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN effort_binding INTEGER CHECK(effort_binding IS NULL OR effort_binding>=0)",
+            "ALTER TABLE session_state ADD COLUMN effort_revision INTEGER NOT NULL DEFAULT 0 CHECK(effort_revision>=0)",
+            "ALTER TABLE session_state ADD COLUMN effort_first TEXT CHECK(effort_first IS NULL OR (effort_first='none' OR effort_first='low' OR effort_first='medium' OR effort_first='high' OR effort_first='xhigh' OR effort_first='max'))",
+            "ALTER TABLE session_state ADD COLUMN effort_last TEXT CHECK(effort_last IS NULL OR (effort_last='none' OR effort_last='low' OR effort_last='medium' OR effort_last='high' OR effort_last='xhigh' OR effort_last='max'))",
+            "ALTER TABLE session_state ADD COLUMN effort_override TEXT CHECK(effort_override IS NULL OR (effort_override='none' OR effort_override='low' OR effort_override='medium' OR effort_override='high' OR effort_override='xhigh' OR effort_override='max'))",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN effort_binding BIGINT AFTER turn_continues, ADD COLUMN effort_revision BIGINT NOT NULL DEFAULT 0 AFTER effort_binding, ADD COLUMN effort_first VARCHAR(6) AFTER effort_revision, ADD COLUMN effort_last VARCHAR(6) AFTER effort_first, ADD COLUMN effort_override VARCHAR(6) AFTER effort_last",
+        },
+    },
 };
