@@ -2418,6 +2418,14 @@ pub const steps = [_]Step{
         },
     },
     .{
+        .sqlite = &.{},
+        .mysql = &.{
+            "ALTER TABLE content ADD COLUMN head LONGBLOB",
+            "UPDATE content c JOIN content_chunk k ON k.content_id=c.content_id AND k.chunk_index=0 SET c.head=k.bytes",
+            "DELETE FROM content_chunk WHERE chunk_index=0",
+        },
+    },
+    .{
         .sqlite = &.{
             "ALTER TABLE session_state ADD COLUMN context TEXT CHECK(context IS NULL OR length(CAST(context AS BLOB)) BETWEEN 2 AND 2048)",
             "ALTER TABLE session_state ADD COLUMN context_base_position INTEGER NOT NULL DEFAULT 0 CHECK(context_base_position>=0)",
