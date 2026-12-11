@@ -1073,6 +1073,7 @@ fn readPrefixSealHeld(self: *Store, binding: AttemptBinding) !?PrefixSeal {
 }
 
 const session_prefix_seal = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT state.prefix_seal FROM model_call o JOIN session_state state ON state.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct { prefix_seal: ?[prefix_seal.encoded_bytes]u8 },
