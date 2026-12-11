@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "markdown-wrapped",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-wrapped@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2121f40d5b5e5b0e23a6ffc8616766c0cb324f17",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "c6869760325493b2502247a952c092ee02a44239d9c3e2f8564452b56f9b5330"
+      }
+    },
+    {
+      "name": "markdown-wrapped",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-wrapped@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "2121f40d5b5e5b0e23a6ffc8616766c0cb324f17",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "f3361fa36b29605822cb267539355cdaf5b7c6ef2860e1df3458681cde8e344f"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
