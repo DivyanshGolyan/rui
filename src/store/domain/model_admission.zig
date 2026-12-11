@@ -87,27 +87,18 @@ pub fn firstQueuedAfterSql(comptime session: []const u8, comptime after: []const
 }
 const continues_flag_sql = "(SELECT continues_state.turn_continues FROM session_state continues_state WHERE continues_state.session_ref=active.session_ref)";
 const continues_sql = continues_flag_sql ++ "=1";
-fn takesLaterInputSql(comptime continues: []const u8) []const u8 {
-    return "NOT EXISTS(SELECT 1 FROM admission initial WHERE initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref AND initial.retry_turn_id IS NOT NULL " ++
-        "AND " ++ continues ++ " AND NOT EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0))";
-}
-const takes_later_input_sql = takesLaterInputSql(continues_sql);
-fn openTurnTakesInputSql(comptime continues: []const u8) []const u8 {
-    return "EXISTS(" ++
-        " SELECT 1 FROM turn active JOIN model_call current ON current.operation_id=active.operation_id AND current.session_ref=active.session_ref " ++
-        " WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
-        " AND " ++ takesLaterInputSql(continues) ++ " AND " ++ continues_with_input_sql ++
-        ")";
-}
-const open_turn_takes_input_sql = openTurnTakesInputSql(continues_sql);
-/// MySQL: a write may not read the table it changes in a subquery (error 1093), so a write to
-/// session_state passes its own row's turn_continues as `continues`.
-fn runnableEligibilitySql(comptime continues: []const u8) []const u8 {
-    return queued_input_sql ++ " AND (NOT EXISTS(" ++
-        " SELECT 1 FROM turn active WHERE active.session_ref=m.session_ref AND active.outcome_at=0" ++
-        ") OR " ++ openTurnTakesInputSql(continues) ++ ")";
-}
-const runnable_eligibility_sql = runnableEligibilitySql(continues_sql);
+const takes_later_input_sql = "NOT EXISTS(SELECT 1 FROM admission initial WHERE initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref AND initial.retry_turn_id IS NOT NULL " ++
+    "AND " ++ continues_sql ++ " AND NOT EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0))";
+const open_turn_takes_input_sql =
+    "EXISTS(" ++
+    " SELECT 1 FROM turn active JOIN model_call current ON current.operation_id=active.operation_id AND current.session_ref=active.session_ref " ++
+    " WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
+    " AND " ++ takes_later_input_sql ++ " AND " ++ continues_with_input_sql ++
+    ")";
+const runnable_eligibility_sql =
+    queued_input_sql ++ " AND (NOT EXISTS(" ++
+    " SELECT 1 FROM turn active WHERE active.session_ref=m.session_ref AND active.outcome_at=0" ++
+    ") OR " ++ open_turn_takes_input_sql ++ ")";
 const Selection = struct {
     session: rsql.SessionHead,
     first_admission: rsql.Positive,
@@ -452,8 +443,9 @@ fn historyBytesSql(comptime session: []const u8, comptime usage_position: []cons
         "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ usage_position ++ ")";
 }
 
-fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime entries: ?[]const u8, comptime pending: ?[]const u8, comptime require_parts: ?[]const u8, comptime eligibility: []const u8) []const u8 {
+fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime entries: ?[]const u8, comptime batch_first: ?[]const u8, comptime require_parts: ?[]const u8) []const u8 {
     const pending_prefix = " AND m.admission_id<=" ++ cutoff;
+    const pending_rule = if (batch_first) |first| queued_input_sql ++ " AND m.admission_id>=" ++ first else runnable_eligibility_sql;
     const aggregate = if (require_parts != null) "CASE WHEN @count_where(c.form<>0)=0 THEN coalesce(sum(c.byte_length),0) END" else "coalesce(sum(c.byte_length),0)";
     const later = "max(" ++ usage_position ++ "," ++ frontier ++ ")";
     const terms = .{
@@ -470,10 +462,10 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position>" ++ later ++ ") + " ++
             "(SELECT " ++ aggregate ++ " FROM action_operation a " ++ content_domain.Field.joinStored("c", "a.resolution_content_id") ++
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position IS NULL AND a.acceptance_position>" ++ later ++ "))",
-        pending orelse "(SELECT " ++ aggregate ++ " FROM admission m " ++ content_domain.Field.joinStored("c", "m.content_id") ++
-            "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND m.source_kind IS NOT NULL AND " ++ eligibility ++ ")",
+        "(SELECT " ++ aggregate ++ " FROM admission m " ++ content_domain.Field.joinStored("c", "m.content_id") ++
+            "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND m.source_kind IS NOT NULL AND " ++ pending_rule ++ ")",
         "(SELECT coalesce(sum(c.byte_length),0) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
-            content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ eligibility ++ ") + " ++
+            content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ pending_rule ++ ") + " ++
             agents_md_domain.pendingBytesSql(session),
         "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
             "WHERE r.session_ref=" ++ session ++ " AND r.revision>coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1) " ++
@@ -719,7 +711,7 @@ const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM a
 const report_cutoff = "(SELECT cutoff FROM batch)";
 
 const context_bytes = rsql.Read(.{
-    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, null, "classify", runnable_eligibility_sql) ++ " AS uncovered_bytes",
+    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, null, "classify") ++ " AS uncovered_bytes",
     .Args = struct { session: []const u8, covered: u64, frontier: u64, results: u64 },
     .Row = struct { uncovered_bytes: ?u64 },
     .cardinality = .one,
@@ -727,7 +719,7 @@ const context_bytes = rsql.Read(.{
 pub const context_bytes_sql = context_bytes.sql;
 
 const context_compound_bytes = rsql.Read(.{
-    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, null, null, runnable_eligibility_sql) ++ " AS uncovered_bytes",
+    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, null, null) ++ " AS uncovered_bytes",
     .Args = context_bytes.Args,
     .Row = struct { uncovered_bytes: u64 },
     .cardinality = .one,
@@ -1012,13 +1004,11 @@ pub const AdmissionPreparation = struct {
 
 pub const Pressure = turn_policy.Pressure;
 
-const guard_eligibility_sql = runnableEligibilitySql("session_state.turn_continues=1");
-
 const within_pressure = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND " ++
-        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, null, "?5", guard_eligibility_sql) ++ "<?5",
-    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, cutoff: u64 },
+        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, "?7", "?5") ++ "<?5",
+    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, cutoff: u64, first: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });
 
@@ -1027,8 +1017,8 @@ const parts_corrected_history_sql = "(" ++ historyBytesSql("@session(?1)", "?2",
 const within_compound_pressure = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND " ++
-        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", parts_corrected_history_sql, null, null, guard_eligibility_sql) ++ "<?5",
-    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64 },
+        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", parts_corrected_history_sql, "?9", null) ++ "<?5",
+    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64, first: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });
 
@@ -1578,6 +1568,7 @@ pub const AdmitModel = struct {
                             .manifest_bytes = prepared.read.total.manifest_bytes,
                             .text_bytes = prepared.read.total.text_bytes,
                             .cutoff = selection.cutoff.get(),
+                            .first = first_admission,
                         } },
                     }
                 },
@@ -1591,6 +1582,7 @@ pub const AdmitModel = struct {
                         .results = coverage.results,
                         .limit = limit,
                         .cutoff = selection.cutoff.get(),
+                        .first = first_admission,
                     } };
                 },
             }
