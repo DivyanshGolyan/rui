@@ -55,9 +55,8 @@ pub const session_facts = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
-        "owed AS (SELECT target_ref AS child_ref FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref" ++ in_batch ++ " GROUP BY target_ref)," ++
         "opened AS (SELECT session_ref,count(*) AS actions FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
-        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued,queued.last AS queued_last," ++
+        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last," ++
         "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
         "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
         "initial.retry_turn_id IS NOT NULL AS retry_start," ++
@@ -72,7 +71,7 @@ pub const session_facts = rsql.Read(.{
         "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
         "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
         "LEFT JOIN model_call current ON current.operation_id=active.operation_id " ++
-        "LEFT JOIN owed ON owed.child_ref=s.session_ref LEFT JOIN queued ON queued.session_ref=s.session_ref " ++
+        "LEFT JOIN queued ON queued.session_ref=s.session_ref " ++
         "LEFT JOIN opened ON opened.session_ref=s.session_ref " ++
         "WHERE s.session_ref" ++ in_batch,
     .Args = Named,
@@ -117,9 +116,8 @@ test "only writes to what a Session's readiness reads move it" {
 
 pub const session_heads = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH owed AS (SELECT target_ref AS child_ref FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref" ++ in_batch ++ " GROUP BY target_ref) " ++
-        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,state.detail " ++
-        "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref LEFT JOIN owed ON owed.child_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
+    .sql = "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,state.detail " ++
+        "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
     .Args = Named,
     .Row = HeadRow,
     .cardinality = .each,
@@ -129,7 +127,6 @@ pub const HeadRow = struct {
     session_ref: Ref,
     provider: connection.Name,
     importing: bool,
-    owed: bool,
     detail: ?Bounded(session_state.detail.max_bytes),
 
     pub fn stored(row: *const HeadRow) ?session_state.State {
@@ -141,7 +138,6 @@ pub const HeadRow = struct {
         return .{
             .provider = null,
             .importing = row.importing,
-            .owed = row.owed,
             .queued = if (head.queue) |queue| queue.first else null,
             .turn = if (head.turn) |turn| turn.facts else null,
         };
@@ -152,7 +148,6 @@ pub const SessionRow = struct {
     session_ref: Ref,
     provider: connection.Name,
     importing: bool,
-    owed: bool,
     queued: ?rsql.Positive,
     queued_last: ?rsql.Positive,
     operation: ?rsql.Positive,
@@ -178,7 +173,6 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
     return .{
         .provider = null,
         .importing = row.importing,
-        .owed = row.owed,
         .queued = key(row.queued),
         .turn = if (row.operation) |operation| .{
             .operation = operation.get(),
@@ -348,7 +342,7 @@ pub const Picked = struct {
             picked.damaged = true;
             return false;
         };
-        picked.facts = .{ .importing = row.importing, .owed = row.owed, .turn = if (head.turn) |turn| .{
+        picked.facts = .{ .importing = row.importing, .turn = if (head.turn) |turn| .{
             .id = turn.id,
             .first_admission = turn.first_admission,
             .input_cutoff = turn.input_cutoff,

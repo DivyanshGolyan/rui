@@ -1024,11 +1024,8 @@ const written_indexes = [_]Index{
     .{ .name = "model_call_compaction_bases", .table = "model_call", .columns = &.{ "session_ref", "admission_position" }, .where = "purpose=1 AND " ++ resolutionIs("resolution_code", .compacted) },
     .{ .name = "model_call_import_ordinal", .table = "model_call", .columns = &.{ "session_ref", "import_ordinal" } },
     .{ .name = "model_output_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" } },
-    .{ .name = "model_output_call_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=3" },
-    .{ .name = "model_output_hosted_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=5" },
-    .{ .name = "model_output_compaction_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=4" },
-    .{ .name = "model_output_reasoning_history", .table = "model_output_item", .columns = &.{ "session_ref", "session_position" }, .where = "item_kind=1" },
-    .{ .name = "model_output_compaction_anchor", .table = "model_output_item", .columns = &.{ "operation_id", "item_ordinal" }, .where = "item_kind=4" },
+    .{ .name = "model_output_kind_history", .table = "model_output_item", .columns = &.{ "session_ref", "item_kind", "session_position" } },
+    .{ .name = "model_output_compaction_anchor", .table = "model_output_item", .columns = &.{ "operation_id", "item_kind", "item_ordinal" } },
     .{ .name = "turn_session_latest", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" } },
     .{ .name = "turn_outcome_position", .table = "turn", .columns = &.{ "session_ref", "outcome_position" } },
 };

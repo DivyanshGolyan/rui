@@ -2335,6 +2335,23 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "DROP INDEX model_output_call_history",
+            "DROP INDEX model_output_hosted_history",
+            "DROP INDEX model_output_compaction_history",
+            "DROP INDEX model_output_reasoning_history",
+            "DROP INDEX model_output_compaction_anchor",
+            "CREATE INDEX model_output_kind_history ON model_output_item(session_ref,item_kind,session_position)",
+            "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_kind,item_ordinal)",
+        },
+        .mysql = &.{
+            "ALTER TABLE model_output_item DROP INDEX model_output_call_history, DROP INDEX model_output_hosted_history, DROP INDEX model_output_compaction_history, DROP INDEX model_output_reasoning_history, DROP INDEX model_output_compaction_anchor",
+            "ALTER TABLE model_output_item DROP COLUMN model_output_call_history_lead, DROP COLUMN model_output_hosted_history_lead, DROP COLUMN model_output_compaction_history_lead, DROP COLUMN model_output_reasoning_history_lead, DROP COLUMN model_output_compaction_anchor_lead",
+            "CREATE INDEX model_output_kind_history ON model_output_item(session_ref,item_kind,session_position)",
+            "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_kind,item_ordinal)",
+        },
+    },
+    .{
+        .sqlite = &.{
             "CREATE TABLE session_model_choice(session_ref TEXT NOT NULL REFERENCES session(session_ref), model TEXT NOT NULL CHECK(length(CAST(model AS BLOB)) BETWEEN 1 AND 256), provider TEXT NOT NULL CHECK(length(CAST(provider AS BLOB)) BETWEEN 1 AND 16 AND provider GLOB '[a-z]*' AND (provider NOT GLOB '*[^a-z0-9_-]*' AND length(provider)=length(CAST(provider AS BLOB)))), PRIMARY KEY(session_ref,model)) STRICT, WITHOUT ROWID",
             "ALTER TABLE session_model_choice ADD COLUMN created_at INTEGER",
             "ALTER TABLE session_model_choice ADD COLUMN updated_at INTEGER",

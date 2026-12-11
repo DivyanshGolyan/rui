@@ -1385,6 +1385,22 @@ const NativeTurn = struct {
         return runsBash(&self.run.slots) or self.mcp.any() or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
     }
 
+    pub noinline fn applyOwedStops(self: *NativeTurn) error{Fence}!bool {
+        var drain: execution_turn.StopDrain = .{};
+        while (true) {
+            const owed = self.run.shared.store.nextOwedStop() catch |err| {
+                self.run.shared.lifecycle.fenceDispatch("owed stop read", err);
+                self.fenced = true;
+                return error.Fence;
+            };
+            if (!drain.take(if (owed) |*found| found.inbox_id else null)) return drain.progressed();
+            if (runOwedStop(self.run, &owed.?) != .admitted) {
+                self.fenced = true;
+                return error.Fence;
+            }
+        }
+    }
+
     pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
         const active_slots = ActiveSlots{ .slots = &self.run.slots, .mcp = self.mcp, .images = self.images, .watches = self.watches, .timers = self.timers };
         const active_actions = store_module.ActiveOperationFilter{
@@ -2272,7 +2288,6 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
         return .retry_later;
     }) orelse return .no_work;
     return switch (work) {
-        .stop => |*owed| runOwedStop(run, owed),
         .mcp => |call| mcp.admit(attempts, toolResults(run), run.settings.mcp_servers, call),
         .read_image => |call| if (images) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .github_pr_watch => |call| if (watches) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,

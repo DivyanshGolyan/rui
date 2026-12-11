@@ -449,7 +449,7 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
         entries orelse historyBytesSql(session, usage_position, aggregate),
         "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
             "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
-            "FROM model_call b @index(model_call_compaction_bases) CROSS JOIN model_output_item anchor ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
+            "FROM model_call b @index(model_call_compaction_bases) CROSS JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
             "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b") ++ "),0)))",
         "(SELECT coalesce(sum(c.byte_length),0) FROM model_call o @index(model_call_context_history) " ++
             "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref AND tool_call.item_kind=3 " ++
@@ -1664,14 +1664,13 @@ pub const AdmitModel = struct {
                 .import_ordinal = null,
             },
         });
-        const position = opened.position;
         if (t.input.faults.attempt_before_commit) return error.InjectedAttemptCommitFailure;
         t.binding = opened.binding;
         if (t.input.start) |starting| if (starting.start.open(t.binding)) {
             t.opened = true;
             const request = &t.input.scratch.request;
             request.* = .init(starting.start.view, starting.start.settings, starting.selector);
-            request.readAhead(starting.start, &admitting.session.ref, position);
+            request.readAhead(starting.start, &admitting.session.ref);
         };
         return .commit;
     }

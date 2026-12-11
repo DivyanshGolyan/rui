@@ -853,7 +853,7 @@ test "child ending Message includes bounded provider report done answer and quie
                 } else if (ending == .quiet) {
                     var stop = try completeSessionStop("report-parent-stop", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                    const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.stop;
+                    const owed = (try storage.nextOwedStop()).?;
                     var child_stop: protocol.SessionStopCommand = .{ .key = owed.key, .session = child };
                     try std.testing.expect(storage.stopOwedSession(&child_stop, .{}) == .accepted);
                 } else {
@@ -922,7 +922,7 @@ test "child ending forward is the single durable owed fact across recovery for e
                     var stop = try completeSessionStop("once-stop", if (ending == .quiet) parent.slice() else child.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     if (ending == .quiet) {
-                        const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.stop;
+                        const owed = (try storage.nextOwedStop()).?;
                         var child_stop: protocol.SessionStopCommand = .{ .key = owed.key, .session = child };
                         try std.testing.expect(storage.stopOwedSession(&child_stop, .{}) == .accepted);
                     }

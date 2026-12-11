@@ -433,7 +433,6 @@ pub const OwedEnding = struct {
 };
 
 pub const CoreWork = union(enum) {
-    stop: OwedStop,
     ending: OwedEnding,
     forward: u64,
     auto_deny: struct { action_id: u64, session: Bounded(session_id.max_reference_bytes) },
@@ -500,8 +499,22 @@ pub const CoreSelection = struct {
     }
 };
 
+pub fn nextOwedStop(a: anytype) !?OwedStop {
+    const links = a.store.links();
+    if (links.stopsQuiet()) return null;
+    const seen = links.writes;
+    var found: owed_stop.Result = null;
+    a.read(owed_stop, .{}, &found);
+    try a.run();
+    links.foundStops(seen, found != null);
+    const owed = if (found) |*row| row else return null;
+    var work: OwedStop = .{ .inbox_id = owed.inbox_id.get(), .session = owed.target_ref, .key = .{} };
+    var buffer: [idempotency_key.max_bytes]u8 = undefined;
+    try work.key.set(try owedStopKey(&buffer, owed.target_ref.slice(), owed.cause_ref.slice(), owed.cause_position));
+    return work;
+}
+
 pub const WorkProbe = struct {
-    stop: owed_stop.Result = null,
     ending: owed_ending.Result = null,
     forward: forward_domain.next.Result = null,
     seen: ?u64 = null,
@@ -510,7 +523,6 @@ pub const WorkProbe = struct {
         probe.* = .{};
         if (a.store.links().quiet()) return;
         probe.seen = a.store.links().writes;
-        a.read(owed_stop, .{}, &probe.stop);
         a.read(owed_ending, .{}, &probe.ending);
         a.read(forward_domain.next, .{}, &probe.forward);
     }
@@ -520,7 +532,7 @@ pub const WorkProbe = struct {
     }
 
     pub fn linked(probe: *const WorkProbe) bool {
-        return probe.stop != null or probe.ending != null or probe.forward != null;
+        return probe.ending != null or probe.forward != null;
     }
 };
 
@@ -537,12 +549,6 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
         missed.* = chosen.missed(selection.ready, selection.declined);
         if (missed.any()) return null;
     };
-    if (selection.links.stop) |owed| {
-        var work: OwedStop = .{ .inbox_id = owed.inbox_id.get(), .session = owed.target_ref, .key = .{} };
-        var buffer: [idempotency_key.max_bytes]u8 = undefined;
-        try work.key.set(try owedStopKey(&buffer, owed.target_ref.slice(), owed.cause_ref.slice(), owed.cause_position));
-        return .{ .stop = work };
-    }
     if (selection.links.ending) |owed| {
         const gone = !owed.parent_present or !owed.child_present or owed.outcome_code == null;
         var work: OwedEnding = .{
