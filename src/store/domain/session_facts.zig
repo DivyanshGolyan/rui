@@ -12,7 +12,6 @@ const turn_policy = @import("../../turn_policy.zig");
 const rules = @import("../rules/rule.zig");
 const session_state = @import("../../session_state.zig");
 const operation_effort = @import("operation_effort.zig");
-const replay_wire = @import("replay_wire.zig");
 const model_capability = @import("../../model_capability.zig");
 
 pub const batch = 8;
@@ -260,13 +259,12 @@ const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.sessio
     "WHERE NOT touched_oracle.has_state OR touched_oracle.stored_next<=touched_oracle.entry_end OR touched_oracle.stored_turn<>touched_oracle.open_turn OR touched_oracle.open_turns>1 " ++
     "OR touched_oracle.stored_call<>touched_oracle.open_call OR touched_oracle.stored_actions<>touched_oracle.open_actions";
 
-const effort_request = replay_wire.revisionSide("selected_revision");
+const effort_derived = operation_effort.Derived("selected_revision", "touched_oracle.admission_position", "touched_oracle.history_floor", "touched_oracle.reasoning_effort");
 const effort_expected = struct {
-    const revision = operation_effort.choiceRevisionSql("selected_revision");
-    const previous = operation_effort.previousSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request);
-    const override = operation_effort.previousOverrideSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request);
-    const update = "(CASE WHEN selected_revision.codec='openai-responses/2' AND touched_oracle.reasoning_effort IS NOT NULL AND NOT @same(touched_oracle.reasoning_effort," ++
-        operation_effort.beforeSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request, "touched_oracle.history_floor", "touched_oracle.reasoning_effort") ++ ") THEN 1 ELSE 0 END)";
+    const revision = effort_derived.source_revision;
+    const previous = effort_derived.previous;
+    const override = effort_derived.override;
+    const update = "(CASE WHEN " ++ effort_derived.update ++ " THEN 1 ELSE 0 END)";
 };
 const effort_oracle = rsql.Read(.{
     .sql = "SELECT touched_oracle.session_ref,touched_oracle.operation_id,touched_oracle.effort_source_revision," ++ effort_expected.revision ++ " AS expected_revision," ++

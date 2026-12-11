@@ -2,7 +2,7 @@ const replay_wire = @import("replay_wire.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
 
-pub fn refusedSql(comptime operation: []const u8) []const u8 {
+fn refusedSql(comptime operation: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ operation ++ ".session_ref AND refusal.revision=" ++ operation ++ ".effort_source_revision AND refusal.refused_operation_id=" ++ operation ++ ".operation_id)";
 }
 
@@ -24,7 +24,7 @@ fn priorSql(comptime projection: []const u8, comptime session: []const u8, compt
         " ORDER BY prior_effort.admission_position DESC LIMIT 1)";
 }
 
-pub fn previousSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
+fn previousSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
     return priorSql(effectiveSql("prior_effort"), session, boundary, request);
 }
 
@@ -32,7 +32,7 @@ pub fn sourceOverrideSql(comptime session: []const u8, comptime source: []const 
     return "(SELECT CASE WHEN choice.refused_operation_id IS NOT NULL THEN refused.previous_effort_override ELSE choice.reasoning_effort END FROM session_revision choice LEFT JOIN model_call refused ON refused.operation_id=choice.refused_operation_id AND refused.session_ref=choice.session_ref WHERE choice.session_ref=" ++ session ++ " AND choice.revision=" ++ source ++ ")";
 }
 
-pub fn previousOverrideSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
+fn previousOverrideSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) []const u8 {
     return priorSql(sourceOverrideSql("prior_effort.session_ref", "prior_effort.effort_source_revision"), session, boundary, request);
 }
 
@@ -49,4 +49,15 @@ pub fn beforeSql(comptime session: []const u8, comptime boundary: []const u8, co
         "LEFT JOIN session_revision effort_base_model ON effort_base_model.session_ref=effort_base.session_ref AND effort_base_model.revision=effort_base.settings_revision " ++
         "LEFT JOIN model_call retained ON retained.operation_id=(SELECT earlier.operation_id FROM model_call earlier @index(model_call_admission) WHERE earlier.session_ref=" ++ session ++ " AND (SELECT 1 FROM session_revision earlier_model WHERE earlier_model.session_ref=earlier.session_ref AND earlier_model.revision=earlier.settings_revision AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("earlier_model"), request) ++ ") IS NOT NULL AND earlier.admission_position<" ++ boundary ++ " AND earlier.admission_position>" ++ floor ++ " AND earlier.admission_position>=" ++ anchor ++ " ORDER BY earlier.admission_position DESC LIMIT 1) AND retained.session_ref=" ++ session ++ " " ++
         "LEFT JOIN model_call first_effort ON first_effort.operation_id=(SELECT first.operation_id FROM model_call first @index(model_call_admission) WHERE first.session_ref=" ++ session ++ " AND (SELECT 1 FROM session_revision first_model WHERE first_model.session_ref=first.session_ref AND first_model.revision=first.settings_revision AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_model"), request) ++ ") IS NOT NULL AND first.admission_position<" ++ boundary ++ " ORDER BY first.admission_position LIMIT 1) AND first_effort.session_ref=" ++ session ++ " WHERE effort_seed.session_ref=" ++ session ++ ")";
+}
+
+pub fn Derived(comptime revision: []const u8, comptime boundary: []const u8, comptime own_floor: []const u8, comptime effort: []const u8) type {
+    const session = revision ++ ".session_ref";
+    const request = replay_wire.revisionSide(revision);
+    return struct {
+        pub const source_revision = choiceRevisionSql(revision);
+        pub const previous = previousSql(session, boundary, request);
+        pub const override = previousOverrideSql(session, boundary, request);
+        pub const update = "(" ++ revision ++ ".codec='openai-responses/2' AND " ++ effort ++ " IS NOT NULL AND NOT @same(" ++ effort ++ "," ++ beforeSql(session, boundary, request, own_floor, effort) ++ "))";
+    };
 }
