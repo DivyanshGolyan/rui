@@ -741,7 +741,7 @@ test "a tree stop passes through a child that already owes a stop, and owes the 
                 const grandchild = try configureTestSession(&storage, try std.fmt.bufPrint(&names[2], "covered-grandchild-{s}", .{shape}));
                 try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
                 try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ child.slice(), grandchild.slice() });
-                try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ child.slice(), root.slice(), 900_000 + n });
+                try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ child.slice(), root.slice(), 900_000 - 100_000 * n });
                 var owed: [3]Session = .{ child, grandchild, grandchild };
                 var count: usize = 2;
                 if (std.mem.eql(u8, shape, "beside")) {
