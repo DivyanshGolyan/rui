@@ -528,7 +528,7 @@ pub const ConfigurationReads = struct {
             connection.Name.parse(configuration.provider.value.slice()) orelse return null
         else
             saved orelse required_settings.resolveProvider(null, served) orelse return null;
-        if (served.of(provider.slice())) |entry| return if (entry.route == .unserved) .{ .unavailable = provider } else null;
+        if (served.route(provider.slice()) != .unserved) return null;
         for (served.configured) |*entry| if (entry.value.name.eql(provider)) return .{ .unavailable = provider };
         return .{ .unknown = provider };
     }
