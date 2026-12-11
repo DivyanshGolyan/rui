@@ -9283,8 +9283,7 @@
     {
       "name": "drag-to-archive",
       "note": "A chat pressed and dragged onto Archived: the tab is shaded and the tabs line says drop here; L1 SGR press and drag",
-      "open": "Sidebar chat",
-      "needs": ["many-sessions", "chat-no-new-session"],
+      "open": "Sidebar drag control",
       "sizes": [
         "140x40"
       ],
@@ -9293,17 +9292,17 @@
       ],
       "steps": [
         {
-          "wait": "Batch job 24"
+          "wait": "Archive this chat"
         },
         {
           "mouse": {
-            "at": "Batch job 24",
+            "at": "Archive this chat",
             "do": "press"
           }
         },
         {
           "mouse": {
-            "at": "Sidebar chat",
+            "at": "Sidebar drag control",
             "do": "move"
           }
         },
@@ -9317,14 +9316,37 @@
       "expect": [
         "Archived",
         "drop here",
-        "Batch job 24"
+        "Archive this chat",
+        "Keep this conversation on screen."
+      ],
+      "cast": [
+        {
+          "label": "Sidebar drag control",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Keep this conversation on screen."
+          ]
+        },
+        {
+          "label": "Archive this chat",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Finished work to archive."
+          ]
+        }
       ]
     },
     {
       "name": "drag-dropped",
       "note": "Releasing the carried chat on Archived archives it through the archive request",
-      "open": "Sidebar chat",
-      "needs": ["many-sessions", "chat-no-new-session"],
+      "open": "Sidebar drag control",
+      "needs": [
+        "drag-to-archive"
+      ],
       "sizes": [
         "140x40"
       ],
@@ -9333,17 +9355,17 @@
       ],
       "steps": [
         {
-          "wait": "Batch job 23"
+          "wait": "Archive this chat"
         },
         {
           "mouse": {
-            "at": "Batch job 23",
+            "at": "Archive this chat",
             "do": "press"
           }
         },
         {
           "mouse": {
-            "at": "Sidebar chat",
+            "at": "Sidebar drag control",
             "do": "move"
           }
         },
@@ -9360,14 +9382,25 @@
           }
         },
         {
-          "wait": "· Archived"
+          "gone": "Archive this chat"
+        },
+        {
+          "mouse": {
+            "at": "Archived",
+            "do": "click"
+          }
+        },
+        {
+          "wait": "Archive this chat"
         }
       ],
       "expect": [
-        "· Archived"
+        "Archive this chat",
+        "Keep this conversation on screen."
       ],
       "absent": [
-        "drop here"
+        "drop here",
+        "Finished work to archive."
       ]
     },
     {
