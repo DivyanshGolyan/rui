@@ -39,6 +39,7 @@ const pending = rsql.Read(.{
 });
 
 const still_open = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT kind," ++ session_inbox.present("target_ref") ++ " AS target," ++
         "(" ++ session_inbox.present("source_ref") ++ " AND (kind<>'ending' OR EXISTS(SELECT 1 FROM turn ended WHERE ended.turn_id=source_id AND ended.session_ref=source_ref))) AS source " ++
         "FROM session_inbox WHERE inbox_id=?1 AND applied_at=0",
