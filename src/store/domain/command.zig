@@ -44,6 +44,7 @@ const reads_domain = @import("reads.zig");
 const report_domain = @import("report.zig");
 const store_schema = @import("../schema.zig");
 const rsql = @import("../rsql.zig");
+const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_access = @import("../access.zig");
 const sqlite = @import("../sqlite.zig");
 const tool_set = @import("tool_set.zig");
@@ -1053,7 +1054,14 @@ pub const StartAgent = struct {
         const configuration = t.input.configuration;
         const buffer = t.input.result_buffer;
         if (t.later.taken != null) return t.fail(r, "Rui could not start the agent: its command key is already taken. Nothing was started.");
-        if (try configuration_domain.inheritParent(configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
+        if (try configuration_domain.inheritParent(t.parentCreation(), configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
+        if (creation.connectionRefusal(t.input.served, configuration)) |refusal| {
+            const diagnostic = switch (refusal) {
+                .unknown => |name| try std.fmt.bufPrint(buffer, "Rui could not start the agent: connection '{s}' is not configured on this Host. Nothing was started.", .{name.slice()}),
+                .unavailable => |name| try std.fmt.bufPrint(buffer, "Rui could not start the agent: connection '{s}' is configured but unavailable on this Host. Nothing was started.", .{name.slice()}),
+            };
+            return t.fail(r, diagnostic);
+        }
         if (t.input.captured) |value| if (value.* == .failed)
             return t.fail(r, std.fmt.bufPrint(buffer, "{s} Nothing was started.", .{@import("../../excerpt.zig").bytePrefix(value.failed.skill.bytes, 150)}) catch unreachable);
         t.later = .{ .saved = undefined };
@@ -1078,6 +1086,10 @@ pub const StartAgent = struct {
         return writer.buffered();
     }
 
+    fn parentCreation(t: *const StartAgent) configuration_domain.ParentCreation {
+        return if (t.input.attached) .attached_agent else .standalone_agent;
+    }
+
     fn request(t: *StartAgent, r: *transition.Round(StartAgent)) configuration_domain.Request {
         return .{
             .declarations = r.declarationArena(),
@@ -1088,7 +1100,7 @@ pub const StartAgent = struct {
             .configuration = t.input.configuration,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
-            .attach_parent = t.input.attached,
+            .parent_creation = t.parentCreation(),
         };
     }
 
@@ -1638,14 +1650,16 @@ const CancelChunk = struct {
         newest: u64 = 0,
         counts: [2]u8 = .{ 0, 0 },
         older: u8 = 0,
+        last_foreground: u8 = 0,
 
-        fn add(answered: *Answered, operation: u64, background: bool) void {
+        fn add(answered: *Answered, operation: u64, background: bool, offset: u8) void {
             if (operation > answered.newest) {
                 answered.older += answered.counts[0] + answered.counts[1];
                 answered.newest = operation;
                 answered.counts = .{ 0, 0 };
             }
             if (operation == answered.newest) answered.counts[@intFromBool(background)] += 1 else answered.older += 1;
+            if (operation == answered.newest and !background) answered.last_foreground = offset;
         }
 
         fn events(answered: *const Answered) [3]session_state.Event {
@@ -1660,7 +1674,7 @@ const CancelChunk = struct {
     pub fn visit(chunk: *CancelChunk, row: *const cancellable_actions.Row) bool {
         if (chunk.len == 0) chunk.answered = .{};
         chunk.action_ids[chunk.len] = row.action_id.get();
-        chunk.answered.add(row.parent_operation_id.get(), row.background);
+        chunk.answered.add(row.parent_operation_id.get(), row.background, @intCast(chunk.len));
         chunk.len += 1;
         chunk.next = row.action_id.get() + 1;
         return chunk.len < cancel_chunk;
@@ -1857,6 +1871,7 @@ pub const StopSession = struct {
                     args.session = t.target.?.session;
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
+                    if (chunk.answered.counts[0] > 0) r.write(tool_fulfillment.group_entry, .{ .session = args.session, .operation = chunk.answered.newest, .position = args.first_position + chunk.answered.last_foreground });
                     const positions = try r.positions(t.target.?.session);
                     for (chunk.answered.events()) |answered| positions.event(answered);
                 },
@@ -2502,7 +2517,9 @@ pub const DecidePermission = struct {
                     if (r.faults().content_import) return error.InjectedContentImportFailure;
                     const positions = try r.positions(head);
                     const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
-                    r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = try positions.take(1), .session = head });
+                    const position = try positions.take(1);
+                    r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
+                    if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = head, .operation = found.parent_operation_id.get(), .position = position });
                     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
                     try t.final_input.admit(r, &found.session, command.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                     try turn_domain.queueContinuation(r, found.turn_id.get(), head);
@@ -3127,18 +3144,20 @@ pub fn projectMessage(row: anytype, excluding_stop: ?[]const u8) !MessageProject
     return projection;
 }
 
-test "cancelled Actions answer the newest operation's calls by kind and every older one as background" {
+test "cancelled Actions answer the newest operation's calls by kind and every older one as background, and place its tool group at its last foreground call" {
     const Row = struct { operation: u64, background: bool };
-    const Case = struct { rows: []const Row, newest: u64, foreground: u8, background: u8, older: u8 };
+    const Case = struct { rows: []const Row, newest: u64, foreground: u8, background: u8, older: u8, last_foreground: u8 };
     const cases = [_]Case{
-        .{ .rows = &.{}, .newest = 0, .foreground = 0, .background = 0, .older = 0 },
-        .{ .rows = &.{ .{ .operation = 40, .background = false }, .{ .operation = 40, .background = true } }, .newest = 40, .foreground = 1, .background = 1, .older = 0 },
-        .{ .rows = &.{ .{ .operation = 39, .background = false }, .{ .operation = 41, .background = false }, .{ .operation = 40, .background = true }, .{ .operation = 41, .background = true } }, .newest = 41, .foreground = 1, .background = 1, .older = 2 },
-        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 39, .background = false } }, .newest = 41, .foreground = 1, .background = 0, .older = 1 },
+        .{ .rows = &.{}, .newest = 0, .foreground = 0, .background = 0, .older = 0, .last_foreground = 0 },
+        .{ .rows = &.{ .{ .operation = 40, .background = false }, .{ .operation = 40, .background = true } }, .newest = 40, .foreground = 1, .background = 1, .older = 0, .last_foreground = 0 },
+        .{ .rows = &.{ .{ .operation = 39, .background = false }, .{ .operation = 41, .background = false }, .{ .operation = 40, .background = true }, .{ .operation = 41, .background = true } }, .newest = 41, .foreground = 1, .background = 1, .older = 2, .last_foreground = 1 },
+        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 39, .background = false } }, .newest = 41, .foreground = 1, .background = 0, .older = 1, .last_foreground = 0 },
+        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 41, .background = true }, .{ .operation = 41, .background = false } }, .newest = 41, .foreground = 2, .background = 1, .older = 0, .last_foreground = 2 },
     };
     for (cases) |case| {
         var answered: CancelChunk.Answered = .{};
-        for (case.rows) |row| answered.add(row.operation, row.background);
+        for (case.rows, 0..) |row, offset| answered.add(row.operation, row.background, @intCast(offset));
+        try std.testing.expectEqual(case.last_foreground, answered.last_foreground);
         const events = answered.events();
         try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = false, .count = case.foreground } }, events[0]);
         try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = true, .count = case.background } }, events[1]);

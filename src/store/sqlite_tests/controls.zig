@@ -269,7 +269,7 @@ test "controls wait behind an active model settlement transaction" {
     );
 }
 
-test "a stop cancels its Actions in pages of one write each, in call order at dense positions" {
+test "a stop cancels its Actions in pages of one write and one tool-group row each, in call order at dense positions" {
     inline for (.{ 0, 1, 8, 9, 13, 14, 16, 17, 26, 27 }) |count| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -303,7 +303,7 @@ test "a stop cancels its Actions in pages of one write each, in call order at de
         statements.end(storage.sqliteDatabase());
         try std.testing.expect(reply.accepted.completion == .completed);
         const pages = (count + 12) / 13;
-        const expected: u64 = if (count == 0) 13 else 14 + 2 * pages;
+        const expected: u64 = if (count == 0) 13 else 14 + 3 * pages;
         try std.testing.expectEqual(expected, statements.count);
         try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN action_operation b " ++

@@ -1609,7 +1609,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "turn", .step = 130 },
     .{ .name = "session", .step = 119 },
     .{ .name = "session_revision", .step = 120 },
-    .{ .name = "conversation_entry", .step = 131 },
+    .{ .name = "conversation_entry", .step = 136 },
     .{ .name = "model_call", .step = 132 },
     .{ .name = "model_output_item", .step = 120 },
     .{ .name = "model_output_part", .step = 120 },

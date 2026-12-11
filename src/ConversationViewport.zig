@@ -833,6 +833,10 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return hang;
         }
 
+        pub fn cellIsTruncation(_: *const Self, cell: vaxis.Cell) bool {
+            return text_cut.isMark(cell.char.grapheme, .unicode);
+        }
+
         fn printTruncated(self: *const Self, line: vaxis.Window, from: usize, end: usize, colour: bool, plain: vaxis.Style, colours: Colours) void {
             const text_bytes = self.bytes[from..end];
             if (self.shownCells(from, end) <= line.width) {
@@ -893,6 +897,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             for (self.styles[position.offset..after]) |value| lower = lower or value & user_end_bit != 0;
             if (after == self.length and self.style & user_message_bit != 0) lower = true;
             return if (lower and position.row + 1 == self.lineRows(layout, position.offset)) end else position.offset;
+        }
+
+        pub fn sentBand(self: *const Self, offset: usize, width: u16) ?Span {
+            if (self.saidAt(offset) != .sent) return null;
+            return self.lineBox(width, offset, .user_message).band;
         }
 
         pub fn saidAt(self: *const Self, offset: usize) ?Said {

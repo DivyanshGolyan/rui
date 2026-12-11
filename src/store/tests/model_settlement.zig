@@ -117,6 +117,11 @@ test "terminal call-result import and read failures preserve canonical authority
                     break;
                 } orelse return error.MissingCorruptionFailure;
                 position = entry.position;
+                if (entry.kind == .tool_results) while (view.nextToolResult() catch |err| {
+                    try std.testing.expectEqual(error.SessionDamaged, err);
+                    break;
+                }) |_| {} else continue;
+                break;
             }
             try std.testing.expect(!read_store.isFenced());
         }
