@@ -2685,7 +2685,7 @@ const Scratch = [scratch_bytes]u8;
 const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch));
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
-const accepted_settlement_growth = 16248;
+const accepted_settlement_growth = 17440;
 
 comptime {
     if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != @sizeOf(command_domain.Configuring))
