@@ -2238,4 +2238,27 @@ pub const steps = [_]Step{
             "CREATE INDEX action_operation_background_results ON action_operation(session_ref,parent_operation_id,background_position)",
         },
     },
+    .{
+        .sqlite = &.{
+            "DROP INDEX admission_pending",
+            "DROP INDEX admission_session_pending",
+            "DROP INDEX admission_person",
+            "DROP INDEX admission_unpositioned",
+            "DROP INDEX command_stop_unpositioned",
+            "DROP INDEX session_parent",
+            "CREATE INDEX admission_pending ON admission(turn_id,admission_id)",
+            "CREATE INDEX session_parent ON session(parent_ref)",
+        },
+        .mysql = &.{
+            "ALTER TABLE admission DROP INDEX admission_pending, DROP INDEX admission_session_pending, DROP INDEX admission_person, DROP INDEX admission_unpositioned",
+            "CREATE INDEX admission_pending ON admission(turn_id,admission_id)",
+            "ALTER TABLE admission DROP INDEX turn_id",
+            "ALTER TABLE admission DROP COLUMN admission_pending_lead, DROP COLUMN admission_session_pending_lead, DROP COLUMN admission_person_lead, DROP COLUMN admission_unpositioned_lead",
+            "ALTER TABLE command DROP INDEX command_stop_unpositioned",
+            "ALTER TABLE command DROP COLUMN command_stop_unpositioned_lead",
+            "ALTER TABLE session DROP INDEX session_parent",
+            "ALTER TABLE session DROP COLUMN session_parent_lead",
+            "CREATE INDEX session_parent ON session(parent_ref)",
+        },
+    },
 };

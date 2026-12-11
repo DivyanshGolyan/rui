@@ -231,7 +231,7 @@ pub const first_pick_columns = first_pick_position_columns ++ ",first_pick.admit
 pub const first_pick_content_join = " " ++ content_domain.Field.join("first_content", "first_pick.content_id");
 
 pub fn personMessageSql(comptime session: []const u8) []const u8 {
-    return "SELECT m.admitted_at FROM admission m @index(admission_person) " ++
+    return "SELECT m.admitted_at FROM admission m @index(admission_activity) " ++
         "WHERE m.session_ref=" ++ session ++ " AND " ++ rules.render(sourced_input.person("m")) ++ " ORDER BY m.admission_position DESC LIMIT 1";
 }
 
@@ -507,12 +507,12 @@ fn oldestRunningSql(comptime columns: []const u8, comptime joins: []const u8, co
 }
 
 fn pendingAfterSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
-    return "SELECT " ++ columns ++ " FROM admission @index(admission_session_pending) WHERE session_ref=" ++ session ++
+    return "SELECT " ++ columns ++ " FROM admission @index(admission_session_order) WHERE session_ref=" ++ session ++
         " AND turn_id IS NULL AND admission_id>" ++ cutoff ++ " ORDER BY admission_id LIMIT 1";
 }
 
 fn excludedByCutoffSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
-    return "SELECT " ++ columns ++ " FROM admission @index(admission_session_pending) WHERE session_ref=" ++ session ++
+    return "SELECT " ++ columns ++ " FROM admission @index(admission_session_order) WHERE session_ref=" ++ session ++
         " AND turn_id IS NULL AND admission_id<=" ++ cutoff ++ " ORDER BY admission_id DESC LIMIT 1";
 }
 
@@ -1761,7 +1761,7 @@ pub const full_messages = rsql.Page(.{
 });
 
 const unpositioned_message = rsql.Read(.{
-    .sql = "SELECT 1 AS found FROM admission @index(admission_unpositioned) WHERE session_ref=?1 AND source_kind IS NOT NULL AND admission_position IS NULL LIMIT 1",
+    .sql = "SELECT 1 AS found FROM admission @index(admission_position) WHERE session_ref=?1 AND source_kind IS NOT NULL AND admission_position IS NULL LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { found: bool },
     .cardinality = .optional,

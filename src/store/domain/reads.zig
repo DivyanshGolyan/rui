@@ -341,8 +341,8 @@ const activity_backward = ActivityPage(false);
 
 pub const activity_sequence_guard = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT 1 AS found FROM admission @index(admission_unpositioned) WHERE session_ref=?1 AND source_kind IS NOT NULL AND admission_position IS NULL " ++
-        "UNION ALL SELECT 1 FROM command @index(command_stop_unpositioned) WHERE session_ref=?1 AND session_ref IS NOT NULL AND stop_position IS NULL " ++
+    .sql = "SELECT 1 AS found FROM admission @index(admission_position) WHERE session_ref=?1 AND source_kind IS NOT NULL AND admission_position IS NULL " ++
+        "UNION ALL SELECT 1 FROM command @index(command_stop_position) WHERE session_ref=?1 AND stop_position IS NULL " ++
         "UNION ALL SELECT 1 FROM turn @index(turn_open) WHERE outcome_at=0 AND session_ref=?1 AND outcome_position IS NOT NULL " ++
         "UNION ALL SELECT 1 FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_position IS NULL AND outcome_at<>0 LIMIT 1",
     .Args = struct { session: []const u8 },
@@ -357,7 +357,7 @@ pub const queued = rsql.Read(.{
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_admission_id=m.admission_id AND e.session_position<=?2) OR " ++
         "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=?1 AND s.admission_cutoff>=m.admission_id AND s.stop_position<=?2) AS taken," ++
         content_domain.Field.columns("c", "m.content_id") ++ " " ++
-        "FROM admission m @index(admission_person) " ++ content_domain.Field.join("c", "m.content_id") ++ "WHERE m.session_ref=?1 AND " ++ rules.render(sourced_input.person("m")) ++ " " ++
+        "FROM admission m @index(admission_activity) " ++ content_domain.Field.join("c", "m.content_id") ++ "WHERE m.session_ref=?1 AND " ++ rules.render(sourced_input.person("m")) ++ " " ++
         "AND m.admission_position<=?2 ORDER BY m.admission_position DESC",
     .Args = struct { session: []const u8, position: u64 },
     .Row = struct { admission_id: rsql.Positive, admission_position: rsql.Positive, taken: bool, c_ref: rsql.Positive, c_length: ?u64, c_digest: ?[32]u8, c_private: ?bool, c_form: ?u8 },
