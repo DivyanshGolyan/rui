@@ -213,6 +213,7 @@ pub const RequestPage = struct {
     floor: Floor = .{},
     anchor: ?u64 = null,
     output_boundary: u64 = 0,
+    current_declares: CurrentDeclares = .{},
     tool_set_id: u64 = 0,
     tool_count: u64 = 0,
     next_tool: u64 = 0,
@@ -230,6 +231,17 @@ pub const RequestPage = struct {
     message_cursor: ?Mapped(content_parts.Cursor) = null,
 
     pub const ToolsAhead = enum { none, declared, all };
+
+    pub const CurrentDeclares = struct {
+        after_previous: bool = true,
+        alone: bool = true,
+        previous_position: ?u64 = null,
+
+        fn of(facts: CurrentDeclares, anchor: u64) bool {
+            const previous = facts.previous_position orelse return facts.alone;
+            return if (anchored.holds(previous, anchor)) facts.after_previous else facts.alone;
+        }
+    };
 
     const OutputPartCursor = struct {
         position: u64,
@@ -367,7 +379,7 @@ pub const RequestPage = struct {
     fn aheadWalk(self: *const RequestPage) ?Page.ToolWalk {
         return switch (self.ahead) {
             .none => null,
-            .declared => if (self.output_frontier == null) null else .{ .set = self.tool_set_id, .position = self.output_boundary },
+            .declared => if (self.output_frontier == null) null else if (self.currentDeclaration()) |current| .{ .set = current.tool_set_id, .position = current.position } else null,
             .all => if (self.tool_count == 0) null else .{ .set = self.tool_set_id, .position = 0 },
         };
     }
@@ -390,8 +402,9 @@ pub const RequestPage = struct {
         return true;
     }
 
-    pub fn currentDeclaration(self: *const RequestPage) Declaration {
+    pub fn currentDeclaration(self: *const RequestPage) ?Declaration {
         std.debug.assert(self.tool_set_id != 0 and self.output_boundary != 0);
+        if (!self.current_declares.of(declarationAnchor(keysOf(self)))) return null;
         return .{ .tool_set_id = self.tool_set_id, .position = self.output_boundary };
     }
 
@@ -845,11 +858,11 @@ const ReadAhead = struct {
     from: Resume,
     batch: BatchRead = undefined,
 
-    fn queue(ahead: *ReadAhead, a: anytype, view: *RequestPage, admission_position: u64) void {
+    fn queue(ahead: *ReadAhead, a: anytype, view: *RequestPage) void {
         const from = &ahead.from;
         const walk: ?Page.ToolWalk = switch (from.tools) {
             .none => null,
-            .declared => .{ .set = from.tool_set, .position = admission_position },
+            .declared => null,
             .all => .{ .set = from.tool_set, .position = 0 },
         };
         ahead.batch.queue(a, view, from.keys, walk, from.after_position);
@@ -880,18 +893,16 @@ pub const SettingsRead = struct {
     first: bool,
     boundary: reads_domain.First(output_boundary.Row) = .{},
     ahead: ?ReadAhead = null,
-    admission_position: u64 = 0,
 
     pub fn init(view: *RequestPage, out: *HistoricalSettings, selector: *const Bounded(store_path.max_bytes)) SettingsRead {
         return .{ .view = view, .out = out, .selector = selector, .first = view.output_frontier == null };
     }
 
-    pub fn readAhead(read: *SettingsRead, start: Start, session: []const u8, admission_position: u64) void {
+    pub fn readAhead(read: *SettingsRead, start: Start, session: []const u8) void {
         std.debug.assert(read.first);
         const remembered = start.remembered orelse return;
         const from = remembered.of(remembered.context, session) orelse return;
         read.ahead = .{ .from = from };
-        read.admission_position = admission_position;
     }
 
     pub fn queue(read: *SettingsRead, a: anytype) void {
@@ -906,7 +917,7 @@ pub const SettingsRead = struct {
         if (read.first) {
             a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &read.boundary);
         }
-        if (read.ahead) |*ahead| ahead.queue(a, view, read.admission_position);
+        if (read.ahead) |*ahead| ahead.queue(a, view);
     }
 
     pub fn followed(read: *SettingsRead) void {
@@ -1138,7 +1149,7 @@ const selected_base_sql = newestBaseSql("current.session_ref", "current.admissio
 pub fn effortBeforeSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side, comptime own_floor: []const u8, comptime first_effort: []const u8) []const u8 {
     const same = compaction_writer.replaysSql("effort_base", replay_wire.revisionSide("effort_base_model"), request);
     const floor = replay_recipe.Recipe.floorSql(same, "effort_base.history_floor", own_floor);
-    const anchor = replay_recipe.Recipe.anchorSql(same, "(SELECT min(anchor.session_position) FROM model_output_item anchor WHERE anchor.operation_id=effort_base.operation_id AND anchor.session_ref=" ++ session ++ " AND anchor.session_position>effort_base.admission_position AND anchor.item_kind=" ++ compaction_writer.itemKindSql("effort_base") ++ ")");
+    const anchor = replay_recipe.Recipe.anchorSql(same, "(SELECT min(anchor.session_position) FROM model_output_item anchor @index(model_output_compaction_anchor) WHERE anchor.operation_id=effort_base.operation_id AND anchor.session_ref=" ++ session ++ " AND anchor.session_position>effort_base.admission_position AND anchor.item_kind=" ++ compaction_writer.itemKindSql("effort_base") ++ ")");
     return "(SELECT CASE WHEN retained.operation_id IS NOT NULL THEN " ++ operation_effort.effectiveSql("retained") ++ " WHEN first_effort.operation_id IS NOT NULL THEN first_effort.reasoning_effort ELSE " ++ first_effort ++ " END FROM session effort_seed " ++
         "LEFT JOIN model_call effort_base ON effort_base.operation_id=" ++ newestBaseSql(session, boundary) ++ " AND effort_base.session_ref=" ++ session ++ " " ++
         "LEFT JOIN session_revision effort_base_model ON effort_base_model.session_ref=effort_base.session_ref AND effort_base_model.revision=effort_base.settings_revision " ++
@@ -1146,7 +1157,7 @@ pub fn effortBeforeSql(comptime session: []const u8, comptime boundary: []const 
         "LEFT JOIN model_call first_effort ON first_effort.operation_id=(SELECT first.operation_id FROM model_call first @index(model_call_admission) WHERE first.session_ref=" ++ session ++ " AND (SELECT 1 FROM session_revision first_model WHERE first_model.session_ref=first.session_ref AND first_model.revision=first.settings_revision AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_model"), request) ++ ") IS NOT NULL AND first.admission_position<" ++ boundary ++ " ORDER BY first.admission_position LIMIT 1) AND first_effort.session_ref=" ++ session ++ " WHERE effort_seed.session_ref=" ++ session ++ ")";
 }
 
-const base_anchors_from = "FROM model_output_item anchor ";
+const base_anchors_from = "FROM model_output_item anchor @index(model_output_compaction_anchor) ";
 const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base");
 
 const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
@@ -1168,7 +1179,10 @@ const output_boundary = rsql.Read(.{
         "LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
         "WHERE source.session_ref=current.session_ref AND source.admission_position>" ++ selected_floor_sql ++ " " ++
         "AND source.admission_position<current.admission_position AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
-        "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<current.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ ") AS compound_inputs " ++
+        "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<current.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ ") AS compound_inputs," ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.tool_set_id", "current.admission_position", "0") ++ ") AS declares_after_previous," ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.tool_set_id", "0", "0") ++ ") AS declares_alone," ++
+        "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=current.session_ref AND previous.admission_position<current.admission_position) AS previous_position " ++
         "FROM model_call current LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++
         "JOIN session_revision current_revision ON current_revision.session_ref=current.session_ref AND current_revision.revision=current.settings_revision " ++
         "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
@@ -1192,6 +1206,9 @@ const output_boundary = rsql.Read(.{
         anchor_bags: u64,
         first_message: u64,
         compound_inputs: bool,
+        declares_after_previous: bool,
+        declares_alone: bool,
+        previous_position: ?u64,
     },
     .cardinality = .each,
 });
@@ -1199,6 +1216,7 @@ const output_boundary = rsql.Read(.{
 fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error{CorruptStore}!void {
     view.compound_inputs = row.compound_inputs;
     view.output_boundary = row.admission_position.get();
+    view.current_declares = .{ .after_previous = row.declares_after_previous, .alone = row.declares_alone, .previous_position = row.previous_position };
     view.selected_base = if (row.operation_id) |id| id.get() else 0;
     view.output_frontier = row.frontier;
     view.anchor = if (row.anchors == 1 and row.anchor_bags == 1) (row.anchor_position orelse return error.CorruptStore).get() else null;
@@ -1418,8 +1436,18 @@ fn declared_members_where(comptime set: []const u8, comptime position: []const u
         "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce((" ++
         "SELECT previous.tool_set_id FROM model_call previous " ++
         "WHERE previous.session_ref=current.session_ref AND previous.admission_position<" ++ position ++
-        " AND previous.admission_position>=" ++ anchor ++ " ORDER BY previous.admission_position DESC LIMIT 1),0))";
+        " AND " ++ anchored.sql("previous.admission_position", anchor) ++ " ORDER BY previous.admission_position DESC LIMIT 1),0))";
 }
+
+const anchored = struct {
+    fn holds(position: u64, anchor: u64) bool {
+        return position >= anchor;
+    }
+
+    fn sql(comptime position: []const u8, comptime anchor: []const u8) []const u8 {
+        return position ++ ">=" ++ anchor;
+    }
+};
 
 const EntryBatch = struct {
     view: *RequestPage,
@@ -2197,4 +2225,19 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
 fn viewContent(view: *RequestPage, content_id: u64, row: *const content_metadata.Row, private: ?bool) error{CorruptStore}!HistoricalContent {
     if (private) |want| if (row.private != want) return error.CorruptStore;
     return .{ .view = view, .content_id = @intCast(content_id), .length = row.byte_length, .digest = row.digest };
+}
+
+test "the current call declares what its set adds over the latest earlier call, or its whole set when that call is before the anchor or absent" {
+    const cases = [_]struct { previous: ?u64, anchor: u64, after_previous: bool, alone: bool, declares: bool }{
+        .{ .previous = null, .anchor = 0, .after_previous = false, .alone = true, .declares = true },
+        .{ .previous = null, .anchor = 0, .after_previous = true, .alone = false, .declares = false },
+        .{ .previous = 4, .anchor = 0, .after_previous = false, .alone = true, .declares = false },
+        .{ .previous = 4, .anchor = 4, .after_previous = true, .alone = false, .declares = true },
+        .{ .previous = 4, .anchor = 5, .after_previous = false, .alone = true, .declares = true },
+        .{ .previous = 4, .anchor = 5, .after_previous = true, .alone = false, .declares = false },
+    };
+    for (cases) |case| {
+        const facts: RequestPage.CurrentDeclares = .{ .after_previous = case.after_previous, .alone = case.alone, .previous_position = case.previous };
+        try std.testing.expectEqual(case.declares, facts.of(case.anchor));
+    }
 }

@@ -2320,4 +2320,34 @@ pub const steps = [_]Step{
             "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,recorded_at,created_at,updated_at) SELECT o.session_ref,NULL,g.position,7,o.turn_id,o.operation_id,COALESCE(NULLIF(o.resolved_at,0),1),NULLIF(o.resolved_at,0),NULLIF(o.resolved_at,0) FROM model_call o JOIN (SELECT c.operation_id,max(coalesce(c.acceptance_position,a.background_position,a.acceptance_position)) AS position,count(*) AS calls,count(coalesce(c.acceptance_position,a.background_position,a.acceptance_position)) AS placed FROM model_output_item c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal WHERE c.item_kind=3 GROUP BY c.operation_id) g ON g.operation_id=o.operation_id WHERE o.resolution_code='tool_proposals' AND g.calls=g.placed",
         },
     },
+    .{
+        .sqlite = &.{
+            "DROP INDEX session_obligation_parent",
+            "DROP INDEX session_parent",
+            "CREATE INDEX session_obligation_parent ON session(parent_ref,obligation_since,session_ref)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session DROP INDEX session_obligation_parent",
+            "ALTER TABLE session DROP COLUMN session_obligation_parent_lead",
+            "CREATE INDEX session_obligation_parent ON session(parent_ref,obligation_since,session_ref)",
+            "ALTER TABLE session DROP INDEX session_parent",
+        },
+    },
+    .{
+        .sqlite = &.{
+            "DROP INDEX model_output_call_history",
+            "DROP INDEX model_output_hosted_history",
+            "DROP INDEX model_output_compaction_history",
+            "DROP INDEX model_output_reasoning_history",
+            "DROP INDEX model_output_compaction_anchor",
+            "CREATE INDEX model_output_kind_history ON model_output_item(session_ref,item_kind,session_position)",
+            "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_kind,item_ordinal)",
+        },
+        .mysql = &.{
+            "ALTER TABLE model_output_item DROP INDEX model_output_call_history, DROP INDEX model_output_hosted_history, DROP INDEX model_output_compaction_history, DROP INDEX model_output_reasoning_history, DROP INDEX model_output_compaction_anchor",
+            "ALTER TABLE model_output_item DROP COLUMN model_output_call_history_lead, DROP COLUMN model_output_hosted_history_lead, DROP COLUMN model_output_compaction_history_lead, DROP COLUMN model_output_reasoning_history_lead, DROP COLUMN model_output_compaction_anchor_lead",
+            "CREATE INDEX model_output_kind_history ON model_output_item(session_ref,item_kind,session_position)",
+            "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_kind,item_ordinal)",
+        },
+    },
 };
