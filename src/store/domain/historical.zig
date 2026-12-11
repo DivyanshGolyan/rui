@@ -1399,7 +1399,7 @@ const historical_entries = rsql.Read(.{
         "AND (earlier.admission_position>?3 OR earlier.operation_id=?5) UNION ALL " ++
         "SELECT g.session_position,7,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL," ++
         "source.session_ref=g.session_ref AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++
-        " AND source.output_item_count=(SELECT count(*) FROM conversation_entry item @index(conversation_entry_item) WHERE item.source_operation_id=g.source_operation_id AND item.source_item_ordinal IS NOT NULL),NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,g.source_operation_id " ++
+        ",NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,g.source_operation_id " ++
         "FROM model_call current JOIN conversation_entry g @index(conversation_entry_activity_assistant) ON g.session_ref=current.session_ref AND g.entry_kind=7 " ++
         "JOIN model_call source ON source.operation_id=g.source_operation_id " ++
         "WHERE current.operation_id=?1 AND g.session_position>?2 AND g.session_position<current.admission_position AND source.admission_position>?3 " ++
