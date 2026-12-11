@@ -661,7 +661,6 @@ const settle_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-
 fn parameters(comptime first: usize, comptime count: usize) []const u8 {
     comptime {
         @setEvalBranchQuota(20_000);
