@@ -303,7 +303,7 @@ pub const HeadsRead = struct {
 
     pub fn tell(heads: ?*const HeadsRead, touched: *change_ring.Touched) void {
         const read = heads orelse return;
-        for (read.refs[0..read.count], read.heads[0..read.count]) |*ref, head| touched.know(ref, session_state.openActions(head.state));
+        for (read.refs[0..read.count], read.heads[0..read.count]) |*ref, head| touched.know(ref, session_state.waitingActions(head.state));
     }
 };
 
@@ -4533,9 +4533,9 @@ test "a commit's heads answer with the State it wrote, and with nothing once a w
     try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000001".*));
 }
 
-test "heads read in an Access tell the touched Sessions whether they hold open Actions" {
+test "heads read in an Access tell the touched Sessions whether they hold unattempted Actions" {
     var heads: HeadsRead = .{};
-    heads.record(&"000001".*, testingHead(.{ .open_actions = 2 }));
+    heads.record(&"000001".*, testingHead(.{ .open_actions = 2, .unattempted = 2 }));
     heads.record(&"000002".*, testingHead(.idle));
     heads.record(&"000003".*, testingHead(null));
     heads.record(&"000004".*, testingHead(.idle));

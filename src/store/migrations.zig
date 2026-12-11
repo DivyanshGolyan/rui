@@ -2409,4 +2409,12 @@ pub const steps = [_]Step{
             "ALTER TABLE session_state ADD COLUMN effort_binding BIGINT AFTER turn_continues, ADD COLUMN effort_revision BIGINT NOT NULL DEFAULT 0 AFTER effort_binding, ADD COLUMN effort_first VARCHAR(6) AFTER effort_revision, ADD COLUMN effort_last VARCHAR(6) AFTER effort_first, ADD COLUMN effort_override VARCHAR(6) AFTER effort_last",
         },
     },
+    .{
+        .sqlite = &.{
+            "UPDATE session_state SET detail='{\"v\":2}' WHERE detail='{\"v\":1}'",
+        },
+        .mysql = &.{
+            "UPDATE session_state SET detail='{\"v\":2}' WHERE detail='{\"v\":1}'",
+        },
+    },
 };
