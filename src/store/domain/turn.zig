@@ -175,7 +175,7 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
 
 fn uncoveredSql(comptime target: []const u8, comptime stopper: []const u8) []const u8 {
     return target ++ "<>" ++ stopper ++ " AND NOT " ++ session_inbox.stopOwed(target) ++
-        " AND NOT EXISTS(SELECT 1 FROM session_inbox mine WHERE mine.applied_at=0 AND mine.kind='stop' AND mine.target_ref=" ++ stopper ++
+        " AND NOT EXISTS(SELECT 1 FROM session_inbox mine WHERE " ++ session_inbox.openStop("mine.") ++ " AND mine.target_ref=" ++ stopper ++
         " AND (mine.source_ref=" ++ target ++ " OR EXISTS(SELECT 1 FROM session_inbox done WHERE done.kind='stop' AND done.target_ref=" ++ target ++
         " AND done.source_ref=mine.source_ref AND done.cause_position=mine.cause_position)))";
 }
