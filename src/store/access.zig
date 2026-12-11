@@ -25,8 +25,6 @@ pub const Positions = struct {
     encoded: session_state.detail.Bytes = undefined,
     context: ?Context = null,
 
-    /// Usage and compaction-base facts for session_state.context; the text is owned by the caller
-    /// until the Access commits.
     pub const Context = struct { text: []const u8, base_position: u64 };
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {

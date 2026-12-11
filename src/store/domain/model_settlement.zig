@@ -1490,8 +1490,6 @@ pub const SettleSuccess = struct {
     }
 };
 
-/// The settled call becomes the Session's newest usage, measured against the base before it,
-/// and a compacted compaction call becomes its newest base.
 fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, resolution: turn_policy.Resolution, usage: ?output_format.Usage, last_item: u64) error{CorruptStore}!StoredContext {
     var context = try StoredContext.decode(row.context.slice());
     const call: StoredContext.Binding = .{

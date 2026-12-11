@@ -620,8 +620,6 @@ const ContextRow = struct {
     usage_base_host: bool,
 };
 
-/// The usage and compaction-base facts a settle stores on session_state.context, so admission
-/// reads them by key instead of searching model_call for the newest usage and base.
 pub const StoredContext = struct {
     usage: ?Usage = null,
     base: ?Base = null,
@@ -746,8 +744,6 @@ pub const StoredContext = struct {
         };
     }
 
-    /// The row the usage and base searches would return for a request: usage from another binding
-    /// counts as unmeasured, as main does when no usage of the request's binding exists.
     pub fn row(self: *const StoredContext, changed: bool, request: replay_binding.Binding) ContextRow {
         var out: ContextRow = .{
             .model = null,
@@ -817,8 +813,6 @@ const admission_context = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// The usage and base searches the stored context replaces, kept so tests can check that a
-/// settle stored what they would find.
 const context_oracle = rsql.Read(.{
     .sql = "WITH " ++ contextCtesSql("SELECT ?1 AS session_ref,?2 AS boundary,?3 AS provider,?4 AS model,?5 AS codec") ++ " SELECT ?4 AS model," ++ context_columns_sql ++ " FROM measured",
     .Args = struct { session: []const u8, boundary: u64, provider: connection.Name, model: []const u8, codec: provider_name.Codec },
@@ -2125,9 +2119,6 @@ const session_binding = rsql.Read(.{
     .cardinality = .one,
 });
 
-/// Fails unless the Session's stored context gives the row the usage and base searches find for
-/// its current binding. Usage of another binding stays unmeasured even where the searches find an
-/// older usage of this one.
 pub fn expectStoredContextForTesting(access: anytype, session: []const u8) !void {
     var binding: session_binding.Result = undefined;
     access.read(session_binding, .{ .session = session }, &binding);
