@@ -76,6 +76,11 @@ const Frame = struct {
     }
 };
 
+fn glyphWidth(glyph: []const u8, method: gwidth.Method, available: u16) u16 {
+    const width = gwidth.gwidth(glyph, method);
+    return if (width > available) 1 else width;
+}
+
 const Wrapped = struct {
     end: usize,
     width: u16,
@@ -87,10 +92,10 @@ const Wrapped = struct {
         while (iter.next()) |cluster| {
             const at = start + cluster.start;
             const glyph = cluster.bytes(bytes[start..end]);
-            const width = if (surface.hidden(at)) 0 else gwidth.gwidth(glyph, method);
-            if (width > room - current.width and current.width > 0) return space orelse current;
+            const width = if (surface.hidden(at)) 0 else glyphWidth(glyph, method, room);
+            if (width > room - current.width) return space orelse current;
             current.end = at + glyph.len;
-            current.width += @min(width, room);
+            current.width += width;
             if (std.mem.eql(u8, glyph, " ")) space = current;
         }
         return current;
@@ -132,8 +137,7 @@ fn field(bytes: []const u8, cell: Cell, column: Column, row: u32, header: bool, 
                 const at = start + cluster.start;
                 if (surface.hidden(at)) continue;
                 const glyph = cluster.bytes(text);
-                const cells = gwidth.gwidth(glyph, method);
-                const occupied = if (cells > column.span) 1 else cells;
+                const occupied = glyphWidth(glyph, method, column.span);
                 surface.put(row + rows, x, glyph, occupied, at, header);
                 x += occupied;
             }

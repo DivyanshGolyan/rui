@@ -3463,12 +3463,19 @@ fn wideWrappedLinks() !void {
     const glyph = "👩‍💻";
     const uri = "https://example.com/wide";
     var grid: viewport.Sized(512, true) = .{};
-    try grid.append(comptime T.body_on ++ T.TableMark.left.code() ++ T.link_open ++ uri ++ T.link_end ++ glyph ++ T.link_close ++ T.TableMark.row.code() ++ glyph ++ T.body_off ++ "\n");
+    try grid.append(comptime T.body_on ++ T.TableMark.right.code() ++ T.link_open ++ uri ++ T.link_end ++ glyph ++ T.link_close ++ "!" ++ T.TableMark.row.code() ++ glyph ++ T.body_off ++ "\n");
     try grid.prepare();
     try window.replace(.{ .position = 1 }, resident.Text.fromDocument(&grid));
-    for ([_]u16{ 1, 8, 1 }) |width| {
+    for ([_]viewport.Layout{
+        .{ .width = 1, .method = .unicode },
+        .{ .width = 3, .method = .wcwidth },
+        .{ .width = 8, .method = .unicode },
+        .{ .width = 1, .method = .wcwidth },
+    }) |shape| {
+        const width = shape.width;
+        view.present(.{ .caps = .{ .width = shape.method } });
         const shown = try testFrame(&view, arena.allocator(), width, 8);
-        const visible = if (width == 1) "�" else glyph;
+        const visible = if (width < vaxis.gwidth.gwidth(glyph, shape.method)) "�" else glyph;
         var found: usize = 0;
         for (shown.buffer, 0..) |cell, i| {
             if (!std.mem.eql(u8, cell.char.grapheme, visible)) continue;
@@ -3478,6 +3485,10 @@ fn wideWrappedLinks() !void {
             defer gpa.free(copied);
             try std.testing.expectEqualStrings(glyph, copied);
             const linked = found == 0;
+            if (width == 3) {
+                try std.testing.expectEqual(if (linked) @as(i32, 1) else 2, at.col);
+                if (linked) try std.testing.expectEqualStrings("!", shown.buffer[i + 1].char.grapheme);
+            }
             try std.testing.expectEqual(linked, cell.style.bold);
             try std.testing.expectEqualStrings(if (linked) uri else "", cell.link.uri);
             const before = actions.count;
