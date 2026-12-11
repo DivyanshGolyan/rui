@@ -55,6 +55,7 @@ pub const Positions = struct {
             .action_count = open.action_count,
             .writes_open = write == .set,
             .detail = self.encoded.slice(),
+            .continues = open.continues,
         } };
     }
 
@@ -84,8 +85,8 @@ const advance = rsql.Write(.{
 const record_state = rsql.Write(.{
     .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
-        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool, detail: []const u8 },
+        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,turn_continues=CASE WHEN ?6 THEN ?8 ELSE turn_continues END WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool, detail: []const u8, continues: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 

@@ -408,7 +408,7 @@ test "an imported assistant item opens one Operation over the queued input, only
 
 fn settleImportedForTesting(storage: *Store, opened: store_core.AttemptBinding, resolution: []const u8, continues: bool, import_id: u64, landed: u64) !void {
     try store_testing.exec(storage, "UPDATE model_call SET resolution_code=?2,retry_due_at_ms=NULL,attempt_at=NULL,resolved_at=1 WHERE operation_id=?1", .{ opened.operation_id, resolution });
-    try store_testing.exec(storage, "UPDATE turn SET continuation_operation_id=CASE WHEN ?2=1 THEN operation_id ELSE NULL END WHERE turn_id=?1", .{ opened.turn_id, @as(u64, @intFromBool(continues)) });
+    try store_testing.exec(storage, "UPDATE session_state SET turn_continues=?2 WHERE open_turn_id=?1", .{ opened.turn_id, @as(u64, @intFromBool(continues)) });
     try store_testing.exec(storage, "UPDATE session SET import_next_ordinal=?2 WHERE import_id=?1", .{ import_id, landed });
 }
 

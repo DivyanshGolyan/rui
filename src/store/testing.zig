@@ -701,7 +701,7 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
     const next_at = columnIndex(sessions.names, "next_position");
     const state_ref_at = columnIndex(states.names, "session_ref");
     const detail_at = columnIndex(states.names, "detail");
-    const kept_names = [_][]const u8{ "next_position", "open_turn_id", "open_call_id", "open_action_count" };
+    const kept_names = [_][]const u8{ "next_position", "open_turn_id", "open_call_id", "open_action_count", "turn_continues" };
     var kept_at: [kept_names.len]usize = undefined;
     for (kept_names, &kept_at) |name, *at| at.* = columnIndex(states.names, name);
     for (states.rows) |state| {
@@ -712,12 +712,12 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
             if (std.mem.eql(u8, row[ref_at].?, ref)) break row;
         } else continue;
         const next = try std.fmt.parseInt(u64, session[next_at].?, 10);
-        const want = [kept_names.len]u64{ next, open.turn_id, open.call_id, open.action_count };
+        const want = [kept_names.len]u64{ next, open.turn_id, open.call_id, open.action_count, @intFromBool(open.continues) };
         const same = for (kept_at, want) |at, value| {
             if (try std.fmt.parseInt(u64, state[at].?, 10) != value) break false;
         } else true;
         if (same) continue;
-        try rawExec(storage, "UPDATE session_state SET state_version=state_version+1,next_position=?1,open_turn_id=?2,open_call_id=?3,open_action_count=?4 WHERE session_ref=?5", .{ want[0], want[1], want[2], want[3], ref });
+        try rawExec(storage, "UPDATE session_state SET state_version=state_version+1,next_position=?1,open_turn_id=?2,open_call_id=?3,open_action_count=?4,turn_continues=?5 WHERE session_ref=?6", .{ want[0], want[1], want[2], want[3], want[4], ref });
     }
 }
 

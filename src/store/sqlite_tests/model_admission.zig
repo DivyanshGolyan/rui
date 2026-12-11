@@ -166,19 +166,6 @@ test "tool continuation admission runs its selection once" {
     try std.testing.expectEqual(runs_before + 1, c.sqlite3_stmt_status(selection, c.SQLITE_STMTSTATUS_RUN, 0));
 }
 
-test "a stored continuation never names a later Operation than its Turn's" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testingStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const session = try configureTestSession(&storage, "later-config");
-    try submitTestMessage(&storage, &tmp, "later", "later", session.slice(), "start");
-    _ = (try storage.admitModelAttempt(.message, .{})).?;
-    try std.testing.expectEqual(ConstraintProbe.accepted, try probeConstraint(storage.sqliteDatabase(), "UPDATE turn SET continuation_operation_id=operation_id"));
-    try std.testing.expectEqual(ConstraintProbe.check_violation, try probeConstraint(storage.sqliteDatabase(), "UPDATE turn SET continuation_operation_id=operation_id+1"));
-}
-
 const survey_capacity: @import("../domain/action.zig").Capacity = .{ .free_credit = .one, .mcp_open = true };
 
 fn twoOpenTurns(storage: *Store, tmp: *std.testing.TmpDir) ![2]protocol.Bounded(protocol.max_session_bytes) {
@@ -191,8 +178,8 @@ fn twoOpenTurns(storage: *Store, tmp: *std.testing.TmpDir) ![2]protocol.Bounded(
 }
 
 fn markContinuation(storage: *Store, session: []const u8) !void {
-    var buffer: [128]u8 = undefined;
-    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&buffer, "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref='{s}'", .{session}, 0));
+    var buffer: [256]u8 = undefined;
+    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&buffer, "UPDATE session_state SET turn_continues=1,detail=replace(detail,'\"continues\":false','\"continues\":true') WHERE session_ref='{s}'", .{session}, 0));
 }
 
 test "a Host's first survey reads every open Turn's continuation marker" {
