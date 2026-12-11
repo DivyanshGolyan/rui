@@ -91,4 +91,3 @@ shell-root model_adapter.Preparation.steps 60 resumable request preparation unde
 shell-root server.serve 76 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
 shell-root server_execution.advanceBash 52 Bash tick over slots and the ready set; lifecycle rules live in BashLifecycle
 shell-root server_execution.executionMain 70 execution thread scope; acquires and releases workers, call regions and budgets in order
-shell-decision store/domain/model_settlement.SettleSuccess.step 58
