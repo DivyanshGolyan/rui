@@ -2448,6 +2448,16 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "ALTER TABLE tool_set ADD COLUMN detail TEXT CHECK(detail IS NULL OR length(CAST(detail AS BLOB)) BETWEEN 2 AND 69697)",
+            "UPDATE tool_set SET detail=json_object('rui',json(coalesce((SELECT json_group_array(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='rui'),json_array())),'provider',json(coalesce((SELECT json_group_array(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='provider'),json_array())),'mcp',json(coalesce((SELECT json_group_array(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='mcp'),json_array())),'app',json(coalesce((SELECT json_group_array(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='app'),json_array())),'imported',json(coalesce((SELECT json_group_array(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='imported'),json_array())))",
+        },
+        .mysql = &.{
+            "ALTER TABLE tool_set ADD COLUMN detail LONGTEXT",
+            "UPDATE tool_set SET detail=json_object('rui',CAST(coalesce((SELECT JSON_ARRAYAGG(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='rui'),json_array()) AS JSON),'provider',CAST(coalesce((SELECT JSON_ARRAYAGG(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='provider'),json_array()) AS JSON),'mcp',CAST(coalesce((SELECT JSON_ARRAYAGG(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='mcp'),json_array()) AS JSON),'app',CAST(coalesce((SELECT JSON_ARRAYAGG(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='app'),json_array()) AS JSON),'imported',CAST(coalesce((SELECT JSON_ARRAYAGG(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=tool_set.tool_set_id AND tool.owner='imported'),json_array()) AS JSON))",
+        },
+    },
+    .{
+        .sqlite = &.{
             "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":2}' AND session_ref IN (SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)",
             "UPDATE session_state SET detail='{\"v\":3}' WHERE detail='{\"v\":2}'",
         },

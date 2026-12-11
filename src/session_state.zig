@@ -253,6 +253,22 @@ pub const Claim = union(enum) {
         };
     }
 
+    pub fn group(claim: Claim, operation: u64) ?Group {
+        const state = switch (claim) {
+            .folded => |folded| folded.state,
+            .derived => |state| state,
+            .unread, .unread_moved, .underived, .forgotten => return null,
+        };
+        const turn = state.turn orelse return null;
+        if (turn.facts.operation != operation) return null;
+        const current = turn.facts.current orelse return null;
+        const tool_proposals = switch (current.resolution) {
+            .unresolved => false,
+            .resolved => |code| code == .tool_proposals,
+        };
+        return if (tool_proposals and readiness_rule.continuesWithoutInput(current)) .{ .closed = turn.id } else .open;
+    }
+
     pub fn write(claim: Claim) Write {
         return switch (claim) {
             .unread => .keep,
@@ -262,6 +278,8 @@ pub const Claim = union(enum) {
         };
     }
 };
+
+pub const Group = union(enum) { open, closed: u64 };
 
 pub const Open = struct {
     turn_id: u64,
@@ -681,6 +699,36 @@ test "a claim knows whether its Session's open Turn continues only once it holds
         var claim = case.claim;
         for (case.changes) |change| claim = claim.after(change);
         try std.testing.expectEqual(case.continues, claim.continues(case.turn));
+    }
+}
+
+test "a claim knows a model call's tool group closed once its state holds every proposed call answered" {
+    const proposing = transition(transition(openState(), .{ .call_proposed = .{ .operation = 40 } }), .{ .call_recorded = .{ .operation = 40, .rejected = false } });
+    const bound = transition(proposing, .{ .call_bound = .{ .operation = 40 } });
+    const resolved = transition(bound, .{ .resolved = .{ .operation = 40, .code = .tool_proposals } });
+    const answered: Claim.Change = .{ .stated = .{ .call_answered = .{ .operation = 40, .background = false, .attempted = true } } };
+    const backgrounded: Claim.Change = .{ .stated = .{ .call_backgrounded = .{ .operation = 40 } } };
+    const answered_unresolved = transition(bound, answered.stated);
+    const Case = struct { claim: Claim, changes: []const Claim.Change, operation: u64, group: ?Group };
+    const cases = [_]Case{
+        .{ .claim = .of(false, null), .changes = &.{answered}, .operation = 40, .group = null },
+        .{ .claim = .of(true, null), .changes = &.{answered}, .operation = 40, .group = null },
+        .{ .claim = .of(true, resolved), .changes = &.{disagreeing}, .operation = 40, .group = null },
+        .{ .claim = .of(true, .idle), .changes = &.{}, .operation = 40, .group = null },
+        .{ .claim = .of(true, resolved), .changes = &.{answered}, .operation = 41, .group = null },
+        .{ .claim = .of(true, transition(State.idle, .{ .turn_opened = .{ .turn = 5, .first_admission = 3, .input_cutoff = 4, .operation = 40, .retry_start = false } })), .changes = &.{}, .operation = 40, .group = null },
+        .{ .claim = .of(true, resolved), .changes = &.{}, .operation = 40, .group = .open },
+        .{ .claim = .of(true, answered_unresolved), .changes = &.{}, .operation = 40, .group = .open },
+        .{ .claim = .of(true, transition(answered_unresolved, .{ .resolved = .{ .operation = 40, .code = .answer } })), .changes = &.{}, .operation = 40, .group = .open },
+        .{ .claim = .of(true, resolved), .changes = &.{answered}, .operation = 40, .group = .{ .closed = 5 } },
+        .{ .claim = .of(true, resolved), .changes = &.{backgrounded}, .operation = 40, .group = .{ .closed = 5 } },
+        .{ .claim = .of(true, null), .changes = &.{ .{ .derived = resolved }, answered }, .operation = 40, .group = .{ .closed = 5 } },
+        .{ .claim = .of(true, transition(answered_unresolved, .{ .resolved = .{ .operation = 40, .code = .tool_proposals } })), .changes = &.{}, .operation = 40, .group = .{ .closed = 5 } },
+    };
+    for (cases) |case| {
+        var claim = case.claim;
+        for (case.changes) |change| claim = claim.after(change);
+        try std.testing.expectEqual(case.group, claim.group(case.operation));
     }
 }
 

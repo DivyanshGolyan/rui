@@ -240,12 +240,13 @@ pub const isBlob = row_value.isBlob;
 pub const Positive = row_value.Positive;
 
 pub fn sessionHeadColumnsOf(comptime session: []const u8) []const u8 {
-    return session ++ ".session_ref," ++ session ++ ".workspace_key," ++ session ++ "_state.next_position," ++ session ++ "_state.detail";
+    return session ++ ".session_ref," ++ session ++ ".workspace_key," ++ session ++ "_state.next_position," ++ session ++ "_state.detail," ++
+        session ++ ".provider," ++ session ++ ".import_id IS NOT NULL AND " ++ session ++ ".import_sealed_at IS NULL AS importing";
 }
 
 pub const session_head_columns = sessionHeadColumnsOf("s");
 
-pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "next_position", "detail" };
+pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "next_position", "detail", "provider", "importing" };
 
 pub const SessionHead = row_value.SessionHead;
 
@@ -253,27 +254,52 @@ pub const HeadsRead = struct {
     pub const capacity = 16;
 
     refs: [capacity]change_ring.Id = undefined,
-    states: [capacity]?session_state.State = undefined,
+    heads: [capacity]Head = undefined,
     count: u8 = 0,
     oldest: u8 = 0,
+    rows_moved: bool = false,
 
-    pub fn recordInto(heads: ?*HeadsRead, ref: *const change_ring.Id, state: ?session_state.State) void {
-        (heads orelse return).record(ref, state);
+    pub const Head = struct { state: ?session_state.State, provider: ?connection.Name, importing: bool };
+
+    pub fn recordInto(heads: ?*HeadsRead, ref: *const change_ring.Id, head: Head) void {
+        (heads orelse return).record(ref, head);
     }
 
-    pub fn record(heads: *HeadsRead, ref: *const change_ring.Id, state: ?session_state.State) void {
-        for (heads.refs[0..heads.count], heads.states[0..heads.count]) |*kept, *place| if (std.mem.eql(u8, kept, ref)) {
-            place.* = state;
+    pub fn record(heads: *HeadsRead, ref: *const change_ring.Id, head: Head) void {
+        for (heads.refs[0..heads.count], heads.heads[0..heads.count]) |*kept, *place| if (std.mem.eql(u8, kept, ref)) {
+            place.* = head;
             return;
         };
         const at = if (heads.count < capacity) heads.count else heads.oldest;
         heads.refs[at] = ref.*;
-        heads.states[at] = state;
+        heads.heads[at] = head;
         if (heads.count < capacity) heads.count += 1 else heads.oldest = (heads.oldest + 1) % capacity;
     }
 
+    pub fn wrote(heads: *HeadsRead, ref: *const change_ring.Id, state: session_state.State) void {
+        for (heads.refs[0..heads.count], heads.heads[0..heads.count]) |*kept, *place| if (std.mem.eql(u8, kept, ref)) {
+            place.state = state;
+        };
+    }
+
+    pub fn created(heads: *HeadsRead, ref: *const change_ring.Id, state: session_state.State) void {
+        heads.record(ref, .{ .state = state, .provider = null, .importing = false });
+    }
+
     pub fn find(heads: *const HeadsRead, ref: *const change_ring.Id) ?Found {
-        for (heads.refs[0..heads.count], heads.states[0..heads.count]) |*kept, state| if (std.mem.eql(u8, kept, ref)) return .{ .state = state };
+        for (heads.refs[0..heads.count], heads.heads[0..heads.count]) |*kept, head| if (std.mem.eql(u8, kept, ref)) return .{ .state = head.state };
+        return null;
+    }
+
+    pub fn movedRows(heads: *HeadsRead) void {
+        heads.rows_moved = true;
+    }
+
+    pub fn committed(heads: *const HeadsRead, ref: *const change_ring.Id) ?Head {
+        if (heads.rows_moved) return null;
+        for (heads.refs[0..heads.count], heads.heads[0..heads.count]) |*kept, head| if (std.mem.eql(u8, kept, ref)) {
+            return if (head.state == null or head.provider == null) null else head;
+        };
         return null;
     }
 
@@ -281,7 +307,7 @@ pub const HeadsRead = struct {
 
     pub fn tell(heads: ?*const HeadsRead, touched: *change_ring.Touched) void {
         const read = heads orelse return;
-        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.mark(ref, .{ .actions = session_state.waitingActions(state) });
+        for (read.refs[0..read.count], read.heads[0..read.count]) |*ref, head| touched.mark(ref, .{ .actions = session_state.waitingActions(head.state) });
     }
 };
 
@@ -2343,6 +2369,9 @@ const expression_markers = [_]ExpressionMarker{
     .{ .name = "count_where", .arity = 1, .sqlite = "count(*) FILTER (WHERE " ++ arg_a ++ ")", .mysql = "count(CASE WHEN " ++ arg_a ++ " THEN 1 END)" },
     .{ .name = "max_where", .arity = 2, .sqlite = "max(" ++ arg_a ++ ") FILTER (WHERE " ++ arg_b ++ ")", .mysql = "max(CASE WHEN " ++ arg_b ++ " THEN " ++ arg_a ++ " END)" },
     .{ .name = "list", .arity = 1, .sqlite = "group_concat(" ++ arg_a ++ ",',')", .mysql = "GROUP_CONCAT(" ++ arg_a ++ " SEPARATOR ',')" },
+    .{ .name = "json_list", .arity = 1, .sqlite = "json_group_array(" ++ arg_a ++ ")", .mysql = "JSON_ARRAYAGG(" ++ arg_a ++ ")" },
+    .{ .name = "json", .arity = 1, .sqlite = "json(" ++ arg_a ++ ")", .mysql = "CAST(" ++ arg_a ++ " AS JSON)" },
+    .{ .name = "json_length", .arity = 2, .sqlite = "json_array_length(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_LENGTH(" ++ arg_a ++ "," ++ arg_b ++ ")" },
     .{ .name = "served", .arity = 1, .sqlite = "rui_served(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ served_slots ++ "))" },
     .{ .name = "admits", .arity = 1, .sqlite = "rui_admits(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ admits_slots ++ "))" },
     .{
@@ -2478,6 +2507,7 @@ const functions = [_]struct { name: []const u8, arguments: ?usize, mysql: []cons
     .{ .name = "abs", .arguments = 1, .mysql = "abs" },
     .{ .name = "coalesce", .arguments = null, .mysql = "coalesce" },
     .{ .name = "count", .arguments = 1, .mysql = "count" },
+    .{ .name = "json_object", .arguments = null, .mysql = "JSON_OBJECT" },
     .{ .name = "length", .arguments = 1, .mysql = "length" },
     .{ .name = "max", .arguments = 1, .mysql = "max" },
     .{ .name = "max", .arguments = 2, .mysql = "GREATEST" },
@@ -3195,6 +3225,8 @@ test "each marker renders its SQLite spelling" {
     try std.testing.expectEqualStrings("count(*) FILTER (WHERE a.authorized=0 AND (x IS 1))", comptime render(.sqlite, "@count_where(a.authorized=0 AND @same(x,1))"));
     try std.testing.expectEqualStrings("max(a.decided_at) FILTER (WHERE r.permission_mode=0)", comptime render(.sqlite, "@max_where(a.decided_at,r.permission_mode=0)"));
     try std.testing.expectEqualStrings("group_concat(tool.name,',')", comptime render(.sqlite, "@list(tool.name)"));
+    try std.testing.expectEqualStrings("json_group_array(tool.name)", comptime render(.sqlite, "@json_list(tool.name)"));
+    try std.testing.expectEqualStrings("json_array_length(t.detail,'$.provider')", comptime render(.sqlite, "@json_length(t.detail,'$.provider')"));
 }
 
 test "canonical form classification keeps filtered count portable inside an aggregate case" {
@@ -3299,6 +3331,9 @@ test "each marker renders its MySQL spelling" {
     try std.testing.expectEqualStrings("count(CASE WHEN a.authorized=0 AND (x <=> 1) THEN 1 END)", comptime render(.mysql, "@count_where(a.authorized=0 AND @same(x,1))"));
     try std.testing.expectEqualStrings("max(CASE WHEN r.permission_mode=0 THEN a.decided_at END)", comptime render(.mysql, "@max_where(a.decided_at,r.permission_mode=0)"));
     try std.testing.expectEqualStrings("GROUP_CONCAT(tool.name SEPARATOR ',')", comptime render(.mysql, "@list(tool.name)"));
+    try std.testing.expectEqualStrings("JSON_ARRAYAGG(tool.name)", comptime render(.mysql, "@json_list(tool.name)"));
+    try std.testing.expectEqualStrings("CAST(x AS JSON)", comptime render(.mysql, "@json(x)"));
+    try std.testing.expectEqualStrings("JSON_LENGTH(t.detail,'$.provider')", comptime render(.mysql, "@json_length(t.detail,'$.provider')"));
     try std.testing.expectEqualStrings("GREATEST(a, b)>LEAST(c,d) AND max(e)=1 AND f='@octets(g)'", comptime render(.mysql, "max(a, b)>min(c,d) AND max(e)==1 AND f='@octets(g)'"));
 }
 
@@ -3394,6 +3429,7 @@ test "a statement calls only the functions every engine spells, by argument coun
         comptime statementError(.read, "SELECT created_seq FROM session WHERE CAST(provider AS BLOB)=1", struct {}, Seq).?,
     );
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT created_seq FROM session WHERE created_seq BETWEEN 1 AND 2", struct {}, Seq));
+    try std.testing.expectEqualStrings("JSON_OBJECT('rui',CAST('[]' AS JSON))", comptime render(.mysql, "json_object('rui',@json('[]'))"));
     try std.testing.expectEqualStrings("payload=REPEAT(X'00',byte_length)", comptime render(.mysql, "payload=zeroblob(byte_length)"));
     try std.testing.expectEqualStrings("substr(content.payload,1,1024)", comptime render(.sqlite, "substr(@payload(content),1,1024)"));
     try std.testing.expectEqualStrings("SUBSTRING(CASE WHEN content.content_id IS NOT NULL THEN coalesce(content.head,X'') END,1,1024)", comptime render(.mysql, "substr(@payload(content),1,1024)"));
@@ -3832,7 +3868,7 @@ test "a Row's fields are the SELECT's column names, in order" {
     try std.testing.expectEqualStrings("rsql: column 1 is turn_id but Row's field is operation_id", comptime statementError(.read, sql, Id, struct { operation_id: u64, turn_id: u64 }).?);
     try std.testing.expectEqualStrings("rsql: name column 1 with AS", comptime statementError(.read, "SELECT count(*) FROM turn WHERE turn_id=?1", Id, struct { total: u64 }).?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT count(*) AS total FROM turn WHERE turn_id=?1", Id, struct { total: u64 }));
-    try std.testing.expectEqualStrings("rsql: column 2 is next_position but Row's field is workspace_key", comptime statementError(.read, "SELECT session_ref,next_position,workspace_key,head FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE created_seq=?1", Id, struct { head: SessionHead }).?);
+    try std.testing.expectEqualStrings("rsql: column 2 is next_position but Row's field is workspace_key", comptime statementError(.read, "SELECT session_ref,next_position,workspace_key,head,provider,0 AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE created_seq=?1", Id, struct { head: SessionHead }).?);
     try std.testing.expectEqualStrings("rsql: a Row holds at most one SessionHead", comptime statementError(.read, "SELECT " ++ sessionHeadColumnsOf("session") ++ "," ++ sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE created_seq=?1", Id, struct { a: SessionHead, b: SessionHead }).?);
 }
 
@@ -4478,24 +4514,44 @@ test "a real-column index keeps its SQLite spelling and does not add MySQL slots
     try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 1 } }), S.mysql.slots);
 }
 
+fn testingHead(state: ?session_state.State) HeadsRead.Head {
+    return .{ .state = state, .provider = connection.Name.parse("codex").?, .importing = false };
+}
+
 test "the heads a write reads keep the newest Sessions, each once" {
     var heads: HeadsRead = .{};
     var ids: [HeadsRead.capacity + 2]change_ring.Id = undefined;
     for (&ids, 0..) |*id, n| _ = std.fmt.bufPrint(id, "s{d:0>5}", .{n}) catch unreachable;
-    for (&ids) |*id| heads.record(id, null);
-    heads.record(&ids[ids.len - 1], .idle);
+    for (&ids) |*id| heads.record(id, testingHead(null));
+    heads.record(&ids[ids.len - 1], testingHead(.idle));
     try std.testing.expectEqual(@as(?HeadsRead.Found, null), heads.find(&ids[0]));
     try std.testing.expectEqual(@as(?HeadsRead.Found, null), heads.find(&ids[1]));
     try std.testing.expectEqual(@as(?HeadsRead.Found, .{ .state = null }), heads.find(&ids[2]));
     try std.testing.expectEqual(@as(?HeadsRead.Found, .{ .state = .idle }), heads.find(&ids[ids.len - 1]));
 }
 
+test "a commit's heads answer with the State it wrote, and with nothing once a write moved a Session row" {
+    var heads: HeadsRead = .{};
+    heads.record(&"000001".*, testingHead(.idle));
+    heads.record(&"000002".*, testingHead(null));
+    heads.wrote(&"000001".*, .{ .open_actions = 1 });
+    heads.wrote(&"000003".*, .idle);
+    try std.testing.expectEqual(@as(?session_state.State, .{ .open_actions = 1 }), heads.committed(&"000001".*).?.state);
+    try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000002".*));
+    try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000003".*));
+    heads.created(&"000004".*, .idle);
+    try std.testing.expectEqual(@as(?HeadsRead.Found, .{ .state = .idle }), heads.find(&"000004".*));
+    try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000004".*));
+    heads.rows_moved = true;
+    try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000001".*));
+}
+
 test "heads read in an Access tell the touched Sessions whether they hold unattempted Actions" {
     var heads: HeadsRead = .{};
-    heads.record(&"000001".*, .{ .open_actions = 2, .unattempted = 2 });
-    heads.record(&"000002".*, .idle);
-    heads.record(&"000003".*, null);
-    heads.record(&"000004".*, .idle);
+    heads.record(&"000001".*, testingHead(.{ .open_actions = 2, .unattempted = 2 }));
+    heads.record(&"000002".*, testingHead(.idle));
+    heads.record(&"000003".*, testingHead(null));
+    heads.record(&"000004".*, testingHead(.idle));
     var touched: change_ring.Touched = .{};
     for ([_]change_ring.Id{ "000001".*, "000002".*, "000003".* }) |id| touched.add(.{ .session = id, .workspace = 1 });
     HeadsRead.tell(&heads, &touched);

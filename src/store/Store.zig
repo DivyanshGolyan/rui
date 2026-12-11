@@ -1770,10 +1770,13 @@ pub const Store = struct {
     }
 
     fn withActionLaunchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
-        const known = watch orelse return withActionDispatchHandoffHeld(self, binding, ticket);
-        if (ticket == null or !self.durable(ticket.?)) try self.settle();
-        if (self.mayHaveControl(&known.session, known.generation)) return withActionDispatchHandoffHeld(self, binding, ticket);
-        return known;
+        const entry = try enter(self, .none);
+        defer entry.release();
+        if (watch) |known| {
+            if (ticket == null or !self.durable(ticket.?)) try self.settle();
+            if (!self.mayHaveControl(&known.session, known.generation)) return known;
+        }
+        return dispatchFacts(self, &entry, binding, ticket);
     }
 
     fn mayHaveControl(self: *Store, session: *const change_ring.Id, since: u64) bool {
@@ -1786,7 +1789,11 @@ pub const Store = struct {
     fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
+        return dispatchFacts(self, &entry, binding, ticket);
+    }
+
+    fn dispatchFacts(self: *Store, entry: *const Entry, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
+        var access: ReadAccess = .open(entry);
         defer access.deinit();
         const generation = self.recordedGeneration();
         const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
@@ -2047,7 +2054,7 @@ pub const Store = struct {
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
         const ready = &self.identities().ready;
-        const queued = self.catchUpReady(&access, false);
+        const queued = self.catchUpReady(&access, false, null);
         var oracle: readiness_domain.Oracle = .{};
         defer if (@import("builtin").is_test) oracle.deinit();
         if (@import("builtin").is_test) {
@@ -2082,10 +2089,10 @@ pub const Store = struct {
         return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
-    fn catchUpReady(self: *Store, reader: anytype, touching: bool) ?readiness_domain.Ready.Queued {
+    fn catchUpReady(self: *Store, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) ?readiness_domain.Ready.Queued {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null);
+        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null, committed);
     }
 
     pub fn nextOwedStop(self: *Store) !?action_domain.OwedStop {
@@ -2723,13 +2730,14 @@ const Loss = struct {
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
-const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch));
+const admission_scratch_bytes = 28448;
+const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
 const accepted_settlement_growth = 19760;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != @sizeOf(model_settlement_domain.Batch))
+    if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != admission_scratch_bytes)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -3047,7 +3055,8 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     var survey: model_admission_domain.DispatchSurvey = .{};
     if (surveyed) survey.queue(&reads, false);
     const ready = &self.identities().ready;
-    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
+    const committed: ?*const rsql.HeadsRead = if (comptime @hasField(@TypeOf(writer.*), "heads_read")) writer.heads_read else null;
+    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true, committed) else null;
     const oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();

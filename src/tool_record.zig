@@ -368,6 +368,42 @@ pub fn validRemoteName(each: *const Record) bool {
 pub const prefix_separator = "__";
 
 pub const max_host_tool_records = 1024;
+pub const max_set_detail_bytes = setDetailBytes(max_host_tool_records);
+
+pub const DetailMember = struct { owner: Owner, name: []const u8 };
+
+pub fn setDetailBytes(comptime members: usize) usize {
+    return namesDetailBytes(members * max_name_bytes, members);
+}
+
+/// MySQL: JSON_OBJECT writes a space after each comma and colon, and migrated rows keep that text.
+pub fn namesDetailBytes(comptime name_bytes: usize, comptime members: usize) usize {
+    comptime var frame: usize = "{}".len;
+    inline for (std.enums.values(Owner), 0..) |owner, index| frame += @tagName(owner).len + "\"\": []".len + @as(usize, if (index != 0) ", ".len else 0);
+    return name_bytes + members * "\"\", ".len + frame;
+}
+
+pub fn setDetail(out: []u8, members: []const DetailMember) []const u8 {
+    var writer: std.Io.Writer = .fixed(out);
+    writeDetail(&writer, members) catch unreachable;
+    return writer.buffered();
+}
+
+fn writeDetail(writer: *std.Io.Writer, members: []const DetailMember) std.Io.Writer.Error!void {
+    try writer.writeByte('{');
+    for (std.enums.values(Owner), 0..) |owner, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writer.print("\"{s}\":[", .{@tagName(owner)});
+        var first = true;
+        for (members) |member| if (member.owner == owner) {
+            if (!first) try writer.writeByte(',');
+            first = false;
+            try writer.print("\"{s}\"", .{member.name});
+        };
+        try writer.writeByte(']');
+    }
+    try writer.writeByte('}');
+}
 
 pub const bash_record: Record = .{
     .name = "bash",
@@ -789,6 +825,21 @@ pub fn builtIn(name: []const u8) ?Tool {
 pub const ToolSet = built_in_tool.Selection;
 
 pub const Description = Bounded(tool_presentation.max_description_bytes);
+
+test "a tool set's detail groups names by owner in member order and fits its bound" {
+    var bytes: [setDetailBytes(3)]u8 = undefined;
+    const cases = [_]struct { members: []const DetailMember, text: []const u8 }{
+        .{ .members = &.{}, .text = "{\"rui\":[],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}" },
+        .{
+            .members = &.{ .{ .owner = .mcp, .name = "srv__b" }, .{ .owner = .rui, .name = "bash" }, .{ .owner = .mcp, .name = "srv__a" } },
+            .text = "{\"rui\":[\"bash\"],\"provider\":[],\"mcp\":[\"srv__b\",\"srv__a\"],\"app\":[],\"imported\":[]}",
+        },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case.text, setDetail(&bytes, case.members));
+    const long: [max_name_bytes]u8 = @splat('x');
+    const widest: [3]DetailMember = .{ .{ .owner = .rui, .name = &long }, .{ .owner = .rui, .name = &long }, .{ .owner = .imported, .name = &long } };
+    try std.testing.expect(setDetail(&bytes, &widest).len <= bytes.len);
+}
 
 test "every built-in runner matches its table row" {
     for (std.enums.values(Tool)) |tool| {

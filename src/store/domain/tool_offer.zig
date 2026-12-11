@@ -74,7 +74,7 @@ const Projection = struct {
             .input_schema = tools.storedDigest(row.owner, .input_schema, row.input_schema),
             .app = app,
         };
-        self.members[self.count] = .{ .name = row.name, .source = row.source.get(), .digest = identity.digest() };
+        self.members[self.count] = .{ .name = row.name, .owner = row.owner, .source = row.source.get(), .digest = identity.digest() };
         self.count += 1;
         return true;
     }

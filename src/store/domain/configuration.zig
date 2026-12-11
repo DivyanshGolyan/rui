@@ -886,7 +886,7 @@ fn selectLoaded(a: anytype, request: *const Request, reads: *ConfigurationReads)
     }
     if (v.loaded.count == v.tools.count) return finishValidation(request, reads);
     if (request.session.len == 0 or reads.configuration.tools.state == .value) {
-        reads.loaded_tools = tool_set.Selection.of(&reads.lane_tools, v.loaded) orelse return error.CorruptStore;
+        reads.loaded_tools = tool_set.Selection.of(&reads.lane_tools, v.loaded, try request.declarations.create(tool_set.SelectionDetail)) orelse return error.CorruptStore;
         tool_set.lookupSelection(a, &reads.loaded_tools.?);
         return .{ .round = .loaded };
     }
@@ -958,7 +958,7 @@ pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationRe
             return selectLoaded(a, request, reads);
         },
         .loaded_source => {
-            reads.loaded_tools = try request.saved.selection();
+            reads.loaded_tools = try request.saved.selection(try request.declarations.create(tool_set.SelectionDetail));
             tool_set.lookupSelection(a, &reads.loaded_tools.?);
             return .{ .round = .loaded };
         },
@@ -1099,7 +1099,7 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
         .saved => |saved| saved.provider,
         .created => |created| created,
     }), @import("../../os/read_image_file.zig").available)) |selected| {
-        reads.tools = tool_set.Selection.of(&reads.lane_tools, selected);
+        reads.tools = tool_set.Selection.of(&reads.lane_tools, selected, try request.declarations.create(tool_set.SelectionDetail));
         if (reads.tools) |*tools| tool_set.lookupSelection(a, tools);
     }
     reads.step = .{ .validating = undefined };
@@ -1411,7 +1411,7 @@ fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *Confi
 
 fn appInsert(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
     const apps = &reads.apps;
-    apps.set_id = try tool_set.insertAppToolSet(a, &apps.saving, &apps.declaration.?, &apps.digest);
+    apps.set_id = try tool_set.insertAppToolSet(a, apps, request.declarations);
     apps.phase = .done;
     return applyContent(a, request, faults, reads);
 }

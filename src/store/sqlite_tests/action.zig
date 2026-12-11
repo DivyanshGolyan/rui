@@ -391,8 +391,8 @@ fn admitOneBash(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecuti
 }
 
 test "a Bash launch trusts its admission's facts until a stop may have reached its Session or the change ring forgot" {
-    const Between = enum { nothing, session_stop, action_stop, ring_forgot };
-    inline for (.{ Between.nothing, Between.session_stop, Between.action_stop, Between.ring_forgot }) |between| {
+    const Between = enum { nothing, session_stop, action_stop, ring_forgot, fenced };
+    inline for (.{ Between.nothing, Between.session_stop, Between.action_stop, Between.ring_forgot, Between.fenced }) |between| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -419,7 +419,10 @@ test "a Bash launch trusts its admission's facts until a stop may have reached i
                 changes.forget(changes.newest + 1);
                 storage.unlockChanges();
             },
+            .fenced => {},
         }
+        const ticket = try storage.durableTicket();
+        if (between == .fenced) store_core.fence(&storage, error.CorruptStore) catch {};
         const Launch = struct {
             fn run(launched: *?@import("../../attempt.zig").MessageCutoff, watch: @import("../../attempt.zig").MessageCutoff) !void {
                 launched.* = watch;
@@ -428,7 +431,7 @@ test "a Bash launch trusts its admission's facts until a stop may have reached i
         var launched: ?@import("../../attempt.zig").MessageCutoff = null;
         var statements: TestingStatements = .{};
         statements.begin(storage.sqliteDatabase());
-        const handed = storage.withActionLaunchHandoff(input.binding, try storage.durableTicket(), admitted, &launched, Launch.run);
+        const handed = storage.withActionLaunchHandoff(input.binding, ticket, admitted, &launched, Launch.run);
         statements.end(storage.sqliteDatabase());
         switch (between) {
             .nothing, .ring_forgot => {
@@ -439,6 +442,10 @@ test "a Bash launch trusts its admission's facts until a stop may have reached i
             },
             .session_stop, .action_stop => {
                 try std.testing.expectError(error.SupersededByControl, handed);
+                try std.testing.expect(launched == null);
+            },
+            .fenced => {
+                try std.testing.expectError(error.StoreFenced, handed);
                 try std.testing.expect(launched == null);
             },
         }

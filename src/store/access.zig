@@ -437,7 +437,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn created(a: *Self, head: rsql.SessionHead, state: session_state.State) void {
             comptime std.debug.assert(!reads_only and mode != .single);
-            a.heads_read.?.record(&head.ref, state);
+            a.heads_read.?.created(&head.ref, state);
         }
 
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {
@@ -471,6 +471,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             const controls = comptime session_facts.movesControl(S.sql);
             if (comptime controls and S.session_fields.len == 0) a.store.touched.mark(null, .{ .controlled = true });
+            if (comptime session_facts.movesHead(S.sql)) if (a.heads_read) |heads| {
+                heads.movedRows();
+            };
             inline for (S.session_fields) |field| {
                 a.touch(@field(args, field), moves);
                 a.store.touched.mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
@@ -674,6 +677,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
             for (a.claims[0..a.claimed]) |*claim| {
                 a.store.touched.mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
+                if (a.heads_read) |heads| switch (claim.claim.write()) {
+                    .set => |state| heads.wrote(&claim.head.ref, state),
+                    .keep, .unknown => {},
+                };
             }
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
             if (comptime mode != .single) if (a.obligation_count != 0) {
