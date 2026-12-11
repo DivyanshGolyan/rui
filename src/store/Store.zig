@@ -2861,11 +2861,8 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
     self.touched = .{};
-    if (@import("builtin").is_test) {
-        self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
-        clearTouchOracleForTesting(self);
-        self.identities().hand_edits.left(self.engine.totalChanges());
-    }
+    if (@import("builtin").is_test) clearTouchOracleForTesting(self);
+    if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
     const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
