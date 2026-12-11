@@ -37,14 +37,11 @@ pub const Resolution = union(enum) {
 };
 
 pub const Stops = struct {
-    cutoff: ?u64,
     selected: bool,
     direct: bool,
 
-    fn reach(stops: Stops, action: u64) bool {
-        if (stops.selected or stops.direct) return true;
-        const cutoff = stops.cutoff orelse return false;
-        return cutoff >= action;
+    fn reach(stops: Stops) bool {
+        return stops.selected or stops.direct;
     }
 };
 
@@ -83,7 +80,7 @@ pub const Work = struct {
     declined: ?u64 = null,
 
     pub fn addCall(work: *Work, call: Call) void {
-        if (!(call.turn_open or call.background) or call.stops.reach(call.action)) return;
+        if (!(call.turn_open or call.background) or call.stops.reach()) return;
         const lane = laneOf(call.runner) orelse return;
         if (lane == .core and call.waits) return;
         const found: ready_set.Action = .{ .key = call.action, .gone = call.arguments_gone };
@@ -93,7 +90,7 @@ pub const Work = struct {
     }
 
     pub fn addApproval(work: *Work, approval: Approval) void {
-        if (!((approval.turn_open and approval.current) or approval.background) or approval.stops.reach(approval.action)) return;
+        if (!((approval.turn_open and approval.current) or approval.background) or approval.stops.reach()) return;
         const said = approval.said orelse return;
         if (said <= approval.approval_position) return;
         if (work.declined) |held| if (held <= approval.action) return;
@@ -186,7 +183,7 @@ fn withTurn(turn: Turn) Session {
     return session;
 }
 
-const no_stops: Stops = .{ .cutoff = null, .selected = false, .direct = false };
+const no_stops: Stops = .{ .selected = false, .direct = false };
 
 fn readyCall(action: u64, runner: tool_record.Runner) Call {
     return .{ .action = action, .arguments_gone = false, .runner = runner, .background = false, .turn_open = true, .stops = no_stops, .waits = false };
@@ -363,9 +360,8 @@ test "each runner's calls take its lane, oldest first, and a stop_action waits f
 
 test "a call runs while its Turn is open or it was backgrounded, and no stop reaches it" {
     const reaching = [_]Stops{
-        .{ .cutoff = 5, .selected = false, .direct = false },
-        .{ .cutoff = null, .selected = true, .direct = false },
-        .{ .cutoff = null, .selected = false, .direct = true },
+        .{ .selected = true, .direct = false },
+        .{ .selected = false, .direct = true },
     };
     for (reaching) |stops| {
         var stopped = readyCall(5, .bash);
@@ -374,8 +370,7 @@ test "a call runs while its Turn is open or it was backgrounded, and no stop rea
         work.addCall(stopped);
         try std.testing.expectEqual(@as(?ready_set.Action, null), work.actions.get(.bash));
     }
-    var later = readyCall(5, .bash);
-    later.stops.cutoff = 4;
+    const later = readyCall(5, .bash);
     var closed = readyCall(6, .bash);
     closed.turn_open = false;
     var background = readyCall(7, .bash);

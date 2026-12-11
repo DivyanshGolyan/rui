@@ -46,6 +46,7 @@ const renderTestingEntry = shared_fixtures.renderTestingEntry;
 const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const settleCallsForTestingWithFaults = shared_fixtures.settleCallsForTestingWithFaults;
 const settleTwoActionsForTesting = shared_fixtures.settleTwoActionsForTesting;
+const expectActivityOutcome = shared_fixtures.expectActivityOutcome;
 const testingBytesContent = shared_fixtures.testingBytesContent;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 
@@ -689,6 +690,42 @@ test "the dispatch work read answers as each admission owner does, in every stat
     }.run);
 }
 
+test "a stop owed after the pass drained stops keeps the trusted ready set from admitting the stopped child" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "owed-parent");
+            var spawn: wire_request.ConfigureCommand = .{};
+            try spawn.key.set("owed-child");
+            spawn.configuration = try shared_fixtures.testingAgentSpec(&.{}, "ask");
+            spawn.configuration.parent.state = .value;
+            try spawn.configuration.parent.value.set(parent.slice());
+            spawn.configuration.model.state = .value;
+            try spawn.configuration.model.value.set("model-a");
+            const spawned = try storage.configure(&spawn, .{});
+            try std.testing.expect(spawned == .accepted);
+            const child = spawned.accepted.session;
+            try submitTestMessage(&storage, &tmp, "owed-parent-task", "owed-parent-task", parent.slice(), "lead");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            try settleCompactionForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, &.{.compaction});
+            const successor = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try submitTestMessage(&storage, &tmp, "owed-child-task", "owed-child-task", child.slice(), "work");
+            try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).message);
+            try storage.settleModelAttemptFailure(successor, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            if (!case.rerun) try std.testing.expect(storage.identities().ready.trusted());
+            try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
+            try applyOwedStops(&storage);
+            try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
+        }
+    }.run);
+}
+
 fn applyOwedStops(storage: *Store) !void {
     while (try storage.nextOwedStop()) |owed| {
         var command: protocol.SessionStopCommand = .{ .key = owed.key };
@@ -916,7 +953,8 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, restarted, "restarted-start"), "restarted-calls", &.{
                 .{ .item_id = "reached", .name = "bash", .encoded_call_id = "reached", .decoded_call_id = "reached", .encoded_arguments = "{\\\"description\\\":\\\"Reached\\\",\\\"cmd\\\":\\\"reached\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Reached\",\"cmd\":\"reached\",\"timeout_ms\":null}" },
             });
-            try store_testing.exec(&storage, "UPDATE command SET action_cutoff=?1 WHERE session_ref=?2", .{ try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{}), restarted.slice() });
+            var stop_restarted_again = try completeSessionStop("restarted-stop-again", restarted.slice());
+            try std.testing.expect(storage.stopSession(&stop_restarted_again, .{}) == .accepted);
             const reselected = try configureTestSessionAsk(&storage, "reselected");
             var stop_reselected = try completeSessionStop("reselected-stop", reselected.slice());
             try std.testing.expect(storage.stopSession(&stop_reselected, .{}) == .accepted);

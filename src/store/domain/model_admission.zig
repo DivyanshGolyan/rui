@@ -441,8 +441,9 @@ fn historyBytesSql(comptime session: []const u8, comptime usage_position: []cons
         "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ usage_position ++ ")";
 }
 
-fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime entries: ?[]const u8, comptime pending: ?[]const u8, comptime require_parts: ?[]const u8) []const u8 {
+fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime entries: ?[]const u8, comptime batch_first: ?[]const u8, comptime require_parts: ?[]const u8) []const u8 {
     const pending_prefix = " AND m.admission_id<=" ++ cutoff;
+    const pending_rule = if (batch_first) |first| queued_input_sql ++ " AND m.admission_id>=" ++ first else runnable_eligibility_sql;
     const aggregate = if (require_parts != null) "CASE WHEN @count_where(c.form<>0)=0 THEN coalesce(sum(c.byte_length),0) END" else "coalesce(sum(c.byte_length),0)";
     const later = "max(" ++ usage_position ++ "," ++ frontier ++ ")";
     const terms = .{
@@ -459,10 +460,10 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position>" ++ later ++ ") + " ++
             "(SELECT " ++ aggregate ++ " FROM action_operation a " ++ content_domain.Field.joinStored("c", "a.resolution_content_id") ++
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position IS NULL AND a.acceptance_position>" ++ later ++ "))",
-        pending orelse "(SELECT " ++ aggregate ++ " FROM admission m " ++ content_domain.Field.joinStored("c", "m.content_id") ++
-            "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND m.source_kind IS NOT NULL AND " ++ runnable_eligibility_sql ++ ")",
+        "(SELECT " ++ aggregate ++ " FROM admission m " ++ content_domain.Field.joinStored("c", "m.content_id") ++
+            "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND m.source_kind IS NOT NULL AND " ++ pending_rule ++ ")",
         "(SELECT coalesce(sum(c.byte_length),0) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
-            content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ") + " ++
+            content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ pending_rule ++ ") + " ++
             agents_md_domain.pendingBytesSql(session),
         "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
             "WHERE r.session_ref=" ++ session ++ " AND r.revision>coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1) " ++
@@ -1004,8 +1005,8 @@ pub const Pressure = turn_policy.Pressure;
 const within_pressure = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND " ++
-        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, null, "?5") ++ "<?5",
-    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, cutoff: u64 },
+        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, "?7", "?5") ++ "<?5",
+    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, cutoff: u64, first: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });
 
@@ -1014,8 +1015,8 @@ const parts_corrected_history_sql = "(" ++ historyBytesSql("@session(?1)", "?2",
 const within_compound_pressure = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND " ++
-        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", parts_corrected_history_sql, null, null) ++ "<?5",
-    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64 },
+        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", parts_corrected_history_sql, "?9", null) ++ "<?5",
+    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64, first: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });
 
@@ -1424,6 +1425,7 @@ pub const AdmitModel = struct {
     input: Input,
     found: runnable_selection.Result = undefined,
     plain: PickedReads = .{},
+    owed_stop: action_domain.OwedStopOn = null,
     facts_found: store_access.Found = undefined,
     after_prepared: waiting_after_prepared.Result = undefined,
     admitting: Admitting = undefined,
@@ -1458,6 +1460,7 @@ pub const AdmitModel = struct {
             const facts = &t.input.scratch.read.facts;
             if (t.input.picked) |session| {
                 t.plain.queueReads(r, session);
+                action_domain.queueOwedStopOn(r, t.input.entry.store.links(), session, &t.owed_stop);
                 r.readInto(picked_context, .{ .session = session }, facts, &t.facts_found);
             } else queueSelection(r, t.input.kind, &t.found, facts, &t.facts_found);
             const prepared = t.input.preparation;
@@ -1467,7 +1470,7 @@ pub const AdmitModel = struct {
         switch (at) {
             .select => {
                 const store = t.input.entry.store;
-                if (t.input.picked != null) t.found = try pickedSelection(&t.plain, t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
+                if (t.input.picked != null) t.found = if (t.owed_stop != null) null else try pickedSelection(&t.plain, t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
                 return t.decide(r);
             },
             .floor_facts, .floor_page => {
@@ -1565,6 +1568,7 @@ pub const AdmitModel = struct {
                             .manifest_bytes = prepared.read.total.manifest_bytes,
                             .text_bytes = prepared.read.total.text_bytes,
                             .cutoff = selection.cutoff.get(),
+                            .first = first_admission,
                         } },
                     }
                 },
@@ -1578,6 +1582,7 @@ pub const AdmitModel = struct {
                         .results = coverage.results,
                         .limit = limit,
                         .cutoff = selection.cutoff.get(),
+                        .first = first_admission,
                     } };
                 },
             }
