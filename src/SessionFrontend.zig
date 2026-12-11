@@ -421,7 +421,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_focus = appFocusFeed, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -1075,23 +1075,6 @@ fn requestLeave(self: *Self, ctx: ?*vxfw.EventContext, ask: departure.Presence.A
     }
 }
 
-fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !void {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.presence != .here or self.pagePlace() == .elsewhere) return;
-    const tool = self.app_content.toolAt(at);
-    const message = self.app_content.messageAt(at);
-    if (tool == null and message == null) return;
-    self.notice.update(.dismiss);
-    if (self.upgradeHeld()) {
-        self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
-    } else {
-        self.dropOpenRequest();
-        if (tool) |key| self.toggleTool(key) else self.openCollapsed(message.?);
-    }
-    ctx.redraw = true;
-    try self.afterInput(ctx);
-}
-
 fn appFocusFeed(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
@@ -1100,7 +1083,7 @@ fn appFocusFeed(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     try self.afterInput(ctx);
 }
 
-fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !void {
+fn appAction(raw: *anyopaque, ctx: *vxfw.EventContext, action: FeedView.Action) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
     self.notice.update(.dismiss);
@@ -1108,7 +1091,11 @@ fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !
         self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
     } else {
         self.dropOpenRequest();
-        self.foldOpen(hit);
+        switch (action) {
+            .fold => |hit| self.foldOpen(hit),
+            .tool => |key| self.toggleTool(key),
+            .collapsed => |message| self.openCollapsed(message),
+        }
     }
     ctx.redraw = true;
     try self.afterInput(ctx);
@@ -9945,7 +9932,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     try std.testing.expect(std.mem.indexOf(u8, closed, "exit 7") == null);
     try std.testing.expect(std.mem.indexOf(u8, closed, "Exit code: 7") == null);
     var ctx = held.context();
-    try appClick(self, &ctx, .{ .key = key, .offset = 0 });
+    try appAction(self, &ctx, .{ .tool = key });
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
     self.dropOpenRequest();
     try Step.enter(held, key);
@@ -10484,7 +10471,8 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
         fn click(held: *HeldFrontend, key: u64, index: usize, expected: ?View.Collapsed) !void {
             held.self.dropOpenRequest();
             var ctx = held.context();
-            try appClick(&held.self, &ctx, .{ .key = .{ .position = key }, .offset = index * line_length });
+            const point: feed_window.Point = .{ .key = .{ .position = key }, .offset = index * line_length };
+            if (held.self.app_content.messageAt(point)) |message| try appAction(&held.self, &ctx, .{ .collapsed = message });
             errdefer std.debug.print("boundary click key {d} summary {d}, expected {any}, got {s}\n", .{ key, index, expected, @tagName(held.self.asks.queued) });
             if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropOpenRequest();
