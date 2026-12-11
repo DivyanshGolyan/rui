@@ -433,10 +433,10 @@ def remote_red(repository, ref, head, revision, available):
     return identity, derived
 
 
-def reach_map(paths):
+def reach_map(paths, load=fixture_reach.load):
     if not any(path.startswith("src/") and path.endswith(".zig") for path in paths):
         return None
-    reach = fixture_reach.load()
+    reach = load()
     if reach is fixture_reach.UNKNOWN:
         print("prepush: no fixture reach map (gh could not fetch main's); local selection runs no fixture for a "
               "Zig source edit", file=sys.stderr)

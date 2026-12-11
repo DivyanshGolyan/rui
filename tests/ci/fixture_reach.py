@@ -230,13 +230,13 @@ CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "rui"
 CACHE_SECONDS = 24 * 3600
 
 
-def load(path=None, repository="DivyanshGolyan/rui", member="fixture-reach.json"):
+def load(path=None, repository="DivyanshGolyan/rui", member="fixture-reach.json", cache=CACHE, fetch=fetch):
     if path is not None:
         return json.loads(Path(path).read_text()) if Path(path).is_file() else UNKNOWN
-    cached = CACHE / member
+    cached = cache / member
     if not cached.is_file() or time.time() - cached.stat().st_mtime > CACHE_SECONDS:
         try:
-            CACHE.mkdir(parents=True, exist_ok=True)
+            cache.mkdir(parents=True, exist_ok=True)
             if not fetch(repository, cached, member):
                 return UNKNOWN
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyError, ValueError, zipfile.BadZipFile):
