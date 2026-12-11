@@ -135,25 +135,49 @@ pub fn writeProviders(out: *std.Io.Writer, facts: []const catalog.Entry, entries
     for (entries, 0..) |entry, index| {
         if (index != 0) try out.writeByte(',');
         try out.print("{{\"connection\":\"{s}\",\"source\":\"{s}\",\"models\":[", .{ entry.provider.slice(), @tagName(entry.list) });
-        var first = true;
-        switch (entry.list) {
-            .live => |live| {
-                var ids = live.iterator();
-                while (ids.next()) |id| {
-                    if (entry.policy) |policy| if (!connection.allows(policy, id)) continue;
-                    try writeModel(out, facts, id, entry.provider, refusals, &first);
-                }
-            },
-            .catalog, .pending, .catalog_fallback => for (facts) |row| {
-                if (!row.openai_listed) continue;
-                if (entry.policy) |policy| if (!connection.allows(policy, row.id)) continue;
-                try writeModel(out, facts, row.id, entry.provider, refusals, &first);
-            },
-        }
+        try writeModels(out, facts, entry, refusals);
         try out.writeAll("]}");
     }
     try out.writeByte(']');
 }
+
+pub fn writeModels(out: *std.Io.Writer, facts: []const catalog.Entry, entry: Entry, refusals: anytype) !void {
+    var first = true;
+    var ids = Iterator.init(entry, facts);
+    while (ids.next()) |id| try writeModel(out, facts, id, entry.provider, refusals, &first);
+}
+
+pub const Iterator = struct {
+    policy: ?*const connection.Connection,
+    live: ?std.mem.TokenIterator(u8, .scalar),
+    facts: []const catalog.Entry,
+
+    pub fn init(entry: Entry, facts: []const catalog.Entry) Iterator {
+        return .{
+            .policy = entry.policy,
+            .live = if (entry.list == .live) entry.list.live.iterator() else null,
+            .facts = facts,
+        };
+    }
+
+    pub fn next(self: *Iterator) ?[]const u8 {
+        while (self.nextUnfiltered()) |id| {
+            if (self.policy) |policy| if (!connection.allows(policy, id)) continue;
+            return id;
+        }
+        return null;
+    }
+
+    fn nextUnfiltered(self: *Iterator) ?[]const u8 {
+        if (self.live) |*live| return live.next();
+        while (self.facts.len > 0) {
+            const row = self.facts[0];
+            self.facts = self.facts[1..];
+            if (row.openai_listed) return row.id;
+        }
+        return null;
+    }
+};
 
 fn writeModel(out: *std.Io.Writer, facts: []const catalog.Entry, id: []const u8, provider: connection.Name, refusals: anytype, first: *bool) !void {
     if (!first.*) try out.writeByte(',');
