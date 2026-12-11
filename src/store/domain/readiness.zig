@@ -16,6 +16,7 @@ const tool_defs = @import("../../tool_record.zig");
 const rules = @import("../rules/rule.zig");
 const store_schema = @import("../schema.zig");
 const plain = @import("session_facts.zig");
+const session_state = @import("../../session_state.zig");
 pub const batch = plain.batch;
 const Ref = plain.Ref;
 const Named = plain.Named;
@@ -753,4 +754,105 @@ test "a batch reads only Sessions a write moved, and their Actions unless every 
     try std.testing.expect(mayHaveActions(known));
     try std.testing.expect(!mayHaveActions(&.{ .none, .none }));
     try std.testing.expect(!mayHaveActions(&.{}));
+}
+
+const QueueProbe = struct {
+    reading: *const Ready.Reading,
+    committed: *const rsql.HeadsRead,
+    heads: [Ready.scope_room]change_ring.Id = undefined,
+    head_count: usize = 0,
+    actions: [Ready.scope_room]change_ring.Id = undefined,
+    action_count: usize = 0,
+    action_batches: usize = 0,
+
+    pub fn readEach(probe: *QueueProbe, comptime S: type, _: Named, _: u64, into: *Batch) void {
+        if (into == &probe.reading.committed_check.into) {
+            for (into.sessions, into.found) |*id, *found| {
+                const head = probe.committed.committed(id).?;
+                found.* = .{ .provider = head.provider.?, .session = plain.readinessOf(head.importing, head.state.?) };
+            }
+            return;
+        }
+        if (S == session_heads) {
+            for (into.sessions, probe.head_count..) |id, at| probe.heads[at] = id;
+            probe.head_count += into.sessions.len;
+        } else if (S == unstarted_calls) {
+            for (into.sessions, probe.action_count..) |id, at| probe.actions[at] = id;
+            probe.action_count += into.sessions.len;
+            probe.action_batches += 1;
+        } else std.debug.assert(S == undecided_approvals);
+    }
+
+    fn headRead(probe: *const QueueProbe, id: *const change_ring.Id) bool {
+        for (probe.heads[0..probe.head_count]) |*read| if (std.mem.eql(u8, read, id)) return true;
+        return false;
+    }
+
+    fn actionRead(probe: *const QueueProbe, id: *const change_ring.Id) bool {
+        for (probe.actions[0..probe.action_count]) |*read| if (std.mem.eql(u8, read, id)) return true;
+        return false;
+    }
+};
+
+test "a catch-up reads heads only for Sessions its commit did not hand over, and keeps each Session's Action reads" {
+    const codex = connection.Name.parse("codex").?;
+    const open: session_state.State = .{ .open_actions = 2, .unattempted = 1 };
+    const Case = struct { id: change_ring.Id, actions: change_ring.Actions, given: enum { written, created, evicted, unread } };
+    // 11 Sessions span two batches; handed-over Sessions sit in both.
+    const cases = [_]Case{
+        .{ .id = "s00001".*, .actions = .none, .given = .written },
+        .{ .id = "s00002".*, .actions = .unknown, .given = .evicted },
+        .{ .id = "s00003".*, .actions = .none, .given = .unread },
+        .{ .id = "s00004".*, .actions = .unknown, .given = .written },
+        .{ .id = "s00005".*, .actions = .none, .given = .created },
+        .{ .id = "s00006".*, .actions = .none, .given = .unread },
+        .{ .id = "s00007".*, .actions = .none, .given = .unread },
+        .{ .id = "s00008".*, .actions = .none, .given = .unread },
+        .{ .id = "s00009".*, .actions = .none, .given = .written },
+        .{ .id = "s00010".*, .actions = .unknown, .given = .written },
+        .{ .id = "s00011".*, .actions = .none, .given = .unread },
+    };
+    for ([_]bool{ false, true }) |rows_moved| {
+        var committed: rsql.HeadsRead = .{};
+        committed.record(&cases[1].id, .{ .state = .idle, .provider = codex, .importing = false });
+        var others: [rsql.HeadsRead.capacity]change_ring.Id = undefined;
+        for (&others, 0..) |*id, n| {
+            _ = std.fmt.bufPrint(id, "x{d:0>5}", .{n}) catch unreachable;
+            committed.record(id, .{ .state = .idle, .provider = codex, .importing = false });
+        }
+        for (cases) |case| switch (case.given) {
+            .written => {
+                committed.record(&case.id, .{ .state = .idle, .provider = codex, .importing = true });
+                committed.wrote(&case.id, open);
+            },
+            .created => committed.created(&case.id),
+            .evicted, .unread => {},
+        };
+        committed.rows_moved = rows_moved;
+
+        var ready: Ready = .{ .through = 0 };
+        for (cases, 0..) |case, at| {
+            ready.reading.sessions[at] = case.id;
+            ready.reading.actions[at] = case.actions;
+        }
+        var probe: QueueProbe = .{ .reading = &ready.reading, .committed = &committed };
+        const queued = ready.queue(&probe, ready.reading.sessions[0..cases.len], 7, &committed);
+        try std.testing.expectEqual(@as(usize, cases.len), queued.sessions.len);
+        ready.reading.expectCommitted();
+
+        var handed: usize = 0;
+        for (cases) |case| {
+            const kept = !rows_moved and case.given == .written;
+            if (kept) handed += 1;
+            try std.testing.expectEqual(!kept, probe.headRead(&case.id));
+            if (case.actions != .none) try std.testing.expect(probe.actionRead(&case.id));
+            const at = for (ready.reading.sessions[0..cases.len], 0..) |*id, at| {
+                if (std.mem.eql(u8, id, &case.id)) break at;
+            } else return error.TestUnexpectedResult;
+            try std.testing.expectEqual(case.actions, ready.reading.actions[at]);
+            if (kept) try std.testing.expectEqual(plain.readinessOf(true, open), ready.reading.found[at].session.?);
+        }
+        try std.testing.expectEqual(cases.len - handed, probe.head_count);
+        try std.testing.expect(probe.action_batches >= 1 and probe.action_batches <= 2);
+    }
 }
