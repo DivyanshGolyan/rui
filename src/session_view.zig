@@ -1144,14 +1144,15 @@ test "answer table columns align in the viewport for every negotiated width and 
             try std.testing.expect(std.mem.indexOf(u8, document.text(), "\\x01") != null);
             try std.testing.expect(std.mem.indexOf(u8, document.text(), "\\x1b") != null);
             try std.testing.expect(std.mem.indexOf(u8, document.text(), "\\u202e") != null);
-            var cells: [120 * 16]vaxis.Cell = @splat(.{});
-            var screen: vaxis.Screen = .{ .width = 120, .height = 16, .width_method = method, .buf = &cells };
-            const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 120, .height = 16, .screen = &screen };
+            var cells: [120 * 32]vaxis.Cell = @splat(.{});
+            var screen: vaxis.Screen = .{ .width = 120, .height = 32, .width_method = method, .buf = &cells };
+            const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 120, .height = 32, .screen = &screen };
             const drawn = document.draw(window, .{}, true, colour, .{}, .{});
             errdefer std.debug.print("method={s} colour={} split={d} text={s}\n", .{ @tagName(method), colour, split, document.text() });
-            try std.testing.expectEqual(@as(usize, 15), drawn.rows);
+            try std.testing.expectEqual(@as(usize, 31), drawn.rows);
             var column: ?u16 = null;
-            for (0..15) |row| {
+            for (0..15) |index| {
+                const row = 1 + 2 * index;
                 var found: ?u16 = null;
                 for (0..120) |col| if (std.mem.eql(u8, screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme, "X")) {
                     try std.testing.expect(found == null);
@@ -1183,7 +1184,7 @@ test "answer adapters pass NO_COLOR through inline names tables and fenced code"
         try std.testing.expectEqual(colour, std.mem.indexOf(u8, output.written(), "\x1b[90m") != null);
         try std.testing.expectEqual(destination == .viewport and colour, std.mem.indexOf(u8, output.written(), "\x1b[40m") != null);
         if (!colour) try std.testing.expectEqualStrings(if (destination == .viewport)
-            "name\n" ++ Text.full_width_on ++ "  A\n  B\n" ++ Text.full_width_off ++ Text.full_width_on ++ "  code\n  \n" ++ Text.full_width_off
+            comptime "name\n" ++ Text.TableMark.left.code() ++ "A" ++ Text.TableMark.row.code() ++ "B\n" ++ Text.full_width_on ++ "  code\n  \n" ++ Text.full_width_off
         else
             "name\n  A\n  B\n  code\n  \n", output.written());
         if (destination == .terminal) {
@@ -1194,7 +1195,7 @@ test "answer adapters pass NO_COLOR through inline names tables and fenced code"
             var view: Viewport.Sized(512, true) = .{};
             try view.append(output.written());
             try view.prepare();
-            try std.testing.expectEqualStrings(if (colour) "name\n  A\n  B\ncode\n\n" else "name\n  A\n  B\n  code\n  \n", view.text());
+            try std.testing.expectEqualStrings(if (colour) "name\n\tA\tB\ncode\n\n" else "name\n\tA\tB\n  code\n  \n", view.text());
         }
     };
 }

@@ -836,6 +836,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const entries = self.laidEntries();
     const visible = self.anchor.visible(entries, self.size.height);
     var screen: vaxis.Screen = .{ .width = self.size.width, .height = self.size.height, .width_method = self.look.method, .buf = surface.buffer };
+    defer self.window.fitDisplayCells(screen);
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = screen.height, .screen = &screen };
     try self.window.drawWith(visible, win, self.props.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
     if (self.props.welcome and self.window.count == 0 and self.size.height >= 2) {
@@ -3458,6 +3459,46 @@ fn wideWrappedLinks() !void {
     }
     try std.testing.expect(wrapped);
     try std.testing.expect(actions.count >= 5);
+
+    const glyph = "👩‍💻";
+    const uri = "https://example.com/wide";
+    var grid: viewport.Sized(512, true) = .{};
+    try grid.append(comptime T.body_on ++ T.TableMark.right.code() ++ T.link_open ++ uri ++ T.link_end ++ glyph ++ T.link_close ++ "!" ++ T.TableMark.row.code() ++ glyph ++ T.body_off ++ "\n");
+    try grid.prepare();
+    try window.replace(.{ .position = 1 }, resident.Text.fromDocument(&grid));
+    for ([_]viewport.Layout{
+        .{ .width = 1, .method = .unicode },
+        .{ .width = 3, .method = .wcwidth },
+        .{ .width = 8, .method = .unicode },
+        .{ .width = 1, .method = .wcwidth },
+    }) |shape| {
+        const width = shape.width;
+        view.present(.{ .caps = .{ .width = shape.method } });
+        const shown = try testFrame(&view, arena.allocator(), width, 8);
+        const visible = if (width < vaxis.gwidth.gwidth(glyph, shape.method)) "�" else glyph;
+        var found: usize = 0;
+        for (shown.buffer, 0..) |cell, i| {
+            if (!std.mem.eql(u8, cell.char.grapheme, visible)) continue;
+            const at: Cell = .{ .row = @intCast(i / width), .col = @intCast(i % width) };
+            const spot = view.resolved((try view.spotAt(gpa, at)).?).?;
+            const copied = (try window.document.shownText(gpa, @intCast(spot.start), @intCast(spot.end), glyph.len)).?;
+            defer gpa.free(copied);
+            try std.testing.expectEqualStrings(glyph, copied);
+            const linked = found == 0;
+            if (width == 3) {
+                try std.testing.expectEqual(if (linked) @as(i32, 1) else 2, at.col);
+                if (linked) try std.testing.expectEqualStrings("!", shown.buffer[i + 1].char.grapheme);
+            }
+            try std.testing.expectEqual(linked, cell.style.bold);
+            try std.testing.expectEqualStrings(if (linked) uri else "", cell.link.uri);
+            const before = actions.count;
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, at, .release);
+            try std.testing.expectEqual(before + @intFromBool(linked), actions.count);
+            found += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), found);
+    }
 }
 
 fn decoratedRows() !void {

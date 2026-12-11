@@ -1,3 +1,4 @@
+const releasesLeft = @import("mouse_button.zig").releasesLeft;
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
@@ -99,7 +100,7 @@ const Remover = struct {
                     self.pressed = true;
                     return ctx.consumeAndRedraw();
                 }
-                if (mouse.type == .release and self.pressed) {
+                if (releasesLeft(mouse) and self.pressed) {
                     self.pressed = false;
                     ctx.consumeAndRedraw();
                     const actions = self.composer.on_images orelse return;
@@ -150,7 +151,7 @@ const Opener = struct {
                     self.pressed = true;
                     return ctx.consumeEvent();
                 }
-                if (mouse.type == .release and self.pressed) {
+                if (releasesLeft(mouse) and self.pressed) {
                     self.pressed = false;
                     ctx.consumeAndRedraw();
                     const actions = self.composer.on_images orelse return;
@@ -1034,6 +1035,13 @@ test "clicking a tile's image opens it and its ✕ removes it; without actions t
     const surface = try composer.widget().draw(draw_ctx);
     try std.testing.expectEqual(4, surface.children.len);
     try std.testing.expectEqualStrings("x", surface.children[3].surface.readCell(0, 0).char.grapheme);
+    for (surface.children[2..4]) |child| {
+        const target = child.surface.widget;
+        try target.handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .left, .mods = .{}, .type = .press } });
+        try target.handleEvent(&ctx, .{ .mouse = .{ .col = 0, .row = 0, .button = .right, .mods = .{}, .type = .release } });
+        try std.testing.expect(clicked.opened == null and clicked.removed == null);
+        try target.handleEvent(&ctx, .mouse_leave);
+    }
     try Click.on(&ctx, surface.children[3].surface.widget);
     try std.testing.expectEqual(@as(?usize, 1), clicked.removed);
     try std.testing.expectEqual(@as(?usize, null), clicked.opened);

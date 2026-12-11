@@ -55,7 +55,7 @@ pub const session_facts = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
-        "owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref)," ++
+        "owed AS (SELECT target_ref AS child_ref FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref" ++ in_batch ++ " GROUP BY target_ref)," ++
         "opened AS (SELECT session_ref,count(*) AS actions FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,queued.admission_id AS queued,queued.last AS queued_last," ++
         "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,active.continuation_operation_id IS NOT NULL AND active.continuation_operation_id=active.operation_id AS continues," ++
@@ -83,7 +83,7 @@ pub const session_facts = rsql.Read(.{
 const readiness_inputs = [_]rsql.Input{
     .{ .table = "admission" },
     .{ .table = "command" },
-    .{ .table = "session_link" },
+    .{ .table = "session_inbox" },
     .{ .table = "action_operation" },
     .{ .table = "action_stop" },
     .{ .table = "session", .columns = &.{ "provider", "import_id", "import_sealed_at", "head" } },
@@ -101,7 +101,7 @@ test "only writes to what a Session's readiness reads move it" {
         .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = true },
         .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = true },
         .{ .sql = "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)", .moves = true },
-        .{ .sql = "UPDATE session_link SET settled=1 WHERE child_ref=?1 AND settled=0", .moves = true },
+        .{ .sql = "UPDATE session_inbox SET applied_at=1 WHERE target_ref=?1 AND applied_at=0", .moves = true },
         .{ .sql = "UPDATE session SET provider=?2 WHERE session_ref=@session(?1)", .moves = true },
         .{ .sql = "UPDATE session SET updated_at=?2,next_position=next_position WHERE session_ref=@session(?1)", .moves = false },
         .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1", .moves = true },
@@ -117,7 +117,7 @@ test "only writes to what a Session's readiness reads move it" {
 
 pub const session_heads = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH owed AS (SELECT child_ref FROM session_link WHERE child_ref" ++ in_batch ++ " AND settled=0 GROUP BY child_ref) " ++
+    .sql = "WITH owed AS (SELECT target_ref AS child_ref FROM session_inbox WHERE applied_at=0 AND kind='stop' AND target_ref" ++ in_batch ++ " GROUP BY target_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,owed.child_ref IS NOT NULL AS owed,state.detail " ++
         "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref LEFT JOIN owed ON owed.child_ref=s.session_ref WHERE s.session_ref" ++ in_batch,
     .Args = Named,
