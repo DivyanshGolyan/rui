@@ -292,6 +292,30 @@ pub const Ready = struct {
         batches: [scope_room / batch]Batch = undefined,
         filling: Filling = undefined,
 
+        committed_check: if (@import("builtin").is_test) CommittedCheck else void = if (@import("builtin").is_test) .{} else {},
+
+        const CommittedCheck = struct {
+            found: [batch]Found = undefined,
+            into: Batch = .{ .sessions = &.{}, .found = &.{} },
+        };
+
+        fn checkCommitted(reading: *Reading, reader: anytype, known: usize) void {
+            const check = &reading.committed_check;
+            const len = @min(known, batch);
+            check.into = .{ .sessions = reading.sessions[0..len], .found = check.found[0..len] };
+            for (check.into.found) |*found| found.* = .{};
+            if (len != 0) reader.readEach(session_heads, named(check.into.sessions), batch, &check.into);
+        }
+
+        fn expectCommitted(reading: *const Reading) void {
+            const check = &reading.committed_check;
+            for (check.into.sessions, check.into.found, reading.found[0..check.into.found.len]) |*id, *read, *given| {
+                if (read.session != null and std.meta.eql(read.session, given.session) and std.mem.eql(u8, read.provider.slice(), given.provider.slice())) continue;
+                std.debug.print("Session {s}: read {any}, committed {any} from {s}\n", .{ id, read.session, given.session, given.provider.slice() });
+                @panic("the State a commit handed the ready set differs from the row it wrote");
+            }
+        }
+
         fn takeCommitted(reading: *Reading, len: usize, committed: *const rsql.HeadsRead) usize {
             var known: usize = 0;
             for (0..len) |at| {
@@ -376,6 +400,7 @@ pub const Ready = struct {
         std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &ready.reading.sessions));
         const reading = &ready.reading;
         const known = if (committed) |heads| reading.takeCommitted(scope_sessions.len, heads) else 0;
+        if (@import("builtin").is_test) reading.checkCommitted(reader, known);
         queueRange(reader, reading, 0, known, false);
         queueRange(reader, reading, known, scope_sessions.len, true);
         return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
@@ -445,6 +470,7 @@ pub const Ready = struct {
         const reading = &ready.reading;
         switch (queued orelse return) {
             .sessions => |read| {
+                if (@import("builtin").is_test) reading.expectCommitted();
                 for (reading.found[0..read.len]) |*found| if (!found.consistent()) {
                     ready.distrust();
                     return error.CorruptStore;
