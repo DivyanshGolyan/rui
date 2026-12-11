@@ -193,7 +193,6 @@ const level_sql = "FROM session child WHERE (child.parent_ref=?1 OR child.parent
     uncoveredSql("child.session_ref", "?1");
 
 pub const next_level = rsql.Read(.{
-    .loop_debt = true,
     .sql = "SELECT count(*) AS count " ++ level_sql,
     .Args = struct { stopper: []const u8, position: u64 },
     .Row = struct { count: u64 },

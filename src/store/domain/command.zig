@@ -1523,7 +1523,6 @@ pub const ResolveCoreCall = struct {
 };
 
 const stop_target = rsql.Read(.{
-    .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
@@ -1695,6 +1694,7 @@ fn stopObservation(row: *const stop_selection.Row) SessionStopObservation {
 }
 
 pub const StopSession = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .tree = .{.paged}, .cancel = .{.branch}, .page = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -1926,6 +1926,7 @@ const archive_request = rsql.Read(.{
 });
 
 pub const ArchiveSession = struct {
+    pub const path = StopSession.path;
     pub const rounds = StopSession.rounds;
     pub const round_budget = StopSession.round_budget;
     pub const commit = StopSession.commit;
