@@ -752,7 +752,7 @@ fn damaged(storage: *Store, tmp: *std.testing.TmpDir, damage: anytype) !protocol
         },
         .ended_without_outcome_time => {
             const session = try TestingWorkShape.finished.make(storage, tmp, "sl7-ended");
-            try store_testing.sqlite_only.exec(storage, "UPDATE turn SET outcome_at=NULL WHERE session_ref=?1", .{session.slice()});
+            try store_testing.sqlite_only.exec(storage, "UPDATE turn SET outcome_at=0 WHERE session_ref=?1", .{session.slice()});
             return session;
         },
         .unknown_outcome => {

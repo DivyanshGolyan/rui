@@ -101,9 +101,9 @@ def key_literal(key):
 
 
 def statement(record, statements):
-    _, sql, signature, sqlite, parts, slots, uses_now, shape, bound, key = record
-    entry = statements.setdefault(sql, dict(parts=parts, slots=slots, uses_now=uses_now, shape=shape, bound=bound, key=key, variants={}))
-    if (entry["parts"], entry["slots"], entry["uses_now"], entry["shape"], entry["bound"], entry["key"]) != (parts, slots, uses_now, shape, bound, key):
+    _, sql, signature, sqlite, parts, slots, uses_now, shape, bound, simple, key = record
+    entry = statements.setdefault(sql, dict(parts=parts, slots=slots, uses_now=uses_now, shape=shape, bound=bound, simple=simple, key=key, variants={}))
+    if (entry["parts"], entry["slots"], entry["uses_now"], entry["shape"], entry["bound"], entry["simple"], entry["key"]) != (parts, slots, uses_now, shape, bound, simple, key):
         raise ValueError(f"one statement text rendered two ways: {sql[:120]!r}")
     if entry["variants"].setdefault(signature, sqlite) != sqlite:
         raise ValueError(f"one statement and signature rendered two SQLite texts: {sql[:120]!r}")
@@ -161,7 +161,8 @@ def render(records):
             f"    pub const @{literal(sql)}: rsql.TableEntry = .{{ .variants = &.{{ {variants} }}, "
             f".mysql = {mysql_template(entry['parts'], entry['slots'])}, "
             f".facts = .{{ .uses_now = {'true' if entry['uses_now'] == b'1' else 'false'}, .shape = .{shape}, "
-            f".single_row = {'true' if shape == 'select_one' else 'false'}, .bound = {bound_literal(entry['bound'])} }}, "
+            f".single_row = {'true' if shape == 'select_one' else 'false'}, .bound = {bound_literal(entry['bound'])}, "
+            f".simple = {'true' if entry['simple'] == b'1' else 'false'} }}, "
             f".key = {key_literal(entry['key'])[1]} }};")
     fixture_lines = [f"    pub const @{literal(text)}: rsql.FixtureEntry = .{{ .template = {mysql_template(*fixtures[text][:2])}, "
                      f".key = {key_literal(fixtures[text][2])[1]} }};" for text in sorted(fixtures)]

@@ -31,7 +31,7 @@ const report_domain = @import("report.zig");
 const tool_set = @import("tool_set.zig");
 const app_tools = @import("../../tool_record.zig").app_tools;
 const CurrentConfiguration = configuration_domain.CurrentConfiguration;
-const ReadAccess = reads_domain.ReadAccess;
+const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const SessionCounts = report_domain.SessionCounts;
 const WorkRead = report_domain.WorkRead;
 const archive_state = report_domain.archive_state;
@@ -75,23 +75,23 @@ pub const Pressure = struct {
     }
 };
 
-pub fn readSessionReport(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype) !void {
+pub fn readSessionReport(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype) !void {
     var pressure: Pressure = .{};
     return readSessionReportWithPressure(a, session_ref, profile, watched, &pressure);
 }
 
-pub fn readSessionReportWithPressure(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !void {
+pub fn readSessionReportWithPressure(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !void {
     if (!try readHeadWithPressure(a, session_ref, profile, watched, pressure)) return;
     if (profile == .full) try report_domain.readFull(a, session_ref, watched);
     try watched.call("tail", .{});
 }
 
-pub noinline fn readHead(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype) !bool {
+pub noinline fn readHead(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype) !bool {
     var pressure: Pressure = .{};
     return readHeadWithPressure(a, session_ref, profile, watched, &pressure);
 }
 
-fn readHeadWithPressure(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !bool {
+fn readHeadWithPressure(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, watched: anytype, pressure: *Pressure) !bool {
     var current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } };
     var found: store_access.Found = undefined;
     configuration_domain.readSaved(a, session_ref, &current, &found);
@@ -109,8 +109,8 @@ const selected_active = rsql.Read(.{
     .sql = "SELECT CASE WHEN first.retry_turn_id IS NULL THEN first.command_key ELSE " ++
         "(SELECT m.command_key FROM admission m @index(admission_session_order) " ++
         "WHERE m.session_ref=t.session_ref AND m.turn_id=t.turn_id AND m.retry_turn_id IS NULL ORDER BY m.admission_id LIMIT 1) END AS command_key " ++
-        "FROM turn t @index(turn_one_active_per_session) JOIN admission first ON first.admission_id=t.first_admission_id " ++
-        "WHERE t.session_ref=?1 AND t.outcome_code IS NULL",
+        "FROM turn t @index(turn_open) JOIN admission first ON first.admission_id=t.first_admission_id " ++
+        "WHERE t.outcome_at=0 AND t.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = SelectedRow,
     .cardinality = .each,
@@ -230,23 +230,23 @@ const latest_head_bytes = 4 * first_line.max_line_bytes;
 const publications_sql = "WITH publications AS (SELECT operation.operation_id," ++
     "CASE WHEN count(*)=count(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") " ++
     "THEN max(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") END AS publication " ++
-    "FROM turn active @index(turn_one_active_per_session) " ++
+    "FROM turn active @index(turn_open) " ++
     "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
     "CROSS JOIN model_output_item sibling ON sibling.operation_id=operation.operation_id AND sibling.item_kind=3 " ++
     "LEFT JOIN action_operation sibling_action ON sibling_action.parent_operation_id=sibling.operation_id AND sibling_action.call_ordinal=sibling.call_ordinal " ++
-    "WHERE active.session_ref=?1 AND active.outcome_code IS NULL GROUP BY operation.operation_id) ";
+    "WHERE active.outcome_at=0 AND active.session_ref=?1 GROUP BY operation.operation_id) ";
 
 const resolved_actions = rsql.Read(.{
     .sql = publications_sql ++ "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolution_code,a.acceptance_position," ++
         content_domain.Field.columns("result", "a.resolution_content_id") ++ "," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ reads_domain.outcome_columns ++ "," ++ rules.render(tool_fulfillment.resolutionPublication("a", rules.of("publications.publication", .{}))) ++ " AS publication " ++
-        "FROM turn active @index(turn_one_active_per_session) " ++
+        "FROM turn active @index(turn_open) " ++
         "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
         "CROSS JOIN action_operation a ON a.parent_operation_id=operation.operation_id " ++
         "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
         content_domain.Field.join("result", "a.resolution_content_id") ++
         reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         reads_domain.outcome_join ++ " LEFT JOIN publications ON publications.operation_id=operation.operation_id " ++
-        "WHERE active.session_ref=?1 AND active.outcome_code IS NULL AND a.resolution_code IS NOT NULL ORDER BY a.action_id",
+        "WHERE active.outcome_at=0 AND active.session_ref=?1 AND a.resolution_code IS NOT NULL ORDER BY a.action_id",
     .Args = struct { session: []const u8 },
     .Row = struct {
         action_id: rsql.Positive,
@@ -280,13 +280,13 @@ const rejected_calls = rsql.Read(.{
         content_domain.Field.textColumns("rejection", "tool_call.rejection_content_id") ++ "," ++ content_domain.Field.textColumns("name", "tool_call.name_content_id") ++ "," ++
         content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++ content_domain.Field.textColumns("arguments", "tool_call.arguments_content_id") ++ "," ++
         "publications.publication " ++
-        "FROM turn active @index(turn_one_active_per_session) " ++
+        "FROM turn active @index(turn_open) " ++
         "CROSS JOIN model_call operation @index(model_call_turn_history) ON operation.turn_id=active.turn_id " ++
         "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=operation.operation_id " ++
         content_domain.Field.join("name", "tool_call.name_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++
         content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++
         "LEFT JOIN publications ON publications.operation_id=operation.operation_id " ++
-        "WHERE active.session_ref=?1 AND active.outcome_code IS NULL AND tool_call.rejection_code IS NOT NULL " ++
+        "WHERE active.outcome_at=0 AND active.session_ref=?1 AND tool_call.rejection_code IS NOT NULL " ++
         "ORDER BY tool_call.operation_id,tool_call.call_ordinal",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -336,7 +336,7 @@ pub const current_failures = .{
     .{ actionable_permissions, error.ActionReadFailed },
 } ++ report_domain.session_count_failures ++ model_admission_domain.compaction_failures ++ report_domain.report_failures;
 
-fn runCurrent(a: *ReadAccess) !void {
+fn runCurrent(a: *EdgeReadAccess) !void {
     return store_access.runNamed(a, current_failures, error.CorruptStore);
 }
 
@@ -387,7 +387,7 @@ fn publicAvailable(content_id: u64, metadata: content_domain.content_field.Resul
 
 const CurrentScratch = struct { facts: CurrentFacts, tools: ToolNames };
 
-noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
+noinline fn readCurrent(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
     const compacts = configuration_domain.compacts(current);
     const policy = model_capability.compactionPolicy(current.model.slice(), compacts, current.compaction_trigger, current.output_reservation);
     const scratch = a.store.reportScratch(CurrentScratch);
@@ -420,7 +420,7 @@ fn contentIdsValid(current: *const CurrentConfiguration) bool {
     return current.instructions_id.? >= 0 and (current.output_schema_id orelse 1) >= 0 and (current.compaction_instructions_id orelse 1) >= 0 and (current.metadata_id orelse 1) >= 0;
 }
 
-fn queueCurrent(a: *ReadAccess, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
+fn queueCurrent(a: *EdgeReadAccess, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
     const instructions_id = current.instructions_id.?;
     if (!contentIdsValid(current)) return error.CorruptStore;
     const metadata = content_domain.content_field;
@@ -440,7 +440,7 @@ fn queueCurrent(a: *ReadAccess, session_ref: []const u8, current: *const Current
     a.readEach(selected_active, .{ .session = session_ref }, 1, &facts.active);
 }
 
-fn runCurrentReads(a: *ReadAccess, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
+fn runCurrentReads(a: *EdgeReadAccess, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
     const metadata = content_domain.content_field;
     try runCurrent(a);
     try pressure.advance(&facts.compaction);
@@ -535,7 +535,7 @@ fn listOf(
     return .{ .limit = limit, .read = read };
 }
 
-fn readLists(a: *ReadAccess, watched: anytype, lists: anytype, args: struct { session: []const u8 }) !void {
+fn readLists(a: *EdgeReadAccess, watched: anytype, lists: anytype, args: struct { session: []const u8 }) !void {
     const Watcher = @TypeOf(watched);
     const Lists = @TypeOf(lists);
     const count = @typeInfo(Lists).@"struct".field_types.len;

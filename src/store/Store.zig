@@ -57,7 +57,9 @@ const write_batch = @import("write_batch.zig");
 const pass_plan = @import("pass_plan.zig");
 const transition = @import("transition.zig");
 const Access = store_access.Access;
+const EdgeAccess = store_access.EdgeAccess;
 const ReadAccess = reads_domain.ReadAccess;
+const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const Engine = @import("engine.zig").Engine;
 const Sqlite = @import("engine/Sqlite.zig");
 const Kind = @import("../store_target.zig").Kind;
@@ -257,7 +259,7 @@ pub const Store = struct {
     fn readModelCatalogHeld(self: *Store, arena: std.mem.Allocator) ![]const model_catalog.Entry {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: Access(.read, error{OutOfMemory}) = .open(&entry);
+        var access: EdgeAccess(.read, error{OutOfMemory}) = .open(&entry);
         defer access.deinit();
         const facts = model_facts_domain.readSelected(&access, arena);
         return entry.finish(error{OutOfMemory}, facts);
@@ -352,7 +354,7 @@ pub const Store = struct {
     fn readToolSetHeadHeld(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: Access(.read, error{}) = .open(&entry);
+        var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, tool_set_domain.savedToolSetOf(&access, .{ .digest = digest }));
     }
@@ -458,7 +460,7 @@ pub const Store = struct {
     fn readHostToolSetSetHeld(self: *Store) !tool_set_domain.SavedHostToolSet {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: Access(.read, error{}) = .open(&entry);
+        var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, tool_set_domain.savedToolSetOf(&access, .host));
     }
@@ -466,7 +468,7 @@ pub const Store = struct {
     fn readHostToolSetRecordsHeld(self: *Store, set: u64, ordinal: usize, rows: []tool_set_domain.host_tool_records.Row) !usize {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: Access(.read, error{}) = .open(&entry);
+        var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, tool_set_domain.hostToolRecordsOf(&access, set, ordinal, rows));
     }
@@ -495,7 +497,7 @@ pub const Store = struct {
     fn readHostToolSetTextHeld(self: *Store, content_id: u64, start: usize, window: []u8) !void {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: Access(.read, error{}) = .open(&entry);
+        var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, access.readRaw(content_id, start, window));
     }
@@ -756,7 +758,7 @@ pub const Store = struct {
     fn commandExistsHeld(self: *Store, key: []const u8, parent: ?[]const u8, workspace: ?*Bounded(workspace_path.max_bytes)) !bool {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: Access(.read, Ordinary.none) = .open(&entry);
+        var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
         if (parent) |reference| {
             var row: configuration_domain.creation_hint.Row = .{ .replay = false, .workspace = workspace.? };
@@ -1239,7 +1241,7 @@ pub const Store = struct {
     fn commandResultHeld(self: *Store, key: []const u8) !ContentReference {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
+        var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finishSessionRead(Ordinary.result, command_domain.commandResult(&access, key));
     }
@@ -1251,7 +1253,7 @@ pub const Store = struct {
     fn inspectSessionHeld(self: *Store, session_ref: []const u8, out: *SessionObservation) !void {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
+        var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finishSessionRead(Ordinary.none, reads_domain.inspectSession(&access, session_ref, out));
     }
@@ -1346,7 +1348,7 @@ pub const Store = struct {
         if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
+        var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finishSessionRead(Ordinary.activity_content, reads_domain.openActivityBody(&access, request));
     }
@@ -1382,7 +1384,7 @@ pub const Store = struct {
     fn failedResponseBindingHeld(self: *Store, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
+        var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(error{ContentNotFound}, report_domain.failedResponseBinding(&access, session_ref, operation, attempt_ordinal));
     }
@@ -1421,7 +1423,7 @@ pub const Store = struct {
                 defer entry.release();
                 const generation = self.commitGeneration();
                 if (pressure.read != null and self.unchangedSessionHeld(token.*, generation) == null) pressure.read = null;
-                var access: ReadAccess = .open(&entry);
+                var access: EdgeReadAccess = .open(&entry);
                 defer access.deinit();
                 const result = session_report_read.readSessionReportWithPressure(&access, session_ref, profile, watched, pressure);
                 if (result) |_| {} else |err| {
@@ -1468,7 +1470,7 @@ pub const Store = struct {
             fn readSessionListHeld(self: *Store, request: *const session_list.ListSessions, pages: *session_list_read.Scratch, watched: *session_list_read.Watched(Visitor)) !void {
                 const entry = try enter(self, .none);
                 defer entry.release();
-                var access: ReadAccess = .open(&entry);
+                var access: EdgeReadAccess = .open(&entry);
                 defer access.deinit();
                 const result = session_list_read.readSessionList(&access, request, pages, watched);
                 return entry.finishCapture(watched.failed, result);
@@ -1504,7 +1506,7 @@ pub const Store = struct {
         const entry = try enter(self, .none);
         defer entry.release();
         if (action_id == 0 or action_id > std.math.maxInt(i64)) return error.ActionNotFound;
-        var access: ReadAccess = .open(&entry);
+        var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finishSessionRead(Ordinary.action_content, action_domain.actionContent(&access, session_ref, action_id, field));
     }
@@ -1923,7 +1925,7 @@ pub const Store = struct {
     fn readServerTasksHeld(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
+        var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, action_task_domain.readOpen(&access, after, out));
     }

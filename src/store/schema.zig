@@ -424,10 +424,6 @@ pub fn leadingColumnName(comptime index: Index) []const u8 {
     return leadingColumn(index);
 }
 
-pub fn mysqlKeyPart(comptime predicate: []const u8, comptime column: []const u8) []const u8 {
-    return "(CASE WHEN " ++ predicate ++ " THEN " ++ column ++ " END)";
-}
-
 const mysql_index_names: []const []const u8 = blk: {
     @setEvalBranchQuota(objects_quota);
     var names: []const []const u8 = &.{};
@@ -646,7 +642,7 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             result = result ++ .{Object{ .kind = .table, .name = table.name, .sql = "CREATE TABLE " ++ table.name ++ "(\n" ++ joinLines(lines) ++
                 "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin" }};
         }
-        for (all_indexes) |index| result = result ++ .{Object{ .kind = .index, .name = index.name, .sql = createMysqlIndex(all, index) }};
+        for (all_indexes) |index| result = result ++ .{Object{ .kind = .index, .name = index.name, .sql = createMysqlIndex(index) }};
         return .{ .objects = result ++ later };
     }
 }
@@ -716,7 +712,6 @@ fn catalogKeyParts(comptime all_indexes: []const Index, comptime table: Table) [
                 names = names ++ .{switch (mysqlIndexForm(index) orelse MysqlIndexForm.plain_unique) {
                     .plain_unique => part.name ++ order,
                     .leading => (if (position == 0) leadingColumn(index) else part.name) ++ order,
-                    .unique_when => "*" ++ order,
                 }};
             }
             parts = parts ++ .{names};
@@ -877,14 +872,13 @@ fn mysqlKeyed(comptime all: []const Table, comptime all_indexes: []const Index, 
 pub const MysqlIndexForm = enum {
     leading,
     plain_unique,
-    unique_when,
 };
 
 pub fn mysqlIndexForm(comptime index: Index) ?MysqlIndexForm {
     const where = index.where orelse return null;
     if (!index.unique) return .leading;
     for (index.columns) |column| if (std.mem.eql(u8, where, column ++ " IS NOT NULL")) return .plain_unique;
-    return .unique_when;
+    @compileError("schema: MySQL keeps no partial unique index, so " ++ index.name ++ " may only skip rows whose key column IS NULL; state any other rule as a relation check");
 }
 
 fn leadingColumn(comptime index: Index) []const u8 {
@@ -898,18 +892,11 @@ fn leadingValue(comptime all: []const Table, comptime index: Index) []const u8 {
     return "CASE WHEN " ++ expression(.mysql, all[tablePosition(all, index.table)], index.where.?) ++ " THEN " ++ indexColumn(index.columns[0]).name ++ " END";
 }
 
-fn createMysqlIndex(comptime all: []const Table, comptime index: Index) []const u8 {
+fn createMysqlIndex(comptime index: Index) []const u8 {
     checkIdentifier(index.name);
     var parts: []const u8 = list(index.columns);
     if (mysqlIndexForm(index) == .leading) parts = leadingColumn(index) ++ indexColumn(index.columns[0]).order ++
         (if (index.columns.len > 1) "," ++ list(index.columns[1..]) else "");
-    if (mysqlIndexForm(index) == .unique_when) {
-        parts = "";
-        for (index.columns, 0..) |column, position| {
-            const part = indexColumn(column);
-            parts = parts ++ (if (position == 0) "" else ",") ++ mysqlKeyPart(expression(.mysql, all[tablePosition(all, index.table)], index.where.?), part.name) ++ part.order;
-        }
-    }
     return "CREATE " ++ (if (index.unique) "UNIQUE " else "") ++ "INDEX " ++ index.name ++ " ON " ++ index.table ++ "(" ++ parts ++ ")";
 }
 
@@ -1416,19 +1403,11 @@ test "MySQL types come from foreign keys, bounds and keys, and a key cycle close
 
 test "each partial index takes its MySQL form" {
     const open: Index = .{ .name = "open", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" }, .where = "outcome_code IS NULL" };
-    try std.testing.expectEqualStrings("CREATE INDEX open ON turn(open_lead,turn_id DESC)", comptime createMysqlIndex(&tables, open));
+    try std.testing.expectEqualStrings("CREATE INDEX open ON turn(open_lead,turn_id DESC)", comptime createMysqlIndex(open));
     try std.testing.expectEqualStrings("CASE WHEN outcome_code IS NULL THEN session_ref END", comptime leadingValue(&tables, open));
     try std.testing.expectEqualStrings(
         "CREATE UNIQUE INDEX handle ON action_operation(sender_handle,action_id)",
-        comptime createMysqlIndex(&tables, .{ .name = "handle", .table = "action_operation", .columns = &.{ "sender_handle", "action_id" }, .unique = true, .where = "sender_handle IS NOT NULL" }),
-    );
-    try std.testing.expectEqualStrings(
-        "CREATE UNIQUE INDEX active ON turn((CASE WHEN outcome_code IS NULL THEN session_ref END),(CASE WHEN outcome_code IS NULL THEN turn_id END) DESC)",
-        comptime createMysqlIndex(&tables, .{ .name = "active", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" }, .unique = true, .where = "outcome_code IS NULL" }),
-    );
-    try std.testing.expectEqualStrings(
-        "CREATE UNIQUE INDEX other ON turn((CASE WHEN outcome_code IS NOT NULL THEN session_ref END))",
-        comptime createMysqlIndex(&tables, .{ .name = "other", .table = "turn", .columns = &.{"session_ref"}, .unique = true, .where = "outcome_code IS NOT NULL" }),
+        comptime createMysqlIndex(.{ .name = "handle", .table = "action_operation", .columns = &.{ "sender_handle", "action_id" }, .unique = true, .where = "sender_handle IS NOT NULL" }),
     );
 }
 
@@ -1551,7 +1530,6 @@ test "a plain MySQL table keys each foreign key no existing key leads, once" {
 test "a catalog line names each table, column, index, foreign key and CHECK count MySQL keeps" {
     const lines = comptime catalogLines(&[_]Table{ mysql_test_order, mysql_test_label }, &.{
         .{ .name = "open", .table = "turn", .columns = &.{ "code", "turn_id DESC" }, .where = "live=1" },
-        .{ .name = "one", .table = "turn", .columns = &.{"code"}, .unique = true, .where = "live=1" },
         .{ .name = "by_live", .table = "turn", .columns = &.{"live"} },
         .{ .name = "by_note", .table = "content", .columns = &.{"label"}, .unique = true },
     }, .strict);
@@ -1565,7 +1543,6 @@ test "a catalog line names each table, column, index, foreign key and CHECK coun
         "f turn code content label",
         "i turn u turn_id BTREE YES",
         "i turn n open_lead,turn_id desc BTREE YES",
-        "i turn u * BTREE YES",
         "i turn n live BTREE YES by_live",
         "i turn n code BTREE YES",
         "t content InnoDB utf8mb4_0900_bin",
@@ -2095,12 +2072,6 @@ test "MySQL index hints require a named real-column index on that engine" {
         break :blk copy;
     };
     try std.testing.expect(!comptime canForceMysqlIndex(&.{table}, &.{missing_column}, "by_value"));
-    const functional = comptime blk: {
-        var copy = unique;
-        copy.where = "value>0";
-        break :blk copy;
-    };
-    try std.testing.expect(!comptime canForceMysqlIndex(&.{table}, &.{functional}, "by_value"));
     const leading = comptime blk: {
         var copy = index;
         copy.where = "value IS NOT NULL";
@@ -2114,7 +2085,7 @@ test "MySQL index hints require a named real-column index on that engine" {
     };
     try std.testing.expect(!comptime canForceMysqlIndex(&.{table}, &.{empty}, "by_value"));
     try std.testing.expect(!comptime mysqlCanForceIndex("action_operation_executable"));
-    try std.testing.expect(!comptime mysqlCanForceIndex("turn_one_active_per_session"));
+    try std.testing.expect(comptime mysqlCanForceIndex("turn_open"));
     try std.testing.expect(!comptime mysqlCanForceIndex("absent"));
     inline for (.{ "session_revision_instructions", "session_revision_output_schema" }) |name| {
         try std.testing.expect(comptime hasIndex(name));
@@ -2671,10 +2642,10 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
         .{ .name = "admission", .step = 118 },
         .{ .name = "context_capture", .step = 118 },
         .{ .name = "action_value", .step = 118 },
-        .{ .name = "turn", .step = 119 },
+        .{ .name = "turn", .step = 130 },
         .{ .name = "session", .step = 119 },
         .{ .name = "session_revision", .step = 120 },
-        .{ .name = "conversation_entry", .step = 130 },
+        .{ .name = "conversation_entry", .step = 131 },
         .{ .name = "model_call", .step = 120 },
         .{ .name = "model_output_item", .step = 120 },
         .{ .name = "model_output_part", .step = 120 },

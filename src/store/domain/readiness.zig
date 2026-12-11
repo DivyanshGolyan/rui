@@ -53,8 +53,9 @@ const Row = struct {
 };
 
 const readiness = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
-        "SELECT session_ref FROM turn WHERE outcome_code IS NULL UNION " ++
+        "SELECT session_ref FROM turn WHERE outcome_at=0 UNION " ++
         "SELECT session_ref FROM admission WHERE turn_id IS NULL UNION " ++
         "SELECT session_ref FROM action_operation WHERE resolution_code IS NULL)) ORDER BY s.session_ref LIMIT ?3",
     .Args = struct { from: []const u8, every: bool, limit: u64 },
@@ -73,6 +74,7 @@ const action_stops_joins = "LEFT JOIN stopped ON stopped.session_ref=action.sess
     "LEFT JOIN command selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
 
 const unstarted_calls = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH " ++ action_cutoffs_sql ++ " SELECT action.session_ref,action.action_id,arguments.content_id IS NULL AS arguments_gone," ++
         tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,action.background_position IS NOT NULL AS background,active.outcome_code IS NULL AS turn_open," ++
         action_stops_selected ++ ",target.action_id IS NOT NULL AND target.resolution_code IS NULL AS waits " ++
@@ -98,6 +100,7 @@ const CallRow = struct {
 };
 
 const undecided_approvals = rsql.Read(.{
+    .loop_debt = true,
     .sql = "WITH " ++ action_cutoffs_sql ++ ",said AS (SELECT m.session_ref,max(m.admission_position) AS position FROM admission m " ++
         "WHERE m.session_ref" ++ in_batch ++ " AND " ++ rules.render(sourced_input.message("m")) ++ " GROUP BY m.session_ref) " ++
         "SELECT action.session_ref,action.action_id,action.approval_position,action.background_position IS NOT NULL AS background," ++
@@ -199,10 +202,10 @@ const Batch = struct {
 
 const retrying_attempt = rsql.Read(.{
     .sql = "SELECT 1 AS retrying,EXISTS(SELECT 1 FROM model_call waiting @index(model_call_retry_due) " ++
-        "JOIN turn waiting_turn ON waiting_turn.operation_id=waiting.operation_id AND waiting_turn.outcome_code IS NULL " ++
+        "JOIN turn waiting_turn ON waiting_turn.operation_id=waiting.operation_id AND waiting_turn.outcome_at=0 " ++
         "WHERE waiting.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0) AS waiting " ++
         "FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
-        "WHERE active.outcome_code IS NULL AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL LIMIT 1",
+        "WHERE active.outcome_at=0 AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL LIMIT 1",
     .Args = struct {},
     .Row = struct { retrying: u64, waiting: bool },
     .cardinality = .optional,

@@ -52,7 +52,7 @@ class RsqlTableTest(unittest.TestCase):
             return record(b"schema", name, value, key)
 
         def statement_record(kind, text, signature=b"sig", sqlite=b"sqlite", parts=b"mysql", key=b"checker\x1eturn:7,"):
-            return record(kind, text, signature, sqlite, parts, b"a0,n,", b"0", b"select_one", b"", key)
+            return record(kind, text, signature, sqlite, parts, b"a0,n,", b"0", b"select_one", b"", b"1", key)
 
         def fixture_record(text, parts=b"mysql", key=b"checker\x1e"):
             return record(b"fixture", text, parts, b"a0,n,", key)
