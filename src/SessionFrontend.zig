@@ -565,7 +565,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
         self.input.restoreWithImages(draft.snapshot, draft.images);
     };
     self.screen.setWidth(self.viewCaps().measure());
-    self.app_preview = .{ .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
+    self.app_preview = .{ .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_continue = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
@@ -1120,10 +1120,9 @@ fn appRetry(raw: *anyopaque, ctx: *vxfw.EventContext, offer: u64) !void {
 
 fn appPreviewClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: viewport.Position) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const next = self.app_preview.continuation() orelse return;
-    if (!std.meta.eql(at, next) or self.presence != .here) return;
+    if (self.presence != .here) return;
     self.dropOpenRequest();
-    self.screen.continuePreview(next);
+    self.screen.continuePreview(at);
     ctx.redraw = true;
     try self.afterInput(ctx);
 }

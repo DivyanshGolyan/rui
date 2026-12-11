@@ -54,13 +54,20 @@ pub const Handler = struct {
     on_open: ?*const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void = null,
     on_notice: *const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void,
     on_scroll: *const fn (*anyopaque, *vxfw.EventContext, up: bool) anyerror!void,
-    on_click: ?*const fn (*anyopaque, *vxfw.EventContext, viewport.Position) anyerror!void = null,
-    action_at: ?*const fn (*anyopaque, viewport.Position) bool = null,
+    on_continue: ?*const fn (*anyopaque, *vxfw.EventContext, viewport.Position) anyerror!void = null,
 };
 
-pub const Selection = text_drag.Drag(viewport.Position);
+const Selection = struct {
+    drag: text_drag.Drag(viewport.Position),
+    continuation: ?Continuation,
+};
 
 const Point = text_drag.Cell;
+
+const Continuation = struct {
+    rect: Hover.Rect,
+    position: viewport.Position,
+};
 
 const Drawn = struct {
     document: ?*const viewport.Document = null,
@@ -69,7 +76,7 @@ const Drawn = struct {
     height: u16 = 0,
     line: u64 = 0,
     row: u16 = 0,
-    continuation: ?viewport.Position = null,
+    continuation: ?Continuation = null,
 };
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -84,7 +91,7 @@ pub fn present(self: *Self, props: Props) void {
 
 pub fn continuation(self: *const Self) ?viewport.Position {
     if (!self.sameDrawnDocument(self.props.document)) return null;
-    return self.drawn.continuation;
+    return if (self.drawn.continuation) |control| control.position else null;
 }
 
 pub fn drawnNow(self: *const Self) bool {
@@ -131,7 +138,7 @@ pub fn advance(self: *Self, ctx: *vxfw.EventContext, now_ms: u64, document: *con
         return;
     }
     const handler = self.handler orelse return;
-    const edge = selection.edge_scroll.due(now_ms) orelse return;
+    const edge = selection.drag.edge_scroll.due(now_ms) orelse return;
     try handler.on_scroll(handler.userdata, ctx, edge == .up);
     ctx.redraw = true;
 }
@@ -148,23 +155,16 @@ fn drawHover(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void
         }
         peer_hover.paint(surface);
     }
-    if (handler.on_click != null) if (handler.action_at) |action_at| {
-        var rows = self.props.document.rowsFrom(self.layout(), self.laidFirst());
-        for (0..self.drawn.height) |row| {
-            const position = rows.next() orelse break;
-            if (!action_at(handler.userdata, position)) continue;
-            const rect: Hover.Rect = .{ .row = @intCast(row), .width = surface.size.width };
-            try targets.append(arena, rect);
-            const open = self.props.colour and self.props.document.toolIsOpen(position.offset);
-            if (!open and self.hover.contains(rect)) self.hovering(surface.buffer[row * surface.size.width ..][0..surface.size.width]);
-        }
+    if (handler.on_continue != null) if (self.drawn.continuation) |target| {
+        try targets.append(arena, target.rect);
+        if (self.hover.contains(target.rect)) self.hovering(surface.buffer[@as(usize, @intCast(target.rect.row)) * surface.size.width ..][0..target.rect.width]);
     };
-    if (handler.on_click != null and self.continuation() != null) {
-        const rect: Hover.Rect = .{ .row = self.drawn.height, .width = surface.size.width };
-        try targets.append(arena, rect);
-        if (self.hover.contains(rect)) self.hovering(surface.buffer[@as(usize, self.drawn.height) * surface.size.width ..]);
-    }
     self.hover.targets = targets.items;
+}
+
+fn continuationAt(self: *const Self, at: Point) ?Continuation {
+    const target = self.drawn.continuation orelse return null;
+    return if (target.rect.contains(@intCast(at.col), @intCast(at.row))) target else null;
 }
 
 fn hovering(self: *const Self, cells: []vaxis.Cell) void {
@@ -181,13 +181,15 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
     switch (value.type) {
         .press => {
             if (value.button != .left) return;
-            const spot = try self.spotAt(ctx.alloc, at);
-            self.selection = .begin(at, spot);
+            self.selection = .{
+                .drag = .begin(at, try self.spotAt(ctx.alloc, at)),
+                .continuation = if (handler.on_continue != null) self.continuationAt(at) else null,
+            };
             ctx.consumeEvent();
         },
         .drag => {
             const selection = if (self.selection) |*held| held else return;
-            if (!selection.moved(at, try self.spotAt(ctx.alloc, at), self.first, self.drawn.height, now_ms)) return;
+            if (!selection.drag.moved(at, try self.spotAt(ctx.alloc, at), self.first, self.drawn.height, now_ms)) return;
             ctx.consumeAndRedraw();
         },
         .release => {
@@ -195,18 +197,19 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
             const selection = self.selection orelse return;
             self.selection = null;
             ctx.consumeAndRedraw();
-            const anchor = switch (selection.release(at)) {
+            const anchor = switch (selection.drag.release(at)) {
                 .copy => |range| return copy(ctx, handler, try selecting.copy(ctx.alloc, self.props.document, range)),
                 .none => return,
                 .click => |spot| spot,
             };
-            if (at.row == self.drawn.height) if (self.continuation()) |position| {
-                if (handler.on_click) |clicked| try clicked(handler.userdata, ctx, position);
+            if (selection.continuation) |target| {
+                const current = self.continuationAt(at) orelse return;
+                if (!std.meta.eql(target, current)) return;
+                if (handler.on_continue) |continued| try continued(handler.userdata, ctx, current.position);
                 return;
-            };
+            }
+            if (at.row < 0 or at.row >= self.drawn.height or at.col < 0 or at.col >= self.drawn.width) return;
             if (selecting.opens(self.props.document, anchor)) |id| return if (handler.on_open) |open| open(handler.userdata, ctx, id);
-            const clicked = handler.on_click orelse return;
-            if (at.row >= 0 and at.row < self.drawn.height) if (self.rowPosition(self.laidFirst(), @intCast(at.row))) |position| try clicked(handler.userdata, ctx, position);
         },
         .motion => {},
     }
@@ -297,18 +300,21 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .height = text.height,
         .line = self.props.document.origin + @min(self.first.offset, self.props.document.text().len),
         .row = self.first.row,
-        .continuation = if (below > self.size.height) drawn.next else null,
+        .continuation = if (below > self.size.height and surface.size.width != 0) .{
+            .rect = .{ .row = text.height, .width = surface.size.width },
+            .position = drawn.next,
+        } else null,
     };
     try self.drawHover(ctx.arena, surface);
-    if (self.selection) |*selection| if (selection.dragging and surface.buffer.len != 0) {
+    if (self.selection) |*selection| if (selection.drag.dragging and surface.buffer.len != 0) {
         const width = surface.size.width;
         const height = text.height;
-        selection.drawn(self.first, switch (selection.behind(self.first)) {
+        selection.drag.drawn(self.first, switch (selection.drag.behind(self.first)) {
             .none => null,
             .up => self.rowAt(surface.buffer[0..width], self.first, 0).spot(0),
             .down => self.rowAt(surface.buffer[(height - 1) * width ..][0..width], self.first, height - 1).spot(width),
         });
-        const range = selection.covered();
+        const range = selection.drag.covered();
         const columns = try ctx.arena.alloc(bool, width);
         var rows = self.props.document.rowsFrom(self.layout(), self.first);
         for (0..height) |index| {
@@ -431,7 +437,7 @@ const Harness = struct {
         self.document.* = .{};
         try self.document.append(text);
         try self.document.prepare();
-        self.transcript = .{ .handler = .{ .userdata = self, .on_open = open, .on_notice = notice, .on_scroll = scroll, .on_click = click } };
+        self.transcript = .{ .handler = .{ .userdata = self, .on_open = open, .on_notice = notice, .on_scroll = scroll, .on_continue = click } };
         self.transcript.present(.{ .caps = self.caps, .document = self.document });
         _ = try self.frame();
         return self;
@@ -559,13 +565,13 @@ test "a press and release on one cell is a click, and only a peer's name opens" 
     try h.send(.press, 4, 1);
     try h.send(.release, 4, 1);
     try std.testing.expectEqualStrings("", h.opened.items);
-    try std.testing.expectEqualSlices(viewport.Position, &.{ .{}, .{}, .{}, .{ .offset = h.document.nextLine(0).? } }, h.clicks.items);
+    try std.testing.expectEqual(@as(usize, 0), h.clicks.items.len);
     try h.send(.press, 27, 0);
     try h.transcript.widget().handleEvent(&h.ctx, .{ .mouse = .{ .col = 27, .row = 0, .button = .right, .type = .release, .mods = .{} } });
     try std.testing.expectEqualStrings("", h.opened.items);
     try h.send(.release, 27, 0);
     try std.testing.expectEqualStrings("k7m2qx", h.opened.items);
-    try std.testing.expectEqual(@as(usize, 4), h.clicks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), h.clicks.items.len);
     try h.send(.press, 24, 0);
     try h.send(.drag, 30, 0);
     try h.send(.release, 30, 0);
@@ -577,7 +583,7 @@ test "a press and release on one cell is a click, and only a peer's name opens" 
     try h.send(.release, 25, 0);
     try std.testing.expectEqualStrings("k7m2qx", h.opened.items);
     try std.testing.expectEqualStrings("l", h.copies(&copied));
-    try std.testing.expectEqual(@as(usize, 4), h.clicks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), h.clicks.items.len);
     try h.transcript.widget().handleEvent(&h.ctx, .{ .mouse = .{ .col = 27, .row = 0, .button = .right, .mods = .{}, .type = .press } });
     try h.send(.motion, 27, 0);
     try std.testing.expect(!h.transcript.dragging());
@@ -661,8 +667,8 @@ test "DocumentView active edge drag survives zero one and two row resizes as dea
         h.transcript.more = true;
         _ = try h.frame();
         try h.drag(.{ 0, 0 }, .{ 0, if (up) -1 else 4 });
-        try std.testing.expect(h.transcript.selection.?.dragging);
-        const anchor = h.transcript.selection.?.anchor;
+        try std.testing.expect(h.transcript.selection.?.drag.dragging);
+        const anchor = h.transcript.selection.?.drag.anchor;
 
         for ([_]u16{ 0, 1, 2, 0, 2, 1 }) |height| {
             h.size.height = height;
@@ -674,8 +680,8 @@ test "DocumentView active edge drag survives zero one and two row resizes as dea
             try std.testing.expectEqual(before + @as(i32, if (up) -1 else 1), h.scrolls);
             try std.testing.expectEqual(height, surface.size.height);
             try std.testing.expectEqual(@as(u16, if (height == 2) 1 else height), h.transcript.drawn.height);
-            try std.testing.expect(h.transcript.selection.?.dragging);
-            try std.testing.expectEqualDeep(anchor, h.transcript.selection.?.anchor);
+            try std.testing.expect(h.transcript.selection.?.drag.dragging);
+            try std.testing.expectEqualDeep(anchor, h.transcript.selection.?.drag.anchor);
             if (height < 2) {
                 try std.testing.expectEqual(null, h.transcript.continuation());
                 if (height == 1) try std.testing.expect(!std.mem.eql(u8, more_lines.mark, surface.readCell(0, 0).char.grapheme));
@@ -830,9 +836,40 @@ test "SUI-191 DocumentView continuation hovers and activates its painted row" {
     const left = try h.frame();
     try std.testing.expectEqual(plain.bg, left.readCell(0, 2).style.bg);
     h.transcript.handler.?.on_open = null;
-    h.transcript.handler.?.on_click = null;
+    h.transcript.handler.?.on_continue = null;
     _ = try h.frame();
     try std.testing.expectEqual(@as(usize, 0), h.transcript.hover.targets.len);
+}
+
+test "DocumentView continuation rejects outside and stale presses" {
+    const h = try Harness.init("first\nsecond\nthird\nfourth\nfifth\n", .{ .width = 24, .height = 3 });
+    defer h.deinit();
+    h.document.top = .{};
+    h.transcript.more = true;
+    _ = try h.frame();
+    for ([_]i16{ -1, 24 }) |column| {
+        try h.send(.press, column, 2);
+        try h.send(.release, column, 2);
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.clicks.items.len);
+    h.size.height = 4;
+    _ = try h.frame();
+    try h.send(.press, 23, 2);
+    h.size.height = 3;
+    h.document.top = .{ .offset = 6 };
+    _ = try h.frame();
+    try h.send(.release, 23, 2);
+    try std.testing.expectEqual(@as(usize, 0), h.clicks.items.len);
+    h.document.top = .{};
+    _ = try h.frame();
+    try h.send(.press, 23, 2);
+    h.document.top = .{ .offset = 6 };
+    _ = try h.frame();
+    try h.send(.release, 23, 2);
+    try std.testing.expectEqual(@as(usize, 0), h.clicks.items.len);
+    try h.send(.press, 23, 2);
+    try h.send(.release, 23, 2);
+    try std.testing.expectEqual(@as(usize, 1), h.clicks.items.len);
 }
 
 fn widePeerHoverWitness() !void {
@@ -854,11 +891,6 @@ fn widePeerHoverWitness() !void {
 }
 
 test "DocumentView hover and drag highlight measure each visible line a bounded number of times" {
-    const Eligible = struct {
-        fn none(_: *anyopaque, _: viewport.Position) bool {
-            return false;
-        }
-    };
     var measured: [2]usize = undefined;
     const heights = [_]u16{ 64, 2048 };
     for (heights, &measured) |height, *count| {
@@ -867,7 +899,6 @@ test "DocumentView hover and drag highlight measure each visible line a bounded 
         for (0..height) |line| @memcpy(text[2 * line ..][0..2], "x\n");
         const h = try Harness.init(text, .{ .width = 8, .height = height });
         defer h.deinit();
-        h.transcript.handler.?.action_at = Eligible.none;
         try h.send(.press, 0, 0);
         try h.send(.drag, 1, 0);
         viewport.measured_lines = 0;
