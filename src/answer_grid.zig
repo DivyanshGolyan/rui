@@ -133,13 +133,9 @@ fn field(bytes: []const u8, cell: Cell, column: Column, row: u32, header: bool, 
                 if (surface.hidden(at)) continue;
                 const glyph = cluster.bytes(text);
                 const cells = gwidth.gwidth(glyph, method);
-                if (cells > column.span) {
-                    surface.put(row + rows, x, "�", 1, null, header);
-                    x += 1;
-                } else {
-                    surface.put(row + rows, x, glyph, cells, at, header);
-                    x += cells;
-                }
+                const occupied = if (cells > column.span) 1 else cells;
+                surface.put(row + rows, x, glyph, occupied, at, header);
+                x += occupied;
             }
         }
         start = line.end;

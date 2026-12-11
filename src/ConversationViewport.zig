@@ -467,6 +467,15 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return at - base;
         }
 
+        pub fn fitDisplayCells(self: *const Self, cells: []vaxis.Cell, available: u16) void {
+            if (available >= widest_cluster) return;
+            for (cells) |*cell| {
+                const glyph = cell.char.grapheme;
+                if (cell.char.width != 1 or glyph.len <= 1 or self.cellOffset(cell.*) == null) continue;
+                if (gwidth.gwidth(glyph, self.width_method) > 1) cell.char.grapheme = "�";
+            }
+        }
+
         pub fn shownText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize, most: usize) !?[]u8 {
             comptime std.debug.assert(styled);
             const end = @min(to, self.text().len);
