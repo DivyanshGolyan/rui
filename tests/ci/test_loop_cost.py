@@ -7,6 +7,8 @@ from pathlib import Path
 
 import loop_cost
 
+BENCH = loop_cost.PROFILES["bench"]
+
 
 def run(engine="mysql", loop_s=4.0, server_ms=400.0, calls=100, **extra):
     result = {"engine": engine, "agents": 25, "turns": 1, "calls": calls, "elapsed_s": 10.0,
@@ -24,17 +26,17 @@ def request(agent, outputs):
 
 class ModelTest(unittest.TestCase):
     def test_classify_names_the_agent_and_the_turns_last_call(self):
-        for outputs, last in ((0, False), (loop_cost.CALLS_PER_TURN - 2, False), (loop_cost.CALLS_PER_TURN - 1, True)):
+        for outputs, last in ((0, False), (BENCH.calls_per_turn - 2, False), (BENCH.calls_per_turn - 1, True)):
             with self.subTest(outputs=outputs):
-                self.assertEqual(loop_cost.classify(request(417, outputs)), loop_cost.Request(417, last))
+                self.assertEqual(loop_cost.classify(request(417, outputs), BENCH.calls_per_turn), loop_cost.Request(417, last))
 
     def test_classify_counts_only_tool_results_after_the_latest_user_message(self):
-        earlier = request(3, loop_cost.CALLS_PER_TURN - 1)[:-2]
+        earlier = request(3, BENCH.calls_per_turn - 1)[:-2]
         body = earlier + b"," + request(3, 0)[len(b'{"input": ['):]
-        self.assertEqual(loop_cost.classify(body), loop_cost.Request(3, False))
+        self.assertEqual(loop_cost.classify(body, BENCH.calls_per_turn), loop_cost.Request(3, False))
 
     def test_classify_leaves_unknown_requests_unowned(self):
-        self.assertEqual(loop_cost.classify(b'{"input":[]}'), loop_cost.Request(None, False))
+        self.assertEqual(loop_cost.classify(b'{"input":[]}', BENCH.calls_per_turn), loop_cost.Request(None, False))
 
     def test_events_wait_for_the_first_token_then_follow_the_token_rate(self):
         first = loop_cost.FIRST_TOKEN_S
@@ -48,10 +50,22 @@ class ModelTest(unittest.TestCase):
             done = [json.loads(e[6:]) for e in events if e.startswith(b"data: {")]
             return [p["item"]["type"] for p in done if p["type"] == "response.output_item.done"]
 
-        self.assertEqual(items(loop_cost.sse_events("r1", True)), ["message", "function_call"])
-        self.assertEqual(items(loop_cost.sse_events("r1", False)), ["message"])
-        self.assertEqual(loop_cost.sse_events("r1", False)[-1], b"data: [DONE]\n\n")
+        self.assertEqual(items(loop_cost.sse_events("r1", True, BENCH)), ["message", "function_call"])
+        self.assertEqual(items(loop_cost.sse_events("r1", False, BENCH)), ["message"])
+        self.assertEqual(loop_cost.sse_events("r1", False, BENCH)[-1], b"data: [DONE]\n\n")
 
+    def test_profiles_size_replies_and_tool_output(self):
+        def done(events, kind):
+            payloads = [json.loads(e[6:]) for e in events if e.startswith(b"data: {")]
+            return next(p["item"] for p in payloads if p["type"] == "response.output_item.done" and p["item"]["type"] == kind)
+
+        for name, profile in loop_cost.PROFILES.items():
+            with self.subTest(profile=name):
+                events = loop_cost.sse_events("r1", True, profile)
+                self.assertEqual(len(done(events, "message")["content"][0]["text"]), profile.reply_bytes)
+                self.assertEqual(json.loads(done(events, "function_call")["arguments"])["cmd"], profile.command)
+        real = loop_cost.PROFILES["real"]
+        self.assertIn(f"head -c {real.output_bytes}", real.command)
 
 class CostTest(unittest.TestCase):
     def test_loop_is_the_busiest_thread(self):
@@ -98,10 +112,61 @@ class CostTest(unittest.TestCase):
     def test_compare_refuses_runs_of_different_workloads(self):
         self.assertEqual(loop_cost.compare([run(), run()], [run(), run()]).regressed, [])
         for base, head in (([run("sqlite")], [run()]), ([run()], [run(agents=1000)]), ([run()], [run(turns=2)]),
-                           ([run(), run(agents=1000)], [run()]), ([run()], [run(), run(turns=2)])):
+                           ([run(), run(agents=1000)], [run()]), ([run()], [run(), run(turns=2)]),
+                           ([run()], [run(profile="real")])):
             label = [loop_cost.workload(r) for r in base + head]
             with self.subTest(runs=label), self.assertRaises(ValueError):
                 loop_cost.compare(base, head)
+
+class TargetListTest(unittest.TestCase):
+    def test_only_plain_target_statements_are_on_the_list(self):
+        cases = (
+            ("START TRANSACTION", True), ("COMMIT", True),
+            ("UPDATE `store` SET `commit_seq` = IF ( `epoch` = ? AND `commit_seq` = ? , `commit_seq` + ?, ... ) WHERE `slot` = ?", True),
+            ("SELECT `s` . `session_ref` , `state` . `detail` FROM SESSION `s` LEFT JOIN `session_state` `state` ON "
+             "`state` . `session_ref` = `s` . `session_ref` WHERE `s` . `session_ref` IN (...)", True),
+            ("INSERT INTO `conversation_entry` ( `session_ref` , `session_position` ) VALUES (...)", True),
+            ("UPDATE `action_operation` SET `resolution_code` = ? WHERE `action_id` = ?", True),
+            ("WITH `said` AS ( SELECT `m` . `session_ref` FROM `admission` `m` ) SELECT * FROM `said`", False),
+            ("INSERT INTO `conversation_entry` ( `session_ref` ) SELECT `op` . `session_ref` FROM `model_call` `op`", False),
+            ("UPDATE `session_state` SET `state_version` = `state_version` WHERE `session_ref` = ? AND "
+             "( ( SELECT CASE WHEN COUNT ( * ) = ? THEN ? END FROM `content` `c` ) < ? )", False),
+            ("SELECT `a` . `x` FROM `action_operation` `a` JOIN `model_call` `o` ON ? JOIN SESSION `s` ON ?", False),
+            ("INSERT INTO `model_output_item` ( `operation_id` ) VALUES (...)", False),
+            ("SELECT `content_id` FROM `content` WHERE `digest` IN (...)", False),
+            ("SAVEPOINT `rui_write`", False), ("SELECT ?", False),
+            ("CREATE TABLE `store` ( `slot` INT8 NOT NULL )", None), ("ALTER TABLE `turn` ADD COLUMN `x` INT8", None))
+        for statement, expected in cases:
+            with self.subTest(statement=statement[:60]):
+                self.assertIs(loop_cost.on_target_list(statement), expected)
+
+    def test_off_list_sums_only_off_list_statements(self):
+        digests = [{"count": 10, "cpu_ms": 1.0, "statement": "COMMIT"},
+                   {"count": 30, "cpu_ms": 9.0, "statement": "WITH `x` AS ( SELECT ? ) SELECT * FROM `x`"},
+                   {"count": 5, "cpu_ms": 2.0, "statement": "SAVEPOINT `rui_write`"},
+                   {"count": 1, "cpu_ms": 4.0, "statement": "CREATE TABLE `t` ( `a` INT8 )"}]
+        result = loop_cost.off_list(digests)
+        self.assertEqual((result["statements"], result["cpu_ms"]), (35, 11.0))
+        self.assertEqual([t["count"] for t in result["top"]], [30, 5])
+
+    def test_digests_cover_only_the_workload_interval(self):
+        before = [{"count": 3, "cpu_ms": 1.5, "statement": "SELECT GET_LOCK ( ? , ? )"},
+                  {"count": 2, "cpu_ms": 0.5, "statement": "COMMIT"}]
+        after = [{"count": 3, "cpu_ms": 1.5, "statement": "SELECT GET_LOCK ( ? , ? )"},
+                 {"count": 12, "cpu_ms": 2.5, "statement": "COMMIT"},
+                 {"count": 4, "cpu_ms": 3.0, "statement": "SAVEPOINT `rui_write`"}]
+        self.assertEqual(loop_cost.digests_delta(before, after),
+                         [{"count": 10, "cpu_ms": 2.0, "statement": "COMMIT"},
+                          {"count": 4, "cpu_ms": 3.0, "statement": "SAVEPOINT `rui_write`"}])
+
+    def test_compare_fails_any_rise_in_off_list_statements(self):
+        def counted(off):
+            return run(off_list={"statements": off, "cpu_ms": 100.0, "top": []})
+
+        for head, regressed in ((1200, []), (1230, []), (1300, ["off_list_statements_per_call"]), (900, [])):
+            with self.subTest(head=head):
+                self.assertEqual(loop_cost.compare([counted(1200)], [counted(head)]).regressed, regressed)
+
 
 class FailingMysql:
     url = "mysql://unused/rui_loop_cost_x"

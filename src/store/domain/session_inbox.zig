@@ -9,8 +9,12 @@ pub fn present(comptime column: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session inbox_end WHERE inbox_end.session_ref=" ++ column ++ ")";
 }
 
+pub fn openStop(comptime prefix: []const u8) []const u8 {
+    return prefix ++ "applied_at=0 AND " ++ prefix ++ "kind='stop'";
+}
+
 pub fn stopOwed(comptime session: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=" ++ session ++ ")";
+    return "EXISTS(SELECT 1 FROM session_inbox owed WHERE " ++ openStop("owed.") ++ " AND owed.target_ref=" ++ session ++ ")";
 }
 
 const close_gone = rsql.Write(.{

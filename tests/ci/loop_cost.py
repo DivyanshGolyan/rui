@@ -5,13 +5,20 @@
     loop_cost.py measure --rui BIN --engine mysql --mysql-url URL --mysql-sql CMD --out run.json
     loop_cost.py compare --base a.json [b.json] --head c.json [d.json]
 
-Every agent runs TURNS turns of CALLS_PER_TURN model calls; each call but the last asks for a
-Bash tool that sleeps TOOL_SLEEP seconds. The fake model streams ~430 B of text in 4-byte
-deltas, first token after 2.4 s, 34 tokens/s, the shape of the owner's Store in Nov-Dec 2026.
+Every agent runs TURNS turns of a profile's calls per turn; each call but the last asks for a
+Bash tool that sleeps TOOL_SLEEP seconds. The fake model streams its reply in 4-byte deltas,
+first token after 2.4 s, 34 tokens/s. Profile "bench" (the default, what the gate compares)
+sends ~430 B replies and ~350 B tool output. Profile "real" sends 1.5 KB replies and 12 KiB tool
+output (under the Bash excerpt limit, so all of it enters history), 8 calls per turn: with
+--turns 4 a Session's request grows to ~400 KB (p50 ~200 KB over a run), the size of the owner's Store in Nov-Dec 2026
+(p50 339 KB). A run records the request bodies the fake model received (request_kb_p50/max).
 
 The loop is the Host thread that used the most CPU; it is the thread every call passes
 through. MySQL server cost comes from performance_schema (statement CPU, read before and
-after the run, for this run's database only). --mysql-sql names a command that reads SQL
+after the run, for this run's database only). Each MySQL statement is also matched to the target
+call's statement list (verb and first table in plain shape: no WITH, no subquery, no
+INSERT ... SELECT, at most one JOIN; schema setup is not counted): off_list_statements_per_call is the input every v3.1 PR must lower, and
+compare prints it beside its target of 0. --mysql-sql names a command that reads SQL
 on stdin and prints tab-separated rows, for example `docker exec -i db mysql -uroot -pPW -N`.
 
 Run on an otherwise idle Linux machine with 4 or more CPUs: the Host gets the lower half of
@@ -22,6 +29,7 @@ import concurrent.futures
 import contextlib
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -40,12 +48,25 @@ from urllib.parse import urlsplit, urlunsplit
 ROOT = Path(__file__).resolve().parents[2]
 
 TOLERANCE = 0.10
-TARGET = {"connection_ms_per_call": 10.0, "statements_per_call": 24.0}
+TARGET = {"connection_ms_per_call": 10.0, "statements_per_call": 24.0, "off_list_statements_per_call": 0.0}
 GATED = ("loop_ms_per_call", "server_cpu_ms_per_call", "connection_ms_per_call")
+COUNTED = ("statements_per_call", "off_list_statements_per_call")
 STATEMENT_SLACK = 0.5
-CALLS_PER_TURN = 4
+TARGET_STATEMENTS = (
+    ("SELECT", "session_state"), ("SELECT", "session"), ("SELECT", "session_revision"),
+    ("SELECT", "conversation_entry"), ("SELECT", "content_chunk"), ("SELECT", "model_call"),
+    ("SELECT", "session_inbox"), ("SELECT", "command"),
+    ("INSERT", "model_call"), ("INSERT", "conversation_entry"), ("INSERT", "content"), ("INSERT", "content_chunk"),
+    ("INSERT", "action_operation"), ("INSERT", "command"), ("INSERT", "admission"), ("INSERT", "turn"),
+    ("INSERT", "session"), ("INSERT", "session_revision"), ("INSERT", "session_state"),
+    ("UPDATE", "session_state"), ("UPDATE", "model_call"), ("UPDATE", "action_operation"), ("UPDATE", "store"),
+    ("UPDATE", "session_inbox"), ("UPDATE", "turn"))
+STATEMENT_VERB = re.compile(r"\s*(SELECT|INSERT INTO|UPDATE|START TRANSACTION|COMMIT|WITH|DELETE|SAVEPOINT|RELEASE|ROLLBACK|SET|"
+                            r"CREATE|ALTER|DROP|TRUNCATE|SHOW|USE)\b", re.I)
+FIRST_TABLE = {"SELECT": re.compile(r"\bFROM\s+`?(\w+)`?", re.I), "INSERT": re.compile(r"INSERT INTO\s+`?(\w+)`?", re.I),
+               "UPDATE": re.compile(r"UPDATE\s+`?(\w+)`?", re.I)}
+SCHEMA_VERBS = ("CREATE", "ALTER", "DROP", "TRUNCATE", "SHOW", "USE")
 TOOL_SLEEP_S = 2
-REPLY_TEXT_BYTES = 430
 DELTA_BYTES = 4
 FIRST_TOKEN_S = 2.4
 TOKENS_PER_S = 34
@@ -53,11 +74,29 @@ STREAMS_PER_CONNECTION = 100
 QUIET_S = 2.0
 CLIENTS = 32
 
-REPLY_TEXT = ("Reviewed the module and updated the failing case; the assertion now covers the boundary path. "
-              * 5)[:REPLY_TEXT_BYTES]
-TOOL_OUTPUT = "test result: ok. 148 passed; 0 failed; 3 ignored; finished in 21.38s" * 5
-TOOL_COMMAND = f"sleep {TOOL_SLEEP_S}; printf '%s' '{TOOL_OUTPUT}'"
+REPLY_LINE = "Reviewed the module and updated the failing case; the assertion now covers the boundary path. "
+TOOL_LINE = "test result: ok. 148 passed; 0 failed; 3 ignored; finished in 21.38s"
 AGENT_MARK = b"re-run the affected tests for agent-"
+
+
+class Profile(NamedTuple):
+    calls_per_turn: int
+    reply_bytes: int
+    output_bytes: int
+
+    @property
+    def reply(self):
+        return (REPLY_LINE * (self.reply_bytes // len(REPLY_LINE) + 1))[:self.reply_bytes]
+
+    @property
+    def command(self):
+        if self.output_bytes == 0:
+            return f"sleep {TOOL_SLEEP_S}; printf '%s' '{TOOL_LINE * 5}'"
+        return f"sleep {TOOL_SLEEP_S}; yes '{TOOL_LINE}' | head -c {self.output_bytes}"
+
+
+PROFILES = {"bench": Profile(calls_per_turn=4, reply_bytes=430, output_bytes=0),
+            "real": Profile(calls_per_turn=8, reply_bytes=1500, output_bytes=12 * 1024)}
 
 
 def user_text(agent, turn):
@@ -70,29 +109,30 @@ class Request(NamedTuple):
     last_call: bool
 
 
-def classify(body: bytes) -> Request:
+def classify(body: bytes, calls_per_turn: int) -> Request:
     at = body.rfind(AGENT_MARK)
     if at < 0:
         return Request(None, False)
     digits = body[at + len(AGENT_MARK):at + len(AGENT_MARK) + 12]
     agent = int(digits[:len(digits) - len(digits.lstrip(b"0123456789"))] or b"-1")
-    return Request(agent, body.count(b'"function_call_output"', at) >= CALLS_PER_TURN - 1)
+    return Request(agent, body.count(b'"function_call_output"', at) >= calls_per_turn - 1)
 
 
-def sse_events(response_id, with_tool):
+def sse_events(response_id, with_tool, profile):
+    text = profile.reply
     message = {"type": "message", "id": f"{response_id}-m", "status": "completed", "role": "assistant",
                "phase": "commentary" if with_tool else "final_answer",
-               "content": [{"type": "output_text", "text": REPLY_TEXT, "annotations": []}]}
+               "content": [{"type": "output_text", "text": text, "annotations": []}]}
     payloads = [{"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": message["id"]}}]
     payloads += [{"type": "response.output_text.delta", "sequence_number": k, "output_index": 0, "item_id": message["id"],
-                  "content_index": 0, "delta": REPLY_TEXT[k:k + DELTA_BYTES], "logprobs": []}
-                 for k in range(0, len(REPLY_TEXT), DELTA_BYTES)]
+                  "content_index": 0, "delta": text[k:k + DELTA_BYTES], "logprobs": []}
+                 for k in range(0, len(text), DELTA_BYTES)]
     payloads.append({"type": "response.output_item.done", "output_index": 0, "item": message})
     output = [message]
     if with_tool:
         call = {"type": "function_call", "id": f"{response_id}-c", "status": "completed", "name": "bash",
                 "call_id": f"{response_id}-call",
-                "arguments": json.dumps({"cmd": TOOL_COMMAND, "timeout_ms": None, "description": "Run tests"},
+                "arguments": json.dumps({"cmd": profile.command, "timeout_ms": None, "description": "Run tests"},
                                         separators=(",", ":"))}
         payloads += [{"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": call["id"]}},
                      {"type": "response.output_item.done", "output_index": 1, "item": call}]
@@ -101,6 +141,45 @@ def sse_events(response_id, with_tool):
         "id": response_id, "status": "completed", "model": "model-a-served", "output": output,
         "usage": {"input_tokens": 7, "output_tokens": 11, "total_tokens": 18}}})
     return [b"data: " + json.dumps(p, separators=(",", ":")).encode() + b"\n\n" for p in payloads] + [b"data: [DONE]\n\n"]
+
+
+def on_target_list(statement: str) -> bool | None:
+    found = STATEMENT_VERB.match(statement)
+    if not found:
+        return False
+    verb = found.group(1).upper().split()[0]
+    if verb in SCHEMA_VERBS:
+        return None
+    if verb in ("START", "COMMIT"):
+        return True
+    if verb not in FIRST_TABLE:
+        return False
+    rest = statement[found.end():]
+    if re.search(r"\(\s*SELECT\b", rest, re.I) or (verb == "INSERT" and re.search(r"\bSELECT\b", rest, re.I)):
+        return False
+    if len(re.findall(r"\bJOIN\b", statement, re.I)) > 1:
+        return False
+    table = FIRST_TABLE[verb].search(statement)
+    return table is not None and (verb, table.group(1).lower()) in TARGET_STATEMENTS
+
+
+def digests_delta(before: list, after: list) -> list:
+    earlier = {d["statement"]: d for d in before}
+    delta = []
+    for d in after:
+        start = earlier.get(d["statement"], {"count": 0, "cpu_ms": 0.0})
+        if d["count"] > start["count"]:
+            delta.append({"count": d["count"] - start["count"], "cpu_ms": d["cpu_ms"] - start["cpu_ms"],
+                          "statement": d["statement"]})
+    return delta
+
+
+def off_list(digests: list, count=15) -> dict:
+    off = [d for d in digests if on_target_list(d["statement"]) is False]
+    off.sort(key=lambda d: -d["cpu_ms"])
+    return {"statements": sum(d["count"] for d in off), "cpu_ms": sum(d["cpu_ms"] for d in off),
+            "top": [{"count": d["count"], "cpu_ms": round(d["cpu_ms"], 1), "statement": d["statement"][:160]}
+                    for d in off[:count]]}
 
 
 def due_events(sent_at, now, count):
@@ -126,6 +205,9 @@ def per_call(run: dict) -> dict:
                 "server_cpu_ms_per_call": round(server["cpu_ms"] / calls, 3),
                 "server_wait_ms_per_call": round(server["wait_ms"] / calls, 3),
                 "statements_per_call": round(server["statements"] / calls, 1)}
+    if run.get("off_list") is not None:
+        row |= {"off_list_statements_per_call": round(run["off_list"]["statements"] / calls, 1),
+                "off_list_cpu_ms_per_call": round(run["off_list"]["cpu_ms"] / calls, 3)}
     return row
 
 
@@ -140,7 +222,7 @@ def digest_totals(text: str) -> dict:
 
 
 def workload(run: dict) -> tuple:
-    return run["engine"], run["agents"], run["turns"]
+    return run["engine"], run.get("profile", "bench"), run["agents"], run["turns"]
 
 
 class Comparison(NamedTuple):
@@ -153,7 +235,8 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
     if len(workloads) != 1:
         raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads)}")
     rows = [per_call(r) for r in base], [per_call(r) for r in head]
-    lines = [(f"{base[0]['engine']}, {base[0]['agents']} agents x {base[0]['turns']} turns, "
+    lines = [(f"{base[0]['engine']}, {base[0].get('profile', 'bench')} profile, "
+              f"{base[0]['agents']} agents x {base[0]['turns']} turns, "
              f"{len(base)} base and {len(head)} head runs (medians)"),
              f"{'measure':<26}{'base':>10}{'head':>10}{'change':>9}"]
     regressed = []
@@ -163,7 +246,7 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
         b, h = (statistics.median(row[key] for row in side) for side in rows)
         change = (h - b) / b if b else 0.0
         flag = ""
-        if (key in GATED and change > tolerance) or (key == "statements_per_call" and h > b + STATEMENT_SLACK):
+        if (key in GATED and change > tolerance) or (key in COUNTED and h > b + STATEMENT_SLACK):
             regressed.append(key)
             flag = "  regressed"
         target = f"  target {TARGET[key]:g}" if key in TARGET else ""
@@ -176,11 +259,13 @@ class Model(socketserver.ThreadingTCPServer):
     daemon_threads = True
     request_queue_size = 1024
 
-    def __init__(self, tls):
+    def __init__(self, tls, profile):
         super().__init__(("127.0.0.1", 0), Stream)
         self.tls = tls
+        self.profile = profile
         self.lock = threading.Lock()
         self.calls = 0
+        self.request_bytes = []
         self.turn_done = {}
 
     def get_request(self):
@@ -245,13 +330,15 @@ class Stream(socketserver.BaseRequestHandler):
                     bodies.setdefault(event.stream_id, bytearray()).extend(event.data)
                     conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                 elif isinstance(event, h2.events.StreamEnded):
-                    request = classify(bytes(bodies.pop(event.stream_id)))
+                    body = bytes(bodies.pop(event.stream_id))
+                    request = classify(body, server.profile.calls_per_turn)
                     with server.lock:
                         server.calls += 1
+                        server.request_bytes.append(len(body))
                         response_id = f"r{server.calls}"
                     conn.send_headers(event.stream_id, [(":status", "200"), ("content-type", "text/event-stream"),
                                                         ("x-request-id", response_id), ("openai-model", "model-a-served")])
-                    pending[event.stream_id] = [sse_events(response_id, not request.last_call), 0, b"", request,
+                    pending[event.stream_id] = [sse_events(response_id, not request.last_call, server.profile), 0, b"", request,
                                                 time.monotonic()]
 
 
@@ -322,6 +409,13 @@ class Mysql:
             f"ORDER BY SUM_CPU_TIME DESC LIMIT {count};")
         return [dict(zip(("count", "cpu_ms", "statement"), line.split("\t"))) for line in rows.splitlines()]
 
+    def digests(self):
+        rows = self.sql(
+            "SELECT COUNT_STAR, SUM_CPU_TIME/1e9, REPLACE(REPLACE(DIGEST_TEXT, CHAR(9), ' '), CHAR(10), ' ') "
+            f"FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='{self.database}';")
+        return [{"count": int(n), "cpu_ms": float(cpu), "statement": text}
+                for n, cpu, text in (line.split("\t", 2) for line in rows.splitlines())]
+
     def drop(self):
         self.sql(f"DROP DATABASE IF EXISTS {self.database};")
 
@@ -333,7 +427,7 @@ def cpu_halves():
     return set(cpus[:len(cpus) // 2]), set(cpus[len(cpus) // 2:])
 
 
-def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None):
+def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile="bench"):
     sys.path.insert(0, str(ROOT / "tests/integration"))
     sys.argv = [sys.argv[0], str(rui)]
     import h2_fixture
@@ -345,7 +439,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None):
         store = root / "store"
         store.mkdir(mode=0o700)
         host_cpus, workload_cpus = cpus
-        model = Model(model_tls(root))
+        model = Model(model_tls(root), PROFILES[profile])
         cleanup.callback(model.server_close)
         env = dict(os.environ)
         if mysql is not None:
@@ -391,6 +485,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None):
 
         before_threads = thread_cpu_s(host.pid)
         before_server = mysql.totals() if mysql else None
+        before_digests = mysql.digests() if mysql else None
         started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(agents) as pool:
             for future in [pool.submit(agent, i) for i in range(agents)]:
@@ -400,14 +495,17 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None):
         after_threads = thread_cpu_s(host.pid)
         used = {tid: after_threads[tid] - before_threads.get(tid, 0.0) for tid in after_threads}
         tid, loop_cpu = loop_thread(used)
-        run = {"engine": engine, "agents": agents, "turns": turns, "rui": str(rui), "calls": model.calls,
+        run = {"engine": engine, "profile": profile, "agents": agents, "turns": turns, "rui": str(rui), "calls": model.calls,
                "elapsed_s": elapsed, "loop_cpu_s": loop_cpu, "host_cpu_s": sum(used.values()),
-               "loop_tid_rank": sorted(after_threads, key=int).index(tid)}
-        expected = agents * turns * CALLS_PER_TURN
+               "loop_tid_rank": sorted(after_threads, key=int).index(tid),
+               "request_kb_p50": round(statistics.median(model.request_bytes) / 1024, 1),
+               "request_kb_max": round(max(model.request_bytes) / 1024, 1)}
+        expected = agents * turns * PROFILES[profile].calls_per_turn
         assert model.calls == expected, f"{model.calls} model calls, expected {expected}"
         if mysql:
             run["server"] = server_delta(before_server, mysql.totals())
             run["top_statements"] = mysql.top()
+            run["off_list"] = off_list(digests_delta(before_digests, mysql.digests()))
         return run
 
 
@@ -419,6 +517,7 @@ def main(argv=None):
     run.add_argument("--engine", choices=("sqlite", "mysql"), required=True)
     run.add_argument("--agents", type=int, default=1000)
     run.add_argument("--turns", type=int, default=2)
+    run.add_argument("--profile", choices=tuple(PROFILES), default="bench")
     run.add_argument("--mysql-url", help="Store URL without a database, e.g. mysql://root:pw@host:3306/?ssl-ca=ca.pem")
     run.add_argument("--mysql-sql", help="command that runs SQL from stdin and prints tab-separated rows")
     run.add_argument("--out", required=True, type=Path)
@@ -432,7 +531,7 @@ def main(argv=None):
             if not (opts.mysql_url and opts.mysql_sql):
                 parser.error("--engine mysql needs --mysql-url and --mysql-sql")
             mysql = Mysql(opts.mysql_url, opts.mysql_sql)
-        result = measure(opts.rui.resolve(), opts.engine, opts.agents, opts.turns, cpu_halves(), mysql)
+        result = measure(opts.rui.resolve(), opts.engine, opts.agents, opts.turns, cpu_halves(), mysql, profile=opts.profile)
         opts.out.write_text(json.dumps(result, indent=1) + "\n")
         print(json.dumps(per_call(result)))
         return 0

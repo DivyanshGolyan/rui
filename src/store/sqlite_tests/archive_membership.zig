@@ -127,8 +127,8 @@ test "format 87 archiving probe finds an open turn and an unpositioned turn with
         for (step.sqlite) |statement| try sqlite.exec(raw, statement);
     }
     try sqlite.exec(raw, "PRAGMA foreign_keys=ON;PRAGMA legacy_alter_table=OFF");
-    try sqlite.exec(raw, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,continuation_operation_id) " ++
-        "SELECT 3,'rhvzwc',first_admission_id,input_cutoff,operation_id,NULL,NULL,NULL,0,NULL FROM turn WHERE turn_id=1");
+    try sqlite.exec(raw, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at) " ++
+        "SELECT 3,'rhvzwc',first_admission_id,input_cutoff,operation_id,NULL,NULL,NULL,0 FROM turn WHERE turn_id=1");
     try sqlite.exec(raw, "UPDATE turn SET outcome_position=NULL WHERE turn_id=1 AND outcome_code IS NOT NULL");
     try sqlite.exec(raw, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,archived,session_ref,selected_turn_id,stop_position,admission_cutoff,stopped_at,parent_caused,action_cutoff) VALUES" ++
         "('open-turn-arch',6,'rhvzwc',zeroblob(32),1,'',0,0,40,1,'rhvzwc',3,NULL,0,1793781800,0,0),('pos-turn-arch',6,'d8mv7p',zeroblob(32),1,'',0,0,41,1,'d8mv7p',1,NULL,0,1793781800,0,0);" ++

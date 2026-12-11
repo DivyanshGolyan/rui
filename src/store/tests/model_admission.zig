@@ -46,6 +46,7 @@ const renderTestingEntry = shared_fixtures.renderTestingEntry;
 const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const settleCallsForTestingWithFaults = shared_fixtures.settleCallsForTestingWithFaults;
 const settleTwoActionsForTesting = shared_fixtures.settleTwoActionsForTesting;
+const expectActivityOutcome = shared_fixtures.expectActivityOutcome;
 const testingBytesContent = shared_fixtures.testingBytesContent;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 
@@ -214,7 +215,7 @@ test "the dispatch work read fences a Store holding a continuation for a Turn wa
             const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, binding, "premature-config");
             try submitTestMessage(&storage, &tmp, "premature-input", "premature-input", session.slice(), "more");
-            try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=operation_id", .{});
+            try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id<>0", .{});
             try std.testing.expect(!storage.isFenced());
             try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
             try std.testing.expect(storage.isFenced());
@@ -226,7 +227,7 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             inline for (.{
-                "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref=?1",
+                "UPDATE session_state SET turn_continues=1 WHERE session_ref=?1",
                 "UPDATE model_output_item SET item_kind=1," ++ store_testing.unwritten_call_set ++ " WHERE session_ref=?1 AND item_kind=3",
             }) |edit| {
                 var tmp = std.testing.tmpDir(.{});
@@ -689,6 +690,42 @@ test "the dispatch work read answers as each admission owner does, in every stat
     }.run);
 }
 
+test "a stop owed after the pass drained stops keeps the trusted ready set from admitting the stopped child" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "owed-parent");
+            var spawn: wire_request.ConfigureCommand = .{};
+            try spawn.key.set("owed-child");
+            spawn.configuration = try shared_fixtures.testingAgentSpec(&.{}, "ask");
+            spawn.configuration.parent.state = .value;
+            try spawn.configuration.parent.value.set(parent.slice());
+            spawn.configuration.model.state = .value;
+            try spawn.configuration.model.value.set("model-a");
+            const spawned = try storage.configure(&spawn, .{});
+            try std.testing.expect(spawned == .accepted);
+            const child = spawned.accepted.session;
+            try submitTestMessage(&storage, &tmp, "owed-parent-task", "owed-parent-task", parent.slice(), "lead");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            try settleCompactionForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, &.{.compaction});
+            const successor = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try submitTestMessage(&storage, &tmp, "owed-child-task", "owed-child-task", child.slice(), "work");
+            try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).message);
+            try storage.settleModelAttemptFailure(successor, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            if (!case.rerun) try std.testing.expect(storage.identities().ready.trusted());
+            try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
+            try applyOwedStops(&storage);
+            try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
+        }
+    }.run);
+}
+
 fn applyOwedStops(storage: *Store) !void {
     while (try storage.nextOwedStop()) |owed| {
         var command: protocol.SessionStopCommand = .{ .key = owed.key };
@@ -777,9 +814,9 @@ test "the plain reads and the consistency rule judge each open Turn as the scope
             try storage.settleModelAttemptFailure(failed_model, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
 
             const unrecorded = try answered(&storage, &tmp, "unrecorded", "unknown");
-            try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=NULL WHERE session_ref=?1", .{unrecorded.slice()});
+            try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=0 WHERE session_ref=?1", .{unrecorded.slice()});
             const premature = try asking(&storage, &tmp, "premature");
-            try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=operation_id WHERE session_ref=?1", .{premature.slice()});
+            try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE session_ref=?1", .{premature.slice()});
             const unbound = try asking(&storage, &tmp, "unbound");
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE session_ref=?1 AND call_ordinal=0", .{unbound.slice()});
             const uncalled = try asking(&storage, &tmp, "uncalled");
@@ -916,7 +953,8 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, restarted, "restarted-start"), "restarted-calls", &.{
                 .{ .item_id = "reached", .name = "bash", .encoded_call_id = "reached", .decoded_call_id = "reached", .encoded_arguments = "{\\\"description\\\":\\\"Reached\\\",\\\"cmd\\\":\\\"reached\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Reached\",\"cmd\":\"reached\",\"timeout_ms\":null}" },
             });
-            try store_testing.exec(&storage, "UPDATE command SET action_cutoff=?1 WHERE session_ref=?2", .{ try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{}), restarted.slice() });
+            var stop_restarted_again = try completeSessionStop("restarted-stop-again", restarted.slice());
+            try std.testing.expect(storage.stopSession(&stop_restarted_again, .{}) == .accepted);
             const reselected = try configureTestSessionAsk(&storage, "reselected");
             var stop_reselected = try completeSessionStop("reselected-stop", reselected.slice());
             try std.testing.expect(storage.stopSession(&stop_reselected, .{}) == .accepted);
@@ -1188,11 +1226,11 @@ test "the dispatch work read fences a Store whose blocked Operations are malform
                     .unrecorded => {
                         const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
                         try settleCallsForTesting(&storage, &tmp, first, "malformed-metadata", &calls);
-                        try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=NULL", .{});
+                        try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=0", .{});
                     },
                     .premature => {
                         try settleTwoActionsForTesting(&storage, &tmp, first, "malformed-config");
-                        try store_testing.exec(&storage, "UPDATE turn SET continuation_operation_id=operation_id", .{});
+                        try store_testing.exec(&storage, "UPDATE session_state SET turn_continues=1 WHERE open_turn_id<>0", .{});
                     },
                 }
                 try std.testing.expect(!storage.isFenced());

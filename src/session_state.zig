@@ -211,6 +211,7 @@ pub const Open = struct {
     turn_id: u64,
     call_id: u64,
     action_count: u64,
+    continues: bool = false,
 
     pub const none: Open = .{ .turn_id = 0, .call_id = 0, .action_count = 0 };
 };
@@ -336,7 +337,7 @@ pub const detail = struct {
 pub fn openOf(state: State) Open {
     const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = state.open_actions };
     const calling = if (turn.facts.current) |current| current.resolution == .unresolved else false;
-    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = state.open_actions };
+    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = state.open_actions, .continues = turn.facts.continues };
 }
 
 fn openState() State {
@@ -582,7 +583,7 @@ test "a claim knows whether its Session's open Turn continues only once it holds
     }
 }
 
-test "a Session's open Turn, model call and Action count come from its state" {
+test "a Session's open Turn, model call, Action count and continuation come from its state" {
     const unresolved: readiness_rule.Current = .{ .own = true, .resolution = .unresolved, .retry_due_at_ms = 0, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 };
     var resolved = unresolved;
     resolved.resolution = .{ .resolved = .answer };
@@ -591,12 +592,15 @@ test "a Session's open Turn, model call and Action count come from its state" {
             return .{ .id = 7, .first_admission = 3, .input_cutoff = 4, .facts = .{ .operation = 11, .continues = false, .selected = false, .retry_start = false, .responded = false, .current = current } };
         }
     }.of;
+    var continuing = turn(resolved);
+    continuing.facts.continues = true;
     const cases = [_]struct { state: State, open: Open }{
         .{ .state = .idle, .open = .none },
         .{ .state = .{ .open_actions = 2 }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 2 } },
         .{ .state = .{ .turn = turn(null) }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
         .{ .state = .{ .turn = turn(unresolved), .open_actions = 1 }, .open = .{ .turn_id = 7, .call_id = 11, .action_count = 1 } },
         .{ .state = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
+        .{ .state = .{ .turn = continuing }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0, .continues = true } },
     };
     for (cases) |case| try std.testing.expectEqual(case.open, openOf(case.state));
 }

@@ -62,7 +62,7 @@ class SkillsEndpoint(host_process.TestHTTPServer):
             return fixture.sse_tool_calls("skill-fifo-tool", [("skill", "skill-fifo-call", '{"operation":"invoke","name":"demo"}')])
         if text == "start the unique child" and not any(item.get("call_id") == "child-call" for item in outputs):
             arguments = {"task": CHILD_TASK, "attached": False, "spec": {
-                "model": "gpt-6-sol", "effort": "low", "compactAt": 100000, "permissionMode": "bypass",
+                "model": "gpt-6-sol", "connection": "codex", "effort": "low", "compactAt": 100000, "permissionMode": "bypass",
                 "tools": ["skill"], "instructions": CHILD_INSTRUCTIONS, "outputSchema": CHILD_SCHEMA}}
             return fixture.sse_tool_calls("spawn-child", [("start_agent", "child-call", json.dumps(arguments))])
         allowed = {"initial probe", "restricted initial message", "invoke with the skill tool", "invoke a FIFO with the skill tool",
