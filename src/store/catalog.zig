@@ -20,7 +20,7 @@ pub fn retryAllowanceOpen(comptime t: []const u8) r.Expr {
 }
 
 pub fn retryExhausted(comptime t: []const u8) r.Expr {
-    return r.of("{t}.resolution_code IS NULL AND {t}.retry_due_at_ms=0 AND {t}.attempt_ordinal={max}", .{ .t = t, .max = retry_policy.maximum_attempts });
+    return r.of("{t}.resolved_at=0 AND {t}.retry_due_at_ms=0 AND {t}.attempt_ordinal={max}", .{ .t = t, .max = retry_policy.maximum_attempts });
 }
 
 pub inline fn oneOf(comptime column: []const u8, comptime set: anytype) []const u8 {
@@ -660,7 +660,7 @@ const written_tables = blk: {
                 .{ .name = "interrupted_by_command_key", .type = .{ .text = null }, .nullable = true },
                 .{ .name = "attempt_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "retry_scheduled_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
-                .{ .name = "resolved_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "resolved_at", .type = .int, .default = "0", .range = .{ .min = 0 } },
                 .{ .name = "history_floor", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "history_level", .type = .int, .nullable = true, .range = .{ .min = 1, .max = 3 } },
                 .{ .name = "history_dropped", .type = .int, .nullable = true, .range = .{ .min = 0 } },
@@ -691,7 +691,7 @@ const written_tables = blk: {
             .checks = &.{
                 r.of("(usage_uncached_tokens IS NULL AND usage_cache_read_tokens IS NULL AND usage_cache_write_tokens IS NULL AND usage_output_tokens IS NULL) OR (usage_uncached_tokens IS NOT NULL AND usage_cache_read_tokens IS NOT NULL AND usage_cache_write_tokens IS NOT NULL AND usage_output_tokens IS NOT NULL)", .{}),
                 r.of("(resolution_code IS NULL AND retry_due_at_ms IS NOT NULL) OR (resolution_code IS NOT NULL AND retry_due_at_ms IS NULL)", .{}),
-                r.of("(resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at IS NOT NULL AND retry_scheduled_at IS NULL AND resolved_at IS NULL) OR (resolution_code IS NULL AND retry_due_at_ms>0 AND attempt_at IS NULL AND retry_scheduled_at IS NOT NULL AND resolved_at IS NULL) OR (resolution_code IS NOT NULL AND attempt_at IS NULL AND retry_scheduled_at IS NULL AND resolved_at IS NOT NULL)", .{}),
+                r.of("(resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at IS NOT NULL AND retry_scheduled_at IS NULL AND resolved_at=0) OR (resolution_code IS NULL AND retry_due_at_ms>0 AND attempt_at IS NULL AND retry_scheduled_at IS NOT NULL AND resolved_at=0) OR (resolution_code IS NOT NULL AND attempt_at IS NULL AND retry_scheduled_at IS NULL AND resolved_at<>0)", .{}),
                 r.of("(@same(resolution_code,'interrupted') AND interrupted_by_command_key IS NOT NULL) OR (coalesce(resolution_code,'')!='interrupted' AND interrupted_by_command_key IS NULL)", .{}),
                 r.of("(history_floor IS NULL AND history_level IS NULL AND history_dropped IS NULL) OR (history_floor IS NOT NULL AND purpose=1 AND ((history_level IS NULL AND history_dropped IS NULL) OR (history_level IS NOT NULL AND history_dropped IS NOT NULL)))", .{}),
             },
@@ -1009,8 +1009,8 @@ const written_indexes = [_]Index{
     .{ .name = "model_output_call_order", .table = "model_output_item", .columns = &.{ "session_ref", "operation_id", "call_ordinal" }, .where = "call_ordinal IS NOT NULL" },
     .{ .name = "model_output_call_results", .table = "model_output_item", .columns = &.{ "session_ref", "operation_id", "acceptance_position" }, .where = "acceptance_position IS NOT NULL" },
     .{ .name = "model_output_call_acceptance", .table = "model_output_item", .columns = &.{ "session_ref", "acceptance_position" }, .where = "acceptance_position IS NOT NULL" },
-    .{ .name = "model_call_retry_due", .table = "model_call", .columns = &.{ "retry_due_at_ms", "operation_id" }, .where = "resolution_code IS NULL AND " ++ r.render(retryAllowanceOpen("")) },
-    .{ .name = "model_call_retry_exhausted", .table = "model_call", .columns = &.{"operation_id"}, .where = r.render(retryExhausted("")) },
+    .{ .name = "model_call_open", .table = "model_call", .columns = &.{ "resolved_at", "session_ref", "operation_id" } },
+    .{ .name = "model_call_retry", .table = "model_call", .columns = &.{ "resolved_at", "retry_due_at_ms", "operation_id" } },
     .{ .name = "model_call_session_history", .table = "model_call", .columns = &.{ "session_ref", "operation_id" } },
     .{ .name = "action_operation_background", .table = "action_operation", .columns = &.{ "session_ref", "background_position" } },
     .{ .name = "action_operation_background_results", .table = "action_operation", .columns = &.{ "session_ref", "parent_operation_id", "background_position" }, .where = "background_position IS NOT NULL" },
@@ -1046,11 +1046,11 @@ test "retry rules render the SQL the store runs, bare or under an alias" {
         comptime r.render(retryAllowanceOpen("o")),
     );
     try std.testing.expectEqualStrings(
-        std.fmt.comptimePrint("resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_ordinal={d}", .{max}),
+        std.fmt.comptimePrint("resolved_at=0 AND retry_due_at_ms=0 AND attempt_ordinal={d}", .{max}),
         comptime r.render(retryExhausted("")),
     );
     try std.testing.expectEqualStrings(
-        std.fmt.comptimePrint("o.resolution_code IS NULL AND o.retry_due_at_ms=0 AND o.attempt_ordinal={d}", .{max}),
+        std.fmt.comptimePrint("o.resolved_at=0 AND o.retry_due_at_ms=0 AND o.attempt_ordinal={d}", .{max}),
         comptime r.render(retryExhausted("o")),
     );
 }

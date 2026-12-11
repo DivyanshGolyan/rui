@@ -201,9 +201,9 @@ const Batch = struct {
 };
 
 const retrying_attempt = rsql.Read(.{
-    .sql = "SELECT 1 AS retrying,EXISTS(SELECT 1 FROM model_call waiting @index(model_call_retry_due) " ++
+    .sql = "SELECT 1 AS retrying,EXISTS(SELECT 1 FROM model_call waiting @index(model_call_retry) " ++
         "JOIN turn waiting_turn ON waiting_turn.operation_id=waiting.operation_id AND waiting_turn.outcome_at=0 " ++
-        "WHERE waiting.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0) AS waiting " ++
+        "WHERE waiting.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0) AS waiting " ++
         "FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
         "WHERE active.outcome_at=0 AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL LIMIT 1",
     .Args = struct {},

@@ -2485,6 +2485,7 @@ const functions = [_]struct { name: []const u8, arguments: ?usize, mysql: []cons
     .{ .name = "max", .arguments = 2, .mysql = "GREATEST" },
     .{ .name = "min", .arguments = 1, .mysql = "min" },
     .{ .name = "min", .arguments = 2, .mysql = "LEAST" },
+    .{ .name = "nullif", .arguments = 2, .mysql = "NULLIF" },
     .{ .name = "row_number", .arguments = 0, .mysql = "row_number" },
     .{ .name = "sum", .arguments = 1, .mysql = "sum" },
     .{ .name = "substr", .arguments = 3, .mysql = "SUBSTRING" },

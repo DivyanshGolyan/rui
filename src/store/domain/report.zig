@@ -528,7 +528,7 @@ fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, c
     const o = operation ++ ".";
     return t ++ "turn_id," ++ t ++ "operation_id," ++ t ++ "input_cutoff," ++ t ++ "outcome_code," ++ t ++ "outcome_content_id," ++ t ++ "outcome_at," ++ t ++ "outcome_position," ++
         o ++ "purpose AS compaction,coalesce(" ++ o ++ "resolution_code," ++ o ++ "last_failure_code) AS operation_code," ++ o ++ "retry_due_at_ms," ++ o ++ "attempt_ordinal," ++
-        o ++ "attempt_at," ++ o ++ "retry_scheduled_at," ++ o ++ "resolved_at," ++
+        o ++ "attempt_at," ++ o ++ "retry_scheduled_at,nullif(" ++ o ++ "resolved_at,0) AS resolved_at," ++
         "(" ++ command_domain.unresolvedModelOperationSql(operation) ++ " AND " ++ command_domain.currentModelOperationSql(operation, turn) ++ ") AS interruptible," ++
         "CASE WHEN EXISTS(SELECT 1 FROM command WHERE selected_turn_id=" ++ t ++ "turn_id) THEN (" ++
         rules.render(command_domain.pendingAdmissionAfterStop(rules.of(session, .{}))) ++ " OR " ++
