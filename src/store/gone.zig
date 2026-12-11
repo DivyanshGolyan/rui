@@ -43,6 +43,7 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "session(tool_set_id)->tool_set", .undecided },
     .{ "session(loaded_tool_set_id)->tool_set", .undecided },
     .{ "session(output_schema_content_id)->content", .content_unavailable },
+    .{ "session_model_choice(session_ref)->session", .session_not_found },
     .{ "session(parent_ref)->session", .session_not_found },
     .{ "session(creator_ref)->session", .session_not_found },
     .{ "session(archive_seq)->command", .undecided },

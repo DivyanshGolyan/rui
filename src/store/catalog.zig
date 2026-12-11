@@ -342,6 +342,17 @@ const written_tables = blk: {
             .primary_key = &.{"model_id"},
         },
         .{
+            .name = "session_model_choice",
+            .columns = &.{
+                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "model", .type = .{ .text = .{ .min = 1, .max = 256 } } },
+                provider_column,
+            },
+            .primary_key = &.{ "session_ref", "model" },
+            .foreign_keys = &.{references("session_ref", "session", session_reference)},
+            .without_rowid = true,
+        },
+        .{
             .name = "session",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .charset = "0123456789abcdefghjkmnpqrstvwxyz" },

@@ -953,6 +953,23 @@ pub const AgentStart = enum {
     stopped,
 };
 
+pub const ModelConnectionChoice = struct { model: []const u8, connection: []const u8 };
+
+pub const model_connection_choice = rsql.Read(.{
+    .sql = "SELECT provider FROM session_model_choice WHERE session_ref=?1 AND model=?2",
+    .Args = struct { session: []const u8, model: []const u8 },
+    .Row = struct { provider: connection.Name },
+    .cardinality = .optional,
+});
+const delete_model_connection_choice = rsql.Write(.{
+    .sql = "DELETE FROM session_model_choice WHERE session_ref=?1 AND model=?2",
+    .Args = struct { session: []const u8, model: []const u8 },
+});
+const insert_model_connection_choice = rsql.Write(.{
+    .sql = "INSERT INTO session_model_choice(session_ref,model,provider) VALUES(?1,?2,?3)",
+    .Args = struct { session: []const u8, model: []const u8, provider: []const u8 },
+});
+
 pub const StartAgent = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
@@ -985,6 +1002,7 @@ pub const StartAgent = struct {
         committed: ?MessageCommitted,
         initial_skills: ?*const skills_domain.Initial,
         captured: ?*const skills_domain.MessageCapture,
+        choice: ?ModelConnectionChoice,
         result_buffer: *[tool_defs.HostToolSet.max_refusal_message_bytes]u8,
     };
     pub const Result = AgentStart;
@@ -1114,6 +1132,10 @@ pub const StartAgent = struct {
             .accepted => |value| value,
         };
         t.applied = applied;
+        if (t.input.choice) |choice| {
+            r.write(delete_model_connection_choice, .{ .session = t.input.caller, .model = choice.model });
+            r.write(insert_model_connection_choice, .{ .session = t.input.caller, .model = choice.model, .provider = choice.connection });
+        }
         t.result = std.fmt.bufPrint(t.input.result_buffer, "Started {s}.", .{applied.session.slice()}) catch unreachable;
         t.message = .ofBytes(t.input.task, false);
         t.outcome = .ofBytes(t.result, false);

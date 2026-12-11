@@ -78,7 +78,15 @@ test "core_tools start_agent persists optional borrowed spec content" {
                 }
             };
             var capture: Capture = .{};
-            try std.testing.expect(try storage.startAgent(action.binding, parent.slice(), start.task, start.attached, &start.configuration, .{ .context = &capture, .call = Capture.call }, .{}) == .started);
+            const choice: Store.ModelConnectionChoice = .{ .model = "model-a", .connection = "openai" };
+            try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "model-a")) == null);
+            try std.testing.expectError(error.InjectedCommitFailure, storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, null, null, null, choice, .{ .before_commit = true }));
+            try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "model-a")) == null);
+            try std.testing.expect(try storage.startAgentWithChoice(action.binding, parent.slice(), start.task, start.attached, &start.configuration, .{ .context = &capture, .call = Capture.call }, null, null, choice, .{}) == .started);
+            const saved = (try storage.modelConnectionChoice(parent.slice(), "model-a")).?;
+            try std.testing.expectEqualStrings("openai", saved.slice());
+            try std.testing.expect((try storage.modelConnectionChoice(parent.slice(), "other")) == null);
+            try std.testing.expect((try storage.modelConnectionChoice(capture.child.slice(), "model-a")) == null);
             const child = (try store_core.readSessionForTesting(&storage, capture.child.slice())).?;
             const instructions = try testingContentReference(&storage, @intCast(child.instructions_id.?));
             const schema = try testingContentReference(&storage, @intCast(child.output_schema_id.?));
