@@ -102,6 +102,11 @@ pub fn dragging(self: *const Self) bool {
     return self.selection != null;
 }
 
+pub fn edgeScrollDeadline(self: *const Self) ?u64 {
+    const selection = self.selection orelse return null;
+    return selection.drag.edge_scroll.scroll_at;
+}
+
 pub fn cancelSelection(self: *Self) bool {
     if (self.selection == null) return false;
     self.selection = null;
