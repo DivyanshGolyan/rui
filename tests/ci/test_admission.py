@@ -10,7 +10,6 @@ import tempfile
 import textwrap
 import shlex
 import unittest
-from unittest.mock import patch
 
 import build_files
 from dependency_replay import sqlite_bump, with_entry
@@ -408,7 +407,9 @@ class AdmissionTest(unittest.TestCase):
             git(checkout, 'update-ref', 'refs/remotes/origin/main', 'HEAD^1')
             ref = 'refs/remotes/origin/stack/parent'
             env = dict(os.environ, GITHUB_BASE_REF='stack/parent', STACK_BASE_SHA=base)
-            with patch.dict(os.environ, {'GITHUB_BASE_REF': 'stack/parent'}):
+            saved_base_ref = os.environ.get('GITHUB_BASE_REF')
+            try:
+                os.environ['GITHUB_BASE_REF'] = 'stack/parent'
                 with self.assertRaisesRegex(AssertionError, 'merge-base'):
                     stack_bases(checkout)
                 git(checkout, 'fetch', '-q', '--depth=1', 'origin', f'{base}:{ref}')
@@ -417,6 +418,11 @@ class AdmissionTest(unittest.TestCase):
                 git(checkout, 'tag', 'origin/stack/parent', main)
                 subprocess.run(['bash', '-c', step_script(pull_request, binding)], cwd=checkout, env=env, check=True)
                 self.assertEqual(stack_bases(checkout), [base])
+            finally:
+                if saved_base_ref is None:
+                    os.environ.pop('GITHUB_BASE_REF')
+                else:
+                    os.environ['GITHUB_BASE_REF'] = saved_base_ref
             self.assertEqual(git(checkout, 'rev-parse', ref), base)
             self.assertEqual(git(checkout, 'rev-parse', 'origin/main'), main)
 
