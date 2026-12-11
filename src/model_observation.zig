@@ -47,6 +47,14 @@ pub const Availability = struct {
     pub fn confirmed(self: Availability) bool {
         return self.listed and !self.refused and self.source == .live and self.refresh == .succeeded;
     }
+
+    pub fn catalogued(self: Availability) bool {
+        const source = self.source orelse return false;
+        return self.listed and !self.refused and switch (source) {
+            .catalog, .catalog_fallback => true,
+            .pending, .live => false,
+        };
+    }
 };
 
 test "a refresh observation carries the model list only once the refresh has ended, reports its own status, and names a cause only when it failed" {

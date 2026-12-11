@@ -13,7 +13,7 @@ export const step = (a, f, t) => {
     case "HostOpens": return "Host opens the Store (epoch + 1)";
     case "HostRefused": return "another session holds the lock";
     case "HostSendsBatch": return "Host sends one Access with its own COMMIT";
-    case "HostWritesAccess": return f.gfrom.A === 0 ? "Host opens a transaction with an Access's writes" : "another Access's writes join it under a savepoint";
+    case "HostWritesAccess": return f.gfrom.A === 0 ? "Host opens a transaction with an Access's writes" : "another Access's writes join it";
     case "HostResends": return "Host sends the drain's writes again";
     case "HostWrote": return "the writes' OK arrives; the Access answers its caller";
     case "HostWriteFenced": return "the fence matches no row";

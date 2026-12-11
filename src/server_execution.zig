@@ -1333,7 +1333,7 @@ const NativeTurn = struct {
     }
 
     pub fn closePass(self: *NativeTurn) bool {
-        self.run.shared.store.closeGroup() catch |err| {
+        self.run.shared.store.closePass() catch |err| {
             if (self.run.shared.store.redoPending()) return true;
             self.fenced = true;
             self.run.shared.lifecycle.fenceDispatch("pass group commit", err);
@@ -2241,13 +2241,7 @@ fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
     var made_progress = false;
     switch (slot.*) {
         .bash => |*active| {
-            const was_running = active.execution.lifecycle.view().phase == .running;
             const service = active.execution.service(bashScratch(run), &workspace.bash_window);
-            if (was_running and active.execution.lifecycle.view().phase != .running) {
-                run.shared.store.revokeActionSender(active.attempt.binding) catch |err| {
-                    _ = failBash(run, slot, "Bash sender retirement", err);
-                };
-            }
             made_progress = made_progress or service.made_progress;
             if (service.cleanup) |cutoff| {
                 @import("stderr.zig").diagnostic("rui: Bash cleanup unconfirmed action={d} original_pid={d} original_pgid={d} reason={t} phase={t} signal_failed={}\n", .{
@@ -2660,11 +2654,8 @@ fn admitBashAttempt(
     workspace: *Workspace,
 ) execution_turn.Admission {
     if (!coverNextCall(run)) return .retry_later;
-    const selected = (run.shared.store.nextAction(.bash, capacity) catch |err| {
-        run.shared.lifecycle.fenceDispatch("Bash Action selection", err);
-        return .retry_later;
-    }) orelse return .no_work;
-    const attempt = switch (action_attempt.admit(parts, selected, run.settings.bash_timeout_ms, bash_labels)) {
+    const input = &workspace.bash_input;
+    const attempt = switch (action_attempt.admitNextBash(parts, capacity, run.settings.bash_timeout_ms, bash_labels, input)) {
         .attempt => |attempt| attempt,
         .declined => |declined| return declined.answer(.bash),
     };
@@ -2673,13 +2664,6 @@ fn admitBashAttempt(
     moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt });
     const action_binding = attempt.binding;
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, action_binding);
-    const input = &workspace.bash_input;
-    run.shared.store.readActionExecutionInput(.bash, action_binding, input) catch |err| {
-        settleActionFailure(slot, .storage_failed, "Bash input could not be read.");
-        finishCustodyNow(run, slot);
-        if (run.shared.store.isFenced()) run.shared.lifecycle.fenceDispatch("Bash canonical input", err);
-        return .admitted;
-    };
     const arguments = run.shared.store.openContent(input.arguments) catch |err| {
         settleActionFailure(slot, .storage_failed, "Bash input could not be opened.");
         finishCustodyNow(run, slot);
@@ -5301,7 +5285,8 @@ test "Bash releases both spills after lost custody or fenced settlement" {
             .encoded_arguments = encoded[1 .. encoded.len - 1],
             .decoded_arguments = arguments,
         }});
-        var admission = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 10_000, .{})).?;
+        var input: store_module.ActionExecutionInput = undefined;
+        var admission = (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 10_000, .{}, &input)).?;
         var records: [1]execution.CustodyRecord = @splat(.{});
         var lease: platform.StoreLease = undefined;
         lease.paths = .{};
@@ -5322,8 +5307,6 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         run.slots = testSlots(&slot_entries, &.{.{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &admission.permit) } }});
         const slot = run.slots.at(0);
         const binding = slot.bash_preparing.attempt.binding;
-        var input: store_module.ActionExecutionInput = undefined;
-        try storage.readActionExecutionInput(.bash, binding, &input);
         const arguments_location = try storage.openContent(input.arguments);
         const scratch = bashScratch(&run);
         const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();

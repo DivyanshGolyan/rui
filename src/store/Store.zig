@@ -612,7 +612,7 @@ pub const Store = struct {
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
             .announcements = self.identities().admitted_len,
-            .alone = self.loss().loop_alone.load(.acquire),
+            .alone = self.loss().loop_alone.load(.acquire) or self.loss().redo_alone,
         };
     }
 
@@ -640,6 +640,15 @@ pub const Store = struct {
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
         return self.queue().run(closeGroupHeld, .{self});
+    }
+
+    pub fn closePass(self: *Store) error{StoreFenced}!void {
+        return self.queue().run(closePassHeld, .{self});
+    }
+
+    fn closePassHeld(self: *Store) error{StoreFenced}!void {
+        try closeGroupHeld(self);
+        if (!self.redoPending()) self.loss().redo_alone = false;
     }
 
     fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
@@ -695,12 +704,16 @@ pub const Store = struct {
         if (!self.loss().rewind_pending) return;
         std.debug.assert(self.queue().owned());
         self.loss().rewind_pending = false;
+        const rolled_back = self.engine.mysql.rolledBackGroup();
         if (!self.engine.mysql.rewind()) {
             stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
             self.loss().fence(&self.fenced);
             return;
         }
-        stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
+        if (rolled_back)
+            stderr.print("rui: a write failed inside a pass's group; the group was rolled back and its chats are redone from the Store one by one\n", .{})
+        else
+            stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
         self.links().forget();
         self.batch = .none;
         const values = self.identities();
@@ -1651,17 +1664,38 @@ pub const Store = struct {
         timeout_ms: u64,
         faults: Faults,
     ) !?ActionAttemptAdmission {
-        return self.queue().write(admitNextActionAttemptHeld, .{ self, capacity, timeout_ms, faults });
+        var input: ActionExecutionInput = undefined;
+        return self.admitNextBash(capacity, timeout_ms, faults, &input);
     }
 
-    fn admitNextActionAttemptHeld(
-        self: *Store,
-        capacity: action_domain.Capacity,
-        timeout_ms: u64,
-        faults: Faults,
-    ) !?ActionAttemptAdmission {
+    pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+        return self.queue().write(admitNextBashHeld, .{ self, capacity, timeout_ms, faults, out });
+    }
+
+    fn admitNextBashHeld(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
         if (timeout_ms == 0 or timeout_ms > std.math.maxInt(i64)) return error.InvalidActionTimeout;
-        return transition.apply(self, action_domain.AdmitNextAttempt, .{ .io = self.io, .timeout_ms = timeout_ms, .capacity = capacity }, faults);
+        const entry = try enter(self, .none);
+        defer entry.release();
+        return entry.finishTransaction(Ordinary.none, faults, admitBashPicked(&entry, capacity, timeout_ms, faults, out));
+    }
+
+    fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+        const store = entry.store;
+        const ready = &store.identities().ready;
+        var refreshed = false;
+        while (true) {
+            const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
+            const picks: ?action_domain.Picks = if (ready.trusted()) .{ .call = if (answers.call) |pick| pick.key else null, .declined = null } else null;
+            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out } };
+            const outcome = transition.run(entry, action_domain.AdmitNextBash, &admission, faults);
+            if (!admission.missed) return outcome;
+            if (refreshed) {
+                ready.distrust();
+                continue;
+            }
+            try refreshStale(entry, answers.call.?.session);
+            refreshed = true;
+        }
     }
 
     pub fn admitActionAttempt(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
@@ -1673,10 +1707,9 @@ pub const Store = struct {
     }
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         return switch (runner) {
-            .bash => self.queue().run(readBashExecutionInputHeld, .{ self, binding, out }),
             .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, .{ self, runner, binding, out }),
             .mcp => self.queue().run(readMcpExecutionInputHeld, .{ self, binding, out }),
-            .core, .provider, .app, .imported => @compileError("only Action runners have execution input"),
+            .bash, .core, .provider, .app, .imported => @compileError("Bash reads its execution input with its admission (admitNextBash); only other Action runners read it here"),
         };
     }
 
@@ -1697,14 +1730,6 @@ pub const Store = struct {
             inline .read_image, .github_pr_watch, .timer => |local_runner| action_domain.readLocalExecutionInput(&access, local_runner, binding, out),
             else => unreachable,
         });
-    }
-
-    fn readBashExecutionInputHeld(self: *Store, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-        const entry = try enter(self, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.action_attempt, action_domain.readBashExecutionInput(&access, binding, out));
     }
 
     pub fn revokeActionSender(self: *Store, binding: ActionAttemptBinding) !void {
@@ -2665,6 +2690,7 @@ const OutOfLine = struct {
 
 const Loss = struct {
     loop_alone: std.atomic.Value(bool) = .init(false),
+    redo_alone: bool = false,
     rewind_pending: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
 
@@ -2946,8 +2972,11 @@ const BatchExecutor = struct {
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
-        _ = @errorName(fence(executor.store, err));
-        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), executor.store.engine.lastError() });
+        const store = executor.store;
+        const rolled_back = store.engine == .mysql and store.engine.mysql.rolledBackGroup();
+        _ = @errorName(fence(store, err));
+        if (rolled_back) return;
+        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), store.engine.lastError() });
     }
 
     pub fn announce(executor: *BatchExecutor) void {
@@ -3186,6 +3215,7 @@ fn settleBatch(context: *anyopaque) Queue.Settlement {
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
     if (self.engine == .mysql and self.engine.mysql.rewinds()) {
+        if (self.engine.mysql.rolledBackGroup()) self.loss().redo_alone = true;
         self.loss().rewind_pending = true;
         self.loss().redo.store(true, .release);
         return err;
