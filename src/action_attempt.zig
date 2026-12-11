@@ -79,7 +79,16 @@ pub const Launch = union(enum) {
 
 pub fn admit(parts: Parts, call: store.ReadyAction, timeout_ms: u64, labels: Labels) Admission {
     const token = parts.custody.reserve() orelse return .{ .declined = .busy };
-    var admission = (parts.store.admitActionAttempt(call, timeout_ms, parts.probes.storeFaults(.attempt_admission)) catch |err| {
+    return attach(parts, token, labels, parts.store.admitActionAttempt(call, timeout_ms, parts.probes.storeFaults(.attempt_admission)));
+}
+
+pub fn admitNextBash(parts: Parts, capacity: execution.DispatchCapacity, timeout_ms: u64, labels: Labels, input: *store.ActionExecutionInput) Admission {
+    const token = parts.custody.reserve() orelse return .{ .declined = .busy };
+    return attach(parts, token, labels, parts.store.admitNextBash(capacity, timeout_ms, parts.probes.storeFaults(.attempt_admission), input));
+}
+
+fn attach(parts: Parts, token: execution.CustodyToken, labels: Labels, admitted: anytype) Admission {
+    var admission = (admitted catch |err| {
         parts.custody.releaseUnused(token) catch unreachable;
         parts.lifecycle.fenceDispatch(labels.admission, err);
         return .{ .declined = .refused };

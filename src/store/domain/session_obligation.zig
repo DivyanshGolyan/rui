@@ -95,7 +95,7 @@ const facts = rsql.Read(.{
         publicationSql("s.session_ref") ++ " AS publication," ++
         owedMessageSql("s.session_ref") ++ " AS owed_message," ++
         firstChildSql("s.session_ref", "") ++ " AS child " ++
-        "FROM session s WHERE s.session_ref" ++ in_level,
+        "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref" ++ in_level,
     .Args = Args,
     .Row = FactsRow,
     .cardinality = .each,
@@ -260,7 +260,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 test "one level's facts read names four Sessions by key and asks each table for one row" {
     const rendered = facts.sql;
     try std.testing.expect(std.mem.startsWith(u8, rendered, "SELECT " ++ rsql.session_head_columns ++ ",s.parent_ref,s.obligation_since AS saved,"));
-    try std.testing.expect(std.mem.endsWith(u8, rendered, "FROM session s WHERE s.session_ref IN (?1,?2,?3,?4)"));
+    try std.testing.expect(std.mem.endsWith(u8, rendered, "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref IN (?1,?2,?3,?4)"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered, "RECURSIVE"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered, "GROUP BY"));
     try std.testing.expectEqual(@as(usize, 1), set_since.session_fields.len);

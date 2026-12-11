@@ -225,7 +225,7 @@ const TestingSessionPages = struct {
     pub const Result = u64;
     pub const Ordinary = error{};
     const after_ref = rsql.Read(.{
-        .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session WHERE session_ref>?1 ORDER BY session_ref",
+        .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref>?1 ORDER BY session.session_ref",
         .Args = struct { after: []const u8 },
         .Row = struct { head: rsql.SessionHead },
         .cardinality = .each,
@@ -2311,12 +2311,9 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try std.testing.expect(replies.keep(storage.decidePermission(&allow, .{})) == .accepted);
     try meter.stop(.decidePermission);
     meter.start();
-    const action = (try replies.keep(storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}))).?.permit.binding;
-    try meter.stop(.admitNextActionAttempt);
     var input: ActionExecutionInput = undefined;
-    meter.start();
-    try storage.readActionExecutionInput(.bash, action, &input);
-    try meter.stop(.readBashExecutionInput);
+    const action = (try replies.keep(storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}, &input))).?.permit.binding;
+    try meter.stop(.admitNextBash);
     _ = replies.keep(&input);
     meter.start();
     try std.testing.expect((try replies.keep(storage.publishActionValue(input.sender_handle.slice(), "budget-value", "value"))) == .accepted);

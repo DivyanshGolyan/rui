@@ -1288,9 +1288,8 @@ test "background Action publication replay fences on compound content" {
             });
             const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{parts_key});
 
-            const binding = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
             var input: ActionExecutionInput = undefined;
-            try storage.readActionExecutionInput(.bash, binding, &input);
+            _ = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?;
             const handle = input.sender_handle.slice();
             const key = "compound-guard";
             const payload = "ordinary text";

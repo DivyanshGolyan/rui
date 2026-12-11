@@ -105,7 +105,7 @@ test "a message_agent call runs as one core command: the Message is admitted fro
         const result_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE resolution_code=?1", .{case[0]});
         try expectContent(&storage, try testingContentReference(&storage, result_id), case[1]);
     }
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1 AND outcome_code IS NULL AND continuation_operation_id=operation_id", .{caller.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_state WHERE session_ref=?1 AND turn_continues=1", .{caller.slice()}));
     try expectDenseSessionPositions(&storage, caller.slice());
     try expectDenseSessionPositions(&storage, receiver.slice());
 }

@@ -1,6 +1,8 @@
 const std = @import("std");
 const connection = @import("connection.zig");
 const Availability = @import("model_observation.zig").Availability;
+const Observation = @import("model_observation.zig").Observation;
+const model_list = @import("model_list.zig");
 
 pub const Request = union(enum) {
     explicit: connection.Name,
@@ -66,7 +68,7 @@ pub fn transition(request: Request, model: []const u8, refusals: anytype) Transi
                         .pending => return .{ .fail = .{ .kind = .pending } },
                         else => {},
                     }
-                    if (candidate.confirmed() or (candidate.source == .catalog and candidate.listed and !candidate.refused)) {
+                    if (candidate.confirmed() or candidate.catalogued()) {
                         return .{ .start = .{ .remember = saved } };
                     }
                 }
@@ -76,19 +78,25 @@ pub fn transition(request: Request, model: []const u8, refusals: anytype) Transi
             var pending = false;
             var selected: ?connection.Name = null;
             var multiple = false;
+            var catalogued: ?connection.Name = null;
+            var catalogued_multiple = false;
             for (lookup.candidates) |candidate| {
                 switch (candidate.refresh) {
                     .unknown => refresh.append(candidate.connection),
                     .pending => pending = true,
                     else => if (candidate.confirmed()) {
                         if (selected == null) selected = candidate.connection else multiple = true;
+                    } else if (candidate.catalogued()) {
+                        if (catalogued == null) catalogued = candidate.connection else catalogued_multiple = true;
                     },
                 }
             }
             if (refresh.count != 0) return .{ .fail = .{ .kind = .pending, .refresh = refresh } };
             if (pending) return .{ .fail = .{ .kind = .pending } };
             if (multiple) return .{ .fail = .{ .kind = .ambiguous } };
-            const name = selected orelse return .{ .fail = .{ .kind = .unavailable } };
+            if (selected) |name| return admit(name, model, refusals, name);
+            if (catalogued_multiple) return .{ .fail = .{ .kind = .ambiguous } };
+            const name = catalogued orelse return .{ .fail = .{ .kind = .unavailable } };
             return admit(name, model, refusals, name);
         },
     }
@@ -138,8 +146,10 @@ test "child selection gives the saved connection precedence across model observa
         .{ .connection = saved, .source = .catalog, .refresh = .unlisted },
         .{ .connection = saved, .source = null, .refresh = .superseded },
         .{ .connection = saved, .source = .live, .refresh = .succeeded, .listed = true, .refused = true },
+        .{ .connection = saved, .source = .catalog_fallback, .refresh = .{ .failed = .no_answer }, .listed = true },
+        .{ .connection = saved, .source = .catalog_fallback, .refresh = .{ .failed = .no_answer }, .listed = true, .refused = true },
     };
-    const expected = [_]?Failure{ .pending, .pending, null, .saved_unavailable, null, .saved_unavailable, .saved_unavailable, .saved_unavailable };
+    const expected = [_]?Failure{ .pending, .pending, null, .saved_unavailable, null, .saved_unavailable, .saved_unavailable, .saved_unavailable, null, .saved_unavailable };
     for (rows, expected) |row, failure| {
         const candidates = [_]Availability{
             .{ .connection = other, .source = .live, .refresh = .succeeded, .listed = true },
@@ -175,7 +185,7 @@ test "child selection gives the saved connection precedence across model observa
     try std.testing.expect(transition(.{ .lookup = .{ .saved = saved, .candidates = &.{ known, unrelated } } }, model, TestRefusals{}).start.remember.?.eql(saved));
 }
 
-test "child selection without a saved choice refreshes unknown connections then requires one live confirmation" {
+test "child selection without a saved choice refreshes unknown connections then prefers one live confirmation" {
     const first = connection.Name.parse("alpha").?;
     const second = connection.Name.parse("beta").?;
     const third = connection.Name.parse("gamma").?;
@@ -201,6 +211,40 @@ test "child selection without a saved choice refreshes unknown connections then 
     try std.testing.expect(transition(request, model, refusals).start.remember.?.eql(second));
     try std.testing.expectEqual(Failure.refused, transition(request, model, TestRefusals{ .refused = second }).fail.kind);
     candidates[1].refresh = .{ .failed = .no_answer };
+    try std.testing.expect(transition(request, model, refusals).start.remember.?.eql(third));
+    candidates[2].refused = true;
     try std.testing.expectEqual(Failure.unavailable, transition(request, model, refusals).fail.kind);
     try std.testing.expectEqual(Failure.unavailable, transition(.{ .lookup = .{ .saved = null, .candidates = &.{} } }, model, refusals).fail.kind);
+}
+
+test "child selection without a live model list starts on the one connection whose catalog lists the model once refreshes settle" {
+    const first = connection.Name.parse("alpha").?;
+    const second = connection.Name.parse("beta").?;
+    const model = "test-model";
+    const refusals: TestRefusals = .{};
+    const no_list = [_]Availability{
+        .{ .connection = first, .source = .catalog, .refresh = .unknown, .listed = true },
+        .{ .connection = second, .source = .catalog, .refresh = .unknown, .listed = true },
+    };
+    const refreshing = transition(.{ .lookup = .{ .saved = null, .candidates = &no_list } }, model, refusals);
+    try std.testing.expectEqual(Failure.pending, refreshing.fail.kind);
+    try std.testing.expectEqualSlices(connection.Name, &.{ first, second }, refreshing.fail.refresh.?.connections());
+    const Settled = struct { source: model_list.Source, refresh: Observation };
+    for ([_]Settled{
+        .{ .source = .catalog, .refresh = .unlisted },
+        .{ .source = .catalog_fallback, .refresh = .{ .failed = .no_answer } },
+    }) |settled| {
+        var catalogued = no_list;
+        for (&catalogued) |*row| {
+            row.source = settled.source;
+            row.refresh = settled.refresh;
+        }
+        const request: Request = .{ .lookup = .{ .saved = null, .candidates = &catalogued } };
+        try std.testing.expectEqual(Failure.ambiguous, transition(request, model, refusals).fail.kind);
+        catalogued[1].listed = false;
+        try std.testing.expect(transition(request, model, refusals).start.remember.?.eql(first));
+        try std.testing.expectEqual(Failure.refused, transition(request, model, TestRefusals{ .refused = first }).fail.kind);
+        catalogued[1] = .{ .connection = second, .source = .live, .refresh = .succeeded, .listed = true };
+        try std.testing.expect(transition(request, model, refusals).start.remember.?.eql(second));
+    }
 }
