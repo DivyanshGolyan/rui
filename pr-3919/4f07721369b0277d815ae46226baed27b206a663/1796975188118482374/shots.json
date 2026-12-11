@@ -1,0 +1,28 @@
+[
+  {
+    "name": "chat-draft-recall",
+    "size": "140x40",
+    "files": {
+      "png": "chat-draft-recall@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "4f07721369b0277d815ae46226baed27b206a663",
+    "note": "Up in an empty chat box recalls a slash-prefixed Message verbatim",
+    "cells_sha256": "c1d31b1a8db40dba228942674d89c0104b36be5831031e5d47bd024e5c6494e7"
+  },
+  {
+    "name": "chat-draft-recall",
+    "size": "46x30",
+    "files": {
+      "png": "chat-draft-recall@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "4f07721369b0277d815ae46226baed27b206a663",
+    "note": "Up in an empty chat box recalls a slash-prefixed Message verbatim",
+    "cells_sha256": "38b1941b31d8bf540d3704c96af1b7a1c5088327d72ca3e2c8af32521333a3ed"
+  }
+]
