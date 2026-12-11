@@ -1,0 +1,28 @@
+[
+  {
+    "name": "message-revealed",
+    "size": "140x40",
+    "files": {
+      "png": "message-revealed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8ae396dc31f446ed902cdcfc8b04c0d387ec006",
+    "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+    "cells_sha256": "c5b4372de51d0588d162a4d69c639a47226072a1a6ac358985ca4963888d490f"
+  },
+  {
+    "name": "message-revealed",
+    "size": "46x30",
+    "files": {
+      "png": "message-revealed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8ae396dc31f446ed902cdcfc8b04c0d387ec006",
+    "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+    "cells_sha256": "3283d229cfca6ad56a650a5ac485032c0b8e8c6615d75d9add5d1a3de99f1d8e"
+  }
+]
