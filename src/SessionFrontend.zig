@@ -977,6 +977,7 @@ fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void
         return;
     }
     const mouse = if (event == .mouse) event.mouse else return;
+    if (mouse.type == .press and mouse.button == .left and !mouse.mods.alt) _ = self.footer.update(.drop);
     if (self.app_content.capturePointerLifecycle(ctx, mouse)) return;
     if (mouse.type == .press or mouse.type == .motion) return;
     if (!self.app_content.capturesSelection()) return;
