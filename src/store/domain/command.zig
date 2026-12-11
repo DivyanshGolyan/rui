@@ -1577,7 +1577,7 @@ const stop_target = rsql.Read(.{
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=1) AS in_flight," ++
-        turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++
+        turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++ turn_domain.coveredChildrenSql("?1") ++ " AS covered_children," ++
         "(SELECT source_ref FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_cause,(SELECT cause_position FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_position " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -1587,7 +1587,8 @@ const stop_target = rsql.Read(.{
         action_cutoff: u64,
         cancellable: u64,
         in_flight: bool,
-        unowed_children: u64,
+        unowed_children: u32,
+        covered_children: u32,
         owed_cause: ?Bounded(session_id.bytes),
         owed_position: ?u64,
 
@@ -1785,7 +1786,7 @@ pub const StopSession = struct {
     answer: StoredAnswer = undefined,
     cancellation: content_domain.Import = unattempted_stop_content,
     chunk: CancelChunk = .{},
-    level: turn_domain.next_level.Row = .{ .count = 0 },
+    level: turn_domain.Level = .{ .count = 0, .covered = 0 },
     reply: SessionStopReply = undefined,
     trace: ?store_core.ControlTrace = null,
 
@@ -1816,7 +1817,7 @@ pub const StopSession = struct {
                 _ = try content_domain.importBytes(r, &t.cancellation, unattempted_stop_text);
                 return t.cancelPage(r);
             },
-            .tree => return t.oweLevel(r, t.level.count),
+            .tree => return t.oweLevel(r, t.level),
             .page => return t.cancelPage(r),
         }
     }
@@ -1876,14 +1877,14 @@ pub const StopSession = struct {
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
-        return t.oweLevel(r, found.unowed_children);
+        return t.oweLevel(r, .{ .count = found.unowed_children, .covered = found.covered_children });
     }
 
-    fn oweLevel(t: *StopSession, r: *transition.Round(StopSession), unowed: u64) !transition.Next(StopSession) {
+    fn oweLevel(t: *StopSession, r: *transition.Round(StopSession), level: turn_domain.Level) !transition.Next(StopSession) {
         const found = &t.target.?;
-        if (unowed != 0) {
+        if (level.count + level.covered != 0) {
             const stop_position = (try r.positions(found.session)).firstTaken();
-            try turn_domain.queueOwedLevel(r, &found.session.ref, stop_position, unowed);
+            try turn_domain.queueTreeLevel(r, &found.session.ref, stop_position, level);
             r.read(turn_domain.next_level, .{ .stopper = t.input.session, .position = stop_position }, &t.level);
             return .{ .round = .tree };
         }

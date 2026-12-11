@@ -726,6 +726,34 @@ test "a stop owed after the pass drained stops keeps the trusted ready set from 
     }.run);
 }
 
+test "a tree stop passes through a child that already owes a stop, and owes the grandchild in the same save" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const root = try configureTestSession(&storage, "covered-root");
+            const child = try configureTestSession(&storage, "covered-child");
+            const grandchild = try configureTestSession(&storage, "covered-grandchild");
+            const sibling = try configureTestSession(&storage, "covered-sibling");
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ child.slice(), grandchild.slice() });
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), sibling.slice() });
+            try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (900000,?1,?2,'stop',1)", .{ child.slice(), root.slice() });
+
+            var stop_root = try completeSessionStop("covered-root-stop", root.slice());
+            try std.testing.expect(storage.stopSession(&stop_root, .{}) == .accepted);
+            const open = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'";
+            for ([_]Session{ child, grandchild, sibling }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, open, .{owed.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND source_ref=?2 AND applied_at<>0 AND outcome='applied'", .{ child.slice(), root.slice() }));
+            try applyOwedStops(&storage);
+            for ([_]Session{ child, grandchild, sibling }) |owed| try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, open, .{owed.slice()}));
+        }
+    }.run);
+}
+
 fn applyOwedStops(storage: *Store) !void {
     while (try storage.nextOwedStop()) |owed| {
         var command: protocol.SessionStopCommand = .{ .key = owed.key };
