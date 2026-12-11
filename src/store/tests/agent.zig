@@ -880,6 +880,7 @@ fn outcomeBackfill94() history.Start {
     return .{ .format = 94, .sql = history.FormatSql.neutral(
         "UPDATE action_operation SET resolution_code='succeeded',resolution_content_id=2,acceptance_position=20,resolved_at=1793781720 WHERE action_id=1;" ++
             "UPDATE action_operation SET resolution_code='succeeded',resolution_content_id=2,acceptance_position=21,resolved_at=1793781720 WHERE action_id=2;" ++
+            "UPDATE session SET next_position=22 WHERE session_ref='brhkcj';" ++
             "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) " ++
             "SELECT 'rui.core/message_agent/1',kind,'k7m2qx',input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,20 FROM core_command WHERE command_key='fixture-answer-key';" ++
             "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) " ++
