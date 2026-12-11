@@ -1552,7 +1552,6 @@ const stop_target = rsql.Read(.{
 });
 
 const stop_turn = rsql.Read(.{
-    .loop_debt = true,
     .sql = "SELECT t.turn_id,t.operation_id,o.resolution_code IS NULL AS running," ++
         "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal<>0) AS in_flight " ++
