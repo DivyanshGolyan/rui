@@ -185,8 +185,15 @@ class InheritedChoiceReplies(dict):
                 return fixture.sse_tool_calls("inherited-start", [("start_agent", "inherited", json.dumps(args))])
             if self.parent_requests == 2:
                 args = {"task": "ambiguous child", "attached": False, "spec": {"model": "gpt-6-luna"}}
-                return fixture.sse_tool_calls("ambiguous-start", [("start_agent", "ambiguous", json.dumps(args))])
+                widening = {"task": "forbidden child", "attached": False,
+                            "spec": {"model": "gpt-6-luna", "connection": "codex", "tools": ["web_search"]}}
+                return fixture.sse_tool_calls("ambiguous-start", [
+                    ("start_agent", "ambiguous", json.dumps(args)),
+                    ("start_agent", "widening", json.dumps(widening)),
+                ])
             return answer("choice-parent")
+        if text.startswith(PEER_PREFIX):
+            return answer("choice-child-ending")
         assert text == "inherited child", text
         return answer("inherited-child")
 
@@ -224,19 +231,22 @@ def inherited_choice_does_not_seed():
             for name in ("alpha", "beta"):
                 assert sources[name]["source"] == "live" and any(
                     model["id"] == "gpt-6-luna" for model in sources[name]["models"]), sources
-            parent = w.session("--tools", "start_agent", "--permission-mode", "ask")
+            parent = w.session("--tools", "bash,find_tools,start_agent", "--loaded-tools", "find_tools,start_agent",
+                               "--permission-mode", "ask")
             w.run("session", "send", "--store", w.store, "--session", parent, input="choice parent")
             finished(w, parent)
             outputs = {item["call_id"]: item["output"] for request in requests_for(w, parent)
                        for item in request["input"] if item.get("type") == "function_call_output"}
             assert "Multiple connections" in outputs["ambiguous"] and "ask the user" in outputs["ambiguous"], outputs
             assert "Started " in outputs["inherited"], outputs
+            assert "web_search" in outputs["widening"] and "Nothing was started" in outputs["widening"], outputs
             listing = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
             children = [row["reference"] for row in listing if row["creator"] == parent]
             assert len(children) == 1 and children[0] in outputs["inherited"], (children, outputs)
-            child = w.inspect(children[0])["session"]
+            child = profile(w, children[0], ["bash", "find_tools", "start_agent"],
+                            ["find_tools", "start_agent"], "ask")
             assert child["connection"] == "codex" and child["model"] == "gpt-6-luna", child
-            assert child["tools"] == ["start_agent"] and child["permission_mode"] == "ask", child
+            first_request(w, children[0], ["find_tools", "start_agent"])
     print("tool profiles (sqlite): inherited and preset children leave ambiguous model selection unseeded", flush=True)
 
 def restrictions(world, engine):
