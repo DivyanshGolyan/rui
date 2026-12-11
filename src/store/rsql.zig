@@ -4464,10 +4464,6 @@ test "@in_index states a partial index's rows: its predicate on SQLite, its seek
         comptime mysqlRendering("SELECT a.action_id FROM action_operation a WHERE @in_index(a, action_operation_sender_handle)").rendered.prepared(),
     );
     try std.testing.expectEqualStrings(
-        "rsql: @in_index needs the first column parent_ref of session_obligation_parent NOT NULL; a nullable first column makes its MySQL test differ from the index predicate",
-        comptime statementError(.read, "SELECT s.session_ref FROM session s WHERE @in_index(s, session_obligation_parent)", struct { id: u64 }, struct { session_ref: u64 }).?,
-    );
-    try std.testing.expectEqualStrings(
         "rsql: @in_index names no partial index turn_session_latest",
         comptime statementError(.read, "SELECT t.turn_id FROM turn t WHERE @in_index(t, turn_session_latest)", struct { id: u64 }, struct { turn_id: u64 }).?,
     );

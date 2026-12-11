@@ -1400,14 +1400,13 @@ test "native promotion Session stop reaches old background Actions through attac
             try std.testing.expect((try storage.actionSupersededByStop(bindings[3])) == null);
             var stopped = [_]bool{ false, false, false, false };
             for (1..3) |_| {
-                const work = (try storage.nextCoreWork(.{ .free_credit = .multiple, .mcp_open = false })) orelse return error.MissingOwedDescendantStop;
-                try std.testing.expect(work == .stop);
+                const work = (try storage.nextOwedStop()) orelse return error.MissingOwedDescendantStop;
                 const depth: usize = for (1..3) |depth| {
-                    if (std.mem.eql(u8, sessions[depth].slice(), work.stop.session.slice())) break depth;
+                    if (std.mem.eql(u8, sessions[depth].slice(), work.session.slice())) break depth;
                 } else return error.UnexpectedOwedStop;
                 try std.testing.expect(!stopped[depth]);
                 stopped[depth] = true;
-                var owed: protocol.SessionStopCommand = .{ .key = work.stop.key, .session = sessions[depth] };
+                var owed: protocol.SessionStopCommand = .{ .key = work.key, .session = sessions[depth] };
                 try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);
                 try std.testing.expect((try storage.actionSupersededByStop(bindings[depth])) != null);
                 try std.testing.expect((try storage.actionSupersededByStop(bindings[3])) == null);
@@ -1506,10 +1505,9 @@ test "native promotion reports stopped Actions until settlement while suppressin
                         try NativePromotion.expectReported(&storage, &tmp, session.slice(), action, owed or attempted, false);
                         try std.testing.expect((try storage.nextAction(.bash, .fromFree(2, true))) == null);
                         if (owed) {
-                            const selected = (try storage.nextCoreWork(.fromFree(2, false))).?;
-                            try std.testing.expect(selected == .stop);
-                            try std.testing.expectEqualStrings(session.slice(), selected.stop.session.slice());
-                            var child_stop: protocol.SessionStopCommand = .{ .key = selected.stop.key, .session = session };
+                            const selected = (try storage.nextOwedStop()).?;
+                            try std.testing.expectEqualStrings(session.slice(), selected.session.slice());
+                            var child_stop: protocol.SessionStopCommand = .{ .key = selected.key, .session = session };
                             try std.testing.expect(storage.stopOwedSession(&child_stop, .{}) == .accepted);
                         }
                         try NativePromotion.expectReported(&storage, &tmp, session.slice(), action, attempted, false);
@@ -1853,7 +1851,7 @@ test "background owed stop suppresses final admission across settlement recovery
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{action}));
                 const operations = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{});
                 try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
-                const work = (try storage.nextCoreWork(.fromFree(2, true))).?.stop;
+                const work = (try storage.nextOwedStop()).?;
                 var owed: protocol.SessionStopCommand = .{ .key = work.key, .session = child };
                 try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);
                 try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
@@ -1961,7 +1959,7 @@ test "background owed stop excludes person peer and previously admitted final in
                     try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
                     try std.testing.expectEqual(admissions, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()}));
                     try std.testing.expectEqual(operations, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
-                    const work = (try storage.nextCoreWork(.fromFree(2, true))).?.stop;
+                    const work = (try storage.nextOwedStop()).?;
                     var owed: protocol.SessionStopCommand = .{ .key = work.key, .session = child };
                     try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);
                     if (source != .action_final) _ = try storage.settleActionAttempt(binding, .succeeded, "Final after settled stop", .{});

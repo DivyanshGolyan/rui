@@ -307,8 +307,12 @@ pub fn message(self: *const Self) ?struct { text: []const u8, has_image: bool } 
 }
 
 pub fn holdAccepted(self: *Self, ticket: Input.Ticket, key: [36]u8, store: protocol.Bounded(protocol.max_store_bytes)) void {
-    std.debug.assert(self.core.settled_message == null);
-    self.core.settled_message = .{ .ticket = ticket, .key = key, .store = store };
+    std.debug.assert(self.core.accepted_loan == null);
+    if (self.core.queue.message == null) self.core.queue.message = .{ .key = key, .before_newest = null };
+    const tracked = &self.core.queue.message.?;
+    std.debug.assert(tracked.phase == .local and std.mem.eql(u8, &tracked.key, &key));
+    tracked.store = store;
+    self.core.accepted_loan = ticket;
     self.retire();
 }
 
@@ -1027,13 +1031,14 @@ test "SUI-163 the Host's answer for an accepted key settles its loan only throug
         self.holdAccepted(ticket, key, try .from("/canonical-store"));
         _ = input.append("next draft");
         defer _ = self.send(.dispose) catch unreachable;
-        try std.testing.expectEqualStrings("/canonical-store", self.facts().probe.?.store.slice());
+        const probe = self.facts().queue.openingProbe().?;
+        try std.testing.expectEqualStrings("/canonical-store", probe.store.slice());
         try std.testing.expect(!((self.send(.{ .settle = .{ .probe = .{ .store = .{}, .key = @splat('X') }, .verdict = case.verdict } }) catch unreachable).settled));
         try std.testing.expect(self.facts().message_settled);
-        try std.testing.expect(((self.send(.{ .settle = .{ .probe = .{ .store = .{}, .key = key }, .verdict = case.verdict } }) catch unreachable).settled));
+        try std.testing.expect(((self.send(.{ .settle = .{ .probe = probe, .verdict = case.verdict } }) catch unreachable).settled));
         const released = case.verdict == .taken or case.verdict == .stopped;
         try std.testing.expectEqual(!released, self.facts().message_settled);
-        try std.testing.expectEqual(released, !((self.send(.{ .settle = .{ .probe = .{ .store = .{}, .key = key }, .verdict = case.verdict } }) catch unreachable).settled));
+        try std.testing.expectEqual(released, !((self.send(.{ .settle = .{ .probe = probe, .verdict = case.verdict } }) catch unreachable).settled));
         try std.testing.expectEqualStrings("next draft", input.composition().bytes);
     }
     var input: Input = undefined;
@@ -1042,7 +1047,7 @@ test "SUI-163 the Host's answer for an accepted key settles its loan only throug
     var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" } } };
     self.holdAccepted(input.submitText("no receipt Store"), key, .{});
     defer _ = self.send(.dispose) catch unreachable;
-    try std.testing.expect(self.facts().probe == null);
+    try std.testing.expect(self.facts().queue.openingProbe() == null);
 }
 
 test "uncertain canonical observation hides only the echo and retains original recovery" {
@@ -1103,7 +1108,7 @@ test "leaving disposes accepted presentation custody without changing current or
     var input: Input = undefined;
     input.init();
     const ticket = input.submitText("accepted reason");
-    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .decision = .{ .action = 19, .choice = .deny } }, .key = @splat('B'), .settled_message = .{ .ticket = ticket, .key = @splat('A') }, .progress = .{ .state = .unconfirmed, .publication = .published } } };
+    var self: Self = .{ .io = std.testing.io, .store = "unused", .directory = "unused", .input = &input, .environment = .empty, .core = .{ .destination = .{ .existing = "k7m2qx" }, .intent = .{ .decision = .{ .action = 19, .choice = .deny } }, .key = @splat('B'), .accepted_loan = ticket, .progress = .{ .state = .unconfirmed, .publication = .published } } };
     _ = self.send(.dispose) catch unreachable;
     _ = self.send(.dispose) catch unreachable;
     try std.testing.expect(!input.lent());

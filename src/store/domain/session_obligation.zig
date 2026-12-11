@@ -21,8 +21,7 @@ pub fn backgroundSql(comptime session: []const u8) []const u8 {
 
 pub fn firstChildSql(comptime parent: []const u8, comptime exclusion: []const u8) []const u8 {
     return "(SELECT obligation_since FROM session @index(session_obligation_parent) WHERE parent_ref=" ++ parent ++
-        " AND obligation_since IS NOT NULL AND (CASE WHEN obligation_since IS NOT NULL THEN parent_ref END)=" ++ parent ++
-        exclusion ++ " ORDER BY obligation_since,session_ref LIMIT 1)";
+        " AND obligation_since IS NOT NULL" ++ exclusion ++ " ORDER BY obligation_since,session_ref LIMIT 1)";
 }
 
 fn openTurnSql(comptime session: []const u8) []const u8 {

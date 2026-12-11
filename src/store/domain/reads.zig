@@ -236,16 +236,16 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
     return .{
         "SELECT position,ordinal,kind,id FROM visible_admissions UNION ALL SELECT position,ordinal,kind,id FROM visible_users" ++
             " UNION ALL SELECT position,ordinal,kind,id FROM delivered_entries" ++
-            " UNION ALL SELECT session_position,0,4,NULL FROM model_output_item @index(model_output_call_history) " ++
+            " UNION ALL SELECT session_position,0,4,NULL FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=3 AND " ++ on(4) ++ " AND " ++ range("session_position", "0") ++ order,
         "SELECT position,ordinal,kind,NULL AS id FROM tool_completions UNION ALL SELECT position,ordinal,kind,id FROM visible_values" ++
             " UNION ALL SELECT outcome_position,0,6,turn_id FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_code IS NOT NULL AND " ++ on(6) ++ " AND " ++ range("outcome_position", "0") ++
             " UNION ALL SELECT stop_position,0,7,NULL FROM command @index(command_stop_position) WHERE session_ref=?1 AND " ++ on(7) ++ " AND " ++ range("stop_position", "0") ++ order,
-        "SELECT session_position AS position,0 AS ordinal,10 AS kind,NULL AS id FROM model_output_item @index(model_output_hosted_history) " ++
+        "SELECT session_position AS position,0 AS ordinal,10 AS kind,NULL AS id FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=5 AND " ++ on(10) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT approval_position,1,12,action_id FROM action_operation @index(action_operation_approval) " ++
             "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++
-            " UNION ALL SELECT item.session_position,part.part_ordinal,19,item.operation_id FROM model_output_item item @index(model_output_reasoning_history) " ++
+            " UNION ALL SELECT item.session_position,part.part_ordinal,19,item.operation_id FROM model_output_item item @index(model_output_kind_history) " ++
             "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
             "WHERE item.session_ref=?1 AND item.item_kind=1 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND " ++ on(19) ++ " AND " ++ range("item.session_position", "part.part_ordinal") ++
             " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @index(model_call_compaction_bases) " ++
@@ -253,7 +253,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWroteSql("o") ++
             " AND " ++ on(14) ++ " AND " ++ range("summary.session_position", "0") ++ order,
         "SELECT position,ordinal,kind,id FROM setting_changes" ++
-            " UNION ALL SELECT session_position,0,14,operation_id FROM model_output_item @index(model_output_compaction_history) " ++
+            " UNION ALL SELECT session_position,0,14,operation_id FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT position,0,CASE kind WHEN 'approval' THEN 12 ELSE 6 END,source_id FROM session_inbox @index(session_inbox_feed) " ++
             "WHERE target_ref=?1 AND position IS NOT NULL AND (kind='approval' AND " ++ on(12) ++ " OR kind='ending' AND " ++ on(6) ++ ") AND " ++ range("position", "0") ++
@@ -838,7 +838,7 @@ const hosted_call = rsql.Read(.{
         content_domain.Field.publicTextHead("first_content", 400) ++ " AS target_prefix," ++
         content_domain.Field.publicTextHead("pattern", 400) ++ " AS pattern_prefix," ++
         "pattern.byte_length AS pattern_length,pattern.digest AS pattern_digest " ++
-        "FROM model_output_item item @index(model_output_hosted_history) LEFT JOIN model_call op ON op.operation_id=item.operation_id " ++
+        "FROM model_output_item item @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=item.operation_id " ++
         "LEFT JOIN model_output_part first_target ON first_target.operation_id=item.operation_id AND first_target.item_ordinal=item.item_ordinal AND first_target.part_array=3 AND first_target.part_ordinal=0 " ++
         content_domain.Field.join("first_content", "first_target.extras_content_id") ++ content_domain.Field.join("pattern", "item.hosted_pattern_content_id") ++
         "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.item_kind=5",
@@ -861,7 +861,7 @@ const hosted_call = rsql.Read(.{
 const hosted_targets = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT target.part_ordinal AS ordinal,target.extras_content_id AS content_id,target_content.byte_length AS length,target_content.digest,target_content.content_id IS NULL OR (target_content.private=0 AND target_content.form=0) AS public_or_gone " ++
-        "FROM model_output_item item @index(model_output_hosted_history) JOIN model_output_part target ON target.operation_id=item.operation_id AND target.item_ordinal=item.item_ordinal AND target.part_array=3 " ++
+        "FROM model_output_item item @index(model_output_kind_history) JOIN model_output_part target ON target.operation_id=item.operation_id AND target.item_ordinal=item.item_ordinal AND target.part_array=3 " ++
         content_domain.Field.join("target_content", "target.extras_content_id") ++
         "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.item_kind=5 AND target.part_ordinal<" ++ std.fmt.comptimePrint("{d}", .{activity_facts.Item.HostedAction.Targets.max_served}) ++ " " ++
         "ORDER BY target.part_ordinal",

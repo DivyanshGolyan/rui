@@ -2231,7 +2231,9 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     while (try replies.keep(storage.admitNextModelAttempt(.{}))) |_| {}
     var stop = try completeSessionStop("budget-core-stop", session.slice());
     try std.testing.expect(replies.keep(storage.stopSession(&stop, .{})) == .accepted);
-    const owed = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.stop;
+    meter.start();
+    const owed = (try replies.keep(storage.nextOwedStop())).?;
+    try meter.stop(.nextOwedStop);
     var owed_stop: protocol.SessionStopCommand = .{ .key = owed.key };
     try owed_stop.session.set(owed.session.slice());
     meter.start();
@@ -2378,12 +2380,9 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         try meter.stop(.readProviderTool);
         _ = replies.keep(&tool);
         _ = replies.keep(try view.coverage());
-        var declaration = view.currentDeclaration();
         const declared = ViewRounds.start(storage);
-        try std.testing.expect(!try view.nextDeclaredTool(&declaration, &tool));
-        _ = replies.keep(&declaration);
-        _ = replies.keep(&tool);
-        try std.testing.expectEqual(@as(u16, 1), declared.taken().rounds);
+        try std.testing.expect(view.currentDeclaration() == null);
+        try std.testing.expectEqual(@as(u16, 0), declared.taken().rounds);
         meter.start();
         var entry = (try view.nextEntry(0)).?;
         try meter.stop(.readHistoricalEntry);

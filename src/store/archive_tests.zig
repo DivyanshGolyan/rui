@@ -324,7 +324,7 @@ fn attachedFamily(storage: *Store, tmp: *std.testing.TmpDir) !Family {
 }
 
 fn drainChildStop(storage: *Store) !void {
-    const stop = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedChildStop).stop;
+    const stop = (try storage.nextOwedStop()) orelse return error.ExpectedChildStop;
     var owed: protocol.SessionStopCommand = .{ .key = stop.key };
     try owed.session.set(stop.session.slice());
     try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);
@@ -350,7 +350,7 @@ test "Session archive preserves child organization and suppresses owed endings" 
             try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
             try expectState(&storage, parent.slice(), .archived);
             try expectState(&storage, child, .active);
-            const stop = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedChildStop).stop;
+            const stop = (try storage.nextOwedStop()) orelse return error.ExpectedChildStop;
             var owed: protocol.SessionStopCommand = .{ .key = stop.key };
             try owed.session.set(stop.session.slice());
             try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);

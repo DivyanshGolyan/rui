@@ -2048,6 +2048,18 @@ pub const Store = struct {
         return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null);
     }
 
+    pub fn nextOwedStop(self: *Store) !?action_domain.OwedStop {
+        return self.queue().run(nextOwedStopHeld, .{self});
+    }
+
+    fn nextOwedStopHeld(self: *Store) !?action_domain.OwedStop {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, action_domain.nextOwedStop(&access));
+    }
+
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
         return self.queue().run(nextCoreWorkHeld, .{ self, capacity });
     }
