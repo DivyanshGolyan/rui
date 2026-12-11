@@ -182,6 +182,8 @@ const store_columns = blk: {
     };
 };
 
+pub const session_context_max_bytes = 2048;
+
 pub const stamp_columns = [_][]const u8{ "created_at", "updated_at" };
 
 pub const tables = blk: {
@@ -236,6 +238,7 @@ const written_tables = blk: {
                 .{ .name = "private", .type = .flag },
                 .{ .name = "payload", .type = .{ .bytes = null }, .check = r.of("length(payload)=byte_length", .{}), .engines = .sqlite },
                 .{ .name = "form", .type = .int, .default = "0", .check = r.of("form IN (0,1) AND (form=0 OR private=0)", .{}), .sqlite_added = true },
+                .{ .name = "head", .type = .{ .bytes = .{ .min = 1, .max = content_chunk_bytes } }, .nullable = true, .engines = .mysql, .after_stamps = true },
             },
             .primary_key = &.{"content_id"},
             .uniques = &.{&.{ "digest", "byte_length", "private" }},
@@ -430,6 +433,8 @@ const written_tables = blk: {
                 .{ .name = "effort_first", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
                 .{ .name = "effort_last", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
                 .{ .name = "effort_override", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
+                .{ .name = "context", .type = .{ .text = .{ .min = 2, .max = session_context_max_bytes } }, .nullable = true, .after_stamps = true },
+                .{ .name = "context_base_position", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
         },

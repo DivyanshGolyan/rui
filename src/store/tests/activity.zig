@@ -1250,7 +1250,7 @@ test "a hosted target or pattern a database team deleted reads as unavailable, a
             const first = try store_testing.queryU64(&storage, "SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=0", .{});
             const pattern = try store_testing.queryU64(&storage, "SELECT hosted_pattern_content_id FROM model_output_item WHERE item_ordinal=1 AND item_kind=5", .{});
             for ([_]u64{ first, pattern }) |content_id| {
-                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
             }
             const activity = try store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward });

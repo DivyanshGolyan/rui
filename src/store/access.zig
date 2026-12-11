@@ -27,6 +27,7 @@ pub const Positions = struct {
     effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
     opened_call: u64 = 0,
     messaged: bool = false,
+    context: ?struct { text: []const u8, base_position: u64 } = null,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
@@ -48,7 +49,7 @@ pub const Positions = struct {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
         if (write == .unknown) return error.CorruptStore;
-        if (self.taken == 0 and write == .keep and self.effort == .keep) return null;
+        if (self.taken == 0 and write == .keep and self.effort == .keep and self.context == null) return null;
         const expected = self.head.next_position.get();
         const next = expected + self.taken;
         const open: session_state.Open = if (write == .set) session_state.openOf(write.set) else .none;
@@ -69,7 +70,14 @@ pub const Positions = struct {
             .effort_first = if (self.effort == .set) self.effort.set.first else null,
             .effort_last = if (self.effort == .set) self.effort.set.last else null,
             .effort_override = if (self.effort == .set) self.effort.set.override else null,
+            .writes_context = self.context != null,
+            .context = if (self.context) |context| context.text else "",
+            .context_base_position = if (self.context) |context| context.base_position else 0,
         };
+    }
+
+    pub fn writeContext(self: *Positions, text: []const u8, base_position: u64) void {
+        self.context = .{ .text = text, .base_position = base_position };
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -93,7 +101,8 @@ const record_state = rsql.Write(.{
     .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
         "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,turn_continues=CASE WHEN ?6 THEN ?9 ELSE turn_continues END,effort_binding=CASE WHEN ?10 THEN ?11 ELSE effort_binding END,effort_revision=CASE WHEN ?10 THEN ?12 ELSE effort_revision END," ++
-        "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END " ++
+        "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END," ++
+        "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -111,6 +120,9 @@ const record_state = rsql.Write(.{
         effort_first: ?effort_facts.Effort,
         effort_last: ?effort_facts.Effort,
         effort_override: ?effort_facts.Effort,
+        writes_context: bool,
+        context: []const u8,
+        context_base_position: u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -121,6 +133,7 @@ const carried_rows = 2 + 2 + 2;
 pub const InsertedContent = struct { digest: [32]u8, length: u64, private: bool, content_id: u64 };
 
 pub const ContentSink = engine.ContentSink;
+pub const ContentRow = engine.ContentRow;
 
 pub const poison_byte = 0xAA;
 
@@ -275,6 +288,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
         taken_count: u64 = 0,
+        pending_rows: [max_pending_rows]?ContentRow = @splat(null),
         inserted: [if (reads_only or mode == .single) 0 else max_inserted]InsertedContent = undefined,
         inserted_count: u8 = 0,
         heads_read: ?*rsql.HeadsRead = null,
@@ -284,6 +298,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             std.debug.assert(@typeInfo(@FieldType(tool_set.AppSaving, "pairs")).array.len == app_tools.max_records);
         }
         const max_taken = max_inserted;
+        const max_pending_rows = 4;
 
         const max_claims = change_ring.Touched.max;
         const max_sessions = 2;
@@ -486,6 +501,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 return host.access.queueStatement(S, &args, runWrite(S), .{ .none = {} });
             }
 
+            pub fn row(host: @This(), content_id: u64) ?ContentRow {
+                return host.access.takeRow(content_id);
+            }
+
             pub fn payload(host: @This(), content_id: u64, bytes: []const u8) void {
                 const a = host.access;
                 if (a.reserve()) |slot| {
@@ -503,6 +522,26 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (@import("builtin").is_test) a.store.testing_content_work.content_rounds += 1;
             try a.store.engine.readRaw(content_id, offset, destination);
             if (@import("builtin").is_test) _ = a.store.testing_content_work.blob.fetchAdd(destination.len, .monotonic);
+        }
+
+        pub fn pendContentRow(a: *Self, row: *const ContentRow) bool {
+            comptime std.debug.assert(!reads_only and mode != .single);
+            if (a.store.engine != .mysql or row.length == 0) return false;
+            for (&a.pending_rows) |*slot| if (slot.* == null) {
+                slot.* = row.*;
+                return true;
+            };
+            a.failure = a.failure orelse error.ContentWriteFailed;
+            return true;
+        }
+
+        fn takeRow(a: *Self, content_id: u64) ?ContentRow {
+            for (&a.pending_rows) |*slot| if (slot.*) |row| if (row.content_id == content_id) {
+                slot.* = null;
+                return row;
+            };
+            a.failure = a.failure orelse error.ContentWriteFailed;
+            return null;
         }
 
         pub fn recordContentRow(a: *Self, content_id: u64) void {
@@ -538,7 +577,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 if (a.failure == null and !e.chunkFits(id, index, n, now)) return error.ContentWriteFailed;
             }
             const slot = a.reserve() orelse return error.ContentWriteFailed;
-            const w = e.beginChunk(id, index, now) catch |err| {
+            const head = if (index == 0) a.takeRow(id) orelse return error.ContentWriteFailed else null;
+            const begun = if (head) |row| e.beginHead(&row, now) else e.beginChunk(id, index, now);
+            const w = begun catch |err| {
                 a.failure = err;
                 return error.ContentWriteFailed;
             };
@@ -601,6 +642,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn finishWrites(a: *Self, follow: anytype) Error!void {
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
+            for (a.pending_rows) |row| if (row != null) {
+                a.failure = a.failure orelse error.ContentWriteFailed;
+            };
             if (a.failure) |err| return err;
             for (a.claims[0..a.claimed]) |*claim| if (try claim.sessionWrite()) |state| {
                 _ = a.queueStatement(record_state, &state, runWrite(record_state), .{ .none = {} });

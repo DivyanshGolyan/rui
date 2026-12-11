@@ -1119,6 +1119,11 @@ test "Store target MySQL tail failure releases the connection and ownership lock
     try std.testing.expectEqual(@as(u64, 1), try liveWrite(&storage, live_noop, .{}));
 }
 
+fn insertLiveContent(r: anytype, id: u64, digest: [32]u8, length: u64) void {
+    if (!r.pendContentRow(&.{ .content_id = id, .digest = digest, .length = length, .private = false, .form = 0 })) r.write(live_insert, .{ .id = id, .digest = digest, .length = length });
+    r.recordContentRow(id);
+}
+
 test "store.mysql live abandoning an Access drains an already-sent large content chunk" {
     for ([_]bool{ false, true }) |duplicate| {
         var tmp = std.testing.tmpDir(.{});
@@ -1141,19 +1146,24 @@ test "store.mysql live abandoning an Access drains an already-sent large content
 
             pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
                 switch (ran) {
-                    0 => {
-                        r.write(live_insert, .{ .id = 9000030, .digest = protocol.contentDigest(b.bytes), .length = b.bytes.len });
-                        return .round;
-                    },
+                    0 => return .round,
                     1 => {
+                        b.pend(r);
                         r.writeContent(9000030, b.bytes);
                         if (b.duplicate) return .round;
                     },
-                    else => r.writeContent(9000030, b.bytes),
+                    else => {
+                        b.pend(r);
+                        r.writeContent(9000030, b.bytes);
+                    },
                 }
                 try std.testing.expect(b.storage.engine.mysql.state.long_query);
                 try std.testing.expect(!b.storage.engine.mysql.state.connection.isReady());
                 return .done;
+            }
+
+            fn pend(b: *const @This(), r: anytype) void {
+                std.debug.assert(r.pendContentRow(&.{ .content_id = 9000030, .digest = protocol.contentDigest(b.bytes), .length = b.bytes.len, .private = false, .form = 0 }));
             }
         };
         {
@@ -1192,7 +1202,7 @@ test "store.mysql live content chunks ride the round of their row, and a stop mi
 
         pub fn step(b: *@This(), r: anytype, _: u32) !TestingAsk {
             b.id = try r.identity(.content_id);
-            r.write(live_insert, .{ .id = b.id, .digest = protocol.contentDigest(b.bytes), .length = b.bytes.len });
+            insertLiveContent(r, b.id, protocol.contentDigest(b.bytes), b.bytes.len);
             r.recordContentRow(b.id);
             const sink = try r.contentSink(b.id, b.bytes.len);
             if (!b.stopped) {
@@ -1223,8 +1233,8 @@ test "store.mysql live content chunks ride the round of their row, and a stop mi
             try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content_chunk WHERE content_id=?1", .{id}));
         } else {
             try std.testing.expectEqual(before + 2, storage.engine.mysql.state.connection.queries);
-            try std.testing.expectEqual(@as(u64, 2), try queryU64(&storage, "SELECT count(*) FROM content_chunk WHERE content_id=?1", .{id}));
-            try std.testing.expectEqual(@as(u64, length), try queryU64(&storage, "SELECT sum(length(bytes)) FROM content_chunk WHERE content_id=?1", .{id}));
+            try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content_chunk WHERE content_id=?1", .{id}));
+            try std.testing.expectEqual(@as(u64, length), try queryU64(&storage, "SELECT length(head)+(SELECT sum(length(bytes)) FROM content_chunk k WHERE k.content_id=c.content_id) FROM content c WHERE content_id=?1", .{id}));
         }
     }
     try std.testing.expectEqual(@as(u64, 1), try liveWrite(&storage, live_noop, .{}));
@@ -1263,7 +1273,7 @@ test "store.mysql live content chunks keep each batch within a small max_allowed
             for (&b.ids, 0..) |*id, i| {
                 @memset(b.bytes, 'a' + @as(u8, @intCast(i)));
                 id.* = try r.identity(.content_id);
-                r.write(live_insert, .{ .id = id.*, .digest = protocol.contentDigest(b.bytes), .length = b.bytes.len });
+                insertLiveContent(r, id.*, protocol.contentDigest(b.bytes), b.bytes.len);
                 r.recordContentRow(id.*);
                 const sink = try r.contentSink(id.*, b.bytes.len);
                 try sink.write(b.bytes, 0);
@@ -1279,7 +1289,7 @@ test "store.mysql live content chunks keep each batch within a small max_allowed
     try TestingScript(Values).run(&entry, &values);
     const ids = values.ids;
     try std.testing.expectEqual(before + 3, storage.engine.mysql.state.connection.queries);
-    for (ids) |id| try std.testing.expectEqual(@as(u64, length), try queryU64(&storage, "SELECT sum(length(bytes)) FROM content_chunk WHERE content_id=?1", .{id}));
+    for (ids) |id| try std.testing.expectEqual(@as(u64, length), try queryU64(&storage, "SELECT length(head) FROM content WHERE content_id=?1", .{id}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -1961,7 +1971,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
         pub fn step(v: *@This(), r: anytype, _: u32) !TestingAsk {
             v.id = try r.identity(.content_id);
             v.before = v.storage.engine.mysql.state.connection.queries;
-            r.write(live_insert, .{ .id = v.id, .digest = v.digest, .length = v.value.len });
+            insertLiveContent(r, v.id, v.digest, v.value.len);
             if (v.buffered) {
                 r.writeContent(v.id, v.value);
             } else {
@@ -1986,7 +1996,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
             const id = value.id;
             const queries: u64 = if (length > 12 * chunk) 3 else 2;
             try std.testing.expectEqual(value.before + queries, storage.engine.mysql.state.connection.queries);
-            const chunks: u64 = @intCast((length + chunk - 1) / chunk);
+            const chunks: u64 = if (length == 0) 0 else @intCast((length - 1) / chunk);
             try std.testing.expectEqual(chunks, try queryU64(&storage, "SELECT count(*) FROM content_chunk WHERE content_id=?1", .{id}));
         }
     }
@@ -2184,7 +2194,7 @@ test "store.mysql live lone single writes share their COMMIT and payload lowerin
 
         pub fn step(p: *@This(), r: anytype, _: u32) !TestingAsk {
             const id = try r.identity(.content_id);
-            r.write(live_insert, .{ .id = id, .digest = protocol.contentDigest(std.mem.asBytes(&id)), .length = p.value.len });
+            insertLiveContent(r, id, protocol.contentDigest(std.mem.asBytes(&id)), p.value.len);
             if (p.buffered) {
                 r.writeContent(id, p.value);
             } else {
