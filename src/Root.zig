@@ -555,6 +555,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (self.session_focus) |owner| if (owner.hidden_frame) |hidden| hidden(owner.context);
     };
     if (self.presentation_hold) |hold| if (hold.held(hold.context, size.width)) {
+        self.settings_page.retireFrame();
         return try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     };
     const signing = self.input.signInOpen();
@@ -588,8 +589,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const chat_keys = self.input.chatKeys();
     const chat_cover: ?vxfw.Widget = if (covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
-    if (!covering or signing) self.settings_hold = .{};
-    session_shown = !covering and layout.pane == .session and size.width != 0 and size.height != 0;
+    if (!covering or signing) {
+        self.settings_hold = .{};
+        self.settings_page.retireFrame();
+    }
+    session_shown = !covering and chat_cover == null and layout.pane == .session and size.width != 0 and size.height != 0;
     if (self.frame_drawn) |hook| hook.drawn(hook.context);
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret };
