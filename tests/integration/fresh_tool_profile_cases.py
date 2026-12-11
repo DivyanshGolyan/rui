@@ -186,16 +186,19 @@ class HeldChoiceEndpoint(ChoiceEndpoint):
     def __init__(self, *args):
         super().__init__(*args)
         self.requested = {name: threading.Event() for name in ("alpha", "beta")}
-        self.release = threading.Event()
+        self.release = {name: threading.Event() for name in self.requested}
+        self.list_requests = []
 
     def listed_models(self, path):
         name = path.split("/")[1]
+        with self.lock:
+            self.list_requests.append(name)
         self.requested[name].set()
-        assert self.release.wait(timeout=20), path
+        fixture.hold(self, self.release[name], "model list for " + name)
         return ("gpt-6-luna",) if name == "alpha" else ()
 
 
-def model_choice_refresh():
+def model_choice_refresh(*, prewarm=False):
     ready = {}
 
     def start_host(store, endpoint, *, call_ceiling):
@@ -226,21 +229,32 @@ def model_choice_refresh():
                        for item in request["input"] if item.get("type") == "function_call_output"}
             return outputs[case]
 
+        def model_lists(**options):
+            return h2_fixture.closed_host_request(ready["socket"], w.store, "model_list", **options)
+
+        def observe(name):
+            ticket = tickets[name]
+            return model_lists(mode="observe", connection=name, instance=ticket["instance"],
+                               generation=ticket["generation"])["status"]
+
         try:
+            for name, requested in w.endpoint.requested.items():
+                assert requested.wait(timeout=5), name
+            tickets = {name: model_lists(mode="refresh", connection=name) for name in w.endpoint.requested}
+            if prewarm:
+                w.endpoint.release["alpha"].set()
+                wait_for(lambda: observe("alpha"), "alpha model list is live", ready=lambda status: status == "succeeded")
             for case in ("unknown", "pending"):
                 result = select(case)
                 assert "Model availability is refreshing" in result and "Nothing was started" in result, result
-            for name, requested in w.endpoint.requested.items():
-                assert requested.wait(timeout=5), name
+                assert observe("beta") == "pending"
+                assert observe("alpha") == ("succeeded" if prewarm else "pending")
         finally:
-            w.endpoint.release.set()
+            for release in w.endpoint.release.values():
+                release.set()
 
-        def live_lists():
-            listing = h2_fixture.closed_host_request(ready["socket"], w.store, "model_list")
-            live = {row["connection"] for row in listing["connections"] if row["source"] == "live"}
-            return {"alpha", "beta"} <= live
-
-        wait_for(live_lists, "both model lists are live", ready=bool)
+        wait_for(lambda: [observe(name) for name in tickets], "both model lists are live",
+                 ready=lambda statuses: statuses == ["succeeded", "succeeded"])
         result = select("unavailable")
         assert "No connection has confirmed this model" in result and "Nothing was started" in result, result
         assert references(w) == {parent}
@@ -250,7 +264,9 @@ def model_choice_refresh():
         saved = w.inspect(child)["session"]
         assert saved["connection"] == "alpha" and saved["model"] == models["confirmed"], saved
         first_request(w, child, ["start_agent"])
-    print("tool profiles (sqlite): child route selection refreshes unknown listings before starting a confirmed route", flush=True)
+        with w.endpoint.lock:
+            assert sorted(w.endpoint.list_requests) == ["alpha", "beta"], w.endpoint.list_requests
+    print("tool profiles (sqlite): child route selection preserves in-flight and completed listings before starting a confirmed route", flush=True)
 
 
 class InheritedChoiceReplies(dict):
@@ -522,6 +538,15 @@ def child_model_refusal(world, engine):
     print(f"tool profiles ({engine}): child first model refusal follows returned ID to parent with recovery guidance", flush=True)
 
 
+class HeldRefusalEndpoint(HeldChoiceEndpoint):
+    class Handler(ChoiceHandler, RefusalHandler):
+        pass
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.RequestHandlerClass = self.Handler
+
+
 class RouteRefusalReplies(dict):
     def __init__(self):
         super().__init__()
@@ -536,7 +561,7 @@ class RouteRefusalReplies(dict):
         if text == "refusal matrix":
             if self.calls[text] == 1:
                 args = {"task": "refused route", "attached": True,
-                        "spec": {"model": "gpt-6-luna", "connection": "codex"}}
+                        "spec": {"model": "gpt-6-luna", "connection": "alpha"}}
                 return fixture.sse_tool_calls("matrix-seed", [("start_agent", "seed", json.dumps(args))])
             return answer("matrix-parent")
         if text == "refused route":
@@ -545,8 +570,9 @@ class RouteRefusalReplies(dict):
             if self.calls[text] == 1:
                 calls = []
                 for name, arguments in (
-                    ("explicit", {"spec": {"model": "gpt-6-luna", "connection": "codex"}}),
+                    ("explicit", {"spec": {"model": "gpt-6-luna", "connection": "alpha"}}),
                     ("saved", {"spec": {"model": "gpt-6-luna"}}),
+                    ("saved-again", {"spec": {"model": "gpt-6-luna"}}),
                     ("preset", {"preset": "refused"}),
                 ):
                     calls.append(("start_agent", name, json.dumps({"task": name, "attached": False, **arguments})))
@@ -557,10 +583,12 @@ class RouteRefusalReplies(dict):
         if text == "retry parent":
             if self.calls[text] == 1:
                 args = {"task": "recovered child", "attached": False,
-                        "spec": {"model": "gpt-6-luna", "connection": "codex"}}
+                        "spec": {"model": "gpt-6-luna"}}
                 return fixture.sse_tool_calls("matrix-retry", [("start_agent", "retry", json.dumps(args))])
             return answer("matrix-retry-reported")
-        if text in ("explicit", "saved", "preset"):
+        if text.startswith(PEER_PREFIX):
+            return answer("matrix-child-ending")
+        if text in ("explicit", "saved", "saved-again", "preset"):
             return answer("unexpected-child")
         assert text == "recovered child", text
         return answer("recovered-child")
@@ -568,9 +596,19 @@ class RouteRefusalReplies(dict):
 
 def refused_child_routes():
     replies = RouteRefusalReplies()
-    preset = 'presets.refused={"model":"gpt-6-luna","connection":"codex"}'
-    with overview_fixture.world("refused-child-routes", replies, call_ceiling=3,
-                                endpoint_factory=RefusalEndpoint, host_options=("--set", preset)) as w:
+    ready = {}
+    preset = 'presets.refused={"model":"gpt-6-luna","connection":"alpha"}'
+
+    def start_host(store, endpoint, *, call_ceiling):
+        host, fields = start_choice_host(store, endpoint, "--set", preset, call_ceiling=call_ceiling)
+        ready.update(fields)
+        return host
+
+    with overview_fixture.world("refused-child-routes", replies, call_ceiling=4,
+                                endpoint_factory=HeldRefusalEndpoint, host_factory=start_host) as w:
+        def model_lists(**options):
+            return h2_fixture.closed_host_request(ready["socket"], w.store, "model_list", **options)
+
         parent = json.loads(w.run("session", "configure", "--store", w.store, "--workspace", w.workspace,
                                   "--connection", "codex", "--model", "gpt-6-sol",
                                   "--tools", "start_agent,list_models", "--permission-mode", "ask"))["answer"]["session"]
@@ -584,25 +622,49 @@ def refused_child_routes():
             child, = children
             assert child in seeded["seed"], seeded
             wait_for(lambda: requests_for(w, child), "initial child model request", ready=bool)
+            for name, requested in w.endpoint.requested.items():
+                assert requested.wait(timeout=5), name
+            ticket = model_lists(mode="refresh", connection="alpha")
             replies.release.set()
-            refused = wait_for(outputs, "refused route results", ready=lambda values: all(name in values for name in ("explicit", "saved", "preset")))
-            for name in ("explicit", "saved", "preset"):
+            cases = ("explicit", "saved", "saved-again", "preset")
+            refused = wait_for(outputs, "refused route results", ready=lambda values: all(name in values for name in cases))
+            for name in cases:
                 assert "refused the model" in refused[name] and "Nothing was started" in refused[name], refused
+                assert "successfully use this model on the same connection" in refused[name], refused
+            assert references(w) == {parent, child}
+            status = model_lists(mode="observe", connection="alpha", instance=ticket["instance"],
+                                 generation=ticket["generation"])["status"]
+            assert status == "pending", status
+            with w.endpoint.lock:
+                assert sorted(w.endpoint.list_requests) == ["alpha", "beta"], w.endpoint.list_requests
             assert len(requests_for(w, child)) == 1
             assert len([session for session in references(w) if w.inspect(session)["session"]["parent"] == parent]) == 1
-            recovery = w.session("--tools", "none")
+            recovery = json.loads(w.run("session", "configure", "--store", w.store, "--workspace", w.workspace,
+                                        "--connection", "alpha", "--model", "gpt-6-luna",
+                                        "--tools", "none"))["answer"]["session"]
             w.run("session", "send", "--store", w.store, "--session", recovery, input="recovery")
             finished(w, recovery)
+            w.endpoint.release["alpha"].set()
+            wait_for(lambda: model_lists(mode="observe", connection="alpha", instance=ticket["instance"],
+                                         generation=ticket["generation"])["status"],
+                     "saved route refresh completes", ready=lambda status: status == "succeeded")
             w.run("session", "send", "--store", w.store, "--session", parent, input="retry parent")
             retried = wait_for(outputs, "recovered route result", ready=lambda values: "retry" in values)
-            assert "Started " in retried["retry"], retried
+            recovered, = references(w) - {child, parent, recovery}
+            assert recovered in retried["retry"] and "Started " in retried["retry"], retried
+            assert w.inspect(recovered)["session"]["connection"] == "alpha"
+            with w.endpoint.lock:
+                assert sorted(w.endpoint.list_requests) == ["alpha", "beta"], w.endpoint.list_requests
         finally:
             replies.release.set()
-    print("tool profiles (sqlite): refused explicit, saved and preset child routes recover after successful use", flush=True)
+            for release in w.endpoint.release.values():
+                release.set()
+    print("tool profiles (sqlite): refused explicit, saved and preset routes block child launch during refresh and recover after successful use", flush=True)
 
 
 def main():
     model_choice_refresh()
+    model_choice_refresh(prewarm=True)
     inherited_choice_does_not_seed()
     refused_child_routes()
     with profile_worlds() as worlds:
