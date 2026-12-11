@@ -273,7 +273,7 @@ test "historical preparation rejects missing extra and reordered sibling classif
             }
             try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
             try sqlite.exec(storage.sqliteDatabase(), fault.sql);
-            if (std.mem.indexOf(u8, fault.sql, "model_output_item") != null) try store_testing.syncItemEntries(&storage);
+            if (std.mem.indexOf(u8, fault.sql, "model_output_item") != null and std.mem.indexOf(u8, fault.sql, "conversation_entry") == null) try store_testing.syncItemEntries(&storage);
             try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
             var view: TestingPage = undefined;
             view.open(&storage, next);

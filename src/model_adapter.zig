@@ -5818,6 +5818,7 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
         .{ .fault = "UPDATE turn SET session_ref='f0re1g' WHERE turn_id=(SELECT turn_id FROM model_call WHERE output_item_count IS NOT NULL)" },
         .{ .incompatible = .model, .failure = null },
     }) |case| {
+        errdefer std.debug.print("fault: {?s}\n", .{case.fault});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var database: Store = undefined;
@@ -5882,7 +5883,7 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
         if (case.fault) |fault| {
             try sqlite.exec(database.sqliteDatabase(), fault);
-            if (std.mem.indexOf(u8, fault, "model_output_item") != null) try store.testing.syncItemEntries(&database);
+            if (std.mem.indexOf(u8, fault, "conversation_entry") == null) try store.testing.syncItemEntries(&database);
         }
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
         try sqlite.exec(database.sqliteDatabase(), "PRAGMA foreign_keys=ON");
@@ -5929,6 +5930,7 @@ test "historical preparation rejects a served call that does not match its certi
         .{ .fault = "UPDATE model_call SET resolution_code='compacted' WHERE output_item_count IS NOT NULL" },
         .{ .fault = "UPDATE model_call SET resolution_code='failed' WHERE output_item_count IS NOT NULL" },
     }) |case| {
+        errdefer std.debug.print("fault: {s}\n", .{case.fault});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var database: Store = undefined;
@@ -5944,7 +5946,7 @@ test "historical preparation rejects a served call that does not match its certi
         try settleCallsForTesting(&database, &tmp, source, "incompatible-output", &calls);
         const binding = (try database.admitNextModelAttempt(.{})).?.permit.binding;
         try sqlite.exec(database.sqliteDatabase(), case.fault);
-        if (std.mem.indexOf(u8, case.fault, "model_output_item") != null) try store.testing.syncItemEntries(&database);
+        if (std.mem.indexOf(u8, case.fault, "conversation_entry") == null) try store.testing.syncItemEntries(&database);
         var root: [protocol.max_store_bytes]u8 = undefined;
         const length = try tmp.dir.realPath(std.testing.io, &root);
         var used: std.atomic.Value(u64) = .init(0);

@@ -2146,10 +2146,12 @@ const group_calls = rsql.Read(.{
     .sql = "WITH sources AS (SELECT source.operation_id " ++ group_sources_from ++ ") " ++
         "SELECT sources.operation_id AS source,item.call_ordinal AS ordinal,item.item_ordinal,item.item_kind," ++
         "" ++ rules.render(tool_fulfillment.position("item", "action")) ++ " AS accepted_position," ++
-        "CASE WHEN item.rejection_code IS NOT NULL OR (" ++ actionCompleteSql("action") ++ " AND " ++
-        "action.session_ref=op.session_ref AND action.tool_kind=item.action_kind) THEN 1 ELSE 0 END AS outcome_consistent," ++
+        "CASE WHEN (item.rejection_code IS NOT NULL OR (" ++ actionCompleteSql("action") ++ " AND " ++
+        "action.session_ref=op.session_ref AND action.tool_kind=item.action_kind)) AND served.call_name_content_id=item.name_content_id " ++
+        "AND served.call_id_content_id=item.call_id_content_id AND served.call_arguments_content_id=item.arguments_content_id THEN 1 ELSE 0 END AS outcome_consistent," ++
         "result.private AS result_private," ++ reads_domain.proposal_columns ++ " " ++
         "FROM sources JOIN model_output_item item ON item.operation_id=sources.operation_id AND item.item_kind=3 AND item.call_ordinal IS NOT NULL " ++
+        "LEFT JOIN conversation_entry served @index(conversation_entry_item) ON served.source_operation_id=item.operation_id AND served.source_item_ordinal=item.item_ordinal " ++
         reads_domain.proposal_joins ++
         content_domain.Field.join("result", rules.render(tool_fulfillment.content("item", "action"))) ++
         "WHERE sources.operation_id>?2 OR item.call_ordinal>=?4 " ++
