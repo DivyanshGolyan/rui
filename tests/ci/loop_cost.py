@@ -8,9 +8,10 @@
 Every agent runs TURNS turns of a profile's calls per turn; each call but the last asks for a
 Bash tool that sleeps TOOL_SLEEP seconds. The fake model streams its reply in 4-byte deltas,
 first token after 2.4 s, 34 tokens/s. Profile "bench" (the default, what the gate compares)
-sends ~430 B replies and ~350 B tool output. Profile "real" sends 1.5 KB replies, 4 KiB tool
-output and 150 KiB output on every 16th call, 8 calls per turn: with --turns 4 a Session's
-request grows to ~500 KB, the size of the owner's Store in Nov-Dec 2026 (p50 339 KB).
+sends ~430 B replies and ~350 B tool output. Profile "real" sends 1.5 KB replies and 12 KiB tool
+output (under the Bash excerpt limit, so all of it enters history), 8 calls per turn: with
+--turns 4 a Session's request grows to ~400 KB (p50 ~200 KB over a run), the size of the owner's Store in Nov-Dec 2026
+(p50 339 KB). A run records the request bodies the fake model received (request_kb_p50/max).
 
 The loop is the Host thread that used the most CPU; it is the thread every call passes
 through. MySQL server cost comes from performance_schema (statement CPU, read before and
@@ -63,23 +64,20 @@ class Profile(NamedTuple):
     calls_per_turn: int
     reply_bytes: int
     output_bytes: int
-    big_output_bytes: int = 0
-    big_every: int = 0
 
     @property
     def reply(self):
         return (REPLY_LINE * (self.reply_bytes // len(REPLY_LINE) + 1))[:self.reply_bytes]
 
-    def command(self, call):
-        size = self.big_output_bytes if self.big_every and call % self.big_every == 0 else self.output_bytes
-        if size == 0:
+    @property
+    def command(self):
+        if self.output_bytes == 0:
             return f"sleep {TOOL_SLEEP_S}; printf '%s' '{TOOL_LINE * 5}'"
-        return f"sleep {TOOL_SLEEP_S}; yes '{TOOL_LINE}' | head -c {size}"
+        return f"sleep {TOOL_SLEEP_S}; yes '{TOOL_LINE}' | head -c {self.output_bytes}"
 
 
 PROFILES = {"bench": Profile(calls_per_turn=4, reply_bytes=430, output_bytes=0),
-            "real": Profile(calls_per_turn=8, reply_bytes=1500, output_bytes=4096,
-                            big_output_bytes=150 * 1024, big_every=16)}
+            "real": Profile(calls_per_turn=8, reply_bytes=1500, output_bytes=12 * 1024)}
 
 
 def user_text(agent, turn):
@@ -101,7 +99,7 @@ def classify(body: bytes, calls_per_turn: int) -> Request:
     return Request(agent, body.count(b'"function_call_output"', at) >= calls_per_turn - 1)
 
 
-def sse_events(response_id, with_tool, profile, call):
+def sse_events(response_id, with_tool, profile):
     text = profile.reply
     message = {"type": "message", "id": f"{response_id}-m", "status": "completed", "role": "assistant",
                "phase": "commentary" if with_tool else "final_answer",
@@ -115,7 +113,7 @@ def sse_events(response_id, with_tool, profile, call):
     if with_tool:
         call = {"type": "function_call", "id": f"{response_id}-c", "status": "completed", "name": "bash",
                 "call_id": f"{response_id}-call",
-                "arguments": json.dumps({"cmd": profile.command(call), "timeout_ms": None, "description": "Run tests"},
+                "arguments": json.dumps({"cmd": profile.command, "timeout_ms": None, "description": "Run tests"},
                                         separators=(",", ":"))}
         payloads += [{"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": call["id"]}},
                      {"type": "response.output_item.done", "output_index": 1, "item": call}]
@@ -206,6 +204,7 @@ class Model(socketserver.ThreadingTCPServer):
         self.profile = profile
         self.lock = threading.Lock()
         self.calls = 0
+        self.request_bytes = []
         self.turn_done = {}
 
     def get_request(self):
@@ -270,14 +269,15 @@ class Stream(socketserver.BaseRequestHandler):
                     bodies.setdefault(event.stream_id, bytearray()).extend(event.data)
                     conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                 elif isinstance(event, h2.events.StreamEnded):
-                    request = classify(bytes(bodies.pop(event.stream_id)), server.profile.calls_per_turn)
+                    body = bytes(bodies.pop(event.stream_id))
+                    request = classify(body, server.profile.calls_per_turn)
                     with server.lock:
                         server.calls += 1
-                        call = server.calls
-                        response_id = f"r{call}"
+                        server.request_bytes.append(len(body))
+                        response_id = f"r{server.calls}"
                     conn.send_headers(event.stream_id, [(":status", "200"), ("content-type", "text/event-stream"),
                                                         ("x-request-id", response_id), ("openai-model", "model-a-served")])
-                    pending[event.stream_id] = [sse_events(response_id, not request.last_call, server.profile, call), 0, b"", request,
+                    pending[event.stream_id] = [sse_events(response_id, not request.last_call, server.profile), 0, b"", request,
                                                 time.monotonic()]
 
 
@@ -428,7 +428,9 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         tid, loop_cpu = loop_thread(used)
         run = {"engine": engine, "profile": profile, "agents": agents, "turns": turns, "rui": str(rui), "calls": model.calls,
                "elapsed_s": elapsed, "loop_cpu_s": loop_cpu, "host_cpu_s": sum(used.values()),
-               "loop_tid_rank": sorted(after_threads, key=int).index(tid)}
+               "loop_tid_rank": sorted(after_threads, key=int).index(tid),
+               "request_kb_p50": round(statistics.median(model.request_bytes) / 1024, 1),
+               "request_kb_max": round(max(model.request_bytes) / 1024, 1)}
         expected = agents * turns * PROFILES[profile].calls_per_turn
         assert model.calls == expected, f"{model.calls} model calls, expected {expected}"
         if mysql:

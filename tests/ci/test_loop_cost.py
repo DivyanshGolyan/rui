@@ -50,24 +50,22 @@ class ModelTest(unittest.TestCase):
             done = [json.loads(e[6:]) for e in events if e.startswith(b"data: {")]
             return [p["item"]["type"] for p in done if p["type"] == "response.output_item.done"]
 
-        self.assertEqual(items(loop_cost.sse_events("r1", True, BENCH, 1)), ["message", "function_call"])
-        self.assertEqual(items(loop_cost.sse_events("r1", False, BENCH, 1)), ["message"])
-        self.assertEqual(loop_cost.sse_events("r1", False, BENCH, 1)[-1], b"data: [DONE]\n\n")
+        self.assertEqual(items(loop_cost.sse_events("r1", True, BENCH)), ["message", "function_call"])
+        self.assertEqual(items(loop_cost.sse_events("r1", False, BENCH)), ["message"])
+        self.assertEqual(loop_cost.sse_events("r1", False, BENCH)[-1], b"data: [DONE]\n\n")
 
     def test_profiles_size_replies_and_tool_output(self):
         def done(events, kind):
             payloads = [json.loads(e[6:]) for e in events if e.startswith(b"data: {")]
             return next(p["item"] for p in payloads if p["type"] == "response.output_item.done" and p["item"]["type"] == kind)
 
+        for name, profile in loop_cost.PROFILES.items():
+            with self.subTest(profile=name):
+                events = loop_cost.sse_events("r1", True, profile)
+                self.assertEqual(len(done(events, "message")["content"][0]["text"]), profile.reply_bytes)
+                self.assertEqual(json.loads(done(events, "function_call")["arguments"])["cmd"], profile.command)
         real = loop_cost.PROFILES["real"]
-        for profile in (BENCH, real):
-            with self.subTest(profile=profile):
-                message = done(loop_cost.sse_events("r1", True, profile, 1), "message")
-                self.assertEqual(len(message["content"][0]["text"]), profile.reply_bytes)
-        self.assertIn("head -c 4096", real.command(1))
-        self.assertIn(f"head -c {150 * 1024}", real.command(real.big_every))
-        self.assertEqual(BENCH.command(1), BENCH.command(16))
-
+        self.assertIn(f"head -c {real.output_bytes}", real.command)
 
 class CostTest(unittest.TestCase):
     def test_loop_is_the_busiest_thread(self):
