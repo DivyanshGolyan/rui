@@ -773,7 +773,7 @@ const historical_settings = rsql.Read(.{
     .sql = "SELECT r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
         tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
         operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
-        "o.starting_effort," ++ skills_domain.sourcesConsistentSql("o.session_ref", "catalog_entry.session_position<o.admission_position") ++ " AS catalogs_consistent," ++
+        "o.starting_effort," ++
         content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
         content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
         content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++ " " ++
@@ -800,7 +800,6 @@ const historical_settings = rsql.Read(.{
         plain_codec: bool,
         purpose: u8,
         starting_effort: ?model_capability.ReasoningEffort,
-        catalogs_consistent: bool,
         instructions_ref: rsql.Positive,
         instructions_length: ?u64,
         instructions_digest: ?[32]u8,
@@ -931,7 +930,6 @@ pub const SettingsRead = struct {
         const view = read.view;
         const out = read.out;
         const page = view.page.?;
-        if (!row.catalogs_consistent) return error.CorruptStore;
         page.keep(.batch, row.instructions_ref, &row.instructions_bytes);
         if (row.member_count > @import("../../tool_name.zig").max_offered_tools or row.provider_count > row.member_count) return error.CorruptStore;
         view.tool_set_id = row.tool_set_id.get();
