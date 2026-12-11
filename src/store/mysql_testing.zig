@@ -290,7 +290,7 @@ fn readU64(source: *wire.Connection) !u64 {
 }
 
 pub fn touchOracle() @import("Store.zig").TestingOracle {
-    return .{ .lock = lockRoot, .unlock = unlockRoot, .connection = connection };
+    return .{ .lock = lockRoot, .unlock = unlockRoot, .connection = connection, .plan = planRows };
 }
 
 fn lockRoot() void {

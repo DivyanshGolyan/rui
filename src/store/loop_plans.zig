@@ -1,33 +1,38 @@
 const std = @import("std");
-const Store = @import("Store.zig").Store;
-const engine = @import("engine.zig");
+const Kind = @import("../store_target.zig").Kind;
 const literal = @import("mysql_literal.zig");
-const mysql_testing = @import("mysql_testing.zig");
 const schema = @import("schema.zig");
 const sqlite = @import("sqlite.zig");
 const c = sqlite.c;
 
-pub fn check(comptime S: type, store: *Store, args: *const S.Args, now: i64) void {
+pub const TableRows = struct { names: []const []const u8, rows: []const []const ?[]const u8 };
+
+pub const Planner = union(Kind) {
+    sqlite,
+    mysql: struct { bound: literal.Bound, plan: *const fn (std.mem.Allocator, []const u8) anyerror!TableRows },
+};
+
+pub fn check(comptime S: type, planner: Planner, args: *const S.Args) void {
     if (!@import("builtin").is_test) @compileError("test-only check");
     if (comptime !S.simple) return;
-    switch (store.engine) {
+    switch (planner) {
         inline else => |_, kind| if (Seen(S, kind).done.swap(true, .acq_rel)) return,
     }
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
-    const fault = switch (store.engine) {
+    const fault = switch (planner) {
         .sqlite => sqliteFault(S, arena.allocator()),
-        .mysql => mysqlFault(S, store, args, now, arena.allocator()),
+        .mysql => |mysql| mysqlFault(S, mysql.bound, mysql.plan, args, arena.allocator()),
     } catch |err| return std.log.err("loop plan: could not plan {s}: {s}", .{ S.text, @errorName(err) });
-    const engine_name = @tagName(store.engine);
-    const owed = S.plan_debt.owes(store.engine);
+    const engine_name = @tagName(planner);
+    const owed = S.plan_debt.owes(planner);
     if (fault) |found| {
         if (!owed) std.log.err("loop plan: {s} plans {s} on {s} ({s}: {s}); reach each table by a key or one index range, " ++
             "or mark it .plan_debt while the loop still needs it", .{ S.text, found.what, engine_name, found.table, found.detail });
     } else if (owed) std.log.err("loop plan: {s} now plans by key on {s}; drop {s} from its .plan_debt", .{ S.text, engine_name, engine_name });
 }
 
-fn Seen(comptime S: type, comptime kind: engine.Kind) type {
+fn Seen(comptime S: type, comptime kind: Kind) type {
     return struct {
         const statement = S;
         const engine_kind = kind;
@@ -37,10 +42,10 @@ fn Seen(comptime S: type, comptime kind: engine.Kind) type {
 
 pub const Fault = struct { what: []const u8, table: []const u8, detail: []const u8 };
 
-var planner: ?*c.sqlite3 = null;
+var sqlite_planner: ?*c.sqlite3 = null;
 
 fn sqliteFault(comptime S: type, arena: std.mem.Allocator) !?Fault {
-    if (planner == null) {
+    if (sqlite_planner == null) {
         var opened: ?*c.sqlite3 = null;
         if (c.sqlite3_open(":memory:", &opened) != c.SQLITE_OK) {
             _ = c.sqlite3_close(opened);
@@ -48,9 +53,9 @@ fn sqliteFault(comptime S: type, arena: std.mem.Allocator) !?Fault {
         }
         errdefer _ = c.sqlite3_close(opened);
         try sqlite.exec(opened.?, schema.ddl(.sqlite));
-        planner = opened;
+        sqlite_planner = opened;
     }
-    const statement = try sqlite.prepare(planner.?, "EXPLAIN QUERY PLAN " ++ S.sql);
+    const statement = try sqlite.prepare(sqlite_planner.?, "EXPLAIN QUERY PLAN " ++ S.sql);
     defer _ = c.sqlite3_finalize(statement);
     while (true) switch (c.sqlite3_step(statement)) {
         c.SQLITE_ROW => {
@@ -72,14 +77,12 @@ pub fn sqliteStepFault(detail: []const u8) ?[]const u8 {
     return null;
 }
 
-fn mysqlFault(comptime S: type, store: *Store, args: *const S.Args, now: i64, arena: std.mem.Allocator) !?Fault {
-    const state = store.engine.mysql.state;
-    const bound: literal.Bound = .{ .now = now, .served = state.served, .pauses = state.pauses };
+fn mysqlFault(comptime S: type, bound: literal.Bound, plan_rows: *const fn (std.mem.Allocator, []const u8) anyerror!TableRows, args: *const S.Args, arena: std.mem.Allocator) !?Fault {
     const head = "EXPLAIN ";
     var text: std.Io.Writer.Allocating = try .initCapacity(arena, head.len + try literal.length(S.mysql, S.Args, args, bound));
     try text.writer.writeAll(head);
     try literal.write(S.mysql, S.Args, args, bound, &text.writer);
-    const plan = try mysql_testing.planRows(arena, text.written());
+    const plan = try plan_rows(arena, text.written());
     const at = struct {
         fn column(names: []const []const u8, name: []const u8) !usize {
             for (names, 0..) |one, i| if (std.ascii.eqlIgnoreCase(one, name)) return i;

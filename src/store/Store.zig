@@ -2548,6 +2548,7 @@ pub const TestingOracle = struct {
     lock: *const fn () void,
     unlock: *const fn () void,
     connection: *const fn () anyerror!*mysql_connection.Connection,
+    plan: *const fn (std.mem.Allocator, []const u8) anyerror!@import("loop_plans.zig").TableRows,
 };
 
 pub const OpenOptions = struct {
