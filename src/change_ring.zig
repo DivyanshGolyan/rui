@@ -9,6 +9,7 @@ pub const Touched = struct {
 
     entries: [max]Entry = undefined,
     count: u8 = 0,
+    messaged: std.bit_set.Integer(max) = .empty,
     everything: bool = false,
 
     pub fn needsEntry(self: *Touched, id: []const u8) bool {
@@ -26,6 +27,10 @@ pub const Touched = struct {
         self.count += 1;
     }
 
+    pub fn listed(self: *const Touched) []const Entry {
+        return self.entries[0..self.count];
+    }
+
     pub fn contains(self: *const Touched, id: []const u8) bool {
         for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return true;
         return false;
@@ -35,17 +40,14 @@ pub const Touched = struct {
         self.* = .{ .everything = true };
     }
 
-    pub fn know(self: *Touched, id: *const Id, open_actions: ?bool) void {
-        const known = open_actions orelse return;
-        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) {
-            entry.actions = if (known) .some else .none;
-        };
-    }
+    pub const Marks = struct { actions: ?bool = null, moved: bool = false, messaged: bool = false };
 
-    pub fn moved(self: *Touched, id: ?*const Id, moves: bool) void {
-        for (self.entries[0..self.count]) |*entry| {
-            const named = if (id) |session| std.mem.eql(u8, &entry.session, session) else true;
-            entry.moved = entry.moved or (moves and named);
+    pub fn mark(self: *Touched, id: ?*const Id, marks: Marks) void {
+        for (self.entries[0..self.count], 0..) |*entry, index| {
+            if (id) |session| if (!std.mem.eql(u8, &entry.session, session)) continue;
+            if (marks.actions) |known| entry.actions = if (known) .some else .none;
+            entry.moved = entry.moved or marks.moved;
+            if (marks.messaged) self.messaged.set(index);
         }
     }
 
@@ -65,6 +67,7 @@ pub const Ring = struct {
     workspaces: [capacity]u64 = undefined,
     actions: [capacity]Actions = undefined,
     moved: [capacity]bool = undefined,
+    messaged: [capacity]bool = undefined,
     next: usize = 0,
     len: usize = 0,
     forgotten_through: u64 = 0,
@@ -73,7 +76,7 @@ pub const Ring = struct {
     pub fn record(self: *Ring, generation: u64, touched: *const Touched) void {
         self.newest = @max(self.newest, generation);
         if (touched.everything) return self.forget(generation);
-        for (touched.entries[0..touched.count]) |entry| self.push(generation, entry);
+        for (touched.entries[0..touched.count], 0..) |entry, index| self.push(generation, entry, touched.messaged.isSet(index));
     }
 
     pub const Walk = union(enum) { forgotten, entries: Newer };
@@ -83,11 +86,12 @@ pub const Ring = struct {
         sessions: *const [capacity]Id,
         actions: ?*const [capacity]Actions,
         moved: ?*const [capacity]bool,
+        messaged: ?*const [capacity]bool,
         after: u64,
         left: usize,
         index: usize,
 
-        pub const Visit = struct { session: Id, generation: u64, actions: Actions, moved: bool };
+        pub const Visit = struct { session: Id, generation: u64, actions: Actions, moved: bool, messaged: bool };
 
         pub fn next(self: *Newer) ?Visit {
             if (self.left == 0) return null;
@@ -100,17 +104,18 @@ pub const Ring = struct {
             }
             const actions = if (self.actions) |marks| marks[self.index] else .unknown;
             const moved = if (self.moved) |marks| marks[self.index] else true;
-            return .{ .session = self.sessions[self.index], .generation = generation, .actions = actions, .moved = moved };
+            const messaged = if (self.messaged) |marks| marks[self.index] else true;
+            return .{ .session = self.sessions[self.index], .generation = generation, .actions = actions, .moved = moved, .messaged = messaged };
         }
     };
 
     pub fn walk(self: *const Ring, after: u64) Walk {
-        return walkOf(self, &self.actions, &self.moved, after);
+        return walkOf(self, &self.actions, &self.moved, &self.messaged, after);
     }
 
-    fn walkOf(fields: anytype, actions: ?*const [capacity]Actions, moved: ?*const [capacity]bool, after: u64) Walk {
+    fn walkOf(fields: anytype, actions: ?*const [capacity]Actions, moved: ?*const [capacity]bool, messaged: ?*const [capacity]bool, after: u64) Walk {
         if (after < fields.forgotten_through) return .forgotten;
-        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .actions = actions, .moved = moved, .after = after, .left = fields.len, .index = fields.next } };
+        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .actions = actions, .moved = moved, .messaged = messaged, .after = after, .left = fields.len, .index = fields.next } };
     }
 
     pub const View = struct {
@@ -131,11 +136,11 @@ pub const Ring = struct {
         }
 
         pub fn walk(self: *const View, after: u64) Walk {
-            return walkOf(self, null, null, after);
+            return walkOf(self, null, null, null, after);
         }
     };
 
-    fn push(self: *Ring, generation: u64, entry: Entry) void {
+    fn push(self: *Ring, generation: u64, entry: Entry, messaged: bool) void {
         if (self.len == capacity) {
             self.forget(self.generations[self.next]);
         } else self.len += 1;
@@ -144,6 +149,7 @@ pub const Ring = struct {
         self.workspaces[self.next] = entry.workspace;
         self.actions[self.next] = entry.actions;
         self.moved[self.next] = entry.moved;
+        self.messaged[self.next] = messaged;
         self.next = (self.next + 1) % capacity;
     }
 
@@ -153,11 +159,20 @@ pub const Ring = struct {
     }
 
     pub fn mayHaveChanged(self: *const Ring, session: *const Id, since: u64, through: u64) bool {
+        return self.mayHave(session, since, through, false);
+    }
+
+    pub fn mayHaveMessage(self: *const Ring, session: *const Id, since: u64, through: u64) bool {
+        return self.mayHave(session, since, through, true);
+    }
+
+    fn mayHave(self: *const Ring, session: *const Id, since: u64, through: u64, messages_only: bool) bool {
         var entries = switch (self.walk(since)) {
             .forgotten => return true,
             .entries => |entries| entries,
         };
         while (entries.next()) |visit| {
+            if (messages_only and !visit.messaged) continue;
             if (visit.generation <= through and std.mem.eql(u8, &visit.session, session)) return true;
         }
         return false;
@@ -249,6 +264,12 @@ fn recordAll(ring: *Ring, generation: u64, workspace: u64, ids: []const []const 
     ring.record(generation, &touchedOf(workspace, ids));
 }
 
+fn recordMessages(ring: *Ring, generation: u64, workspace: u64, ids: []const []const u8) void {
+    var touched = touchedOf(workspace, ids);
+    for (ids) |id| touched.mark(id[0..id_bytes], .{ .messaged = true });
+    ring.record(generation, &touched);
+}
+
 test "a ring names each Session changed since a generation once, in ID order" {
     var ring: Ring = .{};
     recordAll(&ring, 1, 1, &.{"k7m2qx"});
@@ -311,28 +332,28 @@ test "a touched Session's open Actions are known only once a head states them, a
     var touched = touchedOf(1, &.{ "000001", "000002" });
     const first = "000001".*;
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
-    touched.know(&first, null);
+    touched.mark(&first, .{ .actions = null });
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
-    touched.know(&first, true);
+    touched.mark(&first, .{ .actions = true });
     try std.testing.expectEqual(Actions.some, touched.actionsOf(&first));
-    touched.know(&first, null);
+    touched.mark(&first, .{ .actions = null });
     try std.testing.expectEqual(Actions.some, touched.actionsOf(&first));
-    touched.know(&first, false);
+    touched.mark(&first, .{ .actions = false });
     try std.testing.expectEqual(Actions.none, touched.actionsOf(&first));
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000002".*));
-    touched.know(&"000003".*, false);
+    touched.mark(&"000003".*, .{ .actions = false });
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000003".*));
 }
 
 test "a ring walk carries each entry's open-Action and moved marks, newest first, and a client view carries none" {
     var ring: Ring = .{};
     var first = touchedOf(1, &.{"000001"});
-    first.know(&"000001".*, true);
-    first.moved(&"000001".*, true);
+    first.mark(&"000001".*, .{ .actions = true });
+    first.mark(&"000001".*, .{ .moved = true });
     ring.record(1, &first);
     var second = touchedOf(1, &.{"000001"});
-    second.know(&"000001".*, false);
-    second.moved(&"000002".*, true);
+    second.mark(&"000001".*, .{ .actions = false });
+    second.mark(&"000002".*, .{ .moved = true });
     ring.record(2, &second);
     var entries = ring.walk(0).entries;
     const newest = entries.next().?;
@@ -352,12 +373,12 @@ test "a ring walk carries each entry's open-Action and moved marks, newest first
 
 test "a move names one touched Session, or every one when it names none" {
     var touched = touchedOf(1, &.{ "000001", "000002", "000003" });
-    touched.moved(&"000001".*, true);
-    touched.moved(&"000002".*, false);
+    touched.mark(&"000001".*, .{ .moved = true });
+    touched.mark(&"000002".*, .{ .moved = false });
     try std.testing.expectEqual([_]bool{ true, false, false }, [_]bool{ touched.entries[0].moved, touched.entries[1].moved, touched.entries[2].moved });
-    touched.moved(null, false);
+    touched.mark(null, .{ .moved = false });
     try std.testing.expect(!touched.entries[2].moved);
-    touched.moved(null, true);
+    touched.mark(null, .{ .moved = true });
     for (touched.entries[0..touched.count]) |entry| try std.testing.expect(entry.moved);
 }
 
@@ -452,6 +473,23 @@ test "Session change hints walk wrapped entries and conservatively report uncove
     try std.testing.expect(ring.mayHaveChanged(&session, capacity, capacity + 2));
     try std.testing.expect(!ring.mayHaveChanged(&session, capacity, capacity + 1));
     try std.testing.expect(!ring.mayHaveChanged(&session, capacity + 2, capacity + 2));
+}
+
+test "Session message hints distinguish sibling messages, other changes and covered interval boundaries" {
+    var ring: Ring = .{};
+    const session: Id = "k7m2qx".*;
+    try std.testing.expect(!ring.mayHaveMessage(&session, 0, 0));
+    recordMessages(&ring, 1, 1, &.{&session});
+    recordMessages(&ring, 2, 2, &.{"a00000"});
+    recordAll(&ring, 3, 1, &.{&session});
+    recordMessages(&ring, 4, 1, &.{ "a00000", &session });
+    try std.testing.expect(ring.mayHaveMessage(&session, 0, 1));
+    try std.testing.expect(!ring.mayHaveMessage(&session, 1, 3));
+    try std.testing.expect(ring.mayHaveMessage(&session, 3, 4));
+    try std.testing.expect(!ring.mayHaveMessage(&session, 4, 4));
+    ring.forget(5);
+    try std.testing.expect(ring.mayHaveMessage(&session, 4, 5));
+    try std.testing.expect(!ring.mayHaveMessage(&session, 5, 5));
 }
 
 test "a newer walk names every entry after a generation and the newest generation" {
