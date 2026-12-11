@@ -32,6 +32,8 @@ pub const Look = struct { style: Panel.Style = .{}, unicode: bool = true };
 const Field = form_core.Field;
 const Authentication = form_core.Authentication;
 const RequestFormat = form_core.RequestFormat;
+const Action = enum { save, check, ask_removal, cancel_removal, remove };
+const Submission = enum { save, check };
 
 form: form_core.State,
 gpa: std.mem.Allocator,
@@ -39,7 +41,8 @@ backend: Backend,
 look: Look,
 panel: Panel = .{},
 fields: [std.enums.values(Field).len]Panel.Field = undefined,
-action_words: [4][]const u8 = undefined,
+action_words: [3][]const u8 = undefined,
+drawn_actions: ?[]const Action = null,
 label_bank: [connection.max_label_bytes]u8 = undefined,
 url_bank: [endpoint_bytes]u8 = undefined,
 source_bank: [connection.max_document_bytes]u8 = undefined,
@@ -136,10 +139,8 @@ pub fn back(self: *Self) void {
     if (self.panel.choosing()) return self.panel.closeChoice();
     const form = self.before_removal orelse return self.cancel();
     self.before_removal = null;
-    self.form = form;
-    self.issue = null;
-    self.failure = null;
-    self.panel.place(self.fields.len + 1 + @as(usize, @intFromBool(self.backend.check != null)));
+    self.replaceForm(form);
+    self.panel.place(self.fields.len + self.offeredActions().len - 1);
 }
 
 fn cancel(self: *Self) void {
@@ -154,7 +155,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .tick => return,
         .paste_start => {
             if (self.form.paste == .idle) {
-                self.form.paste = if (self.activeEditor()) |field| .{ .field = field } else .discard;
+                const field = if (self.drawn_actions != null) self.activeEditor() else null;
+                self.form.paste = if (field) |active| .{ .field = active } else .discard;
                 if (self.form.paste == .field) _ = self.edit(self.form.paste.field, input, true);
             }
             return ctx.consumeEvent();
@@ -171,12 +173,14 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return ctx.consumeAndRedraw();
     }
     if (self.form.submitted) return ctx.consumeEvent();
+    if (input == .key_press and (input.key_press.matchExact(vaxis.Key.escape, .{}) or input.key_press.matchExact('g', .{ .ctrl = true }))) {
+        self.back();
+        return ctx.consumeAndRedraw();
+    }
+    if (input == .mouse_leave) return self.panel.widget().handleEvent(ctx, input);
+    if (self.drawn_actions == null) return ctx.consumeAndRedraw();
     if (input == .key_press) {
         const key = input.key_press;
-        if (key.matchExact(vaxis.Key.escape, .{}) or key.matchExact('g', .{ .ctrl = true })) {
-            self.back();
-            return ctx.consumeAndRedraw();
-        }
         if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
             return self.move(ctx, key.mods.shift);
         }
@@ -190,7 +194,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return ctx.consumeAndRedraw();
             }
         }
-        if (key.matchExact(vaxis.Key.enter, .{})) {
+        if (key.matches(vaxis.Key.enter, .{})) {
             const choosing = self.panel.choosing();
             const index = self.panel.cursorRow();
             for (self.panel.targets) |target| {
@@ -216,11 +220,12 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
         const choices = self.form.choices();
         self.panel.openChoice(choices.labels, choices.at(format));
     } else if (index >= self.fields.len) {
-        const at = index - self.fields.len;
-        if (self.form.screen == .remove) return if (at == 0) self.back() else self.perform(.save);
-        if (at == 0) return self.perform(.save);
-        if (self.backend.check != null and at == 1) return self.perform(.check);
-        if (self.form.screen == .edit) self.confirmRemoval();
+        switch (self.drawn_actions.?[index - self.fields.len]) {
+            .save, .remove => try self.perform(.save),
+            .check => try self.perform(.check),
+            .ask_removal => self.confirmRemoval(),
+            .cancel_removal => self.back(),
+        }
     }
 }
 
@@ -250,15 +255,18 @@ fn confirmRemoval(self: *Self) void {
     const target = self.form.screen.edit.target;
     self.updateCheck(.invalidate);
     self.before_removal = self.form;
-    self.form = .opened(.{ .remove = target });
-    self.issue = null;
-    self.failure = null;
+    self.replaceForm(.opened(.{ .remove = target }));
     self.panel.place(self.fields.len);
 }
 
-const Action = enum { save, check };
+fn replaceForm(self: *Self, form: form_core.State) void {
+    self.drawn_actions = null;
+    self.form = form;
+    self.issue = null;
+    self.failure = null;
+}
 
-fn perform(self: *Self, action: Action) !void {
+fn perform(self: *Self, action: Submission) !void {
     if (action == .check and self.form.check == .pending) return;
     if (self.form.screen != .remove) for ([_]Field{ .label, .url, .source }) |field| {
         const input = self.editor(field) orelse continue;
@@ -366,8 +374,29 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
     return try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}", .{ prefix, shown.mark, shown.kept });
 }
 
+fn offeredActions(self: *const Self) []const Action {
+    if (self.form.submitted) return &.{};
+    const with_check = self.backend.check != null;
+    return switch (self.form.screen) {
+        .add => if (with_check) &.{ .save, .check } else &.{.save},
+        .edit => if (with_check) &.{ .save, .check, .ask_removal } else &.{ .save, .ask_removal },
+        .remove => &.{ .cancel_removal, .remove },
+    };
+}
+
+fn actionWord(self: *const Self, action: Action) []const u8 {
+    return switch (action) {
+        .save => if (self.form.screen == .add) "Save connection" else "Save changes",
+        .check => if (self.form.check == .pending) "Testing…" else "Test connection",
+        .ask_removal => "Remove",
+        .cancel_removal => "Cancel",
+        .remove => "Remove connection",
+    };
+}
+
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    self.drawn_actions = null;
     const width = Panel.valueWidth(ctx.max.size().width);
     const removing = self.form.screen == .remove;
     const source_label = self.form.authentication.sourceLabel();
@@ -396,20 +425,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .pending => "Testing connection…",
         .finished => |message| message,
     };
-    const save_label = if (self.form.screen == .add) "Save connection" else "Save changes";
-    const offers_check = !removing and self.backend.check != null;
-    const test_label = if (self.form.check == .pending) "Testing…" else "Test connection";
-    const offers_remove = self.form.screen == .edit;
-    var count: usize = 0;
-    for ([_]?[]const u8{
-        if (removing) "Cancel" else save_label,
-        if (removing) "Remove connection" else if (offers_check) test_label else null,
-        if (offers_remove) "Remove" else null,
-    }) |word| if (word) |shown| {
-        self.action_words[count] = shown;
-        count += 1;
-    };
-    const actions = self.action_words[0..if (self.form.submitted) @as(usize, 0) else count];
+    const offered = self.offeredActions();
+    const actions = self.action_words[0..offered.len];
+    for (offered, actions) |action, *word| word.* = self.actionWord(action);
+    const offers_remove = offered.len != 0 and offered[offered.len - 1] == .ask_removal;
     var action_width: usize = 3 + 5 * (actions.len -| 1) + if (offers_remove) @as(usize, 5) else 0;
     for (actions) |action| action_width += try Panel.displayWidth(ctx, action, self.look.unicode);
     const first_choice: usize = if (self.form.screen == .add) 1 else 0;
@@ -432,6 +451,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .on_pick = pick,
     });
     var surface = try self.panel.widget().draw(ctx);
+    if (surface.size.width != 0 and surface.size.height != 0) self.drawn_actions = offered;
     surface.widget = self.widget();
     if (caret) |position| if (self.panel.fieldRow(position.field)) |row| {
         surface.cursor = .{ .row = row, .col = position.col };
@@ -499,16 +519,20 @@ const TestDriver = struct {
 
     fn row(self: *TestDriver, label: []const u8) !void {
         const surface = try self.frame(46, 30);
+        try self.send(try clickOn(surface, label));
+        _ = try self.frame(46, 30);
+    }
+
+    fn clickOn(surface: vxfw.Surface, label: []const u8) !vxfw.Event {
         for (0..surface.size.height) |y| {
-            var line_bytes: [46]u8 = @splat(' ');
-            for (&line_bytes, 0..) |*byte, x| {
+            var buffer: [140]u8 = @splat(' ');
+            const line_bytes = buffer[0..surface.size.width];
+            for (line_bytes, 0..) |*byte, x| {
                 const grapheme = surface.readCell(@intCast(x), @intCast(y)).char.grapheme;
                 if (grapheme.len == 1) byte.* = grapheme[0];
             }
-            if (std.mem.indexOf(u8, &line_bytes, label)) |x| {
-                try self.send(.{ .mouse = .{ .row = @intCast(y), .col = @intCast(x), .button = .left, .type = .press, .mods = .{} } });
-                _ = try self.frame(46, 30);
-                return;
+            if (std.mem.indexOf(u8, line_bytes, label)) |x| {
+                return .{ .mouse = .{ .row = @intCast(y), .col = @intCast(x), .button = .left, .type = .press, .mods = .{} } };
             }
         }
         return error.ControlNotDrawn;
@@ -750,6 +774,89 @@ test "Connection editor removes only after confirmation and carries the displaye
     try drive.key(vaxis.Key.tab);
     try drive.key(vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+}
+
+test "Connection editor requires the drawn removal question before keyboard or pointer confirmation" {
+    const target = try testTarget();
+    const screen: form_core.Screen = .{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } };
+    const tab: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab } };
+    const enter: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.enter } };
+    for ([_]bool{ true, false }) |with_check| for ([_]u16{ 46, 140 }) |width| for ([_]bool{ true, false }) |pointer| {
+        var fixture: TestBackend = .{ .want = .{ .remove = target.revision } };
+        var drive = try TestDriver.init(screen, &fixture);
+        defer drive.deinit();
+        if (with_check) drive.editor.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+        const edit_frame = try drive.frame(width, 30);
+        if (pointer) {
+            const remove = try TestDriver.clickOn(edit_frame, "Remove");
+            try drive.send(remove);
+            try drive.send(remove);
+        } else {
+            for (0..4 + @as(usize, @intFromBool(with_check))) |_| try drive.send(tab);
+            try drive.send(enter);
+            try drive.send(tab);
+            try drive.send(enter);
+            try drive.send(enter);
+        }
+        try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+        try std.testing.expectEqual(@as(usize, 0), fixture.cancelled);
+        try std.testing.expectEqualStrings("Remove connection?", drive.editor.title());
+
+        const confirmation = try drive.frame(width, 30);
+        if (pointer) {
+            try drive.send(try TestDriver.clickOn(confirmation, "Remove connection"));
+        } else {
+            try drive.send(tab);
+            try drive.send(enter);
+        }
+        try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+    };
+}
+
+test "Connection editor retires confirmation input when returning to edit" {
+    const target = try testTarget();
+    for ([_]bool{ false, true }) |with_check| {
+        var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
+        var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } }, &fixture);
+        defer drive.deinit();
+        if (with_check) drive.editor.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+        try drive.row("Remove");
+        const confirmation = try drive.frame(46, 30);
+        try drive.send(try TestDriver.clickOn(confirmation, "Cancel"));
+        try drive.send(try TestDriver.clickOn(confirmation, "Remove connection"));
+        try std.testing.expectEqualStrings("Edit connection", drive.editor.title());
+        try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+        try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        try std.testing.expectEqualStrings("Edit connection", drive.editor.title());
+        try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+        try std.testing.expectEqual(@as(usize, 0), fixture.checks);
+
+        _ = try drive.frame(46, 30);
+        try drive.key(vaxis.Key.enter);
+        try std.testing.expectEqualStrings("Remove connection?", drive.editor.title());
+        try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+    }
+}
+
+test "Connection editor ignores confirmation input while the question is clipped to zero size" {
+    const target = try testTarget();
+    for ([_]vxfw.Size{ .{ .width = 0, .height = 30 }, .{ .width = 46, .height = 0 } }) |size| {
+        var fixture: TestBackend = .{ .want = .{ .remove = target.revision } };
+        var drive = try TestDriver.init(.{ .remove = target }, &fixture);
+        defer drive.deinit();
+        const remove = try TestDriver.clickOn(try drive.frame(46, 30), "Remove connection");
+        _ = try drive.frame(size.width, size.height);
+        try drive.send(remove);
+        try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.tab } });
+        try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+        try std.testing.expectEqual(@as(usize, 0), fixture.cancelled);
+
+        _ = try drive.frame(46, 30);
+        try drive.key(vaxis.Key.enter);
+        try std.testing.expectEqual(@as(usize, 1), fixture.cancelled);
+        try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+    }
 }
 
 test "Esc or Cancel on the removal question goes back to the edit form it came from, which keeps what was typed; opened on its own, it closes" {
