@@ -1051,7 +1051,7 @@ pub const ReplyDigest = struct {
                         self.put(&.{@intFromBool(field_value.len != 0)});
                         continue;
                     }
-                    if (comptime std.mem.eql(u8, field_name, "link_id")) {
+                    if (comptime std.mem.eql(u8, field_name, "inbox_id")) {
                         self.writeForward(field_value);
                     } else if (comptime isClockField(field_name)) {
                         self.put(&.{@intFromBool(clockSet(field_value))});
@@ -1371,7 +1371,7 @@ const clock_columns = [_][]const u8{
 
 fn masked(table: []const u8, name: []const u8, mask_link_id: bool) bool {
     if (std.mem.eql(u8, table, "command") and std.mem.eql(u8, name, "input_digest")) return true;
-    if (mask_link_id and std.mem.eql(u8, table, "session_link") and std.mem.eql(u8, name, "link_id")) return true;
+    if (mask_link_id and std.mem.eql(u8, table, "session_inbox") and std.mem.eql(u8, name, "inbox_id")) return true;
     if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
     for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;
     if (std.mem.eql(u8, table, "store")) for ([_][]const u8{ "store_selector", "store_id", "epoch", "commit_seq", "catalog_fetched_at" }) |column| {

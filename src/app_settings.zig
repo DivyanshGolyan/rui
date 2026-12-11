@@ -8,6 +8,7 @@ const connection = @import("connection.zig");
 const ConnectionEditor = @import("ConnectionEditor.zig");
 const connection_projection = @import("connection_settings_rows.zig");
 const connection_edit_job = @import("connection_edit_job.zig");
+const chatgpt_plan_login = @import("chatgpt_plan_login.zig");
 const host_settings = @import("host_start.zig");
 const Failure = @import("start_report.zig").Failure;
 const vaxis = @import("vaxis");
@@ -48,6 +49,7 @@ pub const Backend = struct {
     ask_connections: ?*const fn (*anyopaque) void = null,
     edit_connections: ?ConnectionBackend = null,
     check_connection: ?*const fn (*anyopaque, connection.Name) void = null,
+    sign_out: ?*const fn (*anyopaque, SignOutTarget) anyerror!void = null,
     check_of: ?*const fn (*anyopaque, connection.Name) ConnectionCheck = null,
     restart_host: ?*const fn (*anyopaque) void = null,
     restart_of: ?*const fn (*anyopaque) Restart = null,
@@ -56,11 +58,34 @@ pub const Backend = struct {
 
 pub const DetailRequest = struct { ticket: u64, target: @import("connection_form.zig").Target };
 pub const DetailRead = union(enum) { found: ?host_settings.SavedConnectionDetail, failed: connection_edit_job.EditError };
+pub const SignOutTarget = chatgpt_plan_login.BuiltinMethod;
+
+fn signOutForRow(row: connection_projection.Row) ?SignOutTarget {
+    if (row.saved != null or row.retired) return null;
+    const fact = row.loaded orelse return null;
+    return SignOutTarget.fromConnection(fact.name, fact.route);
+}
+
+fn pendingSignOut(target: SignOutTarget) []const u8 {
+    return switch (target) {
+        .device_code => "Signing out locally from Codex",
+        .browser => "Signing out locally from ChatGPT",
+    };
+}
+
+fn signOutScope(target: SignOutTarget) []const u8 {
+    return switch (target) {
+        .device_code => "Local sign-in via device code. Shared across Stores.",
+        .browser => "Local sign-in via browser. Shared across Stores.",
+    };
+}
+
 pub const ConnectionUpdate = union(enum) {
     saved: ?host_settings.SavedConnections,
     detail: struct { request: DetailRequest, result: DetailRead },
     checked: struct { ticket: u64, result: anyerror!DraftCheckOutcome },
     edited: struct { kind: std.meta.Tag(host_settings.ConnectionChange), result: connection_edit_job.Result },
+    signed_out: struct { target: SignOutTarget, result: anyerror!chatgpt_plan_login.Ended },
 };
 
 pub const ConnectionBackend = struct {
@@ -95,9 +120,11 @@ shown: settings_page.State = .{},
 connection_rows: connections_panel.Rows = .{},
 fetched: connections_cache.Fetched = .{},
 drawn: connections_cache.Drawn = .{},
+drawn_sign_out: [connection_projection.max_rows]?SignOutTarget = @splat(null),
 connection_notice: ?[]const u8 = null,
 connection_editor: ?*ConnectionEditor = null,
 connection_info: ?ConnectionInfo = null,
+local_sign_out: LocalSignOut = .idle,
 check_words: [max_check_words]u8 = undefined,
 requests: settings_requests.Requests = .{},
 refresh_state: connections_refresh.State = .{},
@@ -124,15 +151,15 @@ fn startupModelOpen(self: *const Self) bool {
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     if (self.connection_editor) |editor| return .{ .title = editor.title(), .leave = "esc" };
-    if (self.connection_info) |*info| return .{ .title = info.name.slice(), .leave = "esc" };
+    if (self.connection_info) |*info| return .{ .title = if (info.confirm_sign_out != null) "Sign out?" else info.name.slice(), .leave = "esc" };
     return if (self.shown.connectionsOpen() and self.drawn.live != 0) .{ .title = edges.title, .leave = "tab · esc" } else edges;
 }
 
-pub const Page = enum { rows, choosing, keys, connections, editor, connection };
+pub const Page = enum { rows, choosing, keys, connections, editor, connection, sign_out };
 
 pub fn shownPage(self: *const Self) Page {
     if (self.connection_editor != null) return .editor;
-    if (self.connection_info != null) return .connection;
+    if (self.connection_info) |*info| return if (info.confirm_sign_out != null) .sign_out else .connection;
     if (self.shown.connectionsOpen()) return .connections;
     if (self.shown.referenceOpen()) return .keys;
     return if (self.hasChoice()) .choosing else .rows;
@@ -144,6 +171,7 @@ pub fn back(self: *Self) void {
         .choosing => self.cancelChoice(),
         .keys, .connections => self.closeReference(),
         .connection => self.connection_info = null,
+        .sign_out => self.connection_info.?.confirm_sign_out = null,
         .editor => {
             self.connection_editor.?.back();
             if (self.requests.close_editor) self.closeConnectionEditor();
@@ -154,7 +182,10 @@ pub fn back(self: *Self) void {
 pub fn retireFrame(self: *Self) void {
     self.panel.retireFrame();
     self.reference_list.retireFrame();
-    if (self.connection_info) |*info| info.panel.retireFrame();
+    if (self.connection_info) |*info| {
+        info.panel.retireFrame();
+        if (info.confirm_sign_out) |*confirm| confirm.panel.retireFrame();
+    }
 }
 
 pub fn hasChoice(self: *const Self) bool {
@@ -211,10 +242,13 @@ fn openConnection(self: *Self, entry: usize) void {
         if (self.backend) |backend| if (backend.edit_connections != null) return self.editorAction(.edit);
     };
     const facts = if (self.fetched.facts) |*snapshot| snapshot.facts.slice() else &.{};
-    const name = if (entry < facts.len)
-        connection.Name.parse(facts[entry].name.slice()) orelse return
+    const sign_out = if (entry < self.drawn_sign_out.len) self.drawn_sign_out[entry] else null;
+    const name = if (sign_out) |target|
+        provider_route.nameOf(target.provider())
+    else if (entry < facts.len)
+        facts[entry].name
     else if (entry < self.drawn.saved.len) if (self.drawn.saved[entry]) |saved| saved.name else return else return;
-    self.connection_info = .{ .name = name, .entry = entry };
+    self.connection_info = .{ .name = name, .entry = entry, .sign_out = sign_out };
     self.connection_info.?.panel.place(ConnectionInfo.field_count);
 }
 
@@ -534,6 +568,7 @@ fn poll(self: *Self) !void {
 
 pub fn closeReference(self: *Self) void {
     self.shown.update(.closed);
+    self.connection_info = null;
     self.requests.detail = null;
     self.closeConnectionEditor();
 }
@@ -557,6 +592,7 @@ pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
             break :changed true;
         },
         .checked => |check| self.connectionDraftChecked(check.ticket, check.result),
+        .signed_out => |signed_out| self.connectionSignedOut(signed_out.target, signed_out.result),
         .edited => |edit| changed: {
             self.connectionEdited(edit.kind, edit.result);
             break :changed true;
@@ -765,25 +801,128 @@ fn editorAction(self: *Self, action: EditorAction) void {
     self.connection_notice = null;
 }
 
+const SignOutStatus = chatgpt_plan_login.Ended.Status;
+
+fn signOutWords(status: SignOutStatus, comptime name: []const u8) []const u8 {
+    return switch (status) {
+        .cleared => name ++ " local sign-in cleared.",
+        .absent => name ++ " was already signed out locally.",
+        .unconfirmed => name ++ " revocation unconfirmed. Local sign-in cleared. Disconnect Rui in ChatGPT settings to end it there.",
+        .unlocated => name ++ " local sign-in path unavailable.",
+        .failed => name ++ " local sign-out failed. Try again.",
+    };
+}
+
+const LocalSignOut = union(enum) {
+    idle,
+    pending: SignOutTarget,
+    settled: Settlement,
+
+    const Settlement = struct { target: SignOutTarget, status: SignOutStatus };
+    const Event = union(enum) { requested: SignOutTarget, completed: Settlement };
+
+    fn apply(self: *LocalSignOut, change: Event) bool {
+        self.* = switch (change) {
+            .requested => |target| if (self.* == .pending) return false else .{ .pending = target },
+            .completed => |finished| if (self.* != .pending or self.pending != finished.target) return false else .{ .settled = finished },
+        };
+        return true;
+    }
+
+    fn note(target: SignOutTarget, status: SignOutStatus) []const u8 {
+        return switch (target) {
+            .device_code => signOutWords(status, "Codex"),
+            .browser => signOutWords(status, "ChatGPT"),
+        };
+    }
+
+    fn forRow(self: LocalSignOut, target: SignOutTarget) ?[]const u8 {
+        return switch (self) {
+            .idle => null,
+            .pending => |pending| if (pending == target) pendingSignOut(target) else null,
+            .settled => |settled| if (settled.target == target) note(target, settled.status) else null,
+        };
+    }
+};
+
+fn connectionSignedOut(self: *Self, target: SignOutTarget, result: anyerror!chatgpt_plan_login.Ended) bool {
+    const status: SignOutStatus = if (result) |ended| ended.status() else |_| .failed;
+    if (!self.local_sign_out.apply(.{ .completed = .{ .target = target, .status = status } })) return false;
+    self.connection_notice = LocalSignOut.note(target, status);
+    switch (status) {
+        .cleared, .absent, .unconfirmed => self.refreshStep(.{ .opened = self.clock() }),
+        .failed, .unlocated => {},
+    }
+    return true;
+}
+
 const ConnectionInfo = struct {
     name: connection.Name,
     entry: usize,
+    sign_out: ?SignOutTarget,
+    confirm_sign_out: ?struct { target: SignOutTarget, panel: Panel = .{} } = null,
     panel: Panel = .{},
     fields: [field_count]Panel.Field = undefined,
     lines: [5][connections_panel.max_line]u8 = undefined,
     names: [2][@import("duration_text.zig").max_two_bytes]u8 = undefined,
 
     const field_count = 7;
-    const actions = [_][]const u8{ "Check", "Remove" };
 };
 
 fn infoActivate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const info = &(self.connection_info orelse return);
+    const info = if (self.connection_info) |*opened| opened else return;
     switch (index -| info.fields.len) {
         0 => if (self.backend) |backend| if (backend.check_connection) |check| check(backend.context, info.name),
-        else => if (self.removable(info.entry)) |saved| self.openConnectionEditor(.{ .remove = .{ .name = saved.name, .label = saved.label, .revision = saved.revision } }),
+        1 => if (info.sign_out != null) {
+            if (self.local_sign_out != .pending) {
+                if (self.offeredSignOut(info)) |target| info.confirm_sign_out = .{ .target = target };
+            }
+        } else if (self.removable(info.entry)) |saved| self.openConnectionEditor(.{ .remove = .{ .name = saved.name, .label = saved.label, .revision = saved.revision } }),
+        else => {},
     }
+}
+
+fn confirmSignOut(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const info = if (self.connection_info) |*opened| opened else return;
+    const target = if (info.confirm_sign_out) |*confirm| confirm.target else return;
+    info.confirm_sign_out = null;
+    if (index != 1) return;
+    const backend = self.backend orelse return;
+    const submit = backend.sign_out orelse return;
+    if (!self.local_sign_out.apply(.{ .requested = target })) return;
+    submit(backend.context, target) catch |err| {
+        _ = self.connectionSignedOut(target, err);
+    };
+}
+
+fn drawSignOut(self: *Self, ctx: vxfw.DrawContext, panel: *Panel, target: SignOutTarget) std.mem.Allocator.Error!vxfw.Surface {
+    const caps = self.backend.?.caps(self.backend.?.context);
+    panel.present(.{
+        .show_title = false,
+        .top_rule = false,
+        .action_gap = 1,
+        .status = signOutScope(target),
+        .unicode = caps.unicode,
+        .style = keys_panel.panel(caps).style,
+        .actions = &.{ "Cancel", "Sign out" },
+        .on_activate = confirmSignOut,
+        .userdata = self,
+    });
+    var surface = try panel.widget().draw(ctx);
+    surface.widget = self.widget();
+    return surface;
+}
+
+fn offeredSignOut(self: *const Self, info: *const ConnectionInfo) ?SignOutTarget {
+    const target = info.sign_out orelse return null;
+    const backend = self.backend orelse return null;
+    if (backend.sign_out == null) return null;
+    const saved = if (self.fetched.saved) |*reading| reading else return null;
+    if (saved.isRetired(info.name)) return null;
+    for (saved.slice()) |*entry| if (entry.name.eql(info.name)) return null;
+    return target;
 }
 
 fn removable(self: *const Self, entry: usize) ?host_settings.SavedConnection {
@@ -823,17 +962,24 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
         }
     }
     const can_check = fact != null and self.backend != null and self.backend.?.check_connection != null and check != .checking;
+    const offers_sign_out = self.offeredSignOut(info) != null;
+    const check_note = connections_panel.checkText(check, caps.unicode);
+    const sign_out_note = if (info.sign_out) |target| self.local_sign_out.forRow(target) else null;
+    const status = if (check_note != null and sign_out_note != null)
+        try std.fmt.allocPrint(ctx.arena, "{s}\n{s}", .{ check_note.?, sign_out_note.? })
+    else
+        check_note orelse sign_out_note orelse "";
     info.panel.present(.{
         .show_title = false,
         .top_rule = false,
         .action_gap = 1,
-        .status = connections_panel.checkText(check, caps.unicode) orelse "",
+        .status = status,
         .unicode = caps.unicode,
         .style = keys_panel.panel(caps).style,
         .fields = &info.fields,
-        .actions = ConnectionInfo.actions[0 .. 1 + @as(usize, @intFromBool(self.removable(info.entry) != null))],
+        .actions = if (offers_sign_out) &.{ "Check", "Sign out" } else if (self.removable(info.entry) != null) &.{ "Check", "Remove" } else &.{"Check"},
         .apart_last_action = true,
-        .idle_actions = if (can_check) 0 else 1,
+        .idle_actions = (if (can_check) @as(u8, 0) else 1) | (if (offers_sign_out and self.local_sign_out == .pending) @as(u8, 2) else 0),
         .userdata = self,
         .on_activate = infoActivate,
     });
@@ -886,10 +1032,11 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     if (self.connection_info) |*info| {
+        const panel = if (info.confirm_sign_out) |*confirm| &confirm.panel else &info.panel;
         if (input == .key_press) if (@import("keypress.zig").named(input.key_press)) |name| {
-            if (@import("tui_keys.zig").focus.get(name)) |direction| return info.panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
+            if (@import("tui_keys.zig").focus.get(name)) |direction| return panel.traverse(ctx, direction == .previous, @import("app_input.zig").tabNextValue);
         };
-        try info.panel.widget().handleEvent(ctx, input);
+        try panel.widget().handleEvent(ctx, input);
         if (input == .key_press) ctx.consumeEvent();
         return;
     }
@@ -930,7 +1077,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         surface.widget = self.widget();
         return surface;
     }
-    if (self.connection_info) |*info| return self.drawInfo(ctx, info);
+    if (self.connection_info) |*info| {
+        if (info.confirm_sign_out) |*confirm| return self.drawSignOut(ctx, &confirm.panel, confirm.target);
+        return self.drawInfo(ctx, info);
+    }
     self.bind();
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.widget());
@@ -967,9 +1117,11 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     var entries: [connection_projection.max_rows]connection_projection.Row = undefined;
     const list = connection_projection.join(&entries, saved, loaded);
     self.drawn.saved = @splat(null);
-    for (list, 0..) |row, index| if (row.saved) |item| {
-        self.drawn.saved[index] = item.*;
-    };
+    self.drawn_sign_out = @splat(null);
+    for (list, 0..) |row, index| {
+        if (row.saved) |item| self.drawn.saved[index] = item.*;
+        self.drawn_sign_out[index] = signOutForRow(row);
+    }
     const live = self.liveButtons();
     self.drawn.live = live;
     const fields = if (list.len != 0 or self.fetched.facts != null or self.fetched.saved != null)
@@ -980,7 +1132,14 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const backend = self.backend;
     const offers_add = backend != null and backend.?.edit_connections != null;
     const offers_restart = backend != null and backend.?.restart_host != null;
-    const notice = if (self.requests.detail != null) glyphs.text(self.panel.props.unicode, "Reading saved connection…") else if (self.requests.connection_edit) glyphs.text(self.panel.props.unicode, "Saving to Host settings…") else self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
+    const notice = if (self.requests.detail != null)
+        glyphs.text(caps.unicode, "Reading saved connection…")
+    else if (self.requests.connection_edit)
+        glyphs.text(caps.unicode, "Saving to Host settings…")
+    else if (self.local_sign_out == .pending)
+        pendingSignOut(self.local_sign_out.pending)
+    else
+        self.connection_notice orelse if (self.fetched.saved_unreadable) @as(?[]const u8, "Saved connections are unavailable.") else null;
     const shown_notice = notice orelse if (offers_add or offers_restart) @as(?[]const u8, "") else null;
     const all = self.connection_rows.withTail(fields, .{
         .add = offers_add,
@@ -1032,6 +1191,9 @@ const Fixture = struct {
     connection_asks: usize = 0,
     checked: [4]?connection.Name = @splat(null),
     checked_count: usize = 0,
+    sign_out_calls: usize = 0,
+    sign_out_target: ?SignOutTarget = null,
+    fail_sign_out: bool = false,
     check_shown: ConnectionCheck = .idle,
     restarts: usize = 0,
     restart_shown: Restart = .{},
@@ -1076,6 +1238,12 @@ const Fixture = struct {
     fn askConnections(raw: *anyopaque) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.connection_asks += 1;
+    }
+    fn signOut(raw: *anyopaque, target: SignOutTarget) !void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.sign_out_calls += 1;
+        self.sign_out_target = target;
+        if (self.fail_sign_out) return error.Busy;
     }
     fn checkConnection(raw: *anyopaque, name: connection.Name) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1167,7 +1335,11 @@ fn tabTo(page: *Self, ctx: *vxfw.EventContext, button: Button) !void {
 }
 
 fn pageText(page: *Self, arena: std.mem.Allocator, width: u16, height: u16) ![]const u8 {
-    const surface = try page.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
+    return renderPageText(page, arena, width, height, .{});
+}
+
+fn renderPageText(page: *Self, arena: std.mem.Allocator, width: u16, height: u16, min: vxfw.Size) ![]const u8 {
+    const surface = try page.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = min, .max = .{ .width = width, .height = height }, .cell_size = .{} });
     var screen = try vaxis.Screen.init(arena, .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
     try surface.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen }, page.widget());
     var text: std.Io.Writer.Allocating = .init(arena);
@@ -2411,7 +2583,184 @@ test "Esc closes only Settings' top page and goes back exactly one level from ev
     try Walk.back(&page, &events, &left, .connections);
     try std.testing.expectEqual(null, fixture.removed);
 
+    fixture.snapshot = .{ .facts = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .chatgpt = .unserved, .openai = .unserved }), .now = 1 };
+    page.backend.?.sign_out = Fixture.signOut;
+    try Walk.back(&page, &events, &left, .rows);
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.enter);
+    _ = try page.widget().draw(frame);
+    try press(&page, &events, vaxis.Key.tab);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("Sign out?", page.edgeLabels().title);
+    try Walk.back(&page, &events, &left, .connection);
+    try std.testing.expectEqual(@as(usize, 0), fixture.sign_out_calls);
+
     try std.testing.expectEqual(std.enums.values(Page).len, left.count());
+}
+
+test "Connections Sign out requires the built-in name and route with no saved override" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    for ([_]struct { name: []const u8, route: protocol.Route, saved: bool = false, available: bool = true, late: bool = false, offers: bool = false }{
+        .{ .name = "codex", .route = .chatgpt_device, .offers = true },
+        .{ .name = "chatgpt", .route = .chatgpt_plan, .offers = true },
+        .{ .name = "codex", .route = .chatgpt_plan },
+        .{ .name = "chatgpt", .route = .chatgpt_device },
+        .{ .name = "chatgpt", .route = .key_file },
+        .{ .name = "work", .route = .chatgpt_plan },
+        .{ .name = "chatgpt", .route = .chatgpt_plan, .saved = true },
+        .{ .name = "codex", .route = .chatgpt_device, .available = false },
+        .{ .name = "codex", .route = .chatgpt_device, .late = true, .offers = true },
+        .{ .name = "codex", .route = .chatgpt_device, .late = true, .saved = true },
+    }) |case| {
+        const name = connection.Name.parse(case.name).?;
+        var snapshot: ConnectionsSnapshot = .{ .facts = .{ .len = 1 }, .now = 0 };
+        snapshot.facts.items[0] = .{ .name = name, .route = case.route, .label = provider_route.Label.parse("ChatGPT").? };
+        var fixture: Fixture = .{ .snapshot = snapshot };
+        var backend = fixture.backend();
+        backend.sign_out = Fixture.signOut;
+        backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
+        var saved: host_settings.SavedConnections = .{};
+        if (case.saved) {
+            saved.len = 1;
+            saved.entries[0] = .{ .name = name, .label = try .from("Saved sign-in"), .revision = @splat(7), .credential = .sign_in };
+        }
+        var page: Self = .{ .backend = backend };
+        if (!case.late) page.updateConnections(.{ .saved = if (case.available) saved else null });
+        page.select(.connections);
+        try press(&page, &events, vaxis.Key.enter);
+        _ = try pageText(&page, a, 46, 20);
+        try press(&page, &events, vaxis.Key.enter);
+        if (case.late) {
+            const waiting = try pageText(&page, a, 46, 20);
+            try std.testing.expect(std.mem.indexOf(u8, waiting, "Sign out") == null);
+            page.updateConnections(.{ .saved = saved });
+        }
+        const detail = try pageText(&page, a, 46, 20);
+        try std.testing.expectEqual(case.offers, std.mem.indexOf(u8, detail, "Sign out") != null);
+        try std.testing.expectEqual(case.saved and !case.late, std.mem.indexOf(u8, detail, "Remove") != null);
+        try std.testing.expect(std.mem.indexOf(u8, detail, "Check") != null);
+    }
+}
+
+fn signOutPageText(page: *Self, arena: std.mem.Allocator) ![]const u8 {
+    return renderPageText(page, arena, 46, 20, .{ .width = 46 });
+}
+
+fn clickSignOutControl(page: *Self, ctx: *vxfw.EventContext, label: []const u8) !void {
+    const text = try signOutPageText(page, ctx.alloc);
+    const at = std.mem.indexOf(u8, text, label) orelse return error.ControlNotDrawn;
+    const line_start = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |nl| nl + 1 else 0;
+    try page.widget().handleEvent(ctx, .{ .mouse = .{
+        .button = .left,
+        .type = .press,
+        .mods = .{},
+        .row = @intCast(std.mem.count(u8, text[0..at], "\n")),
+        .col = @intCast(try std.unicode.utf8CountCodepoints(text[line_start..at])),
+    } });
+}
+
+test "Connections Sign out confirms the drawn connection once and retains its result after dismissal" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    var fixture: Fixture = .{ .snapshot = .{ .facts = protocol.connectionsOfRoutes(.{ .codex = .chatgpt_device, .chatgpt = .unserved, .openai = .unserved }), .now = 0 } };
+    var backend = fixture.backend();
+    backend.sign_out = Fixture.signOut;
+    var page: Self = .{ .backend = backend };
+    page.updateConnections(.{ .saved = .{} });
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
+    _ = try signOutPageText(&page, a);
+    fixture.snapshot = .{ .facts = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .chatgpt_plan, .openai = .unserved }), .now = 1 };
+    try page.widget().handleEvent(&events, .tick);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("codex", page.edgeLabels().title);
+
+    try clickSignOutControl(&page, &events, "Sign out");
+    const question = try signOutPageText(&page, a);
+    try std.testing.expect(std.mem.indexOf(u8, question, "Local sign-in via device code.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, question, "Shared") != null and std.mem.indexOf(u8, question, "Stores.") != null);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.connection, page.shownPage());
+    try std.testing.expectEqual(@as(usize, 0), fixture.sign_out_calls);
+    _ = try signOutPageText(&page, a);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.sign_out, page.shownPage());
+    try clickSignOutControl(&page, &events, "Cancel");
+    try std.testing.expectEqual(@as(usize, 0), fixture.sign_out_calls);
+    try clickSignOutControl(&page, &events, "Sign out");
+    try clickSignOutControl(&page, &events, "Sign out");
+    try std.testing.expectEqual(SignOutTarget.device_code, fixture.sign_out_target.?);
+    try clickSignOutControl(&page, &events, "Sign out");
+    try std.testing.expectEqual(@as(usize, 1), fixture.sign_out_calls);
+
+    try std.testing.expect(escape(&page));
+    _ = try signOutPageText(&page, a);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("chatgpt", page.edgeLabels().title);
+    try clickSignOutControl(&page, &events, "Sign out");
+    try std.testing.expectEqual(@as(usize, 1), fixture.sign_out_calls);
+    page.updateConnections(.{ .signed_out = .{ .target = .browser, .result = .{ .browser = .revoked } } });
+    try clickSignOutControl(&page, &events, "Sign out");
+    try std.testing.expectEqual(@as(usize, 1), fixture.sign_out_calls);
+    try std.testing.expect(escape(&page));
+    try std.testing.expect(escape(&page));
+    try std.testing.expect(!escape(&page));
+    const before = fixture.connection_asks;
+    page.updateConnections(.{ .signed_out = .{ .target = .device_code, .result = .{ .device_code = .removed } } });
+    try std.testing.expectEqual(before + 1, fixture.connection_asks);
+    try std.testing.expectEqual(@as(usize, 0), fixture.restarts);
+    try page.show();
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
+    const reopened = try signOutPageText(&page, a);
+    try std.testing.expect(std.mem.indexOf(u8, reopened, "Codex local sign-in cleared.") != null);
+}
+
+test "Connections Sign out keeps the browser action available after warnings and failures" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    var fixture: Fixture = .{ .snapshot = .{ .facts = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .chatgpt_plan, .openai = .unserved }), .now = 0 } };
+    var backend = fixture.backend();
+    backend.sign_out = Fixture.signOut;
+    var page: Self = .{ .backend = backend };
+    page.updateConnections(.{ .saved = .{} });
+    page.select(.connections);
+    try press(&page, &events, vaxis.Key.enter);
+    _ = try signOutPageText(&page, a);
+    try press(&page, &events, vaxis.Key.enter);
+    for ([_]struct { result: anyerror!chatgpt_plan_login.Ended, message: []const u8, refresh: bool = false, fail_queue: bool = false }{
+        .{ .result = .{ .browser = .absent }, .message = "was already signed out", .refresh = true },
+        .{ .result = .{ .browser = .unconfirmed }, .message = "revocation unconfirmed", .refresh = true },
+        .{ .result = .{ .browser = .failed }, .message = "local sign-out failed" },
+        .{ .result = error.Busy, .message = "local sign-out failed" },
+        .{ .result = error.Busy, .message = "local sign-out failed", .fail_queue = true },
+    }, 1..) |case, calls| {
+        _ = try signOutPageText(&page, a);
+        try press(&page, &events, if (calls == 1) vaxis.Key.tab else vaxis.Key.enter);
+        if (calls == 1) try press(&page, &events, vaxis.Key.enter);
+        const question = try signOutPageText(&page, a);
+        try std.testing.expect(std.mem.indexOf(u8, question, "Local sign-in via browser.") != null);
+        fixture.fail_sign_out = case.fail_queue;
+        const before = fixture.connection_asks;
+        try press(&page, &events, vaxis.Key.tab);
+        try press(&page, &events, vaxis.Key.enter);
+        try std.testing.expectEqual(calls, fixture.sign_out_calls);
+        try std.testing.expectEqual(SignOutTarget.browser, fixture.sign_out_target.?);
+        if (!case.fail_queue) page.updateConnections(.{ .signed_out = .{ .target = .browser, .result = case.result } });
+        try std.testing.expectEqual(before + @intFromBool(case.refresh), fixture.connection_asks);
+        const detail = try signOutPageText(&page, a);
+        try std.testing.expect(std.mem.indexOf(u8, detail, case.message) != null);
+        try std.testing.expect(std.mem.indexOf(u8, detail, "Sign out") != null);
+    }
 }
 
 test "Connection draft Test settlement preserves the current form ticket" {

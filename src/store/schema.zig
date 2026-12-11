@@ -1612,13 +1612,13 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "turn", .step = 130 },
     .{ .name = "session", .step = 119 },
     .{ .name = "session_revision", .step = 120 },
-    .{ .name = "conversation_entry", .step = 134 },
+    .{ .name = "conversation_entry", .step = 135 },
     .{ .name = "model_call", .step = 132 },
     .{ .name = "model_output_item", .step = 120 },
     .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 133 },
-    .{ .name = "session_link", .step = 122 },
-    .{ .name = "store", .step = 122 },
+    .{ .name = "session_inbox", .step = 134 },
+    .{ .name = "store", .step = 134 },
 };
 
 fn rebuiltAfter(statement: []const u8, step: u32) bool {
@@ -1932,10 +1932,10 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
         try std.testing.expectEqual(@as(c_int, @intFromBool(each.parent_caused)), c.sqlite3_column_int(provenance, 0));
     }
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM command WHERE command_key='fixture-stop'"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_endings EXCEPT SELECT source_id,message_delivered FROM session_link WHERE message_delivered IS NOT NULL)"));
-    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT source_id,message_delivered FROM session_link WHERE message_delivered IS NOT NULL EXCEPT SELECT * FROM original_endings)"));
-    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_link WHERE suppress_message=0"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_link_message' AND sql='CREATE INDEX session_link_message ON session_link(message_delivered,source_id)'"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_endings EXCEPT SELECT source_id,message_delivered FROM session_inbox WHERE message_delivered IS NOT NULL)"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT source_id,message_delivered FROM session_inbox WHERE message_delivered IS NOT NULL EXCEPT SELECT * FROM original_endings)"));
+    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_inbox WHERE suppress_message=0"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_inbox_open' AND sql='CREATE INDEX session_inbox_open ON session_inbox(applied_at,kind,target_ref,inbox_id)'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE archive_seq IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE archived IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
@@ -1943,13 +1943,13 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try sqlite.exec(database, "INSERT INTO command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,archived,session_ref,selected_turn_id,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++
         "VALUES('archive-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,10,1,'rhvzwc',NULL,NULL,0,0,1,0),('restore-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,11,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL)");
     try sqlite.exec(database, "UPDATE session SET archive_seq=10 WHERE session_ref='rhvzwc'");
-    try sqlite.exec(database, "UPDATE session_link SET suppress_message=1 WHERE source_id=1");
+    try sqlite.exec(database, "UPDATE session_inbox SET suppress_message=1 WHERE source_id=1");
     try sqlite.exec(database, "UPDATE session SET archive_seq=NULL WHERE session_ref='rhvzwc'");
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND archive_seq IS NULL"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='archive-request'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='restore-request'"));
     try openExisting(std.testing.io, database, root, null, null);
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT suppress_message FROM session_link WHERE source_id=1"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT suppress_message FROM session_inbox WHERE source_id=1"));
 }
 
 test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes" {
@@ -2419,7 +2419,7 @@ pub const unfold_store_row_for_testing = blk: {
     var mark_columns: []const u8 = "";
     var mark_values: []const u8 = "";
     for (issued_identities) |issued| {
-        const column = if (std.mem.eql(u8, issued.column, "link_id")) "forward_id" else issued.column;
+        const column = if (std.mem.eql(u8, issued.column, "inbox_id")) "forward_id" else issued.column;
         marks = marks ++ ",\n " ++ column ++ " INTEGER NOT NULL";
         mark_columns = mark_columns ++ "," ++ column;
         mark_values = mark_values ++ "," ++ column ++ "_mark";
@@ -2488,6 +2488,11 @@ pub const unfold_session_for_testing: []const u8 = blk: {
 };
 
 pub const unfold_link_for_testing: []const u8 =
+    "ALTER TABLE store RENAME COLUMN inbox_id_mark TO link_id_mark;" ++
+    "CREATE TABLE session_link AS SELECT inbox_id AS link_id,CASE WHEN kind='stop' THEN source_ref ELSE target_ref END AS target_ref,CASE WHEN kind='stop' THEN target_ref ELSE source_ref END AS child_ref," ++
+    "CASE kind WHEN 'approval' THEN 1 WHEN 'ending' THEN 2 ELSE 3 END AS kind,source_id,position,0 AS ordinal,CASE WHEN position IS NULL THEN NULL ELSE 1 END AS delivered_at,message_delivered,suppress_message,cause_position," ++
+    "CASE WHEN kind='stop' THEN applied_at<>0 END AS settled FROM session_inbox;" ++
+    "DROP TABLE session_inbox;" ++
     "ALTER TABLE store RENAME COLUMN link_id_mark TO forward_id_mark;" ++
     "CREATE TABLE session_forward(forward_id INTEGER PRIMARY KEY NOT NULL, target_ref TEXT NOT NULL, child_ref TEXT NOT NULL, kind INTEGER NOT NULL, source_id INTEGER NOT NULL, position INTEGER, ordinal INTEGER NOT NULL, delivered_at INTEGER, message_delivered INTEGER, suppress_message INTEGER NOT NULL DEFAULT 0, UNIQUE(target_ref,kind,source_id)) STRICT;" ++
     "INSERT INTO session_forward SELECT link_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message FROM session_link WHERE kind<3;" ++
@@ -3102,9 +3107,7 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
                     const keyword = words.next() orelse continue;
                     const to = words.next() orelse continue;
                     if (!std.mem.eql(u8, keyword, "TO") or !std.mem.eql(u8, from, current)) continue;
-                    var owned = false;
-                    for (tables) |table| owned = owned or std.mem.eql(u8, table.name, to);
-                    if (owned) current = to;
+                    current = to;
                 }
             };
             if (!dropped) result = result ++ .{current};
