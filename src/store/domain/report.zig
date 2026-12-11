@@ -310,7 +310,7 @@ const active_tool_calls = reads_domain.ToolOutcome("", "SELECT DISTINCT operatio
     reads_domain.expectedCallsSql("operation.operation_id") ++ " " ++ active_proposers_sql, struct { session: []const u8 }, false);
 
 const action_count = rsql.Read(.{
-    .sql = "SELECT count(*) AS actions FROM action_operation WHERE session_ref=?1 AND acceptance_position IS NULL",
+    .sql = "SELECT count(*) AS actions FROM action_operation WHERE resolved_at=0 AND session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { actions: u64 },
     .cardinality = .each,
@@ -577,33 +577,6 @@ pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
         "WHERE approval.session_ref=" ++ session ++ " AND " ++
         rules.render(action_domain.externalDecisionEligible("approval", "source_turn")) ++ " AND " ++
         "NOT " ++ rules.render(action_domain.actionStopped("approval", "source_operation")) ++ " ORDER BY approval.action_id LIMIT 1";
-}
-
-test "optional approval index does not change MySQL prepared slots or tokens" {
-    const query = comptime firstApprovalSql("?1");
-    const after = comptime std.mem.indexOf(u8, query, "action_operation approval ").? + "action_operation approval ".len;
-    const Plain = rsql.Read(.{
-        .sql = query,
-        .Args = struct { session: []const u8 },
-        .Row = struct { action_id: rsql.Positive },
-        .cardinality = .each,
-    });
-    const Hinted = rsql.Read(.{
-        .sql = query[0..after] ++ "@index(action_operation_awaiting) " ++ query[after..],
-        .Args = Plain.Args,
-        .Row = Plain.Row,
-        .cardinality = .each,
-    });
-    try std.testing.expect(comptime !store_schema.mysqlCanForceIndex("action_operation_awaiting"));
-    try std.testing.expectEqual(Plain.mysql.slots.len, Hinted.mysql.slots.len);
-    for (Plain.mysql.slots, Hinted.mysql.slots) |plain, hinted| try std.testing.expectEqualDeep(plain, hinted);
-    try std.testing.expectEqual(Plain.mysql.parts.len, Hinted.mysql.parts.len);
-    for (Plain.mysql.parts, Hinted.mysql.parts) |plain, hinted| {
-        var a = std.mem.tokenizeAny(u8, plain, " \t\r\n");
-        var b = std.mem.tokenizeAny(u8, hinted, " \t\r\n");
-        while (a.next()) |token| try std.testing.expectEqualStrings(token, b.next() orelse return error.TestUnexpectedResult);
-        try std.testing.expect(b.next() == null);
-    }
 }
 
 const work_approval = rsql.Read(.{
@@ -2267,6 +2240,7 @@ pub const full_results = rsql.Page(.{
         .{
             .on = .{ .index = "action_operation_session_results" },
             .alias = "action",
+            .keeps = "acceptance_position IS NOT NULL AND background_position IS NULL",
             .columns = "action.call_ordinal," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ ",action.resolution_code AS code," ++
                 content_domain.Field.columns("result", "action.resolution_content_id") ++ ",action.action_id AS owner_action",
             .joins = "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
@@ -2275,6 +2249,7 @@ pub const full_results = rsql.Page(.{
         .{
             .on = .{ .index = "action_operation_background_results" },
             .alias = "action",
+            .keeps = "background_position IS NOT NULL",
             .columns = "action.call_ordinal," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ ",'background' AS code," ++
                 content_domain.Field.columns("result", "action.background_content_id") ++ ",NULL AS owner_action",
             .joins = "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++

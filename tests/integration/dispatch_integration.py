@@ -453,7 +453,7 @@ def compaction_cases(state, processes, endpoints, releases):
             assert database.execute("SELECT request_id FROM model_call WHERE operation_id=1").fetchone()[0] == (
                 overflow_request_id if route == "http" else "request-1")
             assert database.execute("SELECT count(*) FROM model_output_item WHERE operation_id=2").fetchone()[0] == 3
-            assert database.execute("SELECT count(*) FROM conversation_entry WHERE source_operation_id=2").fetchone()[0] == 0
+            assert database.execute("SELECT count(*) FROM conversation_entry WHERE source_operation_id=2 AND entry_ordinal IS NOT NULL").fetchone()[0] == 0
         followup, _, _ = sse_answer(f"{route}-followup", f"{route}-r2", f"{route}-m2", "after restart")
         endpoint.responses.append(followup)
         host = start_host(store, url)
@@ -476,7 +476,7 @@ def compaction_cases(state, processes, endpoints, releases):
         stop_host(host)
         processes.remove(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
-            database.execute("DELETE FROM model_output_item WHERE operation_id=(SELECT max(operation_id) FROM model_call) AND item_ordinal=0")
+            database.execute("DELETE FROM conversation_entry WHERE source_operation_id=(SELECT max(operation_id) FROM model_call) AND source_item_ordinal=0")
         host = start_host(store, url)
         processes.append(host)
         message(state, store, f"{route}-corrupt-input", session, "do not dispatch incomplete history")

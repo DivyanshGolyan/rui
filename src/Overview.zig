@@ -4788,7 +4788,7 @@ fn sui4NestedKeys() !void {
     }
 }
 
-test "a wheel over the Archived list reports one viewport, after the draw that applies it" {
+test "the Overview tick reports a wheel viewport once even if the list has left the frame" {
     const Window = struct {
         fn window(self: *Self, requests: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
             _ = self;
@@ -4824,9 +4824,16 @@ test "a wheel over the Archived list reports one viewport, after the draw that a
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try app_events.mouse(&ctx, frame, .{ .col = 4, .row = 4, .button = .wheel_down, .type = .press, .mods = .{} });
     try std.testing.expect(overview.state.viewport == null);
-    _ = try overview.root.widget().draw(draw);
     try overview.root.widget().handleEvent(&ctx, .tick);
-    try std.testing.expect(overview.state.viewport != null);
+    try std.testing.expect(overview.state.viewport == null);
+    _ = try overview.root.widget().draw(draw);
+    try overview.app_sessions.widget().handleEvent(&ctx, .mouse_leave);
+    _ = try overview.root.widget().draw(draw.withConstraints(.{}, .{ .width = 100, .height = 0 }));
+    try overview.root.widget().handleEvent(&ctx, .tick);
+    try std.testing.expect(overview.app_sessions.anchor == null);
+    const viewport = overview.state.viewport orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("k7m2qx", &viewport.first);
+    try std.testing.expectEqualStrings("k7m2qx", &viewport.last);
     overview.state.viewport = null;
     try overview.root.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(overview.state.viewport == null);

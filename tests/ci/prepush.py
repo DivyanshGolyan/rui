@@ -433,17 +433,23 @@ def remote_red(repository, ref, head, revision, available):
     return identity, derived
 
 
-def checks(paths, available, base, mode="default", mysql=False):
+def reach_map(paths, load=fixture_reach.load):
+    if not any(path.startswith("src/") and path.endswith(".zig") for path in paths):
+        return None
+    reach = load()
+    if reach is fixture_reach.UNKNOWN:
+        print("prepush: no fixture reach map (gh could not fetch main's); local selection runs no fixture for a "
+              "Zig source edit", file=sys.stderr)
+        return None
+    return reach
+
+
+def checks(paths, available, base, mode="default", mysql=False, reach=None):
     paths = sorted(set(paths))
     if not paths:
         return
     existing = [path for path in paths if (ROOT / path).is_file()]
     build_paths = [path for path in paths if not path.startswith("clients/ts/")]
-    reach = fixture_reach.load() if any(path.startswith("src/") and path.endswith(".zig") for path in build_paths) else None
-    if reach is fixture_reach.UNKNOWN:
-        print("prepush: no fixture reach map (gh could not fetch main's); local selection runs no fixture for a "
-              "Zig source edit", file=sys.stderr)
-        reach = None
     development = select(build_paths, "development", available, reach=reach)
     targets = [target for target in development["targets"]
                if target not in development["server_targets"] and target != "upgrade-integration"]
@@ -717,8 +723,8 @@ def main():
         print(f"prepush: this push only merges {args.base}; checking the {len(merged)} paths the merge itself resolved.",
               flush=True)
     paths = merged if merged is not None else changed_paths(base, "HEAD")[0]
-    planned = list(checks(paths, available, base, mode,
-                          mode == "full" and mysql_reachable(os.environ))) + list(red_scope(red_checks, mode))
+    planned = list(checks(paths, available, base, mode, mode == "full" and mysql_reachable(os.environ),
+                          reach_map(paths))) + list(red_scope(red_checks, mode))
     if args.plan:
         print(json.dumps({"base": base, "paths": paths, "checks": [
             {"name": name, "skipped": command.reason} if isinstance(command, Skipped) else {"name": name, "command": command}
