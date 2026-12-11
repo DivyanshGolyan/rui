@@ -830,7 +830,7 @@ const historical_settings = rsql.Read(.{
 fn settingsOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalSettings) !void {
     var read: SettingsRead = .init(view, out, &a.store.selector);
     read.queue(a);
-    try store_access.runAs(a, error.CorruptStore);
+    try store_access.runNamed(a, .{.{ historical_settings, error.OperationReadFailed }}, error.CorruptStore);
     if (read.count.rows == 0) {
         model_settlement_domain.queueAttemptKind(a, view.binding, &read.standing);
         try store_access.runNamed(a, .{.{ model_settlement_domain.attempt_standing, error.OperationReadFailed }}, error.CorruptStore);
