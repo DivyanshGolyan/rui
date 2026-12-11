@@ -2417,4 +2417,12 @@ pub const steps = [_]Step{
             "UPDATE session_state SET detail='{\"v\":2}' WHERE detail='{\"v\":1}'",
         },
     },
+    .{
+        .sqlite = &.{},
+        .mysql = &.{
+            "ALTER TABLE content ADD COLUMN head LONGBLOB",
+            "UPDATE content c JOIN content_chunk k ON k.content_id=c.content_id AND k.chunk_index=0 SET c.head=k.bytes",
+            "DELETE FROM content_chunk WHERE chunk_index=0",
+        },
+    },
 };

@@ -1184,7 +1184,7 @@ test "a host tool whose description and schema a database team deleted reads bac
             defer storage.close() catch unreachable;
             inline for (.{ "description_content_id", "input_schema_content_id" }) |column| {
                 const content_id = try store_testing.queryU64(&storage, "SELECT " ++ column ++ " FROM tool_record WHERE name='gone_tool'", .{});
-                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
             }
 
