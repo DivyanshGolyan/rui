@@ -440,20 +440,25 @@ test "canonical historical read damage settles the attempt without fencing the S
     try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "session_damaged" }, .ordinary, .{});
 }
 
-test "historical accepted output a database team deleted or edited reads without it, and only a broken compaction base reads as a damaged Session" {
+test "historical accepted output a database team deleted or edited reads without it; a deleted compaction anchor or an item from another attempt reads as a damaged Session" {
+    const Mutation = struct {
+        sql: [:0]const u8,
+        breaks: enum { nothing, anchor, attempt } = .nothing,
+    };
     for ([_]enum { no_base, base, suffix, tied_base, tied_suffix }{ .no_base, .base, .suffix, .tied_base, .tied_suffix }) |scenario| {
-        for ([_][:0]const u8{
-            "DELETE FROM model_output_item WHERE operation_id=?1",
-            "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=?1",
-            "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=?1",
-            "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=2",
-            "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=1",
-            "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=0",
-            "UPDATE model_output_item SET item_ordinal=8 WHERE operation_id=?1 AND item_ordinal=1",
-            "UPDATE model_output_item SET session_ref='f0re1g' WHERE operation_id=?1",
-            "UPDATE model_output_item SET attempt_ordinal=99 WHERE operation_id=?1",
-            "UPDATE model_output_item SET session_position=session_position+1000 WHERE operation_id=?1",
-        }) |sql| {
+        for ([_]Mutation{
+            .{ .sql = "DELETE FROM model_output_item WHERE operation_id=?1", .breaks = .anchor },
+            .{ .sql = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=?1" },
+            .{ .sql = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=?1" },
+            .{ .sql = "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=2" },
+            .{ .sql = "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=1", .breaks = .anchor },
+            .{ .sql = "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=0" },
+            .{ .sql = "UPDATE model_output_item SET item_ordinal=8 WHERE operation_id=?1 AND item_ordinal=1" },
+            .{ .sql = "UPDATE model_output_item SET session_ref='f0re1g' WHERE operation_id=?1" },
+            .{ .sql = "UPDATE model_output_item SET attempt_ordinal=99 WHERE operation_id=?1", .breaks = .attempt },
+            .{ .sql = "UPDATE model_output_item SET session_position=session_position+1000 WHERE operation_id=?1" },
+        }) |mutation| {
+            const sql = mutation.sql;
             for ([_]bool{ false, true }) |context_read| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -492,10 +497,10 @@ test "historical accepted output a database team deleted or edited reads without
                     try sqlite.expectDone(tie);
                 }
                 try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-                const mutation = try sqlite.prepare(storage.sqliteDatabase(), sql);
-                defer _ = c.sqlite3_finalize(mutation);
-                try sqlite.bindU64(mutation, 1, corrupt_id);
-                try sqlite.expectDone(mutation);
+                const statement = try sqlite.prepare(storage.sqliteDatabase(), sql);
+                defer _ = c.sqlite3_finalize(statement);
+                try sqlite.bindU64(statement, 1, corrupt_id);
+                try sqlite.expectDone(statement);
                 if (std.mem.indexOf(u8, sql, "model_output_item") != null) try store_testing.syncItemEntries(&storage);
                 try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
                 var view: TestingPage = undefined;
@@ -507,7 +512,12 @@ test "historical accepted output a database team deleted or edited reads without
                     var position: u64 = 0;
                     while (view.nextEntry(position) catch |err| break :walked err) |entry| position = entry.position;
                 };
-                if (scenario == .no_base and std.mem.startsWith(u8, sql, "DELETE")) try read else read catch |err| try std.testing.expectEqual(error.SessionDamaged, err);
+                const damaged = switch (mutation.breaks) {
+                    .nothing => false,
+                    .anchor => scenario == .base,
+                    .attempt => !context_read,
+                };
+                if (damaged) try std.testing.expectError(error.SessionDamaged, read) else try read;
                 try std.testing.expect(!storage.isFenced());
                 _ = try testSettings(&view);
             }
