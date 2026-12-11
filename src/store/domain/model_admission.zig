@@ -75,7 +75,8 @@ fn queuedInput(comptime message: []const u8) rules.Expr {
 pub const queued_input_sql = rules.render(queuedInput("m"));
 
 const waiting_after_prepared = rsql.Read(.{
-    .sql = "SELECT min(admission_id) AS next FROM admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>?2",
+    .loop_debt = true,
+    .sql = "SELECT " ++ firstQueuedAfterSql("?1", "?2") ++ " AS next",
     .Args = struct { session: []const u8, after: u64 },
     .Row = struct { next: ?rsql.Positive },
     .cardinality = .one,
