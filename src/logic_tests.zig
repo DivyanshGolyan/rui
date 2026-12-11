@@ -260,6 +260,7 @@ const cores = .{
     .{ "listing_refresh.zig", @import("listing_refresh.zig") },
     .{ "listing_slot.zig", @import("listing_slot.zig") },
     .{ "markdown_link.zig", @import("markdown_link.zig") },
+    .{ "markdown_table.zig", @import("markdown_table.zig") },
     .{ "MarkdownBlock.zig", @import("MarkdownBlock.zig") },
     .{ "MarkdownCode.zig", @import("MarkdownCode.zig") },
     .{ "MarkdownInline.zig", @import("MarkdownInline.zig") },
