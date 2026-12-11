@@ -107,6 +107,11 @@ test "a missing action row answers SessionDamaged in history without fencing, mi
                             break;
                         } orelse return error.MissingCorruptionFailure;
                         position = entry.position;
+                        if (entry.kind == .tool_results) while (view.nextToolResult() catch |err| {
+                            try std.testing.expectEqual(error.SessionDamaged, err);
+                            break;
+                        }) |_| {} else continue;
+                        break;
                     }
                     try std.testing.expect(!storage.isFenced());
                 } else {
@@ -117,6 +122,51 @@ test "a missing action row answers SessionDamaged in history without fencing, mi
                     try std.testing.expect(!storage.isFenced());
                 }
             }
+        }
+    }.run);
+}
+
+test "a fulfilled tool call whose tool-group row a database team deleted answers SessionDamaged without fencing" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "group-row-config");
+            const session_ref = session.slice();
+            try submitTestMessage(&storage, &tmp, "group-row-file", "group-row-message", session_ref, "call");
+            const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const calls = [_]TestingCall{.{
+                .item_id = "group-row-item",
+                .name = "bash",
+                .encoded_call_id = "group-row-call",
+                .decoded_call_id = "group-row-call",
+                .encoded_arguments = "{\\\"description\\\":\\\"Run no-op command\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}",
+                .decoded_arguments = "{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null}",
+            }};
+            try settleCallsForTesting(&storage, &tmp, source, "group-row-metadata", &calls);
+            var denial: protocol.PermissionDecisionCommand = .{
+                .action_id = try store_testing.queryU64(&storage, "SELECT max(action_id) FROM action_operation", .{}),
+            };
+            try denial.key.set("group-row-denial");
+            try denial.session.set(session_ref);
+            try std.testing.expect(storage.decidePermission(&denial, .{}) == .accepted);
+            const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=7", .{}));
+            try store_testing.exec(&storage, "DELETE FROM conversation_entry WHERE entry_kind=7", .{});
+
+            var view: TestingPage = undefined;
+            view.open(&storage, continuation);
+            defer view.close();
+            var position: u64 = 0;
+            while (view.nextEntry(position) catch |err| {
+                try std.testing.expectEqual(error.SessionDamaged, err);
+                try std.testing.expect(!storage.isFenced());
+                return;
+            }) |entry| position = entry.position;
+            return error.MissingCorruptionFailure;
         }
     }.run);
 }
@@ -397,7 +447,7 @@ test "the tool-group scan refuses a source with a call past its call items or on
     }.run);
 }
 
-test "the tool-group scan reads sixteen sources and sixty-four of their calls a round" {
+test "tool groups arrive as history rows, and a group reads sixteen of its results a round" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -461,8 +511,8 @@ test "the tool-group scan reads sixteen sources and sixty-four of their calls a 
                 group += 1;
             }
             try std.testing.expectEqual(sizes.len, group);
-            try std.testing.expectEqual(@as(usize, 1), pending);
-            try std.testing.expectEqual(@as(u16, 17), rounds);
+            try std.testing.expectEqual(@as(usize, 0), pending);
+            try std.testing.expectEqual(@as(u16, 15), rounds);
         }
     }.run);
 }
