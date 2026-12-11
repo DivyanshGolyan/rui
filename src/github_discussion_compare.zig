@@ -200,6 +200,48 @@ pub const State = struct {
         return .{ .allocator = allocator, .collections = try allocator.alloc(Collection, scope_limit), .record_limit = record_limit, .byte_limit = byte_limit };
     }
 
+    pub fn writeCheckpoint(self: *const State, encoder: anytype) !void {
+        try encoder.write(self.resource_id);
+        try encoder.count(self.len);
+        for (self.collections[0..self.len]) |collection| {
+            try encoder.count(collection.ids.len);
+            try encoder.write(collection.scope);
+            try encoder.write(collection.visibility);
+            try encoder.write(collection.baseline);
+            try encoder.count(collection.records.len);
+            for (collection.records) |row| try encoder.write(row);
+        }
+    }
+
+    pub fn readCheckpoint(self: *State, d: anytype) !void {
+        if (try d.read(bool)) {
+            const n = try d.count(discussion.max_node_id_bytes);
+            const id = try self.allocator.alloc(u8, n);
+            self.resource_id = id;
+            try d.readBytes(id);
+            _ = discussion.PullId.parse(id) catch return error.InvalidBaseline;
+        }
+        const n = try d.count(self.collections.len);
+        for (self.collections[0..n]) |*collection| {
+            const size = try d.count(self.byte_limit - self.byte_count);
+            const ids = try self.allocator.alloc(u8, size);
+            errdefer self.allocator.free(ids);
+            d.useIdBuffer(ids);
+            collection.scope = try d.read(Scope);
+            collection.visibility = try d.read(u64);
+            collection.baseline = try d.read(@TypeOf(collection.baseline));
+            const rows = try d.count(self.record_limit - self.record_count);
+            collection.records = try self.allocator.alloc(Record, rows);
+            errdefer self.allocator.free(collection.records);
+            for (collection.records) |*row| row.* = try d.read(Record);
+            try d.finishIdBuffer();
+            collection.ids = ids;
+            self.len += 1;
+            self.byte_count += size;
+            self.record_count += rows;
+        }
+    }
+
     pub fn deinit(self: *State) void {
         for (self.collections[0..self.len]) |collection| self.release(collection);
         self.allocator.free(self.collections);
