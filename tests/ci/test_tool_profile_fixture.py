@@ -233,11 +233,13 @@ class MatrixTest(unittest.TestCase):
 
         names = ("fresh_callers", "model_discovery", "restrictions", "discovery", "attached_child", "child_model_refusal")
         mocks = {name: Mock() for name in names}
+        mocks["refused_child_routes"] = Mock()
         inherited = Mock()
         with patch.object(cases, "profile_worlds", worlds), patch.object(cases, "inherited_choice_does_not_seed", inherited), \
                 patch.multiple(cases, **mocks):
             cases.main()
         inherited.assert_called_once_with()
+        mocks.pop("refused_child_routes").assert_called_once_with()
         for name, scenario in mocks.items():
             with self.subTest(scenario=name):
                 self.assertEqual(scenario.call_args_list, [call(sqlite, "sqlite"),

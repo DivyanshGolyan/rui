@@ -441,8 +441,88 @@ def child_model_refusal(world, engine):
     print(f"tool profiles ({engine}): child first model refusal follows returned ID to parent with recovery guidance", flush=True)
 
 
+class RouteRefusalReplies(dict):
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.calls = {}
+
+    def __bool__(self):
+        return True
+
+    def __getitem__(self, text):
+        self.calls[text] = self.calls.get(text, 0) + 1
+        if text == "refusal matrix":
+            if self.calls[text] == 1:
+                args = {"task": "refused route", "attached": True,
+                        "spec": {"model": "gpt-6-luna", "connection": "codex"}}
+                return fixture.sse_tool_calls("matrix-seed", [("start_agent", "seed", json.dumps(args))])
+            return answer("matrix-parent")
+        if text == "refused route":
+            return fixture.ResponseSpec(b'{"error":{"code":"model_not_found","message":"No such model."}}', {}, 404), self.release
+        if "Refresh model availability with list_models" in text:
+            if self.calls[text] == 1:
+                calls = []
+                for name, arguments in (
+                    ("explicit", {"spec": {"model": "gpt-6-luna", "connection": "codex"}}),
+                    ("saved", {"spec": {"model": "gpt-6-luna"}}),
+                    ("preset", {"preset": "refused"}),
+                ):
+                    calls.append(("start_agent", name, json.dumps({"task": name, "attached": False, **arguments})))
+                return fixture.sse_tool_calls("matrix-refused", calls)
+            return answer("matrix-refusals-reported")
+        if text == "recovery":
+            return answer("recovery")
+        if text == "retry parent":
+            if self.calls[text] == 1:
+                args = {"task": "recovered child", "attached": False,
+                        "spec": {"model": "gpt-6-luna", "connection": "codex"}}
+                return fixture.sse_tool_calls("matrix-retry", [("start_agent", "retry", json.dumps(args))])
+            return answer("matrix-retry-reported")
+        if text in ("explicit", "saved", "preset"):
+            return answer("unexpected-child")
+        assert text == "recovered child", text
+        return answer("recovered-child")
+
+
+def refused_child_routes():
+    replies = RouteRefusalReplies()
+    preset = 'presets.refused={"model":"gpt-6-luna","connection":"codex"}'
+    with overview_fixture.world("refused-child-routes", replies, call_ceiling=3,
+                                endpoint_factory=RefusalEndpoint, host_options=("--set", preset)) as w:
+        parent = json.loads(w.run("session", "configure", "--store", w.store, "--workspace", w.workspace,
+                                  "--connection", "codex", "--model", "gpt-6-sol",
+                                  "--tools", "start_agent,list_models", "--permission-mode", "ask"))["answer"]["session"]
+        w.run("session", "send", "--store", w.store, "--session", parent, input="refusal matrix")
+        try:
+            def outputs():
+                return {item["call_id"]: item["output"] for request in requests_for(w, parent)
+                        for item in request["input"] if item.get("type") == "function_call_output"}
+            seeded = wait_for(outputs, "initial child ID", ready=lambda values: "seed" in values)
+            children = [session for session in references(w) if w.inspect(session)["session"]["parent"] == parent]
+            child, = children
+            assert child in seeded["seed"], seeded
+            wait_for(lambda: requests_for(w, child), "initial child model request", ready=bool)
+            replies.release.set()
+            refused = wait_for(outputs, "refused route results", ready=lambda values: all(name in values for name in ("explicit", "saved", "preset")))
+            for name in ("explicit", "saved", "preset"):
+                assert "refused the model" in refused[name] and "Nothing was started" in refused[name], refused
+            assert len(requests_for(w, child)) == 1
+            assert len([session for session in references(w) if w.inspect(session)["session"]["parent"] == parent]) == 1
+            recovery = w.session("--tools", "none")
+            w.run("session", "send", "--store", w.store, "--session", recovery, input="recovery")
+            finished(w, recovery)
+            w.run("session", "send", "--store", w.store, "--session", parent, input="retry parent")
+            retried = wait_for(outputs, "recovered route result", ready=lambda values: "retry" in values)
+            assert "Started " in retried["retry"], retried
+        finally:
+            replies.release.set()
+    print("tool profiles (sqlite): refused explicit, saved and preset child routes recover after successful use", flush=True)
+
+
 def main():
     inherited_choice_does_not_seed()
+    refused_child_routes()
     with profile_worlds() as worlds:
         for engine, world in worlds:
             fresh_callers(world, engine)
