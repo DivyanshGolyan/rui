@@ -281,7 +281,7 @@ pub const HeadsRead = struct {
 
     pub fn tell(heads: ?*const HeadsRead, touched: *change_ring.Touched) void {
         const read = heads orelse return;
-        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.know(ref, session_state.waitingActions(state));
+        for (read.refs[0..read.count], read.states[0..read.count]) |*ref, state| touched.mark(ref, .{ .actions = session_state.waitingActions(state) });
     }
 };
 

@@ -26,6 +26,7 @@ pub const Positions = struct {
     encoded: session_state.detail.Bytes = undefined,
     effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
     opened_call: u64 = 0,
+    messaged: bool = false,
     context: ?struct { text: []const u8, base_position: u64 } = null,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
@@ -34,6 +35,10 @@ pub const Positions = struct {
 
     pub fn event(self: *Positions, stated: ?session_state.Event) void {
         self.claim = self.claim.after(.{ .stated = stated orelse return });
+    }
+
+    pub fn messageAdmitted(self: *Positions) void {
+        self.messaged = true;
     }
 
     pub fn derived(self: *Positions, state: session_state.State) void {
@@ -446,7 +451,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             inline for (S.session_fields) |field| {
                 a.touch(@field(args, field), moves);
-                a.store.touched.moved(&@field(args, field).ref, comptime session_facts.movesReadiness(S.sql));
+                a.store.touched.mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql) });
             }
             _ = a.queueStatement(S, args, runWrite(S), target);
         }
@@ -646,14 +651,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
             rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
             for (a.claims[0..a.claimed]) |*claim| {
-                a.store.touched.know(&claim.head.ref, claim.claim.waitingActions());
-                a.store.touched.moved(&claim.head.ref, claim.claim.write() != .keep);
+                a.store.touched.mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
             }
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
             if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();
             };
-            a.store.touched.moved(null, a.readiness_moved);
+            a.store.touched.mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (comptime mode != .single) {
                 const values = a.store.identities();

@@ -939,8 +939,9 @@ pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.
         .outcome_link_session = if (outcome) |value| value.session else null,
         .outcome_completion = if (outcome) |value| @backingInt(value.completion) else null,
     });
-    if (!background) a.write(tool_fulfillment.group_entry, .{ .session = session, .operation = binding.parent_operation_id, .position = position });
-    (try a.positions(session)).event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background, .attempted = false } });
+    const positions = try a.positions(session);
+    positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background, .attempted = false } });
+    if (!background) tool_fulfillment.placeGroup(a, positions, binding.parent_operation_id, position);
     try turn_domain.queueContinuation(a, binding.turn_id, session);
 }
 
@@ -1015,7 +1016,7 @@ const dispatch_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding) !attempt.MessageCutoff {
+pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding, generation: u64) !attempt.MessageCutoff {
     var facts: dispatch_facts.Result = undefined;
     a.read(dispatch_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &facts);
     try a.run();
@@ -1023,7 +1024,7 @@ pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding) !attemp
     if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
     if (found.stopped) return error.SupersededByControl;
     if (found.session.len != change_ring.id_bytes) return error.CorruptStore;
-    return .{ .cutoff = found.message_cutoff, .session = found.session.bytes };
+    return .{ .cutoff = found.message_cutoff, .session = found.session.bytes, .generation = generation };
 }
 
 const message_after_launch = rsql.Read(.{
@@ -1125,8 +1126,8 @@ pub const SettleAttempt = struct {
                     .parent_operation_id = binding.parent_operation_id,
                     .session = found.session,
                 });
-                if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = found.session, .operation = binding.parent_operation_id, .position = position });
                 positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background, .attempted = true } });
+                if (!found.background) tool_fulfillment.placeGroup(r, positions, binding.parent_operation_id, position);
                 try t.final_input.admit(r, &found.session, binding.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                 try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
                 try turn_domain.queueContinuation(r, binding.turn_id, found.session);
@@ -1229,8 +1230,8 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
     const positions = try r.positions(found.session);
     const position = try positions.take(1);
     r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = position, .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
-    if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = found.session, .operation = found.parent_operation_id.get(), .position = position });
     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = true } });
+    if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
     try final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
     try turn_domain.queueStopCompletion(r, completion, turn_id);
     try turn_domain.queueContinuation(r, turn_id, found.session);

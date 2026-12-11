@@ -13,6 +13,7 @@ pub const ActionDispatchPermit = DispatchPermitOf(ActionAttemptBinding);
 pub const MessageCutoff = struct {
     cutoff: u64,
     session: [@import("change_ring.zig").id_bytes]u8,
+    generation: u64,
 };
 
 pub const AttemptBinding = struct {

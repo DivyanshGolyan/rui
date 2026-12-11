@@ -1774,7 +1774,8 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding));
+        const generation = self.recordedGeneration();
+        const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
         if (ticket == null or !self.durable(ticket.?)) try self.settle();
         return watch;
     }
@@ -1785,10 +1786,10 @@ pub const Store = struct {
         return changes.newest;
     }
 
-    pub fn sessionChanged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
+    pub fn sessionMessaged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return changes.mayHaveChanged(session, since, through);
+        return changes.mayHaveMessage(session, since, through);
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
