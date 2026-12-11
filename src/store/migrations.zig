@@ -2301,7 +2301,18 @@ pub const steps = [_]Step{
         },
     },
     .{
-        .sqlite = &.{"CREATE TABLE session_model_choice(session_ref TEXT NOT NULL REFERENCES session(session_ref), model TEXT NOT NULL CHECK(length(CAST(model AS BLOB)) BETWEEN 1 AND 256), provider TEXT NOT NULL CHECK(length(CAST(provider AS BLOB)) BETWEEN 1 AND 16 AND provider GLOB '[a-z]*' AND (provider NOT GLOB '*[^a-z0-9_-]*' AND length(provider)=length(CAST(provider AS BLOB)))), PRIMARY KEY(session_ref,model)) STRICT, WITHOUT ROWID"},
-        .mysql = &.{"CREATE TABLE session_model_choice(session_ref VARCHAR(6) NOT NULL, model VARCHAR(256) NOT NULL, provider VARCHAR(16) NOT NULL, PRIMARY KEY(session_ref,model), FOREIGN KEY(session_ref) REFERENCES session(session_ref), CHECK(OCTET_LENGTH(model) BETWEEN 1 AND 256), CHECK(OCTET_LENGTH(provider) BETWEEN 1 AND 16 AND REGEXP_LIKE(provider,'^[a-z][a-z0-9_-]*$','c'))) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"},
+        .sqlite = &.{
+            "CREATE TABLE session_model_choice(session_ref TEXT NOT NULL REFERENCES session(session_ref), model TEXT NOT NULL CHECK(length(CAST(model AS BLOB)) BETWEEN 1 AND 256), provider TEXT NOT NULL CHECK(length(CAST(provider AS BLOB)) BETWEEN 1 AND 16 AND provider GLOB '[a-z]*' AND (provider NOT GLOB '*[^a-z0-9_-]*' AND length(provider)=length(CAST(provider AS BLOB)))), PRIMARY KEY(session_ref,model)) STRICT, WITHOUT ROWID",
+            "ALTER TABLE session_model_choice ADD COLUMN created_at INTEGER",
+            "ALTER TABLE session_model_choice ADD COLUMN updated_at INTEGER",
+            "CREATE INDEX session_model_choice_created_at ON session_model_choice(created_at)",
+            "CREATE INDEX session_model_choice_updated_at ON session_model_choice(updated_at)",
+        },
+        .mysql = &.{
+            "CREATE TABLE session_model_choice(session_ref VARCHAR(6) NOT NULL, model VARCHAR(256) NOT NULL, provider VARCHAR(16) NOT NULL, PRIMARY KEY(session_ref,model), FOREIGN KEY(session_ref) REFERENCES session(session_ref), CHECK(OCTET_LENGTH(model) BETWEEN 1 AND 256), CHECK(OCTET_LENGTH(provider) BETWEEN 1 AND 16 AND REGEXP_LIKE(provider,'^[a-z][a-z0-9_-]*$','c'))) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "ALTER TABLE session_model_choice ADD COLUMN created_at BIGINT AFTER provider, ADD COLUMN updated_at BIGINT AFTER created_at",
+            "CREATE INDEX session_model_choice_created_at ON session_model_choice(created_at)",
+            "CREATE INDEX session_model_choice_updated_at ON session_model_choice(updated_at)",
+        },
     },
 };
