@@ -4338,7 +4338,7 @@
     },
     {
       "name": "message-fold-hover",
-      "note": "Open a long sent message and hover the show-less label. The hover ends at the label edges.",
+      "note": "Hover the more-lines label of a long sent message. The hover ends at the label edges.",
       "open": "Hover a long sent message",
       "cast": [
         {
@@ -4355,25 +4355,16 @@
           "wait": "more lines"
         },
         {
-          "mouse": {"at": "more lines", "do": "click"}
-        },
-        {
-          "wait": "show less"
-        },
-        {
-          "gone": "Opening message\u2026"
-        },
-        {
-          "mouse": {"at": "show less", "do": "move"}
+          "mouse": {"at": "more lines", "do": "move"}
         }
       ],
       "expect": [
         "Note line 01",
-        "Note line 16",
-        "\u2504 show less"
+        "\u2504 15 more lines"
       ],
       "absent": [
-        "more lines"
+        "Note line 16",
+        "show less"
       ],
       "sizes": [
         "140x40"
