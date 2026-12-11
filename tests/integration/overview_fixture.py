@@ -24,7 +24,9 @@ class World:
             self.store = self.root / "store"
             self.workspace = self.root / "workspace"
             self.workspace.mkdir()
-            self.env = {key: value for key, value in os.environ.items() if key != "NO_COLOR"}
+            # Implicit Store lookups should use the fixture's saved Store.
+            excluded_environment = {"NO_COLOR", "RUI_STORE", "RUI_ADDRESS", "RUI_SENDER_HANDLE"}
+            self.env = {key: value for key, value in os.environ.items() if key not in excluded_environment}
             self.env.update(HOME=str(self.home), TERM="xterm-256color", COLORTERM="truecolor")
             if store_setup is not None:
                 store_setup(self)
