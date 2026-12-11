@@ -798,7 +798,6 @@ test "a catch-up reads heads only for Sessions its commit did not hand over, and
     const codex = connection.Name.parse("codex").?;
     const open: session_state.State = .{ .open_actions = 2, .unattempted = 1 };
     const Case = struct { id: change_ring.Id, actions: change_ring.Actions, given: enum { written, created, evicted, unread } };
-    // 11 Sessions span two batches; handed-over Sessions sit in both.
     const cases = [_]Case{
         .{ .id = "s00001".*, .actions = .none, .given = .written },
         .{ .id = "s00002".*, .actions = .unknown, .given = .evicted },
