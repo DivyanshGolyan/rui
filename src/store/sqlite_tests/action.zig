@@ -252,39 +252,10 @@ test "Action admission never visits an Action waiting for permission" {
     try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
 }
 
-test "a Bash binding that is unknown, unattempted or without its revision is stale, and fences nothing" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testingStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const session = try configureTestSession(&storage, "stale-bash-config");
-    const action = try attemptBashForTesting(&storage, &tmp, session.slice());
-    var input: ActionExecutionInput = undefined;
-    try storage.readActionExecutionInput(.bash, action, &input);
-    try std.testing.expectEqualStrings(session.slice(), input.session.slice());
-    try std.testing.expectEqual(@as(u64, 300_000), input.timeout_ms);
-
-    var unknown = action;
-    unknown.action_id += 1000;
-    try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.bash, unknown, &input));
-    var unattempted = action;
-    unattempted.action_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT action_id FROM action_operation WHERE session_ref=?1 AND attempt_ordinal=0", .{session.slice()});
-    try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.bash, unattempted, &input));
-    var rebound = action;
-    rebound.turn_id += 1000;
-    try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.bash, rebound, &input));
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE action_operation SET permission_revision=999 WHERE session_ref=?1 AND attempt_ordinal=1", .{session.slice()});
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-    try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.bash, action, &input));
-    try std.testing.expect(!storage.isFenced());
-}
-
 test "local Action execution validates descriptors before runner binding" {
     inline for (.{ .bash, .read_image }) |runner| {
         inline for (.{ false, true }) |wrong_runner| {
-            for ([_]enum { intact, arguments, name }{ .intact, .arguments, .name }) |damage| {
+            for ([_]enum { intact, arguments, name, call_id }{ .intact, .arguments, .name, .call_id }) |damage| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -313,15 +284,42 @@ test "local Action execution validates descriptors before runner binding" {
                     .encoded_arguments = encoded[1 .. encoded.len - 1],
                     .decoded_arguments = arguments,
                 }});
+                if (runner == .bash) {
+                    switch (damage) {
+                        .intact => {},
+                        .arguments => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET arguments_content_id=name_content_id"),
+                        .name => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET name_content_id=call_id_content_id"),
+                        .call_id => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET call_id_content_id=arguments_content_id"),
+                    }
+                    var input: ActionExecutionInput = undefined;
+                    const admitted = storage.admitNextBash(.fromFree(1, false), 300_000, .{}, &input);
+                    switch (damage) {
+                        .arguments, .call_id => {
+                            try std.testing.expectError(error.CorruptStore, admitted);
+                            try std.testing.expect(storage.isFenced());
+                        },
+                        .name => {
+                            try std.testing.expect((try admitted) == null);
+                            try std.testing.expect(!storage.isFenced());
+                        },
+                        .intact => {
+                            const binding = (try admitted).?.permit.binding;
+                            if (wrong_runner) try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.read_image, binding, &input));
+                            try std.testing.expect(!storage.isFenced());
+                        },
+                    }
+                    continue;
+                }
                 const selected = (try storage.nextAction(runner, .fromFree(1, false))).?;
                 const binding = (try storage.admitActionAttempt(selected, 300_000, .{})).?.permit.binding;
                 switch (damage) {
                     .intact => {},
                     .arguments => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET arguments_content_id=name_content_id"),
                     .name => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET name_content_id=call_id_content_id"),
+                    .call_id => try sqlite.exec(storage.sqliteDatabase(), "UPDATE model_output_item SET call_id_content_id=arguments_content_id"),
                 }
                 var input: ActionExecutionInput = undefined;
-                const requested: @TypeOf(selected.runner) = comptime if (wrong_runner) (if (runner == .bash) .read_image else .bash) else runner;
+                const requested: @TypeOf(selected.runner) = comptime if (wrong_runner) .timer else runner;
                 const result = storage.readActionExecutionInput(requested, binding, &input);
                 if (damage != .intact) {
                     try std.testing.expectError(error.CorruptStore, result);

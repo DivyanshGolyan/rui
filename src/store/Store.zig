@@ -1651,17 +1651,38 @@ pub const Store = struct {
         timeout_ms: u64,
         faults: Faults,
     ) !?ActionAttemptAdmission {
-        return self.queue().write(admitNextActionAttemptHeld, .{ self, capacity, timeout_ms, faults });
+        var input: ActionExecutionInput = undefined;
+        return self.admitNextBash(capacity, timeout_ms, faults, &input);
     }
 
-    fn admitNextActionAttemptHeld(
-        self: *Store,
-        capacity: action_domain.Capacity,
-        timeout_ms: u64,
-        faults: Faults,
-    ) !?ActionAttemptAdmission {
+    pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+        return self.queue().write(admitNextBashHeld, .{ self, capacity, timeout_ms, faults, out });
+    }
+
+    fn admitNextBashHeld(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
         if (timeout_ms == 0 or timeout_ms > std.math.maxInt(i64)) return error.InvalidActionTimeout;
-        return transition.apply(self, action_domain.AdmitNextAttempt, .{ .io = self.io, .timeout_ms = timeout_ms, .capacity = capacity }, faults);
+        const entry = try enter(self, .none);
+        defer entry.release();
+        return entry.finishTransaction(Ordinary.none, faults, admitBashPicked(&entry, capacity, timeout_ms, faults, out));
+    }
+
+    fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+        const store = entry.store;
+        const ready = &store.identities().ready;
+        var refreshed = false;
+        while (true) {
+            const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
+            const picks: ?action_domain.Picks = if (ready.trusted()) .{ .call = if (answers.call) |pick| pick.key else null, .declined = null } else null;
+            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out } };
+            const outcome = transition.run(entry, action_domain.AdmitNextBash, &admission, faults);
+            if (!admission.missed) return outcome;
+            if (refreshed) {
+                ready.distrust();
+                continue;
+            }
+            try refreshStale(entry, answers.call.?.session);
+            refreshed = true;
+        }
     }
 
     pub fn admitActionAttempt(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
@@ -1673,10 +1694,9 @@ pub const Store = struct {
     }
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         return switch (runner) {
-            .bash => self.queue().run(readBashExecutionInputHeld, .{ self, binding, out }),
             .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, .{ self, runner, binding, out }),
             .mcp => self.queue().run(readMcpExecutionInputHeld, .{ self, binding, out }),
-            .core, .provider, .app, .imported => @compileError("only Action runners have execution input"),
+            .bash, .core, .provider, .app, .imported => @compileError("Bash reads its execution input with its admission (admitNextBash); only other Action runners read it here"),
         };
     }
 
@@ -1697,14 +1717,6 @@ pub const Store = struct {
             inline .read_image, .github_pr_watch, .timer => |local_runner| action_domain.readLocalExecutionInput(&access, local_runner, binding, out),
             else => unreachable,
         });
-    }
-
-    fn readBashExecutionInputHeld(self: *Store, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-        const entry = try enter(self, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.action_attempt, action_domain.readBashExecutionInput(&access, binding, out));
     }
 
     pub fn revokeActionSender(self: *Store, binding: ActionAttemptBinding) !void {
