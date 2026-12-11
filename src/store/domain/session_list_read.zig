@@ -284,7 +284,7 @@ test "retry crossings publish a commit only when a Session crossed its deadline"
     one.touched.add(.{ .session = "000001".*, .workspace = 7 });
     const touched = one.touchedSessions().?;
     try std.testing.expectEqual(@as(u8, 1), touched.count);
-    try std.testing.expectEqualStrings("000001", &touched.entries[0].session);
+    try std.testing.expectEqualStrings("000001", &touched.listed()[0].session);
     var many: RetryCrossings = .{};
     _ = many.touched.needsEntry("not-a-session-id");
     try std.testing.expect(many.touchedSessions().?.everything);

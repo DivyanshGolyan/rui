@@ -27,6 +27,10 @@ pub const Touched = struct {
         self.count += 1;
     }
 
+    pub fn listed(self: *const Touched) []const Entry {
+        return self.entries[0..self.count];
+    }
+
     pub fn contains(self: *const Touched, id: []const u8) bool {
         for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return true;
         return false;
@@ -36,22 +40,15 @@ pub const Touched = struct {
         self.* = .{ .everything = true };
     }
 
-    pub fn know(self: *Touched, id: *const Id, open_actions: ?bool) void {
-        const known = open_actions orelse return;
-        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) {
-            entry.actions = if (known) .some else .none;
-        };
-    }
+    pub const Marks = struct { actions: ?bool = null, moved: bool = false, messaged: bool = false };
 
-    pub fn moved(self: *Touched, id: ?*const Id, moves: bool) void {
-        for (self.entries[0..self.count]) |*entry| {
-            const named = if (id) |session| std.mem.eql(u8, &entry.session, session) else true;
-            entry.moved = entry.moved or (moves and named);
+    pub fn mark(self: *Touched, id: ?*const Id, marks: Marks) void {
+        for (self.entries[0..self.count], 0..) |*entry, index| {
+            if (id) |session| if (!std.mem.eql(u8, &entry.session, session)) continue;
+            if (marks.actions) |known| entry.actions = if (known) .some else .none;
+            entry.moved = entry.moved or marks.moved;
+            if (marks.messaged) self.messaged.set(index);
         }
-    }
-
-    pub fn messageAdmitted(self: *Touched, id: *const Id, admitted: bool) void {
-        for (self.entries[0..self.count], 0..) |*entry, index| if (admitted and std.mem.eql(u8, &entry.session, id)) self.messaged.set(index);
     }
 
     pub fn actionsOf(self: *const Touched, id: *const Id) Actions {
@@ -89,11 +86,12 @@ pub const Ring = struct {
         sessions: *const [capacity]Id,
         actions: ?*const [capacity]Actions,
         moved: ?*const [capacity]bool,
+        messaged: ?*const [capacity]bool,
         after: u64,
         left: usize,
         index: usize,
 
-        pub const Visit = struct { session: Id, generation: u64, actions: Actions, moved: bool };
+        pub const Visit = struct { session: Id, generation: u64, actions: Actions, moved: bool, messaged: bool };
 
         pub fn next(self: *Newer) ?Visit {
             if (self.left == 0) return null;
@@ -106,17 +104,18 @@ pub const Ring = struct {
             }
             const actions = if (self.actions) |marks| marks[self.index] else .unknown;
             const moved = if (self.moved) |marks| marks[self.index] else true;
-            return .{ .session = self.sessions[self.index], .generation = generation, .actions = actions, .moved = moved };
+            const messaged = if (self.messaged) |marks| marks[self.index] else true;
+            return .{ .session = self.sessions[self.index], .generation = generation, .actions = actions, .moved = moved, .messaged = messaged };
         }
     };
 
     pub fn walk(self: *const Ring, after: u64) Walk {
-        return walkOf(self, &self.actions, &self.moved, after);
+        return walkOf(self, &self.actions, &self.moved, &self.messaged, after);
     }
 
-    fn walkOf(fields: anytype, actions: ?*const [capacity]Actions, moved: ?*const [capacity]bool, after: u64) Walk {
+    fn walkOf(fields: anytype, actions: ?*const [capacity]Actions, moved: ?*const [capacity]bool, messaged: ?*const [capacity]bool, after: u64) Walk {
         if (after < fields.forgotten_through) return .forgotten;
-        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .actions = actions, .moved = moved, .after = after, .left = fields.len, .index = fields.next } };
+        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .actions = actions, .moved = moved, .messaged = messaged, .after = after, .left = fields.len, .index = fields.next } };
     }
 
     pub const View = struct {
@@ -137,7 +136,7 @@ pub const Ring = struct {
         }
 
         pub fn walk(self: *const View, after: u64) Walk {
-            return walkOf(self, null, null, after);
+            return walkOf(self, null, null, null, after);
         }
     };
 
@@ -168,15 +167,13 @@ pub const Ring = struct {
     }
 
     fn mayHave(self: *const Ring, session: *const Id, since: u64, through: u64, messages_only: bool) bool {
-        if (since < self.forgotten_through) return true;
-        var left = self.len;
-        var index = self.next;
-        while (left != 0) : (left -= 1) {
-            index = (index + capacity - 1) % capacity;
-            const generation = self.generations[index];
-            if (generation <= since) return false;
-            if (messages_only and !self.messaged[index]) continue;
-            if (generation <= through and std.mem.eql(u8, &self.sessions[index], session)) return true;
+        var entries = switch (self.walk(since)) {
+            .forgotten => return true,
+            .entries => |entries| entries,
+        };
+        while (entries.next()) |visit| {
+            if (messages_only and !visit.messaged) continue;
+            if (visit.generation <= through and std.mem.eql(u8, &visit.session, session)) return true;
         }
         return false;
     }
@@ -269,7 +266,7 @@ fn recordAll(ring: *Ring, generation: u64, workspace: u64, ids: []const []const 
 
 fn recordMessages(ring: *Ring, generation: u64, workspace: u64, ids: []const []const u8) void {
     var touched = touchedOf(workspace, ids);
-    for (ids) |id| touched.messageAdmitted(id[0..id_bytes], true);
+    for (ids) |id| touched.mark(id[0..id_bytes], .{ .messaged = true });
     ring.record(generation, &touched);
 }
 
@@ -335,28 +332,28 @@ test "a touched Session's open Actions are known only once a head states them, a
     var touched = touchedOf(1, &.{ "000001", "000002" });
     const first = "000001".*;
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
-    touched.know(&first, null);
+    touched.mark(&first, .{ .actions = null });
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&first));
-    touched.know(&first, true);
+    touched.mark(&first, .{ .actions = true });
     try std.testing.expectEqual(Actions.some, touched.actionsOf(&first));
-    touched.know(&first, null);
+    touched.mark(&first, .{ .actions = null });
     try std.testing.expectEqual(Actions.some, touched.actionsOf(&first));
-    touched.know(&first, false);
+    touched.mark(&first, .{ .actions = false });
     try std.testing.expectEqual(Actions.none, touched.actionsOf(&first));
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000002".*));
-    touched.know(&"000003".*, false);
+    touched.mark(&"000003".*, .{ .actions = false });
     try std.testing.expectEqual(Actions.unknown, touched.actionsOf(&"000003".*));
 }
 
 test "a ring walk carries each entry's open-Action and moved marks, newest first, and a client view carries none" {
     var ring: Ring = .{};
     var first = touchedOf(1, &.{"000001"});
-    first.know(&"000001".*, true);
-    first.moved(&"000001".*, true);
+    first.mark(&"000001".*, .{ .actions = true });
+    first.mark(&"000001".*, .{ .moved = true });
     ring.record(1, &first);
     var second = touchedOf(1, &.{"000001"});
-    second.know(&"000001".*, false);
-    second.moved(&"000002".*, true);
+    second.mark(&"000001".*, .{ .actions = false });
+    second.mark(&"000002".*, .{ .moved = true });
     ring.record(2, &second);
     var entries = ring.walk(0).entries;
     const newest = entries.next().?;
@@ -376,12 +373,12 @@ test "a ring walk carries each entry's open-Action and moved marks, newest first
 
 test "a move names one touched Session, or every one when it names none" {
     var touched = touchedOf(1, &.{ "000001", "000002", "000003" });
-    touched.moved(&"000001".*, true);
-    touched.moved(&"000002".*, false);
+    touched.mark(&"000001".*, .{ .moved = true });
+    touched.mark(&"000002".*, .{ .moved = false });
     try std.testing.expectEqual([_]bool{ true, false, false }, [_]bool{ touched.entries[0].moved, touched.entries[1].moved, touched.entries[2].moved });
-    touched.moved(null, false);
+    touched.mark(null, .{ .moved = false });
     try std.testing.expect(!touched.entries[2].moved);
-    touched.moved(null, true);
+    touched.mark(null, .{ .moved = true });
     for (touched.entries[0..touched.count]) |entry| try std.testing.expect(entry.moved);
 }
 
