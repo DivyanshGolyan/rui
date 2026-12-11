@@ -703,7 +703,7 @@ const picked_context = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM admission m @index(admission_session_pending) " ++
+const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM admission m @index(admission_session_order) " ++
     "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>coalesce(" ++ rules.render(@import("command.zig").newestStopCutoff(rules.of("?1", .{}))) ++ ",0) ORDER BY m.admission_id LIMIT 1) ";
 const report_cutoff = "(SELECT cutoff FROM batch)";
 
@@ -725,7 +725,7 @@ pub const context_compound_bytes_sql = context_compound_bytes.sql;
 
 const pressure_pending_bound = rsql.Read(.{
     .loop_debt = true,
-    .sql = report_batch ++ "SELECT coalesce(max(m.admission_id),0) AS cutoff FROM admission m @index(admission_session_pending) WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id<=" ++ report_cutoff,
+    .sql = report_batch ++ "SELECT coalesce(max(m.admission_id),0) AS cutoff FROM admission m @index(admission_session_order) WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id<=" ++ report_cutoff,
     .Args = struct { session: []const u8 },
     .Row = struct { cutoff: u64 },
     .cardinality = .one,
@@ -754,7 +754,7 @@ const PressurePart = struct {
 const pressure_pending = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT m.admission_id AS position," ++ content_domain.Field.columns("c", "m.content_id") ++ ",(" ++ runnable_eligibility_sql ++ ") AS eligible " ++
-        "FROM admission m @index(admission_session_pending) " ++ content_domain.Field.join("c", "m.content_id") ++
+        "FROM admission m @index(admission_session_order) " ++ content_domain.Field.join("c", "m.content_id") ++
         "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>?2 AND m.admission_id<=?3 AND m.source_kind IS NOT NULL ORDER BY m.admission_id LIMIT 16",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = PressurePart,

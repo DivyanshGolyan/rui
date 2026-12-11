@@ -58,7 +58,6 @@ scattered-transition store/access.AccessOn.phase
 scattered-transition store/domain/command.SubmitMessage.pending
 scattered-transition store/domain/content_parts.Cursor.pending
 scattered-transition store/domain/content_parts.Saving.stage
-scattered-transition store/domain/historical.RequestPage.read_ahead
 scattered-transition store/domain/model_admission.AdmissionPreparation.phase
 scattered-transition store/domain/model_admission.PartsPressure.Read.stream
 scattered-transition store/domain/public_parts.Reader.phase

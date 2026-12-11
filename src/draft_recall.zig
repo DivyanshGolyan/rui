@@ -5,7 +5,7 @@ const capacity = @import("pending_command.zig").command_capacity;
 
 pub const Recalled = struct { position: u64, end: u64 };
 
-pub const Found = struct { at: Recalled, length: usize, slash: bool };
+pub const Found = struct { at: Recalled, length: usize };
 
 pub const Page = struct { end: ?u64, position: u64, direction: @FieldType(protocol.ActivityPage, "direction") };
 
@@ -23,12 +23,11 @@ pub fn candidate(content: content_value.Available) ?content_value.Reference {
     return if (text.length <= capacity) text else null;
 }
 
-pub const Staged = struct { length: u64, first: ?u8, refused: bool };
+pub const Staged = struct { length: u64, refused: bool };
 
 pub fn shows(at: Recalled, staged: Staged) ?Found {
-    const slash = staged.first == '/';
-    if (staged.refused or staged.length + @intFromBool(slash) > capacity) return null;
-    return .{ .at = at, .length = @intCast(staged.length), .slash = slash };
+    if (staged.refused or staged.length > capacity) return null;
+    return .{ .at = at, .length = @intCast(staged.length) };
 }
 
 pub const Recall = struct {
@@ -199,19 +198,15 @@ test "only a text admission that fits the draft is a recall candidate" {
     }
 }
 
-test "a staged recall shows when its text checks clean and fits the draft with a leading slash escaped" {
+test "a staged recall shows when its text checks clean and fits the draft" {
     const at: Recalled = .{ .position = 3, .end = 9 };
     const Case = struct { staged: Staged, want: ?Found };
     const cases = [_]Case{
-        .{ .staged = .{ .length = 0, .first = null, .refused = false }, .want = .{ .at = at, .length = 0, .slash = false } },
-        .{ .staged = .{ .length = 5, .first = 'h', .refused = false }, .want = .{ .at = at, .length = 5, .slash = false } },
-        .{ .staged = .{ .length = 5, .first = '/', .refused = false }, .want = .{ .at = at, .length = 5, .slash = true } },
-        .{ .staged = .{ .length = 5, .first = 'h', .refused = true }, .want = null },
-        .{ .staged = .{ .length = 5, .first = '/', .refused = true }, .want = null },
-        .{ .staged = .{ .length = capacity, .first = 'h', .refused = false }, .want = .{ .at = at, .length = capacity, .slash = false } },
-        .{ .staged = .{ .length = capacity - 1, .first = '/', .refused = false }, .want = .{ .at = at, .length = capacity - 1, .slash = true } },
-        .{ .staged = .{ .length = capacity, .first = '/', .refused = false }, .want = null },
-        .{ .staged = .{ .length = capacity + 1, .first = 'h', .refused = false }, .want = null },
+        .{ .staged = .{ .length = 0, .refused = false }, .want = .{ .at = at, .length = 0 } },
+        .{ .staged = .{ .length = 5, .refused = false }, .want = .{ .at = at, .length = 5 } },
+        .{ .staged = .{ .length = 5, .refused = true }, .want = null },
+        .{ .staged = .{ .length = capacity, .refused = false }, .want = .{ .at = at, .length = capacity } },
+        .{ .staged = .{ .length = capacity + 1, .refused = false }, .want = null },
     };
     for (cases, 0..) |case, row| {
         errdefer std.debug.print("row {d}\n", .{row});

@@ -119,7 +119,7 @@ const selected_active = rsql.Read(.{
 const SelectedRow = struct { command_key: ?Bounded(idempotency_key.max_bytes) };
 
 const selected_queued = rsql.Read(.{
-    .sql = "SELECT CASE WHEN retry_turn_id IS NULL THEN command_key END AS command_key FROM admission @index(admission_session_pending) " ++
+    .sql = "SELECT CASE WHEN retry_turn_id IS NULL THEN command_key END AS command_key FROM admission @index(admission_session_order) " ++
         "WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>?2 ORDER BY admission_id LIMIT 1",
     .Args = struct { session: []const u8, cutoff: u64 },
     .Row = SelectedRow,

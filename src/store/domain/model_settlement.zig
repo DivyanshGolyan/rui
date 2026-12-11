@@ -25,6 +25,7 @@ const settlement_rule = @import("../../settlement_rule.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const rsql = @import("../rsql.zig");
+const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_schema = @import("../schema.zig");
 const rules = @import("../rules/rule.zig");
 const action_domain = @import("action.zig");
@@ -514,7 +515,7 @@ pub const SettleFailure = struct {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
                         try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                        if (close.fillsContext()) try turn_domain.queueOwedStops(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
+                        if (close.fillsContext()) try turn_domain.queueOwedLevel(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
                     },
                 }
             },
@@ -1430,6 +1431,9 @@ pub const SettleSuccess = struct {
             .attempt_ordinal = binding.attempt_ordinal,
             .session = row.session,
         });
+        const rejected_from = s.first_item_position + output.item_count;
+        const newest = s.positions.head.next_position.get() + s.positions.taken - 1;
+        if (newest >= rejected_from) r.write(tool_fulfillment.group_entry, .{ .session = row.session, .operation = binding.operation_id, .position = newest });
         if (turn_policy.completesTurn(output_fact, t.pending.pending)) {
             if (!row.turn_open) return error.StaleAttemptBinding;
             const answer = s.answer_id orelse return error.CorruptOutputMetadata;

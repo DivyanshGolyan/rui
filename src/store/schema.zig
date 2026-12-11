@@ -1456,12 +1456,9 @@ test "each engine's DDL holds only its own tables and columns" {
 
 test "a leading index's MySQL table computes its first column" {
     const mysql_ddl = comptime ddl(.mysql);
-    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, " command_stop_unpositioned_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN session_ref IS NOT NULL AND stop_position IS NULL THEN session_ref END) STORED,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX command_stop_unpositioned ON command(command_stop_unpositioned_lead);") != null);
     try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, " model_call_compaction_bases_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN purpose=1 AND resolution_code='compacted' THEN session_ref END) STORED,") != null);
     try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX model_call_compaction_bases ON model_call(model_call_compaction_bases_lead,admission_position);") != null);
     try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX model_call_compaction_bases ON model_call(session_ref,admission_position) WHERE purpose=1 AND resolution_code='compacted';") != null);
-    try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX command_stop_unpositioned ON command(session_ref) WHERE session_ref IS NOT NULL AND stop_position IS NULL;") != null);
 }
 
 const mysql_plain_slot: Table = .{
@@ -1612,7 +1609,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "turn", .step = 130 },
     .{ .name = "session", .step = 119 },
     .{ .name = "session_revision", .step = 120 },
-    .{ .name = "conversation_entry", .step = 131 },
+    .{ .name = "conversation_entry", .step = 136 },
     .{ .name = "model_call", .step = 132 },
     .{ .name = "model_output_item", .step = 120 },
     .{ .name = "model_output_part", .step = 120 },
@@ -2329,8 +2326,11 @@ test "a step from format 106 on creates each catalog table exactly as a fresh St
     const steps = migrations[106 - migration_baseline ..];
     for (steps, 0..) |step, index| {
         for (step.mysql) |statement| for (plain_mysql) |object| {
-            if (object.kind == .table and createsTable(statement, object.name) and !recreatedAfter(steps[index + 1 ..], .mysql, object.name))
-                try std.testing.expectEqualStrings(object.sql, statement);
+            if (object.kind == .table and createsTable(statement, object.name) and !recreatedAfter(steps[index + 1 ..], .mysql, object.name)) {
+                const kept = try withoutDroppedColumns(std.testing.allocator, statement, object.name, steps[index + 1 ..]);
+                defer std.testing.allocator.free(kept);
+                try std.testing.expectEqualStrings(object.sql, kept);
+            }
         };
         for (step.sqlite) |statement| for (plain_sqlite, strict_sqlite) |plain, strict| {
             if (plain.kind == .table and createsTable(statement, plain.name) and !recreatedAfter(steps[index + 1 ..], .sqlite, plain.name))
@@ -2343,6 +2343,41 @@ fn createsTable(statement: []const u8, name: []const u8) bool {
     const prefix = "CREATE TABLE ";
     return std.mem.startsWith(u8, statement, prefix) and std.mem.startsWith(u8, statement[prefix.len..], name) and
         statement.len > prefix.len + name.len and statement[prefix.len + name.len] == '(';
+}
+
+fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, table: []const u8, later: []const Migration) ![]u8 {
+    var kept: std.ArrayList(u8) = .empty;
+    errdefer kept.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, statement, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (!droppedAfter(later, table, line)) {
+            if (!first) try kept.append(allocator, '\n');
+            try kept.appendSlice(allocator, line);
+            first = false;
+        }
+    }
+    return kept.toOwnedSlice(allocator);
+}
+
+fn droppedAfter(later: []const Migration, table: []const u8, line: []const u8) bool {
+    if (line.len == 0 or line[0] != ' ') return false;
+    const body = std.mem.trimStart(u8, line, " ");
+    const key = std.mem.startsWith(u8, body, "KEY(");
+    const column = if (key) std.mem.sliceTo(body["KEY(".len..], ')') else std.mem.sliceTo(body, ' ');
+    const clause_prefix = if (key) "DROP INDEX " else "DROP COLUMN ";
+    if (column.len == 0) return false;
+    for (later) |step| for (step.mysql) |statement| {
+        const prefix = "ALTER TABLE ";
+        if (!std.mem.startsWith(u8, statement, prefix) or !std.mem.startsWith(u8, statement[prefix.len..], table) or
+            statement.len <= prefix.len + table.len or statement[prefix.len + table.len] != ' ') continue;
+        var clauses = std.mem.splitSequence(u8, statement[prefix.len + table.len ..], ",");
+        while (clauses.next()) |clause| {
+            const trimmed = std.mem.trim(u8, clause, " ");
+            if (std.mem.startsWith(u8, trimmed, clause_prefix) and std.mem.eql(u8, trimmed[clause_prefix.len..], column)) return true;
+        }
+    };
+    return false;
 }
 
 fn recreatedAfter(later: []const Migration, engine: enum { sqlite, mysql }, name: []const u8) bool {

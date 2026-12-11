@@ -242,7 +242,7 @@ The timer holds one Active Capacity credit while it runs. If all credits are occ
 
 ### Loading tools on demand
 
-The built-in catalog, in name order, is `bash`, `find_tools`, `message_agent`, `read_image`, `read_transcript`, `search_sessions`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github_pr`, `web_search`.
+The built-in catalog, in name order, is `bash`, `find_tools`, `list_models`, `message_agent`, `read_image`, `read_transcript`, `search_sessions`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github_pr`, `web_search`.
 Fresh CLI and TUI Sessions allow and load every built-in tool, except `read_image` when the model does not support images or the Host cannot read them.
 
 Set `--tools` to the tools a Session may use, and `--loaded-tools` to offer its model a smaller
@@ -263,6 +263,28 @@ Words are split on ASCII spaces; supply one to eight, at most 64 bytes each.
 The result lists loaded names and description previews.
 They become callable on the next request.
 Searches that find nothing report how many tools remain unloaded.
+
+### Discovering models and presets
+
+`list_models({})` lists models for the calling connection and names the Host's configured connections and presets.
+Pass `connection` to inspect a named connection, or `model` to check a model ID across active connections.
+To request new listings, set `refresh` to `true`. Repeat the query with `refresh` omitted to check the result.
+A model match is confirmed after a successful live listing if Rui has no recorded refusal for it.
+
+`start_agent` accepts a connection name in `spec.connection` for attached and standalone agents. An explicit name overrides the preset. If neither supplies one, the agent inherits its parent's connection.
+Before creating the Session, Rui checks that the Host serves the selected route. An explicit name that is missing from the Host and a configured connection that the Host cannot currently serve produce distinct launch errors.
+The first model request uses the selected connection. The provider's response determines whether it accepts the request.
+
+To add `list_models` to a saved Session, read both tool lists with `rui session inspect`.
+Append `list_models` to `.session.tools` and `.session.loaded_tools` if it is absent.
+Pass the two full comma-separated lists back to the same Session with `rui session configure`.
+For example, if both saved lists contain `find_tools` and `start_agent`, run this command.
+
+```sh
+rui session configure --store "$RUI_STORE" --session "$RUI_ADDRESS" \
+	--tools find_tools,start_agent,list_models \
+	--loaded-tools find_tools,start_agent,list_models
+```
 
 ## Skills
 

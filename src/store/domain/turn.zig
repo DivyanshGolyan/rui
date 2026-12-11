@@ -6,8 +6,6 @@ const Store = store_core.Store;
 const store_access = @import("../access.zig");
 const rsql = @import("../rsql.zig");
 const session_inbox = @import("session_inbox.zig");
-const model_admission_domain = @import("model_admission.zig");
-const continues_without_input_sql = model_admission_domain.continues_without_input_sql;
 const failure_class = @import("../../failure_class.zig");
 const failure_report = @import("../../failure_report.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
@@ -147,12 +145,9 @@ fn CloseTurn(comptime otherwise: anyerror) type {
 }
 
 const record_continuation = rsql.Write(.{
-    .loop_debt = true,
-    .sql = "UPDATE turn SET continuation_operation_id=operation_id WHERE turn_id=?1 AND session_ref=@session(?2) AND outcome_code IS NULL " ++
-        "AND @distinct(continuation_operation_id,operation_id) AND EXISTS(SELECT 1 FROM model_call current " ++
-        "WHERE current.operation_id=turn.operation_id AND current.session_ref=turn.session_ref AND " ++ continues_without_input_sql ++ ")",
+    .sql = "UPDATE turn SET continuation_operation_id=operation_id WHERE turn_id=?1 AND session_ref=@session(?2)",
     .Args = struct { turn_id: u64, session: rsql.SessionHead },
-    .expect = .{ .at_most = 1 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 pub fn queueClose(a: anytype, positions: *store_access.Positions, turn_id: u64, outcome: TurnOutcome) !void {
@@ -178,24 +173,40 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
     try positions.queueEnding(a, turn_id);
 }
 
-pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
-    return "(SELECT count(*) FROM session child @index(session_parent) WHERE child.parent_ref=" ++ parent ++ " AND NOT " ++ session_inbox.stopOwed("child.session_ref") ++ ")";
+fn uncoveredSql(comptime target: []const u8, comptime stopper: []const u8) []const u8 {
+    return target ++ "<>" ++ stopper ++ " AND NOT " ++ session_inbox.stopOwed(target) ++
+        " AND NOT EXISTS(SELECT 1 FROM session_inbox mine WHERE mine.applied_at=0 AND mine.kind='stop' AND mine.target_ref=" ++ stopper ++
+        " AND (mine.source_ref=" ++ target ++ " OR EXISTS(SELECT 1 FROM session_inbox done WHERE done.kind='stop' AND done.target_ref=" ++ target ++
+        " AND done.source_ref=mine.source_ref AND done.cause_position=mine.cause_position)))";
 }
 
-const owe_child_stops = rsql.Write(.{
+pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
+    return "(SELECT count(*) FROM session child @index(session_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ uncoveredSql("child.session_ref", parent) ++ ")";
+}
+
+const level_sql = "FROM session child WHERE (child.parent_ref=?1 OR child.parent_ref IN (SELECT owed.target_ref FROM session_inbox owed WHERE owed.kind='stop' AND owed.source_ref=?1 AND owed.cause_position=?2)) AND " ++
+    uncoveredSql("child.session_ref", "?1");
+
+pub const next_level = rsql.Read(.{
+    .sql = "SELECT count(*) AS count " ++ level_sql,
+    .Args = struct { stopper: []const u8, position: u64 },
+    .Row = struct { count: u64 },
+    .cardinality = .one,
+});
+
+const owe_level_stops = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position) " ++
-        "SELECT ?3+(SELECT count(*) FROM session earlier WHERE earlier.parent_ref=?1 AND earlier.session_ref<child.session_ref AND NOT " ++ session_inbox.stopOwed("earlier.session_ref") ++ ")," ++
-        "child.session_ref,?1,'stop',NULL,NULL,NULL,0,?2 FROM session child WHERE child.parent_ref=?1 AND NOT " ++ session_inbox.stopOwed("child.session_ref"),
-    .Args = struct { parent: []const u8, position: u64, first_id: u64 },
+        "SELECT ?3+ROW_NUMBER() OVER (ORDER BY child.session_ref)-1,child.session_ref,?1,'stop',NULL,NULL,NULL,0,?2 " ++ level_sql,
+    .Args = struct { stopper: []const u8, position: u64, first_id: u64 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-pub fn queueOwedStops(a: anytype, parent: *const [session_id.bytes]u8, position: u64, unowed: u64) !void {
+pub fn queueOwedLevel(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, unowed: u64) !void {
     if (unowed == 0) return;
     const first_id = try a.identity(.inbox_id);
     for (1..unowed) |_| _ = try a.identity(.inbox_id);
-    a.writeCount(owe_child_stops, .{ .parent = parent, .position = position, .first_id = first_id }, unowed);
+    a.writeCount(owe_level_stops, .{ .stopper = stopper, .position = position, .first_id = first_id }, unowed);
 }
 
 pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64) !void {
@@ -204,6 +215,8 @@ pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64)
 }
 
 pub fn queueContinuation(a: anytype, turn_id: u64, session: rsql.SessionHead) error{TooManyPositionClaims}!void {
-    a.write(record_continuation, .{ .turn_id = turn_id, .session = session });
-    (try a.positions(session)).event(.{ .continuation_recorded = .{ .turn = turn_id } });
+    const positions = try a.positions(session);
+    const before = positions.claim.continues(turn_id);
+    positions.event(.{ .continuation_recorded = .{ .turn = turn_id } });
+    if (before == false and positions.claim.continues(turn_id) == true) a.write(record_continuation, .{ .turn_id = turn_id, .session = session });
 }

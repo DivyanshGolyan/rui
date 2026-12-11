@@ -897,7 +897,7 @@ test "store.mysql live admission checks the index plan domain without pinning ge
     inline for (.{
         .{ "content", "digest" },
         .{ "session_revision", "instructions_content_id" },
-        .{ "command", "command_stop_unpositioned" },
+        .{ "model_call", "model_call_compaction_bases" },
     }) |key| {
         try Alter.refuses(name, &tmp, key[0], "ALTER INDEX " ++ key[1] ++ " INVISIBLE", "ALTER INDEX " ++ key[1] ++ " VISIBLE", &epoch);
         try Alter.index(name, key[0], "RENAME INDEX " ++ key[1] ++ " TO renamed_probe");
