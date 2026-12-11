@@ -15,7 +15,9 @@ output (under the Bash excerpt limit, so all of it enters history), 8 calls per 
 
 The loop is the Host thread that used the most CPU; it is the thread every call passes
 through. MySQL server cost comes from performance_schema (statement CPU, read before and
-after the run, for this run's database only). --mysql-sql names a command that reads SQL
+after the run, for this run's database only). Each MySQL statement is also matched to the target
+call's statement list: off_list_statements_per_call is the input every v3.1 PR must lower, and
+compare prints it beside its target of 0. --mysql-sql names a command that reads SQL
 on stdin and prints tab-separated rows, for example `docker exec -i db mysql -uroot -pPW -N`.
 
 Run on an otherwise idle Linux machine with 4 or more CPUs: the Host gets the lower half of
@@ -26,6 +28,7 @@ import concurrent.futures
 import contextlib
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -44,9 +47,27 @@ from urllib.parse import urlsplit, urlunsplit
 ROOT = Path(__file__).resolve().parents[2]
 
 TOLERANCE = 0.10
-TARGET = {"connection_ms_per_call": 10.0, "statements_per_call": 24.0}
+TARGET = {"connection_ms_per_call": 10.0, "statements_per_call": 24.0, "off_list_statements_per_call": 0.0}
 GATED = ("loop_ms_per_call", "server_cpu_ms_per_call", "connection_ms_per_call")
+COUNTED = ("statements_per_call", "off_list_statements_per_call")
 STATEMENT_SLACK = 0.5
+# The target call's statements (mysql-redesign/call-design/call-by-call-1211.md): verb and first table.
+# A MySQL statement is on the list only in that plain shape: no WITH, no subquery, no INSERT ... SELECT,
+# at most one JOIN. Everything else is work the redesign deletes or reshapes.
+TARGET_STATEMENTS = (
+    ("SELECT", "session_state"), ("SELECT", "session"), ("SELECT", "session_revision"),
+    ("SELECT", "conversation_entry"), ("SELECT", "content_chunk"), ("SELECT", "model_call"),
+    ("SELECT", "session_inbox"), ("SELECT", "command"),
+    ("INSERT", "model_call"), ("INSERT", "conversation_entry"), ("INSERT", "content"), ("INSERT", "content_chunk"),
+    ("INSERT", "action_operation"), ("INSERT", "command"), ("INSERT", "admission"), ("INSERT", "turn"),
+    ("INSERT", "session"), ("INSERT", "session_revision"), ("INSERT", "session_state"),
+    ("UPDATE", "session_state"), ("UPDATE", "model_call"), ("UPDATE", "action_operation"), ("UPDATE", "store"),
+    ("UPDATE", "session_inbox"), ("UPDATE", "turn"))
+STATEMENT_VERB = re.compile(r"\s*(SELECT|INSERT INTO|UPDATE|START TRANSACTION|COMMIT|WITH|DELETE|SAVEPOINT|RELEASE|ROLLBACK|SET|"
+                            r"CREATE|ALTER|DROP|TRUNCATE|SHOW|USE)\b", re.I)
+FIRST_TABLE = {"SELECT": re.compile(r"\bFROM\s+`?(\w+)`?", re.I), "INSERT": re.compile(r"INSERT INTO\s+`?(\w+)`?", re.I),
+               "UPDATE": re.compile(r"UPDATE\s+`?(\w+)`?", re.I)}
+SCHEMA_VERBS = ("CREATE", "ALTER", "DROP", "TRUNCATE", "SHOW", "USE")
 TOOL_SLEEP_S = 2
 DELTA_BYTES = 4
 FIRST_TOKEN_S = 2.4
@@ -124,6 +145,35 @@ def sse_events(response_id, with_tool, profile):
     return [b"data: " + json.dumps(p, separators=(",", ":")).encode() + b"\n\n" for p in payloads] + [b"data: [DONE]\n\n"]
 
 
+def on_target_list(statement: str) -> bool | None:
+    """True for a target-call statement shape, False for any other loop statement, None for schema setup."""
+    found = STATEMENT_VERB.match(statement)
+    if not found:
+        return False
+    verb = found.group(1).upper().split()[0]
+    if verb in SCHEMA_VERBS:
+        return None
+    if verb in ("START", "COMMIT"):
+        return True
+    if verb not in FIRST_TABLE:
+        return False
+    rest = statement[found.end():]
+    if re.search(r"\(\s*SELECT\b", rest, re.I) or (verb == "INSERT" and re.search(r"\bSELECT\b", rest, re.I)):
+        return False
+    if len(re.findall(r"\bJOIN\b", statement, re.I)) > 1:
+        return False
+    table = FIRST_TABLE[verb].search(statement)
+    return table is not None and (verb, table.group(1).lower()) in TARGET_STATEMENTS
+
+
+def off_list(digests: list, count=15) -> dict:
+    off = [d for d in digests if on_target_list(d["statement"]) is False]
+    off.sort(key=lambda d: -d["cpu_ms"])
+    return {"statements": sum(d["count"] for d in off), "cpu_ms": sum(d["cpu_ms"] for d in off),
+            "top": [{"count": d["count"], "cpu_ms": round(d["cpu_ms"], 1), "statement": d["statement"][:160]}
+                    for d in off[:count]]}
+
+
 def due_events(sent_at, now, count):
     if now < sent_at + FIRST_TOKEN_S:
         return 0
@@ -147,6 +197,9 @@ def per_call(run: dict) -> dict:
                 "server_cpu_ms_per_call": round(server["cpu_ms"] / calls, 3),
                 "server_wait_ms_per_call": round(server["wait_ms"] / calls, 3),
                 "statements_per_call": round(server["statements"] / calls, 1)}
+    if run.get("off_list") is not None:
+        row |= {"off_list_statements_per_call": round(run["off_list"]["statements"] / calls, 1),
+                "off_list_cpu_ms_per_call": round(run["off_list"]["cpu_ms"] / calls, 3)}
     return row
 
 
@@ -185,7 +238,7 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
         b, h = (statistics.median(row[key] for row in side) for side in rows)
         change = (h - b) / b if b else 0.0
         flag = ""
-        if (key in GATED and change > tolerance) or (key == "statements_per_call" and h > b + STATEMENT_SLACK):
+        if (key in GATED and change > tolerance) or (key in COUNTED and h > b + STATEMENT_SLACK):
             regressed.append(key)
             flag = "  regressed"
         target = f"  target {TARGET[key]:g}" if key in TARGET else ""
@@ -348,6 +401,13 @@ class Mysql:
             f"ORDER BY SUM_CPU_TIME DESC LIMIT {count};")
         return [dict(zip(("count", "cpu_ms", "statement"), line.split("\t"))) for line in rows.splitlines()]
 
+    def digests(self):
+        rows = self.sql(
+            "SELECT COUNT_STAR, SUM_CPU_TIME/1e9, REPLACE(REPLACE(DIGEST_TEXT, CHAR(9), ' '), CHAR(10), ' ') "
+            f"FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='{self.database}';")
+        return [{"count": int(n), "cpu_ms": float(cpu), "statement": text}
+                for n, cpu, text in (line.split("\t", 2) for line in rows.splitlines())]
+
     def drop(self):
         self.sql(f"DROP DATABASE IF EXISTS {self.database};")
 
@@ -436,6 +496,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         if mysql:
             run["server"] = server_delta(before_server, mysql.totals())
             run["top_statements"] = mysql.top()
+            run["off_list"] = off_list(mysql.digests())
         return run
 
 
