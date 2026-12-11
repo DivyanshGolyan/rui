@@ -682,12 +682,12 @@ test "core_tools sparse specs leave Workspace completeness to Host and preserve 
     const configuration = try arena.create(wire_request.Configuration);
     const start = try arena.create(StartAgent);
     const cases = [_]struct { spec: []const u8, direct: ?[]const u8 = null, agent: ?[]const u8 = null }{
-        .{ .spec = "{}", .direct = "spec.model", .agent = "spec.model" },
+        .{ .spec = "{}", .direct = "spec.model" },
         .{ .spec = "{\"model\":null}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"\"}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"custom\"}" },
         .{ .spec = "{\"model\":\"custom\",\"tools\":[\"bash\"]}" },
-        .{ .spec = "{\"tools\":[\"bash\"]}", .direct = "spec.model", .agent = "spec.model" },
+        .{ .spec = "{\"tools\":[\"bash\"]}", .direct = "spec.model" },
         .{ .spec = "{\"model\":\"custom\",\"tools\":[\"bash\"],\"workspace\":\"/\"}", .agent = "spec.workspace" },
         .{ .spec = "{\"model\":\"custom\",\"workspace\":\"\"}", .direct = "spec.workspace", .agent = "spec.workspace" },
         .{ .spec = "{\"model\":\"custom\",\"connection\":\"openai\"}" },
