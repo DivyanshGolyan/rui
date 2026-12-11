@@ -70,7 +70,7 @@ class MysqlStore:
 
 
 @contextmanager
-def mysql_world(inputs, prefix, responses_by_input=None, *, call_ceiling=None):
+def mysql_world(inputs, prefix, responses_by_input=None, *, call_ceiling=None, endpoint_factory=fixture.SuccessEndpoint):
     with short_interface_directory() as runtime:
         store = MysqlStore(inputs, runtime)
         created = False
@@ -81,7 +81,7 @@ def mysql_world(inputs, prefix, responses_by_input=None, *, call_ceiling=None):
                                  text=True, capture_output=True, check=True, timeout=20).stdout
             store.sql(f"USE {store.database};" + ddl)
             with overview_fixture.world(prefix, responses_by_input, call_ceiling=call_ceiling,
-                                        host_factory=store.start_host) as world:
+                                        host_factory=store.start_host, endpoint_factory=endpoint_factory) as world:
                 status = json.loads(world.run("host", "status", "--store", world.store))
                 identity = store.sql(f"SELECT store_id FROM {store.database}.store")
                 assert status["status"] == "ready" and status["store"] == identity, status

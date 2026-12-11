@@ -2205,6 +2205,9 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try meter.stop(.deliverAgentMessage);
     const start = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.action;
     try std.testing.expect(start.tool == .start_agent);
+    meter.start();
+    try std.testing.expect((try replies.keep(storage.modelConnectionChoice(session.slice(), "model-a"))) == null);
+    try meter.stop(.modelConnectionChoice);
     var spec = try testingAgentSpec(&.{"message_agent"}, "ask");
     meter.start();
     try std.testing.expect(try replies.keep(storage.startAgent(start.binding, session.slice(), "look around", true, &spec, null, .{})) == .started);

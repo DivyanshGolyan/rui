@@ -859,11 +859,14 @@ const settle_owed_ending = rsql.Write(.{
 
 const unavailable_answer_text = "[Rui: this agent's answer is unavailable.]";
 
-fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8) []const u8 {
-    return std.fmt.bufPrint(buffer, "[Rui: this agent's Turn ended without an answer: {s}.]{s}{s}", .{
+const model_refusal_guidance = "\nRefresh model availability with list_models. Ask before changing the selected connection.";
+
+fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8, model_unavailable: bool) []const u8 {
+    return std.fmt.bufPrint(buffer, "[Rui: this agent's Turn ended without an answer: {s}.]{s}{s}{s}", .{
         @tagName(ending),
         if (report != null) "\n" else "",
         report orelse "",
+        if (model_unavailable) model_refusal_guidance else "",
     }) catch unreachable;
 }
 
@@ -876,7 +879,7 @@ pub const DeliverChildEnding = struct {
 
     pub const Ending = struct {
         owed: owed_ending_facts.Result,
-        text_buffer: [96 + outcome_code.max_report_bytes]u8,
+        text_buffer: [96 + outcome_code.max_report_bytes + model_refusal_guidance.len]u8,
     };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
@@ -908,7 +911,7 @@ pub const DeliverChildEnding = struct {
                 t.outcome = try TurnOutcome.decode(found.outcome_code.slice(), if (found.outcome_content_id) |id| @intCast(id.get()) else null);
                 const report = try t.outcome.decodeReport(&.{ .code = found.outcome_report_code, .message = found.outcome_report_message, .code_cut = found.outcome_report_code_cut, .message_cut = found.outcome_report_message_cut });
                 var line: [outcome_code.max_report_bytes]u8 = undefined;
-                t.text = endingText(&t.input.ending.text_buffer, t.outcome.ending(found.stopped), if (report.isEmpty()) null else report.joined(&line));
+                t.text = endingText(&t.input.ending.text_buffer, t.outcome.ending(found.stopped), if (report.isEmpty()) null else report.joined(&line), std.mem.eql(u8, found.outcome_code.slice(), "provider_model_unavailable"));
                 readTarget(r, found.parent.slice(), &t.receiver);
                 t.answer = try t.outcome.answer(found.byte_length, found.digest);
                 if (t.answer == .unavailable) t.text = unavailable_answer_text;
@@ -954,6 +957,31 @@ pub const AgentStart = enum {
     stopped,
 };
 
+pub const ModelConnectionChoice = struct { model: []const u8, connection: []const u8 };
+
+pub const model_connection_choice = rsql.Read(.{
+    .sql = "SELECT provider FROM session_model_choice WHERE session_ref=?1 AND model=?2",
+    .Args = struct { session: []const u8, model: []const u8 },
+    .Row = struct { provider: connection.Name },
+    .cardinality = .optional,
+});
+const current_model_connection_matches = rsql.Read(.{
+    .sql = "SELECT provider=?3 AS matches FROM session_model_choice WHERE session_ref=?1 AND model=?2",
+    .Args = struct { session: []const u8, model: []const u8, provider: []const u8 },
+    .Row = struct { matches: bool },
+    .cardinality = .optional,
+});
+const update_model_connection_choice = rsql.Write(.{
+    .sql = "UPDATE session_model_choice SET provider=?3 WHERE session_ref=@session(?1) AND model=?2",
+    .Args = struct { session: rsql.SessionHead, model: []const u8, provider: []const u8 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+const insert_model_connection_choice = rsql.Write(.{
+    .sql = "INSERT INTO session_model_choice(session_ref,model,provider) VALUES(@session(?1),?2,?3)",
+    .Args = struct { session: rsql.SessionHead, model: []const u8, provider: []const u8 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
 pub const StartAgent = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
@@ -986,6 +1014,7 @@ pub const StartAgent = struct {
         committed: ?MessageCommitted,
         initial_skills: ?*const skills_domain.Initial,
         captured: ?*const skills_domain.MessageCapture,
+        choice: ?ModelConnectionChoice,
         result_buffer: *[tool_defs.HostToolSet.max_refusal_message_bytes]u8,
     };
     pub const Result = AgentStart;
@@ -997,6 +1026,7 @@ pub const StartAgent = struct {
     key_buffer: [idempotency_key.max_bytes]u8 = undefined,
     key: []const u8 = &.{},
     facts: action_domain.core_facts.Result = undefined,
+    previous_choice: current_model_connection_matches.Result = null,
     creation: *configuration_domain.ConfigurationReads = undefined,
     result: []const u8 = &.{},
     applied: ?*const configuration_domain.Applied = null,
@@ -1036,6 +1066,7 @@ pub const StartAgent = struct {
         t.key = std.fmt.bufPrint(&t.key_buffer, "rui.core/start_agent/{d}", .{binding.action_id}) catch unreachable;
         const names: action_domain.CoreNames = .of();
         r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
+        if (t.input.choice) |choice| r.read(current_model_connection_matches, .{ .session = t.input.caller, .model = choice.model, .provider = choice.connection }, &t.previous_choice);
         t.later = .{ .taken = undefined };
         lookupCommand(r, t.key, &t.later.taken);
         configuration.parent.state = .value;
@@ -1122,6 +1153,13 @@ pub const StartAgent = struct {
             .accepted => |value| value,
         };
         t.applied = applied;
+        if (t.input.choice) |choice| {
+            if (t.previous_choice) |previous| {
+                if (!previous.matches) r.write(update_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection });
+            } else {
+                r.write(insert_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection });
+            }
+        }
         t.result = std.fmt.bufPrint(t.input.result_buffer, "Started {s}.", .{applied.session.slice()}) catch unreachable;
         t.message = .ofBytes(t.input.task, false);
         t.outcome = .ofBytes(t.result, false);

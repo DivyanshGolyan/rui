@@ -1648,6 +1648,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     const local_preview = held_preview and at_latest;
     const queued_note: ?Say = if (message_note) |note| note: {
         if (local_preview) break :note null;
+        if (screen.view == .feed and screen.feed.drawsNote(self.submission.facts().message_key.?)) break :note null;
         break :note if (self.submission.facts().pendingNote()) note else null;
     } else null;
     self.app_document.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
@@ -9157,6 +9158,26 @@ test "SessionFrontend a watched send appears once while a snapshot empties befor
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, terminal, "waiting original"));
         if (stopped) try std.testing.expect(std.mem.indexOf(u8, terminal, "Stopped before it ran") != null);
     };
+}
+
+test "SessionFrontend an unconfirmed send's note shows once, under its row while the feed holds it" {
+    const key: [36]u8 = @splat('K');
+    for ([_]bool{ false, true }) |evicted| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const self = &fixture.held.self;
+        try fixture.page(.opening, &.{.{ .key = 1, .text = "earlier\n" }}, true, true);
+        const ticket = self.input.submitText("waiting original");
+        self.submission.core.intent = .{ .message = ticket };
+        self.submission.core.progress.state = .unconfirmed;
+        self.submission.core.key = key;
+        self.submission.core.queue.message = .{ .key = key, .before_newest = null, .watched = .{ .key = key, .admission = 7, .position = 10, .state = .queued, .end = 10 } };
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try fixture.held.shown(), "Not confirmed"));
+        try fixture.page(.scan, &.{.{ .key = 10, .text = "waiting original\n", .message_key = key }}, false, true);
+        try std.testing.expect(self.submission.facts().pendingNote());
+        if (evicted) self.screen.feed.trim(0, self.screen.feed.count);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try fixture.held.shown(), "Not confirmed"));
+    }
 }
 
 test "SessionFrontend Opening settles a represented preview after a detached terminal scan" {

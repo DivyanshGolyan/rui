@@ -2115,10 +2115,31 @@ pub const Store = struct {
     }
 
     pub fn startAgentWithInitialSkills(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentStart {
-        return self.queue().write(startAgentHeld, .{ self, binding, caller, task, attached, configuration, committed, initial_skills, captured, faults });
+        return self.startAgentWithChoice(binding, caller, task, attached, configuration, committed, initial_skills, captured, null, faults);
     }
 
-    fn startAgentHeld(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentStart {
+    pub const ModelConnectionChoice = command_domain.ModelConnectionChoice;
+
+    pub fn modelConnectionChoice(self: *Store, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
+        return self.queue().run(modelConnectionChoiceHeld, .{ self, parent, model });
+    }
+
+    fn modelConnectionChoiceHeld(self: *Store, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: Access(.read, error{}) = .open(&entry);
+        defer access.deinit();
+        var result: command_domain.model_connection_choice.Result = null;
+        access.read(command_domain.model_connection_choice, .{ .session = parent, .model = model }, &result);
+        try entry.finish(Ordinary.none, access.run());
+        return if (result) |row| row.provider else null;
+    }
+
+    pub fn startAgentWithChoice(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, choice: ?ModelConnectionChoice, faults: Faults) !AgentStart {
+        return self.queue().write(startAgentHeld, .{ self, binding, caller, task, attached, configuration, committed, initial_skills, captured, choice, faults });
+    }
+
+    fn startAgentHeld(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, choice: ?ModelConnectionChoice, faults: Faults) !AgentStart {
         var result_buffer: [tool_record.HostToolSet.max_refusal_message_bytes]u8 = undefined;
         return transition.apply(self, command_domain.StartAgent, .{
             .io = self.io,
@@ -2132,6 +2153,7 @@ pub const Store = struct {
             .committed = committed,
             .initial_skills = initial_skills,
             .captured = captured,
+            .choice = choice,
             .result_buffer = &result_buffer,
         }, faults);
     }
@@ -2663,7 +2685,7 @@ const Scratch = [scratch_bytes]u8;
 const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch));
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
-const accepted_settlement_growth = 16248;
+const accepted_settlement_growth = 17440;
 
 comptime {
     if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != @sizeOf(command_domain.Configuring))
