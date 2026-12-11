@@ -225,7 +225,7 @@ test {
     _ = @import("store/sqlite_tests/forwarding.zig");
     _ = @import("store/sqlite_tests/full.zig");
     _ = @import("store/sqlite_tests/historical.zig");
-    _ = @import("store/sqlite_tests/link_absent.zig");
+    _ = @import("store/sqlite_tests/inbox_gone.zig");
     _ = @import("store/sqlite_tests/mcp.zig");
     _ = @import("store/sqlite_tests/history_import.zig");
     _ = @import("store/sqlite_tests/message.zig");

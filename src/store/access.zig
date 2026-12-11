@@ -204,7 +204,7 @@ fn identityMarks(took: bool, issued: anytype, fence_saves_marks: bool) ?store_co
 }
 
 fn writesLinks(comptime S: type) bool {
-    return @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_link");
+    return @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_inbox");
 }
 
 pub const Path = enum { loop, edge };
@@ -911,9 +911,9 @@ fn NamedErrors(comptime named: anytype) type {
 
 test "a Positions ending queues its forward from the session ref to the Turn" {
     const Recorder = struct {
-        link_id: u64 = 0,
+        inbox_id: u64 = 0,
         child: []const u8 = "",
-        kind: u8 = 0,
+        kind: @import("domain/forward.zig").Kind = .approval,
         source_id: u64 = 0,
         from: []const u8 = "",
 
@@ -924,7 +924,7 @@ test "a Positions ending queues its forward from the session ref to the Turn" {
         }
 
         pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
-            self.link_id = args.link_id;
+            self.inbox_id = args.inbox_id;
             self.child = args.child;
             self.kind = args.kind;
             self.source_id = args.source_id;
@@ -936,10 +936,10 @@ test "a Positions ending queues its forward from the session ref to the Turn" {
     var recorder: Recorder = .{};
     try positions.queueEnding(&recorder, 42);
 
-    try std.testing.expectEqual(@as(u64, 7), recorder.link_id);
+    try std.testing.expectEqual(@as(u64, 7), recorder.inbox_id);
     try std.testing.expectEqualStrings("abc123", recorder.child);
     try std.testing.expectEqualStrings("abc123", recorder.from);
-    try std.testing.expectEqual(@as(u8, 2), recorder.kind);
+    try std.testing.expectEqual(.ending, recorder.kind);
     try std.testing.expectEqual(@as(u64, 42), recorder.source_id);
     try std.testing.expectEqual(@as([*]const u8, &positions.head.ref), recorder.from.ptr);
 }

@@ -2287,6 +2287,7 @@ noinline fn runOwedStop(run: *Run, owed: *const store_module.OwedStop) execution
 }
 
 noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execution_turn.Admission {
+    if (owed.gone) return runSessionForward(run, owed.inbox_id);
     var arena_state: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena_state.deinit();
     const captured: ?store_module.MessageCapture = if (owed.answer != null and !owed.quiet)
@@ -2306,8 +2307,8 @@ noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execu
     return .admitted;
 }
 
-noinline fn runSessionForward(run: *Run, link_id: u64) execution_turn.Admission {
-    _ = run.shared.store.deliverSessionForward(link_id, run.shared.probes.storeFaults(.action_result)) catch |err| {
+noinline fn runSessionForward(run: *Run, inbox_id: u64) execution_turn.Admission {
+    _ = run.shared.store.deliverSessionForward(inbox_id, run.shared.probes.storeFaults(.action_result)) catch |err| {
         run.shared.lifecycle.fenceDispatch("session forward", err);
         return .retry_later;
     };

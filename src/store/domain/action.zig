@@ -28,7 +28,7 @@ const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
 const forward_domain = @import("forward.zig");
-const session_link = @import("session_link.zig");
+const session_inbox = @import("session_inbox.zig");
 const agents_md = @import("agents_md.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
@@ -219,7 +219,7 @@ fn sessionStop(comptime action: []const u8, comptime operation: []const u8) rule
 }
 
 pub fn sessionStopped(comptime session: rules.Expr, comptime selected: rules.Expr) rules.Expr {
-    return rules.of("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref={session} AND {selected}) OR EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref={session} AND owed.settled=0))", .{ .session = session, .selected = selected });
+    return rules.of("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref={session} AND {selected}) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref={session}))", .{ .session = session, .selected = selected });
 }
 
 pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
@@ -247,12 +247,12 @@ pub fn stopCompleted(comptime stop: []const u8, comptime turn: []const u8, compt
 }
 
 test "stop rules render the text the stop statements were built from" {
-    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)) OR EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=action.session_ref AND owed.settled=0)) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=action.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=action.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("action", "operation")));
-    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=a.session_ref AND (source_stop.action_cutoff>=a.action_id OR source_stop.selected_turn_id=operation.turn_id)) OR EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=a.session_ref AND owed.settled=0)) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=a.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=a.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("a", "operation")));
+    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=action.session_ref)) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=action.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=action.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("action", "operation")));
+    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=a.session_ref AND (source_stop.action_cutoff>=a.action_id OR source_stop.selected_turn_id=operation.turn_id)) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=a.session_ref)) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=a.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=a.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("a", "operation")));
     try std.testing.expectEqualStrings("(stop.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (NULL IS NULL OR t.outcome_position<=NULL))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=stop.session_ref AND selected_action.action_id<=stop.action_cutoff AND (selected_action.acceptance_position IS NULL OR (NULL IS NOT NULL AND selected_action.acceptance_position>NULL)))", comptime rules.render(stopCompleted("stop", "t", rules.of("NULL", .{}))));
     try std.testing.expectEqualStrings("(s.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (?3 IS NULL OR t.outcome_position<=?3))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=s.session_ref AND selected_action.action_id<=s.action_cutoff AND (selected_action.acceptance_position IS NULL OR (?3 IS NOT NULL AND selected_action.acceptance_position>?3)))", comptime rules.render(stopCompleted("s", "t", rules.of("?3", .{}))));
     try std.testing.expectEqualStrings("SELECT source_stop.command_key FROM command source_stop WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)", comptime actionStopKeysSql("action", "operation"));
-    try std.testing.expectEqualStrings("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_link owed WHERE owed.child_ref=m.session_ref AND owed.settled=0))", comptime rules.render(sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{}))));
+    try std.testing.expectEqualStrings("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=m.session_ref))", comptime rules.render(sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{}))));
 }
 
 pub fn unresolved(comptime action: []const u8) rules.Expr {
@@ -409,12 +409,15 @@ pub const CoreActionInput = struct {
 };
 
 pub const OwedStop = struct {
+    inbox_id: u64,
     session: Bounded(session_id.bytes),
     key: Bounded(idempotency_key.max_bytes),
 };
 
 pub const OwedEnding = struct {
+    inbox_id: u64,
     turn_id: u64,
+    gone: bool,
     child: Bounded(session_id.bytes),
     parent: Bounded(session_id.bytes),
     ending: turn_ending.TurnEnding,
@@ -442,16 +445,20 @@ pub const ending_stop_sql = "EXISTS(SELECT 1 FROM command st WHERE st.selected_t
 
 const owed_ending = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT e.source_id AS turn_id,t.session_ref,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.byte_length,c.digest," ++ ending_stop_sql ++ " " ++
-        "FROM session_link e @index(session_link_message) JOIN turn t ON t.turn_id=e.source_id JOIN session child ON child.session_ref=t.session_ref " ++
+    .sql = "SELECT e.inbox_id,e.source_id AS turn_id,e.source_ref AS child,e.target_ref AS parent," ++ session_inbox.present("e.target_ref") ++ " AS parent_present,child.session_ref IS NOT NULL AS child_present," ++
+        "t.outcome_code,t.outcome_content_id,c.byte_length,c.digest," ++ ending_stop_sql ++ " " ++
+        "FROM session_inbox e @index(session_inbox_open) LEFT JOIN turn t ON t.turn_id=e.source_id LEFT JOIN session child ON child.session_ref=t.session_ref AND child.session_ref=e.source_ref " ++
         content_domain.Field.join("c", "t.outcome_content_id") ++
-        "WHERE e.message_delivered=0 AND " ++ session_link.forwardPresent("e") ++ " ORDER BY e.source_id LIMIT 1",
+        "WHERE e.applied_at=0 AND e.kind='ending' AND e.message_delivered=0 ORDER BY e.target_ref,e.inbox_id LIMIT 1",
     .Args = struct {},
     .Row = struct {
+        inbox_id: rsql.Positive,
         turn_id: rsql.Positive,
-        session_ref: Bounded(session_id.bytes),
+        child: Bounded(session_id.bytes),
         parent: Bounded(session_id.bytes),
-        outcome_code: Bounded(outcome_code.max_bytes),
+        parent_present: bool,
+        child_present: bool,
+        outcome_code: ?Bounded(outcome_code.max_bytes),
         outcome_content_id: ?rsql.Positive,
         byte_length: ?u64,
         digest: ?[32]u8,
@@ -462,10 +469,9 @@ const owed_ending = rsql.Read(.{
 });
 
 const owed_stop = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT child_ref,target_ref AS cause_ref,cause_position FROM session_link owed WHERE settled=0 AND " ++ session_link.owedStopPresent("owed") ++ " ORDER BY child_ref LIMIT 1",
+    .sql = "SELECT inbox_id,target_ref,source_ref AS cause_ref,cause_position FROM session_inbox @index(session_inbox_open) WHERE applied_at=0 AND kind='stop' ORDER BY target_ref,inbox_id LIMIT 1",
     .Args = struct {},
-    .Row = struct { child_ref: Bounded(session_id.bytes), cause_ref: Bounded(session_id.bytes), cause_position: u64 },
+    .Row = struct { inbox_id: rsql.Positive, target_ref: Bounded(session_id.bytes), cause_ref: Bounded(session_id.bytes), cause_position: u64 },
     .cardinality = .optional,
 });
 
@@ -525,26 +531,33 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
         if (missed.any()) return null;
     };
     if (selection.links.stop) |owed| {
-        var work: OwedStop = .{ .session = owed.child_ref, .key = .{} };
+        var work: OwedStop = .{ .inbox_id = owed.inbox_id.get(), .session = owed.target_ref, .key = .{} };
         var buffer: [idempotency_key.max_bytes]u8 = undefined;
-        try work.key.set(try owedStopKey(&buffer, owed.child_ref.slice(), owed.cause_ref.slice(), owed.cause_position));
+        try work.key.set(try owedStopKey(&buffer, owed.target_ref.slice(), owed.cause_ref.slice(), owed.cause_position));
         return .{ .stop = work };
     }
     if (selection.links.ending) |owed| {
-        const outcome = try turn_domain.TurnOutcome.decode(owed.outcome_code.slice(), if (owed.outcome_content_id) |id| @intCast(id.get()) else null);
-        return .{ .ending = .{
+        const gone = !owed.parent_present or !owed.child_present or owed.outcome_code == null;
+        var work: OwedEnding = .{
+            .inbox_id = owed.inbox_id.get(),
             .turn_id = owed.turn_id.get(),
-            .child = owed.session_ref,
+            .gone = gone,
+            .child = owed.child,
             .parent = owed.parent,
-            .ending = outcome.ending(owed.stopped),
-            .answer = switch (try outcome.answer(owed.byte_length, owed.digest)) {
-                .present => |found| .{ .length = found.length, .digest = found.digest },
-                .none, .unavailable => null,
-            },
+            .ending = .done,
+            .answer = null,
             .quiet = owed.quiet,
-        } };
+        };
+        if (gone) return .{ .ending = work };
+        const outcome = try turn_domain.TurnOutcome.decode(owed.outcome_code.?.slice(), if (owed.outcome_content_id) |id| @intCast(id.get()) else null);
+        work.ending = outcome.ending(owed.stopped);
+        work.answer = switch (try outcome.answer(owed.byte_length, owed.digest)) {
+            .present => |found| .{ .length = found.length, .digest = found.digest },
+            .none, .unavailable => null,
+        };
+        return .{ .ending = work };
     }
-    if (selection.links.forward) |owed| return .{ .forward = owed.link_id.get() };
+    if (selection.links.forward) |owed| return .{ .forward = owed.inbox_id.get() };
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
     if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };

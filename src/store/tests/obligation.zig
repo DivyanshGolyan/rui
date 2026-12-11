@@ -558,7 +558,7 @@ test "obligation frontier spans ending feed and Message transfers in either orde
             for (0..@as(usize, if (multi_hop) 2 else 1)) |_| {
                 const expected = if (message_first and ending != .quiet and !multi_hop) "pending" else "working";
                 _ = try expectOneWork(storage, tmp, root.slice(), expected);
-                const forward = try store_testing.queryU64(storage, "SELECT link_id FROM session_link WHERE source_id=?1 AND kind=2 AND position IS NULL ORDER BY link_id LIMIT 1", .{model_turn});
+                const forward = try store_testing.queryU64(storage, "SELECT inbox_id FROM session_inbox WHERE source_id=?1 AND kind='ending' AND position IS NULL ORDER BY inbox_id LIMIT 1", .{model_turn});
                 try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
                 try std.testing.expect(!try storage.deliverSessionForward(forward, .{}));
             }

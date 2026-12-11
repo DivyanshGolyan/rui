@@ -436,8 +436,8 @@ pub fn targetOf(comptime sql: []const u8) []const u8 {
 }
 
 test "a write names the table it writes" {
-    try std.testing.expectEqualStrings("session_link", comptime targetOf("INSERT INTO session_link(link_id) VALUES(?1)"));
-    try std.testing.expectEqualStrings("session_link", comptime targetOf("UPDATE session_link SET settled=1 WHERE child_ref=?1"));
+    try std.testing.expectEqualStrings("session_inbox", comptime targetOf("INSERT INTO session_inbox(inbox_id) VALUES(?1)"));
+    try std.testing.expectEqualStrings("session_inbox", comptime targetOf("UPDATE session_inbox SET applied_at=1 WHERE target_ref=?1"));
     try std.testing.expectEqualStrings("session", comptime targetOf("UPDATE session SET head=?1"));
     try std.testing.expectEqualStrings("admission", comptime targetOf("DELETE FROM admission WHERE admission_id=?1"));
     try std.testing.expectEqualStrings("", comptime targetOf("SELECT 1"));
@@ -3913,7 +3913,7 @@ test "a Message's write names its two Sessions, each on its own column" {
 test "a write to a table that carries no Sessions names no Session" {
     try std.testing.expectEqualStrings("rsql: content carries no Sessions; bind no SessionHead", comptime statementError(.write, "DELETE FROM content WHERE content_id=?1 AND ?2 IS NOT NULL", struct { id: u64, session: SessionHead }, void).?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO content(content_id) VALUES(?1)", struct { turn_id: u64 }, void));
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "DELETE FROM session_link WHERE child_ref=?1", struct { target: []const u8 }, void));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "DELETE FROM session_inbox WHERE target_ref=?1", struct { target: []const u8 }, void));
 }
 
 test "an INSERT of a row whose every Session column is null names no Session, and any other write to its table names one" {
@@ -4205,8 +4205,8 @@ const session_cases = [_]SessionCase{
     .{
         .name = "12 a column of a table without Sessions in the slot",
         .rule = "slot",
-        .legal = messagesSelectJoin("m.session_ref", "session_link i ON i.child_ref=m.session_ref"),
-        .refused = messagesSelectJoin("i.child_ref", "session_link i ON i.child_ref=m.session_ref"),
+        .legal = messagesSelectJoin("m.session_ref", "session_inbox i ON i.target_ref=m.session_ref"),
+        .refused = messagesSelectJoin("i.target_ref", "session_inbox i ON i.target_ref=m.session_ref"),
         .Args = MessagesCopy,
         .expect = counted_copy,
         .message = copied_message,
