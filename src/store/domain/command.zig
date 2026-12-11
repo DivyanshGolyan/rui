@@ -1054,7 +1054,14 @@ pub const StartAgent = struct {
         const configuration = t.input.configuration;
         const buffer = t.input.result_buffer;
         if (t.later.taken != null) return t.fail(r, "Rui could not start the agent: its command key is already taken. Nothing was started.");
-        if (try configuration_domain.inheritParent(configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
+        if (try configuration_domain.inheritParent(t.parentCreation(), configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
+        if (creation.connectionRefusal(t.input.served, configuration)) |refusal| {
+            const diagnostic = switch (refusal) {
+                .unknown => |name| try std.fmt.bufPrint(buffer, "Rui could not start the agent: connection '{s}' is not configured on this Host. Nothing was started.", .{name.slice()}),
+                .unavailable => |name| try std.fmt.bufPrint(buffer, "Rui could not start the agent: connection '{s}' is configured but unavailable on this Host. Nothing was started.", .{name.slice()}),
+            };
+            return t.fail(r, diagnostic);
+        }
         if (t.input.captured) |value| if (value.* == .failed)
             return t.fail(r, std.fmt.bufPrint(buffer, "{s} Nothing was started.", .{@import("../../excerpt.zig").bytePrefix(value.failed.skill.bytes, 150)}) catch unreachable);
         t.later = .{ .saved = undefined };
@@ -1079,6 +1086,10 @@ pub const StartAgent = struct {
         return writer.buffered();
     }
 
+    fn parentCreation(t: *const StartAgent) configuration_domain.ParentCreation {
+        return if (t.input.attached) .attached_agent else .standalone_agent;
+    }
+
     fn request(t: *StartAgent, r: *transition.Round(StartAgent)) configuration_domain.Request {
         return .{
             .declarations = r.declarationArena(),
@@ -1089,7 +1100,7 @@ pub const StartAgent = struct {
             .configuration = t.input.configuration,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
-            .attach_parent = t.input.attached,
+            .parent_creation = t.parentCreation(),
         };
     }
 
@@ -1524,7 +1535,6 @@ pub const ResolveCoreCall = struct {
 };
 
 const stop_target = rsql.Read(.{
-    .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
@@ -1554,7 +1564,6 @@ const stop_target = rsql.Read(.{
 });
 
 const stop_turn = rsql.Read(.{
-    .loop_debt = true,
     .sql = "SELECT t.turn_id,t.operation_id,o.resolution_code IS NULL AS running," ++
         "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal<>0) AS in_flight " ++
@@ -1698,7 +1707,8 @@ fn stopObservation(row: *const stop_selection.Row) SessionStopObservation {
 }
 
 pub const StopSession = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .cancel = .{.branch}, .page = .{.paged} });
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .tree = .{.paged}, .cancel = .{.branch}, .page = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
@@ -1737,7 +1747,7 @@ pub const StopSession = struct {
     answer: StoredAnswer = undefined,
     cancellation: content_domain.Import = unattempted_stop_content,
     chunk: CancelChunk = .{},
-    cancelled: u64 = 0,
+    level: turn_domain.next_level.Row = .{ .count = 0 },
     reply: SessionStopReply = undefined,
     trace: ?store_core.ControlTrace = null,
 
@@ -1768,6 +1778,7 @@ pub const StopSession = struct {
                 _ = try content_domain.importBytes(r, &t.cancellation, unattempted_stop_text);
                 return t.cancelPage(r);
             },
+            .tree => return t.oweLevel(r, t.level.count),
             .page => return t.cancelPage(r),
         }
     }
@@ -1818,8 +1829,7 @@ pub const StopSession = struct {
             archive_membership.archive(r, head.*, seq);
             if (t.archive_endings.count != 0) r.writeCount(suppress_archive_endings, .{ .parent = &head.ref }, t.archive_endings.count);
         }
-        if (found.owed_cause != null) r.write(settle_owed_stop, .{ .session = &head.ref });
-        try turn_domain.queueOwedStops(r, &head.ref, stop_position, found.unowed_children);
+        std.debug.assert(stop_position == positions.firstTaken());
         t.trace = r.faults().control_trace;
         t.reply = .{ .accepted = .{ .replayed = false, .selection = selection, .completion = .completed, .interrupted_operation_id = null } };
         if (t.turn) |open| {
@@ -1828,16 +1838,28 @@ pub const StopSession = struct {
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
+        return t.oweLevel(r, found.unowed_children);
+    }
+
+    fn oweLevel(t: *StopSession, r: *transition.Round(StopSession), unowed: u64) !transition.Next(StopSession) {
+        const found = &t.target.?;
+        if (unowed != 0) {
+            const stop_position = (try r.positions(found.session)).firstTaken();
+            try turn_domain.queueOwedLevel(r, &found.session.ref, stop_position, unowed);
+            r.read(turn_domain.next_level, .{ .stopper = t.input.session, .position = stop_position }, &t.level);
+            return .{ .round = .tree };
+        }
+        if (found.owed_cause != null) r.write(settle_owed_stop, .{ .session = &found.session.ref });
         if (found.cancellable != 0) {
             content_domain.lookup(r, &t.cancellation);
-            r.readEach(cancellable_actions, .{ .session = session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.chunk);
+            r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.chunk);
             return .{ .round = .cancel };
         }
         return t.finish(r);
     }
 
     fn cancelPage(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
-        const target = t.target.?;
+        const target = &t.target.?;
         const chunk = &t.chunk;
         if (chunk.len != 0) {
             switch (chunk.len) {
@@ -1855,14 +1877,15 @@ pub const StopSession = struct {
                 },
                 else => unreachable,
             }
-            t.cancelled += chunk.len;
-            if (t.cancelled < target.cancellable and chunk.len == cancel_chunk) {
+            if (chunk.len > target.cancellable) return error.StopSelectionChanged;
+            target.cancellable -= chunk.len;
+            if (target.cancellable != 0 and chunk.len == cancel_chunk) {
                 chunk.len = 0;
                 r.readEach(cancellable_actions, .{ .session = t.input.session, .after = chunk.next, .cutoff = target.action_cutoff }, cancel_chunk, chunk);
                 return .{ .round = .page };
             }
         }
-        if (t.cancelled != target.cancellable) return error.StopSelectionChanged;
+        if (target.cancellable != 0) return error.StopSelectionChanged;
         return t.finish(r);
     }
 
@@ -1917,6 +1940,7 @@ const archive_request = rsql.Read(.{
 });
 
 pub const ArchiveSession = struct {
+    pub const path = StopSession.path;
     pub const rounds = StopSession.rounds;
     pub const round_budget = StopSession.round_budget;
     pub const commit = StopSession.commit;

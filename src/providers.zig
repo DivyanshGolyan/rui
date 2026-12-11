@@ -128,7 +128,7 @@ fn connectedFind(connected: *const Connected, provider: Provider) bool {
 const no_connected: Connected = .{};
 
 pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, connected: *const Connected) Providers {
-    var result: Providers = .{ .ca_file = if (settings.network.ca_file) |*ca| ca.slice() else null };
+    var result: Providers = .{ .configured = settings.connections.entries, .ca_file = if (settings.network.ca_file) |*ca| ca.slice() else null };
     for (connected.entries[0..connected.len]) |*entry| {
         var policy: ?*const connection.Connection = null;
         for (settings.connections.entries) |*configured| {
@@ -261,6 +261,10 @@ pub const Credential = union(enum) {
             .none, .key_file => @splat(0),
             .chatgpt_device, .chatgpt_plan => lease.?.routingOwner(),
         };
+    }
+
+    pub fn routingOwnerAfterLeaseFailure(err: anyerror) ?turn_states.TurnStates.Owner {
+        return if (err == error.SignedOut) routingOwner(.none, null) else null;
     }
 
     pub fn listing(self: Credential) ?Listing {
@@ -446,6 +450,7 @@ pub const Served = struct {
 pub const none: Providers = .{};
 
 pub const Providers = struct {
+    configured: []const connection.Connections.Entry = &.{},
     table: connection_names.NameArray(Served) = .{},
     ca_file: ?[]const u8 = null,
 
@@ -474,7 +479,7 @@ pub const Providers = struct {
     }
 
     pub fn served(self: *const Providers) protocol.Served {
-        var out: protocol.Served = .{};
+        var out: protocol.Served = .{ .configured = self.configured };
         for (self.table.names[0..self.table.len], self.table.values[0..self.table.len]) |name, value| {
             out.put(.{
                 .name = name,
@@ -681,6 +686,13 @@ test "each sign-in source says whether it waits for a lease and what a 401 means
     defer headers.deinit();
     try Credential.fields(.none, "http://127.0.0.1:9/responses", null, null, &shared, &headers);
     try std.testing.expectEqual(@as(usize, 0), headers.fields().len);
+}
+
+test "credential lease failure changes the routing owner only for definite sign-out" {
+    try std.testing.expectEqual(Credential.routingOwner(.none, null), Credential.routingOwnerAfterLeaseFailure(error.SignedOut).?);
+    for ([_]anyerror{ error.FileNotFound, error.AccessDenied, error.InvalidRecord, error.RefreshRequestNotSent, error.RefreshRequiresLogin, error.RefreshTokenExpired }) |err| {
+        try std.testing.expect(Credential.routingOwnerAfterLeaseFailure(err) == null);
+    }
 }
 
 test "a Host's served set names each provider it serves and its credential" {

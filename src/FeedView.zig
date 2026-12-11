@@ -87,8 +87,7 @@ pub const Handler = struct {
     on_external: ?*const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void = null,
     on_notice: *const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void,
     on_scroll: *const fn (*anyopaque, *vxfw.EventContext, up: bool) anyerror!void,
-    on_click: ?*const fn (*anyopaque, *vxfw.EventContext, resident.Point) anyerror!void = null,
-    on_fold: ?*const fn (*anyopaque, *vxfw.EventContext, resident.FoldHit) anyerror!void = null,
+    on_action: ?*const fn (*anyopaque, *vxfw.EventContext, Action) anyerror!void = null,
     on_focus: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     on_retry: ?*const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void = null,
     on_image: ?*const fn (*anyopaque, *vxfw.EventContext, Opened) anyerror!void = null,
@@ -122,8 +121,18 @@ const Drawn = struct {
     links: []const LinkRegion = &.{},
     retry_regions: []const RetryRegion = &.{},
     reveal: ?Revealed = null,
-    leads: []const u16 = &.{},
+    actions: []const ActionRegion = &.{},
+    anchor: Feed.Anchor = .end,
 };
+pub const Action = union(enum) { fold: resident.FoldHit, tool: resident.Key, collapsed: View.Collapsed };
+const ActionRegion = struct {
+    rect: Hover.Rect,
+    action: Action,
+    offset: usize,
+    heading: bool = false,
+    lit: bool = true,
+};
+const ActionClick = struct { action: Action, rect: Hover.Rect, frame: QuoteFrame, anchor: Feed.Anchor };
 const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
 const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
 const RetryHit = union(enum) { link: u64, padding };
@@ -298,10 +307,6 @@ fn current(self: *const Self, held: *const Selection) bool {
 
 pub fn messageAt(self: *const Self, point: resident.Point) ?View.Collapsed {
     return self.window.messageAt(point);
-}
-
-pub fn toolAt(self: *const Self, point: resident.Point) ?resident.Key {
-    return self.window.toolAt(point);
 }
 
 fn resolved(self: *const Self, spot: Spot) ?text_drag.Spot {
@@ -778,8 +783,7 @@ const ClickTarget = union(enum) {
     message: @FieldType(Reveal.Event, "message"),
     peer: [@import("session_id.zig").bytes]u8,
     select: resident.Point,
-    open: resident.Point,
-    fold: resident.FoldHit,
+    action: ActionClick,
 };
 
 fn clickTarget(self: *const Self, at: Cell, spot: Spot) ClickTarget {
@@ -789,12 +793,13 @@ fn clickTarget(self: *const Self, at: Cell, spot: Spot) ClickTarget {
     const pin = self.laidRows().pin.clickAt(at.row);
     const point = pin orelse self.window.pointAt((position orelse return .elsewhere).offset) orelse return .elsewhere;
     if (pin == null) if (self.resolved(spot)) |cell| if (selecting.opens(&self.window.document, cell)) |peer| return .{ .peer = peer[0..@import("session_id.zig").bytes].* };
-    const fold = if (position) |line| self.foldHit(line) else null;
-    return switch (clickAct(.{ .fold = fold != null, .heading = self.window.headingAt(point), .tool = self.window.toolAt(point) != null, .caret = self.onLead(at), .more = self.window.messageAt(point) != null })) {
-        .fold => .{ .fold = fold.? },
-        .open => .{ .open = point },
-        .select => if (self.window.said(point.key)) |said| .{ .message = .{ .key = point.key, .copyable = said.whole and std.meta.eql(self.drawn.quote, self.quoteFrame()) } } else .{ .select = point },
-    };
+    if (std.meta.eql(self.drawn.quote, self.quoteFrame()) and std.meta.eql(self.drawn.anchor, self.anchor.anchor)) {
+        for (self.drawn.actions) |region| {
+            if (region.rect.contains(@intCast(at.col), @intCast(at.row)))
+                return .{ .action = .{ .action = region.action, .rect = region.rect, .frame = self.drawn.quote, .anchor = self.drawn.anchor } };
+        }
+    }
+    return if (self.window.said(point.key)) |said| .{ .message = .{ .key = point.key, .copyable = said.whole and std.meta.eql(self.drawn.quote, self.quoteFrame()) } } else .{ .select = point };
 }
 
 fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell, plain: bool) !void {
@@ -815,44 +820,8 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell
         .copy, .elsewhere => {},
         .message, .select => if (handler.on_focus) |focus| try focus(handler.userdata, ctx),
         .peer => |peer| if (handler.on_open) |open| try open(handler.userdata, ctx, &peer),
-        .fold => |hit| if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit),
-        .open => |point| if (handler.on_click) |open| try open(handler.userdata, ctx, point),
+        .action => |hit| if (handler.on_action) |act| try act(handler.userdata, ctx, hit.action),
     }
-}
-
-pub const ClickOn = struct { fold: bool, heading: bool = false, tool: bool = false, caret: bool, more: bool };
-pub const ClickAct = enum { select, fold, open };
-
-pub fn clickAct(on: ClickOn) ClickAct {
-    if (on.fold) return .fold;
-    if (on.heading or on.more) return .open;
-    return if (on.tool and on.caret) .open else .select;
-}
-
-fn onLead(self: *const Self, at: Cell) bool {
-    if (at.row < 0 or at.row >= self.drawn.leads.len) return false;
-    return at.col >= 0 and at.col < self.drawn.leads[@intCast(at.row)];
-}
-
-fn leadGlyph(grapheme: []const u8) bool {
-    if (grapheme.len == 0) return false;
-    if (grapheme[0] < 0x80) return grapheme[0] > ' ' and !std.ascii.isAlphanumeric(grapheme[0]);
-    const point = std.unicode.utf8Decode(grapheme[0 .. std.unicode.utf8ByteSequenceLength(grapheme[0]) catch return false]) catch return false;
-    return point == 0xd7 or (point >= 0x2000 and point < 0x2c00);
-}
-
-fn leadCells(arena: std.mem.Allocator, win: vaxis.Window) ![]const u16 {
-    const leads = try arena.alloc(u16, win.height);
-    for (leads, 0..) |*lead, row| {
-        lead.* = 0;
-        for (0..win.width) |col| {
-            const cell = win.readCell(@intCast(col), @intCast(row)) orelse break;
-            if (cell.char.grapheme.len == 0 or std.mem.eql(u8, cell.char.grapheme, " ")) continue;
-            if (leadGlyph(cell.char.grapheme)) lead.* = @intCast(@min(col + 2, win.width));
-            break;
-        }
-    }
-    return leads;
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -870,7 +839,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var screen: vaxis.Screen = .{ .width = self.size.width, .height = self.size.height, .width_method = self.look.method, .buf = surface.buffer };
     defer self.window.fitDisplayCells(screen);
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = screen.height, .screen = &screen };
-    try self.window.drawWith(visible, win, self.props.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
+    const pin_caret = try self.window.drawWithPin(visible, win, self.props.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
     if (self.props.welcome and self.window.count == 0 and self.size.height >= 2) {
         const title = "rui";
         const subtitle = glyphs.text(self.look.unicode, "cotton · light enough to carry far");
@@ -883,9 +852,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
 
     const first = self.window.topOf(visible);
-    self.drawn = .{ .quote = self.quoteFrame(), .first = first, .row = visible.row, .pad = visible.pad, .width = self.size.width, .height = self.size.height, .visible = visible };
+    self.drawn = .{ .quote = self.quoteFrame(), .first = first, .row = visible.row, .pad = visible.pad, .width = self.size.width, .height = self.size.height, .visible = visible, .anchor = self.anchor.anchor };
     self.drawn.reveal = try self.drawReveal(ctx.arena, win, gap != 0);
-    self.drawn.leads = try leadCells(ctx.arena, win);
+
     if (@as(u32, gap) + tail_height != 0) {
         var row: i64 = visible.pad;
         for (entries[@min(visible.first, entries.len)..], @min(visible.first, entries.len)..) |entry, i| {
@@ -908,7 +877,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     try self.drawnTiles(ctx, &surface);
     try self.drawnLinks(ctx.arena, surface);
     try self.drawnRetry(ctx.arena, surface);
-    try self.drawHover(ctx, surface);
+    try self.drawHover(ctx, surface, pin_caret);
     if (self.selection) |*held| {
         if (held.cancelled()) return surface;
         const anchor = self.resolved(held.anchor) orelse {
@@ -1027,37 +996,82 @@ fn gapBelow(self: *const Self, key: resident.Key, before_tail: bool) ?u16 {
     return null;
 }
 
-fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
+fn actionRegion(self: *const Self, position: viewport.Position, pin: resident.Window.Pin, pin_caret: ?u16, cells: []const vaxis.Cell, row: usize) ?ActionRegion {
+    const pinned = pin.clickAt(@intCast(row));
+    const point = pinned orelse self.window.pointAt(position.offset) orelse return null;
+    const full: Hover.Rect = .{ .row = @intCast(row), .width = @intCast(cells.len) };
+    if (self.foldHit(position)) |hit| return .{
+        .rect = full,
+        .action = .{ .fold = hit },
+        .offset = position.offset,
+        .heading = true,
+        .lit = !(self.props.colour and self.window.toolOpenAt(position, self.layout(), self.presentation())),
+    };
+    if (self.window.document.toolHeading(position.offset)) return .{
+        .rect = full,
+        .action = .{ .tool = point.key.item() },
+        .offset = position.offset,
+        .heading = true,
+        .lit = !(self.props.colour and self.window.toolOpenAt(position, self.layout(), self.presentation())),
+    };
+    if (pin_caret) |col| return .{
+        .rect = .{ .row = full.row, .col = @intCast(col), .width = 1 },
+        .action = if (self.window.messageAt(point)) |target| .{ .collapsed = target } else .{ .tool = point.key.item() },
+        .offset = position.offset,
+    };
+    if (pinned != null) {
+        if (pin.mark) return null;
+        const span = self.window.messageSpan(point) orelse return null;
+        return .{ .rect = full, .action = .{ .collapsed = span.target }, .offset = position.offset };
+    }
+    const span = self.window.messageSpan(point) orelse return null;
+    var first: ?usize = null;
+    var end: usize = 0;
+    var col: usize = 0;
+    while (col < cells.len) {
+        const cell = cells[col];
+        const next = @min(cells.len, col + @max(1, cell.char.width));
+        defer col = next;
+        const owns = if (self.window.document.cellOffset(cell)) |offset|
+            offset >= span.start and offset < span.end
+        else
+            self.window.document.cellIsTruncation(cell);
+        if (!owns) continue;
+        if (first == null) first = col;
+        end = next;
+    }
+    const start = first orelse return null;
+    return .{ .rect = .{ .row = full.row, .col = @intCast(start), .width = @intCast(end - start) }, .action = .{ .collapsed = span.target }, .offset = position.offset };
+}
+
+fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_caret: ?u16) !void {
     const arena = ctx.arena;
     self.hover.targets = &.{};
     const handler = self.handler orelse return;
-    if (surface.size.width == 0) return;
+    const width = surface.size.width;
+    if (width == 0) return;
     var peer_hover: selecting.PeerHover = .{};
     var targets: std.ArrayList(Hover.Rect) = .empty;
-    const Line = struct { offset: usize, fold: ?resident.FoldHit, target: usize, lit: bool };
-    var lines: std.ArrayList(Line) = .empty;
-    var rows = self.laidRows();
+    var actions: std.ArrayList(ActionRegion) = .empty;
+    var rows = self.window.rowsWith(self.drawn.visible, self.layout(), self.presentation());
     for (0..surface.size.height) |row| {
         const position = (rows.next() orelse break) orelse continue;
-        const point = self.window.pointAt(position.offset);
-        const fold = if (handler.on_fold != null) self.foldHit(position) else null;
-        const open_row = fold != null or (handler.on_click != null and (self.window.document.toolHeading(position.offset) or (if (point) |p| self.messageAt(p) != null else false)));
-        const cells = surface.buffer[row * surface.size.width ..][0..surface.size.width];
-        if (open_row) {
-            const last: ?*Line = if (lines.items.len == 0) null else &lines.items[lines.items.len - 1];
-            const continues = if (last) |line| line.offset == position.offset and std.meta.eql(line.fold, fold) and targets.items[line.target].row + targets.items[line.target].height == row else false;
-            if (continues) {
-                targets.items[last.?.target].height += 1;
-            } else {
-                const open = self.props.colour and self.window.toolOpenAt(position, self.layout(), self.presentation());
-                try lines.append(arena, .{ .offset = position.offset, .fold = fold, .target = targets.items.len, .lit = !open });
-                try targets.append(arena, .{ .row = @intCast(row), .width = surface.size.width });
+        const cells = surface.buffer[row * width ..][0..width];
+        const region = if (handler.on_action != null) self.actionRegion(position, rows.pin, if (row == 0) pin_caret else null, cells, row) else null;
+        if (region) |action| {
+            try actions.append(arena, action);
+            try targets.append(arena, action.rect);
+        } else if (handler.on_focus != null) {
+            const point = self.window.pointAt(position.offset);
+            if (point != null and self.window.messageSpan(point.?) == null) {
+                const inset = self.window.lineInset(position.offset, self.layout(), self.presentation());
+                if (self.window.document.sentBand(position.offset, width -| inset)) |band|
+                    try targets.append(arena, .{ .row = @intCast(row), .col = @as(i17, inset) + band.x, .width = band.width });
             }
         }
-        if (!open_row and handler.on_click != null and self.window.document.saidAt(position.offset) == .sent)
-            try targets.append(arena, .{ .row = @intCast(row), .width = surface.size.width });
         if (handler.on_open != null) try peer_hover.row(&self.window.document, cells, row, &self.hover, &targets, arena);
     }
+    self.drawn.actions = actions.items;
     if (handler.on_retry != null) for (self.drawn.retry_regions) |region| {
         if (region.padding) continue;
         const rect = region.rect;
@@ -1075,14 +1089,25 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
     };
     const selected: ?Reveal.Spot = if (self.props.keys) self.reveal.spot() else null;
     const part_line: ?usize = if (selected) |at| if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.offset else null else null else null;
-    for (lines.items) |line| {
-        const rect = targets.items[line.target];
-        const heading = line.fold != null or self.window.document.toolHeading(line.offset);
-        const on_item = if (part_line) |offset| line.offset == offset else heading and if (selected) |at| if (self.window.pointAt(line.offset)) |point| point.key.order(at.key) == .eq else false else false;
-        if (!on_item and (!line.lit or !self.hover.contains(rect))) continue;
-        for (surface.buffer[@as(usize, @intCast(rect.row)) * surface.size.width ..][0 .. @as(usize, rect.height) * surface.size.width]) |*cell| {
-            cell.style = Hover.look(cell.style, if (on_item) self.look.selected_style else self.look.hover_style);
+    var remaining = actions.items;
+    while (remaining.len != 0) {
+        const region = remaining[0];
+        var count: usize = 1;
+        var over = self.hover.contains(region.rect);
+        while (count < remaining.len) : (count += 1) {
+            const next = remaining[count];
+            if (next.rect.row != region.rect.row + @as(i32, @intCast(count)) or next.offset != region.offset or !std.meta.eql(next.action, region.action)) break;
+            over = over or self.hover.contains(next.rect);
         }
+        const on_item = if (part_line) |offset| region.offset == offset else region.heading and if (selected) |at| if (self.window.pointAt(region.offset)) |point| point.key.order(at.key) == .eq else false else false;
+        if (on_item or (region.lit and over)) for (remaining[0..count]) |part| {
+            const rect = part.rect;
+            const start = @as(usize, @intCast(rect.row)) * width + @as(usize, @intCast(rect.col));
+            for (surface.buffer[start..][0..rect.width]) |*cell| {
+                cell.style = Hover.look(cell.style, if (on_item) self.look.selected_style else self.look.hover_style);
+            }
+        };
+        remaining = remaining[count..];
     }
     peer_hover.paint(surface);
     self.hover.targets = targets.items;
@@ -1507,7 +1532,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
     const Actions = struct {
         tools: usize = 0,
         retries: usize = 0,
-        fn tool(raw: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {
+        fn tool(raw: *anyopaque, _: *vxfw.EventContext, _: Action) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.tools += 1;
         }
@@ -1531,7 +1556,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
     var view: Self = .{
         .window = window,
         .anchor = &anchor,
-        .handler = .{ .userdata = &actions, .on_click = Actions.tool, .on_retry = Actions.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+        .handler = .{ .userdata = &actions, .on_action = Actions.tool, .on_retry = Actions.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
     const props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry = .{ .turn = 8, .offer = 91 } };
     view.present(props);
@@ -1581,7 +1606,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
 
 test "FeedView open tool heading keeps its selection background under the pointer" {
     const Actions = struct {
-        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {}
+        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: Action) !void {}
     };
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
@@ -1595,7 +1620,7 @@ test "FeedView open tool heading keeps its selection background under the pointe
     var view: Self = .{
         .window = window,
         .anchor = &anchor,
-        .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+        .handler = .{ .userdata = &unused, .on_action = Actions.tool, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
     view.present(.{ .caps = .{ .width = .unicode } });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1616,8 +1641,7 @@ test "FeedView open tool heading keeps its selection background under the pointe
 
 test "FeedView open grouped step row keeps its selection background under the pointer, as an open heading does" {
     const Actions = struct {
-        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {}
-        fn fold(_: *anyopaque, _: *vxfw.EventContext, _: resident.FoldHit) !void {}
+        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: Action) !void {}
     };
     const fold = @import("tool_fold.zig");
     var read: viewport.Sized(256, true) = .{};
@@ -1647,7 +1671,7 @@ test "FeedView open grouped step row keeps its selection background under the po
         var view: Self = .{
             .window = window,
             .anchor = &anchor,
-            .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+            .handler = .{ .userdata = &unused, .on_action = Actions.tool, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
         };
         view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .colour = colour });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1698,8 +1722,7 @@ fn drawStepClip(self: *Self, arena: std.mem.Allocator, width: u16, clip: StepCli
 
 test "FeedView a wrapped tool step is one object under the pointer: its visible rows light together, and its header and neighbours never light with it" {
     const Actions = struct {
-        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {}
-        fn fold(_: *anyopaque, _: *vxfw.EventContext, _: resident.FoldHit) !void {}
+        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: Action) !void {}
     };
     const fold = @import("tool_fold.zig");
     const TerminalText = @import("TerminalText.zig");
@@ -1735,7 +1758,7 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
             var view: Self = .{
                 .window = window,
                 .anchor = &anchor,
-                .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+                .handler = .{ .userdata = &unused, .on_action = Actions.tool, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
             };
             view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none, .unicode = unicode }, .colour = colour });
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1778,27 +1801,11 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
     }
 }
 
-test "FeedView click acts: a group's or tool's heading row folds or opens anywhere, a more-lines row opens, an open message's caret closes it, anything else selects" {
-    const cases = [_]struct { on: ClickOn, act: ClickAct }{
-        .{ .on = .{ .fold = true, .caret = true, .more = false }, .act = .fold },
-        .{ .on = .{ .fold = true, .caret = false, .more = false }, .act = .fold },
-        .{ .on = .{ .fold = true, .heading = true, .caret = false, .more = false }, .act = .fold },
-        .{ .on = .{ .fold = false, .heading = true, .tool = true, .caret = false, .more = false }, .act = .open },
-        .{ .on = .{ .fold = false, .caret = true, .more = false }, .act = .select },
-        .{ .on = .{ .fold = false, .caret = false, .more = true }, .act = .open },
-        .{ .on = .{ .fold = false, .caret = false, .more = false }, .act = .select },
-        .{ .on = .{ .fold = true, .caret = false, .more = true }, .act = .fold },
-        .{ .on = .{ .fold = false, .tool = true, .caret = true, .more = false }, .act = .open },
-        .{ .on = .{ .fold = false, .tool = true, .caret = false, .more = false }, .act = .select },
-    };
-    for (cases) |case| try std.testing.expectEqual(case.act, clickAct(case.on));
-}
-
 test "FeedView a click anywhere on a tool's heading row opens it; a click on any other row selects it" {
     const Actions = struct {
         opened: usize = 0,
         selected: usize = 0,
-        fn open(raw: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {
+        fn open(raw: *anyopaque, _: *vxfw.EventContext, _: Action) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.opened += 1;
         }
@@ -1822,7 +1829,7 @@ test "FeedView a click anywhere on a tool's heading row opens it; a click on any
     var view: Self = .{
         .window = window,
         .anchor = &anchor,
-        .handler = .{ .userdata = &actions, .on_click = Actions.open, .on_focus = Actions.focus, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+        .handler = .{ .userdata = &actions, .on_action = Actions.open, .on_focus = Actions.focus, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
     view.present(.{ .caps = .{ .width = .unicode } });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1861,7 +1868,8 @@ test "FeedView steps fold: a click anywhere on a group's or step's heading row f
     const Actions = struct {
         hits: usize = 0,
         last: ?resident.FoldHit = null,
-        fn fold(raw: *anyopaque, _: *vxfw.EventContext, hit: resident.FoldHit) !void {
+        fn fold(raw: *anyopaque, _: *vxfw.EventContext, action: Action) !void {
+            const hit = action.fold;
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.hits += 1;
             self.last = hit;
@@ -1891,7 +1899,7 @@ test "FeedView steps fold: a click anywhere on a group's or step's heading row f
     var view: Self = .{
         .window = window,
         .anchor = &anchor,
-        .handler = .{ .userdata = &actions, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+        .handler = .{ .userdata = &actions, .on_action = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
     view.present(.{ .caps = .{ .width = .unicode } });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1926,7 +1934,10 @@ test "FeedView steps fold: a click anywhere on a group's or step's heading row f
     try std.testing.expectEqual(@as(usize, 3), actions.hits);
     try std.testing.expectEqual(resident.Key{ .position = 50 }, view.selectedSpot().?.key);
 
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 8 }, .press);
     try window.toggleGroup(.{ .position = 20 });
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 8 }, .release);
+    try std.testing.expectEqual(@as(usize, 3), actions.hits);
     _ = try testFrame(&view, arena.allocator(), 40, 3);
     try std.testing.expect(!window.groupOpen(.{ .position = 20 }));
 }
@@ -1934,16 +1945,18 @@ test "FeedView steps fold: a click anywhere on a group's or step's heading row f
 test "FeedView an open step folds from anywhere on its heading row through the heading band, each part's more-lines row opens that part, labels and body lines select" {
     const Actions = struct {
         folds: usize = 0,
-        opened: ?resident.Point = null,
+        opened: ?View.Collapsed = null,
         selected: usize = 0,
-        fn fold(raw: *anyopaque, _: *vxfw.EventContext, hit: resident.FoldHit) !void {
+        fn act(raw: *anyopaque, _: *vxfw.EventContext, action: Action) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 30 } }, hit);
-            self.folds += 1;
-        }
-        fn open(raw: *anyopaque, _: *vxfw.EventContext, at: resident.Point) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.opened = at;
+            switch (action) {
+                .fold => |hit| {
+                    try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 30 } }, hit);
+                    self.folds += 1;
+                },
+                .collapsed => |target| self.opened = target,
+                .tool => return error.UnexpectedTool,
+            }
         }
         fn focus(raw: *anyopaque, _: *vxfw.EventContext) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1985,7 +1998,7 @@ test "FeedView an open step folds from anywhere on its heading row through the h
     var view: Self = .{
         .window = window,
         .anchor = &anchor,
-        .handler = .{ .userdata = &actions, .on_fold = Actions.fold, .on_click = Actions.open, .on_focus = Actions.focus, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+        .handler = .{ .userdata = &actions, .on_action = Actions.act, .on_focus = Actions.focus, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
     };
     view.present(.{ .caps = .{ .width = .unicode } });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2027,6 +2040,8 @@ test "FeedView an open step folds from anywhere on its heading row through the h
         .{ .row = input_label, .col = Find.col(surface, input_label, "I"), .act = .select },
         .{ .row = input_more, .col = Find.col(surface, input_more, "┄"), .act = .input },
         .{ .row = input_more, .col = Find.col(surface, input_more, "4"), .act = .input },
+        .{ .row = input_more, .col = 0, .act = .select },
+        .{ .row = input_more, .col = 39, .act = .select },
         .{ .row = output_label, .col = Find.col(surface, output_label, "O"), .act = .select },
         .{ .row = output_more, .col = Find.col(surface, output_more, "┄"), .act = .output },
         .{ .row = Find.row(surface, "edited").?, .col = 1, .act = .select },
@@ -2035,15 +2050,90 @@ test "FeedView an open step folds from anywhere on its heading row through the h
         errdefer std.debug.print("row {d} col {d} expected {s}\n", .{ case.row, case.col, @tagName(case.act) });
         const before = actions;
         actions.opened = null;
+        try retryMouse(&view, &ctx, .{ .row = case.row, .col = case.col }, .motion);
+        try std.testing.expectEqual(case.act != .select, view.hover.pointing);
         try retryMouse(&view, &ctx, .{ .row = case.row, .col = case.col }, .press);
         try retryMouse(&view, &ctx, .{ .row = case.row, .col = case.col }, .release);
         try std.testing.expectEqual(before.folds + @intFromBool(case.act == .fold), actions.folds);
         try std.testing.expectEqual(before.selected + @intFromBool(case.act == .select), actions.selected);
         switch (case.act) {
-            .input, .output => try std.testing.expectEqual(if (case.act == .input) fold.Side.input else fold.Side.output, window.messageAt(actions.opened.?).?.part.?),
+            .input, .output => try std.testing.expectEqual(if (case.act == .input) fold.Side.input else fold.Side.output, actions.opened.?.part.?),
             .fold, .select => try std.testing.expect(actions.opened == null),
         }
         _ = try testFrame(&view, arena.allocator(), 40, height);
+    }
+}
+
+test "FeedView sent more and show less hover and click only their painted labels" {
+    const Actions = struct {
+        opened: ?View.Collapsed = null,
+        fn act(raw: *anyopaque, _: *vxfw.EventContext, action: Action) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.opened = action.collapsed;
+        }
+        fn focus(_: *anyopaque, _: *vxfw.EventContext) !void {}
+    };
+    const target: View.Collapsed = .{ .position = 20, .ordinal = 0, .content = .{ .text = .{ .length = 200, .digest = @splat(0) } } };
+    inline for (.{ View.Mark.summary ++ "┄ 4 more lines" ++ View.Mark.reset, View.Mark.summary ++ "┄" ++ View.Mark.reset ++ " show less" }, .{ "…", "w" }) |label, narrow_glyph| {
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        var sent: viewport.Sized(256, true) = .{};
+        try sent.append(PendingText.user_message_on ++ "a sent message body\n" ++ label ++ PendingText.user_message_off ++ "\n");
+        try sent.prepare();
+        var marks: [1]resident.MessageTarget = undefined;
+        try window.append(&.{
+            .{ .key = .{ .position = 10 }, .text = .{ .bytes = "one\ntwo\nthree\nfour\nfive\nsix\n" } },
+            .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&sent), .messages = resident.markTargets(&sent, &.{target}, &marks) },
+        });
+        var anchor: Feed = .{};
+        var actions: Actions = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_action = Actions.act, .on_focus = Actions.focus, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+        view.present(.{ .caps = .{ .width = .unicode } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+        const surface = try testFrame(&view, alloc, 40, 6);
+        var mark: ?Cell = null;
+        for (0..surface.size.height) |row| for (0..surface.size.width) |col| {
+            if (std.mem.eql(u8, testCell(surface, row, col), "┄")) mark = .{ .row = @intCast(row), .col = @intCast(col) };
+        };
+        var label_cell = mark orelse return error.MissingSummary;
+        label_cell.col += 2;
+        const outside = Cell{ .row = label_cell.row, .col = label_cell.col - 3 };
+        try retryMouse(&view, &ctx, outside, .motion);
+        try std.testing.expect(!view.hover.pointing);
+        try retryMouse(&view, &ctx, outside, .press);
+        try retryMouse(&view, &ctx, outside, .release);
+        try std.testing.expect(actions.opened == null);
+        try retryMouse(&view, &ctx, label_cell, .motion);
+        try std.testing.expect(view.hover.pointing);
+        try retryMouse(&view, &ctx, label_cell, .press);
+        const hovered = try testFrame(&view, alloc, 40, 6);
+        const row: u16 = @intCast(label_cell.row);
+        const col: u16 = @intCast(label_cell.col);
+        try std.testing.expect(!std.meta.eql(surface.readCell(col, row).style, hovered.readCell(col, row).style));
+        try std.testing.expectEqual(surface.readCell(col - 3, row).style, hovered.readCell(col - 3, row).style);
+        try retryMouse(&view, &ctx, label_cell, .release);
+        try std.testing.expectEqualDeep(target, actions.opened.?);
+        actions.opened = null;
+        try retryMouse(&view, &ctx, label_cell, .press);
+        view.scroll(-2);
+        try retryMouse(&view, &ctx, label_cell, .release);
+        try std.testing.expect(actions.opened == null);
+
+        anchor.follow();
+        const narrow = try testFrame(&view, alloc, 9, 20);
+        var visible_label: ?Cell = null;
+        for (0..narrow.size.height) |y| for (0..narrow.size.width) |x| {
+            if (std.mem.eql(u8, testCell(narrow, y, x), narrow_glyph)) visible_label = .{ .row = @intCast(y), .col = @intCast(x) };
+        };
+        const visible = visible_label orelse return error.MissingNarrowSummary;
+        try retryMouse(&view, &ctx, visible, .motion);
+        try std.testing.expect(view.hover.pointing);
+        try retryMouse(&view, &ctx, visible, .press);
+        try retryMouse(&view, &ctx, visible, .release);
+        try std.testing.expectEqualDeep(target, actions.opened.?);
     }
 }
 
@@ -2208,7 +2298,7 @@ fn feedHoverWitness(comptime kind: enum { peer, summary }) !void {
     const Actions = struct {
         messages: usize = 0,
         opened: usize = 0,
-        fn click(raw: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {
+        fn click(raw: *anyopaque, _: *vxfw.EventContext, _: Action) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.messages += 1;
         }
@@ -2222,13 +2312,14 @@ fn feedHoverWitness(comptime kind: enum { peer, summary }) !void {
     defer std.testing.allocator.destroy(window);
     const Text = @import("TerminalText.zig");
     var prepared: viewport.Sized(1024, true) = .{};
-    try prepared.append(View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ 4 more summaries" ++ View.Mark.reset ++ "\nplain " ++ Text.link_open ++ Text.session_link ++ "k7m2qx" ++ Text.link_end ++ "Review this plan" ++ Text.link_close ++ " end\n");
+    const summary_label = "┄ 9 more lines";
+    try prepared.append(View.Mark.summary ++ summary_label ++ View.Mark.reset ++ "\n" ++ View.Mark.summary ++ "┄ 4 more summaries" ++ View.Mark.reset ++ "\nplain " ++ Text.link_open ++ Text.session_link ++ "k7m2qx" ++ Text.link_end ++ "Review this plan" ++ Text.link_close ++ " end\n");
     try prepared.prepare();
     const message: View.Collapsed = .{ .position = 44, .ordinal = 3, .content = .{ .text = .{ .length = 10, .digest = @splat(2) } } };
     try window.append(&.{.{ .key = .{ .position = 50 }, .text = resident.Text.fromDocument(&prepared), .messages = &.{.{ .offset = 0, .target = message }} }});
     var anchor: Feed = .{};
     var actions: Actions = .{};
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_click = Actions.click, .on_open = Actions.open, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_action = Actions.click, .on_open = Actions.open, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
     view.present(.{ .caps = .{ .width = .unicode } });
     const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2262,15 +2353,20 @@ fn feedHoverWitness(comptime kind: enum { peer, summary }) !void {
         try std.testing.expectEqual(@as(usize, if (width == 14) 2 else 1), label_count);
         if (kind == .summary) {
             var summary: ?Hover.Rect = null;
-            for (view.hover.targets) |rect| if (view.rowPosition(@intCast(rect.row)).?.offset == 0) {
-                try std.testing.expect(summary == null);
-                summary = rect;
-            };
+            for (0..initial.size.height) |row| {
+                if (std.mem.eql(u8, testCell(initial, row, 0), "┄")) {
+                    summary = .{ .row = @intCast(row), .width = @intCast(display_text.width(summary_label, .{ .viewport = .unicode })) };
+                    break;
+                }
+            }
             const target = summary orelse return error.MissingMessageSummary;
             for ([_]Hover.Rect{ target, aggregate orelse return error.MissingAggregateSummary, prose orelse return error.MissingProse }, 0..) |rect, index| {
                 try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(rect.row), .col = @intCast(rect.col), .button = .none, .mods = .{}, .type = .motion } });
                 const hovered = try testFrame(&view, arena.allocator(), width, 12);
-                for (0..width) |col| try std.testing.expectEqual(if (index == 0) hover else initial.readCell(col, @intCast(rect.row)).style.bg, hovered.readCell(col, @intCast(rect.row)).style.bg);
+                for (0..width) |col| {
+                    const expected = if (index == 0 and col < target.width) hover else initial.readCell(col, @intCast(rect.row)).style.bg;
+                    try std.testing.expectEqual(expected, hovered.readCell(col, @intCast(rect.row)).style.bg);
+                }
                 try std.testing.expectEqual(index == 0, view.hover.pointing);
                 try std.testing.expect(view.selection == null and actions.messages == 0 and actions.opened == 0);
             }
@@ -2303,7 +2399,7 @@ fn feedHoverWitness(comptime kind: enum { peer, summary }) !void {
 
 test "FeedView hover and drag highlight measure each visible line a bounded number of times" {
     const Actions = struct {
-        fn click(_: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {}
+        fn click(_: *anyopaque, _: *vxfw.EventContext, _: Action) !void {}
         fn open(_: *anyopaque, _: *vxfw.EventContext, _: []const u8) !void {}
     };
     var unused: u8 = 0;
@@ -2317,7 +2413,7 @@ test "FeedView hover and drag highlight measure each visible line a bounded numb
         for (0..height) |line| @memcpy(text[2 * line ..][0..2], "x\n");
         try window.append(&.{.{ .key = .{ .position = 10 }, .text = .{ .bytes = text } }});
         var anchor: Feed = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &unused, .on_click = Actions.click, .on_open = Actions.open, .on_retry = RetryClicks.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &unused, .on_action = Actions.click, .on_open = Actions.open, .on_retry = RetryClicks.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         _ = try testFrame(&view, arena.allocator(), 8, height);
@@ -2343,12 +2439,12 @@ const QuoteFixture = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if ((try self.input.insertQuote(ctx.alloc, target, body)) == .redraw) self.inserted += 1;
     }
-    fn click(raw: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {
+    fn click(raw: *anyopaque, _: *vxfw.EventContext, _: Action) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.clicked += 1;
     }
     fn handler(self: *@This()) Handler {
-        return .{ .userdata = self, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll, .on_click = click, .quote = .{ .begin = begin, .insert = insert } };
+        return .{ .userdata = self, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll, .on_action = click, .quote = .{ .begin = begin, .insert = insert } };
     }
 };
 
@@ -3365,7 +3461,7 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
             @memcpy(self.uri[0..uri.len], uri);
             self.len = uri.len;
         }
-        fn click(raw: *anyopaque, ctx: *vxfw.EventContext, _: resident.Point) !void {
+        fn click(raw: *anyopaque, ctx: *vxfw.EventContext, _: Action) !void {
             try focus(raw, ctx);
         }
         fn focus(raw: *anyopaque, _: *vxfw.EventContext) !void {
@@ -3388,7 +3484,7 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document) }});
     var anchor: Feed = .{};
     var actions: Actions = .{};
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_external = Actions.external, .on_click = Actions.click, .on_focus = Actions.focus, .on_notice = Actions.notice, .on_scroll = Actions.scroll } };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_external = Actions.external, .on_action = Actions.click, .on_focus = Actions.focus, .on_notice = Actions.notice, .on_scroll = Actions.scroll } };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };

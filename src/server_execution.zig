@@ -482,6 +482,7 @@ const ModelAuthenticatingSlot = struct {
 
 const ModelRefreshingSlot = struct {
     owner: AttemptOwner,
+    name: ?connection.Name = null,
     refresh: providers.Credential.Refresh,
     request_id: protocol.Bounded(256),
     requested: bool = false,
@@ -2242,8 +2243,9 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
             .find_tools => runFindTools(run, input),
             .message_agent => runMessageAgent(run, input),
             .stop_action => runStopAction(run, input),
-            .read_transcript => runCoreRead(run, input, read_transcript),
-            .search_sessions => runCoreRead(run, input, search_sessions),
+            .read_transcript => runCoreRead(run, input, run.shared.store, read_transcript),
+            .search_sessions => runCoreRead(run, input, run.shared.store, search_sessions),
+            .list_models => runCoreRead(run, input, run, ListModels),
             .start_agent => runStartAgent(run, input),
             .skill => runSkill(run, input),
         },
@@ -2396,10 +2398,11 @@ fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
     return out.written();
 }
 
-noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, comptime reader: type) execution_turn.Admission {
+noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, context: anytype, comptime reader: type) execution_turn.Admission {
     var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena.deinit();
-    reader.run(run.shared.store, arena.allocator(), input, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+    const faults = run.shared.probes.storeFaults(.action_result);
+    reader.run(context, arena.allocator(), input, faults) catch |err| switch (err) {
         error.OutOfMemory => return .retry_later,
         error.StaleActionAttemptBinding => return .admitted,
         else => {
@@ -2409,6 +2412,64 @@ noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, c
     };
     return .admitted;
 }
+
+const ListModels = struct {
+    fn run(run_state: *Run, arena: std.mem.Allocator, input: *const store_module.CoreActionInput, faults: store_module.Faults) !void {
+        const store = run_state.shared.store;
+        const request = (try read(store, arena, input)) orelse {
+            _ = try store.failCoreCall(input.binding, "Use an optional connection name or model ID, and an optional boolean refresh.", faults);
+            return;
+        };
+        const query: ModelLists.Query = if (request.model) |id| .{ .model = id } else .{ .connection = request.connection orelse input.calling_connection };
+        const facts = try store.readModelCatalog(arena);
+        const lists = run_state.shared.model_lists;
+        if (request.refresh) {
+            _ = lists.request(switch (query) {
+                .connection => |name| name,
+                .model => null,
+            });
+            run_state.shared.lifecycle.wakeDispatch();
+        }
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{");
+        try lists.writeDiscovery(&out.writer, facts, run_state.shared.usage, query);
+        try out.writer.writeAll(",\"presets\":[");
+        for (run_state.settings.presets, 0..) |preset, index| {
+            if (index != 0) try out.writer.writeByte(',');
+            try std.json.Stringify.encodeJsonString(preset.name, .{}, &out.writer);
+        }
+        try out.writer.writeAll("]}");
+        _ = try store.succeedCoreCall(input.binding, out.written(), faults);
+    }
+
+    const Request = struct {
+        connection: ?connection.Name = null,
+        model: ?[]const u8 = null,
+        refresh: bool = false,
+    };
+
+    fn read(store: *store_module.Store, arena: std.mem.Allocator, input: *const store_module.CoreActionInput) !?Request {
+        if (input.arguments.length > 4096) return null;
+        const bytes = try arena.alloc(u8, @intCast(input.arguments.length));
+        try store.readCoreArguments(input, bytes);
+        return parse(arena, bytes);
+    }
+
+    fn parse(arena: std.mem.Allocator, bytes: []const u8) !?Request {
+        const Parsed = struct { connection: ?[]const u8 = null, model: ?[]const u8 = null, refresh: bool = false };
+        const parsed = std.json.parseFromSliceLeaky(Parsed, arena, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (parsed.connection != null and parsed.model != null) return null;
+        if (parsed.model) |id| if (!@import("model_capability.zig").validModelSyntax(id)) return null;
+        return .{
+            .connection = if (parsed.connection) |name| connection.Name.parse(name) orelse return null else null,
+            .model = parsed.model,
+            .refresh = parsed.refresh,
+        };
+    }
+};
 
 noinline fn runStopAction(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
     var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
@@ -3056,7 +3117,7 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
     switch (queue.step(worker.idle())) {
         .wait => return false,
         .take_authentication => |claim| return advanceAuthentication(run, reactor, claim, request),
-        .take_refresh => |claim| return advanceRefresh(run, claim),
+        .take_refresh => |claim| return advanceRefresh(run, reactor, claim),
         .take_listing => |kind| return advanceListingAuthentication(run, reactor, worker, kind, listings.getPtr(kind)),
         .request_sign_in => |claim| {
             claim.active.requested = true;
@@ -3079,8 +3140,16 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
     return true;
 }
 
+fn takeAuthentication(worker: *AuthWorker, reactor: *provider.Reactor, name: ?connection.Name) ?AuthWorker.Result {
+    const result = worker.take() orelse return null;
+    if (result == .failed) if (name) |selected| {
+        if (providers.Credential.routingOwnerAfterLeaseFailure(result.failed)) |owner| _ = reactor.bindOwner(selected, owner);
+    };
+    return result;
+}
+
 noinline fn advanceListingAuthentication(run: *Run, reactor: *provider.Reactor, worker: *AuthWorker, kind: listing_slot.ListingSlot, work: *ListingWork) bool {
-    const result = worker.take() orelse return false;
+    const result = takeAuthentication(worker, reactor, slotConnection(run, kind).?.name) orelse return false;
     work.auth = .none;
     switch (result) {
         .ready => |lease| {
@@ -3096,8 +3165,8 @@ noinline fn advanceListingAuthentication(run: *Run, reactor: *provider.Reactor, 
     return true;
 }
 
-fn advanceRefresh(run: *Run, claim: RefreshClaim) bool {
-    const result = run.auth_worker.?.take() orelse return false;
+fn advanceRefresh(run: *Run, reactor: *provider.Reactor, claim: RefreshClaim) bool {
+    const result = takeAuthentication(run.auth_worker.?, reactor, claim.active.name) orelse return false;
     const active = claim.active.*;
     if (!active.cancelled) {
         const rejected: store_module.ModelFailure = .{ .correlated = .{ .code = "provider_http_401", .request_id = active.request_id, .report = .empty } };
@@ -3126,10 +3195,12 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
         return true;
     };
     if (!claimed) return false;
+    const name = if (slot.provider.transfer.routedTurn()) |key| key.provider else null;
     slot.provider.transfer.deinit();
     retireAnsweredResponse(response);
     moveSlot(run, slot, .model_refreshing, .{
         .owner = owner,
+        .name = name,
         .refresh = refresh,
         .request_id = answered.request_id,
     });
@@ -3138,7 +3209,7 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
 
 fn advanceAuthentication(run: *Run, reactor: *provider.Reactor, claim: AuthenticationClaim, request: *provider.PreparedRequest) bool {
     const worker = run.auth_worker.?;
-    const result = worker.take();
+    const result = takeAuthentication(worker, reactor, request.provider);
     const active = claim.active;
     const slot = claim.slot;
     const decision = execution.modelDecision(.{ .authenticating = .{
@@ -4122,6 +4193,183 @@ test "authentication handoff borrows the sole credential lease and releases it o
     }
 }
 
+test "definite signed-out listing and usage authentication drops only that connection's account and rejects obsolete replies" {
+    const io = std.testing.io;
+    const names = [_]connection.Name{ connection.Name.parse("work").?, connection.Name.parse("home").? };
+    for ([_]bool{ false, true }) |listing| {
+        var served: providers.Providers = .{};
+        try served.table.set(names[0], .{
+            .endpoint = "http://127.0.0.1:1/backend-api/codex/responses",
+            .credential = if (listing) .{ .chatgpt_plan = .{ .path = "/unused" } } else .{ .chatgpt_device = .{ .path = "/unused" } },
+            .list = if (listing) .chatgpt_plan else null,
+        });
+        var host: Fixture = .{
+            .io = io,
+            .allocator = std.testing.allocator,
+            .lease = undefined,
+            .store = undefined,
+            .providers = &served,
+            .model_lists = .init(io, std.testing.allocator, &served, &.{}),
+        };
+        defer host.model_lists.deinit();
+        var parts: TestParts = undefined;
+        parts.attach(&host, undefined);
+        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+        run.credentials = .{ .allocator = std.testing.allocator, .io = io };
+        defer run.credentials.deinit();
+        var states: turn_states_module.PerConnection = undefined;
+        try states.init(&names, &host.usage, 1);
+        defer states.deinit();
+        try states.grow(1);
+        var endpoints: connection_names.NameArray([]const u8) = .{};
+        try endpoints.set(names[0], served.get(names[0]).?.endpoint);
+        var reactor: provider.Reactor = undefined;
+        try reactor.initForTesting(std.testing.allocator, io, .{
+            .endpoints = endpoints,
+            .capacity = 1,
+            .inactivity_seconds = 1,
+            .observation = .{ .turn_state = states.sink() },
+            .scratch_path = "/unused",
+            .budget = .{ .used = &host.scratch_used, .limit = 1 },
+            .credentials = &run.credentials,
+        });
+        defer reactor.deinit();
+        const owner: provider.RoutingOwner = @splat(1);
+        const before = reactor.bindOwner(names[0], owner);
+        const sibling = reactor.bindOwner(names[1], owner);
+        var scratch: [usage_fetch.parse_scratch_bytes]u8 = undefined;
+        const body = "{\"rate_limit\":{\"primary_window\":{\"used_percent\":25,\"limit_window_seconds\":18000}}}";
+        recordUsage(&run, names[0], before, .of("ada@example.com"), body, &scratch);
+        recordUsage(&run, names[1], sibling, .of("bob@example.com"), body, &scratch);
+        const old_fact = host.usage.fact(names[0]);
+        const sibling_fact = host.usage.fact(names[1]);
+        try std.testing.expectEqualStrings("ada@example.com", old_fact.account.slice());
+        try std.testing.expectEqual(@as(f64, 25), old_fact.reading.?.primary.?.used_percent);
+        states.get(names[0]).capture(1, before, "old-route");
+        var worker: AuthWorker = .{ .io = io };
+        const kind = listing_slot.ListingSlot.ofConnection(0);
+        var work: ListingWork = .{ .fetch = undefined, .credential = null, .response = null };
+        for ([_]anyerror{ error.FileNotFound, error.AccessDenied, error.InvalidRecord, error.RefreshRequestNotSent, error.RefreshRequiresLogin, error.RefreshTokenExpired }) |err| {
+            work.auth = .requested;
+            worker.state = .{ .failed = err };
+            try std.testing.expect(advanceListingAuthentication(&run, &reactor, &worker, kind, &work));
+            try std.testing.expectEqualDeep(old_fact, host.usage.fact(names[0]));
+        }
+        work.auth = .requested;
+        worker.state = .{ .failed = error.SignedOut };
+        try std.testing.expect(advanceListingAuthentication(&run, &reactor, &worker, kind, &work));
+        try std.testing.expectEqualDeep(ConnectionUsage.Fact{}, host.usage.fact(names[0]));
+        recordUsage(&run, names[0], before, .of("ada@example.com"), body, &scratch);
+        states.get(names[0]).capture(1, before, "late-route");
+        try std.testing.expectEqualDeep(ConnectionUsage.Fact{}, host.usage.fact(names[0]));
+        const returning = reactor.bindOwner(names[0], owner);
+        try std.testing.expect(returning != before);
+        try std.testing.expectEqualStrings("", states.get(names[0]).replay(1, owner).value);
+        recordUsage(&run, names[0], before, .of("ada@example.com"), body, &scratch);
+        try std.testing.expectEqualDeep(ConnectionUsage.Fact{}, host.usage.fact(names[0]));
+        recordUsage(&run, names[0], returning, .of("ada@example.com"), body, &scratch);
+        try std.testing.expectEqualStrings("ada@example.com", host.usage.fact(names[0]).account.slice());
+        try std.testing.expectEqual(@as(f64, 25), host.usage.fact(names[0]).reading.?.primary.?.used_percent);
+        try std.testing.expectEqualDeep(sibling_fact, host.usage.fact(names[1]));
+    }
+}
+
+test "definite signed-out model authentication and refresh clear usage even after cancellation" {
+    const io = std.testing.io;
+    const names = [_]connection.Name{ connection.Name.parse("work").?, connection.Name.parse("home").? };
+    for ([_]bool{ false, true }) |refreshing| {
+        for ([_]bool{ false, true }) |cancelled| {
+            for ([_]anyerror{ error.AccessDenied, error.SignedOut }) |err| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_module.Store = undefined;
+                try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, io, .{});
+                defer storage.close() catch unreachable;
+                const session = try store_module.testing.configureTestSession(&storage, "signed-out-config");
+                try store_module.testingSubmitMessage(&storage, &tmp, "signed-out-message", "signed-out-message", session.slice(), "hello");
+                var admitted = (try storage.admitNextModelAttempt(.{})).?;
+                var host: Fixture = .{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+                var parts: TestParts = undefined;
+                parts.attach(&host, undefined);
+                var records: [1]execution.CustodyRecord = @splat(.{});
+                var execution_state: execution_owner.Execution = undefined;
+                execution_state.init(&records, null, &parts.lifecycle, &host.scratch_used, null);
+                var worker: AuthWorker = .{ .io = io, .state = .{ .failed = err } };
+                var run: Run = .{
+                    .shared = testing_parts.sharedOf(&host),
+                    .settings = testing_parts.settingsOf(&host),
+                    .execution = &execution_state,
+                    .custody = &execution_state.custody,
+                    .auth_worker = &worker,
+                    .scratch_budget = .{ .used = &host.scratch_used, .limit = 1 },
+                };
+                run.credentials = .{ .allocator = std.testing.allocator, .io = io };
+                defer run.credentials.deinit();
+                var states: turn_states_module.PerConnection = undefined;
+                try states.init(&names, &host.usage, 1);
+                defer states.deinit();
+                var reactor: provider.Reactor = undefined;
+                try reactor.initForTesting(std.testing.allocator, io, .{
+                    .endpoints = .{},
+                    .capacity = 1,
+                    .inactivity_seconds = 1,
+                    .observation = .{ .turn_state = states.sink() },
+                    .scratch_path = "/unused",
+                    .budget = run.scratch_budget.?,
+                    .credentials = &run.credentials,
+                });
+                defer reactor.deinit();
+                const epoch = reactor.bindOwner(names[0], @splat(1));
+                const sibling = reactor.bindOwner(names[1], @splat(1));
+                var scratch: [usage_fetch.parse_scratch_bytes]u8 = undefined;
+                const body = "{\"rate_limit\":{\"primary_window\":{\"used_percent\":25,\"limit_window_seconds\":18000}}}";
+                recordUsage(&run, names[0], epoch, .of("ada@example.com"), body, &scratch);
+                recordUsage(&run, names[1], sibling, .of("bob@example.com"), body, &scratch);
+                const before = host.usage.fact(names[0]);
+                const sibling_before = host.usage.fact(names[1]);
+                const token = execution_state.custody.reserve().?;
+                const binding = try execution_state.custody.attach(token, &admitted.permit);
+                var entries: [1]SlotTable.Entry = undefined;
+                run.slots = testSlots(&entries, &.{if (refreshing) .{ .model_refreshing = .{
+                    .owner = .{ .token = token, .binding = binding, .purpose = .assistant_response },
+                    .refresh = .{ .source = .{ .path = "/unused", .wire = .codex_device, .refresh = .synthetic }, .generation = 1 },
+                    .request_id = .{},
+                    .name = names[0],
+                    .requested = true,
+                    .cancelled = cancelled,
+                } } else .{ .model_authenticating = .{
+                    .owner = .{ .token = token, .binding = binding },
+                    .requested = true,
+                    .cancelled = cancelled,
+                } }});
+                var request: provider.PreparedRequest = undefined;
+                if (!refreshing) request = .{
+                    .file = try tmp.dir.createFile(io, "request", .{ .read = true }),
+                    .length = 0,
+                    .charged = 0,
+                    .structured_output = false,
+                    .provider = names[0],
+                    .codec = .@"openai-responses/1",
+                    .headers = .{ .count = 0 },
+                };
+                var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+                try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+                const expected: ConnectionUsage.Fact = if (err == error.SignedOut) .{} else before;
+                try std.testing.expectEqualDeep(expected, host.usage.fact(names[0]));
+                recordUsage(&run, names[0], epoch, .of("ada@example.com"), body, &scratch);
+                if (err == error.SignedOut) try std.testing.expectEqualDeep(expected, host.usage.fact(names[0]));
+                try std.testing.expectEqualDeep(sibling_before, host.usage.fact(names[1]));
+                try execution_state.custody.checkFree(token);
+                try std.testing.expect(host.lifecycle.launchAllowed());
+                if (!cancelled) {
+                    const code = if (err == error.SignedOut) "provider_sign_in_required" else "provider_authentication_backend_failed";
+                    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code=?2", .{ binding.operation_id, code }));
+                }
+            }
+        }
+    }
+}
+
 test "a leased model list waits behind every model slot, and its lease always goes back" {
     const credentials = @import("codex_credentials.zig");
     const credential_policy = @import("codex_credential_policy.zig");
@@ -4224,7 +4472,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     run.slots.set(run.slots.at(0), waiting);
     try std.testing.expect(!advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
     try std.testing.expect(!run.slots.at(0).model_authenticating.requested);
-    worker.state = .{ .failed = error.FileNotFound };
+    worker.state = .{ .failed = error.SignedOut };
     try std.testing.expect(host.model_lists.live.get(chatgpt).? == .pending);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
     try std.testing.expect(work.auth == .none and worker.state == .idle and !reactor.listingPending());
@@ -4623,7 +4871,12 @@ test "forced refresh captures retire before custody publication across Store cla
         const slot = fixture.run.slots.at(0);
         fixture.run.credentials = .{ .allocator = std.testing.allocator, .io = io };
         defer fixture.run.credentials.deinit();
+        const selected = provider_route.nameOf(.codex);
+        var states: turn_states_module.PerConnection = undefined;
+        try states.init(&.{selected}, &fixture.host.usage, 1);
+        defer states.deinit();
         try fixture.reactor.init(std.testing.allocator, io, .{
+            .observation = .{ .turn_state = states.sink() },
             .credentials = &fixture.run.credentials,
             .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }),
             .capacity = 1,
@@ -4644,7 +4897,21 @@ test "forced refresh captures retire before custody publication across Store cla
             .provider = provider_route.nameOf(.codex),
             .codec = .@"openai-responses/1",
             .headers = .{ .count = 0 },
-        }, binding, .{ .response_workspace_bytes = @sizeOf(PendingFailure) }, &retained);
+        }, binding, .{
+            .response_workspace_bytes = @sizeOf(PendingFailure),
+            .routing = .{ .turn_id = binding.turn_id, .owner = @splat(1) },
+        }, &retained);
+        const epoch = slot.provider.transfer.routedTurn().?.epoch;
+        fixture.host.usage.nameAccount(selected, epoch, "ada@example.com");
+        fixture.host.usage.record(.{
+            .binding = binding,
+            .provider = selected,
+            .epoch = epoch,
+            .status = 200,
+            .observed_at = 1,
+            .seen = 1,
+            .primary = .{ .used = .{ .value = 25 }, .minutes = .{ .value = 300 } },
+        });
         defer if (slot.* == .provider) {
             slot.provider.transfer.deinit();
             finishCustodyNow(&fixture.run, slot);
@@ -4695,7 +4962,10 @@ test "forced refresh captures retire before custody publication across Store cla
             try fixture.execution.custody.checkAttached(token, .{ .model = binding });
             try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
             try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
-            finishCustodyNow(&fixture.run, slot);
+            var worker: AuthWorker = .{ .io = io, .state = .{ .failed = error.SignedOut } };
+            fixture.run.auth_worker = &worker;
+            try std.testing.expect(advanceRefresh(&fixture.run, &fixture.reactor, .{ .slot = slot, .active = &slot.model_refreshing }));
+            try std.testing.expectEqualDeep(ConnectionUsage.Fact{}, fixture.host.usage.fact(selected));
         } else {
             try std.testing.expect(slot.* == .free);
             if (kind == .declined) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code='provider_http_401'", .{binding.operation_id}));
@@ -7452,4 +7722,23 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     try poll.waitUntil(io, poll.after(io, .fromSeconds(30)), &second, Drive.reached);
     try std.testing.expectEqual(@as(usize, 3), script.requests.load(.acquire));
     listening.finish();
+}
+
+test "list_models accepts one selector and a refresh flag" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try std.testing.expectEqual(ListModels.Request{}, (try ListModels.parse(arena, "{}")).?);
+    const explicit = (try ListModels.parse(arena, "{\"connection\":\"work\",\"refresh\":true}")).?;
+    try std.testing.expect(explicit.connection.?.eql(connection.Name.parse("work").?));
+    try std.testing.expect(explicit.refresh);
+    const model = (try ListModels.parse(arena, "{\"model\":\"gpt-6.2-sol\"}")).?;
+    try std.testing.expectEqualStrings("gpt-6.2-sol", model.model.?);
+    for ([_][]const u8{
+        "{\"connection\":\"work\",\"model\":\"gpt-6.2-sol\"}",
+        "{\"connection\":\"bad name\"}",
+        "{\"model\":\"\"}",
+        "{\"refresh\":\"yes\"}",
+        "{\"unknown\":true}",
+    }) |input| try std.testing.expect((try ListModels.parse(arena, input)) == null);
 }

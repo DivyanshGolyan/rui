@@ -281,7 +281,7 @@ pub fn checkStartAgentWithPresets(arena: std.mem.Allocator, bytes: []const u8, p
         };
         const preset = for (presets) |*entry| {
             if (std.mem.eql(u8, name, entry.name)) break entry;
-        } else return refusedField(arena, name, "is an unknown preset (preset)");
+        } else return refusedField(arena, name, "is an unknown preset (preset). Call list_models for configured preset names, or ask the user for the exact preset name");
         var fields = preset.spec.iterator();
         while (fields.next()) |entry| try spec.put(arena, entry.key_ptr.*, entry.value_ptr.*);
     } else if (!top.contains("spec")) return refused("spec is required");
@@ -325,15 +325,14 @@ fn parseAgentSpecFor(arena: std.mem.Allocator, spec: std.json.ObjectMap, configu
     if (spec.contains("parent")) return refused("spec.parent: parent is only valid on Session creation");
     if (inherits_parent) {
         if (spec.contains("workspace")) return refused("spec.workspace: an agent always works in your Workspace");
-        if (spec.contains("provider")) return refused("spec.provider: an agent always uses your provider");
-        if (spec.contains("connection")) return refused("spec.connection: an agent always uses your connection");
+        if (spec.contains("provider")) return refused("spec.provider: use spec.connection to select a connection");
     }
     if (try protocol.parseAgentSpec(wire_request.Custody, arena, spec, configuration)) |reason|
         return .{ .rejected = reason };
     if (protocol.missingCreatingSetting(configuration)) |name|
         return .{ .rejected = try std.fmt.allocPrint(arena, "spec.{s} is required", .{name}) };
     if (configuration.provider.state == .value and connection.Name.parse(configuration.provider.value.slice()) == null)
-        return refused("spec.provider must be a provider name");
+        return refused("spec.connection must be a connection name");
     if (configuration.workspace.state == .value and configuration.workspace.value.len == 0)
         return refused("spec.workspace must be a Workspace path");
     if (configuration.model.state == .value and configuration.model.value.len == 0) return refused("spec.model must be a model name");
@@ -474,7 +473,7 @@ test "a start_agent call's arguments carry a task and a whole spec without a pro
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":0,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.compactAt must be a positive number of tokens" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[],\"permissionMode\":\"never\",\"label\":null}}", .refusal = "spec.permissionMode must be ask or bypass" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"workspace\":\"/\"}}", .refusal = "spec.workspace: an agent always works in your Workspace" },
-        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"provider\":\"codex\"}}", .refusal = "spec.provider: an agent always uses your provider" },
+        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"provider\":\"codex\"}}", .refusal = "spec.provider: use spec.connection to select a connection" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"note\":1," ++ spec ++ "}", .refusal = "note is not a start_agent field" },
         .{ .arguments = "{\"task\":\"read\",\"task\":\"again\",\"attached\":true," ++ spec ++ "}", .refusal = "a field appears more than once" },
         .{ .arguments = "[]", .refusal = "the arguments are not one JSON object" },
@@ -678,7 +677,7 @@ test "core_tools sparse specs leave Workspace completeness to Host and preserve 
         .{ .spec = "{\"tools\":[\"bash\"]}", .direct = "spec.model", .agent = "spec.model" },
         .{ .spec = "{\"model\":\"custom\",\"tools\":[\"bash\"],\"workspace\":\"/\"}", .agent = "spec.workspace" },
         .{ .spec = "{\"model\":\"custom\",\"workspace\":\"\"}", .direct = "spec.workspace", .agent = "spec.workspace" },
-        .{ .spec = "{\"model\":\"custom\",\"connection\":\"openai\"}", .agent = "spec.connection" },
+        .{ .spec = "{\"model\":\"custom\",\"connection\":\"openai\"}" },
         .{ .spec = "{\"model\":\"custom\",\"parent\":\"k7m2qx\"}", .direct = "spec.parent", .agent = "spec.parent" },
         .{ .spec = "{\"model\":\"custom\",\"tools\":null}", .direct = "spec.tools", .agent = "spec.tools" },
         .{ .spec = "{\"model\":\"custom\",\"loadedTools\":null}", .direct = "spec.loadedTools", .agent = "spec.loadedTools" },
@@ -941,14 +940,15 @@ test "presets resolve start_agent overrides including explicit null before check
     defer memory.deinit();
     const arena = memory.allocator();
     const spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena,
-        \\{"model":"model-a","effort":"low","compactAt":1000,"tools":["bash"],"permissionMode":"ask","instructions":"Preset text","outputSchema":{"type":"object"},"label":"Preset label"}
+        \\{"model":"model-a","connection":"openai","effort":"low","compactAt":1000,"tools":["bash"],"permissionMode":"ask","instructions":"Preset text","outputSchema":{"type":"object"},"label":"Preset label"}
     , .{})).object;
     const presets = [_]Preset{.{ .name = "review", .spec = spec }};
     const start = try arena.create(StartAgent);
     const checked = try checkStartAgentWithPresets(arena,
-        \\{"task":"read","attached":true,"preset":"review","spec":{"model":"model-b","effort":null,"tools":[],"outputSchema":null,"label":null}}
+        \\{"task":"read","attached":true,"preset":"review","spec":{"model":"model-b","connection":"codex","effort":null,"tools":[],"outputSchema":null,"label":null}}
     , &presets, start);
     try std.testing.expect(checked == .accepted);
+    try std.testing.expectEqualStrings("codex", start.configuration.provider.value.slice());
     try std.testing.expectEqualStrings("model-b", start.configuration.model.value.slice());
     try std.testing.expectEqualStrings("1000", start.configuration.compaction_trigger.value.slice());
     try std.testing.expectEqualStrings("ask", start.configuration.permission_mode.value.slice());
@@ -961,6 +961,7 @@ test "presets resolve start_agent overrides including explicit null before check
         \\{"task":"read","attached":false,"preset":"review"}
     , &presets, start);
     try std.testing.expect(inherited == .accepted);
+    try std.testing.expectEqualStrings("openai", start.configuration.provider.value.slice());
     try std.testing.expectEqualStrings("model-a", start.configuration.model.value.slice());
     try std.testing.expectEqual(@as(u8, 1), start.configuration.tools.count);
     for ([_]struct { arguments: []const u8, field: []const u8 }{
@@ -975,28 +976,22 @@ test "presets resolve start_agent overrides including explicit null before check
     }
 }
 
-test "start_agent presets cannot supply provider or workspace even with overrides" {
+test "start_agent presets cannot supply workspace even with overrides" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     const start = try arena.create(StartAgent);
     const configuration = try arena.create(wire_request.Configuration);
-    for ([_][]const u8{ "connection", "workspace" }) |field| {
-        const spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena,
-            \\{"model":"model-a","effort":"low","compactAt":1000,"tools":[],"permissionMode":"ask"}
-        , .{})).object;
-        var seeded = spec;
-        try seeded.put(arena, field, .{ .string = if (std.mem.eql(u8, field, "connection")) "openai" else "/" });
-        try std.testing.expect(try parseAgentSpec(arena, seeded, configuration) == .accepted);
-        const presets = [_]Preset{.{ .name = "review", .spec = seeded }};
-        const null_override = try std.fmt.allocPrint(arena, ",\"spec\":{{\"{s}\":null}}", .{field});
-        for ([_][]const u8{ "", ",\"spec\":{\"tools\":[]}", null_override }) |overrides| {
-            const arguments = try std.fmt.allocPrint(arena, "{{\"task\":\"read\",\"attached\":true,\"preset\":\"review\"{s}}}", .{overrides});
-            const result = try checkStartAgentWithPresets(arena, arguments, &presets, start);
-            try std.testing.expect(result == .rejected);
-            const diagnostic = try std.fmt.allocPrint(arena, "spec.{s}:", .{field});
-            try std.testing.expect(std.mem.startsWith(u8, result.rejected, diagnostic));
-        }
+    const spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"model":"model-a","workspace":"/"}
+    , .{})).object;
+    try std.testing.expect(try parseAgentSpec(arena, spec, configuration) == .accepted);
+    const presets = [_]Preset{.{ .name = "review", .spec = spec }};
+    for ([_][]const u8{ "", ",\"spec\":{\"tools\":[]}", ",\"spec\":{\"workspace\":null}" }) |overrides| {
+        const arguments = try std.fmt.allocPrint(arena, "{{\"task\":\"read\",\"attached\":true,\"preset\":\"review\"{s}}}", .{overrides});
+        const result = try checkStartAgentWithPresets(arena, arguments, &presets, start);
+        try std.testing.expect(result == .rejected);
+        try std.testing.expect(std.mem.startsWith(u8, result.rejected, "spec.workspace:"));
     }
 }
 
@@ -1097,13 +1092,13 @@ test "start_agent spec schema covers every noninherited Session setting" {
     try std.testing.expect(!properties.contains("workspace") and !properties.contains("provider"));
     try std.testing.expect(properties.contains("loadedTools") and properties.contains("outputReservation"));
     inline for (@import("session_settings.zig").entries) |entry| {
-        if (comptime !std.mem.eql(u8, entry.field, "workspace") and !std.mem.eql(u8, entry.field, "provider") and !std.mem.eql(u8, entry.field, "app_tools"))
+        if (comptime !std.mem.eql(u8, entry.field, "workspace") and !std.mem.eql(u8, entry.field, "app_tools"))
             try std.testing.expect(properties.contains(entry.spec));
     }
     const preferences = properties.get("preferences").?.object;
     try std.testing.expect(preferences.get("properties").?.object.contains("reasoning_effort"));
     try std.testing.expect(preferences.get("properties").?.object.contains("permission_mode"));
-    try std.testing.expectEqual(@import("session_settings.zig").entries.len - 2, properties.count());
+    try std.testing.expectEqual(@import("session_settings.zig").entries.len - 1, properties.count());
 }
 
 test "stop_action accepts only an own-Session canonical decimal action" {

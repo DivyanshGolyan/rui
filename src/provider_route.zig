@@ -36,6 +36,7 @@ pub const Entry = struct {
 };
 
 pub const Served = struct {
+    configured: []const connection.Connections.Entry = &.{},
     entries: [max_served]Entry = undefined,
     len: usize = 0,
 

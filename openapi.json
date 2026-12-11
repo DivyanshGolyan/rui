@@ -17154,6 +17154,7 @@
                 "enum": [
                   "bash",
                   "find_tools",
+                  "list_models",
                   "message_agent",
                   "read_image",
                   "read_transcript",
@@ -17739,6 +17740,7 @@
                 "enum": [
                   "bash",
                   "find_tools",
+                  "list_models",
                   "message_agent",
                   "read_image",
                   "read_transcript",

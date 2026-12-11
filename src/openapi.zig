@@ -1092,6 +1092,7 @@ pub const Document = struct {
         }
         try spec.object.put(d.arena, "required", .{ .array = required });
         const spec_properties = spec.object.getPtr("properties").?;
+        _ = spec_properties.object.orderedRemove("connection");
         try spec_properties.object.put(d.arena, "connection", try d.boundedString(@import("connection.zig").max_name_bytes));
         try spec_properties.object.put(d.arena, "workspace", try d.wireSchema([]const u8));
         try d.schemas.put(d.arena, "AgentSpec", spec);

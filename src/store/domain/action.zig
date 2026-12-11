@@ -1,4 +1,5 @@
 const std = @import("std");
+const connection_name = @import("../../connection.zig").Name;
 pub const Capacity = @import("../../execution.zig").DispatchCapacity;
 const attempt = @import("../../attempt.zig");
 const attempt_settlement = @import("../../attempt_settlement.zig");
@@ -320,15 +321,17 @@ const ReadyActionRow = struct {
     name: Bounded(tool_defs.max_name_bytes),
     server: Bounded(tool_defs.max_server_bytes),
     arguments_gone: bool,
+    calling_connection: connection_name,
 };
 
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
-            "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone " ++
+            "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection " ++
             "FROM action_operation action" ++ from ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
+            "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++
             "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
             content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
             "WHERE " ++ scope ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " " ++
@@ -405,6 +408,7 @@ pub const CoreTool = tool_defs.CoreTool;
 pub const CoreActionInput = struct {
     binding: ActionAttemptBinding,
     tool: CoreTool,
+    calling_connection: connection_name,
     session: Bounded(session_id.max_reference_bytes),
     arguments: ContentReference,
 };
@@ -572,6 +576,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
             .action = .{
                 .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
                 .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
+                .calling_connection = found.calling_connection,
                 .session = try .from(&found.session.ref),
                 .arguments = actionContent(a, &found.session.ref, found.action_id.get(), .arguments) catch |err| return if (err == error.ContentNotFound) error.CorruptStore else err,
             },
