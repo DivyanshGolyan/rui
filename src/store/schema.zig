@@ -2656,6 +2656,7 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
         .{ .name = "model_output_part", .step = 120 },
         .{ .name = "action_operation", .step = 121 },
         .{ .name = "session_inbox", .step = 133 },
+        .{ .name = "store", .step = 133 },
     };
     const canonical = comptime objectsAsCreated(.sqlite, .strict);
     for (rebuilt) |table| {
@@ -3092,9 +3093,7 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
                     const keyword = words.next() orelse continue;
                     const to = words.next() orelse continue;
                     if (!std.mem.eql(u8, keyword, "TO") or !std.mem.eql(u8, from, current)) continue;
-                    var owned = false;
-                    for (tables) |table| owned = owned or std.mem.eql(u8, table.name, to);
-                    if (owned) current = to;
+                    current = to;
                 }
             };
             if (!dropped) result = result ++ .{current};
@@ -3110,3 +3109,4 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
         try std.testing.expectEqual(@as(usize, 1), found);
     }
 }
+
