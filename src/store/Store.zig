@@ -2938,8 +2938,11 @@ const BatchExecutor = struct {
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
-        _ = @errorName(fence(executor.store, err));
-        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), executor.store.engine.lastError() });
+        const store = executor.store;
+        const rolled_back = store.engine == .mysql and store.engine.mysql.rolledBackGroup();
+        _ = @errorName(fence(store, err));
+        if (rolled_back) return;
+        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), store.engine.lastError() });
     }
 
     pub fn announce(executor: *BatchExecutor) void {
