@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-hover",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-hover",
+        "size": "140x40",
+        "files": {
+          "png": "fold-hover@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1bc54e2af820ad0f75dd0a6d20abbfc72ca09a44",
+        "note": "Group header clicked open; pointer over Fail with an excerpt; L2 SGR motion, selection unchanged",
+        "cells_sha256": "afa02b46249ee6bb4035ce33276b13575746b6fc3869d0d75bc3ebd6528bb3a2"
+      }
+    },
+    {
+      "name": "fold-hover",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-hover",
+        "size": "46x30",
+        "files": {
+          "png": "fold-hover@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1bc54e2af820ad0f75dd0a6d20abbfc72ca09a44",
+        "note": "Group header clicked open; pointer over Fail with an excerpt; L2 SGR motion, selection unchanged",
+        "cells_sha256": "4a0a038ff4a67067ae21a7f83119ee251c0d32a483db2ca4bd0cc93b7d22ba88"
+      }
+    },
+    {
+      "name": "feed-keys-part",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "feed-keys-part",
+        "size": "140x40",
+        "files": {
+          "png": "feed-keys-part@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1bc54e2af820ad0f75dd0a6d20abbfc72ca09a44",
+        "note": "Shift+Tab, Up, Enter opens the tool row; Down puts the keys on its Output, whose \u2504 line is lit; Enter opens the output in place.",
+        "cells_sha256": "476ac3b774b4d1d528b9449f7d7f8731e9d3c84b28aad8a240c05b441f7c66b7"
+      }
+    },
+    {
+      "name": "message-fold-hover",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "message-fold-hover",
+        "size": "140x40",
+        "files": {
+          "png": "message-fold-hover@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "1bc54e2af820ad0f75dd0a6d20abbfc72ca09a44",
+        "note": "Hover the more-lines label of a long sent message. The hover ends at the label edges.",
+        "cells_sha256": "5faa84872a268736d1662869b132f3ceaad0ea165a4227de41b430e67f388770"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
