@@ -66,9 +66,8 @@ def carried(entry, fast_targets, select, tested=candidate):
     return sorted(set(fast_targets) & set(entry["targets"]) - since)
 
 
+# GitHub: the artifact URL redirects to signed storage, which refuses the API token.
 class Unredirected(urllib.request.HTTPRedirectHandler):
-    """GitHub: the artifact URL redirects to signed storage, which refuses the API token."""
-
     def redirect_request(self, *args):
         return None
 
