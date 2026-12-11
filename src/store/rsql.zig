@@ -2904,7 +2904,6 @@ pub const Arm = struct {
     on: Ordered,
     alias: []const u8,
     fixed: []const Fixed = &.{},
-    /// Rows of the walked table this arm keeps, unqualified, beside its index's own predicate.
     keeps: ?[]const u8 = null,
     columns: []const u8,
     joins: []const u8 = "",

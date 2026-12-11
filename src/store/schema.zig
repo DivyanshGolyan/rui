@@ -1605,7 +1605,6 @@ test "MySQL sessions read literals as rsql copies them, and strictly" {
     }
 }
 
-/// Tables a later migration step re-creates exactly as a fresh Store does, by that step.
 const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "admission", .step = 118 },
     .{ .name = "context_capture", .step = 118 },
@@ -1622,7 +1621,6 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "store", .step = 122 },
 };
 
-/// An object an older step created that a later step re-creates, so its old form is history, not canon.
 fn rebuiltAfter(statement: []const u8, step: u32) bool {
     for (rebuilt_tables) |table| {
         if (table.step <= step) continue;
