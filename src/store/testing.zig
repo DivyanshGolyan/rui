@@ -763,7 +763,7 @@ pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
         "SELECT s.session_ref,s.revision,'fixture-'||s.session_ref||'-'||s.revision,s.workspace,s.provider,'openai-responses/1',s.model,s.instructions_content_id," ++
         "0,s.tool_set_id,s.permission_mode,s.revision FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision)");
     try sqlite.exec(database, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail) " ++
-        "SELECT s.session_ref,1,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,0,'{\"v\":1}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
+        "SELECT s.session_ref,1,COALESCE((SELECT max(e.session_position) FROM conversation_entry e WHERE e.session_ref=s.session_ref),0)+1,0,0,0,'{\"v\":2}' FROM session s WHERE NOT EXISTS(SELECT 1 FROM session_state x WHERE x.session_ref=s.session_ref)");
 }
 
 pub fn sqliteExec(database: *sqlite.c.sqlite3, sql: [:0]const u8, args: anytype) !void {
@@ -788,7 +788,11 @@ pub fn zeroContent(storage: *Store, comptime ids: [:0]const u8) !void {
     _ = fixtureText("UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id IN (" ++ ids ++ ")");
     const sql = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id IN (" ++ ids ++ ")";
     if (comptime rsql.fixtureTextError(sql)) |message| @compileError(message ++ ": " ++ sql);
-    if (storage.engine == .mysql) return mysql_testing.exec(storage, "UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id IN (" ++ ids ++ ")", .{});
+    _ = fixtureText("UPDATE content SET head=zeroblob(length(head)) WHERE content_id IN (" ++ ids ++ ")");
+    if (storage.engine == .mysql) {
+        try mysql_testing.exec(storage, "UPDATE content SET head=zeroblob(length(head)) WHERE content_id IN (" ++ ids ++ ")", .{});
+        return mysql_testing.exec(storage, "UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id IN (" ++ ids ++ ")", .{});
+    }
     return sqliteExec(storage.sqliteDatabase(), sql, .{});
 }
 
@@ -1262,27 +1266,39 @@ fn contentPayloads(storage: *Store, arena: std.mem.Allocator) !std.AutoHashMap(i
         for (content.rows) |row| try payloads.put(try std.fmt.parseInt(i64, row[id_at] orelse return error.CorruptStore, 10), row[payload_at] orelse return error.CorruptStore);
         return payloads;
     }
+    const heads = try tableRows(storage, arena, "content");
+    const head_id_at = columnIndex(heads.names, "content_id");
+    const head_at = columnIndex(heads.names, "head");
     const chunks = try tableRows(storage, arena, "content_chunk");
     const id_at = columnIndex(chunks.names, "content_id");
     const index_at = columnIndex(chunks.names, "chunk_index");
     const bytes_at = columnIndex(chunks.names, "bytes");
     const Chunk = struct { id: i64, index: u64, bytes: []const u8 };
-    const ordered = try arena.alloc(Chunk, chunks.rows.len);
-    for (chunks.rows, ordered) |row, *chunk| chunk.* = .{
-        .id = try std.fmt.parseInt(i64, row[id_at] orelse return error.CorruptStore, 10),
-        .index = try std.fmt.parseInt(u64, row[index_at] orelse return error.CorruptStore, 10),
-        .bytes = row[bytes_at] orelse return error.CorruptStore,
+    const ordered = try arena.alloc(Chunk, chunks.rows.len + heads.rows.len);
+    var filled: usize = 0;
+    for (heads.rows) |row| if (row[head_at]) |bytes| {
+        ordered[filled] = .{ .id = try std.fmt.parseInt(i64, row[head_id_at] orelse return error.CorruptStore, 10), .index = 0, .bytes = bytes };
+        filled += 1;
     };
-    std.mem.sort(Chunk, ordered, {}, struct {
+    for (chunks.rows) |row| {
+        ordered[filled] = .{
+            .id = try std.fmt.parseInt(i64, row[id_at] orelse return error.CorruptStore, 10),
+            .index = try std.fmt.parseInt(u64, row[index_at] orelse return error.CorruptStore, 10),
+            .bytes = row[bytes_at] orelse return error.CorruptStore,
+        };
+        filled += 1;
+    }
+    const ordered_rows = ordered[0..filled];
+    std.mem.sort(Chunk, ordered_rows, {}, struct {
         fn lessThan(_: void, a: Chunk, b: Chunk) bool {
             return a.id < b.id or (a.id == b.id and a.index < b.index);
         }
     }.lessThan);
     var index: usize = 0;
-    while (index < ordered.len) {
-        const id = ordered[index].id;
+    while (index < ordered_rows.len) {
+        const id = ordered_rows[index].id;
         var joined: std.ArrayList(u8) = .empty;
-        while (index < ordered.len and ordered[index].id == id) : (index += 1) try joined.appendSlice(arena, ordered[index].bytes);
+        while (index < ordered_rows.len and ordered_rows[index].id == id) : (index += 1) try joined.appendSlice(arena, ordered_rows[index].bytes);
         try payloads.put(id, try joined.toOwnedSlice(arena));
     }
     return payloads;

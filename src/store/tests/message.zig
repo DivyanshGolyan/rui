@@ -614,7 +614,7 @@ test "a Message replay whose input a database team deleted answers with the acce
             try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
 
             const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{message.key.slice()});
-            if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+            if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
             const replay = storage.submitMessageWithModel(&message, null, .{});
             try std.testing.expect(replay == .accepted);
@@ -642,7 +642,7 @@ test "an observed Message whose input and answer a database team deleted reads b
             const input = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{"observe-deleted"});
             const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
             for ([_]u64{ input, answer }) |content_id| {
-                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{content_id});
+                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
             }
             const observed = (try store_testing.observeCommandForTesting(&storage, "observe-deleted")).kind.message.?;
@@ -927,7 +927,7 @@ test "INS-12 every public reader projects parts with their owner" {
             switch (target) {
                 .part, .message => {
                     const gone = if (target == .part) first else message;
-                    if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{gone});
+                    if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{gone});
                     try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{gone});
                     try std.testing.expectError(error.ContentNotFound, storage.openPublicPart(session.slice(), owner, 0, 0));
                     if (target == .part) {
