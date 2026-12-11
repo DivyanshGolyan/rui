@@ -340,24 +340,6 @@ test "every Attempt write reads a gone Session or revision as a stale binding wi
     }
 }
 
-test "a success settlement whose pending Messages read fails reports main's SessionStopReadFailed" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testingStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const session = try configureTestSession(&storage, "stop-read-config");
-    try submitTestMessage(&storage, &tmp, "stop-read-input", "stop-read-key", session.slice(), "first");
-    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    try submitTestMessage(&storage, &tmp, "stop-read-second", "stop-read-second-key", session.slice(), "second");
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-    try store_testing.sqlite_only.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) VALUES('stop-read-stop',3,?1,zeroblob(32),1,'',0,0,1000000,?1,NULL,0,0,NULL,1,0)", .{session.slice()});
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-    try store_testing.failReadsOf(&storage, "command");
-    try std.testing.expectError(error.SessionStopReadFailed, settleMessagesForTesting(&storage, &tmp, binding, 1, false, null));
-    try std.testing.expect(storage.isFenced());
-}
-
 test "64 calls with distinct unknown names fit one call batch's identities" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

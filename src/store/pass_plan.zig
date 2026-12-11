@@ -33,7 +33,7 @@ fn outcome(v: Verdict, commit_ran: bool) Outcome {
 pub const Class = enum { none, ordinary, fencing };
 pub const Source = enum { statement, finish, reset };
 pub fn fences(err: anyerror) bool {
-    return err == error.StoreConnectionLost or err == error.CommitOutcomeUnknown or err == error.OwnershipLost or err == error.CheckFailedAfterCommit;
+    return err == error.StoreConnectionLost or err == error.CommitOutcomeUnknown or err == error.OwnershipLost or err == error.GroupRolledBack or err == error.CheckFailedAfterCommit;
 }
 pub fn afterSettle(comptime E: type, failure: ?E, settle: E!void) ?E {
     settle catch |err| return err;
