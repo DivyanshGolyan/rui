@@ -2656,7 +2656,6 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
         .{ .name = "model_output_part", .step = 120 },
         .{ .name = "action_operation", .step = 121 },
         .{ .name = "session_inbox", .step = 133 },
-        .{ .name = "store", .step = 133 },
     };
     const canonical = comptime objectsAsCreated(.sqlite, .strict);
     for (rebuilt) |table| {

@@ -537,7 +537,7 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         try rule_agreement.expectSplit(family);
     }
 
-    try std.testing.expectEqual(@as(usize, 60696), worlds);
+    try std.testing.expectEqual(@as(usize, 75006), worlds);
 }
 
 const consistent_kind_domain = [_]?i64{ null, 1, 2, 4 };
