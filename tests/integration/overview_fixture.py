@@ -13,7 +13,7 @@ from host_process import dispose_all, screen_fixture_root, stop_process
 class World:
 
     def __init__(self, prefix, responses_by_input=None, *, call_ceiling=1, host_factory=None,
-                 host_options=(), store_setup=None):
+                 host_options=(), store_setup=None, endpoint_factory=fixture.SuccessEndpoint):
         self.root = self.endpoint = self.host = None
         try:
             self.root = screen_fixture_root(f"rui-overview-{prefix}.")
@@ -27,7 +27,7 @@ class World:
             self.env.update(HOME=str(self.home), TERM="xterm-256color", COLORTERM="truecolor")
             if store_setup is not None:
                 store_setup(self)
-            self.endpoint = fixture.SuccessEndpoint([], responses_by_input or {})
+            self.endpoint = endpoint_factory([], responses_by_input or {})
             threading.Thread(target=self.endpoint.serve_forever, daemon=True).start()
             start_host = host_factory or fixture.start_host
             self.host = start_host(self.store, f"http://127.0.0.1:{self.endpoint.server_port}/responses",

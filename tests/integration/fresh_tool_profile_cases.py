@@ -3,6 +3,9 @@ import pathlib
 import threading
 
 import model_fixture as fixture
+import h2_fixture
+import overview_fixture
+from host_process import READY_TRANSPORT, start_ready_process
 from host_process import wait_for
 from tool_profile_fixture import profile_worlds
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
@@ -143,6 +146,98 @@ def model_discovery(world, engine):
             assert json.loads(result["output"])["configured_connections"] == ["codex"], result
     print(f"tool profiles ({engine}): list_models is offered and resolves against the caller's catalog", flush=True)
 
+
+
+class ChoiceHandler(fixture.SuccessHandler):
+    def do_GET(self):
+        assert self.path in ("/alpha/v1/models", "/beta/v1/models"), self.path
+        body = json.dumps({"data": [{"id": "gpt-6-luna"}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class ChoiceEndpoint(fixture.SuccessEndpoint):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.RequestHandlerClass = ChoiceHandler
+
+
+class InheritedChoiceReplies(dict):
+    def __init__(self, preset):
+        super().__init__()
+        self.preset = preset
+        self.parent_requests = 0
+
+    def __bool__(self):
+        return True
+
+    def __getitem__(self, text):
+        if text == "choice parent":
+            self.parent_requests += 1
+            if self.parent_requests == 1:
+                args = {"task": "inherited child", "attached": False}
+                if self.preset:
+                    args["preset"] = "inherited"
+                return fixture.sse_tool_calls("inherited-start", [("start_agent", "inherited", json.dumps(args))])
+            if self.parent_requests == 2:
+                args = {"task": "ambiguous child", "attached": False, "spec": {"model": "gpt-6-luna"}}
+                return fixture.sse_tool_calls("ambiguous-start", [("start_agent", "ambiguous", json.dumps(args))])
+            return answer("choice-parent")
+        assert text == "inherited child", text
+        return answer("inherited-child")
+
+
+def inherited_choice_does_not_seed():
+    ready = {}
+
+    def start_host(store, endpoint, *, call_ceiling):
+        base = endpoint.removesuffix("/responses")
+        connections = [{"name": name, "label": name.title(), "base_url": f"{base}/{name}/v1",
+                        "credential": {"kind": "none"}, "headers": [], "refusals": [],
+                        "formats": [{"family": "responses", "dialect": "openai-responses/2", "web_search": False}],
+                        "assign": [], "models": {"list": "openai"}} for name in ("alpha", "beta")]
+        args = fixture.host_arguments(store, endpoint, "--set", "connections=" + json.dumps(connections),
+                                      "--set", 'presets.inherited={"model":"gpt-6-luna","connection":"codex"}',
+                                      "--set", "models.catalogUrl=http://127.0.0.1:1/catalog", call_ceiling=call_ceiling)
+        host, fields = start_ready_process(args, required_fields=READY_TRANSPORT)
+        ready.update(fields)
+        return host
+
+    for preset in (False, True):
+        replies = InheritedChoiceReplies(preset)
+        with overview_fixture.world("choice-provenance", replies, host_factory=start_host,
+                                    endpoint_factory=ChoiceEndpoint, call_ceiling=2) as w:
+            for name in ("alpha", "beta"):
+                ticket = h2_fixture.closed_host_request(ready["socket"], w.store, "model_list", mode="refresh", connection=name)
+                def refreshed():
+                    result = h2_fixture.closed_host_request(ready["socket"], w.store, "model_list", mode="observe", connection=name,
+                                                           instance=ticket["instance"], generation=ticket["generation"])
+                    return result if result["status"] == "succeeded" else None
+                wait_for(refreshed, "live model list for " + name)
+            listing = h2_fixture.closed_host_request(ready["socket"], w.store, "model_list")
+            sources = {entry["connection"]: entry for entry in listing["connections"]}
+            assert sources["codex"]["source"] == "catalog", sources
+            for name in ("alpha", "beta"):
+                assert sources[name]["source"] == "live" and any(
+                    model["id"] == "gpt-6-luna" for model in sources[name]["models"]), sources
+            parent = w.session("--tools", "start_agent", "--permission-mode", "ask")
+            w.run("session", "send", "--session", parent, input="choice parent")
+            finished(w, parent)
+            outputs = {item["call_id"]: item["output"] for request in requests_for(w, parent)
+                       for item in request["input"] if item.get("type") == "function_call_output"}
+            assert "Started " in outputs["inherited"], outputs
+            assert "Multiple connections" in outputs["ambiguous"] and "ask the user" in outputs["ambiguous"], outputs
+            listing = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
+            children = [row["reference"] for row in listing if row["creator"] == parent]
+            assert len(children) == 1 and children[0] in outputs["inherited"], (children, outputs)
+            child = w.inspect(children[0])["session"]
+            assert child["connection"] == "codex" and child["model"] == "gpt-6-luna", child
+            assert child["tools"] == ["start_agent"] and child["permission_mode"] == "ask", child
+    print("tool profiles (sqlite): inherited and preset children leave ambiguous model selection unseeded", flush=True)
 
 def restrictions(world, engine):
     cases = (
@@ -321,6 +416,7 @@ def child_model_refusal(world, engine):
 
 
 def main():
+    inherited_choice_does_not_seed()
     with profile_worlds() as worlds:
         for engine, world in worlds:
             fresh_callers(world, engine)
