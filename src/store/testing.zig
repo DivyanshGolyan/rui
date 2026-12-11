@@ -573,7 +573,20 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) storage.links().forget();
     if (comptime editsItems(sql)) try syncItemEntries(storage);
+    if (comptime editsEffort(sql)) try forgetEffort(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
+}
+
+fn editsEffort(comptime sql: []const u8) bool {
+    @setEvalBranchQuota(100 * sql.len + 10_000);
+    if (std.mem.startsWith(u8, sql, "SELECT")) return false;
+    for ([_][]const u8{ "model_call", "session_revision", "UPDATE session " }) |table| if (std.mem.find(u8, sql, table) != null) return true;
+    return false;
+}
+
+fn forgetEffort(storage: *Store) !void {
+    if (storage.queue().owned() or storage.isFenced()) return;
+    try rawExec(storage, "UPDATE session_state SET effort_binding=NULL WHERE effort_binding IS NOT NULL", .{});
 }
 
 fn editsItems(comptime sql: []const u8) bool {
@@ -642,6 +655,7 @@ pub fn headForTesting(storage: *Store, arena: std.mem.Allocator, session: []cons
 
 pub fn reloadIdentities(storage: *Store) !void {
     try store_core.reloadIdentitiesForTesting(storage);
+    try forgetEffort(storage);
     try rederiveHeads(storage);
 }
 
