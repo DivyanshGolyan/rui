@@ -69,7 +69,7 @@ Ctrl-D exits only when the draft has neither text nor an image.
 An incomplete CSI or SS3 sequence times out and ends the caller rather than becoming Message text, and a bare ESC alone may expire without rejecting the draft.
 The persistent UI restores the terminal even after a Zig panic, and Rui does not attest restoration through its exit status.
 No Host input policy or configurable keymap exists.
-Recall passes over a Message the draft cannot hold as typed text, or with parts, with a notice, and text beginning with `/` comes back with a second notice so Enter sends it again.
+Recall passes over a Message the draft cannot hold as typed text, or with parts, with a notice. Recall copies the stored text verbatim. Enter handles it exactly as typed: `/new` runs the command and `//new` sends both slashes.
 Alt-Enter adds a line and never sends, because Ghostty sends Shift-Enter as ESC CR.
 A bare Esc that expires (80 ms) before Enter is Esc, then Enter, which sends.
 ESC before P, X, ], ^ or _ begins a terminal string, never text, and a pending ESC before Ctrl-C or Ctrl-D is discarded so those still interrupt or end input.

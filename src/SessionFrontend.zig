@@ -2458,7 +2458,7 @@ test "a typed letter leaves the image tile for the draft and is inserted there" 
 
 test "Root paste delivery keeps a pending recall from replacing the pasted draft" {
     const Route = enum { composer, approval, clipboard };
-    const found: Input.Found = .{ .at = .{ .position = 7, .end = 9 }, .length = 6, .slash = false };
+    const found: Input.Found = .{ .at = .{ .position = 7, .end = 9 }, .length = 6 };
     for (std.enums.values(Route)) |route| {
         errdefer std.debug.print("paste route={s}\n", .{@tagName(route)});
         const held = try HeldFrontend.create();
@@ -2835,7 +2835,7 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
         .{ .text = "/genuinely-unknown this change", .plain = .{ .message = "/genuinely-unknown this change" } },
         .{ .text = "please /review now", .caret = "please /review".len, .list = true, .plain = .{ .message = "please /review now" }, .row = .{ .draft = "please /review now" } },
         .{ .text = "plain text", .plain = .{ .message = "plain text" } },
-        .{ .text = "//copy", .plain = .{ .message = "/copy" } },
+        .{ .text = "//copy", .plain = .{ .message = "//copy" } },
         .{ .text = "", .plain = .{ .draft = "" } },
     };
     for ([_][]const u8{ "\r", "\x1b" }) |key| {
