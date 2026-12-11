@@ -67,6 +67,7 @@ class Chrome:
         self.thread.start()
         self.host = None
         self.callers = []
+        self.renderers = {}
         self.descriptors = []
 
     def __enter__(self):
@@ -100,11 +101,12 @@ class Chrome:
             env=environment, cwd=str(self.workspace),
             stdin=slave, stdout=slave, stderr=subprocess.PIPE)
         self.callers.append(caller)
+        self.renderers[master] = caller
         screen = self.frame(master, b"", lambda screen: ready(screen) and composing(screen, "") and "Opening…" not in screen)
         return master, caller, screen
 
     def frame(self, master, keys, accept, timeout=15):
-        return keyed_frame(master, keys, lambda screen, x, y: accept(screen), timeout)
+        return keyed_frame(master, keys, lambda screen, x, y: accept(screen), timeout, caller=self.renderers.get(master))
 
     def settled(self, master, keys=b"", timeout=15):
         return settled_frame(master, keys, timeout)
