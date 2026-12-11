@@ -602,26 +602,25 @@ pub const RecoverExhausted = struct {
     }
 };
 
-const max_rui_names_bytes = blk: {
-    var bytes: usize = 0;
-    for (std.enums.values(tool_record.Tool)) |tool| bytes += @tagName(tool).len + 1;
-    break :blk bytes;
-};
-
 const max_offered_detail_bytes = 2 + std.enums.values(tool_record.Owner).len * 16 + tool_name.max_offered_tools * (tool_name.max_bytes + 3);
 
-pub const OfferedNames = struct { imported_set: bool, invalid_owner: bool };
+/// The offered names as comma lists, each a slice of the detail they were read from.
+const OfferedNames = struct {
+    rui: []const u8 = "",
+    mcp: []const u8 = "",
+    app: []const u8 = "",
+    imported: []const u8 = "",
+    invalid_owner: bool = false,
+};
 
-fn offeredNames(detail: []const u8, rui: *Bounded(max_rui_names_bytes), mcp: *Bounded(tool_set.max_names_bytes), app: *Bounded(tool_set.max_app_names_bytes)) error{CorruptStore}!OfferedNames {
+/// Rewrites `detail` in place: every list's names land comma-joined behind the read cursor, which only moves ahead faster.
+fn offeredNames(detail: []u8) error{CorruptStore}!OfferedNames {
     var stack: [64]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&stack);
     var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), detail);
     var seen: std.EnumSet(tool_record.Owner) = .empty;
-    var names: OfferedNames = .{ .imported_set = false, .invalid_owner = false };
-    rui.len = 0;
-    mcp.len = 0;
-    app.len = 0;
-    var imported: Bounded(tool_set.max_names_bytes) = .{};
+    var names: OfferedNames = .{};
+    var written: usize = 0;
     if (try nextToken(&scanner) != .object_begin) return error.CorruptStore;
     while (true) {
         const owner = switch (try nextToken(&scanner)) {
@@ -632,6 +631,7 @@ fn offeredNames(detail: []const u8, rui: *Bounded(max_rui_names_bytes), mcp: *Bo
         if (seen.contains(owner)) return error.CorruptStore;
         seen.insert(owner);
         if (try nextToken(&scanner) != .array_begin) return error.CorruptStore;
+        const start = written;
         while (true) {
             const name = switch (try nextToken(&scanner)) {
                 .array_end => break,
@@ -639,25 +639,31 @@ fn offeredNames(detail: []const u8, rui: *Bounded(max_rui_names_bytes), mcp: *Bo
                 else => return error.CorruptStore,
             };
             switch (owner) {
-                .rui => {
-                    if (isRetired(name)) continue;
+                .rui => if (isRetired(name)) continue,
+                .provider => {
                     if (std.meta.stringToEnum(tool_record.Tool, name) == null) names.invalid_owner = true;
-                    try appendName(max_rui_names_bytes, rui, name);
+                    continue;
                 },
-                .provider => if (std.meta.stringToEnum(tool_record.Tool, name) == null) {
-                    names.invalid_owner = true;
-                },
-                .mcp => try appendName(tool_set.max_names_bytes, mcp, name),
-                .app => try appendName(tool_set.max_app_names_bytes, app, name),
-                .imported => {
-                    names.imported_set = true;
-                    try appendName(tool_set.max_names_bytes, &imported, name);
-                },
+                .mcp, .app, .imported => {},
             }
+            if (owner == .rui and std.meta.stringToEnum(tool_record.Tool, name) == null) names.invalid_owner = true;
+            if (written != start) {
+                detail[written] = ',';
+                written += 1;
+            }
+            std.mem.copyForwards(u8, detail[written..][0..name.len], name);
+            written += name.len;
+        }
+        const list = detail[start..written];
+        switch (owner) {
+            .rui => names.rui = list,
+            .provider => {},
+            .mcp => names.mcp = list,
+            .app => names.app = list,
+            .imported => names.imported = list,
         }
     }
     if (try nextToken(&scanner) != .end_of_document) return error.CorruptStore;
-    if (mcp.len == 0) mcp.* = imported;
     return names;
 }
 
@@ -670,45 +676,33 @@ fn isRetired(name: []const u8) bool {
     return false;
 }
 
-fn appendName(comptime capacity: usize, list: *Bounded(capacity), name: []const u8) error{CorruptStore}!void {
-    const extra = name.len + @intFromBool(list.len != 0);
-    if (list.len + extra > capacity) return error.CorruptStore;
-    if (list.len != 0) {
-        list.bytes[list.len] = ',';
-        list.len += 1;
-    }
-    @memcpy(list.bytes[list.len..][0..name.len], name);
-    list.len += name.len;
-}
-
 test "offered names come from a tool set's detail as the settle facts read them" {
-    const Case = struct { detail: []const u8, rui: []const u8 = "", mcp: []const u8 = "", app: []const u8 = "", imported: bool = false, invalid: bool = false };
+    const Case = struct { detail: []const u8, rui: []const u8 = "", mcp: []const u8 = "", app: []const u8 = "", imported: []const u8 = "", invalid: bool = false };
     const cases = [_]Case{
         .{ .detail = "{}" },
         .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
         .{ .detail = "{\"rui\":[\"no_such_tool\"]}", .rui = "no_such_tool", .invalid = true },
         .{ .detail = "{\"provider\":[\"not_builtin\"]}", .invalid = true },
-        .{ .detail = "{\"provider\":[\"bash\"]}" },
-        .{ .detail = "{\"mcp\":[\"a\",\"b\"],\"imported\":[\"c\"]}", .mcp = "a,b", .imported = true },
-        .{ .detail = "{\"mcp\":[],\"imported\":[\"c\",\"d\"]}", .mcp = "c,d", .imported = true },
-        .{ .detail = "{\"app\":[\"x\"]}", .app = "x" },
+        .{ .detail = "{\"provider\":[\"bash\"],\"app\":[\"x\"]}", .app = "x" },
+        .{ .detail = "{\"mcp\":[\"a\",\"b\"],\"imported\":[\"c\"]}", .mcp = "a,b", .imported = "c" },
+        .{ .detail = "{\"imported\":[\"c\",\"d\"],\"rui\":[\"bash\"]}", .rui = "bash", .imported = "c,d" },
     };
     for (cases) |case| {
-        var rui: Bounded(max_rui_names_bytes) = .{};
-        var mcp: Bounded(tool_set.max_names_bytes) = .{};
-        var app: Bounded(tool_set.max_app_names_bytes) = .{};
-        const names = try offeredNames(case.detail, &rui, &mcp, &app);
-        try std.testing.expectEqualStrings(case.rui, rui.slice());
-        try std.testing.expectEqualStrings(case.mcp, mcp.slice());
-        try std.testing.expectEqualStrings(case.app, app.slice());
-        try std.testing.expectEqual(case.imported, names.imported_set);
+        var buffer: [256]u8 = undefined;
+        const detail = buffer[0..case.detail.len];
+        @memcpy(detail, case.detail);
+        const names = try offeredNames(detail);
+        try std.testing.expectEqualStrings(case.rui, names.rui);
+        try std.testing.expectEqualStrings(case.mcp, names.mcp);
+        try std.testing.expectEqualStrings(case.app, names.app);
+        try std.testing.expectEqualStrings(case.imported, names.imported);
         try std.testing.expectEqual(case.invalid, names.invalid_owner);
     }
-    var rui: Bounded(max_rui_names_bytes) = .{};
-    var mcp: Bounded(tool_set.max_names_bytes) = .{};
-    var app: Bounded(tool_set.max_app_names_bytes) = .{};
     for ([_][]const u8{ "", "[]", "{\"other\":[]}", "{\"rui\":[],\"rui\":[]}", "{\"rui\":[1]}", "{\"rui\":[\"a\\u0041\"]}", "{} x" }) |bad| {
-        try std.testing.expectError(error.CorruptStore, offeredNames(bad, &rui, &mcp, &app));
+        var buffer: [64]u8 = undefined;
+        const detail = buffer[0..bad.len];
+        @memcpy(detail, bad);
+        try std.testing.expectError(error.CorruptStore, offeredNames(detail));
     }
 }
 
@@ -1055,10 +1049,8 @@ const HistoryVisitor = struct {
 };
 
 pub const Batch = struct {
-    rui_names: Bounded(max_rui_names_bytes),
-    mcp_names: Bounded(tool_set.max_names_bytes),
-    offered_app_names: Bounded(tool_set.max_app_names_bytes),
     tool_detail: Bounded(max_offered_detail_bytes),
+    offered_names: OfferedNames,
     call_model: Bounded(model_capability.max_model_bytes),
     context: StoredContext.Text,
     withdrawn: [batch_identities]bool,
@@ -1134,12 +1126,14 @@ pub const Batch = struct {
         batch.last = true;
     }
 
-    fn offered(batch: *const Batch, imported: bool) tool_record.Offered {
-        const listed = batch.mcp_names.slice();
+    fn offered(batch: *const Batch) tool_record.Offered {
+        const names = batch.offered_names;
+        const imported = names.imported.len != 0;
+        const listed = if (names.mcp.len != 0) names.mcp else names.imported;
         return .{
-            .rui = batch.rui_names.slice(),
+            .rui = names.rui,
             .mcp = if (imported) "" else listed,
-            .apps = batch.offered_app_names.slice(),
+            .apps = names.app,
             .imported = if (imported) listed else "",
             .historical_digests = &batch.identity_digests,
             .withdrawn = &batch.withdrawn,
@@ -1477,7 +1471,8 @@ pub const SettleSuccess = struct {
         try attemptStanding(&t.facts, binding);
         const row = &t.facts;
         const batch = t.input.batch;
-        const offered = try offeredNames(row.tool_detail.slice(), &batch.rui_names, &batch.mcp_names, &batch.offered_app_names);
+        batch.offered_names = try offeredNames(row.tool_detail.bytes[0..row.tool_detail.len]);
+        const offered = batch.offered_names;
         try settlement_rule.admits(.{
             .found = t.found.get(),
             .frozen = t.facts.frozen_revision != null,
@@ -1500,7 +1495,7 @@ pub const SettleSuccess = struct {
             .positions = positions,
             .first_item_position = first_item_position,
             .purpose = purpose,
-            .tools = batch.offered(offered.imported_set),
+            .tools = batch.offered(),
             .entry_base = t.facts.entry_base,
             .permission_mode = t.facts.permission_mode,
             .revision = t.facts.revision.get(),
