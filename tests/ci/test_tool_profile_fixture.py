@@ -197,13 +197,29 @@ class LifecycleTest(unittest.TestCase):
             root = Path(parent) / "world"
             root.mkdir()
             with patch.object(fixture.overview_fixture, "screen_fixture_root", return_value=root), \
-                    patch.object(fixture.overview_fixture.fixture, "SuccessEndpoint", return_value=endpoint), \
                     patch.object(fixture.overview_fixture.threading, "Thread"), \
                     patch.object(fixture.overview_fixture.codex_fixture, "credentials"):
                 with self.assertRaisesRegex(RuntimeError, "launch failed"):
-                    fixture.overview_fixture.World("test", host_factory=Mock(side_effect=RuntimeError("launch failed")))
+                    fixture.overview_fixture.World("test", host_factory=Mock(side_effect=RuntimeError("launch failed")),
+                                                   endpoint_factory=Mock(return_value=endpoint))
             self.assertFalse(root.exists())
         endpoint.shutdown.assert_called_once_with()
+        endpoint.server_close.assert_called_once_with()
+
+    def test_endpoint_start_failure_closes_without_shutdown(self):
+        endpoint = Mock(server_port=1)
+        worker = Mock()
+        worker.start.side_effect = RuntimeError("thread failed")
+        with tempfile.TemporaryDirectory() as parent:
+            root = Path(parent) / "world"
+            root.mkdir()
+            with patch.object(fixture.overview_fixture, "screen_fixture_root", return_value=root), \
+                    patch.object(fixture.overview_fixture.threading, "Thread", return_value=worker), \
+                    patch.object(fixture.overview_fixture.codex_fixture, "credentials"):
+                with self.assertRaisesRegex(RuntimeError, "thread failed"):
+                    fixture.overview_fixture.World("test", endpoint_factory=Mock(return_value=endpoint))
+            self.assertFalse(root.exists())
+        endpoint.shutdown.assert_not_called()
         endpoint.server_close.assert_called_once_with()
 
     def test_database_drop_waits_for_the_host_lock(self):
@@ -224,8 +240,11 @@ class MatrixTest(unittest.TestCase):
 
         names = ("fresh_callers", "model_discovery", "restrictions", "discovery", "attached_child", "child_model_refusal")
         mocks = {name: Mock() for name in names}
-        with patch.object(cases, "profile_worlds", worlds), patch.multiple(cases, **mocks):
+        inherited = Mock()
+        with patch.object(cases, "profile_worlds", worlds), patch.object(cases, "inherited_choice_does_not_seed", inherited), \
+                patch.multiple(cases, **mocks):
             cases.main()
+        inherited.assert_called_once_with()
         for name, scenario in mocks.items():
             with self.subTest(scenario=name):
                 self.assertEqual(scenario.call_args_list, [call(sqlite, "sqlite"),

@@ -15,6 +15,7 @@ class World:
     def __init__(self, prefix, responses_by_input=None, *, call_ceiling=1, host_factory=None,
                  host_options=(), store_setup=None, endpoint_factory=fixture.SuccessEndpoint):
         self.root = self.endpoint = self.host = None
+        self.endpoint_started = False
         try:
             self.root = screen_fixture_root(f"rui-overview-{prefix}.")
             self.home = self.root / "home"
@@ -29,6 +30,7 @@ class World:
                 store_setup(self)
             self.endpoint = endpoint_factory([], responses_by_input or {})
             threading.Thread(target=self.endpoint.serve_forever, daemon=True).start()
+            self.endpoint_started = True
             start_host = host_factory or fixture.start_host
             self.host = start_host(self.store, f"http://127.0.0.1:{self.endpoint.server_port}/responses",
                                    *host_options, call_ceiling=call_ceiling)
@@ -39,7 +41,7 @@ class World:
 
     def close(self):
         dispose_all(lambda: stop_process(self.host, timeout=5) if self.host is not None else None,
-                    lambda: self.endpoint.shutdown() if self.endpoint is not None else None,
+                    lambda: self.endpoint.shutdown() if self.endpoint_started else None,
                     lambda: self.endpoint.server_close() if self.endpoint is not None else None,
                     lambda: shutil.rmtree(self.root) if self.root is not None else None)
 
