@@ -726,7 +726,7 @@ test "a stop owed after the pass drained stops keeps the trusted ready set from 
     }.run);
 }
 
-test "a tree stop passes through a child that already owes a stop, and owes the grandchild in the same save" {
+test "a tree stop owes every descendant below Sessions that already owe a stop, in the same save, and records nothing for those Sessions" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -734,30 +734,50 @@ test "a tree stop passes through a child that already owes a stop, and owes the 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            for ([_][]const u8{ "alone", "beside" }, 0..) |shape, n| {
-                var names: [4][32]u8 = undefined;
-                const root = try configureTestSession(&storage, try std.fmt.bufPrint(&names[0], "covered-root-{s}", .{shape}));
-                const child = try configureTestSession(&storage, try std.fmt.bufPrint(&names[1], "covered-child-{s}", .{shape}));
-                const grandchild = try configureTestSession(&storage, try std.fmt.bufPrint(&names[2], "covered-grandchild-{s}", .{shape}));
-                try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
-                try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ child.slice(), grandchild.slice() });
-                try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ child.slice(), root.slice(), 900_000 - 100_000 * n });
-                var owed: [3]Session = .{ child, grandchild, grandchild };
-                var count: usize = 2;
-                if (std.mem.eql(u8, shape, "beside")) {
-                    const sibling = try configureTestSession(&storage, try std.fmt.bufPrint(&names[3], "covered-sibling-{s}", .{shape}));
+            // Each case is a chain below the root, deepest last; true marks a Session that already owes a stop from elsewhere.
+            const Case = struct { name: []const u8, owing: []const bool, sibling: bool };
+            const cases = [_]Case{
+                .{ .name = "child", .owing = &.{ true, false }, .sibling = false },
+                .{ .name = "beside", .owing = &.{ true, false }, .sibling = true },
+                .{ .name = "alternating", .owing = &.{ true, false, true, false }, .sibling = false },
+                .{ .name = "owing-run", .owing = &.{ true, true, true, false }, .sibling = true },
+                .{ .name = "leaf-owes", .owing = &.{ false, false, true }, .sibling = false },
+            };
+            var fixture_id: u64 = 900_000;
+            for (cases) |c| {
+                var names: [6][40]u8 = undefined;
+                const root = try configureTestSession(&storage, try std.fmt.bufPrint(&names[0], "tree-root-{s}", .{c.name}));
+                var below: [5]Session = undefined;
+                var count: usize = 0;
+                var parent = root;
+                for (c.owing, 0..) |owing, depth| {
+                    const session = try configureTestSession(&storage, try std.fmt.bufPrint(&names[1 + depth], "tree-{s}-{d}", .{ c.name, depth }));
+                    try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), session.slice() });
+                    if (owing) {
+                        try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ session.slice(), parent.slice(), fixture_id });
+                        fixture_id -= 10_000;
+                    }
+                    below[count] = session;
+                    count += 1;
+                    parent = session;
+                }
+                if (c.sibling) {
+                    const sibling = try configureTestSession(&storage, try std.fmt.bufPrint(&names[5], "tree-sibling-{s}", .{c.name}));
                     try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), sibling.slice() });
-                    owed[2] = sibling;
-                    count = 3;
+                    below[count] = sibling;
+                    count += 1;
                 }
 
-                var stop_root = try completeSessionStop(try std.fmt.bufPrint(&names[3], "covered-stop-{s}", .{shape}), root.slice());
+                var stop_root = try completeSessionStop(try std.fmt.bufPrint(&names[5], "tree-stop-{s}", .{c.name}), root.slice());
                 try std.testing.expect(storage.stopSession(&stop_root, .{}) == .accepted);
                 const open = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'";
-                for (owed[0..count]) |session| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, open, .{session.slice()}));
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND source_ref=?2 AND applied_at<>0 AND outcome='applied'", .{ child.slice(), root.slice() }));
+                const closed = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at<>0";
+                for (below[0..count]) |session| {
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, open, .{session.slice()}));
+                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, closed, .{session.slice()}));
+                }
                 try applyOwedStops(&storage);
-                for (owed[0..count]) |session| try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, open, .{session.slice()}));
+                for (below[0..count]) |session| try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, open, .{session.slice()}));
             }
         }
     }.run);

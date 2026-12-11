@@ -178,61 +178,46 @@ fn uncoveredSql(comptime target: []const u8, comptime stopper: []const u8) []con
     return guardSql(target, stopper) ++ " AND NOT " ++ session_inbox.stopOwed(target);
 }
 
-fn coveredSql(comptime target: []const u8, comptime stopper: []const u8, comptime position: []const u8) []const u8 {
-    return guardSql(target, stopper) ++ " AND " ++ session_inbox.stopOwed(target) ++
-        " AND NOT EXISTS(SELECT 1 FROM session_inbox seen WHERE seen.kind='stop' AND seen.target_ref=" ++ target ++ " AND seen.source_ref=" ++ stopper ++ " AND seen.cause_position=" ++ position ++ ")";
-}
-
 pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
     return "(SELECT count(*) FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ uncoveredSql("child.session_ref", parent) ++ ")";
 }
 
-pub fn coveredChildrenSql(comptime parent: []const u8) []const u8 {
-    return "(SELECT count(*) FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ guardSql("child.session_ref", parent) ++ " AND " ++ session_inbox.stopOwed("child.session_ref") ++ ")";
+pub fn guardedChildSql(comptime parent: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ guardSql("child.session_ref", parent) ++ ")";
 }
 
-fn frontierSql(comptime before: []const u8) []const u8 {
-    return "FROM session child WHERE (child.parent_ref=?1 OR child.parent_ref IN (SELECT owed.target_ref FROM session_inbox owed WHERE owed.kind='stop' AND owed.source_ref=?1 AND owed.cause_position=?2" ++ before ++ ")) AND ";
-}
-
-pub const next_level = rsql.Read(.{
-    .sql = "SELECT @count_where(NOT " ++ session_inbox.stopOwed("child.session_ref") ++ ") AS count,@count_where(" ++ session_inbox.stopOwed("child.session_ref") ++
-        " AND NOT EXISTS(SELECT 1 FROM session_inbox seen WHERE seen.kind='stop' AND seen.target_ref=child.session_ref AND seen.source_ref=?1 AND seen.cause_position=?2)) AS covered " ++
-        frontierSql("") ++ guardSql("child.session_ref", "?1"),
-    .Args = struct { stopper: []const u8, position: u64 },
-    .Row = Level,
-    .cardinality = .one,
+pub const next_unowed_descendant = rsql.Read(.{
+    .sql = "WITH RECURSIVE tree(session_ref) AS (SELECT child.session_ref FROM session child @index(session_obligation_parent) WHERE child.parent_ref=?1 AND " ++ guardSql("child.session_ref", "?1") ++
+        " UNION SELECT child.session_ref FROM session child @index(session_obligation_parent) JOIN tree ON child.parent_ref=tree.session_ref WHERE " ++ guardSql("child.session_ref", "?1") ++ ") " ++
+        "SELECT tree.session_ref AS session FROM tree WHERE NOT " ++ session_inbox.stopOwed("tree.session_ref") ++ " ORDER BY tree.session_ref LIMIT 1",
+    .Args = struct { stopper: []const u8 },
+    .Row = struct { session: Bounded(session_id.bytes) },
+    .compound = true,
+    .cardinality = .optional,
 });
-
-pub const Level = struct { count: u32, covered: u32 };
 
 const owe_level_stops = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position) " ++
-        "SELECT ?3+ROW_NUMBER() OVER (ORDER BY child.session_ref)-1,child.session_ref,?1,'stop',NULL,NULL,NULL,0,?2 " ++ frontierSql(" AND owed.inbox_id<?4") ++ uncoveredSql("child.session_ref", "?1"),
-    .Args = struct { stopper: []const u8, position: u64, first_id: u64, before: u64 },
+        "SELECT ?3+ROW_NUMBER() OVER (ORDER BY child.session_ref)-1,child.session_ref,?1,'stop',NULL,NULL,NULL,0,?2 FROM session child WHERE child.parent_ref=?1 AND " ++ uncoveredSql("child.session_ref", "?1"),
+    .Args = struct { stopper: []const u8, position: u64, first_id: u64 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-const pass_covered = rsql.Write(.{
-    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position,applied_at,outcome) " ++
-        "SELECT ?3+ROW_NUMBER() OVER (ORDER BY child.session_ref)-1,child.session_ref,?1,'stop',NULL,NULL,NULL,0,?2,@now,'applied' " ++ frontierSql(" AND owed.inbox_id<?4") ++ coveredSql("child.session_ref", "?1", "?2"),
-    .Args = struct { stopper: []const u8, position: u64, first_id: u64, before: u64 },
-    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+const owe_stop = rsql.Write(.{
+    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position) VALUES(?1,?2,?3,'stop',NULL,NULL,NULL,0,?4)",
+    .Args = struct { inbox_id: u64, target: []const u8, stopper: []const u8, position: u64 },
 });
 
 pub fn queueOwedLevel(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, unowed: u64) !void {
     if (unowed == 0) return;
     const first_id = try a.identity(.inbox_id);
     for (1..unowed) |_| _ = try a.identity(.inbox_id);
-    a.writeCount(owe_level_stops, .{ .stopper = stopper, .position = position, .first_id = first_id, .before = first_id }, unowed);
+    a.writeCount(owe_level_stops, .{ .stopper = stopper, .position = position, .first_id = first_id }, unowed);
 }
 
-pub fn queueTreeLevel(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, level: Level) !void {
-    const before = try a.identity(.inbox_id);
-    for (1..@as(u64, level.count) + level.covered) |_| _ = try a.identity(.inbox_id);
-    if (level.count != 0) a.writeCount(owe_level_stops, .{ .stopper = stopper, .position = position, .first_id = before, .before = before }, level.count);
-    if (level.covered != 0) a.writeCount(pass_covered, .{ .stopper = stopper, .position = position, .first_id = before + level.count, .before = before }, level.covered);
+pub fn queueOwedStop(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, target: []const u8) !void {
+    a.write(owe_stop, .{ .inbox_id = try a.identity(.inbox_id), .target = target, .stopper = stopper, .position = position });
 }
 
 pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64) !void {
