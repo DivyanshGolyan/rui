@@ -2007,7 +2007,7 @@ pub const Store = struct {
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
         const ready = &self.identities().ready;
-        const queued = self.catchUpReady(&access, false);
+        const queued = self.catchUpReady(&access, false, null);
         var oracle: readiness_domain.Oracle = .{};
         defer if (@import("builtin").is_test) oracle.deinit();
         if (@import("builtin").is_test) {
@@ -2042,10 +2042,10 @@ pub const Store = struct {
         return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
-    fn catchUpReady(self: *Store, reader: anytype, touching: bool) ?readiness_domain.Ready.Queued {
+    fn catchUpReady(self: *Store, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) ?readiness_domain.Ready.Queued {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null);
+        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null, committed);
     }
 
     pub fn nextOwedStop(self: *Store) !?action_domain.OwedStop {
@@ -3003,7 +3003,8 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     var survey: model_admission_domain.DispatchSurvey = .{};
     if (surveyed) survey.queue(&reads, false);
     const ready = &self.identities().ready;
-    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true) else null;
+    const committed: ?*const rsql.HeadsRead = if (comptime @hasField(@TypeOf(writer.*), "heads_read")) writer.heads_read else null;
+    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true, committed) else null;
     const oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
     var oracle: readiness_domain.Oracle = .{};
     defer if (@import("builtin").is_test) oracle.deinit();

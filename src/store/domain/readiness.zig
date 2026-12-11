@@ -126,10 +126,12 @@ const ApprovalRow = struct {
     said: ?rsql.Positive,
 };
 
-fn queueBatch(reader: anytype, into: *Batch, actions: bool) void {
+fn queueBatch(reader: anytype, into: *Batch, heads: bool, actions: bool) void {
     const args = named(into.sessions);
-    for (into.found) |*found| found.* = .{};
-    reader.readEach(session_heads, args, batch, into);
+    if (heads) {
+        for (into.found) |*found| found.* = .{};
+        reader.readEach(session_heads, args, batch, into);
+    }
     if (!actions) return;
     reader.readEach(unstarted_calls, args, std.math.maxInt(u64), into);
     reader.readEach(undecided_approvals, args, std.math.maxInt(u64), into);
@@ -289,6 +291,18 @@ pub const Ready = struct {
         found: [scope_room]Found = undefined,
         batches: [scope_room / batch]Batch = undefined,
         filling: Filling = undefined,
+
+        fn takeCommitted(reading: *Reading, len: usize, committed: *const rsql.HeadsRead) usize {
+            var known: usize = 0;
+            for (0..len) |at| {
+                const head = committed.committed(&reading.sessions[at]) orelse continue;
+                std.mem.swap(change_ring.Id, &reading.sessions[known], &reading.sessions[at]);
+                std.mem.swap(change_ring.Actions, &reading.actions[known], &reading.actions[at]);
+                reading.found[known] = .{ .provider = head.provider.?, .session = plain.readinessOf(head.importing, head.state.?) };
+                known += 1;
+            }
+            return known;
+        }
     };
 
     pub const Queued = union(enum) {
@@ -314,8 +328,8 @@ pub const Ready = struct {
         ready.through = null;
     }
 
-    pub fn catchUp(ready: *Ready, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?Queued {
-        if (ready.scope(changes, touched)) |sessions| return ready.queue(reader, sessions, changes.newest);
+    pub fn catchUp(ready: *Ready, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead) ?Queued {
+        if (ready.scope(changes, touched)) |sessions| return ready.queue(reader, sessions, changes.newest, committed);
         if (touched != null) {
             ready.distrust();
             return null;
@@ -358,23 +372,31 @@ pub const Ready = struct {
         }
     };
 
-    fn queue(ready: *Ready, reader: anytype, scope_sessions: []const change_ring.Id, through: u64) Queued {
+    fn queue(ready: *Ready, reader: anytype, scope_sessions: []const change_ring.Id, through: u64, committed: ?*const rsql.HeadsRead) Queued {
         std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &ready.reading.sessions));
         const reading = &ready.reading;
-        var start: usize = 0;
-        while (start < scope_sessions.len) : (start += batch) {
-            const end = @min(start + batch, scope_sessions.len);
+        const known = if (committed) |heads| reading.takeCommitted(scope_sessions.len, heads) else 0;
+        queueRange(reader, reading, 0, known, false);
+        queueRange(reader, reading, known, scope_sessions.len, true);
+        return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
+    }
+
+    fn queueRange(reader: anytype, reading: *Reading, first: usize, last: usize, heads: bool) void {
+        var start = first;
+        while (start < last) : (start += batch) {
+            const end = @min(start + batch, last);
+            const actions = mayHaveActions(reading.actions[start..end]);
+            if (!heads and !actions) continue;
             const into = &reading.batches[start / batch];
             into.* = .{ .sessions = reading.sessions[start..end], .found = reading.found[start..end] };
-            queueBatch(reader, into, mayHaveActions(reading.actions[start..end]));
+            queueBatch(reader, into, heads, actions);
         }
-        return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
     }
 
     pub fn queueStale(ready: *Ready, reader: anytype, session: change_ring.Id) Queued {
         ready.reading.sessions[0] = session;
         ready.reading.actions[0] = .unknown;
-        return ready.queue(reader, ready.reading.sessions[0..1], ready.through.?);
+        return ready.queue(reader, ready.reading.sessions[0..1], ready.through.?, null);
     }
 
     pub fn answers(ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
@@ -472,7 +494,7 @@ pub const Probe = if (@import("builtin").is_test) struct {
     pub fn queue(probe: *Probe, reader: anytype, sessions: []const change_ring.Id) void {
         @memcpy(probe.ids[0..sessions.len], sessions);
         probe.plain = .{ .sessions = probe.ids[0..sessions.len], .found = probe.found[0..sessions.len] };
-        queueBatch(reader, &probe.plain, true);
+        queueBatch(reader, &probe.plain, true, true);
         for (probe.plain.sessions, probe.statement[0..sessions.len]) |*id, *row| {
             row.* = .{ .session = id.* };
             reader.readEach(readiness, .{ .from = id, .every = true, .limit = 1 }, 1, row);
