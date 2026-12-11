@@ -1,0 +1,45 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "tools-steps-running",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tools-steps-running",
+        "size": "140x40",
+        "files": {
+          "png": "tools-steps-running@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "567bccb415e0b320dd613cbb326f945aade7ab6b",
+        "note": "The turn's finished steps fold into one group row while the next call runs on the tail row",
+        "cells_sha256": "465166550964954ae487abfd914d1981ede8387f1e5ca94114e458c77d2398ee"
+      }
+    },
+    {
+      "name": "tools-steps-running",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tools-steps-running",
+        "size": "46x30",
+        "files": {
+          "png": "tools-steps-running@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "567bccb415e0b320dd613cbb326f945aade7ab6b",
+        "note": "The turn's finished steps fold into one group row while the next call runs on the tail row",
+        "cells_sha256": "7ce60f43ee40f1ca7743a2fd296a009b3ba065acffedb223ce1ef605e3d46e6e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
