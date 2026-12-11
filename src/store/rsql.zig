@@ -4526,7 +4526,7 @@ test "a loop statement reads or writes one table by key or one index range, and 
         .{ .sql = "SELECT session_ref,count(*) AS turns FROM turn GROUP BY session_ref", .holds = "GROUP BY" },
         .{ .sql = "SELECT row_number() OVER (ORDER BY turn_id) AS rank FROM turn WHERE session_ref=?1", .holds = "a window" },
         .{ .sql = "SELECT DISTINCT session_ref FROM turn WHERE outcome_code IS NULL", .holds = "DISTINCT" },
-        .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1" },
+        .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .holds = null },
         .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) SELECT ?1,action_id,?2 FROM action_operation WHERE action_id=?3", .holds = "an INSERT ... SELECT" },
         .{ .sql = "DELETE FROM action_stop WHERE stop_key=?1", .holds = "a DELETE" },
         .{ .sql = "SELECT turn_id FROM turn", .holds = "no WHERE, so it reads every row" },
