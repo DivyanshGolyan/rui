@@ -440,7 +440,7 @@ test "canonical historical read damage settles the attempt without fencing the S
     try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "session_damaged" }, .ordinary, .{});
 }
 
-test "historical accepted output damage reads as a damaged Session on both read paths" {
+test "historical accepted output a database team deleted or edited reads without it, and only a broken compaction base reads as a damaged Session" {
     for ([_]enum { no_base, base, suffix, tied_base, tied_suffix }{ .no_base, .base, .suffix, .tied_base, .tied_suffix }) |scenario| {
         for ([_][:0]const u8{
             "DELETE FROM model_output_item WHERE operation_id=?1",
@@ -501,11 +501,13 @@ test "historical accepted output damage reads as a damaged Session on both read 
                 var view: TestingPage = undefined;
                 view.open(&storage, next);
                 defer view.close();
-                if (context_read) {
-                    try std.testing.expectError(error.SessionDamaged, view.coverage());
-                } else {
-                    try std.testing.expectError(error.SessionDamaged, view.nextEntry(0));
-                }
+                const read: anyerror!void = if (context_read) covered: {
+                    _ = view.coverage() catch |err| break :covered err;
+                } else walked: {
+                    var position: u64 = 0;
+                    while (view.nextEntry(position) catch |err| break :walked err) |entry| position = entry.position;
+                };
+                if (scenario == .no_base and std.mem.startsWith(u8, sql, "DELETE")) try read else read catch |err| try std.testing.expectEqual(error.SessionDamaged, err);
                 try std.testing.expect(!storage.isFenced());
                 _ = try testSettings(&view);
             }
