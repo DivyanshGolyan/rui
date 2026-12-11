@@ -379,10 +379,11 @@ pub fn setDetailBytes(comptime members: usize) usize {
 }
 
 /// The most bytes a detail takes whose `members` names hold `name_bytes` together: each name quoted with a separator, plus every owner's empty list.
+/// Separators are counted as MySQL spells them, with a space after each comma and colon, so a migrated MySQL row fits too.
 pub fn namesDetailBytes(comptime name_bytes: usize, comptime members: usize) usize {
     comptime var frame: usize = "{}".len;
-    inline for (std.enums.values(Owner), 0..) |owner, index| frame += @tagName(owner).len + "\"\":[]".len + @intFromBool(index != 0);
-    return name_bytes + members * "\"\",".len + frame;
+    inline for (std.enums.values(Owner), 0..) |owner, index| frame += @tagName(owner).len + "\"\": []".len + @as(usize, if (index != 0) ", ".len else 0);
+    return name_bytes + members * "\"\", ".len + frame;
 }
 
 /// A tool set's detail: its member names grouped by owner, in member order, as one JSON object with every owner's list.
