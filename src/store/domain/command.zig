@@ -1585,7 +1585,7 @@ const stop_target = rsql.Read(.{
         session: rsql.SessionHead,
         admission_cutoff: u64,
         action_cutoff: u64,
-        cancellable: u64,
+        cancellable: u32,
         in_flight: bool,
         has_children: bool,
         owed_cause: ?Bounded(session_id.bytes),
@@ -1923,7 +1923,7 @@ pub const StopSession = struct {
                 else => unreachable,
             }
             if (chunk.len > target.cancellable) return error.StopSelectionChanged;
-            target.cancellable -= chunk.len;
+            target.cancellable -= @intCast(chunk.len);
             if (target.cancellable != 0 and chunk.len == cancel_chunk) {
                 chunk.len = 0;
                 r.readEach(cancellable_actions, .{ .session = t.input.session, .after = chunk.next, .cutoff = target.action_cutoff }, cancel_chunk, chunk);
