@@ -2333,4 +2333,21 @@ pub const steps = [_]Step{
             "ALTER TABLE session DROP INDEX session_parent",
         },
     },
+    .{
+        .sqlite = &.{
+            "DROP INDEX model_output_call_history",
+            "DROP INDEX model_output_hosted_history",
+            "DROP INDEX model_output_compaction_history",
+            "DROP INDEX model_output_reasoning_history",
+            "DROP INDEX model_output_compaction_anchor",
+            "CREATE INDEX model_output_kind_history ON model_output_item(session_ref,item_kind,session_position)",
+            "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_kind,item_ordinal)",
+        },
+        .mysql = &.{
+            "ALTER TABLE model_output_item DROP INDEX model_output_call_history, DROP INDEX model_output_hosted_history, DROP INDEX model_output_compaction_history, DROP INDEX model_output_reasoning_history, DROP INDEX model_output_compaction_anchor",
+            "ALTER TABLE model_output_item DROP COLUMN model_output_call_history_lead, DROP COLUMN model_output_hosted_history_lead, DROP COLUMN model_output_compaction_history_lead, DROP COLUMN model_output_reasoning_history_lead, DROP COLUMN model_output_compaction_anchor_lead",
+            "CREATE INDEX model_output_kind_history ON model_output_item(session_ref,item_kind,session_position)",
+            "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_kind,item_ordinal)",
+        },
+    },
 };
