@@ -182,7 +182,18 @@ def terminal_stall_evidence(master):
     return f"terminal stall: foreground process {pid}\n{os_semantics.thread_waits(pid)}"
 
 
-def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
+def exit_evidence(caller):
+    if caller is None or caller.poll() is None:
+        return ()
+    os.set_blocking(caller.stderr.fileno(), False)
+    try:
+        errors = caller.stderr.read() or b""
+    except BlockingIOError:
+        errors = b""
+    return ("renderer exited", caller.returncode, errors[-4000:])
+
+
+def keyed_frame(master, keys, accept, timeout=15, *, chat=None, caller=None):
     capture = terminal_capture(master)
     found = []
 
@@ -206,7 +217,7 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
             if silent:
                 print(terminal_stall_evidence(master), file=sys.stderr, flush=True)
             if remaining <= 0 or silent:
-                raise AssertionError(("keyed frame", keys, chat, capture.completed))
+                raise AssertionError(("keyed frame", keys, chat, capture.completed, *exit_evidence(caller)))
             chunk = os.read(master, 65536)
             assert chunk, ("terminal closed before keyed frame", keys)
             capture.feed(chunk)

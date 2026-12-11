@@ -8081,6 +8081,31 @@ test "a chat already being archived takes no drop, as the archive action refuses
     }
 }
 
+test "a list refresh between a row's press and release cannot move the row out from under the pointer" {
+    const Landing = enum { reorders, inserts_above, unchanged };
+    for (std.enums.values(Landing)) |landing| {
+        const a = session("a1b2c3", .{ .working = ago(20) }, .{ .label = "A" });
+        var b = session("b4n8wd", .{ .working = ago(30) }, .{ .label = "B" });
+        var state = try opened(&.{ a, b });
+        defer testRelease(&state);
+        try expectOrder(&state, &.{ "A", "B" });
+        _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = true } });
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .{ .open = b.reference } } }));
+        switch (landing) {
+            .reorders => {
+                b.state = .{ .approval = ago(1) };
+                b.state_change_at = test_now_s - 1;
+                b.subtree_state_change_at = test_now_s - 1;
+                _ = try refresh(&state, .changed, testToken(2), &.{b});
+            },
+            .inserts_above => _ = try refresh(&state, .changed, testToken(2), &.{session("c3d4e5", .{ .approval = ago(1) }, .{ .label = "C" })}),
+            .unchanged => _ = try refresh(&state, .not_modified, testToken(2), &.{}),
+        }
+        try expectOrder(&state, if (landing == .inserts_above) &.{ "A", "B", "C" } else &.{ "A", "B" });
+        try expectEffects(&.{ .{ .open = b.reference }, .list_models }, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .released } }));
+    }
+}
+
 test "only a complete click opens a pressed row when a carry ends without a drop" {
     const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
     const b = session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" });
