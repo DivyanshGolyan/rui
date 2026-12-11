@@ -41,7 +41,6 @@ fn rememberedOf(context: *anyopaque, session: []const u8) ?store.HistoricalResum
     const memo = memos.held(session) orelse return null;
     return .{
         .after_position = memo.history_position,
-        .validated = .{ .from = memo.view.frontier, .before = memo.admission_position },
         .keys = .{ .floor = memo.view.floor, .first_message = memo.view.first_message, .base = memo.view.base, .anchor = memo.key.anchor },
         .tool_set = memo.view.tool_set,
         .tools = if (codecs.declaresTools(memo.carry)) .declared else .all,
@@ -5776,7 +5775,7 @@ test "skills native conversation is append-only across invoke reload replay and 
     try std.testing.expect(std.mem.indexOf(u8, report, "\"turn\":null") != null);
 }
 
-test "historical accepted assistant output damage answers SessionDamaged or CorruptStore" {
+test "historical accepted assistant output a database team deleted or moved reads without it, and damage to what it serves answers SessionDamaged or CorruptStore" {
     const Store = store.Store;
     const testingStore = store.testing.testingSqliteStore;
     const configureTestSession = store.testing.configureTestSession;
@@ -5786,26 +5785,26 @@ test "historical accepted assistant output damage answers SessionDamaged or Corr
     const OutputMetadataWriter = output_format.OutputMetadataWriter;
     const Incompatibility = enum { none, model };
     for ([_]struct { fault: ?[:0]const u8 = null, incompatible: Incompatibility = .none, tied_owners: bool = false, failure: ?anyerror = error.SessionDamaged }{
-        .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)" },
-        .{ .tied_owners = true, .fault = "DELETE FROM conversation_entry WHERE source_operation_id=(SELECT max(operation_id) FROM model_output_item)" },
-        .{ .fault = "DELETE FROM conversation_entry WHERE entry_kind IN (3,6)" },
-        .{ .fault = "DELETE FROM conversation_entry WHERE source_item_ordinal=0" },
-        .{ .fault = "DELETE FROM conversation_entry WHERE source_item_ordinal=1" },
-        .{ .fault = "UPDATE conversation_entry SET session_position=session_position+100 WHERE source_item_ordinal=1" },
+        .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
+        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
+        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
+        .{ .tied_owners = true, .fault = "DELETE FROM model_output_item WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)", .failure = null },
+        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)", .failure = null },
+        .{ .tied_owners = true, .fault = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=(SELECT min(operation_id) FROM model_output_item)", .failure = null },
+        .{ .tied_owners = true, .fault = "DELETE FROM conversation_entry WHERE source_operation_id=(SELECT max(operation_id) FROM model_output_item)", .failure = null },
+        .{ .fault = "DELETE FROM conversation_entry WHERE entry_kind IN (3,6)", .failure = null },
+        .{ .fault = "DELETE FROM conversation_entry WHERE source_item_ordinal=0", .failure = null },
+        .{ .fault = "DELETE FROM conversation_entry WHERE source_item_ordinal=1", .failure = null },
+        .{ .fault = "UPDATE conversation_entry SET session_position=session_position+100 WHERE source_item_ordinal=1", .failure = null },
         .{ .fault = "UPDATE conversation_entry SET item_attempt_ordinal=item_attempt_ordinal+1 WHERE entry_kind IN (3,6)" },
-        .{ .fault = "DELETE FROM model_output_item" },
-        .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1" },
+        .{ .fault = "DELETE FROM model_output_item", .failure = null },
+        .{ .fault = "DELETE FROM model_output_item WHERE item_ordinal=1", .failure = null },
         .{ .fault = "UPDATE model_output_item SET item_ordinal=9 WHERE item_ordinal=1" },
-        .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal=1" },
+        .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal=1", .failure = null },
         .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal IN (0,1); " ++
-            "UPDATE model_output_item SET session_position=session_position-99-2*item_ordinal WHERE item_ordinal IN (0,1)" },
+            "UPDATE model_output_item SET session_position=session_position-99-2*item_ordinal WHERE item_ordinal IN (0,1)", .failure = null },
         .{ .fault = "UPDATE model_output_item SET attempt_ordinal=attempt_ordinal+1" },
-        .{ .fault = "UPDATE model_output_item SET session_ref='f0re1g'" },
+        .{ .fault = "UPDATE model_output_item SET session_ref='f0re1g'", .failure = null },
         .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1", .failure = error.CorruptStore },
         .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=1)", .failure = error.CorruptStore },
         .{ .incompatible = .model, .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT extras_content_id FROM model_output_item WHERE item_ordinal=0)", .failure = null },
