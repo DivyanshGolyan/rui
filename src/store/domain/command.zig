@@ -236,6 +236,7 @@ fn admitFromSession(
 }
 
 const name_first_sender_creator = rsql.Write(.{
+    .loop_debt = true,
     .sql = "UPDATE session SET creator_ref=?2 WHERE session_ref=@session(?1) AND creator_ref IS NULL " ++
         "AND NOT EXISTS(SELECT 1 FROM admission prior WHERE prior.session_ref=session.session_ref AND prior.source_kind IS NOT NULL)",
     .Args = struct { target: rsql.SessionHead, sender: []const u8 },
@@ -279,6 +280,7 @@ const ConfigureState = struct {
 };
 
 pub const SubmitMessage = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .replay = .{.branch},
@@ -825,6 +827,7 @@ fn childEndingKey(buffer: *[idempotency_key.max_bytes]u8, turn_id: u64) []const 
 }
 
 const owed_ending_facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("child") ++ ",e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
         action_domain.ending_stop_sql ++ " FROM session_link e JOIN turn t ON t.turn_id=e.source_id " ++
         "JOIN session child ON child.session_ref=t.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++ "WHERE e.source_id=?1 AND e.message_delivered=0 AND " ++ session_link.forwardPresent("e"),
@@ -1174,6 +1177,7 @@ pub const StartAgent = struct {
 };
 
 pub const Configure = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .lane = .{.branch},
@@ -1518,6 +1522,7 @@ pub const ResolveCoreCall = struct {
 };
 
 const stop_target = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0) AS cancellable," ++
@@ -1547,6 +1552,7 @@ const stop_target = rsql.Read(.{
 });
 
 const stop_turn = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT t.turn_id,t.operation_id,o.resolution_code IS NULL AS running," ++
         "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal<>0) AS in_flight " ++
@@ -1623,18 +1629,25 @@ const CancelChunk = struct {
     next: u64 = 0,
 
     const Answered = struct {
-        operation: u64 = 0,
+        newest: u64 = 0,
         counts: [2]u8 = .{ 0, 0 },
-        mixed: bool = false,
+        older: u8 = 0,
 
         fn add(answered: *Answered, operation: u64, background: bool) void {
-            if (answered.counts[0] + answered.counts[1] != 0 and answered.operation != operation) answered.mixed = true;
-            answered.operation = operation;
-            answered.counts[@intFromBool(background)] += 1;
+            if (operation > answered.newest) {
+                answered.older += answered.counts[0] + answered.counts[1];
+                answered.newest = operation;
+                answered.counts = .{ 0, 0 };
+            }
+            if (operation == answered.newest) answered.counts[@intFromBool(background)] += 1 else answered.older += 1;
         }
 
-        fn event(answered: *const Answered, background: bool) session_state.Event {
-            return .{ .call_answered = .{ .operation = answered.operation, .background = background, .count = answered.counts[@intFromBool(background)] } };
+        fn events(answered: *const Answered) [3]session_state.Event {
+            return .{
+                .{ .call_answered = .{ .operation = answered.newest, .background = false, .count = answered.counts[0] } },
+                .{ .call_answered = .{ .operation = answered.newest, .background = true, .count = answered.counts[1] } },
+                .{ .call_answered = .{ .operation = 0, .background = true, .count = answered.older } },
+            };
         }
     };
 
@@ -1649,6 +1662,7 @@ const CancelChunk = struct {
 };
 
 const stop_selection = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT stop.selected_turn_id,stop.admission_cutoff,stop.action_cutoff," ++
         rules.render(action_domain.stopCompleted("stop", "t", rules.of("NULL", .{}))) ++ " AS completed FROM command stop " ++
         "LEFT JOIN turn t ON t.turn_id=stop.selected_turn_id WHERE stop.command_key=?1 AND stop.session_ref IS NOT NULL",
@@ -1780,7 +1794,7 @@ pub const StopSession = struct {
         const stop_position = try positions.take(1);
         const seq = try queueStop(r, key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = found.owed_cause != null, .action_cutoff = found.action_cutoff });
         if (selection.selected_turn_id) |turn| positions.event(.{ .turn_selected = .{ .turn = turn } });
-        positions.event(.{ .inputs_taken = .{ .through = selection.admission_cutoff } });
+        positions.event(.{ .inputs_taken = .{ .through = selection.admission_cutoff, .next = null } });
         if (t.input.archive) {
             r.write(clear_pin, .{ .session = head.* });
             archive_membership.archive(r, head.*, seq);
@@ -1818,11 +1832,7 @@ pub const StopSession = struct {
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
                     const positions = try r.positions(t.target.?.session);
-                    const answered = chunk.answered;
-                    if (answered.mixed) positions.forget() else {
-                        positions.event(answered.event(false));
-                        positions.event(answered.event(true));
-                    }
+                    for (chunk.answered.events()) |answered| positions.event(answered);
                 },
                 else => unreachable,
             }
@@ -2059,6 +2069,7 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
     const Decision = union(enum) { accept: Change, reject: Rejection };
     return struct {
         const Self = @This();
+        pub const path: transition.Path = .edge;
         pub const rounds = transition.rounds(.{ .saved = .{.always}, .facts = .{.branch} });
         pub const round_budget = 2;
         pub const commit: transition.Commit = .transaction;
@@ -2173,6 +2184,7 @@ const selected_model = rsql.Read(.{
 });
 
 const target_session = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
         history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -2263,6 +2275,7 @@ fn interruptionRejection(
 }
 
 pub const InterruptModel = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -2395,6 +2408,7 @@ fn decisionRejection(
 }
 
 pub const DecidePermission = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -2700,6 +2714,7 @@ const recovery_range_sql =
     "WHERE first_operation.turn_id=m.turn_id ORDER BY first_operation.operation_id LIMIT 1) AND t.operation_id";
 
 const message_observation = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT m.session_ref,m.content_id,m.admission_id,m.command_key,m.turn_id,t.operation_id,o.attempt_ordinal," ++
         "t.outcome_code,t.outcome_content_id,CASE WHEN m.turn_id IS NULL THEN (" ++
         "SELECT stopped.command_key FROM command stopped WHERE stopped.session_ref=m.session_ref " ++
@@ -2971,8 +2986,7 @@ fn messageQueue(row: *const message_observation.Row) !AcceptedMessageQueue {
 }
 
 fn readMessageWork(a: *report_domain.ReadAccess, read: *report_domain.WorkRead, session_ref: []const u8, created_at: u64, state: AcceptedMessageQueue.State) !session_work.Work {
-    read.session = session_ref;
-    try read.advance();
+    try read.advanceFor(session_ref);
     try report_domain.readWorks(a, read[0..1]);
     const work = try read.work(created_at, std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
     if (state == .processing and work.turn != state.processing.turn_id) return error.CorruptStore;
@@ -2980,6 +2994,7 @@ fn readMessageWork(a: *report_domain.ReadAccess, read: *report_domain.WorkRead, 
 }
 
 const recovery_actions = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolved_at," ++ reads_domain.call_line_columns("c", "call_name", "call_subject", "call_") ++ " " ++
         "FROM admission m JOIN turn t ON t.turn_id=m.turn_id " ++
         "JOIN action_operation a @index(action_operation_indeterminate) ON a.session_ref=m.session_ref " ++
@@ -3082,4 +3097,23 @@ pub fn projectMessage(row: anytype, excluding_stop: ?[]const u8) !MessageProject
         .outcome_content_id = if (row.outcome_content_id) |id| @intCast(id.get()) else null,
     } };
     return projection;
+}
+
+test "cancelled Actions answer the newest operation's calls by kind and every older one as background" {
+    const Row = struct { operation: u64, background: bool };
+    const Case = struct { rows: []const Row, newest: u64, foreground: u8, background: u8, older: u8 };
+    const cases = [_]Case{
+        .{ .rows = &.{}, .newest = 0, .foreground = 0, .background = 0, .older = 0 },
+        .{ .rows = &.{ .{ .operation = 40, .background = false }, .{ .operation = 40, .background = true } }, .newest = 40, .foreground = 1, .background = 1, .older = 0 },
+        .{ .rows = &.{ .{ .operation = 39, .background = false }, .{ .operation = 41, .background = false }, .{ .operation = 40, .background = true }, .{ .operation = 41, .background = true } }, .newest = 41, .foreground = 1, .background = 1, .older = 2 },
+        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 39, .background = false } }, .newest = 41, .foreground = 1, .background = 0, .older = 1 },
+    };
+    for (cases) |case| {
+        var answered: CancelChunk.Answered = .{};
+        for (case.rows) |row| answered.add(row.operation, row.background);
+        const events = answered.events();
+        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = false, .count = case.foreground } }, events[0]);
+        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = true, .count = case.background } }, events[1]);
+        try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = 0, .background = true, .count = case.older } }, events[2]);
+    }
 }

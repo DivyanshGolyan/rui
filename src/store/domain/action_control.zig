@@ -14,12 +14,14 @@ const content_domain = @import("content.zig");
 const turn_domain = @import("turn.zig");
 
 const target = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead },
     .cardinality = .optional,
 });
 const facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id," ++
         "action.background_position,action.acceptance_position," ++ action_domain.coreCallSql(2) ++ " AS core_tool," ++
         rules.render(action_domain.actionStopped("action", "operation")) ++ " AS stopped " ++

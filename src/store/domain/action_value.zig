@@ -15,6 +15,7 @@ pub const Refusal = enum { unknown_handle, stopped, resolved, conflict, too_larg
 pub const Result = union(enum) { accepted: Receipt, refused: Refusal };
 
 const replay = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT v.action_id,v.ordinal,v.admission_id," ++ content.Field.columns("value", "v.content_id") ++ " FROM action_value v " ++ content.Field.join("value", "v.content_id") ++
         "WHERE v.handle=?1 AND v.publication_key=?2",
     .Args = struct { handle: []const u8, key: []const u8 },
@@ -22,6 +23,7 @@ const replay = rsql.Read(.{
     .cardinality = .optional,
 });
 const facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT coalesce((SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=?1),0) AS last_ordinal,(SELECT count(*) FROM action_value v JOIN admission m ON m.admission_id=v.admission_id WHERE v.action_id=?1 AND m.turn_id IS NULL) AS pending",
     .Args = struct { action_id: u64 },
     .Row = struct { last_ordinal: u64, pending: u64 },

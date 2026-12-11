@@ -33,6 +33,7 @@ pub fn sourcesConsistentSql(comptime session: []const u8, comptime scope: []cons
 }
 
 pub const latest = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.workspace," ++ content.Field.columns("catalog", "head.catalog_content_id") ++ "," ++
         "CASE WHEN head.entry_ordinal IS NOT NULL AND " ++ instructionConsistentSql("head") ++ " THEN 1 ELSE 0 END AS source_consistent " ++
         "FROM session s LEFT JOIN conversation_entry head ON head.session_ref=s.session_ref AND head.session_position=" ++
@@ -305,6 +306,7 @@ pub const Failed = struct {
 };
 
 const insert_message_skill = rsql.Write(.{
+    .loop_debt = true,
     .sql = "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id,recorded_at) " ++
         "SELECT s.session_ref," ++ agents_md.next_sequence_sql ++ ",'skill',?2,?3,?4,?5,@now FROM session s WHERE s.session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, admission_id: u64, position: u64, name: []const u8, content_id: u64 },

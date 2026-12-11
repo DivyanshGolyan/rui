@@ -50,6 +50,7 @@ const TurnOutcome = turn_domain.TurnOutcome;
 const max_action_resolution_code_bytes = action_domain.max_action_resolution_code_bytes;
 const max_permission_decision_bytes = command_domain.max_permission_decision_bytes;
 pub const ReadAccess = reads_domain.ReadAccess;
+const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const SessionText = Bounded(session_id.max_reference_bytes);
 const Code = Bounded(outcome_code.max_bytes);
 
@@ -193,7 +194,7 @@ const failed_response_turn = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub fn failedResponseBinding(a: *ReadAccess, session: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
+pub fn failedResponseBinding(a: *EdgeReadAccess, session: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
     var found: failed_response_turn.Result = undefined;
     a.read(failed_response_turn, .{ .operation = operation, .session = session, .attempt = attempt_ordinal }, &found);
     try store_access.runAs(a, error.OperationReadFailed);
@@ -212,7 +213,7 @@ fn archiveStateFromIntent(intent: archive_state.Result) session_archive.State {
     return if (intent) |row| row.archive_state else .active;
 }
 
-pub fn archiveState(a: *ReadAccess, session: []const u8) !session_archive.State {
+pub fn archiveState(a: anytype, session: []const u8) !session_archive.State {
     var row: archive_state.Result = undefined;
     a.read(archive_state, .{ .session = session }, &row);
     try store_access.runAs(a, error.SessionReadFailed);
@@ -440,7 +441,7 @@ pub const SessionCounts = struct {
 
     pub const Counted = struct { pending: u64, actions: u64, rejected: u64 };
 
-    pub fn queue(counts: *SessionCounts, a: *ReadAccess) void {
+    pub fn queue(counts: *SessionCounts, a: anytype) void {
         a.readEach(command_domain.stop_cutoff, .{ .session = counts.session }, 1, &counts.cutoff);
         a.readEach(active_proposer, .{ .session = counts.session }, 1, &counts.proposer);
     }
@@ -449,7 +450,7 @@ pub const SessionCounts = struct {
         return if (counts.cutoff.row) |row| row.admission_cutoff else 0;
     }
 
-    pub fn queuePending(counts: *SessionCounts, a: *ReadAccess) void {
+    pub fn queuePending(counts: *SessionCounts, a: anytype) void {
         a.readEach(command_domain.pending_messages, .{ .session = counts.session, .cutoff = counts.stopCutoff() }, 1, &counts.pending);
         if (counts.proposer.row != null) a.readEach(active_tool_calls, .{ .session = counts.session }, std.math.maxInt(u64), &counts.calls);
         a.readEach(action_count, .{ .session = counts.session }, 1, &counts.actions);
@@ -539,6 +540,7 @@ fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, c
 
 fn WorkLatest(comptime Args: type, comptime session: []const u8) type {
     return rsql.Read(.{
+        .loop_debt = true,
         .sql = "SELECT " ++ latestColumnsSql("t", "o", session) ++ " " ++ command_domain.latestTurnFromSql(session),
         .Args = Args,
         .Row = WorkLatestRow,
@@ -605,6 +607,7 @@ test "optional approval index does not change MySQL prepared slots or tokens" {
 }
 
 const work_approval = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT (" ++ firstApprovalSql("?1") ++ ") AS first_action",
     .Args = struct { session: []const u8 },
     .Row = struct { first_action: ?rsql.Positive },
@@ -615,6 +618,7 @@ const work_actions = WorkActions(struct { operation: u64, session: []const u8 },
 
 fn WorkActions(comptime Args: type, comptime operation: []const u8, comptime session: []const u8) type {
     return rsql.Read(.{
+        .loop_debt = true,
         .sql = "SELECT count(*) AS total,@count_where(" ++ unresolved_action ++ ") AS unresolved," ++
             "@count_where(" ++ awaiting_action ++ ") AS awaiting," ++
             "min(CASE WHEN " ++ awaiting_action ++ " THEN a.action_id END) AS first_awaiting," ++
@@ -645,6 +649,7 @@ const work_oldest = WorkOldest(struct { operation: u64 }, "?1");
 
 fn WorkOldest(comptime Args: type, comptime operation: []const u8) type {
     return rsql.Read(.{
+        .loop_debt = true,
         .sql = oldestRunningSql("a.attempt_at,a.call_ordinal," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_"), reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " ", operation),
         .Args = Args,
         .Row = WorkOldestRow,
@@ -675,6 +680,7 @@ const pending_actions = WorkActions(PendingArgs, pending_operation_sql, pending_
 const pending_oldest = WorkOldest(PendingArgs, pending_operation_sql);
 
 const work_queued = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT a.admitted_at,CASE WHEN a.retry_turn_id IS NULL THEN coalesce(a.admission_position,0) END AS admission_position FROM admission a " ++
         "WHERE a.admission_id=(" ++ pendingAfterSql("admission_id", "?1", "?2") ++ ")",
     .Args = struct { session: []const u8, cutoff: u64 },
@@ -743,7 +749,7 @@ pub const WorkRows = struct {
     reads: []WorkRead = &.{},
     slots: page_slots.PageSlots(error{ CorruptStore, ActionReadFailed }) = .{},
 
-    pub fn queue(rows: *WorkRows, a: *ReadAccess, reads: []WorkRead) error{CorruptStore}!void {
+    pub fn queue(rows: *WorkRows, a: anytype, reads: []WorkRead) error{CorruptStore}!void {
         rows.reads = reads;
         try rows.slots.bind("session", reads);
         if (rows.slots.args()) |args| a.readEach(work_rows, args, std.math.maxInt(u64), rows);
@@ -865,7 +871,7 @@ pub const pending_failures = .{
     .{ pending_actions, error.ActionReadFailed },
 };
 
-fn runReport(a: *ReadAccess) !void {
+fn runReport(a: anytype) !void {
     return store_access.runNamed(a, report_failures, error.CorruptStore);
 }
 
@@ -884,7 +890,7 @@ pub const WorkRead = struct {
 
     const Stage = enum { latest, actions, oldest, cutoff, queued, excluded, stop, owed, done };
 
-    pub fn queue(w: *WorkRead, a: *ReadAccess) bool {
+    pub fn queue(w: *WorkRead, a: anytype) bool {
         if (w.stage == .latest and w.ahead != null) return false;
         switch (w.stage) {
             .latest => reads_domain.readFirst(a, work_latest, .{ .session = w.session }, w),
@@ -903,7 +909,7 @@ pub const WorkRead = struct {
         return true;
     }
 
-    pub fn queuePending(w: *WorkRead, a: *ReadAccess, key: []const u8) void {
+    pub fn queuePending(w: *WorkRead, a: anytype, key: []const u8) void {
         std.debug.assert(w.stage == .latest);
         w.count = .{};
         w.ahead = @splat(.{});
@@ -922,6 +928,11 @@ pub const WorkRead = struct {
             if (Row == WorkOldestRow) return &ahead[1];
         }
         return &w.count;
+    }
+
+    pub fn advanceFor(w: *WorkRead, session: []const u8) !void {
+        w.session = session;
+        try w.advance();
     }
 
     pub fn advance(w: *WorkRead) !void {
@@ -1179,7 +1190,7 @@ fn requiredPositive(value: ?u64) error{CorruptStore}!rsql.Positive {
     return (try optionalPositive(value)) orelse return error.CorruptStore;
 }
 
-pub fn readWorks(a: *ReadAccess, works: []WorkRead) !void {
+pub fn readWorks(a: anytype, works: []WorkRead) !void {
     while (true) {
         var queued = false;
         for (works) |*w| queued = w.queue(a) or queued;
@@ -1189,7 +1200,7 @@ pub fn readWorks(a: *ReadAccess, works: []WorkRead) !void {
     }
 }
 
-pub fn readFull(a: *ReadAccess, session_ref: []const u8, watched: anytype) !void {
+pub fn readFull(a: *EdgeReadAccess, session_ref: []const u8, watched: anytype) !void {
     try watched.call("fullOpen", .{session_report.FullList.session_revisions});
     try readRevisions(a, session_ref, watched);
     inline for (full_runs) |run| try readRun(a, run, session_ref, watched);
@@ -1197,7 +1208,7 @@ pub fn readFull(a: *ReadAccess, session_ref: []const u8, watched: anytype) !void
 }
 
 pub const FullText = struct {
-    a: *ReadAccess,
+    a: *EdgeReadAccess,
     failed: bool = false,
 
     pub fn stream(text: *FullText, value: session_report.Text, sink: anytype) !void {
@@ -1223,7 +1234,7 @@ pub const FullText = struct {
     }
 };
 
-fn visitRow(a: *ReadAccess, watched: anytype, values: *const session_report.FullRow) RowError(@TypeOf(watched))!void {
+fn visitRow(a: *EdgeReadAccess, watched: anytype, values: *const session_report.FullRow) RowError(@TypeOf(watched))!void {
     var text: FullText = .{ .a = a };
     watched.visitor.fullRow(values, &text) catch |err| {
         if (!text.failed) watched.failed = true;
@@ -1348,7 +1359,7 @@ fn Chunk(comptime L: type, comptime Watcher: type) type {
         const Row = L.S.Row;
         const Failure = error{CorruptStore} || ErrorOf(L.values) || CheckError(L) || RowError(Watcher) || OpenError(Watcher);
 
-        a: *ReadAccess,
+        a: *EdgeReadAccess,
         watched: Watcher,
         headers: *Headers(Watcher),
         list: usize,
@@ -1424,12 +1435,12 @@ fn RunState(comptime Ls: anytype, comptime Watcher: type) type {
 }
 
 fn RunError(comptime Ls: anytype, comptime Watcher: type) type {
-    var set = ErrorOf(ReadAccess.run);
+    var set = ErrorOf(EdgeReadAccess.run);
     for (Ls) |L| set = set || @TypeOf(L.failed) || Chunk(L, Watcher).Failure || CheckFirstError(L);
     return set;
 }
 
-pub noinline fn readRun(a: *ReadAccess, comptime Ls: anytype, session_ref: []const u8, watched: anytype) !void {
+pub noinline fn readRun(a: *EdgeReadAccess, comptime Ls: anytype, session_ref: []const u8, watched: anytype) !void {
     comptime for (0..Ls.len - 1) |i| std.debug.assert(Ls[i].kept_rows == 0);
     const Watcher = @TypeOf(watched);
     const tags = comptime blk: {
@@ -1496,7 +1507,7 @@ pub noinline fn readRun(a: *ReadAccess, comptime Ls: anytype, session_ref: []con
     }
 }
 
-fn runFailure(a: *const ReadAccess, comptime Ls: anytype, comptime Watcher: type, lists: *RunState(Ls, Watcher), current: usize, err: RunError(Ls, Watcher)) RunError(Ls, Watcher) {
+fn runFailure(a: *const EdgeReadAccess, comptime Ls: anytype, comptime Watcher: type, lists: *RunState(Ls, Watcher), current: usize, err: RunError(Ls, Watcher)) RunError(Ls, Watcher) {
     if (err != error.StatementFailed) return err;
     var failed: ?usize = null;
     inline for (Ls, 0..) |L, i| if (failed == null and i >= current and lists[i].status.queued) {
@@ -1512,7 +1523,7 @@ fn runFailure(a: *const ReadAccess, comptime Ls: anytype, comptime Watcher: type
     unreachable;
 }
 
-fn failedOnFirst(a: *const ReadAccess, comptime L: type) bool {
+fn failedOnFirst(a: *const EdgeReadAccess, comptime L: type) bool {
     return if (@hasDecl(L, "FirstRead")) a.failedOn(L.FirstRead) else false;
 }
 
@@ -1532,7 +1543,7 @@ fn outcomeContent(row: anytype) error{CorruptStore}!?content_value.Available {
     return try content_parts.publicAvailable(field, null);
 }
 
-fn readEarlier(a: *ReadAccess, earlier: []const session_report.Text) !void {
+fn readEarlier(a: *EdgeReadAccess, earlier: []const session_report.Text) !void {
     for (earlier) |value| try content_domain.streamVerified(a, value.id, .{ .length = value.length, .digest = value.digest }, Discard{});
 }
 
@@ -1625,7 +1636,7 @@ fn revisionContent(field: content_domain.Field, owner: ContentOwner, here: Conte
 const RevisionTail = struct {
     contents: session_report.RevisionContents,
 
-    fn visit(tail: *const RevisionTail, a: *ReadAccess, watched: anytype) !void {
+    fn visit(tail: *const RevisionTail, a: *EdgeReadAccess, watched: anytype) !void {
         try visitRow(a, watched, &.{ .revision_contents = tail.contents });
     }
 
@@ -1641,7 +1652,7 @@ const RevisionTail = struct {
 
 fn RevisionChunk(comptime Watcher: type) type {
     return struct {
-        a: *ReadAccess,
+        a: *EdgeReadAccess,
         watched: Watcher,
         after: full_revisions.Args,
         rows: u16 = 0,
@@ -1722,7 +1733,7 @@ fn RevisionChunk(comptime Watcher: type) type {
     };
 }
 
-noinline fn readRevisions(a: *ReadAccess, session_ref: []const u8, watched: anytype) !void {
+noinline fn readRevisions(a: *EdgeReadAccess, session_ref: []const u8, watched: anytype) !void {
     var after: full_revisions.Args = .{ .session = session_ref };
     const chunk = a.store.reportScratch(RevisionChunk(@TypeOf(watched)));
     while (true) {
@@ -1791,7 +1802,7 @@ pub const Messages = struct {
     pub const FirstRead = unpositioned_message;
     pub const State = struct { admission: u64 = 0 };
 
-    pub fn queueFirst(a: *ReadAccess, session: []const u8, found: *First) void {
+    pub fn queueFirst(a: *EdgeReadAccess, session: []const u8, found: *First) void {
         a.read(unpositioned_message, .{ .session = session }, found);
     }
 
@@ -1804,7 +1815,7 @@ pub const Messages = struct {
         state.admission = row.admission_id.get();
     }
 
-    pub fn values(a: *ReadAccess, row: *const S.Row, _: *ListState(@This())) !session_report.FullRow {
+    pub fn values(a: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) !session_report.FullRow {
         const projection = try command_domain.projectMessage(row, if (row.excluding_stop) |*stop| stop.slice() else null);
         const content = try stored(try content_domain.Field.of(row, "input"), .{ .message = projection.admission_id });
         return .{ .message = .{
@@ -1879,7 +1890,7 @@ pub const Conversation = struct {
     pub const First = conversation_sources.Row;
     pub const FirstRead = conversation_sources;
 
-    pub fn queueFirst(a: *ReadAccess, session: []const u8, missing: *First) void {
+    pub fn queueFirst(a: *EdgeReadAccess, session: []const u8, missing: *First) void {
         a.read(conversation_sources, .{ .session = session, .lower = 0, .upper = std.math.maxInt(i64) }, missing);
     }
 
@@ -1887,7 +1898,7 @@ pub const Conversation = struct {
         if (!missing.catalogs_consistent or !missing.assistants_consistent) return error.CorruptStore;
     }
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
+    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
         if (row.entry_kind < 1 or row.entry_kind > 5 or !row.consistent) return error.CorruptStore;
         return .{
             .conversation = .{
@@ -1934,7 +1945,7 @@ const Turns = struct {
     pub const list = session_report.FullList.turns;
     pub const kept_rows = 0;
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
+    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
         if (row.input_cutoff < row.first_admission_id.get()) return error.CorruptStore;
         try checkOutcome(&row.outcome_code, row.outcome_ref);
         return .{ .turn = .{
@@ -1987,7 +1998,7 @@ const Operations = struct {
         try checkOutcome(&row.resolution_code, row.resolution_ref);
     }
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, state: *State) error{CorruptStore}!session_report.FullRow {
+    pub fn values(_: *EdgeReadAccess, row: *const S.Row, state: *State) error{CorruptStore}!session_report.FullRow {
         return .{ .operation = .{
             .operation = row.operation_id.get(),
             .turn = row.turn_id.get(),
@@ -2052,7 +2063,7 @@ const Calls = struct {
     pub const list = session_report.FullList.tool_calls;
     pub const kept_rows = 8;
 
-    pub fn values(a: *ReadAccess, row: *const S.Row, _: *ListState(@This())) !session_report.FullRow {
+    pub fn values(a: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) !session_report.FullRow {
         const name = try availableText(try content_domain.Field.of(row, "name"));
         const call_id = try availableText(try content_domain.Field.of(row, "call_id"));
         const arguments = try availableText(try content_domain.Field.of(row, "arguments"));
@@ -2108,7 +2119,7 @@ const Actions = struct {
     pub const list = session_report.FullList.actions;
     pub const kept_rows = 4;
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
+    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
         return .{
             .action = .{
                 .action = row.action_id.get(),
@@ -2153,7 +2164,7 @@ const Decisions = struct {
         if (row.action_id == null or row.decision == null) return error.CorruptStore;
     }
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, state: *State) error{}!session_report.FullRow {
+    pub fn values(_: *EdgeReadAccess, row: *const S.Row, state: *State) error{}!session_report.FullRow {
         return .{ .decision = .{
             .command_key = row.command_key.slice(),
             .action = idText(&state.action, row.action_id.?),
@@ -2188,7 +2199,7 @@ const Stops = struct {
     pub const list = session_report.FullList.session_stops;
     pub const kept_rows = 0;
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, _: *ListState(@This())) error{}!session_report.FullRow {
+    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{}!session_report.FullRow {
         return .{ .stop = .{
             .command_key = row.command_key.slice(),
             .accepted = row.accepted,
@@ -2228,7 +2239,7 @@ const Interruptions = struct {
         if (row.turn_id == null or row.operation_id == null) return error.CorruptStore;
     }
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, state: *State) error{}!session_report.FullRow {
+    pub fn values(_: *EdgeReadAccess, row: *const S.Row, state: *State) error{}!session_report.FullRow {
         return .{ .interruption = .{
             .command_key = row.command_key.slice(),
             .accepted = row.accepted,
@@ -2294,7 +2305,7 @@ const Results = struct {
     pub const list = session_report.FullList.tool_results;
     pub const kept_rows = 12;
 
-    pub fn values(_: *ReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
+    pub fn values(_: *EdgeReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
         return .{ .result = .{
             .operation = row.operation_id.get(),
             .call_ordinal = row.call_ordinal,

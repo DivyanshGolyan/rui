@@ -76,6 +76,7 @@ pub const Walk = struct {
 };
 
 const floor_facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT current.session_ref,current.admission_position,current.history_floor,current.history_level,base.history_floor AS base_floor,coalesce(base.admission_position,0) AS frontier," ++
         "coalesce((SELECT min(first.session_position) FROM conversation_entry first @index(conversation_entry_history) " ++
         "WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) AS first_message," ++
@@ -126,6 +127,7 @@ pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length
     content_domain.Field.join("arguments", "i.arguments_content_id");
 
 const units = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT e.session_position AS start,input.content_id,input.form,input.digest,input.byte_length,coalesce(input.byte_length,0)+coalesce((SELECT sum(body.byte_length) FROM context_capture skill " ++
         content_domain.Field.join("body", "skill.content_id") ++ "WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_call current " ++
         "JOIN conversation_entry e @index(conversation_entry_history) ON e.session_ref=current.session_ref " ++
@@ -145,6 +147,7 @@ const units = rsql.Read(.{
 });
 
 const result_parts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT a.action_id,c.content_id,c.form,c.digest,c.byte_length FROM model_call current " ++
         "JOIN model_call parent ON parent.session_ref=current.session_ref AND parent.admission_position=?2 " ++
         "JOIN action_operation a ON a.parent_operation_id=parent.operation_id " ++
@@ -156,6 +159,7 @@ const result_parts = rsql.Read(.{
 });
 
 const base_floor_read = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT base.history_floor," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWroteSql("base") ++ " AS host FROM model_call base @index(model_call_compaction_bases) " ++
         "JOIN session_revision r ON r.session_ref=base.session_ref AND r.revision=base.settings_revision " ++
         "WHERE base.session_ref=?1 AND base.purpose=1 AND " ++
@@ -373,6 +377,7 @@ pub const Preparation = struct {
 };
 
 const dropped_entries = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT count(*) AS dropped FROM model_call current " ++
         "JOIN conversation_entry e @index(conversation_entry_history) ON e.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<=?3 AND e.entry_kind NOT IN (2,5) AND e.session_position!=?4 " ++

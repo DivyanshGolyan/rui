@@ -102,6 +102,7 @@ fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content
 }
 
 const message = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ content.Field.columns("message", "m.content_id") ++ ",CASE WHEN " ++
         rules.render(sourced_input.consistent("m", "command")) ++
         " AND (m.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
@@ -115,6 +116,7 @@ const message = rsql.Read(.{
 });
 
 const part_row = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ content.Field.columns("part", "cp.part_content_id") ++ " FROM content_part cp " ++
         content.Field.join("part", "cp.part_content_id") ++ "WHERE cp.content_id=?1 AND cp.ordinal=?2",
     .Args = struct { content_id: u64, ordinal: u32 },

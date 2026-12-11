@@ -106,6 +106,7 @@ const offered_app = " FROM model_call operation JOIN tool_set_member member ON m
     "WHERE operation.operation_id=?2 AND operation.session_ref=action_operation.session_ref AND tool.name=?3 AND tool.owner='app')";
 
 const insert = rsql.Write(.{
+    .loop_debt = true,
     .sql = "UPDATE action_operation SET app_wait_ms=(SELECT tool.wait_ms" ++ offered_app ++
         ",app_wait_until=CASE WHEN ?4 THEN @now*1000+(SELECT tool.wait_ms" ++ offered_app ++ " END" ++
         ",app_restarts_left=(SELECT CASE WHEN tool.replay='safe' THEN tool.restart_limit END" ++ offered_app ++
