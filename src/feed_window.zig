@@ -132,9 +132,7 @@ const NoteLine = struct {
     document: viewport.Sized(message_note_capacity, true) = .{},
     fn init(self: *NoteLine, window: *const Window, entry: Window.Stored, offset: usize, presentation: Presentation) bool {
         const note = presentation.message_note orelse return false;
-        const key = entry.message_key orelse return false;
-        if (entry.key.piece + 1 < entry.pieces) return false;
-        if (!std.mem.eql(u8, &key, &note.key) or window.document.lineEnd(offset) + 1 != entry.shownEnd()) return false;
+        if (!carriesNote(entry, note.key) or window.document.lineEnd(offset) + 1 != entry.shownEnd()) return false;
         self.document = .{ .width_method = window.document.width_method };
         self.document.append("\x1b[90m  ") catch unreachable;
         self.document.append(note.say.sign()) catch unreachable;
@@ -147,6 +145,11 @@ const NoteLine = struct {
         return true;
     }
 };
+
+fn carriesNote(entry: Window.Stored, message_key: [36]u8) bool {
+    const key = entry.message_key orelse return false;
+    return entry.key.piece + 1 >= entry.pieces and std.mem.eql(u8, &key, &message_key);
+}
 
 const retry_suffixes = std.enums.EnumArray(glyphs.Script, []const u8).init(.{
     .unicode = glyphs.get(.unicode).separator ++ keymap.retry_hint,
@@ -1186,6 +1189,11 @@ pub const Window = struct {
         if (found) |target| return .{ .act = .{ .message = target }, .open = self.tools.isOpen(key) };
         for (entry.offset..entry.offset + entry.length) |offset| if (self.document.sessionAt(offset)) |peer| if (peer.len == 6) return .{ .act = .{ .session = peer[0..6].* }, .open = false };
         return null;
+    }
+
+    pub fn drawsNote(self: *const Window, message_key: [36]u8) bool {
+        for (self.entries[0..self.count]) |entry| if (carriesNote(entry, message_key)) return true;
+        return false;
     }
 
     pub fn indexOf(self: *const Window, key: Key) ?usize {
@@ -2559,6 +2567,23 @@ test "feed message identity survives display replacement and trimming" {
     window.trim(1, 0);
     try std.testing.expectEqual(next, window.entries[0].message_key.?);
     try std.testing.expectEqual(@as(u64, 2), window.entries[0].key.position);
+}
+
+test "feed draws a message's note only while it holds the message's last piece" {
+    const window = try std.testing.allocator.create(Window);
+    defer std.testing.allocator.destroy(window);
+    window.* = .{};
+    const sent: [36]u8 = @splat('s');
+    try std.testing.expect(!window.drawsNote(sent));
+    try window.append(&.{
+        .{ .key = .{ .position = 1 }, .text = .{ .bytes = "other\n" }, .message_key = @splat('o') },
+        .{ .key = .{ .position = 2 }, .text = .{ .bytes = "first piece\n" }, .message_key = sent, .pieces = 2 },
+    });
+    try std.testing.expect(!window.drawsNote(sent));
+    try window.append(&.{.{ .key = .{ .position = 2, .piece = 1 }, .text = .{ .bytes = "last piece\n" }, .message_key = sent, .pieces = 2 }});
+    try std.testing.expect(window.drawsNote(sent));
+    window.trim(0, 2);
+    try std.testing.expect(!window.drawsNote(sent));
 }
 
 test "content_links SUI-26 rendered links wrap, hit and leave with their content" {
