@@ -3109,4 +3109,3 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
         try std.testing.expectEqual(@as(usize, 1), found);
     }
 }
-
