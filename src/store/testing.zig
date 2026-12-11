@@ -190,14 +190,6 @@ pub const TestingPage = struct {
         return self.page.admissionPosition();
     }
 
-    pub fn toolGroupCursor(self: *const TestingPage) u64 {
-        return self.page.toolGroupCursor();
-    }
-
-    pub fn resumeToolGroups(self: *TestingPage, cursor: u64) void {
-        self.page.resumeToolGroups(cursor);
-    }
-
     pub fn resumeKeys(self: *const TestingPage) historical_domain.Keys {
         return self.page.resumeKeys();
     }
@@ -585,7 +577,11 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
 }
 
 fn editsItems(comptime sql: []const u8) bool {
-    return !std.mem.startsWith(u8, sql, "SELECT") and std.mem.find(u8, sql, "model_output_item") != null;
+    @setEvalBranchQuota(100 * sql.len + 10_000);
+    if (std.mem.startsWith(u8, sql, "SELECT")) return false;
+    for ([_][]const u8{ "INSERT INTO conversation_entry", "UPDATE conversation_entry", "DELETE FROM conversation_entry" }) |write| if (std.mem.startsWith(u8, sql, write)) return false;
+    for ([_][]const u8{ "model_output_item", "action_operation" }) |table| if (std.mem.find(u8, sql, table) != null) return true;
+    return false;
 }
 
 const item_entry_sync = [_][:0]const u8{
@@ -598,10 +594,19 @@ const item_entry_sync = [_][:0]const u8{
         "i.attempt_ordinal,i.extras_content_id,i.part_count,i.name_content_id,i.call_id_content_id,i.arguments_content_id " ++
         "FROM model_output_item i JOIN model_call o ON o.operation_id=i.operation_id WHERE NOT EXISTS(SELECT 1 FROM conversation_entry e " ++
         "WHERE e.session_ref=i.session_ref AND e.session_position=i.session_position)",
+    "DELETE FROM conversation_entry WHERE entry_kind=7 AND NOT EXISTS(SELECT 1 FROM model_call o WHERE o.operation_id=conversation_entry.source_operation_id)",
+    "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,recorded_at) " ++
+        "SELECT o.session_ref,NULL," ++ group_position ++ ",7,o.turn_id,o.operation_id,1 FROM model_call o WHERE o.resolution_code='tool_proposals' AND " ++ group_unplaced ++ " " ++
+        "AND EXISTS(SELECT 1 FROM model_output_item c WHERE c.operation_id=o.operation_id AND c.item_kind=3) " ++
+        "AND NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=o.session_ref AND e.session_position=" ++ group_position ++ ") " ++
+        "AND NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_operation_id=o.operation_id AND e.entry_kind=7)",
 };
 
-const item_entry_match = "i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal";
+const group_calls_from = "FROM model_output_item c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal WHERE c.operation_id=o.operation_id AND c.item_kind=3";
+const group_position = "(SELECT max(coalesce(c.acceptance_position,a.background_position,a.acceptance_position)) " ++ group_calls_from ++ ")";
+const group_unplaced = "NOT EXISTS(SELECT 1 " ++ group_calls_from ++ " AND coalesce(c.acceptance_position,a.background_position,a.acceptance_position) IS NULL)";
 
+const item_entry_match = "i.operation_id=conversation_entry.source_operation_id AND i.item_ordinal=conversation_entry.source_item_ordinal";
 const item_entry_set = blk: {
     const pairs = [_][2][]const u8{
         .{ "item_kind", "item_kind" },                                   .{ "item_phase", "phase" },

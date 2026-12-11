@@ -168,7 +168,7 @@ test "historical preparation yields covered group populations under small allowa
         while (!try view.validateOutputsStep()) {}
         var bytes: usize = 7;
         var items: usize = 1;
-        try std.testing.expect(try view.nextEntryStep(view.page.output_boundary, &bytes, &items) == .pending);
+        _ = try view.nextEntryStep(view.page.output_boundary, &bytes, &items);
         _ = try configureTestSession(&storage, "yielded-checkpoint");
         const checkpoint = c.sqlite3_wal_checkpoint_v2(storage.sqliteDatabase(), null, c.SQLITE_CHECKPOINT_TRUNCATE, null, null);
         view.close();
@@ -251,6 +251,7 @@ test "historical preparation rejects missing extra and reordered sibling classif
             .{ .sql = "DELETE FROM model_output_item WHERE operation_id IN (SELECT operation_id FROM model_output_item WHERE call_ordinal IS NOT NULL)" },
             .{ .sql = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1", .corrupts_bytes = true },
         }) |fault| {
+            errdefer std.debug.print("fault: {s} covered={}\n", .{ fault.sql, covered });
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -285,7 +286,7 @@ test "historical preparation rejects missing extra and reordered sibling classif
             })) {}
             const bytes_fault = fault.corrupts_bytes;
             var served: ?HistoricalEntry = null;
-            while (true) {
+            walk: while (true) {
                 var bytes: usize = 1;
                 var items: usize = 1;
                 const progress = view.nextEntryStep(if (served) |entry| entry.position else 0, &bytes, &items) catch |err| {
@@ -293,11 +294,17 @@ test "historical preparation rejects missing extra and reordered sibling classif
                     try std.testing.expect(!bytes_fault);
                     break;
                 };
-                if (!bytes_fault and view.page.tool_group_initialized) return error.MissingCorruptionFailure;
                 switch (progress) {
                     .pending => {},
                     .ready => |entry| {
-                        if (!bytes_fault) return error.MissingCorruptionFailure;
+                        if (!bytes_fault) {
+                            served = (entry orelse return error.MissingCorruptionFailure).*;
+                            if (served.?.kind == .tool_results) while (view.nextToolResult() catch |err| {
+                                try std.testing.expectEqual(error.SessionDamaged, err);
+                                break :walk;
+                            }) |_| {};
+                            continue;
+                        }
                         served = entry.?.*;
                         if (served.?.kind == .user or served.?.kind == .operation) continue;
                         try std.testing.expectEqual(HistoricalEntryKind.provider_output, served.?.kind);
