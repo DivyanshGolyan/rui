@@ -44,6 +44,7 @@ const reads_domain = @import("reads.zig");
 const report_domain = @import("report.zig");
 const store_schema = @import("../schema.zig");
 const rsql = @import("../rsql.zig");
+const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_access = @import("../access.zig");
 const sqlite = @import("../sqlite.zig");
 const tool_set = @import("tool_set.zig");
@@ -1572,7 +1573,6 @@ pub const ResolveCoreCall = struct {
 };
 
 const stop_target = rsql.Read(.{
-    .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
@@ -1602,7 +1602,6 @@ const stop_target = rsql.Read(.{
 });
 
 const stop_turn = rsql.Read(.{
-    .loop_debt = true,
     .sql = "SELECT t.turn_id,t.operation_id,o.resolution_code IS NULL AS running," ++
         "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal<>0) AS in_flight " ++
@@ -1689,14 +1688,16 @@ const CancelChunk = struct {
         newest: u64 = 0,
         counts: [2]u8 = .{ 0, 0 },
         older: u8 = 0,
+        last_foreground: u8 = 0,
 
-        fn add(answered: *Answered, operation: u64, background: bool) void {
+        fn add(answered: *Answered, operation: u64, background: bool, offset: u8) void {
             if (operation > answered.newest) {
                 answered.older += answered.counts[0] + answered.counts[1];
                 answered.newest = operation;
                 answered.counts = .{ 0, 0 };
             }
             if (operation == answered.newest) answered.counts[@intFromBool(background)] += 1 else answered.older += 1;
+            if (operation == answered.newest and !background) answered.last_foreground = offset;
         }
 
         fn events(answered: *const Answered) [3]session_state.Event {
@@ -1711,7 +1712,7 @@ const CancelChunk = struct {
     pub fn visit(chunk: *CancelChunk, row: *const cancellable_actions.Row) bool {
         if (chunk.len == 0) chunk.answered = .{};
         chunk.action_ids[chunk.len] = row.action_id.get();
-        chunk.answered.add(row.parent_operation_id.get(), row.background);
+        chunk.answered.add(row.parent_operation_id.get(), row.background, @intCast(chunk.len));
         chunk.len += 1;
         chunk.next = row.action_id.get() + 1;
         return chunk.len < cancel_chunk;
@@ -1744,7 +1745,8 @@ fn stopObservation(row: *const stop_selection.Row) SessionStopObservation {
 }
 
 pub const StopSession = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .cancel = .{.branch}, .page = .{.paged} });
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .tree = .{.paged}, .cancel = .{.branch}, .page = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
@@ -1783,7 +1785,7 @@ pub const StopSession = struct {
     answer: StoredAnswer = undefined,
     cancellation: content_domain.Import = unattempted_stop_content,
     chunk: CancelChunk = .{},
-    cancelled: u64 = 0,
+    level: turn_domain.next_level.Row = .{ .count = 0 },
     reply: SessionStopReply = undefined,
     trace: ?store_core.ControlTrace = null,
 
@@ -1814,6 +1816,7 @@ pub const StopSession = struct {
                 _ = try content_domain.importBytes(r, &t.cancellation, unattempted_stop_text);
                 return t.cancelPage(r);
             },
+            .tree => return t.oweLevel(r, t.level.count),
             .page => return t.cancelPage(r),
         }
     }
@@ -1864,8 +1867,7 @@ pub const StopSession = struct {
             archive_membership.archive(r, head.*, seq);
             if (t.archive_endings.count != 0) r.writeCount(suppress_archive_endings, .{ .parent = &head.ref }, t.archive_endings.count);
         }
-        if (found.owed_cause != null) r.write(settle_owed_stop, .{ .session = &head.ref });
-        try turn_domain.queueOwedStops(r, &head.ref, stop_position, found.unowed_children);
+        std.debug.assert(stop_position == positions.firstTaken());
         t.trace = r.faults().control_trace;
         t.reply = .{ .accepted = .{ .replayed = false, .selection = selection, .completion = .completed, .interrupted_operation_id = null } };
         if (t.turn) |open| {
@@ -1874,16 +1876,28 @@ pub const StopSession = struct {
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
+        return t.oweLevel(r, found.unowed_children);
+    }
+
+    fn oweLevel(t: *StopSession, r: *transition.Round(StopSession), unowed: u64) !transition.Next(StopSession) {
+        const found = &t.target.?;
+        if (unowed != 0) {
+            const stop_position = (try r.positions(found.session)).firstTaken();
+            try turn_domain.queueOwedLevel(r, &found.session.ref, stop_position, unowed);
+            r.read(turn_domain.next_level, .{ .stopper = t.input.session, .position = stop_position }, &t.level);
+            return .{ .round = .tree };
+        }
+        if (found.owed_cause != null) r.write(settle_owed_stop, .{ .session = &found.session.ref });
         if (found.cancellable != 0) {
             content_domain.lookup(r, &t.cancellation);
-            r.readEach(cancellable_actions, .{ .session = session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.chunk);
+            r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.chunk);
             return .{ .round = .cancel };
         }
         return t.finish(r);
     }
 
     fn cancelPage(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
-        const target = t.target.?;
+        const target = &t.target.?;
         const chunk = &t.chunk;
         if (chunk.len != 0) {
             switch (chunk.len) {
@@ -1895,19 +1909,21 @@ pub const StopSession = struct {
                     args.session = t.target.?.session;
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
+                    if (chunk.answered.counts[0] > 0) r.write(tool_fulfillment.group_entry, .{ .session = args.session, .operation = chunk.answered.newest, .position = args.first_position + chunk.answered.last_foreground });
                     const positions = try r.positions(t.target.?.session);
                     for (chunk.answered.events()) |answered| positions.event(answered);
                 },
                 else => unreachable,
             }
-            t.cancelled += chunk.len;
-            if (t.cancelled < target.cancellable and chunk.len == cancel_chunk) {
+            if (chunk.len > target.cancellable) return error.StopSelectionChanged;
+            target.cancellable -= chunk.len;
+            if (target.cancellable != 0 and chunk.len == cancel_chunk) {
                 chunk.len = 0;
                 r.readEach(cancellable_actions, .{ .session = t.input.session, .after = chunk.next, .cutoff = target.action_cutoff }, cancel_chunk, chunk);
                 return .{ .round = .page };
             }
         }
-        if (t.cancelled != target.cancellable) return error.StopSelectionChanged;
+        if (target.cancellable != 0) return error.StopSelectionChanged;
         return t.finish(r);
     }
 
@@ -1962,6 +1978,7 @@ const archive_request = rsql.Read(.{
 });
 
 pub const ArchiveSession = struct {
+    pub const path = StopSession.path;
     pub const rounds = StopSession.rounds;
     pub const round_budget = StopSession.round_budget;
     pub const commit = StopSession.commit;
@@ -2538,7 +2555,9 @@ pub const DecidePermission = struct {
                     if (r.faults().content_import) return error.InjectedContentImportFailure;
                     const positions = try r.positions(head);
                     const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
-                    r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = try positions.take(1), .session = head });
+                    const position = try positions.take(1);
+                    r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
+                    if (!found.background) r.write(tool_fulfillment.group_entry, .{ .session = head, .operation = found.parent_operation_id.get(), .position = position });
                     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
                     try t.final_input.admit(r, &found.session, command.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                     try turn_domain.queueContinuation(r, found.turn_id.get(), head);
@@ -3163,18 +3182,20 @@ pub fn projectMessage(row: anytype, excluding_stop: ?[]const u8) !MessageProject
     return projection;
 }
 
-test "cancelled Actions answer the newest operation's calls by kind and every older one as background" {
+test "cancelled Actions answer the newest operation's calls by kind and every older one as background, and place its tool group at its last foreground call" {
     const Row = struct { operation: u64, background: bool };
-    const Case = struct { rows: []const Row, newest: u64, foreground: u8, background: u8, older: u8 };
+    const Case = struct { rows: []const Row, newest: u64, foreground: u8, background: u8, older: u8, last_foreground: u8 };
     const cases = [_]Case{
-        .{ .rows = &.{}, .newest = 0, .foreground = 0, .background = 0, .older = 0 },
-        .{ .rows = &.{ .{ .operation = 40, .background = false }, .{ .operation = 40, .background = true } }, .newest = 40, .foreground = 1, .background = 1, .older = 0 },
-        .{ .rows = &.{ .{ .operation = 39, .background = false }, .{ .operation = 41, .background = false }, .{ .operation = 40, .background = true }, .{ .operation = 41, .background = true } }, .newest = 41, .foreground = 1, .background = 1, .older = 2 },
-        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 39, .background = false } }, .newest = 41, .foreground = 1, .background = 0, .older = 1 },
+        .{ .rows = &.{}, .newest = 0, .foreground = 0, .background = 0, .older = 0, .last_foreground = 0 },
+        .{ .rows = &.{ .{ .operation = 40, .background = false }, .{ .operation = 40, .background = true } }, .newest = 40, .foreground = 1, .background = 1, .older = 0, .last_foreground = 0 },
+        .{ .rows = &.{ .{ .operation = 39, .background = false }, .{ .operation = 41, .background = false }, .{ .operation = 40, .background = true }, .{ .operation = 41, .background = true } }, .newest = 41, .foreground = 1, .background = 1, .older = 2, .last_foreground = 1 },
+        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 39, .background = false } }, .newest = 41, .foreground = 1, .background = 0, .older = 1, .last_foreground = 0 },
+        .{ .rows = &.{ .{ .operation = 41, .background = false }, .{ .operation = 41, .background = true }, .{ .operation = 41, .background = false } }, .newest = 41, .foreground = 2, .background = 1, .older = 0, .last_foreground = 2 },
     };
     for (cases) |case| {
         var answered: CancelChunk.Answered = .{};
-        for (case.rows) |row| answered.add(row.operation, row.background);
+        for (case.rows, 0..) |row, offset| answered.add(row.operation, row.background, @intCast(offset));
+        try std.testing.expectEqual(case.last_foreground, answered.last_foreground);
         const events = answered.events();
         try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = false, .count = case.foreground } }, events[0]);
         try std.testing.expectEqual(session_state.Event{ .call_answered = .{ .operation = case.newest, .background = true, .count = case.background } }, events[1]);

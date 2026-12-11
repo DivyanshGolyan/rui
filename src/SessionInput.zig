@@ -228,21 +228,21 @@ fn accept(self: *Self, comptime Action: type, outcome: keymap.Outcome(Action), a
     if (outcome != .submit) return .{ .editor = outcome };
     const bytes = self.composition().bytes;
     if (self.draftEmpty()) return .{ .editor = outcome };
-    if (self.images().len == 0) switch (slash_commands.draftOf(bytes)) {
+    switch (slash_commands.draftOf(bytes)) {
         .command => return if (admits.command) .command else .busy,
         .message, .word => {},
-    };
+    }
     if (!admits.message or self.drafts.lent()) return .busy;
-    return .{ .message = self.seal(false, bytes.len) };
+    return .{ .message = self.seal(bytes.len, self.composition().cursor) };
 }
 
 pub fn submitText(self: *Self, text: []const u8) Ticket {
     std.debug.assert(!self.drafts.lent() and text.len <= capacity);
     @memcpy(self.banks[self.drafts.bank()][0..text.len], text);
-    return self.seal(true, text.len);
+    return self.seal(text.len, text.len);
 }
 
-fn seal(self: *Self, literal: bool, length: usize) Ticket {
+fn seal(self: *Self, length: usize, cursor: usize) Ticket {
     var held = self.stash;
     self.stash = null;
     if (!self.recalled()) if (held) |*draft| {
@@ -250,7 +250,7 @@ fn seal(self: *Self, literal: bool, length: usize) Ticket {
         held = null;
     };
     const typing = self.drafts.bank();
-    const serial = self.drafts.lend(literal, length, if (literal) length else self.composition().cursor);
+    const serial = self.drafts.lend(length, cursor);
     self.editors[typing] = self.empty(typing);
     self.clear();
     if (held) |draft| {
@@ -262,8 +262,13 @@ fn seal(self: *Self, literal: bool, length: usize) Ticket {
 }
 
 pub fn clear(self: *Self) void {
+    self.attachments[self.drafts.bank()].deinit();
+    self.clearText();
+}
+
+pub fn clearText(self: *Self) void {
     self.editors[self.drafts.bank()] = self.empty(self.drafts.bank());
-    self.dropImages();
+    self.changed();
 }
 
 pub fn discardDraft(self: *Self) void {
@@ -282,11 +287,6 @@ pub fn dropImage(self: *Self, index: usize) void {
     const held = &self.attachments[self.drafts.bank()];
     if (index >= held.items.items.len) return;
     _ = held.items.orderedRemove(index);
-    self.changed();
-}
-
-fn dropImages(self: *Self) void {
-    self.attachments[self.drafts.bank()].deinit();
     self.changed();
 }
 
@@ -442,10 +442,8 @@ pub fn land(self: *Self, step: Step, found: ?Found) Landing {
 pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
     errdefer self.settle();
     var scratch: [capacity]u8 = undefined;
-    const start = @intFromBool(found.slash);
-    if (found.slash) scratch[0] = '/';
-    if (try file.readPositionalAll(io, scratch[start..][0..found.length], 0) != found.length) return error.TruncatedDisplayScratch;
-    const length = start + found.length;
+    const length = found.length;
+    if (try file.readPositionalAll(io, scratch[0..length], 0) != length) return error.TruncatedDisplayScratch;
     const bank = &self.banks[self.drafts.bank()];
     @memcpy(bank[0..length], scratch[0..length]);
     if (self.stash) |*held| {
@@ -464,8 +462,7 @@ pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
 
 pub fn message(self: *const Self, ticket: Ticket) ![]const u8 {
     const submitted = try self.checked(ticket);
-    const bytes = self.banks[submitted.bank][0..submitted.length];
-    return if (!submitted.literal and self.attachments[submitted.bank].slice().len == 0 and std.mem.startsWith(u8, bytes, "//")) bytes[1..] else bytes;
+    return self.banks[submitted.bank][0..submitted.length];
 }
 
 pub fn messageImages(self: *const Self, ticket: Ticket) ![]const Image {
@@ -514,7 +511,7 @@ test "SessionInput snapshot restore keeps recall anchor and submitted loan indep
     const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, "aéZ", 0);
-    const found: Found = .{ .at = .{ .position = 7, .end = 9 }, .length = "aéZ".len, .slash = false };
+    const found: Found = .{ .at = .{ .position = 7, .end = 9 }, .length = "aéZ".len };
     try input.fill(io, file, found);
     _ = input.typed("\x1b[D");
     var saved = input.snapshot();
@@ -582,6 +579,59 @@ test "SessionInput retained loan and stale tickets cannot consume next compositi
     try std.testing.expectEqualStrings("new", try input.message(next));
 }
 
+test "typed slash messages submit verbatim and exact commands dispatch" {
+    var input: Self = undefined;
+    input.init();
+    for ([_][]const u8{ "//new", "/architect all the changes" }) |text| {
+        _ = input.typed(text);
+        const ticket = input.typed("\r").message;
+        try std.testing.expectEqualStrings(text, try input.message(ticket));
+        try input.release(ticket);
+    }
+    _ = input.typed("/new");
+    try std.testing.expect(input.typed("\r") == .command);
+}
+
+test "slash commands and verbatim slash messages have the same text semantics with images" {
+    const gpa = std.testing.allocator;
+    const input = try gpa.create(Self);
+    defer gpa.destroy(input);
+    input.init();
+    defer input.deinit();
+    const image = try Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    for ([_]bool{ false, true }) |attached| {
+        if (attached) try input.addImage(image);
+        try std.testing.expectEqual(.command, std.meta.activeTag(input.typed("/copy\r")));
+        _ = input.typed("\x15");
+        const entered = input.typed("//copy\r");
+        try std.testing.expectEqual(.message, std.meta.activeTag(entered));
+        const ticket = entered.message;
+        try std.testing.expectEqualStrings("//copy", try input.message(ticket));
+        const submitted_images = try input.messageImages(ticket);
+        try std.testing.expectEqual(@intFromBool(attached), submitted_images.len);
+        if (attached) try std.testing.expectEqual(image.digest(), submitted_images[0].digest());
+        try input.release(ticket);
+    }
+}
+
+test "a slash message filling the draft can be recalled and submitted verbatim" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    var text: [capacity]u8 = @splat('x');
+    text[0] = '/';
+    try file.writePositionalAll(io, &text, 0);
+    const at: Recalled = .{ .position = 1, .end = 1 };
+    const found = draft_recall.shows(at, .{ .length = text.len, .refused = false }).?;
+    var input: Self = undefined;
+    input.init();
+    try input.fill(io, file, found);
+    try std.testing.expectEqualStrings(&text, input.composition().bytes);
+    try std.testing.expectEqualStrings(&text, try input.message(input.typed("\r").message));
+}
+
 test "a recalled Message is the draft until an edit, never a caret move" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -591,10 +641,10 @@ test "a recalled Message is the draft until an edit, never a caret move" {
     try file.writePositionalAll(io, "/copy\nagain", 0);
     var input: Self = undefined;
     input.init();
-    const found: Found = .{ .at = .{ .position = 7, .end = 9 }, .length = "/copy\nagain".len, .slash = true };
+    const found: Found = .{ .at = .{ .position = 7, .end = 9 }, .length = "/copy\nagain".len };
     try input.fill(io, file, found);
-    try std.testing.expectEqualStrings("//copy\nagain", input.composition().bytes);
-    try std.testing.expectEqual(@as(usize, 12), input.composition().cursor);
+    try std.testing.expectEqualStrings("/copy\nagain", input.composition().bytes);
+    try std.testing.expectEqual(found.length, input.composition().cursor);
     _ = input.typed("\x1b[A\x1b[D\x1b[C\x01\x05\x1b[B");
     try std.testing.expectEqual(found.at, input.recall.shown.?);
     for ([_][]const u8{ "x", "\x7f", "\x01\x1b[3~", "\x15", "\x1b[200~p\x1b[201~", "\xff", "\xc3\xa9", "\x1b[200~\n\xcc\x81\x1b[201~" }) |edit| {
@@ -604,7 +654,7 @@ test "a recalled Message is the draft until an edit, never a caret move" {
         try std.testing.expect(input.recall.shown == null);
         try std.testing.expect(input.revision != revision);
     }
-    try input.fill(io, file, .{ .at = found.at, .length = 5, .slash = false });
+    try input.fill(io, file, .{ .at = found.at, .length = 5 });
     try std.testing.expectEqualStrings("/copy", input.composition().bytes);
     try std.testing.expectEqual(.command, std.meta.activeTag(input.typed("\r")));
     input.clear();
@@ -618,7 +668,7 @@ test "a restore replaces the whole draft: a held stash, an owed step and a read 
     const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, "newest", 0);
-    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6 };
     for ([_]bool{ false, true }) |shown| {
         var input: Self = undefined;
         input.init();
@@ -646,7 +696,7 @@ test "a typed draft is stashed when browsing starts, and Down past the newest me
     const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, "newest", 0);
-    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6 };
     var input: Self = undefined;
     input.init();
 
@@ -675,7 +725,7 @@ test "sending a recalled message, or leaving while one shows, keeps the typed dr
     const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, "newest", 0);
-    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6 };
     const image = try Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
     for ([_]enum { send, refused, leave, send_before_shown }{ .send, .refused, .leave, .send_before_shown }) |way| {
         const input = try std.testing.allocator.create(Self);
@@ -743,7 +793,7 @@ test "browsing keeps typed text: Down past the newest message brings the draft b
     const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, "newest", 0);
-    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6 };
     const Sequence = enum { typed_returns, edited_then_browses, typed_before_landing, empty_returns };
     for (std.enums.values(Sequence)) |sequence| {
         errdefer std.debug.print("sequence={s}\n", .{@tagName(sequence)});
@@ -821,7 +871,7 @@ test "a recall step lands only on the draft it began from, one at a time" {
     const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
     defer file.close(io);
     try file.writePositionalAll(io, "newest", 0);
-    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6, .slash = false };
+    const newest: Found = .{ .at = .{ .position = 9, .end = 9 }, .length = 6 };
     var input: Self = undefined;
     input.init();
 

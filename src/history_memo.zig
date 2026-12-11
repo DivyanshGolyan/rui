@@ -47,7 +47,6 @@ pub const Memo = struct {
     key: Key,
     admission_position: u64,
     history_position: u64,
-    tool_group_cursor: u64,
     view: View,
     carry: codecs.Carry,
     length: u64,
@@ -61,7 +60,6 @@ pub const Memo = struct {
         return self.key.eql(&other.key) and
             self.admission_position == other.admission_position and
             self.history_position == other.history_position and
-            self.tool_group_cursor == other.tool_group_cursor and
             std.meta.eql(self.view, other.view) and
             std.meta.eql(self.carry, other.carry) and
             self.length == other.length and
@@ -425,7 +423,6 @@ fn testMemo(session: []const u8, model: []const u8, anchor: ?u64, admission_posi
         .key = key,
         .admission_position = admission_position,
         .history_position = admission_position - 1,
-        .tool_group_cursor = 0,
         .view = .{ .floor = 0, .first_message = 0, .base = 0, .tool_set = 1, .frontier = 0 },
         .carry = codecs.initialCarry(.@"openai-responses/2", null),
         .length = length,
