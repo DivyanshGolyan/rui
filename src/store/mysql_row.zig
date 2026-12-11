@@ -344,7 +344,7 @@ test "a result of another column count is CorruptStore" {
     const Row = struct { a: u64, head: rsql.SessionHead };
     var script: Script = .{ .events = &.{}, .split = 1 };
     try std.testing.expectError(error.CorruptStore, readColumns(Row, &script, 2));
-    try std.testing.expectEqual(5, columnCount(Row));
+    try std.testing.expectEqual(7, columnCount(Row));
 }
 
 test "column kinds: integers and DECIMAL, bytes by the binary character set" {

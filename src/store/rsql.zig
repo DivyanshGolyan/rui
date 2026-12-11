@@ -3855,7 +3855,7 @@ test "a Row's fields are the SELECT's column names, in order" {
     try std.testing.expectEqualStrings("rsql: column 1 is turn_id but Row's field is operation_id", comptime statementError(.read, sql, Id, struct { operation_id: u64, turn_id: u64 }).?);
     try std.testing.expectEqualStrings("rsql: name column 1 with AS", comptime statementError(.read, "SELECT count(*) FROM turn WHERE turn_id=?1", Id, struct { total: u64 }).?);
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT count(*) AS total FROM turn WHERE turn_id=?1", Id, struct { total: u64 }));
-    try std.testing.expectEqualStrings("rsql: column 2 is next_position but Row's field is workspace_key", comptime statementError(.read, "SELECT session_ref,next_position,workspace_key,head FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE created_seq=?1", Id, struct { head: SessionHead }).?);
+    try std.testing.expectEqualStrings("rsql: column 2 is next_position but Row's field is workspace_key", comptime statementError(.read, "SELECT session_ref,next_position,workspace_key,head,provider,0 AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE created_seq=?1", Id, struct { head: SessionHead }).?);
     try std.testing.expectEqualStrings("rsql: a Row holds at most one SessionHead", comptime statementError(.read, "SELECT " ++ sessionHeadColumnsOf("session") ++ "," ++ sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE created_seq=?1", Id, struct { a: SessionHead, b: SessionHead }).?);
 }
 
