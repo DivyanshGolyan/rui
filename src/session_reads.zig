@@ -202,7 +202,7 @@ fn stageRecalled(requests: client.Requests, job: *const Job, io: std.Io, at: Inp
     const reference: protocol_reply.CommandObservation.ContentReference = .{ .bytes = content.length, .digest = content.digest };
     if (try requests.readActivityContent(job.env.store, job.env.session, at.position, 0, reference, &staging)) |failure| return requests.failRead(failure);
     if (staging.offset != content.length) return error.ContentLengthMismatch;
-    return draft_recall.shows(at, .{ .length = staging.offset, .first = staging.first, .refused = staging.check.finish() != null });
+    return draft_recall.shows(at, .{ .length = staging.offset, .refused = staging.check.finish() != null });
 }
 
 const RecallStaging = struct {
@@ -210,12 +210,10 @@ const RecallStaging = struct {
     file: std.Io.File,
     check: DraftEditor.TextCheck,
     offset: u64 = 0,
-    first: ?u8 = null,
 
     pub fn feed(self: *@This(), bytes: []const u8) !void {
         try self.file.writePositionalAll(self.io, bytes, self.offset);
         self.offset += bytes.len;
-        if (self.first == null and bytes.len != 0) self.first = bytes[0];
         self.check.feed(bytes);
     }
 };
