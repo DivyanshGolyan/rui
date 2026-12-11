@@ -51,6 +51,14 @@ test "model selection reuses a valid choice and never silently switches an unava
     unrelated_unknown[1].refresh = .unknown;
     try std.testing.expect(!needsInitialRefresh(a, &unrelated_unknown));
     try std.testing.expect(decide(a, &unrelated_unknown).selected.eql(a));
+    var stale = rows;
+    stale[0].refresh = .{ .failed = .no_answer };
+    try std.testing.expect(!needsInitialRefresh(a, &stale));
+    try std.testing.expect(decide(a, &stale).selected_unavailable.eql(a));
+    stale[0].refresh = .pending;
+    try std.testing.expect(decide(a, &stale) == .pending);
+    stale[0].refresh = .succeeded;
+    try std.testing.expect(decide(a, &stale).selected.eql(a));
     var refused = rows;
     refused[0].refused = true;
     try std.testing.expect(decide(a, &refused).selected_unavailable.eql(a));

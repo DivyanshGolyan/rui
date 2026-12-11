@@ -2614,7 +2614,7 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
                 .pending => "Model availability is refreshing. Call list_models with the model and no refresh until it finishes, then retry",
                 .ambiguous => "Multiple connections serve this model. Call list_models with the model and ask the user which connection to use",
                 .unavailable => "No connection has confirmed this model. Call list_models with the model and ask the user how to proceed",
-                .selected_unavailable => "The selected connection no longer confirms this model. Check list_models and ask the user before switching connections",
+                .selected_unavailable => "The selected connection no longer confirms this model. Call list_models with the model and refresh:true, then poll without refresh until it finishes. Ask the user before switching connections",
             };
             if (reason) |text| {
                 const result = std.fmt.allocPrint(arena, "Rui could not start the agent: {s}. Nothing was started.", .{text}) catch return .retry_later;
