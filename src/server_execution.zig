@@ -2587,7 +2587,12 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
             const facts = run.shared.store.readModelCatalog(arena) catch return .retry_later;
             var buffer: [connection.max_served]ModelLists.Availability = undefined;
             const candidates = run.shared.model_lists.observeModel(facts, run.shared.usage, model, &buffer);
-            const unknown = @import("child_model_choice.zig").needsInitialRefresh(saved, candidates);
+            const known_refused = if (saved) |name| @import("child_model_choice.zig").admit(.{
+                .connection = name,
+                .model = model,
+                .origin = .saved,
+            }, run.shared.usage) == .refused else false;
+            const unknown = !known_refused and @import("child_model_choice.zig").needsInitialRefresh(saved, candidates);
             if (unknown) {
                 for (candidates) |candidate| {
                     if (saved) |name| if (!candidate.connection.eql(name)) continue;
@@ -2595,7 +2600,12 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
                 }
                 run.shared.lifecycle.wakeDispatch();
             }
-            const decision = if (unknown) @import("child_model_choice.zig").Decision.pending else @import("child_model_choice.zig").decide(saved, candidates);
+            const decision: @import("child_model_choice.zig").Decision = if (known_refused)
+                .{ .selected_unavailable = saved.? }
+            else if (unknown)
+                .pending
+            else
+                @import("child_model_choice.zig").decide(saved, candidates);
             const reason: ?[]const u8 = switch (decision) {
                 .selected => |name| selected: {
                     start.configuration.provider.state = .value;
