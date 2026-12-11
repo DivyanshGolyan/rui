@@ -1526,8 +1526,8 @@ const stop_target = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
-        "(SELECT count(*) FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0) AS cancellable," ++
-        "EXISTS(SELECT 1 FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=1) AS in_flight," ++
+        "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
+        "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=1) AS in_flight," ++
         turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++
         "(SELECT target_ref FROM session_link WHERE child_ref=?1 AND settled=0) AS owed_cause,(SELECT cause_position FROM session_link WHERE child_ref=?1 AND settled=0) AS owed_position " ++
         "FROM session WHERE session_ref=?1",
@@ -1565,7 +1565,7 @@ const stop_turn = rsql.Read(.{
 
 const cancellable_actions = rsql.Read(.{
     .plan_debt = .mysql,
-    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE session_ref=?1 AND resolution_code IS NULL AND attempt_ordinal=0 " ++
+    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0 " ++
         "AND action_id>=?2 AND action_id<=?3 ORDER BY action_id",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, background: bool },

@@ -32,11 +32,11 @@ fn code(outcome: Outcome) action_domain.ActionResolutionCode {
 
 const open_call = rsql.Read(.{
     .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background " ++
-        "FROM action_operation action @index(action_operation_executable) JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        "FROM action_operation action @index(action_operation_open) JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
         content_domain.Field.joinStored("call_id", "tool_call.call_id_content_id") ++ action_domain.callOfferJoinsSql("operation") ++
-        "WHERE action.session_ref=?1 AND action.authorized=1 AND action.resolution_code IS NULL AND action.attempt_ordinal=0 " ++
+        "WHERE action.resolved_at=0 AND action.session_ref=?1 AND action.authorized=1 AND action.attempt_ordinal=0 " ++
         "AND call_id.digest=?2 AND call_id.byte_length=?3 AND call_id.private=0 AND " ++
         action_domain.offered_name_sql ++ " AND " ++ tool_record.sql.runnerTest("tool.owner", "tool.name", .imported) ++ " ORDER BY action.action_id LIMIT 1",
     .Args = struct { session: []const u8, digest: [32]u8, length: u64 },

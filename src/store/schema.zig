@@ -1458,9 +1458,9 @@ test "a leading index's MySQL table computes its first column" {
     const mysql_ddl = comptime ddl(.mysql);
     try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, " command_stop_unpositioned_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN session_ref IS NOT NULL AND stop_position IS NULL THEN session_ref END) STORED,") != null);
     try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX command_stop_unpositioned ON command(command_stop_unpositioned_lead);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, " action_operation_indeterminate_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN resolution_code='indeterminate' THEN session_ref END) STORED,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX action_operation_indeterminate ON action_operation(action_operation_indeterminate_lead,parent_operation_id,call_ordinal);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX action_operation_indeterminate ON action_operation(session_ref,parent_operation_id,call_ordinal) WHERE resolution_code='indeterminate';") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, " model_call_compaction_bases_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN purpose=1 AND resolution_code='compacted' THEN session_ref END) STORED,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX model_call_compaction_bases ON model_call(model_call_compaction_bases_lead,admission_position);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX model_call_compaction_bases ON model_call(session_ref,admission_position) WHERE purpose=1 AND resolution_code='compacted';") != null);
     try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX command_stop_unpositioned ON command(session_ref) WHERE session_ref IS NOT NULL AND stop_position IS NULL;") != null);
 }
 
@@ -1605,6 +1605,32 @@ test "MySQL sessions read literals as rsql copies them, and strictly" {
     }
 }
 
+const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
+    .{ .name = "admission", .step = 118 },
+    .{ .name = "context_capture", .step = 118 },
+    .{ .name = "action_value", .step = 118 },
+    .{ .name = "turn", .step = 130 },
+    .{ .name = "session", .step = 119 },
+    .{ .name = "session_revision", .step = 120 },
+    .{ .name = "conversation_entry", .step = 131 },
+    .{ .name = "model_call", .step = 132 },
+    .{ .name = "model_output_item", .step = 120 },
+    .{ .name = "model_output_part", .step = 120 },
+    .{ .name = "action_operation", .step = 133 },
+    .{ .name = "session_link", .step = 122 },
+    .{ .name = "store", .step = 122 },
+};
+
+fn rebuiltAfter(statement: []const u8, step: u32) bool {
+    for (rebuilt_tables) |table| {
+        if (table.step <= step) continue;
+        var on_buffer: [64]u8 = undefined;
+        const on = std.fmt.bufPrint(&on_buffer, " ON {s}(", .{table.name}) catch unreachable;
+        if (std.mem.indexOf(u8, statement, on) != null) return true;
+    }
+    return false;
+}
+
 fn retiredByFold(statement: []const u8) bool {
     const retired = [_][]const u8{
         "core_command",        "session_stop(",                   "session_pin_command",        "action_control_command",
@@ -1627,7 +1653,7 @@ test "schema 76 migration creates canonical promotion objects on SQLite and MySQ
         var matched: usize = 0;
         for (statements) |statement| {
             if (!std.mem.startsWith(u8, statement, "CREATE ")) continue;
-            if (retiredByFold(statement)) {
+            if (retiredByFold(statement) or rebuiltAfter(statement, 75)) {
                 matched += 1;
                 continue;
             }
@@ -1989,7 +2015,9 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
         defer std.testing.allocator.free(columns);
         const current_columns = if (comptime std.mem.eql(u8, name, "action_operation")) columns: {
             try std.testing.expect(std.mem.indexOf(u8, columns, "\"bash_timeout_ms\"") != null);
-            break :columns try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"bash_timeout_ms\"", "\"attempt_timeout_ms\"");
+            const renamed = try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"bash_timeout_ms\"", "\"attempt_timeout_ms\"");
+            defer std.testing.allocator.free(renamed);
+            break :columns try std.mem.replaceOwned(u8, std.testing.allocator, renamed, "\"resolved_at\"", "nullif(\"resolved_at\",0)");
         } else if (comptime std.mem.eql(u8, name, "model_tool_call")) columns: {
             const labelled = try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"label\"", "\"call_label\"");
             defer std.testing.allocator.free(labelled);
@@ -2084,7 +2112,8 @@ test "MySQL index hints require a named real-column index on that engine" {
         break :blk copy;
     };
     try std.testing.expect(!comptime canForceMysqlIndex(&.{table}, &.{empty}, "by_value"));
-    try std.testing.expect(!comptime mysqlCanForceIndex("action_operation_executable"));
+    try std.testing.expect(!comptime mysqlCanForceIndex("model_call_compaction_bases"));
+    try std.testing.expect(comptime mysqlCanForceIndex("action_operation_ready"));
     try std.testing.expect(comptime mysqlCanForceIndex("turn_open"));
     try std.testing.expect(!comptime mysqlCanForceIndex("absent"));
     inline for (.{ "session_revision_instructions", "session_revision_output_schema" }) |name| {
@@ -2638,23 +2667,8 @@ test "the item-entry step gives every saved output item one history row with its
 }
 
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
-    const rebuilt = [_]struct { name: []const u8, step: u32 }{
-        .{ .name = "admission", .step = 118 },
-        .{ .name = "context_capture", .step = 118 },
-        .{ .name = "action_value", .step = 118 },
-        .{ .name = "turn", .step = 130 },
-        .{ .name = "session", .step = 119 },
-        .{ .name = "session_revision", .step = 120 },
-        .{ .name = "conversation_entry", .step = 131 },
-        .{ .name = "model_call", .step = 132 },
-        .{ .name = "model_output_item", .step = 120 },
-        .{ .name = "model_output_part", .step = 120 },
-        .{ .name = "action_operation", .step = 121 },
-        .{ .name = "session_link", .step = 122 },
-        .{ .name = "store", .step = 122 },
-    };
     const canonical = comptime objectsAsCreated(.sqlite, .strict);
-    for (rebuilt) |table| {
+    for (rebuilt_tables) |table| {
         const object = for (canonical) |object| {
             if (std.mem.eql(u8, object.name, table.name)) break object;
         } else return error.MissingTable;
