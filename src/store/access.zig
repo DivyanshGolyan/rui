@@ -32,6 +32,10 @@ pub const Positions = struct {
         self.claim = self.claim.after(.{ .stated = stated orelse return });
     }
 
+    pub fn messageAdmitted(self: *Positions) void {
+        self.messaged = true;
+    }
+
     pub fn derived(self: *Positions, state: session_state.State) void {
         self.claim = self.claim.after(.{ .derived = state });
     }
@@ -577,6 +581,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             for (a.claims[0..a.claimed]) |*claim| {
                 a.store.touched.know(&claim.head.ref, claim.claim.waitingActions());
                 a.store.touched.moved(&claim.head.ref, claim.claim.write() != .keep);
+                a.store.touched.messaged(&claim.head.ref, claim.messaged);
             }
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
             if (comptime mode != .single) if (a.obligation_count != 0) {

@@ -49,6 +49,12 @@ pub const Touched = struct {
         }
     }
 
+    pub fn messaged(self: *Touched, id: *const Id, admitted: bool) void {
+        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) {
+            entry.messaged = entry.messaged or admitted;
+        };
+    }
+
     pub fn actionsOf(self: *const Touched, id: *const Id) Actions {
         for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return entry.actions;
         return .unknown;
@@ -57,7 +63,7 @@ pub const Touched = struct {
 
 pub const Actions = enum { unknown, none, some };
 
-pub const Entry = struct { session: Id, workspace: u64, actions: Actions = .unknown, moved: bool = false };
+pub const Entry = struct { session: Id, workspace: u64, actions: Actions = .unknown, moved: bool = false, messaged: bool = false };
 
 pub const Ring = struct {
     generations: [capacity]u64 = @splat(0),
@@ -65,6 +71,7 @@ pub const Ring = struct {
     workspaces: [capacity]u64 = undefined,
     actions: [capacity]Actions = undefined,
     moved: [capacity]bool = undefined,
+    messaged: [capacity]bool = undefined,
     next: usize = 0,
     len: usize = 0,
     forgotten_through: u64 = 0,
@@ -144,6 +151,7 @@ pub const Ring = struct {
         self.workspaces[self.next] = entry.workspace;
         self.actions[self.next] = entry.actions;
         self.moved[self.next] = entry.moved;
+        self.messaged[self.next] = entry.messaged;
         self.next = (self.next + 1) % capacity;
     }
 
@@ -153,12 +161,23 @@ pub const Ring = struct {
     }
 
     pub fn mayHaveChanged(self: *const Ring, session: *const Id, since: u64, through: u64) bool {
-        var entries = switch (self.walk(since)) {
-            .forgotten => return true,
-            .entries => |entries| entries,
-        };
-        while (entries.next()) |visit| {
-            if (visit.generation <= through and std.mem.eql(u8, &visit.session, session)) return true;
+        return self.mayHave(session, since, through, false);
+    }
+
+    pub fn mayHaveMessage(self: *const Ring, session: *const Id, since: u64, through: u64) bool {
+        return self.mayHave(session, since, through, true);
+    }
+
+    fn mayHave(self: *const Ring, session: *const Id, since: u64, through: u64, messages_only: bool) bool {
+        if (since < self.forgotten_through) return true;
+        var left = self.len;
+        var index = self.next;
+        while (left != 0) : (left -= 1) {
+            index = (index + capacity - 1) % capacity;
+            const generation = self.generations[index];
+            if (generation <= since) return false;
+            if (messages_only and !self.messaged[index]) continue;
+            if (generation <= through and std.mem.eql(u8, &self.sessions[index], session)) return true;
         }
         return false;
     }
@@ -247,6 +266,12 @@ fn touchedOf(workspace: u64, ids: []const []const u8) Touched {
 
 fn recordAll(ring: *Ring, generation: u64, workspace: u64, ids: []const []const u8) void {
     ring.record(generation, &touchedOf(workspace, ids));
+}
+
+fn recordMessages(ring: *Ring, generation: u64, workspace: u64, ids: []const []const u8) void {
+    var touched = touchedOf(workspace, ids);
+    for (ids) |id| touched.messaged(id[0..id_bytes], true);
+    ring.record(generation, &touched);
 }
 
 test "a ring names each Session changed since a generation once, in ID order" {
@@ -452,6 +477,23 @@ test "Session change hints walk wrapped entries and conservatively report uncove
     try std.testing.expect(ring.mayHaveChanged(&session, capacity, capacity + 2));
     try std.testing.expect(!ring.mayHaveChanged(&session, capacity, capacity + 1));
     try std.testing.expect(!ring.mayHaveChanged(&session, capacity + 2, capacity + 2));
+}
+
+test "Session message hints distinguish sibling messages, other changes and covered interval boundaries" {
+    var ring: Ring = .{};
+    const session: Id = "k7m2qx".*;
+    try std.testing.expect(!ring.mayHaveMessage(&session, 0, 0));
+    recordMessages(&ring, 1, 1, &.{&session});
+    recordMessages(&ring, 2, 2, &.{"a00000"});
+    recordAll(&ring, 3, 1, &.{&session});
+    recordMessages(&ring, 4, 1, &.{ "a00000", &session });
+    try std.testing.expect(ring.mayHaveMessage(&session, 0, 1));
+    try std.testing.expect(!ring.mayHaveMessage(&session, 1, 3));
+    try std.testing.expect(ring.mayHaveMessage(&session, 3, 4));
+    try std.testing.expect(!ring.mayHaveMessage(&session, 4, 4));
+    ring.forget(5);
+    try std.testing.expect(ring.mayHaveMessage(&session, 4, 5));
+    try std.testing.expect(!ring.mayHaveMessage(&session, 5, 5));
 }
 
 test "a newer walk names every entry after a generation and the newest generation" {

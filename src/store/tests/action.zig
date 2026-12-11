@@ -2134,16 +2134,16 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 const cutoff = watch.cutoff;
                 try std.testing.expectEqualStrings(target.slice(), &watch.session);
                 try std.testing.expect(!try storage.messageAfterActionLaunch(running, cutoff));
-                const launched = storage.recordedGeneration();
+                try std.testing.expect(!storage.sessionMessaged(&watch.session, watch.generation, storage.recordedGeneration()));
                 try submitTestMessage(&storage, &tmp, "other-message", "other-message", sender.slice(), "elsewhere");
-                try std.testing.expect(!storage.sessionChanged(&watch.session, launched, storage.recordedGeneration()));
+                try std.testing.expect(!storage.sessionMessaged(&watch.session, watch.generation, storage.recordedGeneration()));
                 const before_message = storage.recordedGeneration();
                 if (peer) {
                     try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(sender_action, target.slice(), "new peer message", .{}));
                 } else {
                     try submitTestMessage(&storage, &tmp, "person-message", "person-message", target.slice(), "new person message");
                 }
-                try std.testing.expect(storage.sessionChanged(&watch.session, before_message, storage.recordedGeneration()));
+                try std.testing.expect(storage.sessionMessaged(&watch.session, before_message, storage.recordedGeneration()));
                 try std.testing.expect(try storage.messageAfterActionLaunch(running, cutoff));
                 try std.testing.expect(storage.backgroundAction(.{ .live_action = running.action_id }, .{}) == .accepted);
                 const work = (try storage.nextCoreWork(.fromFree(2, true))).?;

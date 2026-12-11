@@ -412,7 +412,7 @@ pub const CustodyRecord = struct {
     background_due: ?std.Io.Clock.Timestamp = null,
     background_checked: bool = false,
     message_watch: ?attempt.MessageCutoff = null,
-    message_checked_generation: ?u64 = null,
+    message_checked_generation: u64 = 0,
     started_link: index_list.Link = .{},
     watch_link: index_list.Link = .{},
 
@@ -539,7 +539,7 @@ pub const CustodyPool = struct {
             record.background_due = null;
             record.background_checked = false;
             record.message_watch = null;
-            record.message_checked_generation = null;
+            record.message_checked_generation = 0;
             record.delivered.store(false, .release);
             return .{ .index = index, .generation = generation };
         }
@@ -574,14 +574,14 @@ pub const CustodyPool = struct {
         Started.insertBefore(&reserver.started, self.records.usable(), index, before);
     }
 
-    pub const MessageWatch = struct { binding: attempt.ActionAttemptBinding, watch: attempt.MessageCutoff, checked: ?u64 };
+    pub const MessageWatch = struct { binding: attempt.ActionAttemptBinding, watch: attempt.MessageCutoff, checked: u64 };
 
     pub fn watchMessages(self: *CustodyPool, token: CustodyToken, watch: attempt.MessageCutoff) !void {
         const reserver = self.reserverOnly();
         const record = try self.current(token);
         if (record.state.load(.acquire) != .attached or record.binding != .action) return error.CustodyDetached;
         record.message_watch = watch;
-        record.message_checked_generation = null;
+        record.message_checked_generation = watch.generation;
         if (!Watching.contains(reserver.watching, self.records.usable(), token.index)) Watching.append(&reserver.watching, self.records.usable(), token.index);
         reserver.watches_read_through = null;
     }
@@ -1496,12 +1496,12 @@ test "interrupt regression: Message watches cover every running Action once per 
         token.* = pool.reserve().?;
         var permit: attempt.ActionDispatchPermit = .{ .binding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = i + 1 } };
         _ = try pool.attach(token.*, &permit);
-        if (i < 2) try pool.watchMessages(token.*, .{ .cutoff = 7, .session = "abcdef".* });
+        if (i < 2) try pool.watchMessages(token.*, .{ .cutoff = 7, .session = "abcdef".*, .generation = 4 });
     }
     var cursor: CustodyPool.WatchCursor = .{};
     const first = pool.nextMessageWatch(&cursor, 10).?;
     try std.testing.expectEqual(@as(u64, 1), first.binding.action_id);
-    try std.testing.expectEqual(@as(?u64, null), first.checked);
+    try std.testing.expectEqual(@as(u64, 4), first.checked);
     try std.testing.expectEqual(@as(u64, 2), pool.nextMessageWatch(&cursor, 10).?.binding.action_id);
     try std.testing.expect(pool.nextMessageWatch(&cursor, 10) == null);
     cursor = .{};
@@ -1510,10 +1510,15 @@ test "interrupt regression: Message watches cover every running Action once per 
     cursor = .{};
     const again = pool.nextMessageWatch(&cursor, 11).?;
     try std.testing.expectEqual(@as(u64, 2), again.binding.action_id);
-    try std.testing.expectEqual(@as(?u64, 10), again.checked);
+    try std.testing.expectEqual(@as(u64, 10), again.checked);
     try std.testing.expect(pool.nextMessageWatch(&cursor, 11) == null);
-    try pool.watchMessages(tokens[2], .{ .cutoff = 7, .session = "abcdef".* });
+    try pool.watchMessages(tokens[2], .{ .cutoff = 7, .session = "abcdef".*, .generation = 11 });
     cursor = .{};
-    try std.testing.expectEqual(@as(u64, 3), pool.nextMessageWatch(&cursor, 11).?.binding.action_id);
     try std.testing.expect(pool.nextMessageWatch(&cursor, 11) == null);
+    cursor = .{};
+    const launched = pool.nextMessageWatch(&cursor, 12).?;
+    try std.testing.expectEqual(@as(u64, 2), launched.binding.action_id);
+    const newest = pool.nextMessageWatch(&cursor, 12).?;
+    try std.testing.expectEqual(@as(u64, 3), newest.binding.action_id);
+    try std.testing.expectEqual(@as(u64, 11), newest.checked);
 }

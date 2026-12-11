@@ -1015,7 +1015,7 @@ const dispatch_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding) !attempt.MessageCutoff {
+pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding, generation: u64) !attempt.MessageCutoff {
     var facts: dispatch_facts.Result = undefined;
     a.read(dispatch_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &facts);
     try a.run();
@@ -1023,7 +1023,7 @@ pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding) !attemp
     if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
     if (found.stopped) return error.SupersededByControl;
     if (found.session.len != change_ring.id_bytes) return error.CorruptStore;
-    return .{ .cutoff = found.message_cutoff, .session = found.session.bytes };
+    return .{ .cutoff = found.message_cutoff, .session = found.session.bytes, .generation = generation };
 }
 
 const message_after_launch = rsql.Read(.{
