@@ -11,6 +11,7 @@ const pass_plan = @import("pass_plan.zig");
 const write_batch = @import("write_batch.zig");
 const app_tools = @import("../tool_record.zig").app_tools;
 const tool_set = @import("domain/tool_set.zig");
+const effort_facts = @import("../effort_facts.zig");
 const session_state = @import("../session_state.zig");
 const session_facts = @import("domain/session_facts.zig");
 
@@ -23,6 +24,8 @@ pub const Positions = struct {
     taken: u64 = 0,
     claim: session_state.Claim = .unread,
     encoded: session_state.detail.Bytes = undefined,
+    effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
+    opened_call: u64 = 0,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
@@ -44,7 +47,7 @@ pub const Positions = struct {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
         if (write == .unknown) return error.CorruptStore;
-        if (self.taken == 0 and write == .keep) return null;
+        if (self.taken == 0 and write == .keep and self.effort == .keep) return null;
         const expected = self.head.next_position.get();
         const next = expected + self.taken;
         const open: session_state.Open = if (write == .set) session_state.openOf(write.set) else .none;
@@ -59,6 +62,12 @@ pub const Positions = struct {
             .detail = self.encoded.slice(),
             .continues = open.continues,
             .expected = expected,
+            .writes_effort = self.effort != .keep,
+            .effort_binding = if (self.effort == .set) self.effort.set.binding else null,
+            .effort_revision = if (self.effort == .set) self.effort.set.revision else 0,
+            .effort_first = if (self.effort == .set) self.effort.set.first else null,
+            .effort_last = if (self.effort == .set) self.effort.set.last else null,
+            .effort_override = if (self.effort == .set) self.effort.set.override else null,
         };
     }
 
@@ -82,8 +91,26 @@ pub const Positions = struct {
 const record_state = rsql.Write(.{
     .sql = "UPDATE session_state SET state_version=state_version+1,next_position=?2,open_turn_id=CASE WHEN ?6 THEN ?3 ELSE open_turn_id END," ++
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
-        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,turn_continues=CASE WHEN ?6 THEN ?9 ELSE turn_continues END WHERE session_ref=@session(?1) AND next_position=?8",
-    .Args = struct { session: rsql.SessionHead, next: u64, turn_id: u64, call_id: u64, action_count: u64, writes_open: bool, detail: []const u8, expected: u64, continues: bool },
+        "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,turn_continues=CASE WHEN ?6 THEN ?9 ELSE turn_continues END,effort_binding=CASE WHEN ?10 THEN ?11 ELSE effort_binding END,effort_revision=CASE WHEN ?10 THEN ?12 ELSE effort_revision END," ++
+        "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END " ++
+        "WHERE session_ref=@session(?1) AND next_position=?8",
+    .Args = struct {
+        session: rsql.SessionHead,
+        next: u64,
+        turn_id: u64,
+        call_id: u64,
+        action_count: u64,
+        writes_open: bool,
+        detail: []const u8,
+        expected: u64,
+        continues: bool,
+        writes_effort: bool,
+        effort_binding: ?u64,
+        effort_revision: u64,
+        effort_first: ?effort_facts.Effort,
+        effort_last: ?effort_facts.Effort,
+        effort_override: ?effort_facts.Effort,
+    },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 

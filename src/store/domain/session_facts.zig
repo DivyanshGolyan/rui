@@ -11,6 +11,8 @@ const admission_rule = @import("../../admission_rule.zig");
 const turn_policy = @import("../../turn_policy.zig");
 const rules = @import("../rules/rule.zig");
 const session_state = @import("../../session_state.zig");
+const operation_effort = @import("operation_effort.zig");
+const model_capability = @import("../../model_capability.zig");
 
 pub const batch = 8;
 
@@ -258,6 +260,41 @@ const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.sessio
     "WHERE NOT touched_oracle.has_state OR touched_oracle.stored_next<=touched_oracle.entry_end OR touched_oracle.stored_turn<>touched_oracle.open_turn OR touched_oracle.open_turns>1 " ++
     "OR touched_oracle.stored_call<>touched_oracle.open_call OR touched_oracle.stored_actions<>touched_oracle.open_actions";
 
+const effort_derived = operation_effort.Derived("selected_revision", "touched_oracle.admission_position", "touched_oracle.history_floor", "touched_oracle.reasoning_effort");
+const effort_expected = struct {
+    const revision = effort_derived.source_revision;
+    const previous = effort_derived.previous;
+    const override = effort_derived.override;
+    const update = "(CASE WHEN " ++ effort_derived.update ++ " THEN 1 ELSE 0 END)";
+};
+const effort_oracle = rsql.Read(.{
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.operation_id,touched_oracle.effort_source_revision," ++ effort_expected.revision ++ " AS expected_revision," ++
+        "touched_oracle.previous_reasoning_effort," ++ effort_expected.previous ++ " AS expected_previous," ++
+        "touched_oracle.previous_effort_override," ++ effort_expected.override ++ " AS expected_override," ++
+        "touched_oracle.effort_update," ++ effort_expected.update ++ " AS expected_update " ++
+        "FROM model_call touched_oracle JOIN session_revision selected_revision " ++
+        "ON selected_revision.session_ref=touched_oracle.session_ref AND selected_revision.revision=touched_oracle.settings_revision " ++
+        "WHERE touched_oracle.session_ref" ++ in_batch ++ " AND touched_oracle.operation_id=(SELECT max(newest.operation_id) FROM model_call newest WHERE newest.session_ref=touched_oracle.session_ref) AND NOT (" ++
+        "touched_oracle.effort_source_revision=" ++ effort_expected.revision ++
+        " AND @same(touched_oracle.previous_reasoning_effort," ++ effort_expected.previous ++ ")" ++
+        " AND @same(touched_oracle.previous_effort_override," ++ effort_expected.override ++ ")" ++
+        " AND touched_oracle.effort_update=" ++ effort_expected.update ++ ")",
+    .Args = Named,
+    .Row = struct {
+        session_ref: Ref,
+        operation_id: u64,
+        effort_source_revision: u64,
+        expected_revision: ?u64,
+        previous_reasoning_effort: ?model_capability.ReasoningEffort,
+        expected_previous: ?model_capability.ReasoningEffort,
+        previous_effort_override: ?model_capability.ReasoningEffort,
+        expected_override: ?model_capability.ReasoningEffort,
+        effort_update: bool,
+        expected_update: bool,
+    },
+    .cardinality = .each,
+});
+
 const state_invariants = rsql.Read(.{
     .sql = state_invariants_sql,
     .Args = Named,
@@ -272,6 +309,8 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     encoded: [batch]bool = @splat(false),
     continues: [batch]bool = @splat(false),
     broken: ?state_invariants.Row = null,
+    effort_broken: ?effort_oracle.Row = null,
+    opened_calls: []const u64 = &.{},
 
     pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
@@ -281,8 +320,15 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         for (touched.entries[0..touched.count], ids[0..touched.count]) |*entry, *id| id.* = entry.session;
         const passes = a.store.testingAccessPasses().*;
         defer a.store.testingAccessPasses().* = passes;
+        var opened: [change_ring.Touched.max]u64 = undefined;
+        var opened_count: usize = 0;
+        for (a.claims[0..a.claimed]) |*claim| if (claim.opened_call != 0) {
+            opened[opened_count] = claim.opened_call;
+            opened_count += 1;
+        };
         var oracle: HeadOracle = undefined;
         oracle.queue(a, ids[0..touched.count]);
+        oracle.opened_calls = opened[0..opened_count];
         try a.stepQueued();
         oracle.compare();
     }
@@ -292,6 +338,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         reader.readEach(oracle_facts, named(sessions), batch, oracle);
         reader.readEach(stored_heads, named(sessions), batch, oracle);
         reader.readEach(state_invariants, named(sessions), batch, oracle);
+        reader.readEach(effort_oracle, named(sessions), batch, oracle);
     }
 
     pub fn visit(oracle: *HeadOracle, row: anytype) bool {
@@ -308,6 +355,9 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
                 }
             },
             state_invariants.Row => oracle.broken = row.*,
+            effort_oracle.Row => if (std.mem.indexOfScalar(u64, oracle.opened_calls, row.operation_id) != null) {
+                oracle.effort_broken = row.*;
+            },
             else => @compileError("the head oracle reads no " ++ @typeName(@TypeOf(row.*))),
         }
         return true;
@@ -317,6 +367,10 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         if (oracle.broken) |broken| {
             std.debug.print("session {s}: {any}\n", .{ broken.session_ref.slice(), broken });
             @panic("a Session's session_state row breaks an invariant over its rows");
+        }
+        if (oracle.effort_broken) |broken| {
+            std.debug.print("model call: {any}\n", .{broken});
+            @panic("a model call's effort columns differ from what its history gives");
         }
         for (oracle.ids, 0..) |*id, at| {
             if (!oracle.encoded[at]) continue;

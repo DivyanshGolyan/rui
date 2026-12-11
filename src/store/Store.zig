@@ -612,7 +612,7 @@ pub const Store = struct {
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
             .announcements = self.identities().admitted_len,
-            .alone = self.loss().loop_alone.load(.acquire),
+            .alone = self.loss().loop_alone.load(.acquire) or self.loss().redo_alone,
         };
     }
 
@@ -640,6 +640,15 @@ pub const Store = struct {
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
         return self.queue().run(closeGroupHeld, .{self});
+    }
+
+    pub fn closePass(self: *Store) error{StoreFenced}!void {
+        return self.queue().run(closePassHeld, .{self});
+    }
+
+    fn closePassHeld(self: *Store) error{StoreFenced}!void {
+        try closeGroupHeld(self);
+        if (!self.redoPending()) self.loss().redo_alone = false;
     }
 
     fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
@@ -695,12 +704,16 @@ pub const Store = struct {
         if (!self.loss().rewind_pending) return;
         std.debug.assert(self.queue().owned());
         self.loss().rewind_pending = false;
+        const rolled_back = self.engine.mysql.rolledBackGroup();
         if (!self.engine.mysql.rewind()) {
             stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
             self.loss().fence(&self.fenced);
             return;
         }
-        stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
+        if (rolled_back)
+            stderr.print("rui: a write failed inside a pass's group; the group was rolled back and its chats are redone from the Store one by one\n", .{})
+        else
+            stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
         self.links().forget();
         self.batch = .none;
         const values = self.identities();
@@ -2678,6 +2691,7 @@ const OutOfLine = struct {
 
 const Loss = struct {
     loop_alone: std.atomic.Value(bool) = .init(false),
+    redo_alone: bool = false,
     rewind_pending: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
 
@@ -2959,8 +2973,11 @@ const BatchExecutor = struct {
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
-        _ = @errorName(fence(executor.store, err));
-        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), executor.store.engine.lastError() });
+        const store = executor.store;
+        const rolled_back = store.engine == .mysql and store.engine.mysql.rolledBackGroup();
+        _ = @errorName(fence(store, err));
+        if (rolled_back) return;
+        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), store.engine.lastError() });
     }
 
     pub fn announce(executor: *BatchExecutor) void {
@@ -3199,6 +3216,7 @@ fn settleBatch(context: *anyopaque) Queue.Settlement {
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
     if (self.engine == .mysql and self.engine.mysql.rewinds()) {
+        if (self.engine.mysql.rolledBackGroup()) self.loss().redo_alone = true;
         self.loss().rewind_pending = true;
         self.loss().redo.store(true, .release);
         return err;

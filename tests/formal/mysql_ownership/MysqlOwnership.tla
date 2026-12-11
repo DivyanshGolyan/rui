@@ -20,11 +20,13 @@
 (* or committed since, so the COMMIT after it never runs. A lone armed     *)
 (* Access is one message: START TRANSACTION, its writes, the fence and     *)
 (* COMMIT (`appendCommit`). A group spreads one transaction over several   *)
-(* messages: each carries one Access's writes, from the second on under    *)
-(* `SAVEPOINT rui_write`, and the last carries the fence and COMMIT alone  *)
-(* (`closeGroup`). Writes take no lock on the `store` row, so another      *)
-(* Host may open the Store while a group is open; the group's fence then   *)
-(* fails. A failed fence keeps the row locked until its session ends.      *)
+(* messages: each carries one Access's writes, with no savepoint (an      *)
+(* Access that fails after sending writes rolls the whole group back and  *)
+(* gives it up, as `rewind` below), and the last carries the fence and     *)
+(* COMMIT alone (`closeGroup`). Writes take no lock on the `store` row,   *)
+(* so another Host may open the Store while a group is open; the group's   *)
+(* fence then fails. A failed fence keeps the row locked until its        *)
+(* session ends.                                                           *)
 (*                                                                         *)
 (* A group that outlives the drain that opened it holds Accesses whose     *)
 (* callers have returned, so the queue can no longer replay them: the      *)
@@ -178,8 +180,8 @@ HostSendsBatch(h) ==
                    conn, held, outlived, rerun, outcome, losses>>
 
 (* An Access that does not commit with its writes sends them alone: they    *)
-(* open the transaction when it is new, else go under `SAVEPOINT rui_write`, *)
-(* which only a group that outlived its drain does.                         *)
+(* open the transaction when it is new, else join it, which only a group   *)
+(* that outlived its drain does.                                            *)
 HostWritesAccess(h) ==
     /\ pc[h] = "ready" /\ batch[h] <= Work[h] /\ conn[h] # None
     /\ \/ gfrom[h] = None

@@ -208,9 +208,10 @@ const attempt_facts = rsql.Read(.{
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) ELSE 0 END AS turn_open," ++
-        "CASE WHEN ?3 THEN " ++ turn_domain.unowedChildrenSql("o.session_ref") ++ " ELSE 0 END AS unowed_children " ++
+        "CASE WHEN ?3 THEN " ++ turn_domain.unowedChildrenSql("o.session_ref") ++ " ELSE 0 END AS unowed_children," ++
+        "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
         "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
-    .Args = struct { operation_id: u64, closes: bool, context_full: bool = false },
+    .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false },
     .Row = struct {
         turn_id: i64,
         attempt_ordinal: i64,
@@ -223,6 +224,7 @@ const attempt_facts = rsql.Read(.{
         session: rsql.SessionHead,
         turn_open: bool,
         unowed_children: u64,
+        refusable_revision: ?rsql.Positive,
     },
     .cardinality = .optional,
 });
@@ -337,14 +339,6 @@ const schedule_retry = model_attempt.Write(.{
     .effect = .schedules_retry,
 });
 
-const refused_effort_source = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT o.effort_source_revision AS revision FROM model_call o WHERE o.operation_id=?1 AND " ++ operation_effort.refusalEligibleSql("o"),
-    .Args = struct { operation: u64 },
-    .Row = struct { revision: rsql.Positive },
-    .cardinality = .optional,
-});
-
 const insert_effort_refusal = rsql.Write(.{
     .sql = "UPDATE session_revision SET refused_operation_id=?4,refused_position=?2,refused_at=@now WHERE session_ref=@session(?1) AND revision=?3 AND refused_operation_id IS NULL",
     .Args = struct { session: rsql.SessionHead, position: u64, revision: u64, operation: u64 },
@@ -365,7 +359,9 @@ const invalidate_effort_prefix = rsql.Write(.{
 });
 
 fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, operation: u64, report: *const failure_report.Report) !void {
-    const position = try (try a.positions(session)).take(1);
+    const positions = try a.positions(session);
+    const position = try positions.take(1);
+    positions.effort = .forget;
     a.write(insert_effort_refusal, .{ .session = session, .position = position, .revision = revision, .operation = operation });
     if (!report.isEmpty()) a.write(write_effort_refusal_report, .{
         .session = session,
@@ -425,7 +421,7 @@ pub const SettleFailure = struct {
     retry_random: u64 = 0,
     facts: attempt_facts.Result = undefined,
     content: FailureContent = .{ .diagnostic = null },
-    reads: union { source: refused_effort_source.Result, floor: *history_floor_domain.FloorSearch, context: context_changed.Result } = undefined,
+    reads: union { floor: *history_floor_domain.FloorSearch, context: context_changed.Result } = undefined,
     fn settling(t: *const SettleFailure) failure_settlement.Settling {
         return .of(t.input.disposition.*, t.refused_revision, t.input.binding.attempt_ordinal);
     }
@@ -434,14 +430,12 @@ pub const SettleFailure = struct {
         const binding = t.input.binding;
         const at = ran orelse {
             if (t.input.disposition.* != .effort_change_refused) return t.queueFacts(r);
-            t.reads = .{ .source = undefined };
-            r.read(attempt_facts, .{ .operation_id = binding.operation_id, .closes = false }, &t.facts);
-            r.read(refused_effort_source, .{ .operation = binding.operation_id }, &t.reads.source);
+            r.read(attempt_facts, .{ .operation_id = binding.operation_id, .closes = false, .refusal = true }, &t.facts);
             return .{ .round = .refusal };
         };
         switch (at) {
             .refusal => {
-                t.refused_revision = if (t.reads.source) |source| source.revision.get() else null;
+                t.refused_revision = if (t.facts) |*row| if (row.refusable_revision) |revision| revision.get() else null else null;
                 if (t.settling() == .effort_refused) return t.settle(r, false);
                 return t.queueFacts(r);
             },
@@ -659,15 +653,6 @@ const settle_facts = rsql.Read(.{
         host_wrote: bool = false,
     },
     .cardinality = .optional,
-});
-
-const pending_session = "(SELECT session_ref FROM model_call WHERE operation_id=?1)";
-const pending_messages = rsql.Read(.{
-    .loop_debt = true,
-    .sql = command_domain.pendingMessageCountSql(pending_session, "coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of(pending_session, .{}))) ++ ",0)"),
-    .Args = struct { operation_id: u64 },
-    .Row = struct { pending: u64 },
-    .cardinality = .one,
 });
 
 fn parameters(comptime first: usize, comptime count: usize) []const u8 {
@@ -1321,7 +1306,6 @@ pub const ImportedItem = struct {
 pub const SettleSuccess = struct {
     const named = .{
         .{ settle_facts, error.OperationReadFailed },
-        .{ pending_messages, error.SessionStopReadFailed },
         .{ content_batch, error.OutputReadFailed },
         .{ content_batch_wide, error.OutputReadFailed },
         .{ duplicate_items, error.OutputReadFailed },
@@ -1354,7 +1338,7 @@ pub const SettleSuccess = struct {
     input: Input,
     facts: settle_facts.Row = undefined,
     found: store_access.Found = .missing,
-    pending: pending_messages.Result = undefined,
+    input_waiting: bool = false,
     import_next: history_import.Step.Next = .{ .fits = false },
     oversized: Oversized = .{},
     settlement: Settlement = undefined,
@@ -1375,7 +1359,6 @@ pub const SettleSuccess = struct {
         const operation_id = t.input.binding.operation_id;
         t.facts = batch.settleFacts();
         r.readInto(settle_facts, .{ .operation_id = operation_id }, &t.facts, &t.found);
-        r.read(pending_messages, .{ .operation_id = operation_id }, &t.pending);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
         collectItems(batch, t.input.output, t.input.io, 0, false, null, &t.oversized.cut);
@@ -1402,6 +1385,7 @@ pub const SettleSuccess = struct {
 
         const batch = t.input.batch;
         const positions = try r.positions(row.session);
+        t.input_waiting = positions.claim.inputWaiting() orelse return error.CorruptStore;
         const first_item_position = try positions.take(output.item_count);
         t.settlement = .{
             .io = io,
@@ -1442,7 +1426,7 @@ pub const SettleSuccess = struct {
         const rejected_from = s.first_item_position + output.item_count;
         const newest = s.positions.head.next_position.get() + s.positions.taken - 1;
         if (newest >= rejected_from) r.write(tool_fulfillment.group_entry, .{ .session = row.session, .operation = binding.operation_id, .position = newest });
-        if (turn_policy.completesTurn(output_fact, t.pending.pending)) {
+        if (turn_policy.completesTurn(output_fact, t.input_waiting)) {
             if (!row.turn_open) return error.StaleAttemptBinding;
             const answer = s.answer_id orelse return error.CorruptOutputMetadata;
             try turn_domain.queueCloseOr(r, s.positions, binding.turn_id, .{ .completed = @intCast(answer) }, &failure_report.Report.empty, error.StaleAttemptBinding);
