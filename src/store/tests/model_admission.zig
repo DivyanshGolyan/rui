@@ -768,8 +768,11 @@ test "a tree stop owes every descendant below Sessions that already owe a stop, 
                 }
 
                 var stop_root = try completeSessionStop(try std.fmt.bufPrint(&names[5], "tree-stop-{s}", .{c.name}), root.slice());
-                try std.testing.expect(storage.stopSession(&stop_root, .{}) == .accepted);
+                const got = storage.stopSession(&stop_root, .{});
+                std.debug.print("DBG {s} stop {any}\n", .{ c.name, got });
+                try std.testing.expect(got == .accepted);
                 const open = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'";
+                for (below[0..count], 0..) |session, i| std.debug.print("DBG {d} open {d} closed {d}\n", .{ i, try store_testing.queryU64(&storage, open, .{session.slice()}), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at<>0", .{session.slice()}) });
                 const closed = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at<>0";
                 for (below[0..count]) |session| {
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, open, .{session.slice()}));
