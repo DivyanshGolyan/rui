@@ -1456,7 +1456,7 @@ test "MySQL plans each archiving candidate and page through its index" {
             _ = try PlanStore.populate(&storage, &tmp);
             const candidates = [_]struct { sql: []const u8, index: []const u8 }{
                 .{ .sql = membership.turn_candidates_sql, .index = "turn_outcome_unpositioned" },
-                .{ .sql = membership.unaccepted_action_candidates_sql, .index = "action_operation_unaccepted" },
+                .{ .sql = membership.unaccepted_action_candidates_sql, .index = "action_operation_open" },
             };
             inline for (candidates) |candidate| {
                 var buffer: [16384]u8 = undefined;
@@ -1480,7 +1480,7 @@ test "MySQL plans each archiving candidate and page through its index" {
             }
             const pages = [_]struct { source: []const u8, index: []const u8 }{
                 .{ .source = session_list_read.live_turn_source, .index = "turn_outcome_unpositioned" },
-                .{ .source = session_list_read.live_action_source, .index = "action_operation_unaccepted" },
+                .{ .source = session_list_read.live_action_source, .index = "action_operation_open" },
             };
             inline for (pages) |page| {
                 var buffer: [16384]u8 = undefined;

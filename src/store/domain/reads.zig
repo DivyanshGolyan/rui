@@ -533,7 +533,7 @@ fn resolutionActionSql(comptime call: []const u8, comptime action: []const u8) [
 }
 
 fn timeSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "coalesce(" ++ action ++ ".background_at," ++ action ++ ".resolved_at,nullif(" ++ operation ++ ".resolved_at,0))";
+    return "coalesce(" ++ action ++ ".background_at,nullif(" ++ action ++ ".resolved_at,0),nullif(" ++ operation ++ ".resolved_at,0))";
 }
 
 fn codeSql(comptime call: []const u8, comptime action: []const u8) []const u8 {
@@ -1201,7 +1201,7 @@ const ActivityPageRow = struct { position: rsql.Positive, ordinal: u64 };
 
 const ItemAt = struct { position: u64, ordinal: u64, field: u8 = 0 };
 
-const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE session_ref=?1 AND acceptance_position IS NULL AND background_position IS NULL " ++
+const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND background_position IS NULL " ++
     "UNION SELECT operation_id FROM model_output_item @index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?2 " ++
     "UNION SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position>=?2 AND background_position IS NULL UNION SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position>=?2), " ++
     "tool_groups AS (SELECT op.operation_id,max(" ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ ") AS position " ++

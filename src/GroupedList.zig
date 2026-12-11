@@ -68,6 +68,7 @@ shown_at: []const List.Span = &.{},
 anchor: ?struct { target: Target, index: u32, row: i17 } = null,
 anchor_after_scroll: ?i16 = null,
 pointer_row: ?i16 = null,
+wheel_report: ?List.Scroll = null,
 
 pub const Tail = struct { widget: vxfw.Widget, rows: u16 };
 
@@ -161,8 +162,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 pub fn scrollReport(self: *Self) ?List.Scroll {
-    const report = self.inner.scrollReport() orelse return null;
-    self.recaptureAt(report.pointer_row);
+    const report = self.wheel_report;
+    self.wheel_report = null;
     return report;
 }
 
@@ -221,7 +222,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const tail_rows = if (self.props.tail) |tail| @min(tail.rows, size.height) else 0;
     const room = size.height - tail_rows;
     const tail = if (self.props.tail) |pinned| try pinned.widget.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = tail_rows })) else null;
-    var surface = try self.inner.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }));
+    const frame = try self.inner.drawWithScroll(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }));
+    var surface = frame.surface;
     if (tail) |drawn| {
         const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
@@ -239,6 +241,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 break;
             }
         }
+    }
+    if (frame.scroll) |report| {
+        self.recaptureAt(report.pointer_row);
+        self.wheel_report = report;
     }
 
     return surface;
