@@ -36,7 +36,7 @@ pub const latest = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.workspace," ++ content.Field.columns("catalog", "head.catalog_content_id") ++ "," ++
         "CASE WHEN head.entry_ordinal IS NOT NULL AND " ++ instructionConsistentSql("head") ++ " THEN 1 ELSE 0 END AS source_consistent " ++
-        "FROM session s LEFT JOIN conversation_entry head ON head.session_ref=s.session_ref AND head.session_position=" ++
+        "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref LEFT JOIN conversation_entry head ON head.session_ref=s.session_ref AND head.session_position=" ++
         "(SELECT max(newest.session_position) FROM conversation_entry newest WHERE newest.session_ref=s.session_ref AND newest.catalog_content_id IS NOT NULL) " ++
         content.Field.join("catalog", "head.catalog_content_id") ++ "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },

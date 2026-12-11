@@ -851,7 +851,7 @@ pub fn TestingConfiguring(comptime Check: type) type {
 
 pub const TestingRound = struct {
     pub const head = rsql.Read(.{
-        .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session WHERE session_ref=?1",
+        .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
         .Args = struct { session_ref: []const u8 },
         .Row = struct { head: rsql.SessionHead },
         .cardinality = .one,
@@ -937,7 +937,7 @@ pub fn refreshFrontiersForTesting(storage: *Store, sessions: []const []const u8)
     const Refresh = struct {
         pub const Guards = error{};
         const head = rsql.Read(.{
-            .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session WHERE session_ref=?1",
+            .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
             .Args = struct { session: []const u8 },
             .Row = struct { session: rsql.SessionHead },
             .cardinality = .optional,

@@ -133,7 +133,7 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
             "WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
             "FROM candidate chosen JOIN admission m @index(admission_session_order) " ++
-            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end JOIN session s ON s.session_ref=m.session_ref " ++
+            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "WHERE " ++ runnable_eligibility_sql ++
             " GROUP BY m.session_ref,chosen.session_ref,chosen.batch_end",
         .Args = Args,
@@ -185,7 +185,7 @@ pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
 
 fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []const u8 {
     return "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,active.turn_id " ++
-        "FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref " ++
+        "FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE " ++ where ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1";
 }
 
@@ -247,7 +247,7 @@ pub const Probe = if (@import("builtin").is_test) struct {
 pub const retry_admission_page_rows: usize = 101;
 const retry_admission_select_text = std.fmt.comptimePrint(
     "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms," ++ rsql.session_head_columns ++ " " ++
-        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
+        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
         "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.operation_id LIMIT {d}",
@@ -678,7 +678,7 @@ fn selectedContextSql(comptime with: []const u8, comptime from: []const u8) []co
     return "WITH " ++ with ++
         contextCtesSql("SELECT s.session_ref,(SELECT state.next_position FROM session_state state WHERE state.session_ref=s.session_ref) AS boundary,s.provider,s.model,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec FROM session s " ++ from) ++
         " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++ context_columns_sql ++
-        " FROM context_session context CROSS JOIN measured JOIN session s ON s.session_ref=context.session_ref" ++ factsJoinsSql("context.session_ref");
+        " FROM context_session context CROSS JOIN measured JOIN session s ON s.session_ref=context.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref" ++ factsJoinsSql("context.session_ref");
 }
 
 fn SelectedContext(comptime candidate_sql: []const u8) type {
@@ -1134,7 +1134,7 @@ pub const imported_opening = rsql.Read(.{
         "EXISTS(SELECT 1 FROM tool_set offered WHERE offered.tool_set_id=?2) AND NOT EXISTS(SELECT 1 FROM tool_set_member member " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?2 AND tool.owner<>'imported') AS imported_tools," ++
         "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt " ++
-        "FROM session s LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
+        "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
         "LEFT JOIN model_call pending ON pending.resolved_at=0 AND pending.session_ref=s.session_ref WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, tool_set_id: u64 },
     .Row = struct {

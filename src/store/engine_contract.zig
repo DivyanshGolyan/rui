@@ -225,7 +225,7 @@ const TestingSessionPages = struct {
     pub const Result = u64;
     pub const Ordinary = error{};
     const after_ref = rsql.Read(.{
-        .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session WHERE session_ref>?1 ORDER BY session_ref",
+        .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref>?1 ORDER BY session.session_ref",
         .Args = struct { after: []const u8 },
         .Row = struct { head: rsql.SessionHead },
         .cardinality = .each,
