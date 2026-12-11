@@ -2482,6 +2482,7 @@ const functions = [_]struct { name: []const u8, arguments: ?usize, mysql: []cons
     .{ .name = "abs", .arguments = 1, .mysql = "abs" },
     .{ .name = "coalesce", .arguments = null, .mysql = "coalesce" },
     .{ .name = "count", .arguments = 1, .mysql = "count" },
+    .{ .name = "json_object", .arguments = null, .mysql = "JSON_OBJECT" },
     .{ .name = "length", .arguments = 1, .mysql = "length" },
     .{ .name = "max", .arguments = 1, .mysql = "max" },
     .{ .name = "max", .arguments = 2, .mysql = "GREATEST" },
@@ -3403,6 +3404,7 @@ test "a statement calls only the functions every engine spells, by argument coun
         comptime statementError(.read, "SELECT created_seq FROM session WHERE CAST(provider AS BLOB)=1", struct {}, Seq).?,
     );
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT created_seq FROM session WHERE created_seq BETWEEN 1 AND 2", struct {}, Seq));
+    try std.testing.expectEqualStrings("JSON_OBJECT('rui',CAST('[]' AS JSON))", comptime render(.mysql, "json_object('rui',@json('[]'))"));
     try std.testing.expectEqualStrings("payload=REPEAT(X'00',byte_length)", comptime render(.mysql, "payload=zeroblob(byte_length)"));
     try std.testing.expectEqualStrings("substr(content.payload,1,1024)", comptime render(.sqlite, "substr(@payload(content),1,1024)"));
     try std.testing.expectEqualStrings("SUBSTRING(CASE WHEN content.content_id IS NOT NULL THEN coalesce((SELECT bytes FROM content_chunk WHERE content_chunk.content_id=content.content_id AND content_chunk.chunk_index=0),X'') END,1,1024)", comptime render(.mysql, "substr(@payload(content),1,1024)"));

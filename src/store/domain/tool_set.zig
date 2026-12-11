@@ -41,7 +41,7 @@ pub fn detailSql(comptime set_column: []const u8) []const u8 {
         var members: []const u8 = "";
         for (std.enums.values(tool_record.Owner)) |owner| {
             members = members ++ (if (members.len == 0) "" else ",") ++ "'" ++ @tagName(owner) ++ "',@json(coalesce((SELECT @json_list(tool.name) FROM tool_set_member member " ++
-                "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ " AND tool.owner='" ++ @tagName(owner) ++ "'),json_array()))";
+                "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ " AND tool.owner='" ++ @tagName(owner) ++ "'),'[]'))";
         }
         return "json_object(" ++ members ++ ")";
     }
