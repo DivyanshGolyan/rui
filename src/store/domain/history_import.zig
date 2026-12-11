@@ -46,6 +46,7 @@ pub const Step = struct {
 };
 
 const next_item = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND import_id=?2 AND import_next_ordinal=?3 AND import_sealed_at IS NULL) AS fits",
     .Args = struct { session: []const u8, import_id: u64, ordinal: u64 },
     .Row = struct { fits: bool },
@@ -53,6 +54,7 @@ const next_item = rsql.Read(.{
 });
 
 const advance = rsql.Write(.{
+    .loop_debt = true,
     .sql = "UPDATE session SET import_next_ordinal=?3+CASE WHEN ?6 IS NULL THEN 1 WHEN EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=@session(?2) AND o.parent_operation_id=?6 AND o.resolution_code IS NULL) THEN 0 ELSE 1 END," ++
         "import_dropped_reasoning=import_dropped_reasoning+?4,import_lost_calls=import_lost_calls+?5 WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
     .Args = struct { import_id: u64, session: rsql.SessionHead, landed: u64, dropped_reasoning: u64, lost_calls: u64, operation: ?u64 },
@@ -109,7 +111,7 @@ pub const BeginAnswer = union(enum) {
 };
 
 const session_facts = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,s.head," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
         "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)) AS has_input," ++
         "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
         "FROM session s WHERE s.session_ref=?1",
@@ -153,6 +155,7 @@ const insert = rsql.Write(.{
 });
 
 pub const Begin = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -202,7 +205,7 @@ pub const SealAnswer = union(enum) {
 };
 
 const seal_facts = rsql.Read(.{
-    .sql = "SELECT session_ref,workspace_key,next_position,head,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
         "FROM session WHERE import_id=?1",
     .Args = struct { import_id: u64 },
     .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool },
@@ -216,6 +219,7 @@ const seal = rsql.Write(.{
 });
 
 pub const Seal = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;

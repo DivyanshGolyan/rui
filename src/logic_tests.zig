@@ -370,7 +370,6 @@ const cores = .{
     .{ "session_class.zig", @import("session_class.zig") },
     .{ "session_consent.zig", @import("session_consent.zig") },
     .{ "session_departure.zig", @import("session_departure.zig") },
-    .{ "session_head.zig", @import("session_head.zig") },
     .{ "session_id.zig", @import("session_id.zig") },
     .{ "session_keys.zig", @import("session_keys.zig") },
     .{ "session_line.zig", @import("session_line.zig") },

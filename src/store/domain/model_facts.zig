@@ -77,6 +77,7 @@ const selected = rsql.Read(.{
     .cardinality = .each,
 });
 const selected_model = rsql.Read(.{
+    .loop_debt = true,
     .sql = selectionSql(selection_columns, "?1"),
     .Args = struct { id: []const u8 },
     .Row = SelectionRow,
@@ -137,6 +138,7 @@ pub fn readSelected(a: anytype, arena: std.mem.Allocator) ![]const catalog.Entry
 }
 
 const existing = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT model_id FROM model_fact",
     .Args = struct {},
     .Row = struct { model_id: Bounded(256) },

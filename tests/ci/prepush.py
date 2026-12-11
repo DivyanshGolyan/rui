@@ -46,7 +46,7 @@ from caller_errors import inventory_path
 import fixture_user
 from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
-from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, changed_paths, matches, select, tree_graph
+from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, changed_paths, matches, select, tree_graph
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import live_engines
@@ -58,6 +58,7 @@ SOURCE_POLICY = (
     (ACCEPTANCE_INPUTS, (("native_acceptance_test.py", "*"),)),
     (CLIENT_LOCALITY_INPUTS, (("test_client_locality.py", "*"),)),
     (DEEP_MODULES_ALLOWANCE_INPUTS, (("test_deep_modules_allowance.py", "*"),)),
+    (LOOP_DEBT_INPUTS, (("test_loop_debt.py", "*"),)),
     ((".claude/skills/verify-rui/scripts/frames.json", ".claude/skills/verify-rui/features/*.md"),
      (("test_verify_rui_map.py", "*"),)),
     (("tests/integration/settings_fixture.py",), (("test_settings_fixture.py", "*"),)),
@@ -461,6 +462,8 @@ def checks(paths, available, base, mode="default", mysql=False):
         yield "client locality", [sys.executable, "-B", "tests/ci/client_locality.py"]
     if any(matches(path, DEEP_MODULES_ALLOWANCE_INPUTS) for path in paths):
         yield "deep-modules allowance", [sys.executable, "-B", "tests/ci/deep_modules_allowance.py"]
+    if any(matches(path, LOOP_DEBT_INPUTS) for path in paths):
+        yield "loop debt", [sys.executable, "-B", "tests/ci/loop_debt.py"]
     if any(matches(path, COMMENT_LINT_INPUTS) for path in paths):
         yield "comments", [sys.executable, "-B", "tests/ci/comments.py", "--base", base]
     elif any(comment_rule.in_scope(path) for path in paths):

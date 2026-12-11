@@ -195,6 +195,7 @@ pub const Saving = struct {
 
 const access = @import("../access.zig");
 const part_rows = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT cp.ordinal,cp.part_content_id,p.byte_length,p.digest,p.private,p.form " ++
         "FROM content_part cp LEFT JOIN content p ON p.content_id=cp.part_content_id " ++
         "WHERE cp.content_id=?1 AND cp.ordinal>=?2 ORDER BY cp.ordinal LIMIT 16",

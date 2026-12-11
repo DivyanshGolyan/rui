@@ -7,6 +7,7 @@ const rsql = @import("../rsql.zig");
 const session_link = @import("session_link.zig");
 
 pub const read = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT (SELECT obligation_since FROM session WHERE session_ref=?1) AS owed_since," ++ backgroundSql("?1") ++ " AS background",
     .Args = struct { session: []const u8 },
     .Row = struct { owed_since: ?rsql.Positive, background: bool },
@@ -88,6 +89,7 @@ comptime {
 }
 
 const facts = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.parent_ref,s.obligation_since AS saved," ++
         openTurnSql("s.session_ref") ++ " AS open_turn," ++
         queuedInputSql("s.session_ref") ++ " AS queued_input," ++
@@ -258,7 +260,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 
 test "one level's facts read names four Sessions by key and asks each table for one row" {
     const rendered = facts.sql;
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "SELECT s.session_ref,s.workspace_key,s.next_position,s.head,s.parent_ref,s.obligation_since AS saved,"));
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "SELECT " ++ rsql.session_head_columns ++ ",s.parent_ref,s.obligation_since AS saved,"));
     try std.testing.expect(std.mem.endsWith(u8, rendered, "FROM session s WHERE s.session_ref IN (?1,?2,?3,?4)"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered, "RECURSIVE"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rendered, "GROUP BY"));

@@ -8,6 +8,7 @@ const Faults = store_core.Faults;
 const rsql = @import("rsql.zig");
 
 pub const Kind = round_order.Kind;
+pub const Path = store_access.Path;
 pub const Commit = round_order.Commit;
 
 pub const Pass = enum {
@@ -75,15 +76,15 @@ fn NextOf(comptime At: type, comptime commit: Commit, comptime Result: type) typ
 }
 
 pub fn Round(comptime T: type) type {
-    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T));
+    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T));
 }
 
-fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass) type {
+fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path) type {
     return struct {
         const Self = @This();
         core: *anyopaque,
 
-        fn get(r: *Self) *Core(R, commit, Guards, begin, pass) {
+        fn get(r: *Self) *Core(R, commit, Guards, begin, pass, path) {
             return @ptrCast(@alignCast(r.core));
         }
 
@@ -221,23 +222,27 @@ fn passOf(comptime T: type) Pass {
     return if (@hasDecl(T, "pass")) T.pass else .ordinary;
 }
 
+fn pathOf(comptime T: type) store_access.Path {
+    return if (@hasDecl(T, "path")) T.path else .loop;
+}
+
 fn GuardsOf(comptime T: type) type {
     return if (T.commit == .none) error{} else T.Guards;
 }
 
 fn CoreFor(comptime T: type) type {
-    return Core(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T));
+    return Core(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T));
 }
 
-fn Core(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass) type {
+fn Core(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path) type {
     const reads_outside = (begin orelse 1) > 0;
     return struct {
         const Self = @This();
-        reader: if (reads_outside) store_access.Access(.read, error{}) else void,
+        reader: if (reads_outside) store_access.AccessOn(path, .read, error{}) else void,
         writer: switch (commit) {
             .none => void,
-            .transaction => store_access.Access(if (pass == .wide) .settlement else .write, Guards),
-            .single => store_access.Access(.single, Guards),
+            .transaction => store_access.AccessOn(path, if (pass == .wide) .settlement else .write, Guards),
+            .single => store_access.AccessOn(path, .single, Guards),
         },
         faults: Faults,
         last: ?R.At = null,

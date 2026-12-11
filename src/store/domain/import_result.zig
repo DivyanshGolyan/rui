@@ -31,7 +31,7 @@ fn code(outcome: Outcome) action_domain.ActionResolutionCode {
 }
 
 const open_call = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,s.head,action.background_position IS NOT NULL AS background " ++
+    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background " ++
         "FROM action_operation action @index(action_operation_executable) JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
@@ -45,6 +45,7 @@ const open_call = rsql.Read(.{
 });
 
 pub const ResolveImported = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .parts = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;

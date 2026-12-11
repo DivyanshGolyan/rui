@@ -2089,6 +2089,18 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN detail TEXT CHECK(detail IS NULL OR length(CAST(detail AS BLOB)) BETWEEN 7 AND 768)",
+            "UPDATE session_state SET detail='{\"v\":1}' WHERE session_ref IN (SELECT s.session_ref FROM session s WHERE s.head=X'030000')",
+            "ALTER TABLE session DROP COLUMN head",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN detail TEXT AFTER updated_at",
+            "UPDATE session_state SET detail='{\"v\":1}' WHERE session_ref IN (SELECT s.session_ref FROM session s WHERE s.head=X'030000')",
+            "ALTER TABLE session DROP COLUMN head",
+        },
+    },
+    .{
+        .sqlite = &.{
             "ALTER TABLE turn RENAME TO turn_before_open",
             "CREATE TABLE turn(\n turn_id INTEGER PRIMARY KEY NOT NULL CHECK(turn_id>0),\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n first_admission_id INTEGER NOT NULL REFERENCES admission(admission_id),\n input_cutoff INTEGER NOT NULL CHECK(input_cutoff>=first_admission_id),\n operation_id INTEGER NOT NULL,\n outcome_code TEXT CHECK(outcome_code IS NULL OR length(CAST(outcome_code AS BLOB)) BETWEEN 1 AND 96),\n outcome_content_id INTEGER REFERENCES content(content_id),\n outcome_position INTEGER CHECK(outcome_position>0),\n outcome_at INTEGER NOT NULL DEFAULT 0 CHECK(outcome_at>=0),\n continuation_operation_id INTEGER CHECK(continuation_operation_id IS NULL OR continuation_operation_id<=operation_id), outcome_report_code TEXT CHECK(outcome_report_code IS NULL OR length(CAST(outcome_report_code AS BLOB)) BETWEEN 1 AND 256), outcome_report_message TEXT CHECK(outcome_report_message IS NULL OR length(CAST(outcome_report_message AS BLOB)) BETWEEN 1 AND 520), outcome_report_code_cut INTEGER NOT NULL DEFAULT 0 CHECK(outcome_report_code_cut IN (0,1)), outcome_report_message_cut INTEGER NOT NULL DEFAULT 0 CHECK(outcome_report_message_cut IN (0,1)),\n imported INTEGER CHECK(imported IS NULL OR imported IN (0,1)),\n CHECK((outcome_code IS NULL)=(outcome_at=0))\n) STRICT",
             "ALTER TABLE turn ADD COLUMN created_at INTEGER",

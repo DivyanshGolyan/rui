@@ -54,6 +54,7 @@ check "Check caller error coverage and shrink-only pending causes" python3 -B te
 check "Check flake sources and shrink-only allowances" python3 -B tests/ci/flake_sources.py
 check "Check client locality and shrink-only exceptions" python3 -B tests/ci/client_locality.py
 check "Check the deep-modules allowance does not grow past trusted main" python3 -B tests/ci/deep_modules_allowance.py
+check "Check per-call loop debt does not grow past trusted main" python3 -B tests/ci/loop_debt.py
 check "Check comments and the shrink-only allowance" python3 -B tests/ci/comments.py
 check "Run tests/ci, less self-checks whose inputs are unchanged" python3 -B tests/ci/policy_suite.py --skips "$SKIPS"
 check "Reject undefined fixture names before native builds" python3 -m ruff check --select F821 tests
