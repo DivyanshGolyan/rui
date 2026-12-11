@@ -251,7 +251,7 @@ pub const RequestPage = struct {
 
         fn of(facts: CurrentDeclares, anchor: u64) bool {
             const previous = facts.previous_position orelse return facts.alone;
-            return if (previous >= anchor) facts.after_previous else facts.alone;
+            return if (anchored.holds(previous, anchor)) facts.after_previous else facts.alone;
         }
     };
 
@@ -1545,8 +1545,18 @@ fn declared_members_where(comptime set: []const u8, comptime position: []const u
         "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce((" ++
         "SELECT previous.tool_set_id FROM model_call previous " ++
         "WHERE previous.session_ref=current.session_ref AND previous.admission_position<" ++ position ++
-        " AND previous.admission_position>=" ++ anchor ++ " ORDER BY previous.admission_position DESC LIMIT 1),0))";
+        " AND " ++ anchored.sql("previous.admission_position", anchor) ++ " ORDER BY previous.admission_position DESC LIMIT 1),0))";
 }
+
+const anchored = struct {
+    fn holds(position: u64, anchor: u64) bool {
+        return position >= anchor;
+    }
+
+    fn sql(comptime position: []const u8, comptime anchor: []const u8) []const u8 {
+        return position ++ ">=" ++ anchor;
+    }
+};
 
 const EntryBatch = struct {
     view: *RequestPage,
