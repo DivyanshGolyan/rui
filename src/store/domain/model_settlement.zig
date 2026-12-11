@@ -655,15 +655,6 @@ const settle_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const pending_session = "(SELECT session_ref FROM model_call WHERE operation_id=?1)";
-const pending_messages = rsql.Read(.{
-    .loop_debt = true,
-    .sql = command_domain.pendingMessageCountSql(pending_session, "coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of(pending_session, .{}))) ++ ",0)"),
-    .Args = struct { operation_id: u64 },
-    .Row = struct { pending: u64 },
-    .cardinality = .one,
-});
-
 fn parameters(comptime first: usize, comptime count: usize) []const u8 {
     comptime {
         @setEvalBranchQuota(20_000);
@@ -1315,7 +1306,6 @@ pub const ImportedItem = struct {
 pub const SettleSuccess = struct {
     const named = .{
         .{ settle_facts, error.OperationReadFailed },
-        .{ pending_messages, error.SessionStopReadFailed },
         .{ content_batch, error.OutputReadFailed },
         .{ content_batch_wide, error.OutputReadFailed },
         .{ duplicate_items, error.OutputReadFailed },
@@ -1348,7 +1338,7 @@ pub const SettleSuccess = struct {
     input: Input,
     facts: settle_facts.Row = undefined,
     found: store_access.Found = .missing,
-    pending: pending_messages.Result = undefined,
+    input_waiting: bool = false,
     import_next: history_import.Step.Next = .{ .fits = false },
     oversized: Oversized = .{},
     settlement: Settlement = undefined,
@@ -1369,7 +1359,6 @@ pub const SettleSuccess = struct {
         const operation_id = t.input.binding.operation_id;
         t.facts = batch.settleFacts();
         r.readInto(settle_facts, .{ .operation_id = operation_id }, &t.facts, &t.found);
-        r.read(pending_messages, .{ .operation_id = operation_id }, &t.pending);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
         collectItems(batch, t.input.output, t.input.io, 0, false, null, &t.oversized.cut);
@@ -1396,6 +1385,7 @@ pub const SettleSuccess = struct {
 
         const batch = t.input.batch;
         const positions = try r.positions(row.session);
+        t.input_waiting = positions.claim.inputWaiting() orelse return error.CorruptStore;
         const first_item_position = try positions.take(output.item_count);
         t.settlement = .{
             .io = io,
@@ -1436,7 +1426,7 @@ pub const SettleSuccess = struct {
         const rejected_from = s.first_item_position + output.item_count;
         const newest = s.positions.head.next_position.get() + s.positions.taken - 1;
         if (newest >= rejected_from) r.write(tool_fulfillment.group_entry, .{ .session = row.session, .operation = binding.operation_id, .position = newest });
-        if (turn_policy.completesTurn(output_fact, t.pending.pending)) {
+        if (turn_policy.completesTurn(output_fact, t.input_waiting)) {
             if (!row.turn_open) return error.StaleAttemptBinding;
             const answer = s.answer_id orelse return error.CorruptOutputMetadata;
             try turn_domain.queueCloseOr(r, s.positions, binding.turn_id, .{ .completed = @intCast(answer) }, &failure_report.Report.empty, error.StaleAttemptBinding);

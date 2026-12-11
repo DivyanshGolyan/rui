@@ -197,6 +197,14 @@ pub const Claim = union(enum) {
         };
     }
 
+    pub fn inputWaiting(claim: Claim) ?bool {
+        return switch (claim) {
+            .folded => |folded| folded.state.queue != null,
+            .derived => |state| state.queue != null,
+            .unread, .unread_moved, .underived, .forgotten => null,
+        };
+    }
+
     pub fn write(claim: Claim) Write {
         return switch (claim) {
             .unread => .keep,
@@ -519,6 +527,26 @@ test "a claim knows its Session's open Actions only once it holds a state" {
         var claim = case.claim;
         for (case.changes) |change| claim = claim.after(change);
         try std.testing.expectEqual(case.open, claim.openActions());
+    }
+}
+
+test "a claim knows whether input waits only once it holds a state" {
+    const waiting: State = .{ .queue = .{ .first = 5, .last = 8 } };
+    const Case = struct { claim: Claim, changes: []const Claim.Change, waiting: ?bool };
+    const cases = [_]Case{
+        .{ .claim = .of(false, null), .changes = &.{}, .waiting = null },
+        .{ .claim = .of(true, null), .changes = &.{}, .waiting = null },
+        .{ .claim = .of(true, .idle), .changes = &.{}, .waiting = false },
+        .{ .claim = .of(true, waiting), .changes = &.{}, .waiting = true },
+        .{ .claim = .of(true, waiting), .changes = &.{.{ .stated = .{ .inputs_taken = .{ .through = 8, .next = null } } }}, .waiting = false },
+        .{ .claim = .of(true, .idle), .changes = &.{.{ .stated = .{ .input_admitted = .{ .admission = 9 } } }}, .waiting = true },
+        .{ .claim = .of(true, waiting), .changes = &.{.{ .stated = .{ .inputs_taken = .{ .through = 6, .next = null } } }}, .waiting = null },
+        .{ .claim = .of(true, null), .changes = &.{.{ .derived = waiting }}, .waiting = true },
+    };
+    for (cases) |case| {
+        var claim = case.claim;
+        for (case.changes) |change| claim = claim.after(change);
+        try std.testing.expectEqual(case.waiting, claim.inputWaiting());
     }
 }
 
