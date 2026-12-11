@@ -1,0 +1,80 @@
+[
+  {
+    "name": "draft-image-skill-menu",
+    "size": "140x40",
+    "files": {
+      "png": "draft-image-skill-menu@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0ead2fcedcfea28b89aa80035977f3c87f73773b",
+    "note": "A pasted image and the filtered workspace skill menu share the new-chat composer",
+    "cells_sha256": "5048756a893b716ad3ab41df9cea26cbd53105fe9f24a76705054f836cc45382"
+  },
+  {
+    "name": "draft-image-skill-menu",
+    "size": "46x30",
+    "files": {
+      "png": "draft-image-skill-menu@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0ead2fcedcfea28b89aa80035977f3c87f73773b",
+    "note": "A pasted image and the filtered workspace skill menu share the new-chat composer",
+    "cells_sha256": "cec06542678195d5d5e0d9e3c29815e6d22cddb776551745900c177e9c2a9e15"
+  },
+  {
+    "name": "draft-image-skill-completed",
+    "size": "140x40",
+    "files": {
+      "png": "draft-image-skill-completed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0ead2fcedcfea28b89aa80035977f3c87f73773b",
+    "note": "Completing a skill leaves the image tile and fills the draft without sending it",
+    "cells_sha256": "0c5d0c556cea0280fa1f1cc1cf5003d91bc6d2918bca6849c077533f361f37cb"
+  },
+  {
+    "name": "draft-image-skill-completed",
+    "size": "46x30",
+    "files": {
+      "png": "draft-image-skill-completed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0ead2fcedcfea28b89aa80035977f3c87f73773b",
+    "note": "Completing a skill leaves the image tile and fills the draft without sending it",
+    "cells_sha256": "8daf71d9b133629a246bf99239fc951681715a0f5d23ca6d86ee4713888036ec"
+  },
+  {
+    "name": "chat-draft-image-after-command",
+    "size": "140x40",
+    "files": {
+      "png": "chat-draft-image-after-command@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0ead2fcedcfea28b89aa80035977f3c87f73773b",
+    "note": "Running a built-in command leaves the pasted image tile in the chat composer",
+    "cells_sha256": "98e3b307e60edde884b6537672c34d9ccfeae196c548c156753bf39447755a3c"
+  },
+  {
+    "name": "chat-draft-image-after-command",
+    "size": "46x30",
+    "files": {
+      "png": "chat-draft-image-after-command@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0ead2fcedcfea28b89aa80035977f3c87f73773b",
+    "note": "Running a built-in command leaves the pasted image tile in the chat composer",
+    "cells_sha256": "4d999dc9898e6e12c42ee8e5299cb09b1ea839fcc4d736e365872e188a3069a6"
+  }
+]
