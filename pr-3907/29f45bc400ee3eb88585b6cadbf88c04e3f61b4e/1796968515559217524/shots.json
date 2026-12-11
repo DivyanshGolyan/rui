@@ -1,0 +1,119 @@
+[
+  {
+    "name": "inputtint-night-model-focus",
+    "size": "140x40",
+    "files": {
+      "png": "inputtint-night-model-focus@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "29f45bc400ee3eb88585b6cadbf88c04e3f61b4e",
+    "note": "Tab focuses the model; hold the presentation so unchanged footer text cannot capture the pre-Tab frame",
+    "cells_sha256": "2cf3830760b8e53642bad408dd2afb47b4414ccba801057206baa168f60c6b12"
+  },
+  {
+    "name": "inputtint-night-model-focus",
+    "size": "46x30",
+    "files": {
+      "png": "inputtint-night-model-focus@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "29f45bc400ee3eb88585b6cadbf88c04e3f61b4e",
+    "note": "Tab focuses the model; hold the presentation so unchanged footer text cannot capture the pre-Tab frame",
+    "cells_sha256": "053901f720c002cf0effa9bb824d12144889a8cf23e882f4a36337628551cd8c"
+  },
+  {
+    "name": "chat-effort",
+    "size": "140x40",
+    "files": {
+      "png": "chat-effort@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "29f45bc400ee3eb88585b6cadbf88c04e3f61b4e",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "a33d80e4bc8685ffc5a7d778cbfb38d3c28fac9ca35277ade9685e2fb48d3159"
+  },
+  {
+    "name": "chat-effort",
+    "size": "46x30",
+    "files": {
+      "png": "chat-effort@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "29f45bc400ee3eb88585b6cadbf88c04e3f61b4e",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "adff43b6288df1a37c23b94b63d6ec95c9694de68648a22d174ff8ea5c9f2d8d"
+  },
+  {
+    "name": "chat-info",
+    "size": "140x40",
+    "files": {
+      "png": "chat-info@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "29f45bc400ee3eb88585b6cadbf88c04e3f61b4e",
+    "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+    "cells_sha256": "e7a1cab02b1186a9f00a038a704e92bfcdb4b1a27032f9fa3427bcb2e7f07698"
+  },
+  {
+    "name": "chat-info",
+    "size": "46x30",
+    "files": {
+      "png": "chat-info@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "29f45bc400ee3eb88585b6cadbf88c04e3f61b4e",
+    "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+    "cells_sha256": "07dfef16a5a73a74cd55110f30aa39383752760cc80e68c9eac90b891b95aea6"
+  },
+  {
+    "name": "model-picker",
+    "size": "140x40",
+    "files": {
+      "png": "model-picker@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "29f45bc400ee3eb88585b6cadbf88c04e3f61b4e",
+    "note": "App settings inline Model value editor with compact matches",
+    "cells_sha256": "716bc00613824809508d7979ebe2e7eb92a8198059711d31e888b81831f12d4c"
+  },
+  {
+    "name": "model-picker",
+    "size": "46x30",
+    "files": {
+      "png": "model-picker@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "29f45bc400ee3eb88585b6cadbf88c04e3f61b4e",
+    "note": "App settings inline Model value editor with compact matches",
+    "cells_sha256": "3ec09860cb4f869e855175c00f1aa1ed48289f45ed76f6918f4774965a08e9ab"
+  },
+  {
+    "name": "focus-tab-input",
+    "size": "140x40",
+    "files": {
+      "png": "focus-tab-input@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "29f45bc400ee3eb88585b6cadbf88c04e3f61b4e",
+    "note": "Next Tab visits the chat input, restoring its prompt and caret.",
+    "cells_sha256": "60a802d43f2cc9a99df5ef97f35702d6fde77f4a566e0e29e1d0911372460dbc"
+  }
+]
