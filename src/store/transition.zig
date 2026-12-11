@@ -152,6 +152,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             return r.get().writer.positions(head);
         }
 
+        pub fn created(r: *Self, head: rsql.SessionHead) void {
+            transacts("creates a Session");
+            r.get().writer.created(head);
+        }
+
         pub fn identity(r: *Self, comptime column: store_core.Identity) !u64 {
             transacts("takes identities");
             return r.get().writer.identity(column);

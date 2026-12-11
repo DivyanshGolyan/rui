@@ -356,16 +356,16 @@ test "retry admission and exhausted recovery use their selection indexes" {
     const queries = [_]struct { sql: [:0]const u8, index: []const u8, no_temporary_sort: bool }{
         .{
             .sql = "EXPLAIN QUERY PLAN SELECT turn_id,operation_id,attempt_ordinal,retry_due_at_ms " ++
-                "FROM model_call INDEXED BY model_call_retry_due WHERE resolution_code IS NULL " ++
+                "FROM model_call INDEXED BY model_call_retry WHERE resolved_at=0 " ++
                 "AND attempt_ordinal<4 AND retry_due_at_ms<=99 ORDER BY operation_id LIMIT 64",
-            .index = "model_call_retry_due",
+            .index = "model_call_retry",
             .no_temporary_sort = false,
         },
         .{
             .sql = "EXPLAIN QUERY PLAN SELECT turn_id,operation_id FROM model_call " ++
-                "INDEXED BY model_call_retry_exhausted WHERE " ++ comptime rules.render(store_schema.retryExhausted("")) ++ " " ++
+                "INDEXED BY model_call_retry WHERE " ++ comptime rules.render(store_schema.retryExhausted("")) ++ " " ++
                 "ORDER BY operation_id LIMIT 64",
-            .index = "model_call_retry_exhausted",
+            .index = "model_call_retry",
             .no_temporary_sort = true,
         },
     };

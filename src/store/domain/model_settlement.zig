@@ -543,7 +543,7 @@ const exhausted_attempts = rsql.Read(.{
     .sql = "SELECT o.turn_id,o.operation_id," ++ rsql.session_head_columns ++ "," ++
         "EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) AS turn_open " ++
-        "FROM model_call o @index(model_call_retry_exhausted) JOIN session s ON s.session_ref=o.session_ref " ++
+        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " ORDER BY o.operation_id",
     .Args = struct {},
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, session: rsql.SessionHead, turn_open: bool },

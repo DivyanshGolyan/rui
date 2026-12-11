@@ -151,13 +151,12 @@ pub const Claim = union(enum) {
     folded: Folded,
     forgotten,
     derived: State,
-    checking: State,
 
     pub const Folded = struct { stored: State, state: State };
 
-    pub const Change = union(enum) { stated: Event, check, derived: State };
+    pub const Change = union(enum) { stated: Event, derived: State };
 
-    pub const Write = union(enum) { keep, set: State, derive };
+    pub const Write = union(enum) { keep, set: State, unknown };
 
     pub fn of(read: bool, stored: ?State) Claim {
         if (!read) return .unread;
@@ -168,43 +167,30 @@ pub const Claim = union(enum) {
     pub fn after(claim: Claim, change: Change) Claim {
         return switch (change) {
             .derived => |state| switch (claim) {
-                .checking => |stored| .{ .folded = .{ .stored = stored, .state = state } },
+                .folded => |folded| .{ .folded = .{ .stored = folded.stored, .state = state } },
                 else => .{ .derived = state },
-            },
-            .check => switch (claim) {
-                .folded => |folded| .{ .checking = folded.stored },
-                else => claim,
             },
             .stated => |event| switch (claim) {
                 .unread => .unread_moved,
                 .folded => |folded| if (knows(folded.state, event)) .{ .folded = .{ .stored = folded.stored, .state = transition(folded.state, event) } } else .forgotten,
                 .derived => |state| if (knows(state, event)) .{ .derived = transition(state, event) } else .forgotten,
-                .unread_moved, .underived, .forgotten, .checking => claim,
+                .unread_moved, .underived, .forgotten => claim,
             },
         };
-    }
-
-    pub fn unfolded(claims: []const Claim, places: []usize) usize {
-        var count: usize = 0;
-        for (claims, 0..) |claim, at| if (claim.write() == .derive) {
-            places[count] = at;
-            count += 1;
-        };
-        return count;
     }
 
     pub fn openActions(claim: Claim) ?bool {
         return switch (claim) {
             .folded => |folded| folded.state.open_actions != 0,
             .derived => |state| state.open_actions != 0,
-            .unread, .unread_moved, .underived, .forgotten, .checking => null,
+            .unread, .unread_moved, .underived, .forgotten => null,
         };
     }
 
     pub fn write(claim: Claim) Write {
         return switch (claim) {
             .unread => .keep,
-            .unread_moved, .underived, .forgotten, .checking => .derive,
+            .unread_moved, .underived, .forgotten => .unknown,
             .folded => |folded| if (std.meta.eql(folded.state, folded.stored)) .keep else .{ .set = folded.state },
             .derived => |state| .{ .set = state },
         };
@@ -476,42 +462,28 @@ test "a stop that selects the open Turn marks it selected" {
 
 const disagreeing: Claim.Change = .{ .stated = .{ .inputs_taken = .{ .through = 1, .next = 2 } } };
 
-test "a claim folds what its writes state into the state it read, and derives a state it cannot fold" {
+test "a claim folds what its writes state into the state it read, takes a derived state, and knows no state it cannot fold" {
     const opened = openState();
     const stated: Claim.Change = .{ .stated = .turn_closed };
     const derived: Claim.Change = .{ .derived = opened };
     const Case = struct { claim: Claim, changes: []const Claim.Change, write: Claim.Write };
     const cases = [_]Case{
         .{ .claim = .of(false, null), .changes = &.{}, .write = .keep },
-        .{ .claim = .of(false, null), .changes = &.{stated}, .write = .derive },
-        .{ .claim = .of(true, null), .changes = &.{}, .write = .derive },
-        .{ .claim = .of(true, null), .changes = &.{ stated, disagreeing }, .write = .derive },
+        .{ .claim = .of(false, null), .changes = &.{stated}, .write = .unknown },
+        .{ .claim = .of(true, null), .changes = &.{}, .write = .unknown },
+        .{ .claim = .of(true, null), .changes = &.{ stated, disagreeing }, .write = .unknown },
         .{ .claim = .of(true, opened), .changes = &.{}, .write = .keep },
         .{ .claim = .of(true, opened), .changes = &.{stated}, .write = .{ .set = .idle } },
         .{ .claim = .of(true, opened), .changes = &.{ stated, .{ .stated = .{ .turn_selected = .{ .turn = 7 } } } }, .write = .{ .set = .idle } },
         .{ .claim = .of(true, .idle), .changes = &.{.{ .stated = .turn_closed }}, .write = .keep },
-        .{ .claim = .of(true, opened), .changes = &.{disagreeing}, .write = .derive },
-        .{ .claim = .of(false, null), .changes = &.{ disagreeing, stated }, .write = .derive },
+        .{ .claim = .of(true, opened), .changes = &.{disagreeing}, .write = .unknown },
+        .{ .claim = .of(false, null), .changes = &.{ disagreeing, stated }, .write = .unknown },
         .{ .claim = .of(true, opened), .changes = &.{ disagreeing, derived }, .write = .{ .set = opened } },
         .{ .claim = .of(true, null), .changes = &.{ derived, stated }, .write = .{ .set = .idle } },
-        .{ .claim = .of(true, opened), .changes = &.{.check}, .write = .derive },
-        .{ .claim = .of(true, opened), .changes = &.{ .check, stated, derived }, .write = .keep },
-        .{ .claim = .of(true, opened), .changes = &.{ .check, .{ .derived = .idle } }, .write = .{ .set = .idle } },
-        .{ .claim = .of(true, null), .changes = &.{.check}, .write = .derive },
+        .{ .claim = .of(true, opened), .changes = &.{derived}, .write = .keep },
+        .{ .claim = .of(true, opened), .changes = &.{.{ .derived = .idle }}, .write = .{ .set = .idle } },
+        .{ .claim = .of(true, null), .changes = &.{derived}, .write = .{ .set = opened } },
     };
-    var claims: [cases.len]Claim = undefined;
-    for (cases, &claims) |case, *claim| {
-        claim.* = case.claim;
-        for (case.changes) |change| claim.* = claim.after(change);
-    }
-    var places: [cases.len]usize = undefined;
-    const unfolded = Claim.unfolded(&claims, &places);
-    var expected: usize = 0;
-    for (cases, 0..) |case, at| if (case.write == .derive) {
-        try std.testing.expectEqual(at, places[expected]);
-        expected += 1;
-    };
-    try std.testing.expectEqual(expected, unfolded);
     for (cases) |case| {
         var claim = case.claim;
         for (case.changes) |change| claim = claim.after(change);
@@ -527,11 +499,10 @@ test "a claim knows its Session's open Actions only once it holds a state" {
         .{ .claim = .of(false, null), .changes = &.{}, .open = null },
         .{ .claim = .of(true, null), .changes = &.{}, .open = null },
         .{ .claim = .of(true, busy), .changes = &.{disagreeing}, .open = null },
-        .{ .claim = .of(true, busy), .changes = &.{.check}, .open = null },
         .{ .claim = .of(true, busy), .changes = &.{}, .open = true },
         .{ .claim = .of(true, busy), .changes = &.{answered}, .open = false },
         .{ .claim = .of(true, null), .changes = &.{.{ .derived = busy }}, .open = true },
-        .{ .claim = .of(true, busy), .changes = &.{ .check, .{ .derived = .idle } }, .open = false },
+        .{ .claim = .of(true, busy), .changes = &.{.{ .derived = .idle }}, .open = false },
     };
     for (cases) |case| {
         var claim = case.claim;
@@ -575,7 +546,7 @@ test "a claim forgets the state only when a take disagrees with the input it kno
     try std.testing.expectEqual(Claim.Write{ .set = .{ .queue = .{ .first = 8, .last = 8 } } }, Claim.of(true, waiting).after(partial).write());
     try std.testing.expectEqual(Claim.Write{ .set = .{ .queue = .{ .first = 8, .last = 8 } } }, Claim.of(true, null).after(.{ .derived = waiting }).after(partial).write());
     try std.testing.expectEqual(Claim.Write{ .set = .idle }, Claim.of(true, waiting).after(whole).write());
-    try std.testing.expectEqual(Claim.Write.derive, Claim.of(true, waiting).after(unnamed).write());
+    try std.testing.expectEqual(Claim.Write.unknown, Claim.of(true, waiting).after(unnamed).write());
 }
 
 test "a Session's open Turn, model call and Action count come from its state" {

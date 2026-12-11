@@ -533,7 +533,7 @@ fn resolutionActionSql(comptime call: []const u8, comptime action: []const u8) [
 }
 
 fn timeSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "coalesce(" ++ action ++ ".background_at," ++ action ++ ".resolved_at," ++ operation ++ ".resolved_at)";
+    return "coalesce(" ++ action ++ ".background_at," ++ action ++ ".resolved_at,nullif(" ++ operation ++ ".resolved_at,0))";
 }
 
 fn codeSql(comptime call: []const u8, comptime action: []const u8) []const u8 {

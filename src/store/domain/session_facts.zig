@@ -52,7 +52,6 @@ pub fn uncoveredInputSql(comptime sessions: []const u8) []const u8 {
 }
 
 pub const session_facts = rsql.Read(.{
-    .loop_debt = true,
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
@@ -212,26 +211,31 @@ pub fn headOf(row: *const SessionRow) session_state.State {
     } };
 }
 
-pub const Derived = struct {
-    ids: []const change_ring.Id,
-    heads: [batch]?session_state.State = @splat(null),
+pub fn Derived(comptime capacity: usize) type {
+    comptime std.debug.assert(capacity <= batch);
+    return struct {
+        ids: []const change_ring.Id,
+        heads: [capacity]?session_state.State = @splat(null),
 
-    pub fn found(derived: *const Derived, heads: []session_state.State) error{CorruptStore}!void {
-        for (heads, derived.heads[0..heads.len]) |*head, read| head.* = read orelse return error.CorruptStore;
-    }
+        const Self = @This();
 
-    pub fn queue(derived: *Derived, reader: anytype, sessions: []const change_ring.Id) void {
-        derived.* = .{ .ids = sessions };
-        reader.readEach(session_facts, named(sessions), batch, derived);
-    }
+        pub fn found(derived: *const Self, heads: []session_state.State) error{CorruptStore}!void {
+            for (heads, derived.heads[0..heads.len]) |*head, read| head.* = read orelse return error.CorruptStore;
+        }
 
-    pub fn visit(derived: *Derived, row: *const SessionRow) bool {
-        for (derived.ids, 0..) |*id, at| if (std.mem.eql(u8, id, row.session_ref.slice())) {
-            derived.heads[at] = headOf(row);
-        };
-        return true;
-    }
-};
+        pub fn queue(derived: *Self, reader: anytype, sessions: []const change_ring.Id) void {
+            derived.* = .{ .ids = sessions };
+            reader.readEach(session_facts, named(sessions), capacity, derived);
+        }
+
+        pub fn visit(derived: *Self, row: *const SessionRow) bool {
+            for (derived.ids, 0..) |*id, at| if (std.mem.eql(u8, id, row.session_ref.slice())) {
+                derived.heads[at] = headOf(row);
+            };
+            return true;
+        }
+    };
+}
 
 const oracle_facts = rsql.Read(.{
     .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ session_facts.sql["WITH ".len..],

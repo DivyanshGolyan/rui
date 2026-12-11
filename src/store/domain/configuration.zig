@@ -662,6 +662,7 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .app_tool_set_id = next.app_tool_set_id,
     });
     a.write(insert_state, .{ .session = head, .detail = session_state.detail.idle_text });
+    a.created(head);
 }
 
 const insert_state = rsql.Write(.{
