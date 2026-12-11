@@ -229,6 +229,17 @@ pub const StartAgent = struct {
     attached: bool,
     explicit_model: bool = false,
     configuration: wire_request.Configuration,
+
+    pub fn inheritCallingRoute(self: *StartAgent, model: []const u8, name: connection.Name) !void {
+        if (self.configuration.model.state == .omitted) {
+            try self.configuration.model.value.set(model);
+            self.configuration.model.state = .value;
+        }
+        if (!self.explicit_model and self.configuration.provider.state == .omitted) {
+            try self.configuration.provider.value.set(name.slice());
+            self.configuration.provider.state = .value;
+        }
+    }
 };
 
 pub const StartAgentCheck = union(enum) {

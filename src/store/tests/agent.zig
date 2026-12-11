@@ -380,8 +380,23 @@ test "start_agent binds the first request to the selected connection or refuses 
             custom.name = connection.Name.parse("team").?;
             try served.put(custom);
             for ([_]bool{ true, false }) |attached| {
-                const Scenario = struct { requested: ?[]const u8 = null, preset: bool = false, withdraw: bool = false, refusal: ?[]const u8 = null };
+                const Scenario = struct {
+                    requested: ?[]const u8 = null,
+                    preset: bool = false,
+                    omit_model: bool = false,
+                    change_model: bool = false,
+                    change_connection: bool = false,
+                    withdraw: bool = false,
+                    refusal: ?[]const u8 = null,
+                };
                 const scenarios = [_]Scenario{
+                    .{ .omit_model = true },
+                    .{ .omit_model = true, .change_model = true },
+                    .{ .omit_model = true, .change_connection = true },
+                    .{ .omit_model = true, .change_model = true, .change_connection = true },
+                    .{ .omit_model = true, .requested = "team", .change_model = true },
+                    .{ .omit_model = true, .requested = "team", .preset = true, .change_model = true, .change_connection = true },
+                    .{ .preset = true, .change_model = true, .change_connection = true },
                     .{},
                     .{ .requested = "team" },
                     .{ .requested = "team", .preset = true },
@@ -402,28 +417,47 @@ test "start_agent binds the first request to the selected connection or refuses 
                     const parent = (try storage.configure(&create, .{})).accepted.session;
                     try submitTestMessage(&storage, &tmp, "routing-task", "routing-task", parent.slice(), "start an agent");
                     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                    try settleCallsForTesting(&storage, &tmp, model, "routing-call", &.{.{
-                        .item_id = "item",
-                        .name = "start_agent",
-                        .encoded_call_id = "call",
-                        .decoded_call_id = "call",
-                        .encoded_arguments = "{}",
-                        .decoded_arguments = "{}",
-                    }});
-                    const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     const core_tools = @import("../../core_tools.zig");
                     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
                     defer memory.deinit();
                     const arena = memory.allocator();
-                    const spec = .{ .model = "gpt-6.1-terra", .connection = scenario.requested, .tools = [_][]const u8{}, .permissionMode = "ask", .effort = "low", .compactAt = 100000 };
+                    const spec_model: ?[]const u8 = if (scenario.omit_model) null else "gpt-6.1-terra";
+                    const effort: ?[]const u8 = if (scenario.omit_model) null else "low";
+                    const spec = .{ .model = spec_model, .connection = scenario.requested, .tools = [_][]const u8{}, .permissionMode = "ask", .effort = effort, .compactAt = 100000 };
                     const spec_json = try std.json.Stringify.valueAlloc(arena, spec, .{ .emit_null_optional_fields = false });
                     const presets = [_]core_tools.Preset{.{ .name = "routing", .spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena, spec_json, .{})).object }};
                     const arguments = if (scenario.preset)
                         try std.json.Stringify.valueAlloc(arena, .{ .task = "reply", .attached = attached, .preset = "routing" }, .{})
                     else
                         try std.json.Stringify.valueAlloc(arena, .{ .task = "reply", .attached = attached, .spec = spec }, .{ .emit_null_optional_fields = false });
+                    const encoded = try std.json.Stringify.valueAlloc(arena, arguments, .{});
+                    try settleCallsForTesting(&storage, &tmp, model, "routing-call", &.{.{
+                        .item_id = "item",
+                        .name = "start_agent",
+                        .encoded_call_id = "call",
+                        .decoded_call_id = "call",
+                        .encoded_arguments = encoded[1 .. encoded.len - 1],
+                        .decoded_arguments = arguments,
+                    }});
+                    if (scenario.change_model or scenario.change_connection) {
+                        var patch: wire_request.ConfigureCommand = .{ .session = parent };
+                        try patch.key.set("routing-parent-update");
+                        if (scenario.change_model) {
+                            patch.configuration.model.state = .value;
+                            try patch.configuration.model.value.set("model-b");
+                        }
+                        if (scenario.change_connection) {
+                            patch.configuration.provider.state = .value;
+                            try patch.configuration.provider.value.set("team");
+                        }
+                        try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+                    }
+                    const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+                    const input_bytes = try arena.alloc(u8, @intCast(action.arguments.length));
+                    try storage.readCoreArguments(&action, input_bytes);
                     const start = try arena.create(core_tools.StartAgent);
-                    try std.testing.expect(try core_tools.checkStartAgentWithPresets(arena, arguments, &presets, start) == .accepted);
+                    try std.testing.expect(try core_tools.checkStartAgentWithPresets(arena, input_bytes, &presets, start) == .accepted);
+                    try start.inheritCallingRoute(action.calling_model.slice(), action.calling_connection);
                     if (scenario.withdraw) storage.servedSet().len = 0;
                     const result = try storage.startAgent(action.binding, parent.slice(), start.task, start.attached, &start.configuration, null, .{});
                     const expected = scenario.requested orelse "codex";
@@ -443,7 +477,10 @@ test "start_agent binds the first request to the selected connection or refuses 
                     var settings: HistoricalSettings = undefined;
                     try view.settings(&settings);
                     try std.testing.expectEqualStrings(expected, settings.provider.slice());
-                    try std.testing.expectEqualStrings(spec.model, settings.model.slice());
+                    const expected_model = spec_model orelse "model-a";
+                    try std.testing.expectEqualStrings(expected_model, settings.model.slice());
+                    if (!start.explicit_model)
+                        try std.testing.expectEqual(null, try storage.modelConnectionChoice(parent.slice(), expected_model));
                     try std.testing.expectEqual(attached, settings.parent != null);
                 }
             }

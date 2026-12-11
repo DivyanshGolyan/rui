@@ -2574,10 +2574,7 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
             return .admitted;
         },
     }
-    if (start.configuration.model.state == .omitted) {
-        start.configuration.model.state = .value;
-        start.configuration.model.value.set(input.calling_model.slice()) catch return .retry_later;
-    }
+    start.inheritCallingRoute(input.calling_model.slice(), input.calling_connection) catch return .retry_later;
     var choice: ?store_module.Store.ModelConnectionChoice = null;
     if (start.explicit_model) {
         const model = start.configuration.model.value.slice();
