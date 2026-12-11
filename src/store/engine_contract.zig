@@ -2308,12 +2308,9 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try std.testing.expect(replies.keep(storage.decidePermission(&allow, .{})) == .accepted);
     try meter.stop(.decidePermission);
     meter.start();
-    const action = (try replies.keep(storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}))).?.permit.binding;
-    try meter.stop(.admitNextActionAttempt);
     var input: ActionExecutionInput = undefined;
-    meter.start();
-    try storage.readActionExecutionInput(.bash, action, &input);
-    try meter.stop(.readBashExecutionInput);
+    const action = (try replies.keep(storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}, &input))).?.permit.binding;
+    try meter.stop(.admitNextBash);
     _ = replies.keep(&input);
     meter.start();
     try std.testing.expect((try replies.keep(storage.publishActionValue(input.sender_handle.slice(), "budget-value", "value"))) == .accepted);

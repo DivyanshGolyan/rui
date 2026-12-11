@@ -7,6 +7,7 @@ const tool_presentation = @import("../../tool_presentation.zig");
 const turn_ending = @import("../../turn_ending.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
 const workspace_path = @import("../../workspace_path.zig");
+const activity_read = @import("../../activity_read.zig");
 const outcome_code = @import("../../outcome_code.zig");
 const content_string = @import("../../content_string.zig");
 const tool_name = @import("../../tool_name.zig");
@@ -339,10 +340,12 @@ const BashReadyRow = struct {
     workspace: *Bounded(workspace_path.max_bytes),
     arguments_length: ?u64,
     arguments_digest: ?[32]u8,
+    arguments_private: ?bool,
+    field_metadata: activity_read.FieldCertificate.Bytes,
 };
 
 const bash_launch_columns = ",(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=action.session_ref AND permission.revision=action.permission_revision) AS workspace," ++
-    "arguments.byte_length AS arguments_length,arguments.digest AS arguments_digest";
+    "arguments.byte_length AS arguments_length,arguments.digest AS arguments_digest,arguments.private AS arguments_private,tool_call.field_metadata";
 
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return ReadyActionRead(from, scope, Args, "", ReadyActionRow);
@@ -368,7 +371,7 @@ fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, compti
 const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
 const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 });
 pub const next_ready_action_sql = next_ready_action.sql;
-const next_ready_bash = ReadyActionRead(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool }, bash_launch_columns, BashReadyRow);
+const next_ready_bash = ReadyActionRead(" @index(action_operation_ready)", runnerIs(.bash) ++ " AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool }, bash_launch_columns, BashReadyRow);
 const ready_bash_at = ReadyActionRead("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 }, bash_launch_columns, BashReadyRow);
 
 fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Result) void {
@@ -757,6 +760,8 @@ pub const AdmitNextBash = struct {
         t.missed = t.input.picks != null and !present;
         if (!present or t.row.runner != .bash or t.row.arguments_gone) return .{ .done = null };
         const found = &t.row;
+        const certified = activity_read.FieldCertificate.read(&found.field_metadata, @backingInt(tool_proposal.Field.arguments));
+        if (found.arguments_private.? or found.arguments_length.? != certified.length or !std.mem.eql(u8, &found.arguments_digest.?, &certified.digest)) return error.CorruptStore;
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(t.input.io, &random);
         t.sender_handle = std.fmt.bytesToHex(random, .lower);
@@ -812,10 +817,6 @@ fn localInput(comptime runner: tool_defs.Runner) type {
         },
         .cardinality = .optional,
     });
-}
-
-pub fn readBashExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-    return readLocalExecutionInput(a, .bash, binding, out);
 }
 
 pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {

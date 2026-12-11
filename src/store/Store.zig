@@ -1694,10 +1694,9 @@ pub const Store = struct {
     }
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         return switch (runner) {
-            .bash => self.queue().run(readBashExecutionInputHeld, .{ self, binding, out }),
             .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, .{ self, runner, binding, out }),
             .mcp => self.queue().run(readMcpExecutionInputHeld, .{ self, binding, out }),
-            .core, .provider, .app, .imported => @compileError("only Action runners have execution input"),
+            .bash, .core, .provider, .app, .imported => @compileError("Bash reads its execution input with its admission (admitNextBash); only other Action runners read it here"),
         };
     }
 
@@ -1718,14 +1717,6 @@ pub const Store = struct {
             inline .read_image, .github_pr_watch, .timer => |local_runner| action_domain.readLocalExecutionInput(&access, local_runner, binding, out),
             else => unreachable,
         });
-    }
-
-    fn readBashExecutionInputHeld(self: *Store, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-        const entry = try enter(self, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.action_attempt, action_domain.readBashExecutionInput(&access, binding, out));
     }
 
     pub fn revokeActionSender(self: *Store, binding: ActionAttemptBinding) !void {

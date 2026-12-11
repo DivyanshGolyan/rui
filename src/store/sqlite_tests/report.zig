@@ -184,13 +184,13 @@ test "canonical report and Action read failures damage their Session, and a disp
                 } else |err| err,
                 .arguments => if (storage.actionArguments(allocated_session_2.slice(), try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{}))) |_| {} else |err| err,
                 .execution => blk: {
-                    const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) orelse {
+                    var input: ActionExecutionInput = undefined;
+                    _ = (storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}, &input) catch |err| break :blk err) orelse {
                         try std.testing.expect(std.mem.indexOf(u8, damage, "SET name_content_id") != null);
                         try std.testing.expect(!storage.isFenced());
                         continue;
                     };
-                    var input: ActionExecutionInput = undefined;
-                    break :blk storage.readActionExecutionInput(.bash, action.permit.binding, &input);
+                    break :blk {};
                 },
             };
             switch (route) {

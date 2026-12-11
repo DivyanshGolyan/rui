@@ -5210,7 +5210,8 @@ test "Bash releases both spills after lost custody or fenced settlement" {
             .encoded_arguments = encoded[1 .. encoded.len - 1],
             .decoded_arguments = arguments,
         }});
-        var admission = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 10_000, .{})).?;
+        var input: store_module.ActionExecutionInput = undefined;
+        var admission = (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 10_000, .{}, &input)).?;
         var records: [1]execution.CustodyRecord = @splat(.{});
         var lease: platform.StoreLease = undefined;
         lease.paths = .{};
@@ -5231,8 +5232,6 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         run.slots = testSlots(&slot_entries, &.{.{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &admission.permit) } }});
         const slot = run.slots.at(0);
         const binding = slot.bash_preparing.attempt.binding;
-        var input: store_module.ActionExecutionInput = undefined;
-        try storage.readActionExecutionInput(.bash, binding, &input);
         const arguments_location = try storage.openContent(input.arguments);
         const scratch = bashScratch(&run);
         const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();
