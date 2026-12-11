@@ -31,6 +31,12 @@ pub const Touched = struct {
         return self.entries[0..self.count];
     }
 
+    pub fn same(self: *const Touched, other: *const Touched) bool {
+        if (self.everything != other.everything or self.count != other.count) return false;
+        for (self.listed(), other.listed()) |a, b| if (!std.meta.eql(a, b)) return false;
+        return true;
+    }
+
     pub fn contains(self: *const Touched, id: []const u8) bool {
         for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return true;
         return false;
