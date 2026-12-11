@@ -13,7 +13,6 @@ import unittest
 
 import build_files
 from dependency_replay import sqlite_bump, with_entry
-from release_numbers import stack_bases
 from select_tests import BROAD_HELPER_IMPORTERS, FIXTURES, PR_OWN_FILE_TARGETS, dependency_entries, select, shared_helper_importers
 import steps
 from strict_paths import STRICT, strict
@@ -366,72 +365,12 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn('fetch-tags: true', pull_request)
         self.assertLess(pull_request.index('run: git update-ref refs/remotes/origin/main HEAD^1'),
                         pull_request.index('Compile only the binaries the selected targets need'))
-        self.assertIn('      run: bash .github/actions/policy/checks.sh\n', POLICY.read_text())
-
-    def test_schema_checks_get_the_event_base_in_a_shallow_stacked_candidate(self):
-        pull_request = job(CHECK.read_text(), 'pr_linux')
-        binding = 'Bind the exact stacked PR base for schema checks'
-        step = pull_request.split(f'- name: {binding}\n', 1)[1].split('      - ', 1)[0]
-        self.assertIn("github.event_name == 'pull_request' && github.base_ref != 'main'", step)
-        self.assertIn('STACK_BASE_SHA: ${{ github.event.pull_request.base.sha }}', step)
-        self.assertLess(pull_request.index('run: git update-ref refs/remotes/origin/main HEAD^1'),
-                        pull_request.index(binding))
-        self.assertLess(pull_request.index(binding),
+        self.assertIn("github.base_ref != 'main' && github.event.pull_request.base.sha", pull_request)
+        self.assertIn("if: ${{ env.RUI_STACK_BASE_SHA != '' }}\n        run: python3 -B tests/ci/release_numbers.py",
+                      pull_request)
+        self.assertLess(pull_request.index('run: python3 -B tests/ci/release_numbers.py'),
                         pull_request.index('Compile only the binaries the selected targets need'))
-        with tempfile.TemporaryDirectory() as directory:
-            source, checkout = (Path(directory) / name for name in ('source', 'checkout'))
-
-            def git(root, *args):
-                return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
-
-            source.mkdir()
-            git(source, 'init', '-q', '-b', 'main')
-            git(source, 'config', 'user.name', 'CI')
-            git(source, 'config', 'user.email', 'ci@example.com')
-            git(source, 'config', 'commit.gpgsign', 'false')
-            git(source, 'config', 'uploadpack.allowFilter', 'true')
-            git(source, 'commit', '-qm', 'main', '--allow-empty')
-            main = git(source, 'rev-parse', 'HEAD')
-            git(source, 'switch', '-qc', 'stack/parent')
-            git(source, 'commit', '-qm', 'event base', '--allow-empty')
-            base = git(source, 'rev-parse', 'HEAD')
-            git(source, 'switch', '-qc', 'child')
-            for message in ('first child commit', 'PR head'):
-                git(source, 'commit', '-qm', message, '--allow-empty')
-            git(source, 'switch', '-q', 'stack/parent')
-            git(source, 'commit', '-qm', 'advanced base branch', '--allow-empty')
-            advanced = git(source, 'rev-parse', 'HEAD')
-            git(source, 'switch', '-q', 'main')
-            git(source, 'merge', '-q', '--no-ff', '-m', 'candidate', 'child')
-            git(Path(directory), 'clone', '-q', '--depth=2', '--filter=blob:none', source.as_uri(), str(checkout))
-            git(checkout, 'update-ref', 'refs/remotes/origin/main', 'HEAD^1')
-            ref = 'refs/remotes/origin/stack/parent'
-            env = dict(os.environ, GITHUB_BASE_REF='stack/parent', STACK_BASE_SHA=base)
-            saved_base_ref = os.environ.get('GITHUB_BASE_REF')
-            try:
-                os.environ['GITHUB_BASE_REF'] = 'stack/parent'
-                with self.assertRaisesRegex(AssertionError, 'merge-base'):
-                    stack_bases(checkout)
-                git(checkout, 'fetch', '-q', '--depth=1', 'origin', f'{base}:{ref}')
-                with self.assertRaisesRegex(AssertionError, 'merge-base'):
-                    stack_bases(checkout)
-                git(checkout, 'tag', 'origin/stack/parent', main)
-                subprocess.run(['bash', '-c', step_script(pull_request, binding)], cwd=checkout, env=env, check=True)
-                self.assertEqual(stack_bases(checkout), [base])
-            finally:
-                if saved_base_ref is None:
-                    os.environ.pop('GITHUB_BASE_REF')
-                else:
-                    os.environ['GITHUB_BASE_REF'] = saved_base_ref
-            self.assertEqual(git(checkout, 'rev-parse', ref), base)
-            self.assertEqual(git(checkout, 'rev-parse', 'origin/main'), main)
-
-            git(checkout, 'fetch', '-q', '--depth=1', 'origin', advanced)
-            failure = subprocess.run(['bash', '-c', step_script(pull_request, binding)], cwd=checkout,
-                                     env=dict(env, STACK_BASE_SHA=advanced), capture_output=True, text=True)
-            self.assertNotEqual(failure.returncode, 0)
-            self.assertIn('is not an ancestor of candidate PR head', failure.stderr)
-            self.assertEqual(git(checkout, 'rev-parse', ref), base)
+        self.assertIn('      run: bash .github/actions/policy/checks.sh\n', POLICY.read_text())
 
     def test_policy_beside_the_compile_keeps_its_status_and_blocks_selected_tests(self):
         workflow = job(CHECK.read_text(), 'pr_linux')

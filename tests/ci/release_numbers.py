@@ -1,5 +1,6 @@
 import fnmatch
 import os
+from pathlib import Path
 import re
 import subprocess
 
@@ -35,7 +36,29 @@ def main_base(root):
     return git(root, "merge-base", "HEAD", "origin/main").strip()
 
 
-def stack_bases(root):
+def exact_stack_base(root, base, *, recover_history=False):
+    if not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise AssertionError("The stacked base must be an exact commit SHA")
+    pr_head = git(root, "rev-parse", "--verify", "HEAD^2").strip()
+
+    def reachable():
+        return subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", base, pr_head],
+                              capture_output=True).returncode == 0
+
+    if recover_history:
+        fetch = ("fetch", "--no-tags", "--filter=blob:none")
+        for depth in ("--deepen=32", "--deepen=128", "--deepen=512", "--unshallow"):
+            if reachable() or git(root, "rev-parse", "--is-shallow-repository").strip() == "false":
+                break
+            git(root, *fetch, depth, "origin", pr_head)
+    if not reachable():
+        raise AssertionError(f"Stacked base {base} is not reachable from candidate PR head {pr_head}")
+    return base
+
+
+def stack_bases(root, *, event_base=""):
+    if event_base:
+        return [exact_stack_base(root, event_base)]
     base_ref = os.environ.get("GITHUB_BASE_REF")
     if base_ref and base_ref != "main":
         return git(root, "merge-base", "--all", "HEAD", f"refs/remotes/origin/{base_ref}").split()
@@ -290,3 +313,7 @@ def check_clause_message(start, needle):
             "stores a CHECK literal with a charset introducer (_utf8mb4'...') and escapes its quotes, so this search never "
             "matches, the generated DDL is NULL and PREPARE fails with 1064. Fix: search a needle without ' or \" characters, "
             "a bare identifier token only the target CHECK contains, e.g. LOCATE('loaded_tools',cc.CHECK_CLAUSE)")
+
+
+if __name__ == "__main__":
+    exact_stack_base(Path.cwd(), os.environ["RUI_STACK_BASE_SHA"], recover_history=True)
