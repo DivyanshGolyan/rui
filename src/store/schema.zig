@@ -2015,7 +2015,9 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
         defer std.testing.allocator.free(columns);
         const current_columns = if (comptime std.mem.eql(u8, name, "action_operation")) columns: {
             try std.testing.expect(std.mem.indexOf(u8, columns, "\"bash_timeout_ms\"") != null);
-            break :columns try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"bash_timeout_ms\"", "\"attempt_timeout_ms\"");
+            const renamed = try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"bash_timeout_ms\"", "\"attempt_timeout_ms\"");
+            defer std.testing.allocator.free(renamed);
+            break :columns try std.mem.replaceOwned(u8, std.testing.allocator, renamed, "\"resolved_at\"", "nullif(\"resolved_at\",0)");
         } else if (comptime std.mem.eql(u8, name, "model_tool_call")) columns: {
             const labelled = try std.mem.replaceOwned(u8, std.testing.allocator, columns, "\"label\"", "\"call_label\"");
             defer std.testing.allocator.free(labelled);

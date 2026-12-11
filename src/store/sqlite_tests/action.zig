@@ -613,19 +613,20 @@ const approval_message_position_domain = [_]?i64{ null, 1, 2, 3 };
 const approval_position_domain = [_]?i64{ null, 2 };
 
 const approval_authorized_domain = [_]?i64{ 0, 1 };
+const approval_resolved_domain = [_]?i64{ 0, 1 };
 
-const approval_domains = [_][]const ?i64{ &approval_authorized_domain, &consistent_flag_domain, &consistent_flag_domain, &consistent_fixed_domain, &approval_position_domain };
+const approval_domains = [_][]const ?i64{ &approval_authorized_domain, &approval_resolved_domain, &consistent_flag_domain, &consistent_fixed_domain, &approval_position_domain };
 const approval_turn_domains = [_][]const ?i64{&consistent_flag_domain};
 const approval_message_domains = [_][]const ?i64{ &consistent_ref_domain, &consistent_kind_domain, &approval_message_position_domain };
 
 const ApprovalWorld = rule_agreement.World(.{
-    .approval = rule_agreement.Relation("outer_approval", &.{ "authorized", "resolution_code", "background_position", "session_ref", "approval_position" }, 1),
+    .approval = rule_agreement.Relation("outer_approval", &.{ "authorized", "resolved_at", "background_position", "session_ref", "approval_position" }, 1),
     .turn = rule_agreement.Relation("outer_turn", &.{"outcome_code"}, 1),
     .message = rule_agreement.Relation("admission", &.{ "session_ref", "source_kind", "admission_position" }, 1),
 });
 
 fn approvalOpen(approval: [5]?i64, turn: [1]?i64) bool {
-    return approval[0] == 0 and approval[1] == null and (turn[0] == null or approval[2] != null);
+    return approval[0] == 0 and approval[1] == 0 and (turn[0] == null or approval[2] != null);
 }
 
 fn messageDeclines(approval: [5]?i64, message: ?[3]?i64) bool {

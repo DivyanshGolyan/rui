@@ -138,8 +138,8 @@ const recent_messages = rsql.Read(.{
 
 const call_name_columns = content_domain.Field.bytes("call_name") ++ " AS tool_name,call_name.private AS name_private";
 
-fn backgroundBranchSql() []const u8 {
-    return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at," ++ call_name_columns ++ "," ++
+const background_actions = rsql.Read(.{
+    .sql = "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at," ++ call_name_columns ++ "," ++
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
         "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at," ++ content_domain.Field.columns("value", "latest.content_id") ++ "," ++ content_domain.Field.head("value", latest_head_bytes) ++ " AS latest_head " ++
         "FROM action_operation a @index(action_operation_open) " ++
@@ -148,14 +148,7 @@ fn backgroundBranchSql() []const u8 {
         reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " " ++
         "LEFT JOIN action_value latest ON latest.action_id=a.action_id AND latest.ordinal=(SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=a.action_id) " ++
         content_domain.Field.join("value", "latest.content_id") ++
-        "WHERE a.resolved_at=0 AND a.session_ref=?1 AND a.background_position IS NOT NULL";
-}
-
-const background_actions = rsql.Read(.{
-    .sql = backgroundBranchSql() ++ " AND a.attempt_ordinal=1 UNION ALL " ++
-        backgroundBranchSql() ++ " AND a.authorized=1 AND a.attempt_ordinal=0 UNION ALL " ++
-        backgroundBranchSql() ++ " AND a.authorized=0 ORDER BY background_position",
-    .compound = true,
+        "WHERE a.resolved_at=0 AND a.session_ref=?1 AND a.background_position IS NOT NULL ORDER BY a.background_position",
     .Args = struct { session: []const u8 },
     .Row = struct {
         action_id: rsql.Positive,
