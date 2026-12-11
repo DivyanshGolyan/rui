@@ -1,0 +1,54 @@
+[
+  {
+    "name": "settings-connections-sign-out",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-sign-out@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f5b9c307db24a7a2d1409723e61e22b8f024c0c",
+    "note": "The built-in device-code row asks before signing out of the local credential.",
+    "cells_sha256": "1865d1c6bce25cc2a9d79d1e5b6031edb03c007feefbfb323efbcb225695dacf"
+  },
+  {
+    "name": "settings-connections-sign-out",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-sign-out@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f5b9c307db24a7a2d1409723e61e22b8f024c0c",
+    "note": "The built-in device-code row asks before signing out of the local credential.",
+    "cells_sha256": "dcb28ea29fc881a38188cced9592dddaf0d66fee73acadcde10a0b2577aa5c9e"
+  },
+  {
+    "name": "settings-connections-signed-out",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-signed-out@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f5b9c307db24a7a2d1409723e61e22b8f024c0c",
+    "note": "Keyboard confirmation signs out of the fixture credential. Escape first returns to the connection.",
+    "cells_sha256": "df7cbb3ac7756ab300d96f77500b439a9546bd08a143e65f291edcbf6f2cce85"
+  },
+  {
+    "name": "settings-connections-signed-out",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-signed-out@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f5b9c307db24a7a2d1409723e61e22b8f024c0c",
+    "note": "Keyboard confirmation signs out of the fixture credential. Escape first returns to the connection.",
+    "cells_sha256": "9276b95c601f826e67c5a2705b2468d7e8a178acb02b420a361fd725c970f810"
+  }
+]
