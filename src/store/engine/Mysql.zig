@@ -732,6 +732,10 @@ pub fn fenceAfterCommit(self: *Mysql) Failure {
     return error.CheckFailedAfterCommit;
 }
 
+pub fn commitKeptOut(self: *const Mysql) bool {
+    return self.state.commit_out;
+}
+
 pub fn keepCommitOut(self: *Mysql) void {
     self.state.commit_out = true;
 }
