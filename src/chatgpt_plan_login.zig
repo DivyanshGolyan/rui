@@ -6,6 +6,7 @@ const credentials = @import("codex_credentials.zig");
 const codex_auth = @import("codex_auth.zig");
 const os = @import("os");
 const pages = @import("os/pages.zig");
+const Provider = @import("provider_name.zig").Provider;
 
 pub const preferred_port: u16 = 1455;
 pub const wait_minutes = 30;
@@ -198,7 +199,24 @@ pub const DeviceCode = enum {
     failed,
 };
 
+pub const BuiltinMethod = enum {
+    browser,
+    device_code,
+
+    fn of(record: *const policy.Record) BuiltinMethod {
+        return if (record.client_id.len == 0) .device_code else .browser;
+    }
+
+    pub fn provider(self: BuiltinMethod) Provider {
+        return switch (self) {
+            .browser => .chatgpt,
+            .device_code => .codex,
+        };
+    }
+};
+
 pub const Logout = struct { browser: Browser, device_code: DeviceCode };
+pub const Ended = union(enum) { browser: Browser, device_code: DeviceCode };
 
 const Revoke = struct {
     credentials: credentials.Scratch = undefined,
@@ -209,12 +227,21 @@ const Revoke = struct {
 
 pub fn logout(io: std.Io, browser_path: ?[]const u8, device_code_path: ?[]const u8, issuer: Issuer) Logout {
     return .{
-        .browser = if (browser_path) |path| endBrowser(io, path, issuer) else .unlocated,
-        .device_code = if (device_code_path) |path| endDeviceCode(path) else .unlocated,
+        .browser = logoutBuiltin(io, .browser, browser_path, issuer, false).browser,
+        .device_code = logoutBuiltin(io, .device_code, device_code_path, issuer, false).device_code,
     };
 }
 
-pub const Ended = union(enum) { browser: Browser, device_code: DeviceCode };
+pub fn logoutMethod(io: std.Io, method: BuiltinMethod, path: ?[]const u8, issuer: Issuer) Ended {
+    return logoutBuiltin(io, method, path, issuer, true);
+}
+
+fn logoutBuiltin(io: std.Io, method: BuiltinMethod, path: ?[]const u8, issuer: Issuer, verify_kind: bool) Ended {
+    return switch (method) {
+        .browser => .{ .browser = if (path) |located| endBrowser(io, located, issuer, verify_kind) else .unlocated },
+        .device_code => .{ .device_code = if (path) |located| endDeviceCode(located, verify_kind) else .unlocated },
+    };
+}
 
 pub fn logoutRecord(io: std.Io, path: []const u8, issuer: Issuer) Ended {
     const mapped = pages.Mapped(Revoke).map() catch return .{ .device_code = .failed };
@@ -230,30 +257,32 @@ pub fn logoutRecord(io: std.Io, path: []const u8, issuer: Issuer) Ended {
     return if (context.device) .{ .device_code = .removed } else .{ .browser = context.outcome };
 }
 
-fn endBrowser(io: std.Io, path: []const u8, issuer: Issuer) Browser {
+fn endBrowser(io: std.Io, path: []const u8, issuer: Issuer, verify_kind: bool) Browser {
     const mapped = pages.Mapped(Revoke).map() catch return .failed;
     defer mapped.unmap();
     const room = mapped.value;
     defer std.crypto.secureZero(u8, std.mem.asBytes(room));
-    return revokeBrowser(io, path, issuer, room) catch |err| switch (err) {
+    return revokeBrowser(io, path, issuer, room, verify_kind) catch |err| switch (err) {
         error.FileNotFound => .absent,
         else => .failed,
     };
 }
 
-fn endDeviceCode(path: []const u8) DeviceCode {
+fn endDeviceCode(path: []const u8, verify_kind: bool) DeviceCode {
     const mapped = pages.Mapped(credentials.Scratch).map() catch return .failed;
     defer mapped.unmap();
     const scratch = mapped.value;
     defer std.crypto.secureZero(u8, std.mem.asBytes(scratch));
-    const ended = credentials.signOut(path, scratch, {}, keepDeviceCode) catch |err| return switch (err) {
+    const ended = credentials.signOut(path, scratch, verify_kind, keepDeviceCode) catch |err| return switch (err) {
         error.FileNotFound => .absent,
         else => .failed,
     };
     return if (ended) .removed else .absent;
 }
 
-fn keepDeviceCode(_: void, _: *const policy.Record) !void {}
+fn keepDeviceCode(verify_kind: bool, record: *const policy.Record) !void {
+    if (verify_kind and BuiltinMethod.of(record) != .device_code) return error.SignInKindMismatch;
+}
 
 const Revocation = struct {
     io: std.Io,
@@ -261,9 +290,11 @@ const Revocation = struct {
     room: *Revoke,
     outcome: Browser = .unconfirmed,
     device: bool = false,
+    verify_browser: bool = false,
 
     fn revoke(self: *@This(), current: *const policy.Record) !void {
-        if (current.client_id.slice().len == 0) {
+        if (BuiltinMethod.of(current) == .device_code) {
+            if (self.verify_browser) return error.SignInKindMismatch;
             self.device = true;
             return;
         }
@@ -288,10 +319,51 @@ const Revocation = struct {
     }
 };
 
-fn revokeBrowser(io: std.Io, credential_path: []const u8, issuer: Issuer, room: *Revoke) !Browser {
-    var context: Revocation = .{ .io = io, .issuer = issuer, .room = room };
+fn revokeBrowser(io: std.Io, credential_path: []const u8, issuer: Issuer, room: *Revoke, verify_kind: bool) !Browser {
+    var context: Revocation = .{ .io = io, .issuer = issuer, .room = room, .verify_browser = verify_kind };
     if (!try credentials.signOut(credential_path, &room.credentials, &context, Revocation.revoke)) return .absent;
     return context.outcome;
+}
+
+test "logging out one built-in method leaves the other credential untouched" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(io, "private", .{ .permissions = .fromMode(0o700) });
+    private.close(io);
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root);
+    var browser_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const browser_path = try std.fmt.bufPrint(&browser_buffer, "{s}/private/chatgpt.json", .{root[0..root_len]});
+    var device_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const device_path = try std.fmt.bufPrint(&device_buffer, "{s}/private/codex.json", .{root[0..root_len]});
+    const head = "version=3\ngeneration=1\naccount_id=" ++ policy.fixture_account_id ++ "\n";
+    const body = "fedramp=0\nid_token=" ++ policy.fixture_id_token ++ "\naccess_token=" ++ policy.fixture_access_token ++
+        "\nrefresh_token=synthetic-refresh\nexpires_at=4102444800\nrefreshed_at=100\nstate=ready\n";
+    const browser = head ++ "client_id=" ++ policy.fixture_client_id ++ "\n" ++ body;
+    const device = head ++ body;
+    const issuer: Issuer = .{ .fixture = "http://127.0.0.1:9" };
+    try std.testing.expectEqual(Provider.chatgpt, BuiltinMethod.browser.provider());
+    try std.testing.expectEqual(Provider.codex, BuiltinMethod.device_code.provider());
+    for ([_]BuiltinMethod{ .browser, .device_code }) |method| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "private/chatgpt.json", .data = browser, .flags = .{ .permissions = .fromMode(0o600) } });
+        try tmp.dir.writeFile(io, .{ .sub_path = "private/codex.json", .data = device, .flags = .{ .permissions = .fromMode(0o600) } });
+        const path = if (method == .browser) browser_path else device_path;
+        const other_path = if (method == .browser) device_path else browser_path;
+        const sibling = if (method == .browser) "private/codex.json" else "private/chatgpt.json";
+        const expected = if (method == .browser) device else browser;
+        var bytes: [policy.max_file_bytes]u8 = undefined;
+        try std.testing.expectEqual(if (method == .browser) Ended{ .browser = .failed } else Ended{ .device_code = .failed }, logoutMethod(io, method, other_path, issuer));
+        try std.testing.expectEqualStrings(expected, try tmp.dir.readFile(io, sibling, &bytes));
+        try std.testing.expectEqual(if (method == .browser) Ended{ .browser = .unconfirmed } else Ended{ .device_code = .removed }, logoutMethod(io, method, path, issuer));
+        try std.testing.expectEqualStrings(expected, try tmp.dir.readFile(io, sibling, &bytes));
+        try std.testing.expectEqual(if (method == .browser) Ended{ .browser = .absent } else Ended{ .device_code = .absent }, logoutMethod(io, method, path, issuer));
+        try std.testing.expectEqual(if (method == .browser) Ended{ .browser = .unlocated } else Ended{ .device_code = .unlocated }, logoutMethod(io, method, null, issuer));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "private/codex.json", .data = device, .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.testing.expectEqual(Logout{ .browser = .unconfirmed, .device_code = .absent }, logout(io, device_path, device_path, issuer));
+    try tmp.dir.writeFile(io, .{ .sub_path = "private/chatgpt.json", .data = browser, .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.testing.expectEqual(Logout{ .browser = .unlocated, .device_code = .removed }, logout(io, null, browser_path, issuer));
 }
 
 test "a connection's record says by itself whether its logout revokes a browser sign-in or only deletes a device-code one" {

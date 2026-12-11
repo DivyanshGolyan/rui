@@ -57,7 +57,7 @@ const readiness = rsql.Read(.{
     .sql = "SELECT " ++ columnsSql("s.session_ref") ++ " FROM session s WHERE s.session_ref>=?1 AND (?2=1 OR s.session_ref IN (" ++
         "SELECT session_ref FROM turn WHERE outcome_at=0 UNION " ++
         "SELECT session_ref FROM admission WHERE turn_id IS NULL UNION " ++
-        "SELECT session_ref FROM action_operation WHERE resolution_code IS NULL)) ORDER BY s.session_ref LIMIT ?3",
+        "SELECT session_ref FROM action_operation WHERE resolved_at=0)) ORDER BY s.session_ref LIMIT ?3",
     .Args = struct { from: []const u8, every: bool, limit: u64 },
     .Row = Row,
     .cardinality = .each,
@@ -80,7 +80,7 @@ const unstarted_calls = rsql.Read(.{
         action_stops_selected ++ ",target.action_id IS NOT NULL AND target.resolution_code IS NULL AS waits " ++
         action_domain.ready_call_from_sql ++ action_stops_joins ++
         "LEFT JOIN action_stop waiting ON waiting.source_action_id=action.action_id LEFT JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
-        "WHERE action.session_ref" ++ in_batch ++ " AND action.authorized=1 AND action.attempt_ordinal=0 AND action.resolution_code IS NULL AND " ++ action_domain.offered_name_sql,
+        "WHERE action.session_ref" ++ in_batch ++ " AND action.resolved_at=0 AND action.authorized=1 AND action.attempt_ordinal=0 AND " ++ action_domain.offered_name_sql,
     .Args = Named,
     .Row = CallRow,
     .cardinality = .each,
@@ -107,7 +107,7 @@ const undecided_approvals = rsql.Read(.{
         "active.outcome_code IS NULL AS turn_open,active.operation_id=operation.operation_id AS current," ++ action_stops_selected ++ ",said.position AS said " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
         action_stops_joins ++ "LEFT JOIN said ON said.session_ref=action.session_ref " ++
-        "WHERE action.session_ref" ++ in_batch ++ " AND action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL",
+        "WHERE action.session_ref" ++ in_batch ++ " AND action.resolved_at=0 AND action.authorized=0 AND action.approval_position IS NOT NULL",
     .Args = Named,
     .Row = ApprovalRow,
     .cardinality = .each,

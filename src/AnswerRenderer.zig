@@ -2,6 +2,7 @@ const std = @import("std");
 const Inline = @import("MarkdownInline.zig");
 const MarkdownLink = @import("markdown_link.zig");
 const TerminalText = @import("TerminalText.zig");
+const Table = @import("markdown_table.zig");
 const Block = @import("MarkdownBlock.zig");
 const Fence = Block.Fence;
 const citation_marker = @import("citation_marker.zig");
@@ -387,7 +388,7 @@ fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary }) !voi
             .separator => |start| confirmed: {
                 const length = self.table_len - @intFromBool(event == .line_end);
                 const bytes = self.held[self.block.retainedLength()..][0..length];
-                break :confirmed if (tableSeparator(bytes[0 .. start - 1], bytes[start..])) .confirmed else .rejected;
+                break :confirmed if (Table.confirms(bytes[0 .. start - 1], bytes[start..])) .confirmed else .rejected;
             },
             .confirmed, .rejected => before,
         },
@@ -418,7 +419,7 @@ fn flushTable(self: *Renderer) !void {
     var row: usize = 0;
     while (lines.next()) |line| : (row += 1) {
         if (row == 1 or line.len == 0) continue;
-        var cells: Cells = .{ .line = line };
+        var cells: Table.Cells = .{ .line = line };
         var column: usize = 0;
         while (cells.next()) |cell| : (column += 1) {
             widths[column] = @max(widths[column], try self.tableCell(cell, false));
@@ -434,7 +435,7 @@ fn flushTable(self: *Renderer) !void {
             try self.transition(self.base());
             try self.safeSlice("  ");
             try self.transition(.{});
-            var cells: Cells = .{ .line = bytes[start..end] };
+            var cells: Table.Cells = .{ .line = bytes[start..end] };
             var column: usize = 0;
             while (cells.next()) |cell| : (column += 1) {
                 const width = try self.tableCell(cell, true);
@@ -455,59 +456,6 @@ fn flushTable(self: *Renderer) !void {
 
 fn replayProse(self: *Renderer, bytes: []const u8) !void {
     for (bytes) |byte| try self.markdownByte(byte);
-}
-
-const Cells = struct {
-    line: []const u8,
-    at: usize = 1,
-    done: bool = false,
-
-    fn next(self: *Cells) ?[]const u8 {
-        if (self.done) return null;
-        const start = self.at;
-        var code = false;
-        var escaped = false;
-        while (self.at < self.line.len) : (self.at += 1) {
-            const byte = self.line[self.at];
-            if (escaped) {
-                escaped = false;
-            } else if (byte == '\\' and !code) {
-                escaped = true;
-            } else if (byte == '`') {
-                if (code) {
-                    code = false;
-                } else if ((self.at == 0 or self.line[self.at - 1] != '`') and
-                    (self.at + 1 == self.line.len or self.line[self.at + 1] != '`'))
-                {
-                    if (std.mem.indexOfScalarPos(u8, self.line, self.at + 1, '`')) |close| {
-                        code = close > self.at + 1 and (close + 1 == self.line.len or self.line[close + 1] != '`');
-                    }
-                }
-            } else if (byte == '|' and !code) {
-                const end = self.at;
-                self.at += 1;
-                self.done = std.mem.trim(u8, self.line[self.at..], " \t\r").len == 0;
-                return std.mem.trim(u8, self.line[start..end], " \t\r");
-            }
-        }
-        self.done = true;
-        return std.mem.trim(u8, self.line[start..], " \t\r");
-    }
-};
-
-fn tableSeparator(header: []const u8, separator: []const u8) bool {
-    if (separator.len == 0 or separator[0] != '|') return false;
-    var heads: Cells = .{ .line = header };
-    var cells: Cells = .{ .line = separator };
-    while (cells.next()) |cell| {
-        if (heads.next() == null) return false;
-        var marks = cell;
-        if (std.mem.startsWith(u8, marks, ":")) marks = marks[1..];
-        if (std.mem.endsWith(u8, marks, ":")) marks = marks[0 .. marks.len - 1];
-        if (marks.len == 0) return false;
-        for (marks) |byte| if (byte != '-') return false;
-    }
-    return heads.next() == null;
 }
 
 fn tableCell(self: *Renderer, bytes: []const u8, forward: bool) !u16 {
