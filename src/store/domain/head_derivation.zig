@@ -4,6 +4,7 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 const change_ring = @import("../../change_ring.zig");
 const session_state = @import("../../session_state.zig");
+const session_facts = @import("session_facts.zig");
 
 const per_access = change_ring.Touched.max;
 
@@ -19,8 +20,8 @@ const unchecked = rsql.Read(.{
 
 pub const CheckHeads = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .unchecked = .{.always} });
-    pub const round_budget = 2;
+    pub const rounds = transition.rounds(.{ .unchecked = .{.always}, .derived = .{.always} });
+    pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .unchecked;
     pub const Input = struct { after: []const u8 };
@@ -31,16 +32,29 @@ pub const CheckHeads = struct {
 
     input: Input,
     sessions: [per_access]rsql.SessionHead = undefined,
+    ids: [per_access]change_ring.Id = undefined,
     count: usize = 0,
+    derived: session_facts.Derived(per_access) = undefined,
 
     pub fn step(t: *CheckHeads, r: *transition.Round(CheckHeads), ran: ?rounds.At) !transition.Next(CheckHeads) {
-        if (ran == null) {
+        const at = ran orelse {
             r.readEach(unchecked, .{ .after = t.input.after, .idle = session_state.detail.idle_text }, per_access, t);
             return .{ .round = .unchecked };
+        };
+        switch (at) {
+            .unchecked => {
+                if (t.count == 0) return .{ .done = null };
+                for (t.sessions[0..t.count], t.ids[0..t.count]) |session, *id| id.* = session.ref;
+                t.derived.queue(r, t.ids[0..t.count]);
+                return .{ .round = .derived };
+            },
+            .derived => {
+                var states: [per_access]session_state.State = undefined;
+                try t.derived.found(states[0..t.count]);
+                for (t.sessions[0..t.count], states[0..t.count]) |session, state| (try r.positions(session)).derived(state);
+                return .commit;
+            },
         }
-        if (t.count == 0) return .{ .done = null };
-        for (t.sessions[0..t.count]) |session| (try r.positions(session)).check();
-        return .commit;
     }
 
     pub fn visit(t: *CheckHeads, row: *const unchecked.Row) bool {

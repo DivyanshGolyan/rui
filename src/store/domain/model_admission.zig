@@ -74,6 +74,14 @@ fn queuedInput(comptime message: []const u8) rules.Expr {
 }
 pub const queued_input_sql = rules.render(queuedInput("m"));
 
+const waiting_after_prepared = rsql.Read(.{
+    .loop_debt = true,
+    .sql = "SELECT " ++ firstQueuedAfterSql("?1", "?2") ++ " AS next",
+    .Args = struct { session: []const u8, after: u64 },
+    .Row = struct { next: ?rsql.Positive },
+    .cardinality = .one,
+});
+
 pub fn firstQueuedAfterSql(comptime session: []const u8, comptime after: []const u8) []const u8 {
     return "(SELECT min(n.admission_id) FROM admission n WHERE n.session_ref=" ++ session ++ " AND n.admission_id>" ++ after ++ " AND " ++ rules.render(queuedInput("n")) ++ ")";
 }
@@ -1417,6 +1425,7 @@ pub const AdmitModel = struct {
     found: runnable_selection.Result = undefined,
     plain: PickedReads = .{},
     facts_found: store_access.Found = undefined,
+    after_prepared: waiting_after_prepared.Result = undefined,
     admitting: Admitting = undefined,
     dropped: history_floor_domain.DroppedEntries = .{},
     room: ?history_floor_domain.Choice = null,
@@ -1451,6 +1460,8 @@ pub const AdmitModel = struct {
                 t.plain.queueReads(r, session);
                 r.readInto(picked_context, .{ .session = session }, facts, &t.facts_found);
             } else queueSelection(r, t.input.kind, &t.found, facts, &t.facts_found);
+            const prepared = t.input.preparation;
+            if (prepared.phase == .ready) r.read(waiting_after_prepared, .{ .session = &prepared.selection.session.ref, .after = prepared.selection.cutoff.get() }, &t.after_prepared);
             return .{ .round = .select };
         };
         switch (at) {
@@ -1539,6 +1550,7 @@ pub const AdmitModel = struct {
                 .compact => purpose = .compaction,
                 .prepared => {
                     selection.cutoff = prepared.selection.cutoff;
+                    selection.next_admission = t.after_prepared.next;
                     selection.selected = prepared.selection.selected;
                     selection.skills = prepared.selection.skills;
                     prepared.read.total.apply(&compaction, facts.provider, facts.model.slice());
