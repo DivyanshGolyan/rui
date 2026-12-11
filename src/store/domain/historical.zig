@@ -781,7 +781,7 @@ const historical_settings = rsql.Read(.{
         "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
         "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
         content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
-        content_domain.Field.join("summary_instructions", compaction_writer.instructionsSql("o.session_ref", "o.settings_revision")) ++ "WHERE o.operation_id=?1",
+        content_domain.Field.join("summary_instructions", "r.compaction_instructions_content_id") ++ "WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
     .Row = struct {
         model: *Bounded(model_capability.max_model_bytes),
