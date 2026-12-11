@@ -192,6 +192,7 @@ def missing_assistant_entries():
                     assert len(rows) == 6 and rows[0][4] == rows[3][4], rows
                     target = rows[2] if fault == "final" else rows[0]
                     if fault == "cross-operation":
+                        database.execute("DELETE FROM conversation_entry WHERE source_operation_id=? AND source_item_ordinal=?", (rows[3][1], target[2]))
                         database.execute("UPDATE conversation_entry SET source_operation_id=?,turn_id=? WHERE session_position=?",
                             (rows[3][1], rows[3][3], target[0]))
                     else:

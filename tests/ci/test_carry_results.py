@@ -87,3 +87,44 @@ class PreviousTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DownloadTest(unittest.TestCase):
+    def serve(self, first_status):
+        import http.server, io as stdio, threading, zipfile as zf
+        archive = stdio.BytesIO()
+        with zf.ZipFile(archive, "w") as z:
+            z.writestr("pr-results.json", json.dumps({"pr": 7}))
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/zip":
+                    self.send_response(first_status)
+                    self.send_header("Location", f"http://127.0.0.1:{server.server_port}/blob")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(archive.getvalue())
+
+            def log_message(self, *args):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        _, download = carry_results.github("secret")
+        return lambda: download(f"http://127.0.0.1:{server.server_port}/zip"), seen
+
+    def test_the_signed_download_never_sees_the_token(self):
+        download, seen = self.serve(302)
+        self.assertEqual(download(), {"pr": 7})
+        self.assertEqual(seen, [("/zip", "Bearer secret"), ("/blob", None)])
+
+    def test_any_other_answer_is_no_record(self):
+        for status, error in ((404, OSError), (200, ValueError)):
+            with self.subTest(status=status):
+                download, _ = self.serve(status)
+                with self.assertRaises(error):
+                    download()
