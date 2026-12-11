@@ -75,6 +75,7 @@ fn shows(phase: ReadPhase, inspection: Inspection) Shows {
 pub const Ended = struct {
     end: departure.ReadEnd,
     phase: ReadPhase,
+    watch_valid: bool = true,
     fenced: bool,
     transport_failed: bool,
     host_linked: bool,
@@ -95,6 +96,8 @@ pub const Ended = struct {
 };
 
 pub const Settle = struct {
+    end: departure.ReadEnd,
+    retry: bool,
     lose_host: bool,
     abandon_recall: bool,
     panel: Panel,
@@ -145,8 +148,12 @@ pub fn apply(read: Applied) Apply {
 }
 
 pub fn settle(ended: Ended) Settle {
-    const complete = ended.end == .complete;
+    const stale = ended.end == .complete and !ended.watch_valid;
+    const end: departure.ReadEnd = if (stale) .absent else ended.end;
+    const complete = end == .complete;
     return .{
+        .end = end,
+        .retry = stale and !ended.hostFailure() and !ended.quiescing,
         .lose_host = ended.hostFailure(),
         .abandon_recall = ended.phase == .recall and !complete,
         .panel = switch (ended.save) {
@@ -156,7 +163,7 @@ pub fn settle(ended: Ended) Settle {
         },
         .settle_open = ended.phase == .tool,
         .capture_failed = ended.end == .failed and ended.phase.readsFeed() and ended.status_read,
-        .failure = if (ended.hostFailure()) null else ended.end.failure(settleMode(ended.quiescing, ended.inspection_queued)),
+        .failure = if (ended.hostFailure()) null else end.failure(settleMode(ended.quiescing, ended.inspection_queued)),
         .then = if (ended.hostFailure())
             .lost
         else if (ended.reveal and ended.phase == .fill)
@@ -164,7 +171,7 @@ pub fn settle(ended: Ended) Settle {
         else
             .{ .show = .{
                 .shows = if (complete) shows(ended.phase, ended.inspection) else .none,
-                .command_settled = !complete or ended.phase == .inspection,
+                .command_settled = ended.end != .complete or ended.phase == .inspection,
                 .reload_skills = complete and ended.phase == .inspection and ended.inspection == .command and ended.reloads_skills,
             } },
     };
@@ -305,7 +312,7 @@ test "a settled read loses the Host, routes the panel, opens, reveals or shows b
     const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .fill, .rendering = false } };
     const base: Ended = .{ .end = .complete, .phase = .activity, .fenced = false, .transport_failed = false, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = false, .inspection_queued = false };
     const Case = struct { name: []const u8, ended: Ended, want: Settle };
-    const shown = Settle{ .lose_host = false, .abandon_recall = false, .panel = .none, .settle_open = false, .capture_failed = false, .failure = null, .then = Settle.Then{ .show = .{ .shows = .staged, .command_settled = false, .reload_skills = false } } };
+    const shown = Settle{ .end = .complete, .retry = false, .lose_host = false, .abandon_recall = false, .panel = .none, .settle_open = false, .capture_failed = false, .failure = null, .then = Settle.Then{ .show = .{ .shows = .staged, .command_settled = false, .reload_skills = false } } };
     const cases = [_]Case{
         .{ .name = "a completed scan shows its rows", .ended = base, .want = shown },
         .{ .name = "a lost Host ends the settle", .ended = with(base, .{ .end = failed, .fenced = true }), .want = with(shown, .{ .lose_host = true, .then = @as(Settle.Then, .lost) }) },
@@ -335,13 +342,40 @@ test "a settled read loses the Host, routes the panel, opens, reveals or shows b
     };
     for (cases) |case| {
         errdefer std.debug.print("case: {s}\n", .{case.name});
-        try std.testing.expectEqualDeep(case.want, settle(case.ended));
+        try std.testing.expectEqualDeep(with(case.want, .{ .end = case.ended.end }), settle(case.ended));
     }
     for (std.enums.values(ReadPhase)) |phase| for ([_]departure.ReadEnd{ failed, cancelled }) |end| {
         errdefer std.debug.print("lost in phase={s} end={s}\n", .{ @tagName(phase), @tagName(end) });
         const lost = settle(with(base, .{ .end = end, .phase = phase, .fenced = true, .reveal = true }));
         try std.testing.expect(lost.lose_host and lost.then == .lost);
     };
+}
+
+test "stale watched feed reads settle without showing and retry only while staying with the Host" {
+    const base: Ended = .{ .end = .complete, .phase = .activity, .watch_valid = false, .fenced = false, .transport_failed = false, .host_linked = true, .save = .idle, .configure_job = false, .copied = false, .status_read = false, .reveal = false, .inspection = .other, .reloads_skills = false, .quiescing = false, .inspection_queued = false };
+    for ([_]bool{ false, true }) |reveal| for ([_]bool{ false, true }) |fenced| for ([_]bool{ false, true }) |quiescing| for ([_]bool{ false, true }) |inspection_queued| {
+        const ended = with(base, .{ .phase = if (reveal) ReadPhase.fill else ReadPhase.activity, .reveal = reveal, .fenced = fenced, .quiescing = quiescing, .inspection_queued = inspection_queued });
+        const plan = settle(ended);
+        try std.testing.expect(plan.end == .absent);
+        try std.testing.expectEqual(!fenced and !quiescing, plan.retry);
+        try std.testing.expectEqual(fenced, plan.lose_host);
+        try std.testing.expectEqual(@as(?anyerror, null), plan.failure);
+        if (fenced) {
+            try std.testing.expect(plan.then == .lost);
+        } else if (reveal) {
+            try std.testing.expect(plan.then == .reveal);
+            try std.testing.expect(!plan.then.reveal.unavailable);
+        } else {
+            try std.testing.expect(plan.then == .show);
+            try std.testing.expect(plan.then.show.shows == .none);
+            try std.testing.expect(!plan.then.show.command_settled);
+        }
+    };
+    const cancelled: departure.ReadEnd = .{ .cancelled = .{ .phase = .activity, .rendering = false } };
+    const plan = settle(with(base, .{ .end = cancelled }));
+    try std.testing.expect(plan.end == .cancelled);
+    try std.testing.expect(!plan.retry);
+    try std.testing.expectEqual(@as(?anyerror, error.Cancelled), plan.failure);
 }
 
 test "a read's result applies only when it completed, and its hint only to the first message still shown" {

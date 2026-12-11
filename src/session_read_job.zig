@@ -143,6 +143,7 @@ pub const Job = struct {
         new_rows: usize = 0,
         queued: protocol.Queued = .{},
         queue_cutoff: ?u64 = null,
+        watched_admission: ?@import("queue_lifecycle.zig").WatchedAdmission = null,
         queued_line: ?queued_line.Shown = null,
         accepted: ?Submission.Verdict = null,
         calls: protocol.CallActivity = .{},

@@ -7,7 +7,6 @@ const turn_policy = @import("turn_policy.zig");
 pub const Session = struct {
     provider: ?ready_set.Bucket,
     importing: bool,
-    owed: bool,
     queued: ?u64,
     turn: ?Turn,
 };
@@ -109,23 +108,21 @@ pub const Work = struct {
 
 pub fn readiness(session: Session, work: Work) ready_set.Readiness {
     var out: ready_set.Readiness = .{ .provider = session.provider };
-    const waiting = if (session.owed) null else session.queued;
+    const waiting = session.queued;
     const turn = session.turn orelse {
         if (!session.importing) out.message = waiting;
-        if (!session.owed) out.actions = work.actions;
-        if (!session.owed) out.declined = work.declined;
+        out.actions = work.actions;
+        out.declined = work.declined;
         return out;
     };
     if (!session.importing and takesInput(turn)) {
         out.message = waiting;
         out.open_turn_message = waiting;
     }
-    const blocked = turn.selected or session.owed or session.importing or (waiting != null and takesLaterInput(turn));
+    const blocked = turn.selected or session.importing or (waiting != null and takesLaterInput(turn));
     if (turn.continues and !blocked) out.continuation = turn.operation;
-    if (!session.owed) {
-        out.actions = work.actions;
-        out.declined = work.declined;
-    }
+    out.actions = work.actions;
+    out.declined = work.declined;
     if (turn.current) |current| if (current.resolution == .unresolved) {
         out.retrying = current.retry_due_at_ms != null;
         out.retry_waiting = !retry_policy.isFinal(current.attempt_ordinal) and (current.retry_due_at_ms orelse 0) > 0;
@@ -170,7 +167,7 @@ pub fn consistent(turn: Turn) bool {
     return !proposed or (current.proposals != 0 and current.calls == current.proposals and current.unbound == 0);
 }
 
-const idle: Session = .{ .provider = 0, .importing = false, .owed = false, .queued = 7, .turn = null };
+const idle: Session = .{ .provider = 0, .importing = false, .queued = 7, .turn = null };
 
 fn openTurn(resolution: Resolution) Turn {
     return .{
@@ -278,7 +275,7 @@ test "an open Turn's facts agree when its marker names exactly an Operation that
     };
 }
 
-test "an unsealed import and an owed stop hold queued input back, and an owed stop drops every Action" {
+test "an unsealed import holds queued input back and keeps every Action" {
     var importing = withTurn(openTurn(.{ .resolved = .answer }));
     importing.importing = true;
     var work: Work = .{};
@@ -291,14 +288,9 @@ test "an unsealed import and an owed stop hold queued input back, and an owed st
     try std.testing.expectEqual(@as(?u64, 6), held.declined);
     importing.turn = null;
     try std.testing.expectEqual(@as(?u64, null), readiness(importing, work).message);
-    var owed = idle;
-    owed.owed = true;
-    try std.testing.expect(readiness(owed, work).empty());
-    owed.turn = openTurn(.{ .resolved = .answer });
-    try std.testing.expect(readiness(owed, work).empty());
 }
 
-test "a continuation waits for no stop of its Turn, no owed stop, no import and no input the Turn would take" {
+test "a continuation waits for no stop of its Turn, no import and no input the Turn would take" {
     var base = openTurn(.unresolved);
     base.continues = true;
     var quiet = withTurn(base);
@@ -307,10 +299,6 @@ test "a continuation waits for no stop of its Turn, no owed stop, no import and 
     var selected = quiet;
     selected.turn.?.selected = true;
     try std.testing.expectEqual(@as(?u64, null), readiness(selected, .{}).continuation);
-    var owed = quiet;
-    owed.owed = true;
-    owed.queued = 7;
-    try std.testing.expectEqual(@as(?u64, null), readiness(owed, .{}).continuation);
     var importing = quiet;
     importing.importing = true;
     try std.testing.expectEqual(@as(?u64, null), readiness(importing, .{}).continuation);

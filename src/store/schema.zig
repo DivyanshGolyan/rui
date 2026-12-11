@@ -2224,8 +2224,7 @@ test "schema 80 creator migration matches canonical SQLite and MySQL column cons
     };
     const obligation_position = std.mem.indexOf(u8, canonical_session_mysql, "obligation_since BIGINT").?;
     const creator_position = std.mem.indexOf(u8, canonical_session_mysql, "creator_ref VARCHAR(6)").?;
-    const generated_position = std.mem.indexOf(u8, canonical_session_mysql, "session_obligation_parent_lead").?;
-    try std.testing.expect(obligation_position < creator_position and creator_position < generated_position);
+    try std.testing.expect(obligation_position < creator_position);
     try std.testing.expect(std.mem.indexOf(u8, step.mysql[0], "ADD COLUMN creator_ref VARCHAR(6) AFTER obligation_since") != null);
     try std.testing.expect(std.mem.indexOf(u8, canonical_session_mysql, "CHECK(" ++ comptime rules.render(creator.check.?) ++ ")") != null);
     try std.testing.expect(std.mem.indexOf(u8, step.mysql[0], "CHECK(" ++ comptime rules.render(creator.check.?) ++ ")") != null);
@@ -2553,6 +2552,13 @@ pub const unfold_action_for_testing: []const u8 =
     "ALTER TABLE action_operation DROP COLUMN task_id;ALTER TABLE action_operation DROP COLUMN task_server;ALTER TABLE action_operation DROP COLUMN app_restarts_left;" ++
     "ALTER TABLE action_operation DROP COLUMN app_wait_until;ALTER TABLE action_operation DROP COLUMN app_wait_ms;";
 
+pub const unfold_output_items_for_testing: []const u8 =
+    "DROP INDEX model_output_kind_history;DROP INDEX model_output_compaction_anchor;" ++
+    "CREATE INDEX model_output_call_history ON model_output_item(session_ref,session_position) WHERE item_kind=3;" ++
+    "CREATE INDEX model_output_hosted_history ON model_output_item(session_ref,session_position) WHERE item_kind=5;" ++
+    "CREATE INDEX model_output_compaction_history ON model_output_item(session_ref,session_position) WHERE item_kind=4;" ++
+    "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_ordinal) WHERE item_kind=4;";
+
 pub const unfold_model_call_for_testing: []const u8 =
     "ALTER TABLE model_call RENAME TO model_operation;" ++
     "CREATE TABLE model_tool_call(operation_id INTEGER NOT NULL, session_ref TEXT NOT NULL, call_ordinal INTEGER NOT NULL, item_ordinal INTEGER NOT NULL, name_content_id INTEGER NOT NULL, call_id_content_id INTEGER NOT NULL, arguments_content_id INTEGER NOT NULL, label TEXT, subject TEXT, field_metadata BLOB NOT NULL, rejection_code TEXT, rejection_content_id INTEGER, acceptance_position INTEGER, action_kind INTEGER, PRIMARY KEY(operation_id,call_ordinal)) STRICT, WITHOUT ROWID;" ++
@@ -2580,7 +2586,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;DROP INDEX model_output_reasoning_history;DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2603,7 +2609,8 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
+            "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);

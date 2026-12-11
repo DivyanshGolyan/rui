@@ -84,7 +84,7 @@ shallow-module store/sqlite
 shallow-module tool_record
 shell-root Overview.appEvent 77 the app tick; a fixed script of pumps, each feeding one core event
 shell-root Overview.run 80 terminal app startup and teardown; owns the screen, scratch and app lifetimes
-shell-decision SessionFrontend.settleReader 65
+shell-decision SessionFrontend.settleReader 54
 shell-decision bash.Execution.service 70
 shell-root cli.main 71 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
 shell-decision github_observation_fetch.fetchInternal 54

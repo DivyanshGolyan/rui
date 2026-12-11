@@ -58,7 +58,6 @@ pub const Entry = struct {
     key: Key,
     text: Text,
     tight: bool = false,
-    provisional: bool = false,
     messages: []const MessageTarget = &.{},
     ended_turn: ?u64 = null,
     message_key: ?[36]u8 = null,
@@ -204,7 +203,6 @@ pub const Window = struct {
         offset: usize,
         length: usize,
         tight: bool,
-        provisional: bool,
         ended_turn: ?u64 = null,
         message_key: ?[36]u8 = null,
         at: u64 = 0,
@@ -225,7 +223,6 @@ pub const Window = struct {
     tools: Tools = .{},
     at_start: bool = false,
     at_end: bool = false,
-    forward_partial: bool = false,
     low: ?Key = null,
     high: ?Key = null,
     dimensions: [entry_capacity + 1]Feed.Entry = undefined,
@@ -280,12 +277,10 @@ pub const Window = struct {
             if (opening) {
                 self.high = page.high;
                 self.at_end = page.at_end;
-                self.forward_partial = false;
             }
         } else {
             self.high = if (page.complete) page.high else if (self.count != 0) self.entries[self.count - 1].key else self.high;
             self.at_end = page.complete and page.at_end;
-            self.forward_partial = !self.at_end;
         }
     }
 
@@ -295,7 +290,6 @@ pub const Window = struct {
         self.high = null;
         self.at_start = false;
         self.at_end = false;
-        self.forward_partial = false;
     }
 
     pub fn settleReveal(self: *Window, page: Settled, started_at_start: bool) void {
@@ -319,7 +313,7 @@ pub const Window = struct {
 
     fn replaceAt(self: *Window, index: usize, key: Key, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) Error!void {
         const old = self.entries[index];
-        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .provisional = old.provisional, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
+        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
     }
 
     fn firstOfItem(self: *const Window, key: Key) ?usize {
@@ -335,26 +329,6 @@ pub const Window = struct {
 
     pub fn lowContinued(self: *const Window) bool {
         return self.count != 0 and self.entries[0].key.piece != 0;
-    }
-
-    pub fn replaceFrom(self: *Window, first: Key, entries: []const Entry) Error!void {
-        const index = self.indexOf(first) orelse unreachable;
-        std.debug.assert(self.entries[index].provisional);
-        for (self.entries[0..index]) |entry| std.debug.assert(!entry.provisional);
-        try self.splice(index, self.count - index, entries);
-    }
-
-    pub fn firstProvisional(self: *const Window) ?Key {
-        for (self.entries[0..self.count]) |entry| if (entry.provisional) return entry.key;
-        return null;
-    }
-
-    pub fn holdsPlaceholder(self: *const Window, message_key: [36]u8) bool {
-        for (self.entries[0..self.count]) |entry| {
-            const key = entry.message_key orelse continue;
-            if (entry.length == 0 and std.mem.eql(u8, &key, &message_key)) return true;
-        }
-        return false;
     }
 
     pub fn toggle(self: *const Window, key: Key, part: ?tool_fold.Side) error{ OpenRowsFull, OpenPartsFull }!Shown {
@@ -409,7 +383,6 @@ pub const Window = struct {
         }
         if (drop_back != 0) {
             self.at_end = false;
-            self.forward_partial = false;
             self.high = if (self.count != 0) self.entries[self.count - 1].key else null;
         }
         var kept: usize = 0;
@@ -474,7 +447,7 @@ pub const Window = struct {
     }
 
     pub fn placeTail(self: *Window, height: u16) u1 {
-        const gap: u1 = if (self.count != 0 and self.sayingKind(self.entries[self.count - 1]) != null) 1 else 0;
+        const gap: u1 = if (self.count != 0 and self.document.saidAt(self.entries[self.count - 1].offset) != null) 1 else 0;
         self.tail_rows = @as(u32, gap) + height;
         return gap;
     }
@@ -575,14 +548,9 @@ pub const Window = struct {
         return null;
     }
 
-    fn sayingKind(self: *const Window, entry: Stored) ?viewport.Said {
-        if (entry.length == 0) return null;
-        return self.document.saidAt(entry.offset);
-    }
-
     pub fn said(self: *const Window, key: Key) ?Said {
         const entry = self.entries[self.indexOf(key) orelse return null];
-        const kind = self.sayingKind(entry) orelse return null;
+        const kind = self.document.saidAt(entry.offset) orelse return null;
         var to = entry.shownEnd();
         while (to > entry.offset and self.document.bytes[to - 1] == '\n') to -= 1;
         var time: ?[5]u8 = null;
@@ -681,7 +649,7 @@ pub const Window = struct {
     }
 
     fn openMessage(self: *const Window, entry: Stored) bool {
-        return entry.length != 0 and self.tools.isOpen(entry.key.item()) and self.document.saidAt(entry.offset) == .sent;
+        return self.tools.isOpen(entry.key.item()) and self.document.saidAt(entry.offset) == .sent;
     }
 
     fn rowsLeft(self: *const Window, visible: Feed.Visible, fold: *const Fold, layout: viewport.Layout, presentation: Presentation) u32 {
@@ -917,11 +885,9 @@ pub const Window = struct {
     }
 
     fn gapPlain(self: *const Window, index: usize) u1 {
-        if (self.entries[index].length == 0) return 0;
-        if (index + 1 < self.count and self.entries[index + 1].key.item().order(self.entries[index].key.item()) == .eq) return 0;
-        var next = index + 1;
-        while (next < self.count and self.entries[next].length == 0) : (next += 1) {}
-        return @intFromBool(next < self.count and View.gap(self.entries[index].tight, self.entries[next].tight, self.document.toolRow(self.entries[index].offset) and self.document.toolRow(self.entries[next].offset)));
+        const next = index + 1;
+        if (next == self.count or self.entries[next].key.item().order(self.entries[index].key.item()) == .eq) return 0;
+        return @intFromBool(View.gap(self.entries[index].tight, self.entries[next].tight, self.document.toolRow(self.entries[index].offset) and self.document.toolRow(self.entries[next].offset)));
     }
 
     fn foldRows(self: *const Window) tool_fold.Rows {
@@ -961,8 +927,8 @@ pub const Window = struct {
 
     fn roleOf(self: *const Window, index: usize) Role {
         const entry = self.entries[index];
-        if (entry.key.piece != 0 and entry.length != 0) return self.pieceRole(index);
-        if (entry.length == 0 or !entry.joins_group) return .plain;
+        if (entry.key.piece != 0) return self.pieceRole(index);
+        if (!entry.joins_group) return .plain;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return .plain;
         const open = self.groupOpen(self.entries[group.first].key);
         if (index == group.first) return .{ .first = .{ .group = group, .open = open } };
@@ -1074,7 +1040,7 @@ pub const Window = struct {
 
     pub fn foldAt(self: *const Window, position: viewport.Position, presentation: Presentation, layout: viewport.Layout) ?FoldHit {
         for (self.entries[0..self.count], 0..) |entry, i| {
-            if (entry.length == 0 or entry.offset != position.offset) continue;
+            if (entry.offset != position.offset) continue;
             const fold = self.foldFor(i, layout, presentation);
             const expandable = fold.first != null and self.document.toolHeading(entry.offset);
             switch (self.roleOf(i)) {
@@ -1196,7 +1162,6 @@ pub const Window = struct {
     pub const PartLine = struct { offset: usize, index: u32 };
 
     fn isItem(self: *const Window, index: usize) bool {
-        if (self.entries[index].length == 0) return false;
         return switch (self.roleOf(index)) {
             .plain, .first, .member => true,
             .hidden, .piece => false,
@@ -1208,7 +1173,6 @@ pub const Window = struct {
     pub fn itemAct(self: *const Window, key: Key) ?struct { act: Act, open: bool } {
         const index = self.indexOf(key) orelse return null;
         const entry = self.entries[index];
-        if (entry.length == 0) return null;
         switch (self.roleOf(index)) {
             .first => |head| return .{ .act = .{ .group = key }, .open = head.open },
             .hidden, .piece => return null,
@@ -1262,18 +1226,13 @@ pub const Window = struct {
         return result;
     }
 
-    fn entryPlan(entry: Entry) Plan {
-        if (entry.provisional and entry.text.bytes.len == 0) return .{ .head = 0, .length = 0 };
-        return plan(entry.text);
-    }
-
     const Fill = struct {
         incoming: []const Entry,
 
         fn write(self: Fill, bytes: []u8, styles: []viewport.RetainedStyle) void {
             var offset: usize = 0;
             for (self.incoming) |entry| {
-                const p = entryPlan(entry);
+                const p = plan(entry.text);
                 @memcpy(bytes[offset..][0..p.head], entry.text.bytes[0..p.head]);
                 if (entry.text.styles.len != 0) @memcpy(styles[offset..][0..p.head], entry.text.styles[0..p.head]) else @memset(styles[offset..][0..p.head], 0);
                 if (p.marker_length != 0) {
@@ -1283,10 +1242,8 @@ pub const Window = struct {
                     bytes[offset + p.head] = '\n';
                     styles[offset + p.head] = 0;
                 }
-                if (p.length > 0) {
-                    const last = offset + p.length - 1;
-                    styles[last] = viewport.seamStyle(styles[last]);
-                }
+                const last = offset + p.length - 1;
+                styles[last] = viewport.seamStyle(styles[last]);
                 offset += p.length;
             }
         }
@@ -1300,7 +1257,7 @@ pub const Window = struct {
         var added: usize = 0;
         for (incoming, 0..) |entry, i| {
             if (i != 0) std.debug.assert(incoming[i - 1].key.order(entry.key) == .lt);
-            added += entryPlan(entry).length;
+            added += plan(entry.text).length;
         }
         if (incoming.len != 0) {
             if (first != 0) std.debug.assert(self.entries[first - 1].key.order(incoming[0].key) == .lt);
@@ -1314,7 +1271,7 @@ pub const Window = struct {
             if (index < first or index >= first + remove) targets_needed += 1;
         }
         for (incoming) |entry| {
-            const p = entryPlan(entry);
+            const p = plan(entry.text);
             for (entry.messages) |target| {
                 if (target.offset < p.head) targets_needed += 1;
             }
@@ -1338,8 +1295,8 @@ pub const Window = struct {
         for (self.entries[first + incoming.len .. count]) |*entry| entry.offset = new_end + (entry.offset - old_end);
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
-            const p = entryPlan(entry);
-            self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .provisional = entry.provisional, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
+            const p = plan(entry.text);
+            self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
                 self.targets[self.target_count] = .{ .point = .{ .key = entry.key, .offset = target.offset }, .target = target.target };
@@ -1387,9 +1344,7 @@ test "feed_window edits preserve end and mid-entry Feed anchors" {
     };
     for (anchors) |anchor| {
         var window: Window = .{};
-        var provisional = testEntry(30, "abcdef\n123456");
-        provisional.provisional = true;
-        try window.append(&.{ testEntry(20, "abcdef\n123456"), provisional });
+        try window.append(&.{ testEntry(20, "abcdef\n123456"), testEntry(30, "abcdef\n123456") });
         var feed: Feed = .{ .anchor = anchor };
         try expectAnchor(&window, &feed, anchor, 30);
         try window.prepend(&.{testEntry(10, "older")});
@@ -1404,26 +1359,17 @@ test "feed_window edits preserve end and mid-entry Feed anchors" {
             feed.replace(entries[window.indexOf(.{ .position = key }).?]);
             try expectAnchor(&window, &feed, anchor, 40);
         }
-        try testing.expectEqualDeep(@as(?Key, .{ .position = 30 }), window.firstProvisional());
-        try window.replaceFrom(.{ .position = 30 }, &.{ testEntry(30, "settle\n789012"), testEntry(50, "abcdef\n123456") });
-        feed.append(window.heights(test_layout), 1, window.edges());
-        try expectAnchor(&window, &feed, anchor, 50);
-        try testing.expectEqual(@as(?Key, null), window.firstProvisional());
-        try testing.expectEqual(@as(usize, 4), window.count);
     }
 }
 
-test "feed_window replace clamps through Feed and suffix replacement can remove rows" {
+test "feed_window replace clamps the Feed anchor and trimming removes its trailing gap" {
     var window: Window = .{};
-    var provisional = testEntry(30, "a\nb\nc");
-    provisional.provisional = true;
-    try window.append(&.{ testEntry(20, "a\nb\nc"), provisional, testEntry(40, "last") });
+    try window.append(&.{ testEntry(20, "a\nb\nc"), testEntry(30, "a\nb\nc"), testEntry(40, "last") });
     var feed: Feed = .{ .anchor = .{ .at = .{ .key = .{ .position = 20 }, .line = 2, .row = 2 } } };
     try window.replace(.{ .position = 20 }, .{ .bytes = "x" });
     feed.replace(window.heights(test_layout)[0]);
     try testing.expectEqualDeep(Feed.Anchor{ .at = .{ .key = .{ .position = 20 }, .row = 1 } }, feed.anchor);
-    try window.replaceFrom(.{ .position = 30 }, &.{});
-    try testing.expectEqual(@as(usize, 1), window.count);
+    window.trim(0, 2);
     try testing.expectEqualSlices(u32, &.{1}, window.heights(test_layout)[0].lines);
     try testing.expectEqualStrings("x\n", window.text(.{ .position = 20 }).bytes);
 }
@@ -1530,39 +1476,35 @@ test "SUI-238 a staged page moves only the edge it read, and an incomplete page 
         high: u64,
         at_start: bool,
         at_end: bool,
-        forward_partial: bool,
     };
     const rows = [_]Row{
-        .{ .backward = true, .opening = false, .complete = true, .non_empty = false, .low = 3, .high = 9, .at_start = true, .at_end = false, .forward_partial = true },
-        .{ .backward = true, .opening = false, .complete = true, .non_empty = true, .low = 3, .high = 9, .at_start = true, .at_end = false, .forward_partial = true },
-        .{ .backward = true, .opening = false, .complete = false, .non_empty = false, .low = 1, .high = 9, .at_start = false, .at_end = false, .forward_partial = true },
-        .{ .backward = true, .opening = false, .complete = false, .non_empty = true, .low = 10, .high = 9, .at_start = false, .at_end = false, .forward_partial = true },
-        .{ .backward = true, .opening = true, .complete = true, .non_empty = false, .low = 3, .high = 7, .at_start = true, .at_end = true, .forward_partial = false },
-        .{ .backward = true, .opening = true, .complete = true, .non_empty = true, .low = 3, .high = 7, .at_start = true, .at_end = true, .forward_partial = false },
-        .{ .backward = true, .opening = true, .complete = false, .non_empty = false, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
-        .{ .backward = true, .opening = true, .complete = false, .non_empty = true, .low = 10, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
-        .{ .backward = false, .opening = false, .complete = true, .non_empty = false, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
-        .{ .backward = false, .opening = false, .complete = true, .non_empty = true, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
-        .{ .backward = false, .opening = false, .complete = false, .non_empty = false, .low = 1, .high = 9, .at_start = false, .at_end = false, .forward_partial = true },
-        .{ .backward = false, .opening = false, .complete = false, .non_empty = true, .low = 1, .high = 20, .at_start = false, .at_end = false, .forward_partial = true },
-        .{ .backward = false, .opening = true, .complete = true, .non_empty = false, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
-        .{ .backward = false, .opening = true, .complete = true, .non_empty = true, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
-        .{ .backward = false, .opening = true, .complete = false, .non_empty = false, .low = 1, .high = 9, .at_start = false, .at_end = false, .forward_partial = true },
-        .{ .backward = false, .opening = true, .complete = false, .non_empty = true, .low = 1, .high = 20, .at_start = false, .at_end = false, .forward_partial = true },
+        .{ .backward = true, .opening = false, .complete = true, .non_empty = false, .low = 3, .high = 9, .at_start = true, .at_end = false },
+        .{ .backward = true, .opening = false, .complete = true, .non_empty = true, .low = 3, .high = 9, .at_start = true, .at_end = false },
+        .{ .backward = true, .opening = false, .complete = false, .non_empty = false, .low = 1, .high = 9, .at_start = false, .at_end = false },
+        .{ .backward = true, .opening = false, .complete = false, .non_empty = true, .low = 10, .high = 9, .at_start = false, .at_end = false },
+        .{ .backward = true, .opening = true, .complete = true, .non_empty = false, .low = 3, .high = 7, .at_start = true, .at_end = true },
+        .{ .backward = true, .opening = true, .complete = true, .non_empty = true, .low = 3, .high = 7, .at_start = true, .at_end = true },
+        .{ .backward = true, .opening = true, .complete = false, .non_empty = false, .low = 1, .high = 7, .at_start = false, .at_end = true },
+        .{ .backward = true, .opening = true, .complete = false, .non_empty = true, .low = 10, .high = 7, .at_start = false, .at_end = true },
+        .{ .backward = false, .opening = false, .complete = true, .non_empty = false, .low = 1, .high = 7, .at_start = false, .at_end = true },
+        .{ .backward = false, .opening = false, .complete = true, .non_empty = true, .low = 1, .high = 7, .at_start = false, .at_end = true },
+        .{ .backward = false, .opening = false, .complete = false, .non_empty = false, .low = 1, .high = 9, .at_start = false, .at_end = false },
+        .{ .backward = false, .opening = false, .complete = false, .non_empty = true, .low = 1, .high = 20, .at_start = false, .at_end = false },
+        .{ .backward = false, .opening = true, .complete = true, .non_empty = false, .low = 1, .high = 7, .at_start = false, .at_end = true },
+        .{ .backward = false, .opening = true, .complete = true, .non_empty = true, .low = 1, .high = 7, .at_start = false, .at_end = true },
+        .{ .backward = false, .opening = true, .complete = false, .non_empty = false, .low = 1, .high = 9, .at_start = false, .at_end = false },
+        .{ .backward = false, .opening = true, .complete = false, .non_empty = true, .low = 1, .high = 20, .at_start = false, .at_end = false },
     };
     for (rows) |row| {
         var window: Window = .{};
         window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 1 }, .high = .{ .position = 9 }, .at_start = false, .at_end = false });
         window.settle(.forward, false, .{ .complete = true, .low = null, .high = .{ .position = 9 }, .at_start = false, .at_end = false });
-        if (row.non_empty) try window.append(&.{ testEntry(10, "a"), .{ .key = .{ .position = 20 }, .text = .{ .bytes = "b" }, .provisional = true } });
-        const provisional = window.firstProvisional();
+        if (row.non_empty) try window.append(&.{ testEntry(10, "a"), .{ .key = .{ .position = 20 }, .text = .{ .bytes = "b" } } });
         window.settle(if (row.backward) .backward else .forward, row.opening, .{ .complete = row.complete, .low = .{ .position = 3 }, .high = .{ .position = 7 }, .at_start = true, .at_end = true });
         try testing.expectEqualDeep(@as(?Key, .{ .position = row.low }), window.low);
         try testing.expectEqualDeep(@as(?Key, .{ .position = row.high }), window.high);
         try testing.expectEqual(row.at_start, window.edges().start);
         try testing.expectEqual(row.at_end, window.edges().end);
-        try testing.expectEqual(row.forward_partial, window.forward_partial);
-        try testing.expectEqualDeep(provisional, window.firstProvisional());
     }
 }
 
@@ -1582,7 +1524,6 @@ test "reveal replaces both page edges with the retained window" {
                 try testing.expectEqualDeep(expected_high, window.high);
                 try testing.expectEqual(complete and started_at_start, window.edges().start);
                 try testing.expectEqual(complete, window.edges().end);
-                try testing.expectEqual(!complete, window.forward_partial);
                 try testing.expect(window.indexOf(.{ .position = 90 }) == null);
             }
         }
@@ -1716,16 +1657,6 @@ test "feed_window topOf and visibleFrom round-trip a scroll point through the en
     try testing.expectEqualDeep(Feed.Visible{ .first = 2 }, window.visibleFrom(null, 0, 0, test_layout, .{}));
     _ = window.placeTail(1);
     try testing.expectEqualDeep(@as(?Point, .{ .key = tail_key, .offset = 0 }), window.topOf(.{ .first = 2 }));
-}
-
-test "feed_window holdsPlaceholder stands for a message until its text arrives" {
-    const key: [36]u8 = @splat('m');
-    var window: Window = .{};
-    try window.append(&.{.{ .key = .{ .position = 10 }, .text = .{ .bytes = "" }, .provisional = true, .message_key = key }});
-    try testing.expect(window.holdsPlaceholder(key));
-    try testing.expect(!window.holdsPlaceholder(@as([36]u8, @splat('n'))));
-    try window.replace(.{ .position = 10 }, .{ .bytes = "answer" });
-    try testing.expect(!window.holdsPlaceholder(key));
 }
 
 fn totalRows(entries: []const Feed.Entry) u64 {
@@ -1920,23 +1851,23 @@ test "feed_window variable length splices move text and styles together atomical
     var rendered: viewport.Sized(64, true) = .{};
     try rendered.append("\x1b[33mC\x1b[0m");
     try rendered.prepare();
-    try window.append(&.{ testEntry(20, "b"), .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&rendered), .tight = true, .provisional = true } });
+    try window.append(&.{ testEntry(20, "b"), .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&rendered), .tight = true } });
     try window.prepend(&.{testEntry(10, "a")});
     for ([_][]const u8{ "long\nmany", "z", "", "again" }) |replacement| {
         try window.replace(.{ .position = 20 }, .{ .bytes = replacement });
         const moved = window.text(.{ .position = 30 });
         try testing.expectEqualStrings("C\n", moved.bytes);
         try testing.expectEqualDeep(viewport.CellStyle{ .foreground = .attention }, viewport.cellStyle(moved.styles[0], true));
-        try testing.expect(window.entries[2].tight and window.entries[2].provisional);
+        try testing.expect(window.entries[2].tight);
     }
     const huge: [row_capacity]u8 = @splat('x');
-    try testing.expectError(error.WindowFull, window.replaceFrom(.{ .position = 30 }, &.{ testEntry(30, &huge), testEntry(40, &huge), testEntry(50, &huge) }));
+    try testing.expectError(error.WindowFull, window.append(&.{ testEntry(35, &huge), testEntry(40, &huge), testEntry(50, &huge) }));
     try testing.expectEqual(@as(usize, 3), window.count);
-    try testing.expectEqualDeep(@as(?Key, .{ .position = 30 }), window.firstProvisional());
     try testing.expectEqualStrings("a\n", window.text(.{ .position = 10 }).bytes);
     try testing.expectEqualStrings("again\n", window.text(.{ .position = 20 }).bytes);
     try testing.expectEqualStrings("C\n", window.text(.{ .position = 30 }).bytes);
-    try window.replaceFrom(.{ .position = 30 }, &.{ testEntry(30, "settled"), testEntry(50, "e") });
+    try window.replace(.{ .position = 30 }, .{ .bytes = "settled" });
+    try window.append(&.{testEntry(50, "e")});
     window.trim(1, 1);
     try testing.expectEqualStrings("again\n", window.text(.{ .position = 20 }).bytes);
     try testing.expectEqualStrings("settled\n", window.text(.{ .position = 30 }).bytes);
@@ -1996,7 +1927,7 @@ test "feed_window styled newline drawing parity for every splice" {
         var source: viewport.Sized(256, true) = .{};
         try source.append(input);
         try source.prepare();
-        for (0..4) |operation| {
+        for (0..3) |operation| {
             var window: Window = .{};
             const entry: Entry = .{ .key = .{ .position = 10 }, .text = Text.fromDocument(&source) };
             switch (operation) {
@@ -2005,12 +1936,6 @@ test "feed_window styled newline drawing parity for every splice" {
                 2 => {
                     try window.append(&.{testEntry(10, "old")});
                     try window.replace(entry.key, entry.text);
-                },
-                3 => {
-                    var old = testEntry(10, "old");
-                    old.provisional = true;
-                    try window.append(&.{old});
-                    try window.replaceFrom(entry.key, &.{entry});
                 },
                 else => unreachable,
             }
@@ -2031,28 +1956,6 @@ test "feed_window styled newline drawing parity for every splice" {
             }
         }
     }
-}
-
-test "feed_window invisible provisional keys own replay without adding rows or adjacency gaps" {
-    const window = try testing.allocator.create(Window);
-    defer testing.allocator.destroy(window);
-    window.* = .{};
-    try window.append(&.{
-        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "a\n" }, .tight = true },
-        .{ .key = .{ .position = 20 }, .text = .{ .bytes = "" }, .provisional = true },
-        .{ .key = .{ .position = 30 }, .text = .{ .bytes = "" }, .provisional = true },
-        .{ .key = .{ .position = 40 }, .text = .{ .bytes = "b\n" }, .tight = true, .provisional = true },
-    });
-    try testing.expectEqualDeep(@as(?Key, .{ .position = 20 }), window.firstProvisional());
-    try testing.expectEqual(@as(u64, 2), totalRows(window.heights(test_layout)));
-    try testing.expectEqual(@as(usize, 0), window.heights(test_layout)[1].lines.len);
-    window.forward_partial = true;
-    try window.replaceFrom(.{ .position = 20 }, &.{testEntry(20, "z")});
-    try testing.expect(window.firstProvisional() == null);
-    try testing.expectEqual(@as(u64, 3), totalRows(window.heights(test_layout)));
-    window.trim(0, 1);
-    try testing.expect(!window.forward_partial);
-    try testing.expectEqual(@as(usize, 1), window.count);
 }
 
 test "feed_window target capacity admits whole entries atomically across trim reload and replacement" {
@@ -2078,7 +1981,7 @@ test "feed_window target capacity admits whole entries atomically across trim re
     const length = window.document.length;
     const last = window.messageAt(.{ .key = .{ .position = 32 }, .offset = targets[15].offset }).?;
     try testing.expectEqual(@as(u64, 1511), last.position);
-    const next: Entry = .{ .key = .{ .position = 33 }, .text = Text.fromDocument(&prepared), .messages = &targets, .provisional = true };
+    const next: Entry = .{ .key = .{ .position = 33 }, .text = Text.fromDocument(&prepared), .messages = &targets };
     try testing.expectError(error.WindowFull, window.append(&.{next}));
     try testing.expectError(error.WindowFull, window.prepend(&.{.{ .key = .{ .position = 0 }, .text = Text.fromDocument(&prepared), .messages = &targets }}));
     try testing.expectEqual(@as(usize, 32), window.count);
@@ -2090,13 +1993,8 @@ test "feed_window target capacity admits whole entries atomically across trim re
     try testing.expectEqual(@as(usize, 496), window.target_count);
     try window.append(&.{next});
     try testing.expectEqual(@as(usize, 512), window.target_count);
-    const before_replacement = window.document.length;
-    try testing.expectError(error.WindowFull, window.replaceFrom(next.key, &.{ next, .{ .key = .{ .position = 34 }, .text = Text.fromDocument(&prepared), .messages = &targets } }));
-    try testing.expectEqual(before_replacement, window.document.length);
-    try testing.expectEqualDeep(@as(?Key, next.key), window.firstProvisional());
-    try testing.expectEqual(@as(usize, 512), window.target_count);
     targets[0].target.position = 9000;
-    try window.replaceFrom(next.key, &.{.{ .key = next.key, .text = Text.fromDocument(&prepared), .messages = &targets }});
+    _ = try window.showTool(next.key, true, .{}, next.text, next.images, &targets, next.pieces);
     try testing.expectEqual(@as(usize, 512), window.target_count);
     try testing.expectEqual(@as(u64, 9000), window.messageAt(.{ .key = next.key, .offset = 0 }).?.position);
     window.trim(0, 1);
@@ -2113,8 +2011,7 @@ test "feed_window rows answer positionAtWith for every screen row from every fir
     var window: Window = .{};
     var tight = testEntry(30, "tight one\ntight two two two\n");
     tight.tight = true;
-    var empty = testEntry(35, "");
-    empty.provisional = true;
+    const empty = testEntry(35, "");
     try window.append(&.{
         testEntry(10, "alpha beta gamma delta epsilon zeta\n\nshort\n"),
         .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&tool), .tight = true },
@@ -2268,11 +2165,10 @@ test "feed_window consecutive tool rows stay adjacent folded or open across ever
             try second.prepare();
             var window: Window = .{};
             try window.append(&.{.{ .key = .{ .position = 30 }, .text = Text.fromDocument(&second), .tight = b == .succeeded }});
-            try window.prepend(&.{.{ .key = .{ .position = 20 }, .text = .{ .bytes = "" }, .provisional = true }});
             try window.prepend(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&first), .tight = a == .succeeded }});
             try window.append(&.{.{ .key = .{ .position = 40 }, .text = Text.fromDocument(&second), .tight = b == .succeeded }});
             try testing.expectEqual(@as(u1, 0), window.gapAfter(0));
-            try testing.expectEqual(@as(u1, 0), window.gapAfter(2));
+            try testing.expectEqual(@as(u1, 0), window.gapAfter(1));
             _ = window.heights(.{ .width = 40, .method = .unicode });
             var screen: TestScreen = .{};
             window.draw(.{ .first = 0 }, screen.window(40, 8), false, .{}, .{}, null);
