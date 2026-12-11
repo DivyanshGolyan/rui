@@ -946,7 +946,10 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
         if (mode == .pages) try std.testing.expectEqual(@as(usize, 10), fixture.review_calls);
         if (mode == .oversized_page) try std.testing.expectEqual(@as(usize, 1), fixture.check_calls);
     }
-    var observer = watch.Watch.init(allocator, .{}, 1);
+    var files: @import("github_watch_history.zig").TestFiles = undefined;
+    try files.init();
+    defer files.deinit();
+    var observer = watch.Watch.init(allocator, .{}, 1, files.history());
     defer observer.deinit();
     const link_prefix = "<https://api.github.com/repos/org/repo/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?per_page=100&filter=all&page=";
     const next_link = link_prefix ++ "11>; rel=\"next\"";
@@ -1248,5 +1251,47 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         try std.testing.expectEqual(case.terminal_discussion and !case.deferred_queue, observed.observation.discussion_samples.len > 0);
         try std.testing.expectEqual(if (case.actions) watch.Coverage.complete else .partial, observed.observation.attempts.coverage);
         try std.testing.expectEqual(case.rate_hint or case.deferred_queue, backoff.retry_at != null);
+    }
+}
+
+test "PRW-5 normalized check reruns publish a typed disk-history transition" {
+    const a = std.testing.allocator;
+    const head: watch.Digest = @splat(0xaa);
+    var files: @import("github_watch_history.zig").TestFiles = undefined;
+    try files.init();
+    defer files.deinit();
+    var watcher = watch.Watch.init(a, .{}, 0, files.history());
+    defer watcher.deinit();
+
+    var rows: [2]watch.ObservedCheck = undefined;
+    var checks: parse.Checks = .{ .items = &rows };
+    var observed: watch.Watch.Event = .{ .observed = .{ .seen_at = 0, .remaining_ms = 60_000, .observation = .{
+        .observed_at = 0,
+        .head_before = head,
+        .head_after = head,
+        .lifecycle = .open,
+        .checks = &.{},
+        .runs_coverage = .complete,
+        .statuses_coverage = .complete,
+        .reviews = &.{},
+        .reviews_coverage = .complete,
+        .review_requested = false,
+    } } };
+    for ([_][]const u8{ "failure", "success" }, 1..) |conclusion, run_id| {
+        const body = try std.fmt.allocPrint(a, "{{\"total_count\":1,\"check_runs\":[{{\"head_sha\":\"{x}\",\"id\":{d},\"app\":{{\"id\":7}},\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"{s}\"}}]}}", .{ &head, run_id, conclusion });
+        defer a.free(body);
+        const doc = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer doc.deinit();
+        _ = try parse.checks(doc.value, head, &checks);
+        observed.observed.observation.checks = rows[0..checks.len];
+        const decision = watcher.step(observed);
+        if (run_id == 1) {
+            try std.testing.expect(decision == .wait_ms);
+        } else {
+            const change = decision.report.detail.check_changed;
+            try std.testing.expectEqual(2, change.check.id);
+            try std.testing.expectEqual(watch.RunConclusion.success, change.check.state.check_run.completed);
+            try std.testing.expectEqual(null, change.previous);
+        }
     }
 }

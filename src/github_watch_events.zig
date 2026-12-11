@@ -1,4 +1,5 @@
 const std = @import("std");
+const TestFiles = @import("github_watch_history.zig").TestFiles;
 const watch = @import("github_pr_watch.zig");
 
 pub fn readEvent(reader: *std.Io.Reader, buffer: []u8) ![]const u8 {
@@ -36,7 +37,10 @@ test "streamed PR watch delivery preserves typed event order after comparison is
     var queue: [2048]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&queue);
     const count = blk: {
-        var state = watch.Watch.init(std.testing.allocator, .loopback, 0);
+        var state_files: TestFiles = undefined;
+        try state_files.init();
+        defer state_files.deinit();
+        var state = watch.Watch.init(std.testing.allocator, .loopback, 0, state_files.history());
         defer state.deinit();
         var count: usize = undefined;
         try state.stageObservation(baseline, &writer, &count);
@@ -47,7 +51,10 @@ test "streamed PR watch delivery preserves typed event order after comparison is
     };
     try std.testing.expectEqual(2, count);
 
-    var expected = watch.Watch.init(std.testing.allocator, .loopback, 0);
+    var expected_files: TestFiles = undefined;
+    try expected_files.init();
+    defer expected_files.deinit();
+    var expected = watch.Watch.init(std.testing.allocator, .loopback, 0, expected_files.history());
     defer expected.deinit();
     _ = expected.step(.{ .observed = .{ .observation = baseline, .seen_at = 0, .remaining_ms = 1000 } });
     var typed = expected.step(.{ .observed = .{ .observation = merged, .seen_at = 0, .remaining_ms = 1000 } });
@@ -76,7 +83,10 @@ test "streamed PR watch delivery preserves typed event order after comparison is
 }
 
 test "streamed PR watch drains the committed prefix after an incomplete queue write" {
-    var state = watch.Watch.init(std.testing.allocator, .loopback, 0);
+    var state_files: TestFiles = undefined;
+    try state_files.init();
+    defer state_files.deinit();
+    var state = watch.Watch.init(std.testing.allocator, .loopback, 0, state_files.history());
     defer state.deinit();
     var queue: [192]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&queue);

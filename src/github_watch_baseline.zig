@@ -3,6 +3,7 @@ const pr = @import("github_pr_watch.zig");
 const discussion = @import("github_discussion.zig");
 const compare = @import("github_discussion_compare.zig");
 const Watch = pr.Watch;
+const TestFiles = @import("github_watch_history.zig").TestFiles;
 const Writer = std.Io.Writer;
 const Reader = std.Io.Reader;
 const magic = "RUIW\x01";
@@ -23,7 +24,10 @@ pub fn load(watch: *Watch, r: *Reader) !void {
 
 test "watch baseline restores typed rows, omitted scope coverage and initialized prefixes" {
     const a = std.testing.allocator;
-    var old = Watch.init(a, .{}, 1);
+    var files: TestFiles = undefined;
+    try files.init();
+    defer files.deinit();
+    var old = Watch.init(a, .{}, 1, files.history());
     defer old.deinit();
     old.pull = .{ .head = @splat(0x13), .lifecycle = .draft };
     old.reviews = .approved;
@@ -49,7 +53,7 @@ test "watch baseline restores typed rows, omitted scope coverage and initialized
     var bytes: [1024]u8 = undefined;
     var writer: Writer = .fixed(&bytes);
     try save(&old, &writer);
-    var restored = Watch.init(a, .{}, 99);
+    var restored = Watch.init(a, .{}, 99, files.history());
     defer restored.deinit();
     var reader: Reader = .fixed(writer.buffered());
     try load(&restored, &reader);
@@ -64,7 +68,7 @@ test "watch baseline restores typed rows, omitted scope coverage and initialized
     try std.testing.expectEqual(0, (try restored.discussion_state.?.observe(empty, &events, &pending)).len);
     for (0..writer.buffered().len) |n| {
         var truncated: Reader = .fixed(writer.buffered()[0..n]);
-        var partial = Watch.init(a, .{}, 0);
+        var partial = Watch.init(a, .{}, 0, files.history());
         defer partial.deinit();
         try std.testing.expectError(error.EndOfStream, load(&partial, &truncated));
     }
@@ -73,50 +77,20 @@ test "watch baseline restores typed rows, omitted scope coverage and initialized
 const workflow_poll = @import("github_workflow_poll.zig");
 
 pub fn saveWorkflow(state: *const workflow_poll.State, w: *Writer) !void {
-    const encoder: codec.Encoder = .{ .writer = w };
-    try encoder.write(state.head);
-    try encoder.write(@as(u64, state.rotation));
-    try encoder.count(state.len);
-    for (state.confirmed[0..state.len]) |row| try encoder.write(row);
+    try state.writeCheckpoint(codec.Encoder{ .writer = w });
 }
 
 pub fn loadWorkflow(state: *workflow_poll.State, r: *Reader) !void {
     var d: Decoder = .{ .r = r };
-    state.head = try d.read(@TypeOf(state.head));
-    state.rotation = std.math.cast(usize, try d.read(u64)) orelse return error.InvalidBaseline;
-    const n = try d.count(state.confirmed.len);
-    for (state.confirmed[0..n]) |*row| row.* = try d.read(@TypeOf(row.*));
-    state.len = n;
-}
-
-test "watch baseline restores confirmed and revoked workflow attribution" {
-    const a = std.testing.allocator;
-    const old = try a.create(workflow_poll.State);
-    defer a.destroy(old);
-    old.init();
-    old.selectHead(@splat(17));
-    old.rotation = 239;
-    old.len = 2;
-    old.confirmed[0] = .{ .run = @fromBackingInt(102), .digest = @splat(8) };
-    old.confirmed[0].transition(.corroborated);
-    old.confirmed[1] = .{ .run = @fromBackingInt(103), .digest = @splat(7) };
-    old.confirmed[1].transition(.contradicted);
-    var bytes: [128]u8 = undefined;
-    var writer: Writer = .fixed(&bytes);
-    try saveWorkflow(old, &writer);
-    var reader: Reader = .fixed(writer.buffered());
-    const restored = try a.create(workflow_poll.State);
-    defer a.destroy(restored);
-    restored.init();
-    try loadWorkflow(restored, &reader);
-    try std.testing.expectEqualDeep(old.head, restored.head);
-    try std.testing.expectEqual(old.rotation, restored.rotation);
-    try std.testing.expectEqualDeep(old.confirmed[0..old.len], restored.confirmed[0..restored.len]);
+    try state.readCheckpoint(&d);
 }
 
 test "watch baseline restores independent discussion coverage for removal" {
     const a = std.testing.allocator;
-    var initial = Watch.init(a, .{}, 1);
+    var files: TestFiles = undefined;
+    try files.init();
+    defer files.deinit();
+    var initial = Watch.init(a, .{}, 1, files.history());
     defer initial.deinit();
     initial.discussion_state = try compare.State.init(a, 8, 16, 1024);
     const state = &initial.discussion_state.?;
@@ -134,7 +108,7 @@ test "watch baseline restores independent discussion coverage for removal" {
     var bytes: [256]u8 = undefined;
     var writer: Writer = .fixed(&bytes);
     try save(&initial, &writer);
-    var restored = Watch.init(a, .{}, 0);
+    var restored = Watch.init(a, .{}, 0, files.history());
     defer restored.deinit();
     var reader: Reader = .fixed(writer.buffered());
     try load(&restored, &reader);
@@ -170,13 +144,13 @@ test "watch baseline restores transitions against independent disk histories" {
     var writer: Writer = .fixed(&bytes);
     {
         var history = History.init(runs, statuses);
-        var initial = Watch.initWithHistory(a, .{}, 7, .of(&history));
+        var initial = Watch.init(a, .{}, 7, .of(&history));
         defer initial.deinit();
         try std.testing.expect(initial.step(event) == .wait_ms);
         try save(&initial, &writer);
     }
     var history = History.init(runs, statuses);
-    var restored = Watch.initWithHistory(a, .{}, 8, .of(&history));
+    var restored = Watch.init(a, .{}, 8, .of(&history));
     defer restored.deinit();
     var reader: Reader = .fixed(writer.buffered());
     try load(&restored, &reader);
