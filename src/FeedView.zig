@@ -3463,7 +3463,7 @@ fn wideWrappedLinks() !void {
     const glyph = "👩‍💻";
     const uri = "https://example.com/wide";
     var grid: viewport.Sized(512, true) = .{};
-    try grid.append(T.body_on ++ T.TableMark.left.code() ++ T.link_open ++ uri ++ T.link_end ++ glyph ++ T.link_close ++ T.TableMark.row.code() ++ glyph ++ T.body_off ++ "\n");
+    try grid.append(comptime T.body_on ++ T.TableMark.left.code() ++ T.link_open ++ uri ++ T.link_end ++ glyph ++ T.link_close ++ T.TableMark.row.code() ++ glyph ++ T.body_off ++ "\n");
     try grid.prepare();
     try window.replace(.{ .position = 1 }, resident.Text.fromDocument(&grid));
     for ([_]u16{ 1, 8, 1 }) |width| {
