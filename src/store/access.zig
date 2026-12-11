@@ -26,9 +26,7 @@ pub const Positions = struct {
     encoded: session_state.detail.Bytes = undefined,
     effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
     opened_call: u64 = 0,
-    context: ?Context = null,
-
-    pub const Context = struct { text: []const u8, base_position: u64 };
+    context: ?struct { text: []const u8, base_position: u64 } = null,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
@@ -71,6 +69,10 @@ pub const Positions = struct {
             .context = if (self.context) |context| context.text else "",
             .context_base_position = if (self.context) |context| context.base_position else 0,
         };
+    }
+
+    pub fn writeContext(self: *Positions, text: []const u8, base_position: u64) void {
+        self.context = .{ .text = text, .base_position = base_position };
     }
 
     pub fn firstTaken(self: *const Positions) u64 {

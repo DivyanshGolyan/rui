@@ -1442,7 +1442,7 @@ pub const SettleSuccess = struct {
         const context = try settledContext(row, s.purpose, turn_policy.Resolution.of(output_fact), usage, last_item);
         const batch = t.input.batch;
         batch.context = context.encode();
-        s.positions.context = .{ .text = batch.context.slice(), .base_position = if (context.base) |base| base.position else 0 };
+        s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else 0);
         const rejected_from = s.first_item_position + output.item_count;
         const newest = s.positions.head.next_position.get() + s.positions.taken - 1;
         if (newest >= rejected_from) r.write(tool_fulfillment.group_entry, .{ .session = row.session, .operation = binding.operation_id, .position = newest });
