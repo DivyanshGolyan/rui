@@ -944,7 +944,7 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
 
     usage.begin(work, 1);
     usage.begin(home, 1);
-    usage.refuseModel(work, "gpt-6-sol", 1);
+    usage.noteModelOutcome(work, "gpt-6-sol", 1, .refused);
     {
         var out = std.Io.Writer.fixed(&bytes);
         try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
@@ -957,7 +957,7 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
         );
     }
 
-    usage.succeedModel(work, "gpt-6-sol", 1);
+    usage.noteModelOutcome(work, "gpt-6-sol", 1, .served);
     {
         var out = std.Io.Writer.fixed(&bytes);
         try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
@@ -965,7 +965,7 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), sol ++ "[]") != null);
     }
 
-    usage.refuseModel(work, "gpt-6-sol", 1);
+    usage.noteModelOutcome(work, "gpt-6-sol", 1, .refused);
     usage.begin(work, 2);
     {
         var out = std.Io.Writer.fixed(&bytes);
@@ -994,7 +994,7 @@ test "a model-list render neither records nor clears a refusal, however often it
         try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), marked) == null);
     }
-    usage.refuseModel(work, "gpt-6-sol", 1);
+    usage.noteModelOutcome(work, "gpt-6-sol", 1, .refused);
     for (0..2) |_| {
         var out = std.Io.Writer.fixed(&bytes);
         try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
@@ -1088,7 +1088,7 @@ fn controlSubject(comptime kind: command_spec.CommandKind, command: *const @Fiel
 
 fn renderModelList(out: protocol.JsonOut, lists: *ModelLists, usage: *ConnectionUsage, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
     out.writer.writeAll(protocol.model_list_reply.head) catch return error.BufferTooLarge;
-    _ = lists.render(out.writer, facts, usage, null) catch return error.BufferTooLarge;
+    _ = lists.write(out.writer, facts, usage, .{ .providers = null }) catch return error.BufferTooLarge;
     out.writer.writeAll(protocol.model_list_reply.tail) catch return error.BufferTooLarge;
 }
 
@@ -1102,7 +1102,7 @@ fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *Connect
             status = .stale_instance;
             writer.writeAll("[]") catch return error.BufferTooLarge;
         } else {
-            const result = lists.render(writer, facts, usage, .{ .name = request.connection.?, .generation = generation }) catch return error.BufferTooLarge;
+            const result = lists.write(writer, facts, usage, .{ .providers = .{ .name = request.connection.?, .generation = generation } }) catch return error.BufferTooLarge;
             status = result.status();
             cause = result.cause();
             if (!result.listed()) writer.writeAll("[]") catch return error.BufferTooLarge;

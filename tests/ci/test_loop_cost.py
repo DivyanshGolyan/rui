@@ -84,6 +84,12 @@ class CostTest(unittest.TestCase):
             with self.subTest(head=head):
                 self.assertEqual(loop_cost.compare([statements(1200)], [statements(head)]).regressed, regressed)
 
+    def test_compare_shows_the_target_beside_its_measures(self):
+        lines = loop_cost.compare([run()], [run()]).lines
+        self.assertTrue(any(line.startswith("statements_per_call") and line.endswith("target 24") for line in lines))
+        self.assertTrue(any(line.startswith("connection_ms_per_call") and line.endswith("target 10") for line in lines))
+        self.assertFalse(any(line.startswith("loop_ms_per_call") and "target" in line for line in lines))
+
     def test_compare_judges_medians(self):
         base = [run(loop_s=4.0), run(loop_s=4.1), run(loop_s=9.0)]
         head = [run(loop_s=4.2), run(loop_s=20.0), run(loop_s=4.3)]

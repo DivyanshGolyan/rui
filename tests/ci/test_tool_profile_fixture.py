@@ -191,20 +191,29 @@ class LifecycleTest(unittest.TestCase):
                 with fixture.mysql_world(INPUTS, "test", call_ceiling=2):
                     pass
 
-    def test_failed_host_start_closes_the_endpoint_and_fixture_root(self):
+    def test_failed_start_closes_the_endpoint_and_fixture_root(self):
         endpoint = Mock(server_port=1)
+        worker = Mock()
         with tempfile.TemporaryDirectory() as parent:
             root = Path(parent) / "world"
-            root.mkdir()
             with patch.object(fixture.overview_fixture, "screen_fixture_root", return_value=root), \
-                    patch.object(fixture.overview_fixture.fixture, "SuccessEndpoint", return_value=endpoint), \
-                    patch.object(fixture.overview_fixture.threading, "Thread"), \
+                    patch.object(fixture.overview_fixture.threading, "Thread", return_value=worker), \
                     patch.object(fixture.overview_fixture.codex_fixture, "credentials"):
-                with self.assertRaisesRegex(RuntimeError, "launch failed"):
-                    fixture.overview_fixture.World("test", host_factory=Mock(side_effect=RuntimeError("launch failed")))
-            self.assertFalse(root.exists())
-        endpoint.shutdown.assert_called_once_with()
-        endpoint.server_close.assert_called_once_with()
+                for thread_fails in (False, True):
+                    with self.subTest(thread_fails=thread_fails):
+                        root.mkdir()
+                        endpoint.reset_mock()
+                        worker.start.side_effect = RuntimeError("thread failed") if thread_fails else None
+                        failure = "thread failed" if thread_fails else "launch failed"
+                        with self.assertRaisesRegex(RuntimeError, failure):
+                            fixture.overview_fixture.World("test", host_factory=Mock(side_effect=RuntimeError("launch failed")),
+                                                           endpoint_factory=Mock(return_value=endpoint))
+                        self.assertFalse(root.exists())
+                        if thread_fails:
+                            endpoint.shutdown.assert_not_called()
+                        else:
+                            endpoint.shutdown.assert_called_once_with()
+                        endpoint.server_close.assert_called_once_with()
 
     def test_database_drop_waits_for_the_host_lock(self):
         store = fixture.MysqlStore(INPUTS, Path("/tmp/runtime"))
@@ -222,10 +231,17 @@ class MatrixTest(unittest.TestCase):
         def worlds():
             yield [("sqlite", sqlite), ("mysql", mysql)]
 
-        names = ("fresh_callers", "model_discovery", "restrictions", "discovery", "attached_child")
+        names = ("fresh_callers", "model_discovery", "restrictions", "discovery", "attached_child", "child_model_refusal")
         mocks = {name: Mock() for name in names}
-        with patch.object(cases, "profile_worlds", worlds), patch.multiple(cases, **mocks):
+        mocks["refused_child_routes"] = Mock()
+        mocks["model_choice_refresh"] = Mock()
+        inherited = Mock()
+        with patch.object(cases, "profile_worlds", worlds), patch.object(cases, "inherited_choice_does_not_seed", inherited), \
+                patch.multiple(cases, **mocks):
             cases.main()
+        inherited.assert_called_once_with()
+        mocks.pop("refused_child_routes").assert_called_once_with()
+        self.assertEqual(mocks.pop("model_choice_refresh").call_args_list, [call(), call(prewarm=True)])
         for name, scenario in mocks.items():
             with self.subTest(scenario=name):
                 self.assertEqual(scenario.call_args_list, [call(sqlite, "sqlite"),
