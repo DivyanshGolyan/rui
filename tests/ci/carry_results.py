@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -65,6 +66,12 @@ def carried(entry, fast_targets, select, tested=candidate):
     return sorted(set(fast_targets) & set(entry["targets"]) - since)
 
 
+# GitHub: the artifact URL redirects to signed storage, which refuses the API token.
+class Unredirected(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
 def github(token):
     def api(path):
         request = urllib.request.Request("https://api.github.com/" + path,
@@ -75,7 +82,14 @@ def github(token):
 
     def download(url):
         request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(request, timeout=60) as response:
+        try:
+            urllib.request.build_opener(Unredirected).open(request, timeout=30)
+            raise ValueError("The artifact URL did not redirect to its download")
+        except urllib.error.HTTPError as redirect:
+            if redirect.code != 302:
+                raise
+            location = redirect.headers["Location"]
+        with urllib.request.urlopen(location, timeout=60) as response:
             with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
                 return json.loads(archive.read(ARTIFACT + ".json"))
     return api, download

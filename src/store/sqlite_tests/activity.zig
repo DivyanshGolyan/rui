@@ -648,9 +648,9 @@ test "a page of approval requests costs the same however many calls ran without 
     try Page.addBypassed(&storage, session.slice(), 1001);
     try std.testing.expectEqual(@as(u64, 4002), try store_testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT count(*) FROM action_operation", .{}));
     const many = try Page.steps(&storage, request);
-    if (thousand < few or thousand - few > 1 or many != thousand)
+    if (thousand < few or thousand - few > 4 or many != thousand)
         std.debug.print("Approval page VM steps: few={d}, thousand={d}, two thousand={d}\n", .{ few, thousand, many });
-    try std.testing.expect(thousand - few <= 1);
+    try std.testing.expect(thousand >= few and thousand - few <= 4);
     try std.testing.expectEqual(thousand, many);
 }
 

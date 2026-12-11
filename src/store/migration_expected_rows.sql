@@ -68,7 +68,7 @@ INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_posi
 INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) VALUES
 (1,0,0,1,1,11,NULL,3);
 INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,attempt_ordinal,bash_timeout_override_ms,attempt_timeout_ms,sender_handle,resolution_code,resolution_content_id,acceptance_position,attempt_at,decided_at,resolved_at,approval_position) VALUES
-(1,2,0,'brhkcj',1,1,1,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1793781720,NULL,4),
-(2,2,1,'brhkcj',1,1,0,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,5);
+(1,2,0,'brhkcj',1,1,1,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1793781720,0,4),
+(2,2,1,'brhkcj',1,1,0,0,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,0,5);
 
 UPDATE session SET obligation_since=1793781720 WHERE session_ref='brhkcj';
