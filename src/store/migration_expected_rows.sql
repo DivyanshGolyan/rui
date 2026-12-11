@@ -17,9 +17,9 @@ INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES
 INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES
 (1,'bash','','rui','','',0,0,14,15),
 (2,'web_search','','provider','','',0,0,1,1);
-INSERT INTO tool_set(tool_set_id,digest,member_count) VALUES
-(2,X'00c23c67862b358a2f0bfda4ae173e793dcc7a69b18f391f036d0b9173f528d8',1),
-(4,X'069c6c0ca602ebbf548b79324e0aed8dcdcf9a550986a4ab362080047121216f',2);
+INSERT INTO tool_set(tool_set_id,digest,member_count,detail) VALUES
+(2,X'00c23c67862b358a2f0bfda4ae173e793dcc7a69b18f391f036d0b9173f528d8',1,json_object('rui',json_array('bash'),'provider',json_array(),'mcp',json_array(),'app',json_array(),'imported',json_array())),
+(4,X'069c6c0ca602ebbf548b79324e0aed8dcdcf9a550986a4ab362080047121216f',2,json_object('rui',json_array('bash'),'provider',json_array('web_search'),'mcp',json_array(),'app',json_array(),'imported',json_array()));
 INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) VALUES
 (2,0,1),
 (4,0,1),

@@ -36,6 +36,27 @@ const insert_set = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+pub fn detailSql(comptime set_column: []const u8) []const u8 {
+    comptime {
+        var members: []const u8 = "";
+        for (std.enums.values(tool_record.Owner)) |owner| {
+            members = members ++ (if (members.len == 0) "" else ",") ++ "'" ++ @tagName(owner) ++ "',@json(coalesce((SELECT @json_list(tool.name) FROM tool_set_member member " ++
+                "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ " AND tool.owner='" ++ @tagName(owner) ++ "'),json_array()))";
+        }
+        return "json_object(" ++ members ++ ")";
+    }
+}
+
+const write_detail = rsql.Write(.{
+    .sql = "UPDATE tool_set SET detail=" ++ detailSql("?1") ++ " WHERE tool_set_id=?1",
+    .Args = struct { id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub fn providerCountSql(comptime set_alias: []const u8) []const u8 {
+    return "@json_length(" ++ set_alias ++ ".detail,'$.provider')";
+}
+
 pub fn offeredSetSql(comptime revision_alias: []const u8) []const u8 {
     return "coalesce(" ++ revision_alias ++ ".loaded_tool_set_id," ++ revision_alias ++ ".tool_set_id)";
 }
@@ -337,6 +358,7 @@ pub fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, d
             .wait_ms = policy.wait_ms,
         }, 1);
     }
+    a.write(write_detail, .{ .id = set_id });
 }
 
 pub const AppSet = struct {
@@ -466,6 +488,7 @@ pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64,
     var names = selection.names.iterator();
     var ordinal: u64 = 0;
     while (names.next()) |name| : (ordinal += 1) a.writeCount(insert_selected_member, .{ .set = set_id, .ordinal = ordinal, .source = source_set, .name = name, .app = app_set }, 1);
+    a.write(write_detail, .{ .id = set_id });
     return set_id;
 }
 
@@ -600,6 +623,7 @@ pub const Interning = struct {
             a.writeCount(insert_selected_member, .{ .set = id, .ordinal = ordinal, .source = member.source, .name = member.name.slice(), .app = 0 }, 1);
             ordinal += 1;
         }
+        a.write(write_detail, .{ .id = id });
         interning.inserted = true;
         return id;
     }

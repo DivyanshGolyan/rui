@@ -368,6 +368,7 @@ pub fn validRemoteName(each: *const Record) bool {
 pub const prefix_separator = "__";
 
 pub const max_host_tool_records = 1024;
+pub const max_set_detail_bytes = max_host_tool_records * (max_name_bytes + 4) + 128;
 
 pub const bash_record: Record = .{
     .name = "bash",
