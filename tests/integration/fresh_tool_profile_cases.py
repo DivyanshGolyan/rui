@@ -211,12 +211,12 @@ def inherited_choice_does_not_seed():
         replies = InheritedChoiceReplies(preset)
         with overview_fixture.world("choice-provenance", replies, host_factory=start_host,
                                     endpoint_factory=ChoiceEndpoint, call_ceiling=2) as w:
-            for name in ("alpha", "beta"):
+            for name in ("codex", "alpha", "beta"):
                 ticket = h2_fixture.closed_host_request(ready["socket"], w.store, "model_list", mode="refresh", connection=name)
                 def refreshed():
                     result = h2_fixture.closed_host_request(ready["socket"], w.store, "model_list", mode="observe", connection=name,
                                                            instance=ticket["instance"], generation=ticket["generation"])
-                    return result if result["status"] == "succeeded" else None
+                    return result if result["status"] == ("unlisted" if name == "codex" else "succeeded") else None
                 wait_for(refreshed, "live model list for " + name)
             listing = h2_fixture.closed_host_request(ready["socket"], w.store, "model_list")
             sources = {entry["connection"]: entry for entry in listing["connections"]}
@@ -225,12 +225,12 @@ def inherited_choice_does_not_seed():
                 assert sources[name]["source"] == "live" and any(
                     model["id"] == "gpt-6-luna" for model in sources[name]["models"]), sources
             parent = w.session("--tools", "start_agent", "--permission-mode", "ask")
-            w.run("session", "send", "--session", parent, input="choice parent")
+            w.run("session", "send", "--store", w.store, "--session", parent, input="choice parent")
             finished(w, parent)
             outputs = {item["call_id"]: item["output"] for request in requests_for(w, parent)
                        for item in request["input"] if item.get("type") == "function_call_output"}
-            assert "Started " in outputs["inherited"], outputs
             assert "Multiple connections" in outputs["ambiguous"] and "ask the user" in outputs["ambiguous"], outputs
+            assert "Started " in outputs["inherited"], outputs
             listing = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
             children = [row["reference"] for row in listing if row["creator"] == parent]
             assert len(children) == 1 and children[0] in outputs["inherited"], (children, outputs)
