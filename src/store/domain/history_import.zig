@@ -6,7 +6,11 @@ const import_hold = @import("../../import_hold.zig");
 const limits = @import("../../history_import_limits.zig");
 
 pub fn importingSql(comptime session_ref: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session i WHERE i.session_ref=" ++ session_ref ++ " AND i.import_id IS NOT NULL AND i.import_sealed_at IS NULL)";
+    return "EXISTS(SELECT 1 FROM session i WHERE i.session_ref=" ++ session_ref ++ " AND " ++ importOpenSql("i") ++ ")";
+}
+
+pub fn importOpenSql(comptime session: []const u8) []const u8 {
+    return session ++ ".import_id IS NOT NULL AND " ++ session ++ ".import_sealed_at IS NULL";
 }
 
 pub const Step = struct {

@@ -712,7 +712,7 @@ const settle_facts = rsql.Read(.{
         rsql.session_head_columns ++ "," ++
         "EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL AND t.operation_id=o.operation_id) AS turn_open," ++
         "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
-        "s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing," ++
+        history_import.importOpenSql("s") ++ " AS importing," ++
         "s.permission_mode,s.revision," ++
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
@@ -1480,7 +1480,7 @@ pub const SettleSuccess = struct {
             .importing = t.facts.importing,
         }, if (t.input.imported) |item| .{ .next = t.import_next.fits, .same_session = std.mem.eql(u8, &row.session.ref, item.session) } else null);
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
-        try validateCandidate(io, output, .of(purpose, if (hostWrote(&t.facts)) .host else .provider));
+        try validateCandidate(io, output, .of(purpose, if (compaction_writer.hostWrote(t.facts.imported_call, t.facts.call_codec, t.facts.compaction_instructions)) .host else .provider));
         try t.input.batch.checkReads();
 
         const positions = try r.positions(row.session);
@@ -1543,11 +1543,6 @@ pub const SettleSuccess = struct {
     }
 };
 
-fn hostWrote(row: *const settle_facts.Row) bool {
-    const codec = row.call_codec orelse return row.imported_call;
-    return row.imported_call or compaction_writer.hostCompacts(codec, row.compaction_instructions);
-}
-
 fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, resolution: turn_policy.Resolution, usage: ?output_format.Usage, last_item: u64) error{CorruptStore}!StoredContext {
     var context = try StoredContext.decode(row.context.slice());
     const call: StoredContext.Binding = .{
@@ -1558,7 +1553,7 @@ fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, res
     const floor = if (row.floor) |value| value.get() else 0;
     const admission = row.admission_position.get();
     context.usage = .{ .counts = usage, .position = last_item, .result = admission, .floor = floor, .binding = call, .base = context.base };
-    if (purpose == .compaction and resolution == .compacted) context.base = .{ .position = admission, .floor = floor, .binding = call, .host = hostWrote(row) };
+    if (purpose == .compaction and resolution == .compacted) context.base = .{ .position = admission, .floor = floor, .binding = call, .host = compaction_writer.hostWrote(row.imported_call, row.call_codec, row.compaction_instructions) };
     return context;
 }
 
