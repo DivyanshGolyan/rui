@@ -28,10 +28,10 @@ INSERT INTO session(session_ref,workspace,provider,prefix_seal,model,instruction
 ('d8mv7p','/home/user/rui-pr6d','codex',NULL,'model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,6,1,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'d8mv7p'),
 ('brhkcj','/home/user/rui-pr6d','codex',NULL,'model-a',1,2,0,NULL,1,NULL,NULL,NULL,NULL,1793781720,6,2,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'brhkcj'),
 ('rhvzwc','/home/user/rui-pr6d','codex',NULL,'model-a',1,4,1,NULL,1,NULL,NULL,NULL,NULL,1793781720,2,3,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL,'rhvzwc');
-INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count) VALUES
-('d8mv7p',1,6,0,0,0),
-('brhkcj',1,6,2,0,2),
-('rhvzwc',1,2,0,0,0);
+INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,context) VALUES
+('d8mv7p',1,6,0,0,0,json_object('usage',json_object('position',4,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a'))),
+('brhkcj',1,6,2,0,2,json_object('usage',json_object('position',5,'result',3,'floor',0,'provider','codex','codec','openai-responses/1','model','model-a'))),
+('rhvzwc',1,2,0,0,0,NULL);
 INSERT INTO command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,turn_id,operation_id,action_id,decision,session_ref,selected_turn_id,stop_position,admission_cutoff,action_cutoff,stopped_at,parent_caused) VALUES
 ('fixture-answer-config',1,'d8mv7p',X'da30d53055d72b570beed083a96a9fbff59605a11f6606d8c06009c43a705489',NULL,NULL,1,'',1,1,1,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
 ('fixture-answer-key',2,'d8mv7p',X'f1c556d56340cf43f947a5c7efa143b121b78165d59292dc801d9331b8e7206a',2,NULL,1,'',0,0,2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
