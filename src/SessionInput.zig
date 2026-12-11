@@ -228,10 +228,10 @@ fn accept(self: *Self, comptime Action: type, outcome: keymap.Outcome(Action), a
     if (outcome != .submit) return .{ .editor = outcome };
     const bytes = self.composition().bytes;
     if (self.draftEmpty()) return .{ .editor = outcome };
-    if (self.images().len == 0) switch (slash_commands.draftOf(bytes)) {
+    switch (slash_commands.draftOf(bytes)) {
         .command => return if (admits.command) .command else .busy,
         .message, .word => {},
-    };
+    }
     if (!admits.message or self.drafts.lent()) return .busy;
     return .{ .message = self.seal(bytes.len, self.composition().cursor) };
 }
@@ -262,8 +262,13 @@ fn seal(self: *Self, length: usize, cursor: usize) Ticket {
 }
 
 pub fn clear(self: *Self) void {
+    self.attachments[self.drafts.bank()].deinit();
+    self.clearText();
+}
+
+pub fn clearText(self: *Self) void {
     self.editors[self.drafts.bank()] = self.empty(self.drafts.bank());
-    self.dropImages();
+    self.changed();
 }
 
 pub fn discardDraft(self: *Self) void {
@@ -282,11 +287,6 @@ pub fn dropImage(self: *Self, index: usize) void {
     const held = &self.attachments[self.drafts.bank()];
     if (index >= held.items.items.len) return;
     _ = held.items.orderedRemove(index);
-    self.changed();
-}
-
-fn dropImages(self: *Self) void {
-    self.attachments[self.drafts.bank()].deinit();
     self.changed();
 }
 
@@ -590,6 +590,28 @@ test "typed slash messages submit verbatim and exact commands dispatch" {
     }
     _ = input.typed("/new");
     try std.testing.expect(input.typed("\r") == .command);
+}
+
+test "slash commands and verbatim slash messages have the same text semantics with images" {
+    const gpa = std.testing.allocator;
+    const input = try gpa.create(Self);
+    defer gpa.destroy(input);
+    input.init();
+    defer input.deinit();
+    const image = try Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    for ([_]bool{ false, true }) |attached| {
+        if (attached) try input.addImage(image);
+        try std.testing.expectEqual(.command, std.meta.activeTag(input.typed("/copy\r")));
+        _ = input.typed("\x15");
+        const entered = input.typed("//copy\r");
+        try std.testing.expectEqual(.message, std.meta.activeTag(entered));
+        const ticket = entered.message;
+        try std.testing.expectEqualStrings("//copy", try input.message(ticket));
+        const submitted_images = try input.messageImages(ticket);
+        try std.testing.expectEqual(@intFromBool(attached), submitted_images.len);
+        if (attached) try std.testing.expectEqual(image.digest(), submitted_images[0].digest());
+        try input.release(ticket);
+    }
 }
 
 test "a slash message filling the draft can be recalled and submitted verbatim" {
