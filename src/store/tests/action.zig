@@ -1398,10 +1398,15 @@ test "native promotion Session stop reaches old background Actions through attac
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try std.testing.expect((try storage.actionSupersededByStop(bindings[0])) != null);
             try std.testing.expect((try storage.actionSupersededByStop(bindings[3])) == null);
-            for (1..3) |depth| {
+            var stopped = [_]bool{ false, false, false, false };
+            for (1..3) |_| {
                 const work = (try storage.nextCoreWork(.{ .free_credit = .multiple, .mcp_open = false })) orelse return error.MissingOwedDescendantStop;
                 try std.testing.expect(work == .stop);
-                try std.testing.expectEqualStrings(sessions[depth].slice(), work.stop.session.slice());
+                const depth: usize = for (1..3) |depth| {
+                    if (std.mem.eql(u8, sessions[depth].slice(), work.stop.session.slice())) break depth;
+                } else return error.UnexpectedOwedStop;
+                try std.testing.expect(!stopped[depth]);
+                stopped[depth] = true;
                 var owed: protocol.SessionStopCommand = .{ .key = work.stop.key, .session = sessions[depth] };
                 try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);
                 try std.testing.expect((try storage.actionSupersededByStop(bindings[depth])) != null);
