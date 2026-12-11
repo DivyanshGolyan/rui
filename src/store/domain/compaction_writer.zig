@@ -2,6 +2,7 @@ const std = @import("std");
 const codecs = @import("../../codecs.zig");
 const provider_name = @import("../../provider_name.zig");
 const replay_wire = @import("replay_wire.zig");
+const store_schema = @import("../schema.zig");
 
 pub fn instructionsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
     return "(SELECT ci.compaction_instructions_content_id FROM session_revision ci WHERE ci.session_ref=" ++ session ++ " AND ci.revision=" ++ revision ++ ")";
@@ -30,6 +31,13 @@ pub fn hostWroteSql(comptime base: []const u8) []const u8 {
 
 pub fn replaysSql(comptime base: []const u8, comptime producer: replay_wire.Side, comptime request: replay_wire.Side) []const u8 {
     return "(" ++ hostWroteSql(base) ++ " OR " ++ replay_wire.sameBindingSql(producer, request) ++ ")";
+}
+
+pub fn newestBaseSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
+    return "(SELECT selected.operation_id FROM model_call selected @index(model_call_compaction_bases) " ++
+        "WHERE selected.session_ref=" ++ session ++ " AND @seek(selected, model_call_compaction_bases, " ++ session ++ ") AND selected.purpose=1 AND " ++
+        store_schema.resolutionIs("selected.resolution_code", .compacted) ++ " AND selected.admission_position<" ++ boundary ++
+        " ORDER BY selected.admission_position DESC LIMIT 1)";
 }
 
 pub fn itemKindSql(comptime base: []const u8) []const u8 {

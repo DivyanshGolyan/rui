@@ -11,6 +11,8 @@ const admission_rule = @import("../../admission_rule.zig");
 const turn_policy = @import("../../turn_policy.zig");
 const rules = @import("../rules/rule.zig");
 const session_state = @import("../../session_state.zig");
+const operation_effort = @import("operation_effort.zig");
+const replay_wire = @import("replay_wire.zig");
 
 pub const batch = 8;
 
@@ -258,6 +260,22 @@ const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.sessio
     "WHERE NOT touched_oracle.has_state OR touched_oracle.stored_next<=touched_oracle.entry_end OR touched_oracle.stored_turn<>touched_oracle.open_turn OR touched_oracle.open_turns>1 " ++
     "OR touched_oracle.stored_call<>touched_oracle.open_call OR touched_oracle.stored_actions<>touched_oracle.open_actions";
 
+const effort_request = replay_wire.revisionSide("selected_revision");
+/// A Session's newest call keeps the effort columns the history SQL gives it.
+const effort_oracle = rsql.Read(.{
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.operation_id FROM model_call touched_oracle JOIN session_revision selected_revision " ++
+        "ON selected_revision.session_ref=touched_oracle.session_ref AND selected_revision.revision=touched_oracle.settings_revision " ++
+        "WHERE touched_oracle.session_ref" ++ in_batch ++ " AND touched_oracle.operation_id=(SELECT max(newest.operation_id) FROM model_call newest WHERE newest.session_ref=touched_oracle.session_ref) AND NOT (" ++
+        "touched_oracle.effort_source_revision=" ++ operation_effort.choiceRevisionSql("selected_revision") ++
+        " AND @same(touched_oracle.previous_reasoning_effort," ++ operation_effort.previousSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request) ++ ")" ++
+        " AND @same(touched_oracle.previous_effort_override," ++ operation_effort.previousOverrideSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request) ++ ")" ++
+        " AND touched_oracle.effort_update=(CASE WHEN selected_revision.codec='openai-responses/2' AND touched_oracle.reasoning_effort IS NOT NULL AND NOT @same(touched_oracle.reasoning_effort," ++
+        operation_effort.beforeSql("touched_oracle.session_ref", "touched_oracle.admission_position", effort_request, "touched_oracle.history_floor", "touched_oracle.reasoning_effort") ++ ") THEN 1 ELSE 0 END))",
+    .Args = Named,
+    .Row = struct { session_ref: Ref, operation_id: u64 },
+    .cardinality = .each,
+});
+
 const state_invariants = rsql.Read(.{
     .sql = state_invariants_sql,
     .Args = Named,
@@ -271,6 +289,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     stored: [batch]?session_state.State = @splat(null),
     encoded: [batch]bool = @splat(false),
     broken: ?state_invariants.Row = null,
+    effort_broken: ?u64 = null,
 
     pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
@@ -291,6 +310,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         reader.readEach(oracle_facts, named(sessions), batch, oracle);
         reader.readEach(stored_heads, named(sessions), batch, oracle);
         reader.readEach(state_invariants, named(sessions), batch, oracle);
+        reader.readEach(effort_oracle, named(sessions), batch, oracle);
     }
 
     pub fn visit(oracle: *HeadOracle, row: anytype) bool {
@@ -306,6 +326,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
                 }
             },
             state_invariants.Row => oracle.broken = row.*,
+            effort_oracle.Row => oracle.effort_broken = row.operation_id,
             else => @compileError("the head oracle reads no " ++ @typeName(@TypeOf(row.*))),
         }
         return true;
@@ -315,6 +336,10 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         if (oracle.broken) |broken| {
             std.debug.print("session {s}: {any}\n", .{ broken.session_ref.slice(), broken });
             @panic("a Session's session_state row breaks an invariant over its rows");
+        }
+        if (oracle.effort_broken) |operation| {
+            std.debug.print("model call {d}\n", .{operation});
+            @panic("a model call's effort columns differ from what its history gives");
         }
         for (oracle.ids, 0..) |*id, at| {
             if (!oracle.encoded[at]) continue;
