@@ -1,0 +1,28 @@
+[
+  {
+    "name": "drag-to-archive",
+    "size": "140x40",
+    "files": {
+      "png": "drag-to-archive@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b83a46c865eed3a04f4013c76ad8de00c326c44f",
+    "note": "A chat pressed and dragged onto Archived: the tab is shaded and the tabs line says drop here; L1 SGR press and drag",
+    "cells_sha256": "6bda1d6960c86066f388610d32ff3f78e6088d89df2c2caede113c514a4d2913"
+  },
+  {
+    "name": "drag-dropped",
+    "size": "140x40",
+    "files": {
+      "png": "drag-dropped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "b83a46c865eed3a04f4013c76ad8de00c326c44f",
+    "note": "Releasing the carried chat on Archived archives it through the archive request",
+    "cells_sha256": "1a035ed19f391a9010d13337e27e9048966e769f0c8f9f365feeccbcecab2969"
+  }
+]
