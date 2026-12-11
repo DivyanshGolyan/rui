@@ -1758,25 +1758,15 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null });
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null, null });
         defer self.queue().release();
         try handoff(context);
     }
 
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionLaunchHandoffHeld, .{ self, binding, ticket, admission });
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket, admission });
         defer self.queue().release();
         try handoff(context, watch);
-    }
-
-    fn withActionLaunchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
-        const entry = try enter(self, .none);
-        defer entry.release();
-        if (watch) |known| {
-            if (ticket == null or !self.durable(ticket.?)) try self.settle();
-            if (!self.mayHaveControl(&known.session, known.generation)) return known;
-        }
-        return dispatchFacts(self, &entry, binding, ticket);
     }
 
     fn mayHaveControl(self: *Store, session: *const change_ring.Id, since: u64) bool {
@@ -1786,19 +1776,19 @@ pub const Store = struct {
         return changes.mayHave(session, since, changes.newest, .control);
     }
 
-    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
+    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
         const entry = try enter(self, .none);
         defer entry.release();
-        return dispatchFacts(self, &entry, binding, ticket);
-    }
-
-    fn dispatchFacts(self: *Store, entry: *const Entry, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
-        var access: ReadAccess = .open(entry);
+        if (watch) |known| {
+            if (ticket == null or !self.durable(ticket.?)) try self.settle();
+            if (!self.mayHaveControl(&known.session, known.generation)) return known;
+        }
+        var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const generation = self.recordedGeneration();
-        const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
+        const facts = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
         if (ticket == null or !self.durable(ticket.?)) try self.settle();
-        return watch;
+        return facts;
     }
 
     pub fn recordedGeneration(self: *Store) u64 {
