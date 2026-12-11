@@ -37,6 +37,10 @@ pub fn rewinds(f: Facts) bool {
     return f.login and (f.failure == .connection_lost or f.failure == .group_rolled_back);
 }
 
+pub fn rewindReconnects(f: Facts, replaced: bool) bool {
+    return !replaced and f.failure != .group_rolled_back;
+}
+
 pub fn rerunAfter(ours: Owner, theirs: Owner) bool {
     return theirs.epoch == ours.epoch and theirs.commit_seq == ours.commit_seq;
 }
@@ -132,7 +136,7 @@ test "SH-102 a lost batch runs again only while unsaved and still ours, and once
     try std.testing.expectEqual(Recover.no, recover(facts, true));
 }
 
-test "SH-203 a lost connection or a group rolled back is given up and redone exactly when nothing past our last COMMIT can have landed" {
+test "SH-203 a lost connection or a group rolled back is given up and redone exactly when nothing past our last COMMIT can have landed, on the same connection only after a rollback or a replacement" {
     const failures = [_]?Failure{ null, .connection_lost, .commit_outcome_unknown, .ownership_lost, .group_rolled_back, .other };
     var rewound: usize = 0;
     for ([_]bool{ false, true }) |armed| for ([_]bool{ false, true }) |rerunnable| for ([_]bool{ false, true }) |login| for (failures) |failure| {
@@ -141,6 +145,9 @@ test "SH-203 a lost connection or a group rolled back is given up and redone exa
         try std.testing.expectEqual(want, rewinds(facts));
         if (want) rewound += 1;
         if (defers(facts)) try std.testing.expect(rewinds(facts));
+        for ([_]bool{ false, true }) |replaced| {
+            try std.testing.expectEqual(!replaced and failure != .group_rolled_back, rewindReconnects(facts, replaced));
+        }
     };
     try std.testing.expectEqual(@as(usize, 8), rewound);
     const ours: Owner = .{ .epoch = 5, .commit_seq = 9 };

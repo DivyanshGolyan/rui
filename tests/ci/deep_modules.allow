@@ -63,7 +63,6 @@ scattered-transition store/domain/model_admission.PartsPressure.Read.stream
 scattered-transition store/domain/public_parts.Reader.phase
 scattered-transition store/engine/Mysql.State.begin
 scattered-transition store/engine/Mysql.State.inline_commit
-scattered-transition store/engine/Mysql.State.replacement
 scattered-transition store/wire/mysql.Client.state
 scattered-transition wire_request.Ingress.content_state
 shallow-module SessionInput
