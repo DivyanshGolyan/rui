@@ -587,7 +587,7 @@ def main():
                 endpoint.server_close,
                 lambda: thread.join(timeout=5),
             )
-        if supported:
+        if args.running_host or supported:
             with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as database:
                 columns = {row[1] for row in database.execute("PRAGMA table_info(session_model_choice)")}
                 indexes = {row[1] for row in database.execute("PRAGMA index_list(session_model_choice)")}
