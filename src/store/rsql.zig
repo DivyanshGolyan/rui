@@ -2550,7 +2550,6 @@ fn inIndexMysql(comptime alias: []const u8, comptime index: schema.Index) []cons
         const predicate = render(.mysql, qualify(alias, index.table, index.where.?));
         return switch (schema.mysqlIndexForm(index).?) {
             .leading => alias ++ "." ++ schema.leadingColumnName(index) ++ " IS NOT NULL",
-            .unique_when => schema.mysqlKeyPart(predicate, alias ++ "." ++ columnName(index.columns[0])) ++ " IS NOT NULL",
             .plain_unique => "(" ++ predicate ++ ")",
         };
     }
@@ -4383,7 +4382,7 @@ test "@index forces only named real-column MySQL indexes, after the table or ali
         .{ "SELECT r.revision FROM session_revision r @index(session_revision_output_schema) WHERE r.session_ref=?1 AND r.output_schema_content_id=?2", "SELECT r.revision FROM session_revision r FORCE INDEX (session_revision_output_schema) WHERE r.session_ref=? AND r.output_schema_content_id=?" },
         .{ "SELECT m.admission_id FROM admission AS m @index(admission_session_order) WHERE m.session_ref=?1 AND m.turn_id>?2", "SELECT m.admission_id FROM admission AS m FORCE INDEX (admission_session_order) WHERE m.session_ref=? AND m.turn_id>?" },
         .{ "SELECT a.action_id FROM action_operation a @index(action_operation_executable) WHERE a.action_id>?1 AND a.attempt_at<=?2", "SELECT a.action_id FROM action_operation a  WHERE a.action_id>? AND a.attempt_at<=?" },
-        .{ "SELECT t.turn_id FROM turn t @index(turn_one_active_per_session) WHERE t.session_ref=?1 AND t.turn_id>?2 AND t.outcome_code IS NULL", "SELECT t.turn_id FROM turn t  WHERE t.session_ref=? AND t.turn_id>? AND t.outcome_code IS NULL" },
+        .{ "SELECT t.turn_id FROM turn t @index(turn_open) WHERE t.outcome_at=0 AND t.session_ref=?1 AND t.turn_id>?2", "SELECT t.turn_id FROM turn t FORCE INDEX (turn_open) WHERE t.outcome_at=0 AND t.session_ref=? AND t.turn_id>?" },
     }) |case| {
         const actual = comptime mysqlRendering(case[0]).rendered;
         try std.testing.expectEqualStrings(case[1], comptime actual.prepared());
@@ -4411,8 +4410,8 @@ test "@seek keys a partial index: its first column on SQLite, its _lead column o
     );
     try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 0 }, .{ .argument = 1 } }), mysql.slots);
     try std.testing.expectEqualStrings(
-        "rsql: @seek needs a partial index MySQL keeps under a _lead column, and turn_one_active_per_session is unique",
-        comptime statementError(.read, "SELECT t.turn_id FROM turn t WHERE @seek(t, turn_one_active_per_session, ?1)", struct { session: []const u8 }, struct { turn_id: u64 }).?,
+        "rsql: @seek needs a partial index MySQL keeps under a _lead column, and action_operation_sender_handle is unique",
+        comptime statementError(.read, "SELECT a.action_id FROM action_operation a WHERE @seek(a, action_operation_sender_handle, ?1)", struct { handle: []const u8 }, struct { action_id: u64 }).?,
     );
     try std.testing.expectEqualStrings(
         "rsql: @seek names no partial index turn_session_latest",
@@ -4422,16 +4421,12 @@ test "@seek keys a partial index: its first column on SQLite, its _lead column o
 
 test "@in_index states a partial index's rows: its predicate on SQLite, its seek column or key part on MySQL" {
     try std.testing.expectEqualStrings(
-        "SELECT t.turn_id FROM turn t WHERE (t.outcome_code IS NULL)",
-        comptime render(.sqlite, "SELECT t.turn_id FROM turn t WHERE @in_index(t, turn_one_active_per_session)"),
+        "SELECT a.action_id FROM action_operation a WHERE (a.acceptance_position IS NULL)",
+        comptime render(.sqlite, "SELECT a.action_id FROM action_operation a WHERE @in_index(a, action_operation_unaccepted)"),
     );
     try std.testing.expectEqualStrings(
-        "SELECT u.session_ref FROM turn u  WHERE u.turn_unpositioned_lead IS NOT NULL",
-        comptime mysqlRendering("SELECT u.session_ref FROM turn u @index(turn_unpositioned) WHERE @in_index(u, turn_unpositioned)").rendered.prepared(),
-    );
-    try std.testing.expectEqualStrings(
-        "SELECT t.turn_id FROM turn t WHERE (CASE WHEN t.outcome_code IS NULL THEN t.session_ref END) IS NOT NULL",
-        comptime mysqlRendering("SELECT t.turn_id FROM turn t WHERE @in_index(t, turn_one_active_per_session)").rendered.prepared(),
+        "SELECT a.session_ref FROM action_operation a  WHERE a.action_operation_unaccepted_lead IS NOT NULL",
+        comptime mysqlRendering("SELECT a.session_ref FROM action_operation a @index(action_operation_unaccepted) WHERE @in_index(a, action_operation_unaccepted)").rendered.prepared(),
     );
     try std.testing.expectEqualStrings(
         "SELECT a.action_id FROM action_operation a WHERE (a.sender_handle IS NOT NULL)",

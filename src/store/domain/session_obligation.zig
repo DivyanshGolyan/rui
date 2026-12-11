@@ -25,10 +25,8 @@ pub fn firstChildSql(comptime parent: []const u8, comptime exclusion: []const u8
         exclusion ++ " ORDER BY obligation_since,session_ref LIMIT 1)";
 }
 
-/// MySQL: a functional index is used only when the query repeats its expression.
 fn openTurnSql(comptime session: []const u8) []const u8 {
-    return "(SELECT admitted_at FROM admission WHERE admission_id=(SELECT t.first_admission_id FROM turn t WHERE t.session_ref=" ++ session ++
-        " AND t.outcome_code IS NULL AND (CASE WHEN t.outcome_code IS NULL THEN t.session_ref END)=" ++ session ++ "))";
+    return "(SELECT admitted_at FROM admission WHERE admission_id=(SELECT t.first_admission_id FROM turn t @index(turn_open) WHERE t.outcome_at=0 AND t.session_ref=" ++ session ++ "))";
 }
 
 fn queuedInputSql(comptime session: []const u8) []const u8 {

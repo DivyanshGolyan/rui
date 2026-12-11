@@ -207,30 +207,29 @@ test "a Host's first survey reads every open Turn's continuation marker" {
     try std.testing.expect(storage.isFenced());
 }
 
-test "tool continuation selection never visits a Turn waiting for its tool results" {
+test "tool continuation selection walks only open Turns, never closed history" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
 
+    const session = try configureTestSessionAsk(&storage, "waiting-config");
+    try submitTestMessage(&storage, &tmp, "waiting", "waiting", session.slice(), "propose");
+    const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+    try settleTwoActionsForTesting(&storage, &tmp, binding, "waiting-config");
+
     var steps: [2]i32 = undefined;
     for (&steps, 0..) |*cost, round| {
-        var name_buffer: [32]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buffer, "waiting-{d}", .{round});
-        var config_buffer: [40]u8 = undefined;
-        const config = try std.fmt.bufPrint(&config_buffer, "{s}-config", .{name});
-        const session = try configureTestSessionAsk(&storage, config);
-        try submitTestMessage(&storage, &tmp, name, name, session.slice(), "propose");
-        const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-        try settleTwoActionsForTesting(&storage, &tmp, binding, config);
-
+        try store_testing.sqlite_only.exec(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
+            "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM n WHERE v<?1) " ++
+            "SELECT ?2+v,open.session_ref,open.first_admission_id,open.input_cutoff,open.operation_id,'completed',?2+v,1 FROM n,(SELECT * FROM turn WHERE outcome_at=0) open", .{ @as(u64, if (round == 0) 1 else 200), @as(u64, 1000 * (round + 1)) });
         const select = try sqlite.prepare(storage.sqliteDatabase(), tool_continuation_selection.sql);
         defer _ = c.sqlite3_finalize(select);
         try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(select));
         cost.* = c.sqlite3_stmt_status(select, c.SQLITE_STMTSTATUS_VM_STEP, 0);
     }
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_code IS NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 202), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1", .{session.slice()}));
     try std.testing.expectEqual(steps[0], steps[1]);
 }
 

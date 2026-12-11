@@ -10,7 +10,7 @@ const per_access = change_ring.Touched.max;
 const unchecked = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s LEFT JOIN session_state checked ON checked.session_ref=s.session_ref " ++
         "WHERE s.session_ref>?1 AND (checked.detail IS NULL OR checked.detail<>?2 OR " ++
-        "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_code IS NULL)) ORDER BY s.session_ref LIMIT " ++
+        "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_at=0)) ORDER BY s.session_ref LIMIT " ++
         std.fmt.comptimePrint("{d}", .{per_access}),
     .Args = struct { after: []const u8, idle: []const u8 },
     .Row = struct { session: rsql.SessionHead },

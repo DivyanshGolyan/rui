@@ -51,7 +51,7 @@ INSERT INTO admission(admission_id,session_ref,command_key,turn_id,admitted_at,r
 (2,'brhkcj','fixture-ask-message',2,1793781720,NULL,1,6,1,NULL,NULL);
 INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,continuation_operation_id) VALUES
 (1,'d8mv7p',1,1,1,'completed',5,5,1793781720,NULL),
-(2,'brhkcj',2,2,2,NULL,NULL,NULL,NULL,NULL);
+(2,'brhkcj',2,2,2,NULL,NULL,NULL,0,NULL);
 INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,output_item_count,attempt_ordinal,auth_refresh_claimed,retry_due_at_ms,last_failure_code,resolution_code,resolution_content_id,response_id,model_evidence,request_id,usage_uncached_tokens,usage_cache_read_tokens,usage_cache_write_tokens,usage_output_tokens,interrupted_by_command_key,attempt_at,retry_scheduled_at,resolved_at,tool_set_id,context_window) VALUES
 (1,1,'d8mv7p',1,1,3,0,115200,0,NULL,1,1,0,NULL,NULL,'answer',5,NULL,X'01000000000000',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1793781720,4,128000),
 (2,2,'brhkcj',1,2,3,0,115200,0,NULL,2,1,0,NULL,NULL,'tool_proposals',NULL,NULL,X'01000000000000',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,1793781720,2,128000);

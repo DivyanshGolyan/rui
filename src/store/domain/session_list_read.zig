@@ -227,7 +227,7 @@ const ListPage = struct {
 const retry_crossings = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT s.session_ref,s.workspace_key FROM model_call o @index(model_call_retry_due) " ++
-        "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_code IS NULL " ++
+        "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
         "JOIN session s ON s.session_ref=o.session_ref " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 AND o.retry_due_at_ms<=?2 LIMIT " ++ std.fmt.comptimePrint("{d}", .{change_ring.Touched.max + 1}),
@@ -239,7 +239,7 @@ const retry_crossings = rsql.Read(.{
 const next_retry_crossing = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry_due) " ++
-        "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_code IS NULL " ++
+        "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_at=0 " ++
         "WHERE o.resolution_code IS NULL AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++
         " AND o.retry_due_at_ms>?1 " ++
         "ORDER BY o.retry_due_at_ms LIMIT 1",

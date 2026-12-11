@@ -26,7 +26,7 @@ pub fn filterSql(comptime alias: []const u8, comptime parameter: []const u8) []c
     return comptime " AND (" ++ parameter ++ "='all' OR (" ++ archivedSql(alias) ++ ")=(" ++ parameter ++ "='archived'))";
 }
 
-pub const turn_candidates_sql = "SELECT t.session_ref FROM turn t @index(turn_outcome_unpositioned) WHERE @in_index(t, turn_outcome_unpositioned)";
+pub const turn_candidates_sql = "SELECT t.session_ref FROM turn t @index(turn_outcome_unpositioned) WHERE t.outcome_position IS NULL";
 pub const unaccepted_action_candidates_sql = "SELECT a.session_ref FROM action_operation a @index(action_operation_unaccepted) WHERE @in_index(a, action_operation_unaccepted)";
 
 const mark_archived = rsql.Write(.{

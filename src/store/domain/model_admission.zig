@@ -82,12 +82,12 @@ const takes_later_input_sql = "NOT EXISTS(SELECT 1 FROM admission initial WHERE 
 const open_turn_takes_input_sql =
     "EXISTS(" ++
     " SELECT 1 FROM turn active JOIN model_call current ON current.operation_id=active.operation_id AND current.session_ref=active.session_ref " ++
-    " WHERE active.session_ref=m.session_ref AND active.outcome_code IS NULL " ++
+    " WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
     " AND " ++ takes_later_input_sql ++ " AND " ++ continues_with_input_sql ++
     ")";
 const runnable_eligibility_sql =
     queued_input_sql ++ " AND (NOT EXISTS(" ++
-    " SELECT 1 FROM turn active WHERE active.session_ref=m.session_ref AND active.outcome_code IS NULL" ++
+    " SELECT 1 FROM turn active WHERE active.session_ref=m.session_ref AND active.outcome_at=0" ++
     ") OR " ++ open_turn_takes_input_sql ++ ")";
 const Selection = struct {
     session: rsql.SessionHead,
@@ -122,7 +122,7 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
             "count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
             "coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skills," ++
             "(SELECT active.turn_id FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
-            "WHERE active.session_ref=m.session_ref AND active.outcome_code IS NULL " ++
+            "WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
             "FROM candidate chosen JOIN admission m @index(admission_session_order) " ++
             "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end JOIN session s ON s.session_ref=m.session_ref " ++
@@ -159,19 +159,19 @@ pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
         " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
-const continuation_ready_sql = "active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id" ++
+const continuation_ready_sql = "active.outcome_at=0 AND active.continuation_operation_id=active.operation_id" ++
     " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
     " AND NOT EXISTS(SELECT 1 FROM admission m " ++
     "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
 
 pub fn retryingSql(comptime session: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
-        "WHERE active.session_ref=" ++ session ++ " AND active.outcome_code IS NULL AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL)";
+        "WHERE active.session_ref=" ++ session ++ " AND active.outcome_at=0 AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL)";
 }
 
 pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM turn waiting_turn JOIN model_call waiting ON waiting.operation_id=waiting_turn.operation_id " ++
-        "WHERE waiting_turn.session_ref=" ++ session ++ " AND waiting_turn.outcome_code IS NULL AND waiting.resolution_code IS NULL AND " ++
+        "WHERE waiting_turn.session_ref=" ++ session ++ " AND waiting_turn.outcome_at=0 AND waiting.resolution_code IS NULL AND " ++
         rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0)";
 }
 
@@ -183,7 +183,7 @@ fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []
 
 pub const tool_continuation_selection = rsql.Read(.{
     .loop_debt = true,
-    .sql = toolContinuationSql("turn active @index(turn_tool_continuation)", ""),
+    .sql = toolContinuationSql("turn active @index(turn_open_operation)", ""),
     .Args = struct {},
     .Row = Selection,
     .cardinality = .optional,
@@ -516,7 +516,7 @@ pub fn contextChanged(context: *const context_changed.Row) error{CorruptStore}!b
 
 fn disagreeingContinuationSql(comptime scope: []const u8) []const u8 {
     return "SELECT 1 AS disagrees FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
-        "WHERE " ++ scope ++ "active.outcome_code IS NULL AND @same(active.continuation_operation_id,active.operation_id)<>" ++
+        "WHERE " ++ scope ++ "active.outcome_at=0 AND @same(active.continuation_operation_id,active.operation_id)<>" ++
         "(CASE WHEN " ++ continues_without_input_sql ++ " THEN 1 ELSE 0 END) LIMIT 1";
 }
 
@@ -1126,7 +1126,7 @@ pub const imported_opening = rsql.Read(.{
         "EXISTS(SELECT 1 FROM tool_set offered WHERE offered.tool_set_id=?2) AND NOT EXISTS(SELECT 1 FROM tool_set_member member " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?2 AND tool.owner<>'imported') AS imported_tools," ++
         "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt " ++
-        "FROM session s LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_code IS NULL " ++
+        "FROM session s LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
         "LEFT JOIN model_call pending ON pending.session_ref=s.session_ref AND pending.resolution_code IS NULL WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, tool_set_id: u64 },
     .Row = struct {
@@ -1875,7 +1875,7 @@ pub const AdmitRetry = struct {
 
 fn blockedOperationsSql(comptime filter: []const u8) []const u8 {
     return "FROM turn active JOIN model_call operation ON operation.operation_id=active.operation_id " ++
-        "WHERE " ++ filter ++ "active.outcome_code IS NULL AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
+        "WHERE " ++ filter ++ "active.outcome_at=0 AND " ++ store_schema.resolutionIs("operation.resolution_code", .tool_proposals);
 }
 
 const blocked_operations_sql = blockedOperationsSql("");
