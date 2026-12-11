@@ -1886,7 +1886,6 @@ const Page = struct {
         return if (whole.len == length) whole else null;
     }
 
-
     pub const Parts = struct {
         view: *RequestPage,
         decoded: *page_parts.Row,
