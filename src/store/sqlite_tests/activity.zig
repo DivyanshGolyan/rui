@@ -7,6 +7,7 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const content_domain = @import("../domain/content.zig");
 const reads_domain = @import("../domain/reads.zig");
+const report_domain = @import("../domain/report.zig");
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
@@ -25,7 +26,7 @@ const testingStore = store_testing.testingSqliteStore;
 const TestingSteps = shared_fixtures.TestingSteps;
 const busyStatements = shared_fixtures.busyStatements;
 
-test "activity revalidation takes the same steps however long a Session's history" {
+test "unpositioned-input reads take the same steps however long a Session's history and retries" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -33,8 +34,9 @@ test "activity revalidation takes the same steps however long a Session's histor
     defer storage.close() catch unreachable;
     try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
 
-    var steps: [2]i32 = undefined;
-    for ([_]usize{ 10, 10_000 }, &steps) |history, *cost| {
+    const readers = [_][:0]const u8{ reads_domain.activity_sequence_guard.sql, report_domain.Messages.FirstRead.sql };
+    var steps: [2][readers.len]i32 = undefined;
+    for ([_]usize{ 10, 10_000 }, &steps) |history, *costs| {
         try store_testing.sqlite_only.exec(&storage, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM turn", .{});
         const insert = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
@@ -42,22 +44,34 @@ test "activity revalidation takes the same steps however long a Session's histor
                 "SELECT value,'h1st0r',printf('history-%d',value),value,1,3*value,1,1 FROM sequence; " ++
                 "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
-                "SELECT value,'h1st0r',value,value,value,'cancelled',3*value+1,1 FROM sequence; " ++
+                "SELECT value,'h1st0r',value,value,value,'failed',3*value+1,1 FROM sequence; " ++
                 "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
                 "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
-                "SELECT printf('stop-%d',value),3,'h1st0r',zeroblob(32),1,'',0,0,1000000+value,'h1st0r',value,value,0,3*value+2,1,0 FROM sequence",
+                "SELECT printf('stop-%d',value),3,'h1st0r',zeroblob(32),1,'',0,0,1000000+value,'h1st0r',value,value,0,3*value+2,1,0 FROM sequence; " ++
+                "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
+                "INSERT INTO admission(admission_id,session_ref,command_key,retry_turn_id,admitted_at) " ++
+                "SELECT 1000000+value,'h1st0r',printf('retry-%d',value),value,1 FROM sequence",
             .{history},
             0,
         );
         defer std.testing.allocator.free(insert);
         try sqlite.exec(storage.sqliteDatabase(), insert);
-        const guard = try sqlite.prepare(storage.sqliteDatabase(), reads_domain.activity_sequence_guard.sql);
-        defer _ = c.sqlite3_finalize(guard);
-        try sqlite.bindText(guard, 1, "h1st0r");
-        try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(guard));
-        cost.* = c.sqlite3_stmt_status(guard, c.SQLITE_STMTSTATUS_VM_STEP, 0);
+        for (readers, costs) |reader, *cost| cost.* = try unpositionedSteps(&storage, reader, c.SQLITE_DONE);
     }
     try std.testing.expectEqual(steps[0], steps[1]);
+
+    try store_testing.sqlite_only.exec(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admitted_at,source_kind) VALUES(2000000,'h1st0r','pending',1,1,1,4)", .{});
+    for (readers) |reader| _ = try unpositionedSteps(&storage, reader, c.SQLITE_ROW);
+    try store_testing.sqlite_only.exec(&storage, "DELETE FROM admission; DELETE FROM command WHERE session_ref IS NOT NULL; DELETE FROM turn", .{});
+    for (readers) |reader| _ = try unpositionedSteps(&storage, reader, c.SQLITE_DONE);
+}
+
+fn unpositionedSteps(storage: *Store, reader: [:0]const u8, expected: c_int) !i32 {
+    const statement = try sqlite.prepare(storage.sqliteDatabase(), reader);
+    defer _ = c.sqlite3_finalize(statement);
+    try sqlite.bindText(statement, 1, "h1st0r");
+    try std.testing.expectEqual(expected, c.sqlite3_step(statement));
+    return c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_VM_STEP, 0);
 }
 
 test "public proposal structural corruption reads the activity page as a damaged Session" {
