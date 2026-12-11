@@ -253,6 +253,59 @@ test "a start_agent child works in its caller's Workspace with its provider" {
     }.run);
 }
 
+test "start_agent binds the first request to the selected connection or refuses before creation" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ true, false }) |attached| {
+                for ([_]?[]const u8{ null, "openai", "unknown" }) |requested| {
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var storage: Store = undefined;
+                    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                    var create = try completeConfiguration("routing-parent", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+                    create.configuration.tools = try .of(&.{"start_agent"});
+                    const parent = (try storage.configure(&create, .{})).accepted.session;
+                    try submitTestMessage(&storage, &tmp, "routing-task", "routing-task", parent.slice(), "start an agent");
+                    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try settleCallsForTesting(&storage, &tmp, model, "routing-call", &.{.{
+                        .item_id = "item",
+                        .name = "start_agent",
+                        .encoded_call_id = "call",
+                        .decoded_call_id = "call",
+                        .encoded_arguments = "{}",
+                        .decoded_arguments = "{}",
+                    }});
+                    const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+                    var spec = try testingAgentSpec(&.{}, "ask");
+                    if (requested) |name| {
+                        spec.provider.state = .value;
+                        try spec.provider.value.set(name);
+                    }
+                    const result = try storage.startAgent(action.binding, parent.slice(), "reply", attached, &spec, null, .{});
+                    const expected = requested orelse "codex";
+                    if (std.mem.eql(u8, expected, "unknown")) {
+                        try std.testing.expectEqual(command_domain.AgentStart.failed, result);
+                        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+                        continue;
+                    }
+                    try std.testing.expectEqual(command_domain.AgentStart.started, result);
+                    const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                    var view: TestingPage = undefined;
+                    view.open(&storage, first);
+                    defer view.close();
+                    var settings: HistoricalSettings = undefined;
+                    try view.settings(&settings);
+                    try std.testing.expectEqualStrings(expected, settings.provider.slice());
+                    try std.testing.expectEqualStrings(spec.model.value.slice(), settings.model.slice());
+                    try std.testing.expectEqual(attached, settings.parent != null);
+                }
+            }
+        }
+    }.run);
+}
+
 test "start_agent narrows configured tool names including unloaded MCP members" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

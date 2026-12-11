@@ -424,7 +424,9 @@ fn preferences(configuration: *const content_custody.Configuration) configuratio
     };
 }
 
-pub fn inheritParent(configuration: *const content_custody.Configuration, reads: *ConfigurationReads) !?configuration_admission.Rejection {
+pub const ParentCreation = enum { attached_agent, standalone_agent, configure };
+
+pub fn inheritParent(source: ParentCreation, configuration: *const content_custody.Configuration, reads: *ConfigurationReads) !?configuration_admission.Rejection {
     if (!reads.inherits_parent) return null;
     if (!reads.parent_found.get()) return .unknown_session;
     if (reads.inherited.importing) return .session_importing;
@@ -433,7 +435,7 @@ pub fn inheritParent(configuration: *const content_custody.Configuration, reads:
     if (configuration.model.state != .value) return null;
     const failure: ?ParentFailure = refusal: {
         if (configuration.workspace.state != .omitted) break :refusal .{ .code = .parent_workspace_forbidden };
-        if (configuration.provider.state != .omitted) break :refusal .{ .code = .parent_provider_forbidden };
+        if (source == .configure and configuration.provider.state != .omitted) break :refusal .{ .code = .parent_provider_forbidden };
         break :refusal null;
     };
     reads.parent_checked = true;
@@ -900,7 +902,7 @@ pub const Request = struct {
     initial_skills: ?*const skills_domain.Initial,
     saved: *tool_set.SavedSelection,
     declarations: std.mem.Allocator,
-    attach_parent: bool = true,
+    parent_creation: ParentCreation = .configure,
     receipt: ?*command_reply.CreationConfiguration = null,
 };
 
@@ -1046,7 +1048,7 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     const creating = request.session.len == 0;
     const next = &reads.next;
     try reads.lane.check();
-    if (creating) if (try inheritParent(request.configuration, reads)) |code| return .{ .rejected = code };
+    if (creating) if (try inheritParent(request.parent_creation, request.configuration, reads)) |code| return .{ .rejected = code };
     const basis = switch (configuration_admission.connectionBasis(.{
         .saved = if (creating) null else next.savedConnection(),
         .provider = configuration.provider,
@@ -1488,7 +1490,7 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     };
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
-    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.attach_parent) creator else null, creator, lane);
+    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.parent_creation == .standalone_agent) null else creator, creator, lane);
     writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
