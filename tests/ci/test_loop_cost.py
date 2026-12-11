@@ -74,6 +74,14 @@ class CostTest(unittest.TestCase):
             with self.subTest(head=head):
                 self.assertEqual(loop_cost.compare([run()], [run(**head)]).regressed, regressed)
 
+    def test_compare_fails_any_rise_in_statements_per_call(self):
+        def statements(count):
+            return run(server_ms=400.0) | {"server": {"statements": count, "cpu_ms": 400.0, "wait_ms": 480.0}}
+
+        for head, regressed in ((1200, []), (1240, []), (1260, ["statements_per_call"]), (900, [])):
+            with self.subTest(head=head):
+                self.assertEqual(loop_cost.compare([statements(1200)], [statements(head)]).regressed, regressed)
+
     def test_compare_judges_medians(self):
         base = [run(loop_s=4.0), run(loop_s=4.1), run(loop_s=9.0)]
         head = [run(loop_s=4.2), run(loop_s=20.0), run(loop_s=4.3)]

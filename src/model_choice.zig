@@ -116,6 +116,7 @@ pub fn open(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, c
 }
 
 fn openWith(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, current: []const u8, accept_typed: bool) void {
+    self.retireFrame();
     self.source = null;
     self.menu = menu orelse &fallback;
     self.editor = .initLocked(&self.query_bytes, .line_refusals_release);
@@ -163,8 +164,7 @@ pub fn takesKey(key: vaxis.Key) bool {
 pub fn cancel(self: *Self) void {
     _ = self.editor.blur();
     _ = self.state.update(.cancel);
-    self.hits = &.{};
-    self.hover.targets = &.{};
+    self.retireFrame();
     self.keepFocus();
 }
 
@@ -178,6 +178,10 @@ pub fn field(self: *Self, index: usize) Panel.CustomChoice {
 
 fn resetDraw(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    self.retireFrame();
+}
+
+fn retireFrame(self: *Self) void {
     self.filter_drawn = false;
     self.hits = &.{};
     self.hover.targets = &.{};

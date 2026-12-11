@@ -33,7 +33,7 @@ TRUST_COPIES = "trust"
 TOOL_TRUST = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "PIP_CERT", "NODE_EXTRA_CA_CERTS")
 # OpenSSL: SSL_CERT_DIR is a list of directories.
 TRUST_LISTS = ("SSL_CERT_DIR",)
-PASSED = (*network_variables.PROXY, "TERM", "LANG", "LC_ALL", "LC_CTYPE", "GITHUB_BASE_REF")
+PASSED = (*network_variables.PROXY, "TERM", "LANG", "LC_ALL", "LC_CTYPE", "GITHUB_BASE_REF", "RUI_STACK_BASE_SHA")
 TOOLS = {"zig": (("env",), re.compile(r'\blib_dir"?\s*[:=]\s*"([^"]+)"'),
                  re.compile(r'\bzig_exe"?\s*[:=]\s*"([^"]+)"'))}
 BASE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

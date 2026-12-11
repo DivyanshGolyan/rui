@@ -22,6 +22,24 @@ pub const user_message_on = "\x1b[202m";
 pub const user_message_off = "\x1b[203m";
 pub const user_message_resume = "\x1b[207m";
 
+pub const grid_bytes = 12 * 1024;
+
+pub const TableMark = enum(u2) {
+    left,
+    center,
+    right,
+    row,
+
+    pub fn code(mark: TableMark) []const u8 {
+        return switch (mark) {
+            .left => "\x1b[211m",
+            .center => "\x1b[212m",
+            .right => "\x1b[213m",
+            .row => "\x1b[214m",
+        };
+    }
+};
+
 pub const tiles_on = "\x1b[206m";
 
 pub const full_width_on = "\x1b[204m";

@@ -97,6 +97,7 @@ const cores = .{
     .{ "activity_window.zig", @import("activity_window.zig") },
     .{ "admission_rule.zig", @import("admission_rule.zig") },
     .{ "answer_copy.zig", @import("answer_copy.zig") },
+    .{ "answer_grid.zig", @import("answer_grid.zig") },
     .{ "answer_link_click.zig", @import("answer_link_click.zig") },
     .{ "app_input.zig", @import("app_input.zig") },
     .{ "attempt.zig", @import("attempt.zig") },

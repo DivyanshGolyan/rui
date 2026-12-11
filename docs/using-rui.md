@@ -15,6 +15,7 @@ The [Host guide](host.md#run-in-the-foreground) covers signing in from scripts.
 ## Connections and usage
 
 Open **Settings › Connections** to check usage and reset times.
+To sign out of a built-in ChatGPT sign-in, open its row and choose **Sign out**. `codex` is the device-code sign-in and `chatgpt` is the browser sign-in. Each local sign-in is shared by the Hosts that use its credential file.
 Device-code usage appears after the connection answers a turn. Browser sign-ins report usage when a limit is hit.
 Use the chat’s **Account** row to switch connections.
 
@@ -269,6 +270,10 @@ Searches that find nothing report how many tools remain unloaded.
 Pass `connection` to inspect a named connection, or `model` to check a model ID across active connections.
 To request new listings, set `refresh` to `true`. Repeat the query with `refresh` omitted to check the result.
 A model match is confirmed after a successful live listing if Rui has no recorded refusal for it.
+
+`start_agent` accepts a connection name in `spec.connection` for attached and standalone agents. An explicit name overrides the preset. If neither supplies one, the agent inherits its parent's connection.
+Before creating the Session, Rui checks that the Host serves the selected route. An explicit name that is missing from the Host and a configured connection that the Host cannot currently serve produce distinct launch errors.
+The first model request uses the selected connection. The provider's response determines whether it accepts the request.
 
 To add `list_models` to a saved Session, read both tool lists with `rui session inspect`.
 Append `list_models` to `.session.tools` and `.session.loaded_tools` if it is absent.
