@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "markdown",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown",
+        "size": "140x40",
+        "files": {
+          "png": "markdown@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0f559c7e2d4618243c1a64b5025cf02ccb14cc2a",
+        "note": "12b-markdown-code-table-link",
+        "cells_sha256": "dd2a7844f65a27183ce4f8619dd1a249132cb46f57dbf9104bef5e9933b023e2"
+      }
+    },
+    {
+      "name": "markdown",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown",
+        "size": "46x30",
+        "files": {
+          "png": "markdown@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0f559c7e2d4618243c1a64b5025cf02ccb14cc2a",
+        "note": "12b-markdown-code-table-link",
+        "cells_sha256": "c6869760325493b2502247a952c092ee02a44239d9c3e2f8564452b56f9b5330"
+      }
+    },
+    {
+      "name": "markdown-wrapped",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-wrapped@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0f559c7e2d4618243c1a64b5025cf02ccb14cc2a",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "c6869760325493b2502247a952c092ee02a44239d9c3e2f8564452b56f9b5330"
+      }
+    },
+    {
+      "name": "markdown-wrapped",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-wrapped@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0f559c7e2d4618243c1a64b5025cf02ccb14cc2a",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "8c44f3e98f8035a8f77fff8eaa8ac6a490a8b189b3df2a0ffd4e5a1cfaa00841"
+      }
+    },
+    {
+      "name": "day-chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "day-chat",
+        "size": "140x40",
+        "files": {
+          "png": "day-chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0f559c7e2d4618243c1a64b5025cf02ccb14cc2a",
+        "note": "71-light-conversation",
+        "cells_sha256": "dc78e34a1e9941a4f51a4d2d4d78442b7ce0bc76f3f661f228933a8c30658d13"
+      }
+    },
+    {
+      "name": "day-chat",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "day-chat",
+        "size": "46x30",
+        "files": {
+          "png": "day-chat@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0f559c7e2d4618243c1a64b5025cf02ccb14cc2a",
+        "note": "71-light-conversation",
+        "cells_sha256": "f345bf1a1e9c0cef226c8d6d16b5d751b23bd98c0f6b847d3fe801c33319d2e2"
+      }
+    },
+    {
+      "name": "no-color",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "no-color",
+        "size": "140x40",
+        "files": {
+          "png": "no-color@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0f559c7e2d4618243c1a64b5025cf02ccb14cc2a",
+        "note": "72-no-color: quiet one-line sidebar alongside the chat",
+        "cells_sha256": "b5fc55dd9cb3a532bc11b4607f9abd1b2c3910e143fd13b0eca8152b78679c0c"
+      }
+    },
+    {
+      "name": "no-color",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "no-color",
+        "size": "46x30",
+        "files": {
+          "png": "no-color@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0f559c7e2d4618243c1a64b5025cf02ccb14cc2a",
+        "note": "72-no-color: quiet one-line sidebar alongside the chat",
+        "cells_sha256": "34223630f9783304e403f1cc9f726cdd9a2dd3a5702a8bae99bf78e4943a1482"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
