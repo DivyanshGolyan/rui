@@ -382,7 +382,7 @@ test "effort provenance excludes refused Operations across unrelated revisions" 
                 try change.key.set("provenance-new-choice");
                 const chosen = (try storage.configure(&change, .{})).accepted;
                 try std.testing.expectEqual(@as(?protocol.ReasoningEffort, rejected), (try storage.inspectSessionForTesting(session.slice())).reasoning_effort);
-                try std.testing.expectEqual(chosen.revision, try store_testing.queryU64(&storage, "SELECT " ++ configuration_domain.effortChoiceRevisionSql("s") ++ " FROM session s WHERE s.session_ref=?1", .{session.slice()}));
+                try std.testing.expectEqual(chosen.revision, try store_testing.queryU64(&storage, "SELECT " ++ operation_effort.choiceRevisionSql("s") ++ " FROM session s WHERE s.session_ref=?1", .{session.slice()}));
                 try expectEffort(&storage, next, effort);
             };
         }
@@ -404,7 +404,7 @@ test "effective effort carries legacy history without inferring a fresh default"
 
 const EffortCarryRead = struct {
     const query = rsql.Read(.{
-        .sql = "SELECT " ++ historical_domain.effortBeforeSql("?1", "?2", .{ .provider = "?3", .codec = "?4", .model = "?5" }, "?6", "?7") ++ " AS effort",
+        .sql = "SELECT " ++ operation_effort.beforeSql("?1", "?2", .{ .provider = "?3", .codec = "?4", .model = "?5" }, "?6", "?7") ++ " AS effort",
         .Args = struct { session: []const u8, boundary: u64, provider: connection.Name, codec: provider_name.Codec, model: []const u8, floor: ?u64, first: ?protocol.ReasoningEffort },
         .Row = struct { effort: ?protocol.ReasoningEffort },
         .cardinality = .one,
