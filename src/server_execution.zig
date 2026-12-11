@@ -1344,20 +1344,19 @@ const NativeTurn = struct {
     }
 
     pub noinline fn applyOwedStops(self: *NativeTurn) error{Fence}!bool {
-        var last: ?u64 = null;
-        while (self.run.shared.store.nextOwedStop() catch |err| {
-            self.run.shared.lifecycle.fenceDispatch("owed stop read", err);
-            self.fenced = true;
-            return error.Fence;
-        }) |*owed| {
-            if (last == owed.inbox_id) break;
-            last = owed.inbox_id;
-            if (runOwedStop(self.run, owed) != .admitted) {
+        var drain: execution_turn.StopDrain = .{};
+        while (true) {
+            const owed = self.run.shared.store.nextOwedStop() catch |err| {
+                self.run.shared.lifecycle.fenceDispatch("owed stop read", err);
+                self.fenced = true;
+                return error.Fence;
+            };
+            if (!drain.take(if (owed) |*found| found.inbox_id else null)) return drain.progressed();
+            if (runOwedStop(self.run, &owed.?) != .admitted) {
                 self.fenced = true;
                 return error.Fence;
             }
         }
-        return last != null;
     }
 
     pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {

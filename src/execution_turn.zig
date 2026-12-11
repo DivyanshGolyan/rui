@@ -97,6 +97,47 @@ test "a retry outlook is none without retry work, unknown until a pass read it, 
     }
 }
 
+pub const StopDrain = struct {
+    last: ?u64 = null,
+    closed: usize = 0,
+
+    pub fn take(drain: *StopDrain, found: ?u64) bool {
+        const id = found orelse {
+            if (drain.last != null) drain.closed += 1;
+            drain.last = null;
+            return false;
+        };
+        if (drain.last == id) return false;
+        if (drain.last != null) drain.closed += 1;
+        drain.last = id;
+        return true;
+    }
+
+    pub fn progressed(drain: *const StopDrain) bool {
+        return drain.closed != 0;
+    }
+};
+
+test "a stop drain counts only stops whose row closed, so a stop that stays open ends the drain without progress" {
+    const cases = [_]struct { found: []const ?u64, applies: usize, progressed: bool }{
+        .{ .found = &.{null}, .applies = 0, .progressed = false },
+        .{ .found = &.{ 4, null }, .applies = 1, .progressed = true },
+        .{ .found = &.{ 4, 5, null }, .applies = 2, .progressed = true },
+        .{ .found = &.{ 4, 4 }, .applies = 1, .progressed = false },
+        .{ .found = &.{ 4, 5, 5 }, .applies = 2, .progressed = true },
+    };
+    for (cases) |case| {
+        var drain: StopDrain = .{};
+        var applies: usize = 0;
+        for (case.found) |found| {
+            if (!drain.take(found)) break;
+            applies += 1;
+        }
+        try std.testing.expectEqual(case.applies, applies);
+        try std.testing.expectEqual(case.progressed, drain.progressed());
+    }
+}
+
 pub fn serviceLifecycle(state: *State, context: anytype) bool {
     context.noteLifecycleOpportunity();
     const now = context.now();
