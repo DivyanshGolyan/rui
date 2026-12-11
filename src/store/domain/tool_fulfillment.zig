@@ -23,9 +23,6 @@ pub fn resolutionPublication(comptime action: []const u8, comptime publication: 
     return rules.of("CASE WHEN {action}.acceptance_position={position} THEN {publication} END", .{ .action = action, .position = actionPosition(action), .publication = publication });
 }
 
-/// The history row of a tool group: one per model call whose calls all have a fulfillment
-/// position, at the newest of them. Queued after each write that takes a fulfillment position;
-/// it lands only when that position completed the group.
 pub const group_entry = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO conversation_entry(session_ref,session_position,entry_kind,turn_id,source_operation_id,recorded_at) " ++
