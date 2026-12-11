@@ -599,7 +599,7 @@ fn clockColumnsSql(comptime session: []const u8) []const u8 {
         "(SELECT max(o.resolved_at) FROM model_call o JOIN turn t ON t.turn_id=o.turn_id " ++
         "WHERE t.turn_id=" ++ latest_turn ++ " " ++
         "AND EXISTS (SELECT 1 FROM action_operation a WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL)) AS clock_approval_entered_at," ++
-        "(SELECT max((SELECT max(COALESCE(a.decided_at,a.resolved_at)) FROM action_operation a " ++
+        "(SELECT max((SELECT max(COALESCE(a.decided_at,nullif(a.resolved_at,0))) FROM action_operation a " ++
         "WHERE a.parent_operation_id=o.operation_id AND a.approval_position IS NOT NULL)) FROM model_call o " ++
         "WHERE o.turn_id=" ++ latest_turn ++ " " ++
         "AND NOT EXISTS (SELECT 1 FROM action_operation pending WHERE pending.parent_operation_id=o.operation_id " ++
