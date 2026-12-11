@@ -421,7 +421,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_focus = appFocusFeed, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -1075,23 +1075,6 @@ fn requestLeave(self: *Self, ctx: ?*vxfw.EventContext, ask: departure.Presence.A
     }
 }
 
-fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !void {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.presence != .here or self.pagePlace() == .elsewhere) return;
-    const tool = self.app_content.toolAt(at);
-    const message = self.app_content.messageAt(at);
-    if (tool == null and message == null) return;
-    self.notice.update(.dismiss);
-    if (self.upgradeHeld()) {
-        self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
-    } else {
-        self.dropOpenRequest();
-        if (tool) |key| self.toggleTool(key) else self.openCollapsed(message.?);
-    }
-    ctx.redraw = true;
-    try self.afterInput(ctx);
-}
-
 fn appFocusFeed(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
@@ -1100,7 +1083,7 @@ fn appFocusFeed(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     try self.afterInput(ctx);
 }
 
-fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !void {
+fn appAction(raw: *anyopaque, ctx: *vxfw.EventContext, action: FeedView.Action) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
     self.notice.update(.dismiss);
@@ -1108,7 +1091,11 @@ fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !
         self.notice.update(.{ .post = session_upgrade.refusal(self.upgradePhase()) });
     } else {
         self.dropOpenRequest();
-        self.foldOpen(hit);
+        switch (action) {
+            .fold => |hit| self.foldOpen(hit),
+            .tool => |key| self.toggleTool(key),
+            .collapsed => |message| self.openCollapsed(message),
+        }
     }
     ctx.redraw = true;
     try self.afterInput(ctx);
@@ -2372,6 +2359,25 @@ fn drawPictured(held: *HeldFrontend) !vxfw.Surface {
     return held.self.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{ .width = 10, .height = 20 } });
 }
 
+fn expectDraftThumbnail(held: *HeldFrontend) !void {
+    const Find = struct {
+        fn widget(surface: vxfw.Surface, target: vxfw.Widget) ?vxfw.Surface {
+            if (surface.widget.eql(target)) return surface;
+            for (surface.children) |child| if (@This().widget(child.surface, target)) |found| return found;
+            return null;
+        }
+    };
+    const composer = Find.widget(try drawPictured(held), held.self.app_input.composer.widget()) orelse return error.TestExpectedComposer;
+    for (composer.children) |child| {
+        if (child.surface.size.width == 0 or child.surface.size.height == 0) continue;
+        const placement = child.surface.readCell(0, 0).image orelse continue;
+        try std.testing.expectEqual(1, placement.img_id);
+        try std.testing.expect(child.origin.row + child.surface.size.height < composer.size.height);
+        return;
+    }
+    return error.TestExpectedThumbnail;
+}
+
 fn shownPictured(held: *HeldFrontend) ![]const u8 {
     return held.rendered(try drawPictured(held));
 }
@@ -2458,7 +2464,7 @@ test "a typed letter leaves the image tile for the draft and is inserted there" 
 
 test "Root paste delivery keeps a pending recall from replacing the pasted draft" {
     const Route = enum { composer, approval, clipboard };
-    const found: Input.Found = .{ .at = .{ .position = 7, .end = 9 }, .length = 6, .slash = false };
+    const found: Input.Found = .{ .at = .{ .position = 7, .end = 9 }, .length = 6 };
     for (std.enums.values(Route)) |route| {
         errdefer std.debug.print("paste route={s}\n", .{@tagName(route)});
         const held = try HeldFrontend.create();
@@ -2721,6 +2727,9 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try std.testing.expectEqualStrings("/recap ", held.self.input.composition().bytes);
     try std.testing.expect(held.self.submission.facts().view == null);
     try held.keys("\x15");
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    try held.self.input.addImage(image);
+    held.self.app_hooks.thumbnails = fakeThumbnails;
     try held.keys("please /re");
     try Fake.answered(held);
     try held.keys(" now\x1b[D\x1b[D\x1b[D\x1b[D");
@@ -2728,6 +2737,8 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try std.testing.expectEqual(@as(usize, 1), Fake.calls);
     try std.testing.expectEqualStrings("k7m2qx", &Fake.session);
     var shown = try held.shown();
+    try std.testing.expect(std.mem.indexOf(u8, shown, "[Image 1]") != null);
+    try expectDraftThumbnail(held);
     try std.testing.expect(std.mem.indexOf(u8, shown, "/recap") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "Review a change") != null);
     try held.keys("v");
@@ -2738,6 +2749,8 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try std.testing.expect(std.mem.indexOf(u8, shown, "Review a change") != null);
     try held.keys("\r");
     try std.testing.expectEqualStrings("please /review now", held.self.input.composition().bytes);
+    try std.testing.expect((try rowWith(held, "[Image 1]")) != null);
+    try expectDraftThumbnail(held);
     try std.testing.expectEqual("please /review".len, held.self.input.composition().cursor);
     try held.keys("\x1b[F and /");
     try held.settle();
@@ -2748,6 +2761,9 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try held.keys("\x15/review this change\r");
     try std.testing.expect(held.self.submission.core.intent.? == .message);
     try std.testing.expectEqualStrings("/review this change", try held.self.input.message(held.self.submission.core.intent.?.message));
+    const images = try held.self.input.messageImages(held.self.submission.core.intent.?.message);
+    try std.testing.expectEqual(1, images.len);
+    try std.testing.expectEqual(image.digest(), images[0].digest());
     try held.keys("/review another change\r");
     try std.testing.expectEqualStrings("/review another change", held.self.input.composition().bytes);
     try std.testing.expectEqualStrings("/review this change", try held.self.input.message(held.self.submission.core.intent.?.message));
@@ -2835,7 +2851,7 @@ test "Enter and Esc read every draft as the grammar does, with and without a dra
         .{ .text = "/genuinely-unknown this change", .plain = .{ .message = "/genuinely-unknown this change" } },
         .{ .text = "please /review now", .caret = "please /review".len, .list = true, .plain = .{ .message = "please /review now" }, .row = .{ .draft = "please /review now" } },
         .{ .text = "plain text", .plain = .{ .message = "plain text" } },
-        .{ .text = "//copy", .plain = .{ .message = "/copy" } },
+        .{ .text = "//copy", .plain = .{ .message = "//copy" } },
         .{ .text = "", .plain = .{ .draft = "" } },
     };
     for ([_][]const u8{ "\r", "\x1b" }) |key| {
@@ -3213,7 +3229,6 @@ fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
 }
 
 fn menuSource(self: *Self) slash_menu.Source {
-    if (self.input.images().len != 0) return .none;
     const context: slash_commands_shared.Context = .{
         .model = if (self.line.moment() != null) self.line.route().model else null,
         .effort = if (self.line.moment() != null) self.line.route().effort else null,
@@ -3221,6 +3236,7 @@ fn menuSource(self: *Self) slash_menu.Source {
     };
     const draft = self.input.composition();
     if (draft.bytes.len != 0) return .{ .draft = .{ .bytes = draft.bytes, .caret = draft.cursor, .revision = self.input.revision, .context = context, .skills = &self.skills } };
+    if (!self.input.draftEmpty()) return .none;
     const rows = self.requestList() orelse return .none;
     return .{ .requests = .{ .revision = self.input.revision, .source = rows.identity(), .list = rows } };
 }
@@ -3500,7 +3516,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         .cancel_upgrade => return self.converse(.cancel_upgrade),
         .close_menu => |close| {
             if (!self.menu.closeIfDrawn(self.menuSource())) return self.goBack(close.back);
-            if (close.clears) self.input.clear();
+            if (close.clears) self.input.clearText();
             return;
         },
         .back => |going| return self.goBack(going),
@@ -3797,7 +3813,7 @@ fn runLine(self: *Self) !void {
         }
         self.toPanel(.{ .save = .{ .started = .edit } });
     }
-    defer if (line.clears) self.input.clear();
+    defer if (line.clears) self.input.clearText();
     self.slashCommand(text) catch |err| {
         if (line.configureEnds(false)) try self.finishConfigure(.{});
         return err;
@@ -5858,6 +5874,29 @@ test "every way out of the conversation ends consent, from the card, and keeps t
     }
 }
 
+test "dismissing a slash menu or running a built-in command keeps the composer attachment" {
+    const held = try HeldFrontend.withEmptySkills();
+    defer held.destroy();
+    const self = &held.self;
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    try self.input.addImage(image);
+    self.app_hooks.thumbnails = fakeThumbnails;
+    try held.keys("/req");
+    try std.testing.expect((try rowWith(held, "/requests")) != null);
+    try held.keys("\x1b");
+    try std.testing.expectEqualStrings("", self.input.composition().bytes);
+    try std.testing.expect((try rowWith(held, "/requests")) == null);
+    try std.testing.expect((try rowWith(held, "[Image 1]")) != null);
+    try expectDraftThumbnail(held);
+    try held.keys("/requests\r");
+    try std.testing.expectEqualStrings("/requests", self.pending.command().?);
+    try std.testing.expectEqualStrings("", self.input.composition().bytes);
+    try std.testing.expectEqual(1, self.input.images().len);
+    try std.testing.expectEqual(image.digest(), self.input.images()[0].digest());
+    try std.testing.expect((try rowWith(held, "[Image 1]")) != null);
+    try expectDraftThumbnail(held);
+}
+
 test "each source admits a slash command while another is active as it always did" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -6074,6 +6113,11 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     try held.screen.showFile(std.testing.io, page, .inspection);
     self.inspection.update(.{ .chose = .requests });
     try held.settle();
+    const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    try self.input.addImage(image);
+    try std.testing.expect((try rowWith(held, "/result " ++ newer)) == null);
+    self.input.dropImage(0);
+    try std.testing.expect((try rowWith(held, "/result " ++ newer)) != null);
     const drawn = held.self.menu.shown.?;
     try std.testing.expectEqual(.drawn, drawn.seen);
     try std.testing.expectEqual(@as(usize, 3), drawn.list.count);
@@ -9945,7 +9989,7 @@ test "SUI-126 SessionFrontend tool row Enter opens saved output in place, closes
     try std.testing.expect(std.mem.indexOf(u8, closed, "exit 7") == null);
     try std.testing.expect(std.mem.indexOf(u8, closed, "Exit code: 7") == null);
     var ctx = held.context();
-    try appClick(self, &ctx, .{ .key = key, .offset = 0 });
+    try appAction(self, &ctx, .{ .tool = key });
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = true } }, self.asks.queued.ready.target);
     self.dropOpenRequest();
     try Step.enter(held, key);
@@ -10484,7 +10528,8 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
         fn click(held: *HeldFrontend, key: u64, index: usize, expected: ?View.Collapsed) !void {
             held.self.dropOpenRequest();
             var ctx = held.context();
-            try appClick(&held.self, &ctx, .{ .key = .{ .position = key }, .offset = index * line_length });
+            const point: feed_window.Point = .{ .key = .{ .position = key }, .offset = index * line_length };
+            if (held.self.app_content.messageAt(point)) |message| try appAction(&held.self, &ctx, .{ .collapsed = message });
             errdefer std.debug.print("boundary click key {d} summary {d}, expected {any}, got {s}\n", .{ key, index, expected, @tagName(held.self.asks.queued) });
             if (expected) |value| try expectAsked(held, value) else try std.testing.expect(held.self.asks.queued == .none);
             held.self.dropOpenRequest();
