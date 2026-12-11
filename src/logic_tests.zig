@@ -483,6 +483,11 @@ test {
     _ = @import("code_digest.zig");
     _ = @import("github_discussion_compare_test.zig");
     _ = @import("github_discussion_fetch.zig");
+    _ = @import("github_watch_baseline.zig");
+    _ = @import("github_watch_codec.zig");
+    _ = @import("github_watch_events.zig");
+    _ = @import("github_watch_file.zig");
+    _ = @import("github_watch_history.zig");
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");
     _ = @import("slot_table.zig");

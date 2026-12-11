@@ -82,7 +82,7 @@ const partial: Sample = .{};
 
 pub const Sample = watch.AttemptSample;
 
-const WirePull = struct {
+pub const WirePull = struct {
     number: u64,
     base: struct { repo: struct { id: workflow.RepoId } },
     head: struct { ref: []const u8, repo: struct { id: workflow.RepoId, owner: struct { login: []const u8 } } },
@@ -95,9 +95,12 @@ const CandidatePull = struct {
     head: struct { ref: []const u8, repo: struct { id: workflow.RepoId } },
 };
 
-pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watch.Digest, root: Value, state: *State, tracker: *const watch.AttemptTracker) !Sample {
+pub fn pullFromJson(a: std.mem.Allocator, root: Value) error{OutOfMemory}!?WirePull {
+    return decode(WirePull, a, root);
+}
+
+pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watch.Digest, pull: WirePull, state: *State, tracker: *const watch.AttemptTracker) !Sample {
     state.selectHead(head);
-    const pull = (try decode(WirePull, a, root)) orelse return partial;
     if (pull.number != pr.number) return partial;
     const watched: workflow.Pull = .{ .key = .{ .base_repo = pull.base.repo.id, .number = pull.number }, .source_repo = pull.head.repo.id, .source_ref = pull.head.ref, .head = head };
     var discovered: []workflow.Run = &.{};
@@ -385,7 +388,7 @@ test "PRW-ACTIONS run discovery requires links scoped to its REST request" {
     const a = arena.allocator();
     const pr: watch.PrKey = .{ .owner = "base", .repo = "repo", .number = 2736 };
     const head = try workflow.sha(poll_test_sha);
-    const pull = try std.json.parseFromSliceLeaky(Value, a, poll_test_pull, .{});
+    const pull = try std.json.parseFromSliceLeaky(WirePull, a, poll_test_pull, .{ .ignore_unknown_fields = true });
     const tracker: watch.AttemptTracker = .{};
     const filters = "?event=pull_request&head_sha=" ++ poll_test_sha ++ "&per_page=100&page=1";
     const canonical = "<https://api.github.com/repositories/10/actions/runs" ++ filters ++ ">; rel=\"last\"";
@@ -420,7 +423,7 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     const a = arena.allocator();
     const pr: watch.PrKey = .{ .owner = "base", .repo = "repo", .number = 2736 };
     const head = try workflow.sha(poll_test_sha);
-    const pull = try std.json.parseFromSliceLeaky(Value, a, poll_test_pull, .{});
+    const pull = try std.json.parseFromSliceLeaky(WirePull, a, poll_test_pull, .{ .ignore_unknown_fields = true });
     var tracker: watch.AttemptTracker = .{};
     var state: State = .{};
     var fixture: PollFixture = .{ .scratch = a };
@@ -488,7 +491,7 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     const a = arena.allocator();
     const pr: watch.PrKey = .{ .owner = "base", .repo = "repo", .number = 2736 };
     const head = try workflow.sha(poll_test_sha);
-    const pull = try std.json.parseFromSliceLeaky(Value, a, poll_test_pull, .{});
+    const pull = try std.json.parseFromSliceLeaky(WirePull, a, poll_test_pull, .{ .ignore_unknown_fields = true });
     const events = try a.create([max_rows]workflow.Attempt);
     var tracker: watch.AttemptTracker = .{};
     var state: State = undefined;
@@ -570,7 +573,7 @@ test "PRW-ACTIONS contradictory matching list or exact replies revoke prior corr
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const pull = try std.json.parseFromSliceLeaky(Value, a, poll_test_pull, .{});
+        const pull = try std.json.parseFromSliceLeaky(WirePull, a, poll_test_pull, .{ .ignore_unknown_fields = true });
         const tracker = try a.create(watch.AttemptTracker);
         tracker.init();
         const state = try a.create(State);

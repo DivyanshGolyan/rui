@@ -11,6 +11,12 @@ const descriptor = @import("github_pr_watch_descriptor.zig");
 const transport = @import("github_transport.zig");
 const fetch = @import("github_observation_fetch.zig");
 const pressure = @import("github_watch_pressure.zig");
+const watch_scratch = @import("github_watch_file.zig");
+const WatchFile = watch_scratch.File;
+const watch_events = @import("github_watch_events.zig");
+const baseline = @import("github_watch_baseline.zig");
+const History = @import("github_watch_history.zig").History;
+const retention = @import("output_retention.zig");
 const signal_stack = @import("signal_stack.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const Admission = @import("execution_turn.zig").Admission;
@@ -46,14 +52,15 @@ const Worker = struct {
     gh: []const u8,
     url: Bounded(descriptor.max_url_bytes),
     account: ?Bounded(descriptor.max_login_bytes),
-    watch_state: watch.Watch = undefined,
+    schedule: watch.Schedule = undefined,
+    scratch: *retention.Queue = undefined,
     deadline: std.Io.Clock.Timestamp,
     origin: if (test_hooks) ?[]const u8 else void,
     budget: fetch.Budget,
-    cache: pressure.Cache = .{},
     graphql_backoff: fetch.SourceBackoff = .{},
-    metadata_sets: watch.MetadataSets = undefined,
-    optional: fetch.OptionalState = undefined,
+    actions_rest_backoff: fetch.SourceBackoff = .{},
+    next_source: u8 = 0,
+    discussion_schedule: fetch.DiscussionSchedule = .{},
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     cancelled: bool = false,
@@ -89,18 +96,16 @@ const Worker = struct {
         return .{ .finished = .{ .code = self.code, .text = self.text[0..self.text_len] } };
     }
 
-    fn release(self: *Worker) void {
-        self.cache.deinit(self.allocator);
-        self.watch_state.deinit();
-    }
-
     fn work(self: *Worker) error{Cancelled}!void {
         const environment = self.environment orelse return self.end(.{ .outcome = .gh_unavailable });
         var login_buffer: [descriptor.max_login_bytes]u8 = undefined;
         const login = (try self.bindAccount(environment, &login_buffer)) orelse return;
         var secret = transport.token(self.allocator, self.io, environment, login, self.stepDeadline(), &self.cancel, self.gh) catch |err| return self.end(.{ .outcome = try watch.credentialFailure(.token, err) });
         defer secret.deinit(self.allocator);
-        return self.poll(login, &secret);
+        self.poll(login, &secret) catch |err| switch (err) {
+            error.Cancelled => return error.Cancelled,
+            else => self.end(.{ .outcome = .resource_exhausted }),
+        };
     }
 
     fn bindAccount(self: *Worker, environment: *const std.process.Environ.Map, buffer: *[descriptor.max_login_bytes]u8) error{Cancelled}!?[]const u8 {
@@ -122,32 +127,75 @@ const Worker = struct {
         return null;
     }
 
-    fn poll(self: *Worker, login: []const u8, secret: *const transport.Secret) error{Cancelled}!void {
+    fn poll(self: *Worker, login: []const u8, secret: *const transport.Secret) !void {
         const pr = watch.parseUrl(self.url.slice()) catch return self.end(.{ .outcome = .pr_inaccessible });
-        var decision = try self.pollOnce(secret, login, pr);
+        var pool = blk: {
+            var dir = try std.Io.Dir.openDirAbsolute(self.io, self.scratch.scratch_path, .{});
+            defer dir.close(self.io);
+            break :blk try watch_scratch.Pool.open(self.io, dir, self.schedule.seed, self.scratch.sharedBudget());
+        };
+        defer pool.deinit();
+        var cache: pressure.Cache = .{ .file = pool.file(.pages) };
+        defer cache.deinit(self.allocator);
+        var history = History.init(pool.file(.runs), pool.file(.statuses));
+        var poll_job: Poll = .{
+            .worker = self,
+            .secret = secret,
+            .login = login,
+            .pr = pr,
+            .cache = &cache,
+            .history = &history,
+            .checkpoint = pool.file(.baseline),
+            .events = pool.file(.events),
+        };
+        var decision = try poll_job.run();
+        var event_offset: u64 = 0;
         while (true) {
             if (self.cancel.load(.acquire)) return error.Cancelled;
-            decision = switch (decision) {
-                .wait_ms => |milliseconds| next: {
+            switch (decision) {
+                .wait_ms => |milliseconds| {
                     try self.wait(milliseconds);
-                    break :next try self.pollOnce(secret, login, pr);
+                    event_offset = 0;
+                    decision = try poll_job.run();
                 },
-                .retry_ms => |milliseconds| next: {
+                .retry_ms => |milliseconds| {
                     try self.wait(milliseconds);
-                    break :next self.watch_state.step(.retry_report);
+                    decision = self.schedule.step(.retry_report);
                 },
-                .report => |change| self.watch_state.step(if (self.expired()) .expired else .{ .reported = try self.report(change) }),
-                .end => |ending| return self.end(ending),
-            };
+                .report => {
+                    if (self.expired()) {
+                        decision = self.schedule.step(.expired);
+                        continue;
+                    }
+                    var source: WatchFile.Reader = undefined;
+                    const reader = source.open(poll_job.events, event_offset, &.{});
+                    var buffer: [watch.max_event_bytes]u8 = undefined;
+                    const event = try watch_events.readEvent(reader, &buffer);
+                    const receipt = try self.report(event);
+                    const pending = self.schedule.remaining;
+                    decision = self.schedule.step(.{ .reported = receipt });
+                    if (self.schedule.remaining < pending) event_offset = source.logicalPos();
+                    if (decision == .wait_ms) try poll_job.events.truncate(0);
+                },
+                .end => |ending| {
+                    if (ending.outcome != .changed) return self.end(ending);
+                    var source: WatchFile.Reader = undefined;
+                    const reader = source.open(poll_job.events, event_offset, &.{});
+                    var buffer: [watch.max_event_bytes]u8 = undefined;
+                    const event = try watch_events.readEvent(reader, &buffer);
+                    const text = try watch.encodeDelivery(&self.text, ending, event);
+                    return self.finish(.succeeded, text.len);
+                },
+            }
         }
     }
 
-    fn report(self: *Worker, change: watch.Change) error{Cancelled}!watch.Watch.Report {
+    fn report(self: *Worker, event: []const u8) error{Cancelled}!watch.Watch.Report {
         comptime std.debug.assert(watch.max_resolution_bytes <= @import("action_value_limits.zig").max_value_bytes);
         var key: [32]u8 = undefined;
         const published = self.publisher.publish(
             std.fmt.bufPrint(&key, "change-{d}", .{self.reports + 1}) catch unreachable,
-            watch.encodeOutcome(&self.text, .{ .outcome = .changed, .change = change }) catch unreachable,
+            watch.encodeDelivery(&self.text, .{ .outcome = .changed }, event) catch unreachable,
         );
         return switch (published) {
             .delivered, .held => saved: {
@@ -159,32 +207,96 @@ const Worker = struct {
         };
     }
 
-    fn pollOnce(self: *Worker, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey) error{Cancelled}!watch.Watch.Decision {
-        if (self.expired()) return self.watch_state.step(.expired);
-        var hint: ?i64 = null;
-        var observed = self.fetchOnce(secret, login, pr, &hint) catch |err| return self.watch_state.step(.{ .failed = .{
-            .fault = try .of(err),
-            .retry_at = hint,
-            .seen_at = @intCast(std.Io.Clock.real.now(self.io).toSeconds()),
-            .remaining_ms = self.remainingMs(),
-        } });
-        defer observed.deinit(self.allocator);
-        return self.watch_state.step(.{ .observed = .{
-            .observation = observed.observation,
-            .retry_at = hint,
-            .seen_at = @intCast(std.Io.Clock.real.now(self.io).toSeconds()),
-            .remaining_ms = self.remainingMs(),
-        } });
-    }
+    const Poll = struct {
+        worker: *Worker,
+        secret: *const transport.Secret,
+        login: []const u8,
+        pr: watch.PrKey,
+        cache: *pressure.Cache,
+        history: *History,
+        checkpoint: *WatchFile,
+        events: *WatchFile,
+        result: anyerror!watch.Schedule.Decision = undefined,
 
-    fn fetchOnce(self: *Worker, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, retry_at: *?i64) !fetch.Result {
-        const now: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
-        const deadline = self.stepDeadline();
-        const discussion_window: fetch.DiscussionWindow = if (self.watch_state.hasDiscussionObservation()) .include_terminal else .open_only;
-        if (comptime test_hooks) if (self.origin) |origin| {
-            return fetch.fetchForTest(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, origin, &self.cache, &self.budget, &self.metadata_sets, &self.optional, discussion_window, self.watch_state.attemptBaseline(), &self.graphql_backoff, retry_at);
-        };
-        return fetch.fetch(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, &self.cache, &self.budget, &self.metadata_sets, &self.optional, discussion_window, self.watch_state.attemptBaseline(), &self.graphql_backoff, retry_at);
+        fn run(self: *Poll) !watch.Schedule.Decision {
+            if (self.worker.expired()) return self.worker.schedule.step(.expired);
+            const thread = try signal_stack.spawn(.{}, pollThread, .{self});
+            thread.join();
+            return self.result catch |err| switch (err) {
+                error.Cancelled => error.Cancelled,
+                else => self.worker.schedule.exhausted(self.worker.schedule.remaining),
+            };
+        }
+
+        fn pollThread(self: *Poll) void {
+            self.result = self.once();
+        }
+
+        fn once(self: *Poll) !watch.Schedule.Decision {
+            const worker = self.worker;
+            const allocator = worker.allocator;
+            var comparison_arena = std.heap.ArenaAllocator.init(allocator);
+            defer comparison_arena.deinit();
+            var comparison = watch.Watch.initWithHistory(comparison_arena.allocator(), worker.schedule.pacing, worker.schedule.seed, .of(self.history));
+            defer comparison.deinit();
+            var optional: fetch.OptionalState = undefined;
+            optional.init();
+            optional.first = worker.next_source;
+            optional.actions_rest_backoff = worker.actions_rest_backoff;
+            optional.discussion = worker.discussion_schedule;
+            var window: [4096]u8 = undefined;
+            if (self.checkpoint.length != 0) {
+                var source: WatchFile.Reader = undefined;
+                const reader = source.open(self.checkpoint, 0, &window);
+                try baseline.load(&comparison, reader);
+                try baseline.loadWorkflow(&optional.workflow, reader);
+            }
+            var metadata_sets: watch.MetadataSets = undefined;
+            var retry_at: ?i64 = null;
+            const decision = blk: {
+                var observed = self.fetchOnce(&comparison, &metadata_sets, &optional, &retry_at) catch |err| {
+                    comparison.omitDiscussion();
+                    break :blk worker.schedule.failed(try .of(err), retry_at, worker.now(), worker.remainingMs());
+                };
+                defer observed.deinit(allocator);
+                const observation = &observed.observation;
+                if (!std.mem.eql(u8, &observation.head_before, &observation.head_after)) {
+                    comparison.omitDiscussion();
+                    break :blk worker.schedule.failed(.transient, null, worker.now(), worker.remainingMs());
+                }
+                var sink: WatchFile.Writer = undefined;
+                const writer = sink.open(self.events, 0, &window);
+                var count: usize = 0;
+                comparison.stageObservation(observation.*, writer, &count) catch return worker.schedule.exhausted(count);
+                break :blk worker.schedule.observed(observation.lifecycle, retry_at, worker.now(), count);
+            };
+            worker.next_source = optional.first;
+            worker.actions_rest_backoff = optional.actions_rest_backoff;
+            worker.discussion_schedule = optional.discussion;
+            if (decision != .end and worker.schedule.ending == null) {
+                var sink: WatchFile.Writer = undefined;
+                const writer = sink.open(self.checkpoint, 0, &window);
+                try baseline.save(&comparison, writer);
+                try baseline.saveWorkflow(&optional.workflow, writer);
+                try sink.finish();
+            }
+            return decision;
+        }
+
+        fn fetchOnce(self: *Poll, comparison: *watch.Watch, metadata_sets: *watch.MetadataSets, optional: *fetch.OptionalState, retry_at: *?i64) !fetch.Result {
+            const w = self.worker;
+            const observed_at = w.now();
+            const deadline = w.stepDeadline();
+            const discussion_window: fetch.DiscussionWindow = if (comparison.hasDiscussionObservation()) .include_terminal else .open_only;
+            if (comptime test_hooks) if (w.origin) |origin| {
+                return fetch.fetchForTest(w.allocator, w.io, self.secret, self.login, self.pr, observed_at, deadline, &w.cancel, origin, self.cache, &w.budget, metadata_sets, optional, discussion_window, comparison.attemptBaseline(), &w.graphql_backoff, retry_at);
+            };
+            return fetch.fetch(w.allocator, w.io, self.secret, self.login, self.pr, observed_at, deadline, &w.cancel, self.cache, &w.budget, metadata_sets, optional, discussion_window, comparison.attemptBaseline(), &w.graphql_backoff, retry_at);
+        }
+    };
+
+    fn now(self: *const Worker) i64 {
+        return @intCast(std.Io.Clock.real.now(self.io).toSeconds());
     }
 
     fn stepDeadline(self: *const Worker) std.Io.Clock.Timestamp {
@@ -239,7 +351,7 @@ const Arguments = struct {
 const Active = struct {
     attempt: action_attempt.Attempt = undefined,
     store: *store.Store = undefined,
-    input: store.ActionExecutionInput = undefined,
+    sender: @FieldType(store.ActionExecutionInput, "sender_handle") = undefined,
     worker: Worker = undefined,
     thread: ?std.Thread = null,
     stopping: bool = false,
@@ -264,14 +376,16 @@ const Active = struct {
     }
 
     fn begin(self: *Active, parts: action_attempt.Parts, results: tool_result.Results, setup: Setup) !void {
-        try self.store.readActionExecutionInput(.github_pr_watch, self.attempt.binding, &self.input);
-        const arguments = try self.readArguments();
+        var input: store.ActionExecutionInput = undefined;
+        try self.store.readActionExecutionInput(.github_pr_watch, self.attempt.binding, &input);
+        self.sender = input.sender_handle;
+        const arguments = try self.readArguments(&input);
         const now = std.Io.Clock.Timestamp.now(results.io, .awake);
-        const limit_ms = @min(self.input.timeout_ms, setup.limits.deadline_ms);
+        const limit_ms = @min(input.timeout_ms, setup.limits.deadline_ms);
         self.worker = .{
             .io = results.io,
             .wake = parts.lifecycle,
-            .publisher = self.attempt.publisher(self.input.sender_handle.slice()),
+            .publisher = self.attempt.publisher(self.sender.slice()),
             .environment = setup.environment,
             .gh = setup.gh,
             .url = arguments.url,
@@ -280,8 +394,8 @@ const Active = struct {
             .origin = setup.origin,
             .budget = .{ .context = setup.budget, .acquire = pressure.Budget.acquireOpaque, .acquireOptional = pressure.Budget.acquireOptionalOpaque },
         };
-        self.worker.optional.init();
-        self.worker.watch_state = .init(self.worker.allocator, setup.limits.pacing, self.action());
+        self.worker.scratch = results.retention;
+        self.worker.schedule = .init(setup.limits.pacing, self.action());
         switch (self.attempt.launch(.effect, now, self, spawn)) {
             .started => {},
             .authority, .handoff => |err| return err,
@@ -292,12 +406,12 @@ const Active = struct {
         self.thread = try signal_stack.spawn(.{}, Worker.run, .{&self.worker});
     }
 
-    fn readArguments(self: *Active) !Arguments {
+    fn readArguments(self: *Active, input: *const store.ActionExecutionInput) !Arguments {
         var bytes: [2048]u8 = undefined;
-        const length = std.math.cast(usize, self.input.arguments.length) orelse return error.InvalidArguments;
+        const length = std.math.cast(usize, input.arguments.length) orelse return error.InvalidArguments;
         if (length > bytes.len) return error.InvalidArguments;
         var reader: store.ContentReader = undefined;
-        reader.open(try self.store.openContent(self.input.arguments));
+        reader.open(try self.store.openContent(input.arguments));
         defer reader.close();
         var offset: usize = 0;
         while (offset < length) {
@@ -365,7 +479,6 @@ const Active = struct {
         if (self.thread) |thread| {
             self.cancel();
             thread.join();
-            self.worker.release();
         }
         const closing = self.attempt.close();
         results.allocator.destroy(self);
@@ -530,6 +643,7 @@ const Case = struct {
     gh: enum { installed, missing } = .installed,
     discovery: enum { listed, exits, garbage } = .listed,
     gh_blocks: bool = false,
+    scratch_limit: u64 = 1024 * 1024,
     ending: enum { natural, stop, stop_while_binding, shutdown } = .natural,
     background: bool = false,
     drain_on_full: bool = false,
@@ -549,7 +663,6 @@ const Finished = struct {
 fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     const testing = store.testing;
     const protocol = @import("protocol.zig");
-    const retention = @import("output_retention.zig");
     const execution_owner = @import("execution_owner.zig");
     const execution = @import("execution.zig");
     const io = std.testing.io;
@@ -561,7 +674,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     try testing.testingSqliteStore(&storage, &tmp, io);
     var storage_open = true;
     defer if (storage_open) storage.close() catch unreachable;
-    var configure = try testing.completeConfiguration("watch-config", "", root, "model-a");
+    var configure = try testing.completeConfiguration("watch-config", "", root, "gpt-6.2-sol");
     configure.configuration.tools = try .of(&.{"watch_github_pr"});
     configure.configuration.permission_mode.state = .value;
     try configure.configuration.permission_mode.value.set("bypass");
@@ -625,7 +738,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
 
     var used: std.atomic.Value(u64) = .init(0);
     var retained: [2]retention.Entry = @splat(.{});
-    var queue = retention.Queue.initialize(io, root, .{ .used = &used, .limit = 1024 * 1024 }, &retained);
+    var queue = retention.Queue.initialize(io, root, .{ .used = &used, .limit = case.scratch_limit }, &retained);
     defer queue.cleanupAll();
     var records: [1]execution.CustodyRecord = @splat(.{});
     var host: Fixture = .{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage, .retention = &queue };
@@ -688,6 +801,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     }
     if (case.drain_on_full) try std.testing.expect(backlog_seen);
     try std.testing.expect(!calls.any());
+    try std.testing.expectEqual(0, used.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), parts.custody.occupied());
 
     var authorizations: std.ArrayList([]const u8) = .empty;
@@ -753,6 +867,36 @@ fn expectEvent(value: std.json.Value, kind: []const u8) !std.json.Value {
 
 fn newGithub() Github {
     return .{ .arena = .init(std.testing.allocator) };
+}
+
+test "PRW-scratch a refused baseline ends the Action with no partial values" {
+    if (!os.supported) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var github = newGithub();
+    defer github.arena.deinit();
+    const finished = try runWatch(arena.allocator(), .{ .github = &github, .scratch_limit = 1 });
+    const ending = try expectOutcome(finished, "failed", "resource_exhausted");
+    defer ending.deinit();
+    try std.testing.expectEqual(0, finished.values.len);
+}
+
+test "PRW-scratch an exhausted history publishes the complete prefix before settling" {
+    if (!os.supported) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var github = newGithub();
+    defer github.arena.deinit();
+    github.switch_after = 2;
+    github.later = .{ .head = 2, .passing = 1 };
+    const finished = try runWatch(arena.allocator(), .{ .github = &github, .background = true, .scratch_limit = 16 * 1024 });
+    const ending = try expectOutcome(finished, "failed", "resource_exhausted");
+    defer ending.deinit();
+    try std.testing.expectEqual(1, finished.values.len);
+    try std.testing.expect(finished.values[0].delivered);
+    const value = try expectJson(std.testing.allocator, finished.values[0].text);
+    defer value.deinit();
+    _ = try expectEvent(value.value, "head_changed");
 }
 
 test "PRW-83 a background watch publishes each change as a value and keeps watching until the pull request merges" {
