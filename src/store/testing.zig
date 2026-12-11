@@ -1097,7 +1097,7 @@ pub const ReplyDigest = struct {
     }
 
     fn isCommitCounter(comptime T: type) bool {
-        return T == change_ring.Token or T == change_ring.SessionToken or T == store_core.Store.RetryDeadlineRead;
+        return T == change_ring.Token or T == change_ring.SessionToken or T == store_core.Store.RetryDeadlineRead or T == @import("../attempt.zig").MessageCutoff;
     }
 
     fn isSessionText(comptime T: type) bool {
