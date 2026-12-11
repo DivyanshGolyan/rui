@@ -83,6 +83,11 @@ def fresh_callers(world, engine):
 
 def model_discovery(world, engine):
     with world("list-models") as w:
+        def configure(*args):
+            reply = json.loads(w.run("session", "configure", "--store", w.store, "--workspace", w.workspace,
+                                     "--connection", "codex", "--model", "gpt-6.2-sol", *args))
+            return reply["answer"]["session"]
+
         w.endpoint.responses_by_input = None
         w.endpoint.responses.extend([
             fixture.sse_tool_calls("model-discovery", [
@@ -92,7 +97,7 @@ def model_discovery(world, engine):
             ]),
             answer("lists-models"),
         ])
-        parent = w.session("--model", "gpt-6.2-sol")
+        parent = configure()
         w.run("session", "send", "--session", parent, input="discover models")
         finished(w, parent)
         first, *continuations = requests_for(w, parent)
@@ -112,8 +117,8 @@ def model_discovery(world, engine):
             ("saved-restricted", ["bash", "find_tools", "start_agent"], ["find_tools", "start_agent"]),
         ):
             initial = tools if loaded is None else loaded
-            session = w.session("--model", "gpt-6.2-sol", "--tools", ",".join(tools),
-                                "--loaded-tools", ",".join(initial), "--permission-mode", "ask")
+            session = configure("--tools", ",".join(tools), "--loaded-tools", ",".join(initial),
+                                "--permission-mode", "ask")
             saved = profile(w, session, tools, initial, "ask")
             w.endpoint.responses.append(answer(name + "-before"))
             w.run("session", "send", "--session", session, input=name + " before opt-in")
