@@ -20,6 +20,7 @@ const tool_defs = @import("../../tool_record.zig");
 const store_core = @import("../Store.zig");
 const sourced_input = @import("sourced_input.zig");
 const rsql = @import("../rsql.zig");
+const tool_fulfillment = @import("tool_fulfillment.zig");
 const rules = @import("../rules/rule.zig");
 const content_domain = @import("content.zig");
 const reads_domain = @import("reads.zig");
@@ -814,11 +815,12 @@ pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.
         .call_line => null,
         .outcome => |value| value,
     };
+    const position = try (try a.positions(session)).take(1);
     a.write(resolve_unattempted_action, .{
         .action_id = binding.action_id,
         .code = code,
         .content_id = content_id,
-        .position = try (try a.positions(session)).take(1),
+        .position = position,
         .parent_operation_id = binding.parent_operation_id,
         .session = session,
         .outcome_text = if (outcome) |value| value.words else null,
@@ -826,6 +828,7 @@ pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.
         .outcome_link_session = if (outcome) |value| value.session else null,
         .outcome_completion = if (outcome) |value| @backingInt(value.completion) else null,
     });
+    a.write(tool_fulfillment.group_entry, .{ .session = session, .position = position });
     (try a.positions(session)).event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background } });
     try turn_domain.queueContinuation(a, binding.turn_id, session);
 }
@@ -1002,14 +1005,16 @@ pub const SettleAttempt = struct {
                     .saved => |saved| saved.content_id,
                 };
                 const positions = try r.positions(found.session);
+                const position = try positions.take(1);
                 r.write(resolve_action, .{
                     .action_id = binding.action_id,
                     .code = t.code,
                     .content_id = content_id,
-                    .position = try positions.take(1),
+                    .position = position,
                     .parent_operation_id = binding.parent_operation_id,
                     .session = found.session,
                 });
+                r.write(tool_fulfillment.group_entry, .{ .session = found.session, .position = position });
                 positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background } });
                 try t.final_input.admit(r, &found.session, binding.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                 try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
@@ -1111,7 +1116,9 @@ pub const stopped_text = "Action was stopped.";
 pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, otherwise: ActionResolutionCode) !void {
     const turn_id = found.turn_id.get();
     const positions = try r.positions(found.session);
-    r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = try positions.take(1), .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
+    const position = try positions.take(1);
+    r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = position, .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
+    r.write(tool_fulfillment.group_entry, .{ .session = found.session, .position = position });
     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
     try final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
     try turn_domain.queueStopCompletion(r, completion, turn_id);

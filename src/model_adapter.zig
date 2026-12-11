@@ -42,7 +42,6 @@ fn rememberedOf(context: *anyopaque, session: []const u8) ?store.HistoricalResum
     return .{
         .after_position = memo.history_position,
         .validated = .{ .from = memo.view.frontier, .before = memo.admission_position },
-        .group_cursor = memo.tool_group_cursor,
         .keys = .{ .floor = memo.view.floor, .first_message = memo.view.first_message, .base = memo.view.base, .anchor = memo.key.anchor },
         .tool_set = memo.view.tool_set,
         .tools = if (codecs.declaresTools(memo.carry)) .declared else .all,
@@ -1431,7 +1430,6 @@ pub const Preparation = struct {
         source.* = .{ .copied = .{ .memo = copy.memo, .hasher = copy.hasher } };
         self.state.history_position = copy.memo.history_position;
         self.carry = copy.memo.carry;
-        self.page.resumeToolGroups(copy.memo.tool_group_cursor);
     }
 
     fn abandonMemoCopy(self: *Preparation) void {
@@ -1450,7 +1448,6 @@ pub const Preparation = struct {
             .key = try self.memoKey(),
             .admission_position = self.page.admissionPosition(),
             .history_position = self.state.history_position,
-            .tool_group_cursor = self.page.toolGroupCursor(),
             .view = view: {
                 const keys = self.page.resumeKeys();
                 break :view .{ .floor = keys.floor, .first_message = keys.first_message, .base = keys.base, .tool_set = self.page.currentDeclaration().tool_set_id, .frontier = (try self.page.coverage()).frontier };

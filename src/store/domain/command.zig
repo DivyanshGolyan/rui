@@ -44,6 +44,7 @@ const reads_domain = @import("reads.zig");
 const report_domain = @import("report.zig");
 const store_schema = @import("../schema.zig");
 const rsql = @import("../rsql.zig");
+const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_access = @import("../access.zig");
 const sqlite = @import("../sqlite.zig");
 const tool_set = @import("tool_set.zig");
@@ -1834,6 +1835,7 @@ pub const StopSession = struct {
                     args.session = t.target.?.session;
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
+                    for (0..n) |k| r.write(tool_fulfillment.group_entry, .{ .session = args.session, .position = args.first_position + k });
                     const positions = try r.positions(t.target.?.session);
                     for (chunk.answered.events()) |answered| positions.event(answered);
                 },
@@ -2477,7 +2479,9 @@ pub const DecidePermission = struct {
                     if (r.faults().content_import) return error.InjectedContentImportFailure;
                     const positions = try r.positions(head);
                     const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
-                    r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = try positions.take(1), .session = head });
+                    const position = try positions.take(1);
+                    r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
+                    r.write(tool_fulfillment.group_entry, .{ .session = head, .position = position });
                     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background } });
                     try t.final_input.admit(r, &found.session, command.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
                     try turn_domain.queueContinuation(r, found.turn_id.get(), head);

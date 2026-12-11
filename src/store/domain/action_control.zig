@@ -5,6 +5,7 @@ const action_receipt = @import("../../action_receipt.zig");
 const session_id = @import("../../session_id.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const rsql = @import("../rsql.zig");
+const tool_fulfillment = @import("tool_fulfillment.zig");
 const transition = @import("../transition.zig");
 const store_core = @import("../Store.zig");
 const command_domain = @import("command.zig");
@@ -189,6 +190,7 @@ pub fn background(r: anytype, live: Live, receipt: *content_domain.Import, text:
     const content_id = try content_domain.importBytes(r, receipt, text);
     const position = try (try r.positions(live.session)).take(1);
     r.write(accept_background, .{ .action_id = live.action_id, .session = live.session, .content_id = content_id, .position = position });
+    r.write(tool_fulfillment.group_entry, .{ .session = live.session, .position = position });
     (try r.positions(live.session)).event(.{ .call_backgrounded = .{ .operation = live.operation_id } });
     try turn_domain.queueContinuation(r, live.turn_id, live.session);
     return position;
