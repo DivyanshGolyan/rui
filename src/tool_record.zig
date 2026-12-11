@@ -39,7 +39,7 @@ pub const read_transcript_schema = "{\"type\":\"object\",\"properties\":{" ++
 
 pub const start_agent_description = "Start another Rui agent on a task. It creates the agent's Session, gives it the task as its first Message and returns the agent's ID at once, before any answer. " ++
     "An attached agent is your child: it works in your Workspace with your provider and Bash environment, and stops when you are stopped or run out of context. A standalone agent has its own lifetime. " ++
-    "The spec may only narrow your own tools and permission mode. " ++
+    "Use list_models to find model IDs and configured preset names. If it is unavailable, ask the user for the exact model ID or preset name. The spec may only narrow your own tools and permission mode. " ++
     "An attached agent's final answer arrives as a Message that starts your next turn. A standalone agent's answer stays in its own Session, so ask it in the task to reply with message_agent. Either way, end your turn instead of waiting.";
 pub const start_agent_schema = "{\"type\":\"object\",\"properties\":{" ++
     std.fmt.comptimePrint("\"task\":{{\"type\":\"string\",\"description\":\"The agent's first Message: nonempty UTF-8, at most {d} bytes.\"}},", .{message_agent_max_text_bytes}) ++
@@ -417,6 +417,15 @@ pub const read_transcript_record: Record = .{
 };
 
 const search = @import("session_search.zig");
+const list_models_record: Record = .{
+    .name = "list_models",
+    .owner = .rui,
+    .description = "Discover model IDs and start_agent preset names. With no selector, list the calling connection. Set connection to list a named connection or model to check it across active connections. Set refresh to request an update, then repeat the query without refresh to read its status. A confirmed match comes from a successful live listing and has no recorded refusal.",
+    .input_schema =
+    \\{"type":"object","properties":{"connection":{"type":"string"},"model":{"type":"string"},"refresh":{"type":"boolean"}},"additionalProperties":false}
+    ,
+};
+
 const search_sessions_record: Record = .{
     .name = "search_sessions",
     .owner = .rui,
@@ -677,6 +686,7 @@ pub const built_in_rows = std.enums.EnumArray(Tool, BuiltInRow).init(.{
     .message_agent = .{ .record = &message_agent_record, .runner = .core },
     .read_image = .{ .record = &read_image_record, .runner = .read_image },
     .read_transcript = .{ .record = &read_transcript_record, .runner = .core },
+    .list_models = .{ .record = &list_models_record, .runner = .core },
     .search_sessions = .{ .record = &search_sessions_record, .runner = .core },
     .skill = .{ .record = &skill_record, .runner = .core },
     .start_agent = .{ .record = &start_agent_record, .runner = .core },

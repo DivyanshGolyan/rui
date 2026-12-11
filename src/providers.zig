@@ -263,6 +263,10 @@ pub const Credential = union(enum) {
         };
     }
 
+    pub fn routingOwnerAfterLeaseFailure(err: anyerror) ?turn_states.TurnStates.Owner {
+        return if (err == error.SignedOut) routingOwner(.none, null) else null;
+    }
+
     pub fn listing(self: Credential) ?Listing {
         return switch (self) {
             .none, .chatgpt_device => null,
@@ -681,6 +685,13 @@ test "each sign-in source says whether it waits for a lease and what a 401 means
     defer headers.deinit();
     try Credential.fields(.none, "http://127.0.0.1:9/responses", null, null, &shared, &headers);
     try std.testing.expectEqual(@as(usize, 0), headers.fields().len);
+}
+
+test "credential lease failure changes the routing owner only for definite sign-out" {
+    try std.testing.expectEqual(Credential.routingOwner(.none, null), Credential.routingOwnerAfterLeaseFailure(error.SignedOut).?);
+    for ([_]anyerror{ error.FileNotFound, error.AccessDenied, error.InvalidRecord, error.RefreshRequestNotSent, error.RefreshRequiresLogin, error.RefreshTokenExpired }) |err| {
+        try std.testing.expect(Credential.routingOwnerAfterLeaseFailure(err) == null);
+    }
 }
 
 test "a Host's served set names each provider it serves and its credential" {

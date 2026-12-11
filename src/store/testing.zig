@@ -1359,9 +1359,9 @@ fn appendLength(arena: std.mem.Allocator, out: *std.ArrayList(u8), length: usize
 }
 
 const clock_columns = [_][]const u8{
-    "admitted_at", "attempt_at",       "background_at", "changed_at",  "created_at",  "decided_at",      "delivered_at",
-    "fetched_at",  "outcome_at",       "published_at",  "recorded_at", "resolved_at", "retry_due_at_ms", "retry_scheduled_at",
-    "stopped_at",  "obligation_since",
+    "admitted_at",      "applied_at", "attempt_at",   "background_at", "changed_at",  "created_at",      "decided_at",         "delivered_at",
+    "fetched_at",       "outcome_at", "published_at", "recorded_at",   "resolved_at", "retry_due_at_ms", "retry_scheduled_at", "stopped_at",
+    "obligation_since",
 };
 
 fn masked(table: []const u8, name: []const u8, mask_link_id: bool) bool {

@@ -4663,12 +4663,16 @@
     },
     {
       "name": "chat-draft-recall",
-      "note": "Up in an empty chat box brings back the last message sent in this chat",
+      "note": "Up in an empty chat box recalls a slash-prefixed Message verbatim",
       "open": "Fix retry deadline",
       "needs": ["start"],
-      "steps": [{"wait": "Give me a tool demonstration"}, {"keys": ["Up"]}, {"sleep": 1.5}],
-      "expect": ["Give me a tool demonstration"],
-      "expect_regex": ["(?m)│ Give me a tool demonstration"],
+      "steps": [
+        {"send": {"to": "Fix retry deadline", "text": "/new"}},
+        {"wait": "/new", "empty_composer": true},
+        {"keys": ["Up"]}
+      ],
+      "expect": ["/new"],
+      "expect_regex": ["(?m)│ /new(?: +│)? *$"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]

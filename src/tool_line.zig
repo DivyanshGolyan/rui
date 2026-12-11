@@ -14,6 +14,7 @@ pub const Description = Bounded(max_bytes);
 pub const Call = union(enum) {
     bash: []const u8,
     find_tools,
+    list_models,
     message_agent: []const u8,
     read_image,
     read_transcript: ?Bounded(session_id.bytes),
@@ -49,6 +50,7 @@ pub fn of(facts: Facts) tool_presentation.Line.Error!?tool_presentation.Line {
     const call: Call = switch (tool orelse .web_search) {
         .bash => .{ .bash = words.slice() },
         .find_tools => .find_tools,
+        .list_models => .list_models,
         .message_agent => .{ .message_agent = if (facts.subject) |id| (if (id.len > session_id.bytes) return error.InvalidLine else id) else "" },
         .read_image => .read_image,
         .read_transcript => .{ .read_transcript = if (facts.subject) |id| Bounded(session_id.bytes).from(id) catch return error.InvalidLine else null },
@@ -72,7 +74,7 @@ fn served(tool: ?std.meta.Tag(Call), facts: Facts) bool {
         .bash => facts.label != null or !rejected,
         .message_agent => facts.subject != null or !rejected,
         .find_tools, .read_transcript, .skill => true,
-        .start_agent, .stop_action => facts.rejection != .unknown_tool,
+        .list_models, .start_agent, .stop_action => facts.rejection != .unknown_tool,
         .read_image, .watch_github_pr, .timer => !rejected,
     };
 }
@@ -83,6 +85,7 @@ fn lineOf(call: Call) tool_presentation.Line.Error!tool_presentation.Line {
         .bash, .search_sessions => |label| Line.plain(label),
         .message_agent => |id| if (id.len == 0) Line.plain("Message an agent") else Line.linked("Message ", id, ""),
         .find_tools => Line.plain("Find tools"),
+        .list_models => Line.plain("List models"),
         .read_image => Line.plain("Read an image"),
         .read_transcript => |id| if (id) |target| Line.linked("Read ", target.slice(), "'s transcript") else Line.plain("Read own transcript"),
         .skill => Line.plain("Use skills"),
@@ -319,6 +322,7 @@ test "TPR-4 every tool decides over its whole domain whether a saved call serves
     const rules = [_]struct { name: []const u8, rule: Rule }{
         .{ .name = "bash", .rule = .with_a_label_or_no_rejection },
         .{ .name = "find_tools", .rule = .always },
+        .{ .name = "list_models", .rule = .unless_the_tool_was_unknown },
         .{ .name = "message_agent", .rule = .with_a_subject_or_no_rejection },
         .{ .name = "read_image", .rule = .unless_rejected },
         .{ .name = "read_transcript", .rule = .always },
