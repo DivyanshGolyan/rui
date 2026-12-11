@@ -414,6 +414,7 @@ fn flushTable(self: *Renderer) !void {
     self.table_len = 0;
     const bytes = storage[0..length];
     if (self.table_progress != .confirmed) return self.replayProse(bytes);
+    if (self.destination == .viewport and try self.writeGrid(bytes)) return;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     var widths: [fence_limit]u16 = @splat(0);
     var row: usize = 0;
@@ -425,7 +426,6 @@ fn flushTable(self: *Renderer) !void {
             widths[column] = @max(widths[column], try self.tableCell(cell, false));
         }
     }
-    if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
     var start: usize = 0;
     row = 0;
     while (start < bytes.len) : (row += 1) {
@@ -451,7 +451,54 @@ fn flushTable(self: *Renderer) !void {
         }
         start = end + 1;
     }
-    if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
+}
+
+fn writeGrid(self: *Renderer, bytes: []const u8) !bool {
+    var buffer: [TerminalText.grid_bytes]u8 = undefined;
+    var fixed: std.Io.Writer = .fixed(&buffer);
+    var staged = self.*;
+    staged.out = &fixed;
+    const empty_grid_rows = staged.retainTable(bytes) catch |err| switch (err) {
+        error.WriteFailed => return false,
+        else => return err,
+    };
+    if (empty_grid_rows + 4 * fixed.buffered().len > std.math.maxInt(u16)) return false;
+    try self.out.writeAll(fixed.buffered());
+    staged.out = self.out;
+    self.* = staged;
+    return true;
+}
+
+fn retainTable(self: *Renderer, bytes: []const u8) !usize {
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const header = lines.next().?;
+    var delimiters: Table.Cells = .{ .line = lines.next().? };
+    var row: ?[]const u8 = header;
+    var rows: usize = 0;
+    var columns: usize = 0;
+    self.table_header = true;
+    while (row) |line| : (row = lines.next()) {
+        if (line.len == 0) break;
+        var cells: Table.Cells = .{ .line = line };
+        var column: usize = 0;
+        while (cells.next()) |cell| : (column += 1) {
+            const mark: TerminalText.TableMark = if (self.table_header)
+                switch (Table.alignment(delimiters.next().?).?) {
+                    .left => .left,
+                    .center => .center,
+                    .right => .right,
+                }
+            else if (column == 0) .row else .left;
+            try self.out.writeAll(mark.code());
+            _ = try self.tableCell(cell, true);
+        }
+        rows += 1;
+        columns = @max(columns, column);
+        self.table_header = false;
+    }
+    self.line_start = bytes[bytes.len - 1] == '\n' or std.mem.count(u8, bytes, "\n") == 1;
+    if (self.line_start) try self.safe('\n');
+    return columns * (2 * rows + 2);
 }
 
 fn replayProse(self: *Renderer, bytes: []const u8) !void {
@@ -1631,6 +1678,22 @@ test "tables buffer complete runs and retain every inline style at every feed sp
     };
 }
 
+test "overlong expanded table links keep their targets in the line-oriented fallback" {
+    const home = "/" ++ @as([300]u8, @splat('h'));
+    var raw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer raw.deinit();
+    try raw.writer.writeAll("| Path |\n| --- |\n");
+    for (0..50) |_| try raw.writer.writeAll("| [file](~/a) |\n");
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var answer: Renderer = .{ .out = &output.writer, .home = home, .destination = .{ .viewport = .unicode } };
+    try answer.feed(raw.written());
+    try answer.finish();
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), TerminalText.TableMark.left.code()) == null);
+    try std.testing.expectEqual(@as(usize, 50), std.mem.count(u8, output.written(), "file://" ++ home ++ "/a"));
+    try std.testing.expectEqual(@as(usize, 51), std.mem.count(u8, output.written(), "\n"));
+}
+
 test "tables at answer end align CJK and complete graphemes and isolate malformed cells" {
     const cases = .{
         .{ "| A | B |\n| --- | --- |\n| 雪 | x |\n| abc | y |", "  A    B\n  雪   x\n  abc  y" },
@@ -1644,19 +1707,17 @@ test "tables at answer end align CJK and complete graphemes and isolate malforme
         .{ "| **a** |\n", "| a |\n" },
     };
     inline for (cases) |case| for ([_]bool{ false, true }) |colour| {
-        for ([_]gwidth.Method{ .wcwidth, .unicode, .no_zwj }) |method| {
-            for (0..case[0].len + 1) |split| {
-                var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-                defer output.deinit();
-                var renderer: Renderer = .{ .out = &output.writer, .colour = colour, .destination = .{ .viewport = method } };
-                try renderer.feed(case[0][0..split]);
-                try renderer.feed(case[0][split..]);
-                try renderer.finish();
-                var shown = std.Io.Writer.Allocating.init(std.testing.allocator);
-                defer shown.deinit();
-                try visible(output.written(), &shown.writer);
-                try std.testing.expectEqualStrings(case[1], shown.written());
-            }
+        for (0..case[0].len + 1) |split| {
+            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer output.deinit();
+            var renderer: Renderer = .{ .out = &output.writer, .colour = colour };
+            try renderer.feed(case[0][0..split]);
+            try renderer.feed(case[0][split..]);
+            try renderer.finish();
+            var shown = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer shown.deinit();
+            try visible(output.written(), &shown.writer);
+            try std.testing.expectEqualStrings(case[1], shown.written());
         }
     };
 }

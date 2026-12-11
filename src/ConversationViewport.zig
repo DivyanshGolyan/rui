@@ -163,7 +163,11 @@ const Link = enum {
     }
 };
 
-const CodeEffect = enum { none, user_start, user_end, tiles };
+const CodeEffect = union(enum) { none, user_start, user_end, tiles, table: TerminalText.TableMark };
+
+fn tableMark(value: RetainedStyle) ?TerminalText.TableMark {
+    return if (value & (quoted_bit | leader_bit) == quoted_bit) @fromBackingInt(@intCast(@as(u2, @truncate(value)))) else null;
+}
 
 fn applyCode(style: *RetainedStyle, code: []const u8) CodeEffect {
     const eql = std.mem.eql;
@@ -178,6 +182,9 @@ fn applyCode(style: *RetainedStyle, code: []const u8) CodeEffect {
     if (eql(u8, code, TerminalText.user_message_off)) {
         style.* &= ~user_message_bit;
         return .user_end;
+    }
+    inline for (std.enums.values(TerminalText.TableMark)) |mark| {
+        if (eql(u8, code, mark.code())) return .{ .table = mark };
     }
     if (eql(u8, code, TerminalText.tiles_on)) return .tiles;
     style.* = if (eql(u8, code, TerminalText.leader_on))
@@ -358,6 +365,12 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                                 self.tiles_pending = false;
                             },
                             .tiles => self.tiles_pending = true,
+                            .table => |mark| {
+                                const style = self.style;
+                                defer self.style = style;
+                                self.style = (style & body_bit) | quoted_bit | @backingInt(mark);
+                                try self.appendText("\t");
+                            },
                         }
                         self.control_length = 0;
                     } else if (std.mem.eql(u8, self.control[0..self.control_length], TerminalText.link_open)) {
@@ -467,7 +480,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             length = 0;
             for (start..end) |index| {
                 if (!self.selectable(index)) continue;
-                out[length] = if (self.bytes[index] == '\t') ' ' else self.bytes[index];
+                out[length] = if (tableMark(self.styles[index]) == .row) '\n' else if (self.bytes[index] == '\t') ' ' else self.bytes[index];
                 length += 1;
             }
             return out;
@@ -754,8 +767,50 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "");
         }
 
+        const GridSurface = struct {
+            document: *const Self,
+            window: vaxis.Window,
+            top: i17,
+            offset: usize,
+            commit: bool,
+            colour: bool,
+            base: vaxis.Style,
+            colours: Colours,
+
+            pub fn mark(self: GridSurface, at: usize) ?TerminalText.TableMark {
+                return tableMark(self.document.styles[self.offset + at]);
+            }
+
+            pub fn hidden(self: GridSurface, at: usize) bool {
+                return self.document.hidden(self.offset + at);
+            }
+
+            pub fn visible(self: GridSurface, row: u32) bool {
+                const y = @as(i64, self.top) + row;
+                return self.commit and y >= 0 and y < self.window.height;
+            }
+
+            pub fn put(self: GridSurface, row: u32, x: u16, glyph: []const u8, width: u16, at: ?usize, header: bool) void {
+                var cell: vaxis.Cell = .{ .char = .{ .grapheme = glyph, .width = @intCast(width) }, .style = self.base };
+                if (at) |index| {
+                    const offset = self.offset + index;
+                    cell.style = self.document.segmentStyle(offset, self.colour, self.base, self.colours);
+                    cell.style.bold = cell.style.bold or header;
+                    cell.link = self.document.cellLink(offset);
+                } else if (self.colour) cell.style.fg = self.colours.quiet;
+                self.window.writeCell(x, @intCast(@as(i64, self.top) + row), cell);
+            }
+        };
+
         pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8) u16 {
             const end = self.lineEnd(offset);
+            if (styled and offset < end and tableMark(self.styles[offset]) != null) {
+                const surface: GridSurface = .{ .document = self, .window = window, .top = row, .offset = offset, .commit = commit, .colour = colour and !colours.no_depth, .base = base, .colours = colours };
+                const rows = @import("answer_grid.zig").layout(self.bytes[offset..end], window.width, self.width_method, surface);
+                if (suffix.len == 0 or window.width == 0) return rows;
+                const lower = window.child(.{ .y_off = @intCast(@min(std.math.maxInt(i17), @as(i32, row) + rows)), .height = std.math.maxInt(u16) });
+                return rows +| rowsUsed(lower.print(&.{.{ .text = suffix, .style = base }}, .{ .commit = commit }));
+            }
             const after = end + @intFromBool(end < self.length);
             const kind = self.lineKind(offset, self.lineMarker(offset));
             var lower_cap = false;
@@ -2090,6 +2145,71 @@ test "code bands cover blank and wrapped rows at every width and append split wi
     try std.testing.expectEqual(colours.band, screen.screen.readCell(15, 0).?.style.bg);
 }
 
+test "answer grid wraps retained styled links inside aligned columns and copies cells in document order" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var answer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .destination = .{ .viewport = .unicode } };
+    const source = "| A | B | C |\n| :- | :-: | -: |\n| [alpha beta gamma](https://example.test) | 雪 | **9** |\n| tail |\n";
+    for (source) |byte| try answer.feed(&.{byte});
+    try answer.finish();
+    var doc: Sized(512, true) = .{ .width_method = .unicode };
+    try doc.append(TerminalText.body_on);
+    try doc.append(output.written());
+    try doc.prepare();
+    const start = std.mem.indexOf(u8, doc.text(), "alpha").?;
+    const stop = std.mem.indexOf(u8, doc.text(), "tail").? + 4;
+    const copy = (try doc.shownText(std.testing.allocator, start, stop, 512)).?;
+    defer std.testing.allocator.free(copy);
+    try std.testing.expectEqualStrings("alpha beta gamma 雪 9\ntail", copy);
+    for ([_]u16{ 64, 24, 13, 8, 4, 1, 24 }) |width| {
+        const layout: Layout = .{ .width = width, .method = .unicode };
+        const height = doc.lineRows(layout, 0);
+        var screen: TestScreen = undefined;
+        const target = screen.window(width, height);
+        try std.testing.expectEqual(height, doc.printLine(target, 0, 0, true, true, .{}, .{}));
+        var found: ["alpha beta gamma".len]bool = @splat(false);
+        var snow = false;
+        var bold = false;
+        for (0..height) |y| for (0..width) |x| {
+            const cell = screen.screen.readCell(@intCast(x), @intCast(y)).?;
+            const index = doc.cellOffset(cell) orelse continue;
+            if (index >= start and index < start + found.len) {
+                found[index - start] = true;
+                try std.testing.expectEqualStrings("https://example.test", cell.link.uri);
+            }
+            if (std.mem.eql(u8, cell.char.grapheme, "雪")) snow = true;
+            if (std.mem.eql(u8, cell.char.grapheme, "9")) bold = cell.style.bold;
+        };
+        for (found) |seen| try std.testing.expect(seen);
+        try std.testing.expect(bold);
+        if (width >= 2) try std.testing.expect(snow);
+        if (width >= 8) {
+            try std.testing.expectEqualStrings("┌", screen.screen.readCell(0, 0).?.char.grapheme);
+            try std.testing.expectEqualStrings("┘", screen.screen.readCell(width - 1, height - 1).?.char.grapheme);
+            try std.testing.expect(doc.cellOffset(screen.screen.readCell(0, 0).?) == null);
+        }
+    }
+}
+
+test "each grid band preserves an empty middle row when scrolled to one visible line" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var answer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .destination = .{ .viewport = .unicode } };
+    try answer.feed("| A | B |\n| - | - |\n| 1 | X |\n| 2 |\n| 3 | Z |\n");
+    try answer.finish();
+    var doc: Sized(128, true) = .{ .width_method = .unicode };
+    try doc.append(output.written());
+    try doc.prepare();
+    try std.testing.expectEqual(@as(u16, 19), doc.lineRows(.{ .width = 8, .method = .unicode }, 0));
+    const expected = [_][]const u8{ "┌──────┐", "│ B    │", "├──────┤", "│ X    │", "├──────┤", "│      │", "├──────┤", "│ Z    │", "└──────┘" };
+    var screen: TestScreen = undefined;
+    var buffer: [64]u8 = undefined;
+    for (expected, 10..) |line, row| {
+        _ = doc.draw(screen.window(8, 1), .{ .row = @intCast(row) }, true, false, .{}, .{});
+        try std.testing.expectEqualStrings(line, screen.row(0, &buffer));
+    }
+}
+
 test "rendered table headers restore quiet around inline styles and only linked text underlines" {
     const input = "| **Head** `code` *em* [link](https://x.dev) tail | N |\n| --- | --- |\n| plain | z |\n";
     for ([_]bool{ false, true }) |colour| {
@@ -2618,7 +2738,7 @@ test "SUI-31 answer prose, code and tables share the 84-column measure" {
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, quote));
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, heading));
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, code));
-            try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, table));
+            try std.testing.expectEqual(@as(u16, 7), view.lineRows(layout, table));
         }
         var user: Sized(256, true) = .{};
         try user.append(TerminalText.user_message_on ++ TerminalText.body_on ++ word ++ TerminalText.body_off ++ TerminalText.user_message_off);
