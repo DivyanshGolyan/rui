@@ -421,7 +421,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_select = appSelect, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_focus = appFocusFeed, .on_fold = appFold, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -1092,12 +1092,9 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !vo
     try self.afterInput(ctx);
 }
 
-fn appSelect(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !void {
+fn appFocusFeed(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
-    if (self.screen.feed.indexOf(at.key) == null) return;
-    const shown = if (self.app_content.selectedSpot()) |spot| spot.key.order(at.key.item()) == .eq else false;
-    if (!shown) self.app_content.select(.{ .key = at.key.item() });
     _ = @import("app_input.zig").step(self.app_hooks.root.input(), .{}, .focus_feed);
     ctx.redraw = true;
     try self.afterInput(ctx);
@@ -5083,20 +5080,23 @@ test "Root routes message double-clicks to the clipboard across a redraw" {
         .{ .bytes = T.user_message_on ++ T.body_on ++ "User message" ++ T.body_off ++ "\n" ++ T.user_message_off, .text = "User message" },
         .{ .bytes = T.body_on ++ "Assistant answer" ++ T.body_off ++ "\n", .text = "Assistant answer" },
     }) |message| {
-        const held = try HeldFrontend.create();
-        defer held.destroy();
-        held.size = .{ .width = 140, .height = 25 };
-        try seedFeed(held.screen, message.bytes);
-        var ctx = held.context();
-        ctx.io.vtable = &vtable;
-        const arena = held.arena.allocator();
-        for (0..3) |click| {
-            const frame = try held.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = held.size, .cell_size = .{} });
-            const at = screenTextPoint(frame, message.text, 0, 0) orelse return error.MissingMessageCell;
-            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try Pointer.mouse(&ctx, frame, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
-            try std.testing.expectEqual(@as(usize, if (click == 0) 0 else 1), clipboardCount(&ctx));
+        for ([_]bool{ false, true }) |starts_shown| {
+            const held = try HeldFrontend.create();
+            defer held.destroy();
+            held.size = .{ .width = 140, .height = 25 };
+            try seedFeed(held.screen, message.bytes);
+            var ctx = held.context();
+            ctx.io.vtable = &vtable;
+            const arena = held.arena.allocator();
+            if (starts_shown) held.self.app_content.select(held.screen.feed.spot(null, .newest).?);
+            for (0..3) |click| {
+                const frame = try held.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = held.size, .cell_size = .{} });
+                const at = screenTextPoint(frame, message.text, 0, 0) orelse return error.MissingMessageCell;
+                for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try Pointer.mouse(&ctx, frame, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
+                try std.testing.expectEqual(@min(click, 1), clipboardCount(&ctx));
+            }
+            try std.testing.expectEqualStrings(message.text, lastClipboard(&ctx).?);
         }
-        try std.testing.expectEqualStrings(message.text, lastClipboard(&ctx).?);
     }
 }
 
@@ -10504,7 +10504,7 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
     try std.testing.expect(held.screen.anchor.following());
 }
 
-test "a click off a row's caret selects the row and puts the keys on the feed; Enter then opens it" {
+test "clicking an ordinary row focuses the feed and the keyboard can open the previous tool" {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
     const held = fixture.held;
@@ -10513,10 +10513,13 @@ test "a click off a row's caret selects the row and puts the keys on the feed; E
         .{ .key = 50, .text = "plain answer\n" },
     }, true, true);
     var ctx = held.context();
-    try appSelect(&held.self, &ctx, .{ .key = .{ .position = 10 }, .offset = 4 });
-    try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = 10 } }, held.self.app_content.selectedSpot().?);
+    const frame = try held.draw();
+    const at = screenTextPoint(frame, "plain answer", 0, 0) orelse return error.MissingFeedRow;
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = at.row, .col = at.col, .button = .left, .type = kind, .mods = .{} });
+    try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = .{ .position = 50 } }, held.self.app_content.selectedSpot().?);
     try std.testing.expectEqual(@import("app_input.zig").Field.feed, held.self.app_hooks.root.input().field);
     try std.testing.expect(held.self.asks.queued == .none);
+    try held.keys("\x1b[A");
     try held.keys("\r");
     try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = .{ .position = 10 }, .open = true } }, held.self.asks.queued.ready.target);
 }
