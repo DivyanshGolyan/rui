@@ -1094,7 +1094,7 @@ pub const Store = struct {
         command: *const command_input.SessionStopCommand,
         faults: Faults,
     ) SessionStopReply {
-        return self.noteControl(transition.apply(self, command_domain.StopSession, .ofStop(command, false), faults) catch |err| blk: { std.debug.print("DBG err {any}\n", .{err}); break :blk .infrastructure_failure; });
+        return self.noteControl(transition.apply(self, command_domain.StopSession, .ofStop(command, false), faults) catch |err| blk: { std.debug.print("DBG err {any}\n", .{err}); if (@errorReturnTrace()) |trace| std.debug.dumpStackTrace(trace.*); break :blk .infrastructure_failure; });
     }
 
     pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
