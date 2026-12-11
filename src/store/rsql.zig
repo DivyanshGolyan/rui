@@ -291,6 +291,10 @@ pub const HeadsRead = struct {
         return null;
     }
 
+    pub fn movedRows(heads: *HeadsRead) void {
+        heads.rows_moved = true;
+    }
+
     pub fn committed(heads: *const HeadsRead, ref: *const change_ring.Id) ?Head {
         if (heads.rows_moved) return null;
         for (heads.refs[0..heads.count], heads.heads[0..heads.count]) |*kept, head| if (std.mem.eql(u8, kept, ref)) {

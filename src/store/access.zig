@@ -433,7 +433,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             if (comptime session_facts.movesHead(S.sql)) if (a.heads_read) |heads| {
-                heads.rows_moved = true;
+                heads.movedRows();
             };
             inline for (S.session_fields) |field| {
                 a.touch(@field(args, field), moves);
