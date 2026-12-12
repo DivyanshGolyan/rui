@@ -12,8 +12,8 @@ const Capacity = @import("McpCapacity.zig");
 init: std.process.Init,
 directory: []const u8,
 on_signed_in: ?Notification = null,
+jobs: std.ArrayList(*Job) = .empty,
 capacity: ?*Capacity = null,
-jobs: [hs.max_mcp_servers]?*Job = @splat(null),
 
 pub const Notification = struct {
     context: *anyopaque,
@@ -88,9 +88,7 @@ pub fn signIn(self: *Auth, allocator: std.mem.Allocator, name: []const u8, serve
     var failure: Failure = undefined;
     try target.load(self.init, name, server, true, ca_file, self.directory, &failure);
     self.cancel(server.url.slice());
-    const slot = for (&self.jobs) |*slot| {
-        if (slot.* == null) break slot;
-    } else return error.TooManySignIns;
+    try self.jobs.ensureUnusedCapacity(gpa, 1);
     const job = try gpa.create(Job);
     errdefer gpa.destroy(job);
     job.* = .{ .url = server.url, .on_signed_in = self.on_signed_in, .capacity = self.capacity };
@@ -100,35 +98,32 @@ pub fn signIn(self: *Auth, allocator: std.mem.Allocator, name: []const u8, serve
     const owned = try allocator.dupe(u8, link);
     errdefer allocator.free(owned);
     job.thread = try signal_stack.spawn(.{}, Job.run, .{ job, self.init, work });
-    slot.* = job;
+    self.jobs.appendAssumeCapacity(job);
     return owned;
 }
 
 pub fn status(self: *const Auth, url: []const u8) Status {
-    for (self.jobs) |entry| {
-        const job = entry orelse continue;
+    for (self.jobs.items) |job| {
         if (std.mem.eql(u8, job.url.slice(), url)) return job.state.load(.acquire);
     }
     return .idle;
 }
 
 pub fn cancel(self: *Auth, url: []const u8) void {
-    for (&self.jobs) |*entry| {
-        const job = entry.* orelse continue;
-        if (std.mem.eql(u8, job.url.slice(), url)) return self.join(entry);
+    for (self.jobs.items, 0..) |job, index| {
+        if (std.mem.eql(u8, job.url.slice(), url)) return self.join(self.jobs.swapRemove(index));
     }
 }
 
-fn join(self: *Auth, entry: *?*Job) void {
-    const job = entry.* orelse return;
+fn join(self: *Auth, job: *Job) void {
     job.stop.store(true, .release);
     job.thread.join();
     self.init.gpa.destroy(job);
-    entry.* = null;
 }
 
 pub fn deinit(self: *Auth) void {
-    for (&self.jobs) |*entry| self.join(entry);
+    for (self.jobs.items) |job| self.join(job);
+    self.jobs.deinit(self.init.gpa);
 }
 
 pub fn signOut(self: *Auth, server: *const hs.McpServer, ca_file: ?[]const u8) !flow.SignedOut {

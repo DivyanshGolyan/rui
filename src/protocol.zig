@@ -2909,7 +2909,7 @@ pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, max
     tools_reload_request.named,   tools_status_request,
 }));
 
-pub fn jsonListBytes(comptime count: usize, comptime item_bytes: usize) usize {
+pub fn jsonListBytes(count: usize, comptime item_bytes: usize) usize {
     return count * item_bytes + count -| 1;
 }
 
@@ -3245,7 +3245,7 @@ pub const tools_reload_reply = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"tools_reload_reply\",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"asked\":[" };
     pub const entry = .{ "{\"server\":", Hole{ .string = @import("tool_record.zig").max_server_bytes }, ",\"generation\":\"", Hole.decimal, "\"}" };
     pub const tail = "]}";
-    pub fn maxBytes(comptime servers: usize) usize {
+    pub fn maxBytes(servers: usize) usize {
         return shapeBytes(head) + jsonListBytes(servers, shapeBytes(entry)) + tail.len;
     }
 };
@@ -3253,7 +3253,7 @@ pub const tools_status_reply = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"tools_status\",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"servers\":[" };
     pub const entry = .{ "{\"server\":", Hole{ .string = @import("tool_record.zig").max_server_bytes }, ",\"state\":\"", Hole{ .tag = @import("mcp/relist.zig").State }, "\",\"last\":\"", Hole{ .tag = @import("mcp/relist.zig").Last }, "\",\"finished\":\"", Hole.decimal, "\",\"tools\":\"", Hole.decimal, "\",\"left_out\":\"", Hole.decimal, "\",\"listen\":\"", Hole{ .tag = @import("mcp/listen.zig").State }, "\"}" };
     pub const tail = "]}";
-    pub fn maxBytes(comptime servers: usize) usize {
+    pub fn maxBytes(servers: usize) usize {
         return shapeBytes(head) + jsonListBytes(servers, shapeBytes(entry)) + tail.len;
     }
 };

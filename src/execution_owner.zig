@@ -2,7 +2,6 @@ const std = @import("std");
 const execution = @import("execution.zig");
 const action_attempt = @import("action_attempt.zig");
 const host_reply = @import("host_reply.zig");
-const host_settings = @import("host_settings.zig");
 const session_report = @import("session_report.zig");
 const server_host = @import("server_host.zig");
 const server_mcp_relist = @import("server_mcp_relist.zig");
@@ -66,22 +65,22 @@ pub const Execution = struct {
         };
     }
 
-    pub fn askMcpLists(self: *Execution, only: ?[]const u8, out: *[host_settings.max_mcp_servers]server_mcp_relist.Relist.Asked) usize {
-        const count: usize = if (self.relist) |owner| owner.askAll(only, out) else 0;
-        if (count != 0) self.lifecycle.wakeDispatch();
-        return count;
+    pub fn askMcpLists(self: *Execution, allocator: std.mem.Allocator, only: ?[]const u8) ![]server_mcp_relist.Relist.Asked {
+        const owner = self.relist orelse return &.{};
+        const asks = try owner.askAll(allocator, only);
+        if (asks.len != 0) self.lifecycle.wakeDispatch();
+        return asks;
     }
 
-    pub fn mcpStatuses(self: *const Execution, rows: *[host_settings.max_mcp_servers]host_reply.ToolServerStatus) usize {
-        const owner = self.relist orelse return 0;
-        var count: usize = 0;
+    pub fn mcpStatuses(self: *const Execution, allocator: std.mem.Allocator) ![]host_reply.ToolServerStatus {
+        const owner = self.relist orelse return &.{};
         owner.lock();
         defer owner.unlock();
+        const rows = try allocator.alloc(host_reply.ToolServerStatus, owner.servers.len);
         for (owner.servers.slice(), 0..) |server, index| {
-            rows[count] = .{ .server = server.label, .status = owner.status(index), .listen = owner.streamState(index) };
-            count += 1;
+            rows[index] = .{ .server = server.label, .status = owner.status(index), .listen = owner.streamState(index) };
         }
-        return count;
+        return rows;
     }
 
     pub fn attempts(self: *Execution, store: *store_module.Store, probes: *Probes, background_after_ms: ?u64) action_attempt.Parts {
@@ -124,11 +123,9 @@ test "EXR-99 an MCP list ask wakes dispatch only when it asked a server" {
     var notes: server_mcp_settings.Server = .{ .background_after_ms = null };
     try notes.label.set("notes");
     var servers = [_]server_mcp_settings.Server{ docs, notes };
-    var relist = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
+    var relist = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer relist.deinit();
     var scratch_used: std.atomic.Value(u64) = .init(0);
-    var asked: [host_settings.max_mcp_servers]server_mcp_relist.Relist.Asked = undefined;
-    var rows: [host_settings.max_mcp_servers]host_reply.ToolServerStatus = undefined;
     const Row = struct { relist: bool, only: ?[]const u8, asked: usize };
     for ([_]Row{
         .{ .relist = false, .only = null, .asked = 0 },
@@ -139,8 +136,12 @@ test "EXR-99 an MCP list ask wakes dispatch only when it asked a server" {
         var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null, null);
         var owner: Execution = undefined;
         owner.init(&.{}, if (row.relist) &relist else null, &lifecycle, &scratch_used, null);
-        try std.testing.expectEqual(row.asked, owner.askMcpLists(row.only, &asked));
+        const asks = try owner.askMcpLists(std.testing.allocator, row.only);
+        defer std.testing.allocator.free(asks);
+        const statuses = try owner.mcpStatuses(std.testing.allocator);
+        defer std.testing.allocator.free(statuses);
+        try std.testing.expectEqual(row.asked, asks.len);
         try std.testing.expectEqual(row.asked != 0, lifecycle.dispatchWakeIsSet());
-        try std.testing.expectEqual(@as(usize, if (row.relist) servers.len else 0), owner.mcpStatuses(&rows));
+        try std.testing.expectEqual(@as(usize, if (row.relist) servers.len else 0), statuses.len);
     }
 }

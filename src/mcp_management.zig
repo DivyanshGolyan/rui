@@ -124,13 +124,13 @@ pub const Manager = struct {
         const current = servers.get(name);
         if (request.operation == .add) {
             if (current != null) return error.ServerAlreadyExists;
-            if (servers.len == hs.max_mcp_servers) return error.TooManyServers;
+            try hs.reserveMcp(self.settings, self.process.gpa, servers.len + 1);
         } else if (request.name != null and current == null) return error.UnknownMcpServer;
         switch (request.operation) {
             .list, .get => {},
             .reload => {
-                var asks: [hs.max_mcp_servers]Relist.Asked = undefined;
-                if (self.relist.askAll(request.name, &asks) == 0 and current != null) return error.ServerNotActive;
+                const asks = try self.relist.askAll(arena, request.name);
+                if (asks.len == 0 and current != null) return error.ServerNotActive;
                 self.lifecycle.wakeDispatch();
             },
             .sign_in, .sign_out => {

@@ -313,13 +313,11 @@ pub fn renderSkillSuggestions(out: protocol.JsonOut, page: *const skill_suggesti
     try out.append(protocol.skill_suggestions_reply.tail);
 }
 
-pub const ToolAsk = struct { server: []const u8, generation: u64 };
-
-pub fn renderToolsReload(response: protocol.JsonOut, instance: protocol.InstanceId, asked: []const ToolAsk) error{BufferTooLarge}!void {
+pub fn renderToolsReload(response: protocol.JsonOut, instance: protocol.InstanceId, asked: anytype) error{BufferTooLarge}!void {
     try response.appendShape(protocol.tools_reload_reply.head, .{instance});
     for (asked, 0..) |ask, index| {
         if (index != 0) try response.append(",");
-        try response.appendShape(protocol.tools_reload_reply.entry, .{ ask.server, ask.generation });
+        try response.appendShape(protocol.tools_reload_reply.entry, .{ ask.server.slice(), ask.generation });
     }
     try response.append(protocol.tools_reload_reply.tail);
 }
