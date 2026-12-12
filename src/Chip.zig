@@ -1,4 +1,3 @@
-const releasesLeft = @import("mouse_button.zig").releasesLeft;
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -38,7 +37,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 self.pressed = true;
                 return ctx.consumeAndRedraw();
             }
-            if (releasesLeft(mouse) and self.pressed) {
+            if (mouse.releases(.left) and self.pressed) {
                 self.pressed = false;
                 ctx.consumeAndRedraw();
                 return self.on_click(self.userdata, ctx);
@@ -75,8 +74,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 pub fn print(surface: vxfw.Surface, method: vaxis.gwidth.Method, column: u16, row: u16, text: []const u8, style: vaxis.Style, end: u16) u16 {
     const limit = @min(end, surface.size.width);
     if (row >= surface.size.height or column >= limit) return column;
-    var screen: vaxis.Screen = .{ .width = surface.size.width, .height = surface.size.height, .width_method = method, .buf = surface.buffer };
-    const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = screen.height, .screen = &screen };
+    var screen: vaxis.Screen = undefined;
+    const window = surface.window(&screen, method);
     const after = window.child(.{ .x_off = column, .y_off = row, .width = limit - column, .height = 1 }).printSegment(.{ .text = text, .style = style }, .{ .wrap = .none });
     return @min(column + after.col, limit);
 }

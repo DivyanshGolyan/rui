@@ -1782,7 +1782,7 @@ fi
 
     def test_requested_ref_cannot_publish_shared_caches(self):
         read_only = ('qualify-macos.yml', 'previous-release-upgrade.yml', 'release.yml', 'release-build.yml', 'release-platform.yml',
-                     'race-sweep.yml', 'statement-table.yml', 'fixture-reach.yml', 'screens.yml')
+                     'race-sweep.yml', 'statement-table.yml', 'fixture-reach.yml', 'screens.yml', 'model-catalog.yml')
         for name in read_only:
             with self.subTest(workflow=name):
                 workflow = Path('.github/workflows', name).read_text()

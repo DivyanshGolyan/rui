@@ -190,6 +190,7 @@ pub fn background(r: anytype, live: Live, receipt: *content_domain.Import, text:
     const content_id = try content_domain.importBytes(r, receipt, text);
     const positions = try r.positions(live.session);
     const position = try positions.take(1);
+    positions.added(.{ .result = receipt.sized() });
     r.write(accept_background, .{ .action_id = live.action_id, .session = live.session, .content_id = content_id, .position = position });
     positions.event(.{ .call_backgrounded = .{ .operation = live.operation_id } });
     tool_fulfillment.placeGroup(r, positions, live.operation_id, position);

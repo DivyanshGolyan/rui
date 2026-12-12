@@ -1,0 +1,54 @@
+name: Model catalog
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+cache-mode: read
+concurrency:
+  group: model-catalog
+  cancel-in-progress: false
+jobs:
+  refresh:
+    if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+      - name: Regenerate the catalog from models.dev
+        id: refresh
+        run: |
+          set -euo pipefail
+          status=0
+          python3 -B tests/ci/model_catalog_refresh.py --zig "$(command -v zig)" | tee "$RUNNER_TEMP/refresh.txt" || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [ "$status" != 0 ] && [ "$status" != 3 ]; then exit "$status"; fi
+      - name: Open the refresh PR
+        if: ${{ steps.refresh.outputs.status == '3' }}
+        env:
+          GH_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
+        run: |
+          set -euo pipefail
+          {
+            echo "No issue: the daily model-catalog run found models.dev's facts differing from src/model_catalog_snapshot.zig."
+            echo
+            echo "No screen change: only the shipped model facts change."
+            echo
+            echo "## Summary"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/refresh.txt"
+            echo "from main  ${GITHUB_SHA}"
+            echo '```'
+            echo
+            echo "It merges itself once CI is green."
+          } > "${RUNNER_TEMP}/body.md"
+          python3 -B tests/ci/generated_pr.py --branch model-catalog/main --title "Refresh the shipped model catalog from models.dev" \
+            --body-file "${RUNNER_TEMP}/body.md" src/model_catalog_snapshot.zig

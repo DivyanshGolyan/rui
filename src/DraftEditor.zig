@@ -78,11 +78,11 @@ pub fn restore(self: *Editor, bytes: []const u8, caret: usize, refusal: ?keymap.
 }
 
 pub fn pasting(self: *const Editor) bool {
-    return self.area.paste_state != null;
+    return self.area.pasting();
 }
 
 pub fn takesInsertion(self: *const Editor) bool {
-    return self.rejected == null and !self.pasting() and self.area.partial_length == 0;
+    return self.rejected == null and !self.pasting() and !self.area.hasPartialScalar();
 }
 
 pub const Drawn = struct { surface: vaxis.vxfw.Surface, shown: TextArea.View };
@@ -154,19 +154,10 @@ fn acknowledgeLock(self: *Editor) void {
 
 fn paste(self: *Editor, value: vaxis.Key) KeyOutcome {
     if (self.rejected != null) return .none;
-    // Terminals: send a pasted line break as CR; a CRLF clipboard sends
-    // both, which TextArea counts as one line break.
-    const bytes: []const u8 = if (value.matchExact(vaxis.Key.enter, .{}))
-        "\r"
-    else if (value.matchExact('j', .{ .ctrl = true }))
-        "\n"
-    else if (value.matchExact(vaxis.Key.tab, .{}))
-        "\t"
-    else
-        value.text orelse {
-            self.reject(.invalid);
-            return .none;
-        };
+    const bytes = TextArea.pasteBytes(value, .controls_first) orelse {
+        self.reject(.invalid);
+        return .none;
+    };
     return self.settle(self.area.apply(.{ .feedPaste = bytes }), self.paste_appends);
 }
 
@@ -285,10 +276,8 @@ fn vertical(self: *Editor, action: TextArea.Action) ?KeyOutcome {
         if (!result.handled) return null;
         return self.settle(result, false);
     }
-    const at = self.cursor();
-    const result = self.area.apply(action);
-    self.area.cursor = at;
-    return if (result.handled) .none else null;
+    const at_edge = if (action == .up) self.area.onFirstRow() else self.area.onLastRow();
+    return if (at_edge) null else .none;
 }
 
 fn insert(self: *Editor, bytes: []const u8, multiline: bool) KeyOutcome {
@@ -306,7 +295,7 @@ fn insert(self: *Editor, bytes: []const u8, multiline: bool) KeyOutcome {
 pub fn insertMultiline(self: *Editor, gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!KeyOutcome {
     if (self.rejected) |why| return .{ .refused = why };
     if (!self.takesInsertion()) return .{ .refused = .edit_rejected };
-    if (bytes.len > self.area.buffer.len - self.text().len) return .{ .refused = .overflow };
+    if (bytes.len > self.area.capacity() - self.text().len) return .{ .refused = .overflow };
     if (bytes.len == 0) return .none;
     const caret = self.cursor();
     const combined = try gpa.alloc(u8, self.text().len + bytes.len);
@@ -328,7 +317,7 @@ pub fn replace(self: *Editor, change: Replacement) KeyOutcome {
     const length = self.text().len;
     std.debug.assert(change.start <= change.end and change.end <= length);
     if (change.start == length) return self.append(change.text);
-    if (length - (change.end - change.start) + change.text.len > self.area.buffer.len) return .{ .refused = .overflow };
+    if (length - (change.end - change.start) + change.text.len > self.area.capacity()) return .{ .refused = .overflow };
     if (self.rejected) |why| return .{ .refused = why };
     const line = std.mem.indexOfScalar(u8, change.text, '\n');
     const result = self.area.replace(.{ .start = change.start, .end = change.end }, change.text[0 .. line orelse change.text.len]);
@@ -771,11 +760,11 @@ test "Tab rejects a partial character and preserves a rejected draft" {
         var stream: Typing = .{};
         _ = stream.send(&editor, "/st");
         if (state[0] == 0xff) _ = stream.send(&editor, state) else _ = editor.settle(editor.area.apply(.{ .insert = .{ .bytes = state, .origin = .typed } }), false);
-        try std.testing.expect(editor.area.partial_length != 0 or editor.rejected != null);
+        try std.testing.expect(editor.area.hasPartialScalar() or editor.rejected != null);
         try std.testing.expectEqual(KeyOutcome.none, stream.send(&editor, "\t"));
         try std.testing.expectEqualStrings("/st", editor.text());
         try std.testing.expectEqual(@as(usize, 3), editor.cursor());
-        try std.testing.expectEqual(@as(u3, 0), editor.area.partial_length);
+        try std.testing.expect(!editor.area.hasPartialScalar());
         try std.testing.expectEqual(@as(?keymap.Refusal, .invalid), editor.rejected);
         try std.testing.expectEqual(KeyOutcome{ .refused = .invalid }, stream.send(&editor, "\r"));
         editor.release();
@@ -1272,7 +1261,7 @@ test "DraftEditor takesInsertion holds only with no refusal, no paste and no par
     try std.testing.expect(editor.takesInsertion());
 
     _ = editor.settle(editor.area.apply(.{ .insert = .{ .bytes = "\xc3", .origin = .typed } }), false);
-    try std.testing.expect(editor.area.partial_length != 0);
+    try std.testing.expect(editor.area.hasPartialScalar());
     try std.testing.expect(!editor.takesInsertion());
     try std.testing.expectEqual(KeyOutcome{ .refused = .edit_rejected }, try editor.insertMultiline(std.testing.allocator, "x"));
 }
@@ -1314,4 +1303,15 @@ test "End moves the caret to its line's end in a draft and is the screen's key i
         try std.testing.expectEqual(@as(usize, 0), editor.cursor());
         try std.testing.expectEqualStrings("single line", editor.text());
     }
+}
+
+test "marked paste prefers exact controls over supplied text and folds CRLF" {
+    var storage: [16]u8 = undefined;
+    var editor: Editor = .init(&storage);
+    _ = editor.appEvent(keymap.every, .paste_start, false);
+    _ = editor.appEvent(keymap.every, .{ .key_press = .{ .codepoint = vaxis.Key.enter, .text = "a" } }, true);
+    _ = editor.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 'j', .mods = .{ .ctrl = true }, .text = "b" } }, true);
+    _ = editor.appEvent(keymap.every, .{ .key_press = .{ .codepoint = vaxis.Key.tab, .text = "c" } }, true);
+    _ = editor.appEvent(keymap.every, .paste_end, false);
+    try std.testing.expectEqualStrings("\n\t", editor.text());
 }

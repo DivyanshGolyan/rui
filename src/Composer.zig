@@ -1,4 +1,3 @@
-const releasesLeft = @import("mouse_button.zig").releasesLeft;
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
@@ -100,7 +99,7 @@ const Remover = struct {
                     self.pressed = true;
                     return ctx.consumeAndRedraw();
                 }
-                if (releasesLeft(mouse) and self.pressed) {
+                if (mouse.releases(.left) and self.pressed) {
                     self.pressed = false;
                     ctx.consumeAndRedraw();
                     const actions = self.composer.on_images orelse return;
@@ -151,7 +150,7 @@ const Opener = struct {
                     self.pressed = true;
                     return ctx.consumeEvent();
                 }
-                if (releasesLeft(mouse) and self.pressed) {
+                if (mouse.releases(.left) and self.pressed) {
                     self.pressed = false;
                     ctx.consumeAndRedraw();
                     const actions = self.composer.on_images orelse return;
@@ -248,21 +247,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         surface.writeCell(@intCast(col + side), @intCast(row + text_row), cell);
     };
     if (boxed) @import("card_box.zig").box(surface, self.caps, self.caret);
-    var screen: vaxis.Screen = .{
-        .width = surface.size.width,
-        .height = surface.size.height,
-        .width_method = self.method,
-        .buf = surface.buffer,
-    };
-    const window: vaxis.Window = .{
-        .x_off = 0,
-        .y_off = 0,
-        .parent_x_off = 0,
-        .parent_y_off = 0,
-        .width = screen.width,
-        .height = screen.height,
-        .screen = &screen,
-    };
+    var screen: vaxis.Screen = undefined;
+    const window = surface.window(&screen, self.method);
     const label_storage = try ctx.arena.create([64]u8);
     const label = layout.label(label_storage, shown.hidden_above, shown.hidden_below, if (self.ascii) .{ .up = "^", .down = "v", .dot = glyphs.of(false).dot } else .{ .up = "↑", .down = "↓", .dot = glyphs.of(true).dot });
     const label_cells = vaxis.gwidth.gwidth(label, self.method);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const history_totals = @import("../../history_totals.zig");
 const command_reply = @import("../../command_reply.zig");
 const conversation_read = @import("../../conversation_read.zig");
 const content_string = @import("../../content_string.zig");
@@ -309,6 +310,10 @@ pub const Import = struct {
     private: bool,
     form: parts.Form = .bytes,
     found: lookup_content.Result = null,
+
+    pub fn sized(self: *const Import) history_totals.Sized {
+        return .{ .bytes = self.length, .part = self.form != .bytes };
+    }
 
     pub fn ofBytes(bytes: []const u8, private: bool) Import {
         return .{ .digest = content_string.digest(bytes), .length = bytes.len, .private = private };

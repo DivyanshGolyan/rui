@@ -43,6 +43,7 @@ const store_schema = @import("../schema.zig");
 const turn_domain = @import("turn.zig");
 const history_import_domain = @import("history_import.zig");
 const admission_rule = @import("../../admission_rule.zig");
+const history_totals = @import("../../history_totals.zig");
 const compaction_floor = @import("../../compaction_floor.zig");
 const PickedReads = @import("session_facts.zig").PickedReads;
 const connection_pause = @import("../../connection_pause.zig");
@@ -110,6 +111,9 @@ const Selection = struct {
     selected: u64,
     session_retry: bool,
     skills: u64,
+    message_bytes: u64,
+    message_parts: u64,
+    skill_bytes: u64,
     turn_id: ?rsql.Positive,
 };
 
@@ -134,11 +138,14 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
             firstQueuedAfterSql("chosen.session_ref", "chosen.batch_end") ++ " AS next_admission," ++
             "count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
             "coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skills," ++
+            "coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) AS message_bytes," ++
+            "count(CASE WHEN m.source_kind IS NOT NULL AND message.form<>0 THEN 1 END) AS message_parts," ++
+            "coalesce(sum((SELECT sum(skill.byte_length) FROM context_capture k " ++ content_domain.Field.join("skill", "k.content_id") ++ "WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skill_bytes," ++
             "(SELECT active.turn_id FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
             "WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
             "FROM candidate chosen JOIN admission m @index(admission_session_order) " ++
-            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end " ++ content_domain.Field.join("message", "m.content_id") ++ "JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "WHERE " ++ runnable_eligibility_sql ++
             " GROUP BY m.session_ref,chosen.session_ref,chosen.batch_end",
         .Args = Args,
@@ -189,7 +196,7 @@ pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
 }
 
 fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []const u8 {
-    return "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,active.turn_id " ++
+    return "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,0 AS message_bytes,0 AS message_parts,0 AS skill_bytes,active.turn_id " ++
         "FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE " ++ where ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1";
 }
@@ -222,6 +229,9 @@ fn pickedSelection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: co
         .selected = chosen.selected,
         .session_retry = chosen.session_retry,
         .skills = chosen.skills,
+        .message_bytes = chosen.weight.bytes,
+        .message_parts = chosen.weight.parts,
+        .skill_bytes = chosen.weight.skill_bytes,
         .turn_id = if (chosen.turn) |turn| .of(turn) else null,
     };
 }
@@ -565,6 +575,10 @@ fn pendingInstructionsSql(comptime session: []const u8, comptime revision: []con
     return "r.session_ref=" ++ session ++ " AND r.revision>" ++ appliedFrontierSql(session) ++ " AND r.revision<=" ++ revision ++ " AND r.instructions_updated=1";
 }
 
+fn instructionsBytesSql(comptime where: []const u8) []const u8 {
+    return "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++ "WHERE " ++ where ++ ")";
+}
+
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
     return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
@@ -575,6 +589,10 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         compaction_writer.hostWroteSql("current") ++ " AS latest_host," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql(session) ++ " AS agents_md," ++ operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
+        instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision>" ++ appliedFrontierSql(session) ++ " AND r.instructions_updated=1") ++ " AS instructions_bytes," ++
+        instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
+        agents_md_domain.pendingBytesSql(session) ++ " AS agents_md_bytes," ++
+        "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts," ++
         "s_state.effort_binding,s_state.effort_revision,s_state.effort_first,s_state.effort_last,s_state.effort_override," ++
         "catalog.slot IS NOT NULL AS catalog_known,catalog_fact.context_window AS catalog_context_window,catalog_fact.output_limit AS catalog_output_limit";
 }
@@ -657,6 +675,7 @@ pub const StoredContext = struct {
         floor: u64,
         binding: Binding,
         base: ?Base,
+        totals: ?history_totals.Totals = null,
     };
 
     const Stored = struct {
@@ -672,6 +691,7 @@ pub const StoredContext = struct {
             codec: []const u8,
             model: []const u8,
             base: ?StoredBase = null,
+            totals: ?[5]u64 = null,
         } = null,
         base: ?StoredBase = null,
     };
@@ -697,6 +717,7 @@ pub const StoredContext = struct {
                 try w.writeAll(",\"base\":");
                 try writeBase(w, base);
             }
+            if (usage.totals) |t| try w.print(",\"totals\":[{d},{d},{d},{d},{d}]", .{ t.entry, t.entry_parts, t.item, t.result, t.result_parts });
             try w.writeAll("}");
         }
         if (self.base) |*base| {
@@ -738,6 +759,7 @@ pub const StoredContext = struct {
             .floor = usage.floor,
             .binding = try bindingOf(usage.provider, usage.codec, usage.model),
             .base = if (usage.base) |*base| try baseOf(base) else null,
+            .totals = if (usage.totals) |t| .{ .entry = t[0], .entry_parts = t[1], .item = t[2], .result = t[3], .result_parts = t[4] } else null,
         };
         return context;
     }
@@ -858,6 +880,14 @@ const SelectedRow = struct {
     instructions: u64,
     agents_md: u64,
     effort_source_revision: rsql.Positive,
+    instructions_bytes: u64,
+    baseline_instructions_bytes: u64,
+    agents_md_bytes: u64,
+    history_entry_bytes: u64,
+    history_entry_parts: u64,
+    history_item_bytes: u64,
+    history_result_bytes: u64,
+    history_result_parts: u64,
     effort_binding: ?u64,
     effort_revision: u64,
     effort_first: ?model_capability.ReasoningEffort,
@@ -1224,7 +1254,28 @@ const within_compound_pressure = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });
 
-const PressureGuard = union(enum) { plain: within_pressure.Args, parts: within_compound_pressure.Args };
+const pressure_oracle = rsql.Write(.{
+    .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND EXISTS(SELECT 1 FROM session touched_oracle WHERE touched_oracle.session_ref=@session(?1)) AND @same(" ++
+        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, "?7", "plain") ++ ",?5)",
+    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, uncovered: ?u64, cutoff: u64, first: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const PressureGuard = union(enum) {
+    plain: within_pressure.Args,
+    parts: within_compound_pressure.Args,
+    decided: struct { args: within_pressure.Args, uncovered: ?u64 },
+};
+
+fn historyTotals(facts: *const SelectedRow) history_totals.Totals {
+    return .{
+        .entry = facts.history_entry_bytes,
+        .entry_parts = facts.history_entry_parts,
+        .item = facts.history_item_bytes,
+        .result = facts.history_result_bytes,
+        .result_parts = facts.history_result_parts,
+    };
+}
 
 pub const within_pressure_sql = within_pressure.sql;
 
@@ -1378,6 +1429,14 @@ pub const imported_opening = rsql.Read(.{
         "(SELECT count(*) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
         "(SELECT max(m.admission_id) FROM admission m @index(admission_session_id) WHERE m.session_ref=s.session_ref) AS last_admission," ++
         "(SELECT count(*) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
+        "(SELECT coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) FROM admission m " ++ content_domain.Field.join("message", "m.content_id") ++
+        "WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS message_bytes," ++
+        "(SELECT count(*) FROM admission m " ++ content_domain.Field.join("message", "m.content_id") ++
+        "WHERE m.session_ref=s.session_ref AND m.source_kind IS NOT NULL AND message.form<>0 AND " ++ queued_input_sql ++ ") AS message_parts," ++
+        "(SELECT coalesce(sum(skill.byte_length),0) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
+        content_domain.Field.join("skill", "k.content_id") ++ "WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skill_bytes," ++
+        instructionsBytesSql("r.session_ref=s.session_ref AND r.revision>" ++ appliedFrontierSql("s.session_ref") ++ " AND r.instructions_updated=1") ++ " AS instructions_bytes," ++
+        agents_md_domain.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
         "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
         "THEN (CASE WHEN " ++ continues_with_input_sql ++ " THEN 1 ELSE 0 END) " ++
@@ -1404,6 +1463,11 @@ pub const imported_opening = rsql.Read(.{
         queued: u64,
         last_admission: ?rsql.Positive,
         skills: u64,
+        message_bytes: u64,
+        message_parts: u64,
+        skill_bytes: u64,
+        instructions_bytes: u64,
+        agents_md_bytes: u64,
         open_turn: ?rsql.Positive,
         open_first: ?rsql.Positive,
         open_cutoff: ?rsql.Positive,
@@ -1423,6 +1487,7 @@ pub const Head = struct {
     cutoff: ?u64 = null,
     next: ?u64 = null,
     skills: u64 = 0,
+    weight: admission_rule.Weight = .{},
     floor: ?u64,
 };
 
@@ -1469,6 +1534,12 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
         },
         .agents_md = if (binds) facts.agents_md else 0,
         .instructions = if (binds) facts.instructions else 0,
+        .weight = switch (purpose) {
+            .assistant => .{ .bytes = facts.message_bytes, .parts = facts.message_parts, .skill_bytes = facts.skill_bytes },
+            .head => |head| head.weight,
+        },
+        .agents_md_bytes = if (binds) facts.agents_md_bytes else 0,
+        .instructions_bytes = if (binds) facts.instructions_bytes else 0,
         .operation = .{
             .revision = facts.revision.get(),
             .compaction = purpose == .head,
@@ -1504,6 +1575,9 @@ pub const Opening = struct {
     skills: u64,
     agents_md: u64,
     instructions: u64,
+    weight: admission_rule.Weight,
+    agents_md_bytes: u64,
+    instructions_bytes: u64,
     operation: OperationValues,
 };
 
@@ -1558,11 +1632,14 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         r.write(continue_turn, .{ .turn_id = turn_id, .cutoff = opening.cutoff, .operation_id = operation_id, .session = session });
         positions.event(.{ .turn_continued = .{ .input_cutoff = opening.cutoff, .operation = operation_id } });
     }
-    if (opening.agents_md != 0) r.writeCount(project_agents_md, .{
-        .session = session,
-        .turn_id = turn_id,
-        .position_base = try positions.take(opening.agents_md),
-    }, opening.agents_md);
+    if (opening.agents_md != 0) {
+        r.writeCount(project_agents_md, .{
+            .session = session,
+            .turn_id = turn_id,
+            .position_base = try positions.take(opening.agents_md),
+        }, opening.agents_md);
+        positions.added(.{ .entry = .{ .bytes = opening.agents_md_bytes } });
+    }
     if (opening.bound != 0) {
         r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = session, .cutoff = opening.cutoff }, opening.bound);
         positions.event(.{ .inputs_taken = .{ .through = opening.cutoff, .next = opening.next } });
@@ -1575,6 +1652,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
             .first_admission = opening.first_admission,
         }, opening.bound);
         if (opening.skills != 0) r.writeCount(project_skills, .{ .session = session, .turn_id = turn_id, .first_admission = opening.first_admission }, opening.skills);
+        positions.addedInput(opening.weight);
     }
     if (opening.instructions != 0) {
         r.writeCount(project_instructions, .{
@@ -1583,6 +1661,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
             .position_base = try positions.take(opening.instructions),
             .revision = opening.operation.revision,
         }, opening.instructions);
+        positions.added(.{ .entry = .{ .bytes = opening.instructions_bytes } });
     }
     const position = try positions.take(1);
     positions.opened_call = operation_id;
@@ -1754,6 +1833,8 @@ pub const AdmitModel = struct {
         shipped_output_limit: u32,
         instructions: u64,
         agents_md: u64,
+        instructions_bytes: u64,
+        agents_md_bytes: u64,
         tool_set_id: u64,
         loaded_tool_set_id: ?u64,
         app_tool_set_id: ?u64,
@@ -1868,6 +1949,9 @@ pub const AdmitModel = struct {
                     selection.next_admission = t.after_prepared.next;
                     selection.selected = prepared.selection.selected;
                     selection.skills = prepared.selection.skills;
+                    selection.message_bytes = prepared.selection.message_bytes;
+                    selection.message_parts = prepared.selection.message_parts;
+                    selection.skill_bytes = prepared.selection.skill_bytes;
                     prepared.read.total.apply(&compaction, facts.provider, facts.model.slice());
                     switch (pressure_limit.Prepared.of(turn_policy.compactingBytes(compaction))) {
                         .compact => purpose = .compaction,
@@ -1887,7 +1971,7 @@ pub const AdmitModel = struct {
                 .candidate => |limit| {
                     prepared.capture(t.input.kind, selection, facts, coverage);
                     prepared.phase = .candidate;
-                    weighed = .{ .plain = .{
+                    const args: within_pressure.Args = .{
                         .session = facts.session,
                         .covered = coverage.covered,
                         .frontier = coverage.frontier,
@@ -1895,7 +1979,20 @@ pub const AdmitModel = struct {
                         .limit = limit,
                         .cutoff = selection.cutoff.get(),
                         .first = first_admission,
-                    } };
+                    };
+                    weighed = switch (history_totals.uncovered(historyTotals(facts), .{
+                        .covered = coverage.covered,
+                        .frontier = coverage.frontier,
+                        .snapshot = if (stored.usage) |*usage| usage.totals else null,
+                    }, .{
+                        .bytes = selection.message_bytes + selection.skill_bytes + facts.agents_md_bytes + facts.instructions_bytes +
+                            (if (coverage.covered == 0) facts.baseline_instructions_bytes else 0),
+                        .parts = selection.message_parts,
+                    })) {
+                        .unknown => .{ .plain = args },
+                        .parts => .{ .decided = .{ .args = args, .uncovered = null } },
+                        .bytes => |bytes| .{ .decided = .{ .args = args, .uncovered = bytes } },
+                    };
                 },
             }
         }
@@ -1915,6 +2012,8 @@ pub const AdmitModel = struct {
             },
             .instructions = if (purpose == .compaction) 0 else facts.instructions,
             .agents_md = if (purpose == .compaction) 0 else facts.agents_md,
+            .instructions_bytes = if (purpose == .compaction) 0 else facts.instructions_bytes,
+            .agents_md_bytes = if (purpose == .compaction) 0 else facts.agents_md_bytes,
             .tool_set_id = facts.tool_set_id.get(),
             .loaded_tool_set_id = if (facts.loaded_tool_set_id) |id| id.get() else null,
             .app_tool_set_id = if (facts.app_tool_set_id) |id| id.get() else null,
@@ -1960,6 +2059,14 @@ pub const AdmitModel = struct {
         if (admitting.weighed) |guard| switch (guard) {
             .plain => |args| r.write(within_pressure, args),
             .parts => |args| r.write(within_compound_pressure, args),
+            .decided => |decided| {
+                const fits = if (decided.uncovered) |bytes| bytes < decided.args.limit else false;
+                if (comptime @import("builtin").is_test) {
+                    const args = decided.args;
+                    if (!fits) r.write(within_pressure, args);
+                    r.write(pressure_oracle, .{ .session = args.session, .covered = args.covered, .frontier = args.frontier, .results = args.results, .uncovered = decided.uncovered, .cutoff = args.cutoff, .first = args.first });
+                } else if (!fits) return error.CompactionDue;
+            },
         };
         const opened = try queueOpen(r, &.{
             .session = admitting.session,
@@ -1973,6 +2080,9 @@ pub const AdmitModel = struct {
             .skills = selection.skills,
             .agents_md = admitting.agents_md,
             .instructions = admitting.instructions,
+            .weight = .{ .bytes = selection.message_bytes, .parts = selection.message_parts, .skill_bytes = selection.skill_bytes },
+            .agents_md_bytes = admitting.agents_md_bytes,
+            .instructions_bytes = admitting.instructions_bytes,
             .operation = .{
                 .revision = admitting.revision,
                 .compaction = admitting.compaction,
