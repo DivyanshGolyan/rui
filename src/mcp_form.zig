@@ -64,7 +64,7 @@ const Field = struct {
     hint: []const u8,
 };
 const name_field: Field = .{ .label = "Name", .hint = "Server name" };
-const source_hint = "env:VARIABLE or file:/path";
+const source_hint = "env:K or file:/key";
 const http = [_]Field{
     name_field,
     .{ .label = "URL", .hint = "https://host/mcp" },
@@ -77,7 +77,7 @@ const stdio = [_]Field{
     .{ .label = "Command", .hint = "Executable path" },
     .{ .label = "Arguments", .hint = "[\"--flag\"]" },
     .{ .label = "Directory", .hint = "Host directory" },
-    .{ .label = "Environment", .hint = "{\"KEY\":{\"env\":\"KEY\"}}" },
+    .{ .label = "Environment", .hint = "{\"K\":{\"env\":\"K\"}}" },
 };
 
 pub const Draft = struct {

@@ -7377,6 +7377,9 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
+    var failing_report: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.WriteFailed, findToolsReload(&run, failing_report.allocator()));
+    try std.testing.expectEqual(@as(u64, 2), owner.asks[0].load(.acquire));
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });

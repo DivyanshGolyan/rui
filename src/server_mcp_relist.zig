@@ -179,7 +179,7 @@ pub const Relist = struct {
         }
         while (self.servers.retired != null) {
             self.drain(server_mcp_settings.nowMs(io), .shutdown);
-            if (self.servers.retired != null) _ = std.posix.poll(&.{}, 10) catch {};
+            if (self.servers.retired != null) io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
     }
 

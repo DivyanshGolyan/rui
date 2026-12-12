@@ -619,8 +619,8 @@ test "leading skill collisions use the complete grammar including hidden command
 
 test "chat table lists visible commands with substantive descriptions plus every loaded skill" {
     try std.testing.expect(!@hasDecl(slash_commands, "overview"));
-    const names = [_][]const u8{ "clear", "copy", "effort", "model", "new", "pin", "reload-skills", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
-    const descriptions = [_][]const u8{ "start a new chat", "copy the last answer", "", "", "start a new chat", "", "", "", "", "recover a lost request", "show a saved answer", "defaults for new chats", "restore this chat", "" };
+    const names = [_][]const u8{ "clear", "copy", "effort", "mcp", "model", "new", "pin", "reload-skills", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
+    const descriptions = [_][]const u8{ "start a new chat", "copy the last answer", "", "manage MCP servers", "", "start a new chat", "", "", "", "", "recover a lost request", "show a saved answer", "defaults for new chats", "restore this chat", "" };
     var skill_names: [skill_suggestions.capacity][16]u8 = undefined;
     var entries: [skill_suggestions.capacity]skill_suggestions.Entry = undefined;
     for (&entries, &skill_names, 0..) |*entry, *name, index| entry.* = .{

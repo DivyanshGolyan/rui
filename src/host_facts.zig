@@ -43,7 +43,7 @@ pub const Observation = union(enum) {
     }
 };
 
-pub const Launch = @import("host_launch.zig").Launch;
+pub const Launch = @import("launch_readiness.zig").Launch;
 
 pub fn nextLabel(next: Launch.Next) []const u8 {
     return switch (next) {

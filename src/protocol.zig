@@ -963,7 +963,7 @@ fn ParserOf(comptime Custody: type) type {
                     try self.skipWhitespace();
                     const command_start = self.source.start;
                     if (self.source.input[command_start] != '{') return error.InvalidJsonShape;
-                    try self.skipValue();
+                    try self.skipNestedValue(max_json_depth);
                     if (self.source.start - command_start > mcp_manage.max_command_bytes) return error.ValueTooLong;
                     out.* = .{ .mcp_manage = .{ .store = store, .command = self.source.input[command_start..self.source.start] } };
                     try self.endCommand(&members);
@@ -1120,7 +1120,7 @@ fn ParserOf(comptime Custody: type) type {
         const Header = struct { kind: Kind, store: Bounded(max_store_bytes) };
 
         fn scanHeader(self: *Parser) !Header {
-            const Field = enum { version, kind, store, text, value, parts, configuration };
+            const Field = enum { version, kind, store, text, value, parts, configuration, command };
             try self.expectByte('{');
             var members: Members = .{};
             var seen: std.enums.EnumSet(Field) = .empty;
@@ -1150,6 +1150,7 @@ fn ParserOf(comptime Custody: type) type {
                         kind = named;
                     },
                     .store => try self.readSmallString(&store),
+                    .command => try self.skipNestedValue(max_json_depth),
                     .text => {
                         if (kind) |named| if (named != .message) return error.UnexpectedField;
                         try self.scanContentEnvelope(true);
@@ -2088,7 +2089,11 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn skipValue(self: *Parser) !void {
-            var closers: [max_json_depth]u8 = undefined;
+            try self.skipNestedValue(4);
+        }
+
+        fn skipNestedValue(self: *Parser, comptime limit: usize) !void {
+            var closers: [limit]u8 = undefined;
             var depth: usize = 0;
             var discard: DiscardSink = .{};
             while (true) {
