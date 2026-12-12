@@ -97,6 +97,17 @@ Infrastructure failures are not test execution: [Retry infrastructure failures](
 A build or test step's failure, a later attempt, any check failure in the run or a failed job routed to `rui-mac` (whose hook rejects the bot that triggers the rerun) never reruns, and a rerun job's tests had not run.
 A promotion's rerun also reruns the tier's `qualify / qualified` verdict and Release, so publication still requires every tier, and Release resumes an interrupted publication rather than publishing twice ([Release publication](release.md#release-publication)).
 
+## On-demand Linux Store checks
+
+[Store Linux](../../.github/workflows/store-linux.yml) runs one diagnostic on a fresh GitHub-hosted VM. Dispatch from `main` with full commit SHAs from trusted branches in this repository. Supply either one Store test substring or a benchmark base.
+
+```sh
+gh workflow run store-linux.yml --ref main -f head="$HEAD_SHA" -f filter='a prefix seal is recorded only'
+gh workflow run store-linux.yml --ref main -f head="$HEAD_SHA" -f base="$BASE_SHA"
+```
+
+The filtered check requires a passing live MySQL conformance case alongside SQLite. For a comparison, both ReleaseSafe builds finish before either runs. Each revision runs 8,000 calls on SQLite and again on durable MySQL with TLS. Download `store-results` for the revisions, raw measurements and comparisons. Compare only within a job. These diagnostics do not replace PR admission.
+
 ## Self-hosted Mac runner
 
 Selected checks decides once per run, promotion included, whether to send `macos_build` and `macos_suites` to `["self-hosted", "macOS", "ARM64", "rui-mac"]`.
