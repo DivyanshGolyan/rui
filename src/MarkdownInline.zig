@@ -194,8 +194,8 @@ pub fn nextOpener(span: []const u8, code_bytes: *const Bits, from: usize) ?usize
 fn pendingLinkStart(span: []const u8, code_bytes: *const Bits, from: usize) ?usize {
     var cursor = from;
     while (nextOpener(span, code_bytes, cursor)) |start| {
-        switch (MarkdownLink.scan(span[start..], .top_level)) {
-            .pending_destination => return start,
+        switch (MarkdownLink.scan(span[start..], .top_level, false)) {
+            .pending_label, .pending_destination => return start,
             .matched => |link| cursor = start + link.end,
             .rejected => cursor = start + 1,
         }
@@ -203,20 +203,23 @@ fn pendingLinkStart(span: []const u8, code_bytes: *const Bits, from: usize) ?usi
     return null;
 }
 
-pub fn settleDestination(self: *Inline, span: []const u8, final: bool) ?u8 {
+pub fn settleLink(self: *Inline, span: []const u8, final: bool) ?u8 {
     if (self.run != .emphasis or self.run.emphasis.links != .deferred) return null;
     const emphasis = &self.run.emphasis;
     const deferred = emphasis.links.deferred;
-    switch (MarkdownLink.scan(span[deferred.start..], .top_level)) {
-        .matched => {
-            emphasis.links = .{ .search_from = @intCast(span.len - 1) };
-            self.previous = span[span.len - 1];
-            return null;
+    const settled = final or span.len == limit;
+    switch (MarkdownLink.scan(span[deferred.start..], .top_level, settled)) {
+        .matched => |link| {
+            const end = deferred.start + link.end;
+            emphasis.links = .{ .search_from = @intCast(end - 1) };
+            self.previous = span[end - 1];
+            if (end == span.len) return null;
+            return @intCast(end);
         },
-        .pending_destination => if (!final and span.len < limit) return null,
+        .pending_label, .pending_destination => if (!settled) return null,
         .rejected => {},
     }
-    emphasis.links = .{ .search_from = deferred.marker };
+    emphasis.links = .{ .search_from = deferred.start + 1 };
     self.previous = span[deferred.marker - 1];
     return deferred.marker;
 }
@@ -260,7 +263,7 @@ fn recoverLinks(self: *Inline, span: []const u8) ?Effect {
 }
 
 fn endSpan(self: *Inline, boundary: Boundary, span: []const u8) Step {
-    if (self.settleDestination(span, true)) |marker| return .{ .effect = .{ .retry_emphasis = marker }, .again = true };
+    if (self.settleLink(span, true)) |marker| return .{ .effect = .{ .retry_emphasis = marker }, .again = true };
     if (self.endTicks()) |effect| return .{ .effect = effect, .again = true };
     if (self.ticks.active() and self.retention == .candidate) {
         const replay: Replay = .{ .end_of_opener = self.code_start + self.ticks.width, .emit_prefix = self.run == .code };

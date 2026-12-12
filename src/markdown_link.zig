@@ -91,7 +91,7 @@ pub const Parser = struct {
     }
 
     fn pendingDestination(self: *const Parser) bool {
-        return self.phase == .tail and self.phase.tail.destination.phase != .opener;
+        return self.phase == .tail and self.phase.tail.close == .root;
     }
 
     pub fn finish(self: *const Parser, retained: []const u8, replayed_with_lookahead: bool) Finish {
@@ -286,9 +286,9 @@ pub const InlineLink = struct {
     end: usize,
 };
 
-pub const Scan = union(enum) { pending_destination, rejected, matched: InlineLink };
+pub const Scan = union(enum) { pending_label, pending_destination, rejected, matched: InlineLink };
 
-pub fn scan(bytes: []const u8, usage: Parser.Usage) Scan {
+pub fn scan(bytes: []const u8, usage: Parser.Usage, final: bool) Scan {
     if (bytes.len == 0) return .rejected;
     if (bytes[0] == '<') {
         for (bytes[1..], 1..) |byte, offset| {
@@ -303,7 +303,7 @@ pub fn scan(bytes: []const u8, usage: Parser.Usage) Scan {
     }
     var parser = Parser.start(bytes[0], usage) orelse return .rejected;
     for (bytes[1..], 1..) |byte, offset| {
-        switch (parser.step(@intCast(offset), .{ .byte = byte, .suffix = bytes[offset..] })) {
+        switch (parser.step(@intCast(offset), .{ .byte = byte, .suffix = if (final) bytes[offset..] else null })) {
             .hold => {},
             .reject => return .rejected,
             .match => |matched| return .{ .matched = .{
@@ -314,11 +314,12 @@ pub fn scan(bytes: []const u8, usage: Parser.Usage) Scan {
             } },
         }
     }
-    return if (parser.pendingDestination()) .pending_destination else .rejected;
+    if (parser.pendingDestination()) return .pending_destination;
+    return if (parser.inLabel()) .pending_label else .rejected;
 }
 
 pub fn inlineAt(bytes: []const u8, usage: Parser.Usage) ?InlineLink {
-    return switch (scan(bytes, usage)) {
+    return switch (scan(bytes, usage, true)) {
         .matched => |link| link,
         else => null,
     };

@@ -611,7 +611,7 @@ fn prose(self: *Renderer, byte: u8) (std.Io.Writer.Error || error{NoSpaceLeft})!
 
 fn proseWithLinks(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
     try self.proseByte(input, mode);
-    if (self.inline_state.settleDestination(self.span[0..self.span_len], false)) |marker| {
+    if (self.inline_state.settleLink(self.span[0..self.span_len], false)) |marker| {
         try self.retryEmphasis(marker, mode);
     }
 }
@@ -630,7 +630,7 @@ fn retryEmphasis(self: *Renderer, marker: u8, mode: LinkMode) (std.Io.Writer.Err
         }
         try self.proseByte(.{ .byte = saved[cursor] }, mode);
         cursor += 1;
-        retry = self.inline_state.settleDestination(self.span[0..self.span_len], false);
+        retry = self.inline_state.settleLink(self.span[0..self.span_len], false);
     }
 }
 
