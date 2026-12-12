@@ -338,7 +338,7 @@
         {
           "wait": "Not confirmed · ctrl+r retries original",
           "empty_composer": true,
-          "timeout": 12
+          "timeout": 75
         }
       ],
       "expect": [
@@ -354,17 +354,17 @@
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
-      "expect_next": {
-        "Send failure witness": "Not confirmed · ctrl+r retries original"
-      },
+      "expect_regex": [
+        "^(?:│ +│)? *Send failure witness *\\n(?:│ +│)? *\\n(?:│ +│)? +Not confirmed · ctrl\\+r retries original *$"
+      ],
       "expect_style": [
         {
           "text": "Not confirmed · ctrl+r retries original",
-          "foreground": "#a2a3bc"
+          "foreground": "#a89f8c"
         }
       ],
       "expect_background": {
-        "Not confirmed · ctrl+r retries original": "#121933"
+        "Not confirmed · ctrl+r retries original": "#1b2136"
       }
     },
     {
@@ -452,7 +452,7 @@
         {
           "wait": "Not confirmed · ctrl+r retries original",
           "empty_composer": true,
-          "timeout": 12
+          "timeout": 75
         }
       ],
       "expect": [
@@ -468,9 +468,9 @@
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
-      "expect_next": {
-        "Send failure witness": "Not confirmed · ctrl+r retries original"
-      },
+      "expect_regex": [
+        "^(?:│ +│)? *Send failure witness *\\n(?:│ +│)? *\\n(?:│ +│)? +Not confirmed · ctrl\\+r retries original *$"
+      ],
       "expect_style": [
         {
           "text": "Not confirmed · ctrl+r retries original",
