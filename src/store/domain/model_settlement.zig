@@ -1384,7 +1384,7 @@ fn validateCandidate(io: std.Io, output: *const ValidatedOutput, candidate: turn
                 .function_call => shape.calls = @max(shape.calls, 1),
                 .web_search_call => shape.web_searches += 1,
                 .message => shape.messages += 1,
-                .reasoning => {},
+                .reasoning, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => {},
             }
         },
         .part => if (record.kind == .message) switch (record.part_kind) {

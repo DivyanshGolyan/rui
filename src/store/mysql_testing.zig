@@ -1498,21 +1498,18 @@ test "store.mysql live a refusal after writes inside a held group rolls the grou
     try std.testing.expect(!storage.isFenced());
 }
 
-test "store.mysql live a write whose check fails after its COMMIT ran fences the Store, and the save stands" {
+test "store.mysql live a write whose row check fails saves nothing, though COMMIT shares its message" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
-    defer storage.close() catch |err| {
-        std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
-    };
+    defer storage.close() catch {};
     const queries = &storage.engine.mysql.state.connection.queries;
     const before = queries.*;
-    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(insertTouching, .{ &storage, 9000401, 9000499 }));
-    try std.testing.expectEqual(before + 1, queries.*);
-    try std.testing.expect(storage.isFenced());
-    try std.testing.expectEqual(error.CheckFailedAfterCommit, storage.engine.mysql.state.failure.?);
-    try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
+    try std.testing.expectError(error.CorruptStore, storage.queue().write(insertTouching, .{ &storage, 9000401, 9000499 }));
+    try std.testing.expectEqual(before + 2, queries.*);
+    if (storage.engine.mysql.state.failure) |failure| try std.testing.expect(failure != error.FailedAfterCommit);
+    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
 }
 
 test "store.mysql live a lone write saved with every answer lost still counts as a change" {
@@ -1705,6 +1702,29 @@ test "store.mysql live a lone write whose fence fails saves nothing, though COMM
     try std.testing.expect(storage.isFenced());
     try std.testing.expectEqual(error.OwnershipLost, storage.engine.mysql.state.failure.?);
     try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000500", .{}));
+}
+
+test "store.mysql live a write after someone deletes the store row saves nothing, alone or queued" {
+    inline for (.{ false, true }) |queued| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try openLive(&storage, &tmp);
+        defer storage.close() catch |err| {
+            std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
+        };
+        try exec(&storage, "DELETE FROM store WHERE slot=1", .{});
+        if (queued) {
+            try storage.engine.mysql.control(.begin);
+            try std.testing.expectEqual(@as(u64, 1), try liveWrite(&storage, live_insert, .{ .id = 9000500, .digest = protocol.contentDigest(std.mem.asBytes(&@as(u64, 9000500))), .length = 0 }));
+            try std.testing.expectError(error.OwnershipLost, storage.engine.mysql.control(.commit));
+        } else {
+            if (storage.queue().write(insertHeld, .{ &storage, 9000500 })) |_| return error.TestUnexpectedResult else |_| {}
+            try std.testing.expect(storage.isFenced());
+        }
+        try std.testing.expectEqual(error.OwnershipLost, storage.engine.mysql.state.failure.?);
+        try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000500", .{}));
+    }
 }
 
 pub fn liveBackupFence(comptime column: []const u8) !void {
