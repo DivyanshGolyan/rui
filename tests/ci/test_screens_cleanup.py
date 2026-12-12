@@ -176,7 +176,7 @@ class ScreensCleanupTest(unittest.TestCase):
         workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/screens-comment.yml').read_text()
         triggers, jobs = workflow.split('\njobs:', 1)
         self.assertIn('  workflow_dispatch:', triggers)
-        self.assertIn('  pull_request_target:\n    types: [closed]', triggers)
+        self.assertIn('  pull_request:\n    types: [closed]', triggers)
         self.assertNotIn('  schedule:', triggers)
         cleanup_job = jobs.split('\n  cleanup:', 1)[1]
-        self.assertIn("    if: ${{ github.event_name == 'pull_request_target' || github.event_name == 'workflow_dispatch' }}", cleanup_job)
+        self.assertIn("    if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}", cleanup_job)

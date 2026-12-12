@@ -32,7 +32,7 @@ const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
-test "a missing action row answers SessionDamaged in history without fencing, missing call outcome rows and a private result read as a damaged Session in inspection, and a deleted result reads whole" {
+test "a missing action row reads its tool result as unavailable in history without fencing, missing call outcome rows and a private result read as a damaged Session in inspection, and a deleted result reads whole" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { action, call, result_private, result_deleted }{ .action, .call, .result_private, .result_deleted };
@@ -82,7 +82,13 @@ test "a missing action row answers SessionDamaged in history without fencing, mi
                 const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
 
                 switch (corruption) {
-                    .action => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation", .{}),
+                    .action => {
+                        try store_testing.handDelete(&storage, "DELETE FROM action_operation", .{});
+                        var rendered: [1024]u8 = undefined;
+                        try std.testing.expectEqualStrings(";call;function_call{\"id\":\"missing-item\"}|bash|missing-call|{\"description\":\"Run no-op command\",\"cmd\":\"true\",\"timeout_ms\":null};results[missing-call=]", try shared_fixtures.renderTestingRequest(&storage, continuation, &rendered));
+                        try std.testing.expect(!storage.isFenced());
+                        continue;
+                    },
                     .call => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation; DELETE FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}),
                     .result_private => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT resolution_content_id FROM action_operation LIMIT 1)", .{}),
                     .result_deleted => {
@@ -95,32 +101,8 @@ test "a missing action row answers SessionDamaged in history without fencing, mi
                         continue;
                     },
                 }
-
-                if (corruption == .action) {
-                    var view: TestingPage = undefined;
-                    view.open(&storage, continuation);
-                    defer view.close();
-                    var position: u64 = 0;
-                    while (true) {
-                        const entry = view.nextEntry(position) catch |err| {
-                            try std.testing.expectEqual(error.SessionDamaged, err);
-                            break;
-                        } orelse return error.MissingCorruptionFailure;
-                        position = entry.position;
-                        if (entry.kind == .tool_results) while (view.nextToolResult() catch |err| {
-                            try std.testing.expectEqual(error.SessionDamaged, err);
-                            break;
-                        }) |_| {} else continue;
-                        break;
-                    }
-                    try std.testing.expect(!storage.isFenced());
-                } else {
-                    try std.testing.expectError(
-                        error.SessionDamaged,
-                        testingSessionReport(&storage, &tmp, session_ref, 1024 * 1024),
-                    );
-                    try std.testing.expect(!storage.isFenced());
-                }
+                try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session_ref, 1024 * 1024));
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);

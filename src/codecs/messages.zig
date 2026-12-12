@@ -186,7 +186,7 @@ pub const Encoder = struct {
                         out.content(2, .verbatim);
                         self.item = .call;
                     },
-                    .compaction, .web_search_call => return error.Declined,
+                    .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => return error.Declined,
                 }
             },
             .output_part => |part| switch (self.item) {
@@ -1357,7 +1357,9 @@ test "MSG-15 an empty message writes nothing, and what the wire cannot take is d
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .compaction_trigger, .handles = 0 }, &pieces));
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .declare_open, .handles = 0 }, &pieces));
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .web_search, .handles = 0 }, &pieces));
-    try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .{ .output_open = .{ .kind = .compaction, .phase = .unphased, .omit_reasoning_text = false } }, .handles = 0 }, &pieces));
+    for ([_]codec_abi.OutputKind{ .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output }) |kind| {
+        try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .{ .output_open = .{ .kind = kind, .phase = .unphased, .omit_reasoning_text = false } }, .handles = 0 }, &pieces));
+    }
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .text_format, .handles = 0b1 }, &pieces));
 }
 

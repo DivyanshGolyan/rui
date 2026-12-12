@@ -4,11 +4,16 @@ pub const Owner = struct { epoch: u64, commit_seq: u64 };
 
 pub const Failure = enum { connection_lost, commit_outcome_unknown, ownership_lost, group_rolled_back, other };
 
-pub const Lost = enum { connection_lost, commit_outcome_unknown };
+pub const Lost = enum { connection_lost, commit_outcome_unknown, after_commit };
 pub const LostDecision = struct { failure: Lost, rerunnable: bool };
+pub const Commit = enum { open, sent, stood };
 
-pub fn lost(committing: bool, armed: bool) LostDecision {
-    return .{ .failure = if (committing) .commit_outcome_unknown else .connection_lost, .rerunnable = armed };
+pub fn lost(commit: Commit, armed: bool) LostDecision {
+    return switch (commit) {
+        .open => .{ .failure = .connection_lost, .rerunnable = armed },
+        .sent => .{ .failure = .commit_outcome_unknown, .rerunnable = armed },
+        .stood => .{ .failure = .after_commit, .rerunnable = false },
+    };
 }
 
 pub const Settled = enum { saved, not_saved, ownership_lost };
@@ -46,11 +51,16 @@ pub fn rerunAfter(ours: Owner, theirs: Owner) bool {
 }
 
 test "SH-101 a lost COMMIT is saved, not saved or no longer ours by the owner row alone" {
-    for ([_]bool{ false, true }) |committing| {
+    for ([_]Commit{ .open, .sent, .stood }) |commit| {
         for ([_]bool{ false, true }) |armed| {
-            const got = lost(committing, armed);
-            try std.testing.expectEqual(if (committing) Lost.commit_outcome_unknown else Lost.connection_lost, got.failure);
-            try std.testing.expectEqual(armed, got.rerunnable);
+            const got = lost(commit, armed);
+            const want: Lost = switch (commit) {
+                .open => .connection_lost,
+                .sent => .commit_outcome_unknown,
+                .stood => .after_commit,
+            };
+            try std.testing.expectEqual(want, got.failure);
+            try std.testing.expectEqual(armed and commit != .stood, got.rerunnable);
         }
     }
 
@@ -121,7 +131,7 @@ test "SH-102 a lost batch runs again only while unsaved and still ours, and once
     try std.testing.expectEqual(@as(usize, 2), deferred);
     try std.testing.expectEqual(@as(usize, 34), runs_again);
 
-    const first = lost(false, true);
+    const first = lost(.open, true);
     try std.testing.expectEqual(Lost.connection_lost, first.failure);
     try std.testing.expect(first.rerunnable);
     var facts: Facts = .{ .armed = false, .rerunnable = first.rerunnable, .login = true, .failure = .connection_lost };
@@ -129,7 +139,7 @@ test "SH-102 a lost batch runs again only while unsaved and still ours, and once
     try std.testing.expectEqual(Recover.reconnect, recover(facts, false));
     try std.testing.expect(rerunAfter(ours, ours));
 
-    const second = lost(false, false);
+    const second = lost(.open, false);
     facts = .{ .armed = false, .rerunnable = second.rerunnable, .login = true, .failure = .connection_lost };
     try std.testing.expect(!second.rerunnable);
     try std.testing.expectEqual(Recover.no, recover(facts, false));

@@ -18,6 +18,7 @@ pub const Class = enum {
 
 pub const ordered_input_not_supported = "local_ordered_input_not_supported";
 pub const ordered_input_limit = "local_ordered_input_limit";
+pub const reasoning_deadline_exceeded = "provider_reasoning_deadline_exceeded";
 
 pub const sign_in_prefix = "provider_sign_in_";
 

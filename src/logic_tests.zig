@@ -297,6 +297,7 @@ const cores = .{
     .{ "model_capability.zig", @import("model_capability.zig") },
     .{ "model_catalog.zig", @import("model_catalog.zig") },
     .{ "model_catalog_snapshot.zig", @import("model_catalog_snapshot.zig") },
+    .{ "model_catalog_test_facts.zig", @import("model_catalog_test_facts.zig") },
     .{ "model_choice_step.zig", @import("model_choice_step.zig") },
     .{ "model_evidence.zig", @import("model_evidence.zig") },
     .{ "model_list.zig", @import("model_list.zig") },

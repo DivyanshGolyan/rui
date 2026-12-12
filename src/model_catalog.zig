@@ -37,9 +37,8 @@ pub fn builtinInstructions(model: []const u8) BuiltinInstructions {
 pub const ImageCapability = enum { supported, unsupported, unknown };
 
 pub fn imageCapability(model: []const u8) ImageCapability {
-    const snapshot = @import("model_catalog_snapshot.zig");
-    if (containsId(&snapshot.image_supported_ids, model)) return .supported;
-    if (containsId(&snapshot.image_unsupported_ids, model)) return .unsupported;
+    if (containsId(&facts.image_supported_ids, model)) return .supported;
+    if (containsId(&facts.image_unsupported_ids, model)) return .unsupported;
     return .unknown;
 }
 
@@ -106,7 +105,9 @@ pub const Entry = struct {
     openai_listed: bool,
 };
 
-pub const shipped = @import("model_catalog_snapshot.zig").entries(Entry);
+pub const facts = if (@import("builtin").is_test) @import("model_catalog_test_facts.zig") else snapshot;
+const snapshot = @import("model_catalog_snapshot.zig");
+pub const shipped = facts.entries(Entry);
 
 pub const openai_ids = blk: {
     @setEvalBranchQuota(20000);
@@ -123,9 +124,15 @@ pub const openai_ids = blk: {
     break :blk ids;
 };
 
-const chat_facts = @import("model_catalog_snapshot.zig");
+// OpenAI: its model list serves gpt-realtime models, which models.dev stopped listing
+// (2026-12-12), so the generated families no longer cover them.
+const listed_non_chat_families = [_][]const u8{"gpt-realtime"};
 
 pub fn canChat(id: []const u8) bool {
+    return canChatIn(facts, shipped, id);
+}
+
+fn canChatIn(comptime chat_facts: type, entries: []const Entry, id: []const u8) bool {
     const excluded = blk: {
         var start: usize = 0;
         var end = chat_facts.non_chat_ids.len;
@@ -139,8 +146,8 @@ pub fn canChat(id: []const u8) bool {
         }
         break :blk false;
     };
-    if (find(shipped, id) != null) return !excluded;
-    for (chat_facts.non_chat_families) |family| {
+    if (find(entries, id) != null) return !excluded;
+    for (chat_facts.non_chat_families ++ listed_non_chat_families) |family| {
         if (inFamily(id, family)) return false;
     }
     return true;
@@ -178,19 +185,20 @@ test "model catalog lookup is exact and case sensitive" {
 }
 
 test "model catalog shipped facts are sorted unique and valid" {
-    for (shipped, 0..) |entry, i| {
+    const released = comptime snapshot.entries(Entry);
+    inline for (.{ shipped, released }) |entries| for (entries, 0..) |entry, i| {
         try std.testing.expect(validModelSyntax(entry.id));
-        if (i != 0) try std.testing.expect(std.mem.order(u8, shipped[i - 1].id, entry.id) == .lt);
-    }
-    const recommended = find(shipped, @import("product_defaults.zig").recommended_model).?;
+        if (i != 0) try std.testing.expect(std.mem.order(u8, entries[i - 1].id, entry.id) == .lt);
+    };
+    const recommended = find(released, @import("product_defaults.zig").recommended_model).?;
     try std.testing.expect(recommended.openai_listed);
-    const sol = find(shipped, "gpt-6.1-sol").?;
+    const sol = find(released, "gpt-6.1-sol").?;
     try std.testing.expectEqual(@as(?u32, 1050000), sol.context_window);
     try std.testing.expectEqual(Efforts.init(.{ .low = true, .medium = true, .high = true, .xhigh = true, .max = true }), sol.efforts);
-    const terra = find(shipped, "gpt-6.1-terra").?;
+    const terra = find(released, "gpt-6.1-terra").?;
     try std.testing.expect(terra.efforts.contains(.none));
     for ([_][]const u8{ "gpt-6.2-sol", "gpt-6.2-astra" }) |id| {
-        const entry = find(shipped, id).?;
+        const entry = find(released, id).?;
         try std.testing.expect(entry.openai_listed);
         try std.testing.expectEqual(@as(?u32, 1050000), entry.context_window);
         try std.testing.expectEqual(Efforts.init(.{ .low = true, .medium = true, .high = true, .xhigh = true, .max = true }), entry.efforts);
@@ -213,23 +221,25 @@ test "model catalog effort bits are part of the Store format" {
 }
 
 test "model catalog chat facts cover exact types modalities and whole non-chat families" {
-    for (chat_facts.non_chat_ids, 0..) |id, at| {
-        try std.testing.expect(find(shipped, id) != null);
-        try std.testing.expect(!canChat(id));
-        if (at != 0) try std.testing.expect(std.mem.order(u8, chat_facts.non_chat_ids[at - 1], id) == .lt);
+    inline for (.{ facts, snapshot }) |source| {
+        const entries = comptime source.entries(Entry);
+        for (source.non_chat_ids, 0..) |id, at| {
+            try std.testing.expect(find(entries, id) != null);
+            try std.testing.expect(!canChatIn(source, entries, id));
+            if (at != 0) try std.testing.expect(std.mem.order(u8, source.non_chat_ids[at - 1], id) == .lt);
+        }
+        for (source.non_chat_families) |family| {
+            var represented = false;
+            for (entries) |entry| {
+                if (!inFamily(entry.id, family)) continue;
+                represented = true;
+                try std.testing.expect(!canChatIn(source, entries, entry.id));
+            }
+            try std.testing.expect(represented);
+        }
     }
     for ([_][]const u8{ "gpt-6.1-sol", "gpt-4.1", "future-chat", "gpt-imagery-next", "text-embeddingish-next" }) |id| try std.testing.expect(canChat(id));
     for ([_][]const u8{ "gpt-image-1-mini", "text-embedding-3-large", "gpt-realtime-2.1", "openai/whisper-1", "gpt-image-future", "text-embedding-future", "gpt-realtime-future" }) |id| try std.testing.expect(!canChat(id));
-    for (chat_facts.non_chat_families) |family| {
-        var represented = false;
-        for (shipped) |entry| {
-            if (!std.mem.eql(u8, entry.id, family) and
-                (!std.mem.startsWith(u8, entry.id, family) or entry.id.len <= family.len or entry.id[family.len] != '-')) continue;
-            represented = true;
-            try std.testing.expect(!canChat(entry.id));
-        }
-        try std.testing.expect(represented);
-    }
 }
 
 test "built-in instructions select only seven exact requested model identities" {

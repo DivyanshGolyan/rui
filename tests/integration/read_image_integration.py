@@ -349,7 +349,7 @@ def prove_unsupported_retained(root):
         image.unlink()
         switched = fixture.command(
             "session", "configure", "--store", store, "--session", session,
-            "--record", state / "switch.json", "--key", "switch", "--model", "gpt-3.5-turbo",
+            "--record", state / "switch.json", "--key", "switch", "--model", "gpt-3.5-turbo-0125",
             "--compaction-trigger", "default",
         )
         assert switched["answer"]["status"] == "accepted", switched

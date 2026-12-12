@@ -99,8 +99,14 @@ test "closed value columns accept exactly their values" {
         .{
             .update = "UPDATE model_output_item SET item_kind=v.k,message_content_id=CASE WHEN v.k=2 THEN extras_content_id END," ++
                 "hosted_action=CASE WHEN v.k=5 THEN 0 END," ++ store_testing.unwritten_call_set ++ " FROM (SELECT {s} AS k) v WHERE call_ordinal=1",
-            .accepted = &.{ "1", "2", "3", "4", "5" },
-            .rejected = &.{ "0", "6" },
+            .accepted = &.{ "1", "2", "3", "4", "5", "6", "7", "8", "9" },
+            .rejected = &.{ "0", "10" },
+        },
+        .{
+            .update = "UPDATE conversation_entry SET item_kind=v.k,call_name_content_id=NULL,call_id_content_id=NULL,call_arguments_content_id=NULL," ++
+                "content_id=CASE WHEN entry_kind=6 AND v.k<>2 THEN NULL ELSE coalesce(content_id,item_extras_content_id) END FROM (SELECT {s} AS k) v WHERE source_item_ordinal=1",
+            .accepted = &.{ "1", "2", "3", "4", "5", "6", "7", "8", "9" },
+            .rejected = &.{ "0", "10" },
         },
         .{
             .update = "UPDATE conversation_entry SET entry_kind=v.k,source_admission_id=CASE WHEN v.k=1 THEN source_admission_id END,source_kind=CASE WHEN v.k=1 THEN source_kind END," ++
