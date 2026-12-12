@@ -2668,4 +2668,28 @@ pub const steps = [_]Step{
         },
         .mysql = &.{},
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE conversation_entry ADD COLUMN item_parts TEXT CHECK(item_parts IS NULL OR length(CAST(item_parts AS BLOB)) BETWEEN 2 AND 4096)",
+            "ALTER TABLE conversation_entry ADD COLUMN item_part_bytes INTEGER CHECK(item_part_bytes IS NULL OR item_part_bytes>=0)",
+            "CREATE TABLE model_output_page(\n operation_id INTEGER NOT NULL,\n item_ordinal INTEGER NOT NULL,\n first_ordinal INTEGER NOT NULL CHECK(first_ordinal>=0),\n item_parts TEXT NOT NULL CHECK(length(CAST(item_parts AS BLOB)) BETWEEN 2 AND 4096),\n PRIMARY KEY(operation_id,item_ordinal,first_ordinal)\n) STRICT, WITHOUT ROWID",
+            "ALTER TABLE model_output_page ADD COLUMN created_at INTEGER",
+            "ALTER TABLE model_output_page ADD COLUMN updated_at INTEGER",
+            "CREATE INDEX model_output_page_created_at ON model_output_page(created_at)",
+            "CREATE INDEX model_output_page_updated_at ON model_output_page(updated_at)",
+            "INSERT INTO model_output_page(operation_id,item_ordinal,first_ordinal,item_parts) SELECT operation_id,item_ordinal,part_ordinal-(part_ordinal%32) AS bucket, json_group_array(json_array(part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) ORDER BY part_ordinal) FROM model_output_part WHERE 1 GROUP BY operation_id,item_ordinal,bucket ON CONFLICT(operation_id,item_ordinal,first_ordinal) DO UPDATE SET item_parts=excluded.item_parts",
+            "UPDATE conversation_entry AS e SET item_parts=(SELECT g.item_parts FROM model_output_page g WHERE g.operation_id=e.source_operation_id AND g.item_ordinal=e.source_item_ordinal AND g.first_ordinal=0), item_part_bytes=(SELECT coalesce(sum(coalesce(p.text_length,t.byte_length,0)+coalesce(b.byte_length,0)),0) FROM model_output_part p LEFT JOIN content t ON t.content_id=p.text_content_id LEFT JOIN content b ON b.content_id=p.extras_content_id WHERE p.operation_id=e.source_operation_id AND p.item_ordinal=e.source_item_ordinal AND p.part_array<>3) WHERE e.source_item_ordinal IS NOT NULL",
+            "DELETE FROM model_output_page WHERE first_ordinal=0 AND EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_operation_id=model_output_page.operation_id AND e.source_item_ordinal=model_output_page.item_ordinal)",
+        },
+        .mysql = &.{
+            "ALTER TABLE conversation_entry ADD COLUMN item_parts TEXT AFTER updated_at, ADD COLUMN item_part_bytes BIGINT AFTER item_parts",
+            "CREATE TABLE model_output_page(\n operation_id BIGINT NOT NULL,\n item_ordinal BIGINT NOT NULL,\n first_ordinal BIGINT NOT NULL,\n item_parts TEXT NOT NULL,\n PRIMARY KEY(operation_id,item_ordinal,first_ordinal)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "ALTER TABLE model_output_page ADD COLUMN created_at BIGINT AFTER item_parts, ADD COLUMN updated_at BIGINT AFTER created_at",
+            "CREATE INDEX model_output_page_created_at ON model_output_page(created_at)",
+            "CREATE INDEX model_output_page_updated_at ON model_output_page(updated_at)",
+            "INSERT INTO model_output_page(operation_id,item_ordinal,first_ordinal,item_parts) SELECT op,it,bucket,REPLACE(packed,' ','') FROM ( SELECT operation_id op,item_ordinal it,part_ordinal-MOD(part_ordinal,32) bucket, JSON_ARRAYAGG(JSON_ARRAY(part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id)) OVER (PARTITION BY operation_id,item_ordinal,part_ordinal DIV 32 ORDER BY part_ordinal ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) packed, ROW_NUMBER() OVER (PARTITION BY operation_id,item_ordinal,part_ordinal DIV 32 ORDER BY part_ordinal) rn FROM model_output_part ) pages WHERE rn=1 ON DUPLICATE KEY UPDATE item_parts=REPLACE(pages.packed,' ','')",
+            "UPDATE conversation_entry AS e SET item_parts=(SELECT g.item_parts FROM model_output_page g WHERE g.operation_id=e.source_operation_id AND g.item_ordinal=e.source_item_ordinal AND g.first_ordinal=0), item_part_bytes=(SELECT coalesce(sum(coalesce(p.text_length,t.byte_length,0)+coalesce(b.byte_length,0)),0) FROM model_output_part p LEFT JOIN content t ON t.content_id=p.text_content_id LEFT JOIN content b ON b.content_id=p.extras_content_id WHERE p.operation_id=e.source_operation_id AND p.item_ordinal=e.source_item_ordinal AND p.part_array<>3) WHERE e.source_item_ordinal IS NOT NULL",
+            "DELETE FROM model_output_page WHERE first_ordinal=0 AND EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_operation_id=model_output_page.operation_id AND e.source_item_ordinal=model_output_page.item_ordinal)",
+        },
+    },
 };
