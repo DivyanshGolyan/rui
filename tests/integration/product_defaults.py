@@ -29,12 +29,22 @@ def _load():
 
 
 def _catalog():
+    source = (_ROOT / "src/model_catalog_snapshot.zig").read_text()
+
+    def ids(name):
+        block = source.split(f"pub const {name} = ", 1)
+        assert len(block) == 2, f"src/model_catalog_snapshot.zig: teach this reader where {name} went"
+        return set(re.findall(r'"((?:[^"\\]|\\.)*)"', block[1].split("};", 1)[0]))
+
+    supported, unsupported, non_chat = ids("image_supported_ids"), ids("image_unsupported_ids"), ids("non_chat_ids")
     rows = {}
-    for model, window, efforts, listed in _ROW.findall((_ROOT / "src/model_catalog_snapshot.zig").read_text()):
+    for model, window, efforts, listed in _ROW.findall(source):
         marked = set(re.findall(r"\.(\w+) = true", efforts))
         rows[model] = SimpleNamespace(context_window=None if window == "null" else int(window),
                                       efforts=tuple(effort for effort in EFFORTS if effort in marked),
-                                      openai_listed=listed == "true")
+                                      openai_listed=listed == "true",
+                                      image=True if model in supported else False if model in unsupported else None,
+                                      chat=model not in non_chat)
     assert rows, "src/model_catalog_snapshot.zig lists no models"
     return rows
 
@@ -70,3 +80,25 @@ def start_effort(model, saved=None):
         if effort is not None and (row is None or effort in row.efforts):
             return effort
     return row.efforts[0] if row.efforts else None
+
+
+def models_where(test):
+    found = sorted((model for model in CATALOG if test(model)),
+                   key=lambda model: (not CATALOG[model].openai_listed, not model.startswith("gpt-"), model))
+    assert found, "src/model_catalog_snapshot.zig lists no chat model with the facts this test needs"
+    return found
+
+
+def model_with_efforts(listed=(), unlisted=()):
+    return models_where(lambda model: CATALOG[model].chat and set(listed) <= set(CATALOG[model].efforts)
+                        and not set(unlisted) & set(CATALOG[model].efforts))[0]
+
+
+def text_only_model():
+    return models_where(lambda model: CATALOG[model].chat and CATALOG[model].image is False
+                        and context_window(model) >= DEFAULTS.unlisted_context_window)[0]
+
+
+def trigger_differs_model(provider, other):
+    return models_where(lambda model: CATALOG[model].chat
+                        and compaction_trigger(provider, model) != compaction_trigger(other, model))[0]

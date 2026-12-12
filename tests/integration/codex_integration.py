@@ -14,7 +14,7 @@ import time
 
 import bash_fixture as bash
 import model_fixture as fixture
-from product_defaults import DEFAULTS, compaction_trigger, start_effort
+from product_defaults import DEFAULTS, compaction_trigger, model_with_efforts, start_effort
 import host_process
 import os_semantics
 from host_process import HostDiagnostics, PauseGate, READY_TRANSPORT, retain_failure_state, start_ready_process
@@ -109,10 +109,12 @@ def run():
         assert b" 200 " in head and len(listed) == 1, (head, listed)
         assert listed[0]["connection"] == "codex" and listed[0]["source"] == "catalog", listed
         assert listed[0]["models"] and all(model["known"] for model in listed[0]["models"]), listed
+        reasoning = model_with_efforts(listed=("high", "none"))
+        guard_model = model_with_efforts(listed=("high",), unlisted=("none",))
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json",
             "--key", "configure", "--workspace", fixture.fixture_workspace(),
-            "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash",
+            "--connection", "codex", "--model", reasoning, "--tools", "bash",
             "--permission-mode", "ask", "--instructions", "-",
             input="Use the approved tool result.",
         )
@@ -140,7 +142,7 @@ def run():
         action = fixture.wait_for(lambda: bash.action_for(store, session), "managed Bash proposal")
         assert fixture.read_action(store, session, action["action"], "call-id") == b"managed-call"
         assert json.loads(fixture.read_action(store, session, action["action"], "arguments"))["cmd"] == command
-        assert json.loads(endpoint.requests[0])["reasoning"] == {"effort": start_effort("gpt-6-sol")}
+        assert json.loads(endpoint.requests[0])["reasoning"] == {"effort": start_effort(reasoning)}
         configured = fixture.command(
             "session", "configure", "--store", store, "--session", session,
             "--record", state / "effort-high.json", "--key", "effort-high",
@@ -159,14 +161,14 @@ def run():
         assert ACCESS not in public_report
         assert len(endpoint.requests) == 2
         continuation = json.loads(endpoint.requests[1])
-        assert continuation["reasoning"] == {"effort": start_effort("gpt-6-sol")}, continuation
+        assert continuation["reasoning"] == {"effort": start_effort(reasoning)}, continuation
         assert [item for item in continuation["input"] if item.get("type") == "configuration_update"] == [
             {"type": "configuration_update", "reasoning": {"effort": "high"}}
         ], continuation["input"]
         assert any(item.get("type") == "function_call_output" and item["call_id"] == "managed-call" and "tool-witness" in item["output"] for item in continuation["input"])
         assert any(item.get("type") == "reasoning" and item.get("encrypted_content") for item in continuation["input"])
         assert all(item.get("role") != "system" for item in continuation["input"])
-        assert fixture.request_system_prompt(continuation) == fixture.model_instructions(fixture.fixture_workspace(), "Use the approved tool result.", store=store, session=session, model="gpt-6-sol")
+        assert fixture.request_system_prompt(continuation) == fixture.model_instructions(fixture.fixture_workspace(), "Use the approved tool result.", store=store, session=session, model=reasoning)
 
         fixture.stop_host(host)
         assert bash.rows(store, "SELECT private FROM content WHERE instr(payload, ?) > 0", (b"synthetic-private-reasoning",)) == [(1,)]
@@ -180,7 +182,7 @@ def run():
         guard = fixture.command(
             "session", "configure", "--store", store, "--record", state / "effort-guard.json",
             "--key", "effort-guard", "--workspace", fixture.fixture_workspace(),
-            "--connection", "codex", "--model", "gpt-6.1-sol", "--tools", "bash",
+            "--connection", "codex", "--model", guard_model, "--tools", "bash",
             "--reasoning-effort", "high", "--permission-mode", "ask",
         )
         assert guard["answer"]["status"] == "accepted", guard
@@ -219,7 +221,7 @@ def run():
         assert fixture.read_result(store, "later") == b"later answer"
         assert len(endpoint.requests) == 3 and proof.read_text() == "once\n"
         later = json.loads(endpoint.requests[2])
-        assert later["reasoning"] == {"effort": start_effort("gpt-6-sol")}, later
+        assert later["reasoning"] == {"effort": start_effort(reasoning)}, later
         assert any(item.get("type") == "function_call_output" and item["call_id"] == "managed-call" for item in later["input"])
         rejected_release = threading.Event()
         with endpoint.lock:
@@ -339,13 +341,14 @@ def run():
             assert configured["answer"]["status"] == "accepted", configured
             selected = configured["answer"]["session"]
             settings = fixture.command("session", "inspect", "--store", stop_store, "--session", selected)["session"]
-            if model == "gpt-5.5":
+            if index == 0:
                 rejected = fixture.command(
                     "session", "configure", "--store", stop_store, "--session", selected,
                     "--record", state / "effort-unsupported-max.json", "--key", "effort-unsupported-max",
-                    "--reasoning-effort", "max", expect=3,
+                    "--model", model_with_efforts(listed=("high",), unlisted=("max",)), "--reasoning-effort", "max", expect=3,
                 )
                 assert rejected["answer"]["status"] == "rejected", rejected
+                assert rejected["answer"]["code"] == "unsupported_reasoning_effort", rejected
                 assert fixture.command("session", "inspect", "--store", stop_store, "--session", selected)["session"] == settings
             fixture.message(state, stop_store, key, selected, key)
             observation, answer, _ = fixture.wait_for_result_release(stop_store, key, selected, time.monotonic() + 20)

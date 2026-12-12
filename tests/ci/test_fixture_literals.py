@@ -172,6 +172,18 @@ class FixtureLiteralsTest(unittest.TestCase):
             self.assertEqual(line_numbers(tool_list_findings(root, ["bash", "skill", "web_search"])),
                              [("src/store/pinned_tests.zig", 1), ("tests/integration/pinned.py", 5)])
 
+    def test_fact_pickers_find_a_model_in_the_shipped_catalog(self):
+        catalog = product_defaults.CATALOG
+        text_only = product_defaults.text_only_model()
+        self.assertIs(catalog[text_only].image, False)
+        self.assertGreaterEqual(product_defaults.context_window(text_only), product_defaults.DEFAULTS.unlisted_context_window)
+        split = product_defaults.trigger_differs_model("codex", "openai")
+        self.assertNotEqual(product_defaults.compaction_trigger("codex", split), product_defaults.compaction_trigger("openai", split))
+        for listed, unlisted in ((("high", "xhigh"), ()), (("high", "none"), ()), (("high",), ("none",)), (("high",), ("max",))):
+            efforts = set(catalog[product_defaults.model_with_efforts(listed, unlisted)].efforts)
+            self.assertTrue(set(listed) <= efforts and not set(unlisted) & efforts, (listed, unlisted, efforts))
+        self.assertTrue(all(catalog[model].chat for model in (text_only, split)))
+
     def test_readers_see_every_owner(self):
         defaults = product_defaults.DEFAULTS
         numbers = owned_numbers(ROOT)
