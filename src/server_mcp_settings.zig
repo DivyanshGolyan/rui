@@ -411,20 +411,31 @@ pub const Connections = struct {
 
     pub const Refresh = struct { server: *Server, path: []const u8, generation: u64, trust: http.Trust, proxy: ?http.Proxy };
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8) !Connections {
-        return initWithCapacity(gpa, io, settings, host_directory, sign_ins, 1);
-    }
+    pub const Population = struct {
+        children: usize = 0,
+        endpoints: usize = 0,
+    };
 
-    pub fn initWithCapacity(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8, call_capacity: usize) !Connections {
-        var count: usize = 0;
-        var endpoints: usize = 0;
+    pub fn population(settings: *const hs.Settings) Population {
+        var result: Population = .{};
         for (settings.tools.mcp.slice()) |*source| {
             if (!source.enabled.value) continue;
-            count += 1;
-            endpoints += @intFromBool(source.stdio == null);
+            if (source.stdio == null) result.endpoints += 1 else result.children += 1;
         }
+        return result;
+    }
+
+    pub fn batchCount(endpoints: usize) usize {
+        return std.math.divCeil(usize, endpoints, http.max_endpoints) catch unreachable;
+    }
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8) !Connections {
+        return initWithCapacity(gpa, io, settings, host_directory, sign_ins, population(settings), 1);
+    }
+
+    pub fn initWithCapacity(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8, hosts: Population, call_capacity: usize) !Connections {
         var result: Connections = .{
-            .servers = try gpa.alloc(Server, count),
+            .servers = try gpa.alloc(Server, hosts.children + hosts.endpoints),
             .call_capacity = call_capacity,
             .host_directory = host_directory,
             .sign_ins = sign_ins,
@@ -438,7 +449,7 @@ pub const Connections = struct {
             result.destroyClients(gpa);
             if (result.scratch) |owned| destroyScratch(gpa, owned);
         }
-        result.http_clients = try result.createClients(gpa, io, endpoints);
+        result.http_clients = try result.createClients(gpa, io, hosts.endpoints);
         var endpoint: usize = 0;
         if (sign_ins != null) result.scratch = try createScratch(gpa);
         for (settings.tools.mcp.slice(), 0..) |*source, index| {
@@ -523,7 +534,7 @@ pub const Connections = struct {
     }
 
     fn createClients(self: Connections, gpa: std.mem.Allocator, io: std.Io, endpoints: usize) ![]*Transport {
-        const clients = try gpa.alloc(*Transport, std.math.divCeil(usize, endpoints, http.max_endpoints) catch unreachable);
+        const clients = try gpa.alloc(*Transport, batchCount(endpoints));
         var made: usize = 0;
         errdefer {
             for (clients[0..made]) |transport| destroyClient(gpa, transport);

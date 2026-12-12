@@ -959,17 +959,10 @@ pub noinline fn serve(
     const served_value = providers.fromSettings(settings, connected);
     const served = &served_value;
     descriptor_limit.raise(std.math.maxInt(usize));
-    const before = try descriptor_limit.observe(io);
-    const possible = switch (try descriptor_capacity.plan(hostNeeds(before, line_capacity, served), before.soft_limit, limits.test_call_ceiling)) {
-        .serving => |serving| serving.calls,
-        .short => 0,
-    };
-    var connections = try server_mcp_settings.Connections.initWithCapacity(allocator, io, settings, host_directory, tuning.mcp_sign_ins, possible);
-    defer connections.deinit(allocator);
-    const mcp_servers = connections.servers;
-    const descriptor_observation = if (connections.http_clients.len == 0) before else try descriptor_limit.observe(io);
+    const descriptor_observation = try descriptor_limit.observe(io);
+    const hosts = server_mcp_settings.Connections.population(settings);
     var needs = hostNeeds(descriptor_observation, line_capacity, served);
-    var mcp_capacity = try @import("McpCapacity.zig").forHost(io, needs, descriptor_observation.soft_limit, limits.test_call_ceiling, tuning.mcp_sign_ins != null, mcp_servers);
+    var mcp_capacity = try @import("McpCapacity.zig").forHost(io, needs, descriptor_observation.soft_limit, limits.test_call_ceiling, tuning.mcp_sign_ins != null, hosts);
     needs.extra_execution = mcp_capacity.descriptors();
     const capacity = switch (try descriptor_capacity.plan(needs, descriptor_observation.soft_limit, limits.test_call_ceiling)) {
         .serving => |serving| serving,
@@ -989,6 +982,9 @@ pub noinline fn serve(
             return error.DescriptorCapacityInsufficient;
         },
     };
+    var connections = try server_mcp_settings.Connections.initWithCapacity(allocator, io, settings, host_directory, tuning.mcp_sign_ins, hosts, try mcp_capacity.maximumCalls());
+    defer connections.deinit(allocator);
+    const mcp_servers = connections.servers;
     const active_capacity = capacity.calls;
     const descriptor_requirement = capacity.requirement;
     const intake_capacity = product_defaults.intake_capacity;
