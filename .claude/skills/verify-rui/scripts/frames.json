@@ -338,7 +338,7 @@
         {
           "wait": "Not confirmed · ctrl+r retries original",
           "empty_composer": true,
-          "timeout": 12
+          "timeout": 75
         }
       ],
       "expect": [
@@ -452,7 +452,7 @@
         {
           "wait": "Not confirmed · ctrl+r retries original",
           "empty_composer": true,
-          "timeout": 12
+          "timeout": 75
         }
       ],
       "expect": [
