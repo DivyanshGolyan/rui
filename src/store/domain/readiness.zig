@@ -883,6 +883,10 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
     messaged.mark(&"s00001".*, .{ .messaged = true });
     var grown = covered;
     grown.add(.{ .session = "s00002".*, .workspace = 1, .moved = true });
+    var controlled = covered;
+    controlled.mark(&"s00001".*, .{ .controlled = true });
+    var controlled_all = covered;
+    controlled_all.mark(null, .{ .controlled = true });
     const Case = struct { through: ?u64, covered: ?change_ring.Touched, generation: u64, recorded: *const change_ring.Touched, after: ?u64 };
     const cases = [_]Case{
         .{ .through = 7, .covered = covered, .generation = 8, .recorded = &covered, .after = 8 },
@@ -890,6 +894,8 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
         .{ .through = 7, .covered = covered, .generation = 8, .recorded = &other, .after = 7 },
         .{ .through = 7, .covered = covered, .generation = 8, .recorded = &grown, .after = 7 },
         .{ .through = 7, .covered = covered, .generation = 8, .recorded = &messaged, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &controlled, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &controlled_all, .after = 7 },
         .{ .through = 7, .covered = null, .generation = 8, .recorded = &covered, .after = 7 },
         .{ .through = null, .covered = covered, .generation = 8, .recorded = &covered, .after = null },
     };
