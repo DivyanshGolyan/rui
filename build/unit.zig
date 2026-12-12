@@ -104,6 +104,13 @@ fn unitRun(b: *std.Build, ci: CiArtifacts, compile: *std.Build.Step.Compile, mod
     return &run.step;
 }
 
+fn filteredUnitRun(ci: CiArtifacts, compile: *std.Build.Step.Compile) *std.Build.Step {
+    const single = ci.run(compile);
+    single.has_side_effects = true;
+    single.setEnvironmentVariable("RUI_TEST_EXACT_INACTIVITY", "0");
+    return &single.step;
+}
+
 fn nativeGroup(b: *std.Build, ci: CiArtifacts, identities: []const UnitRoot.Id, tests: []const *std.Build.Step.Compile, filtered: bool, runs: *Runs) NativeGroup {
     const definition = group(.native_pair);
     const grouped = if (!filtered) definition.roots else &.{definition.filtered};
@@ -112,12 +119,7 @@ fn nativeGroup(b: *std.Build, ci: CiArtifacts, identities: []const UnitRoot.Id, 
     for (grouped, binaries) |identity, *binary| {
         const index = std.mem.indexOfScalar(UnitRoot.Id, identities, identity) orelse @panic("Uncompiled native group member");
         binary.* = tests[index];
-        const run = if (filtered) filtered_run: {
-            const single = ci.run(tests[index]);
-            single.has_side_effects = true;
-            single.setEnvironmentVariable("RUI_TEST_EXACT_INACTIVITY", "0");
-            break :filtered_run &single.step;
-        } else unitRun(b, ci, tests[index], if (identity == .store) "run" else "native");
+        const run = if (filtered) filteredUnitRun(ci, tests[index]) else unitRun(b, ci, tests[index], if (identity == .store) "run" else "native");
         runs.set(identity, run);
         combined.dependOn(run);
     }
@@ -232,16 +234,33 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     runs.set(.deadline, &run_full_tests.step);
 
     const dev_step = b.step("test-logic-dev", "Run filtered logic tests in Debug without HTTP or URL suites (requires -Dtest-filter)");
+    const native_dev = b.step("test-native-dev", "Run filtered native and Store tests in Debug (requires -Dtest-filter)");
+    const filtered = for (test_filters) |filter| {
+        if (filter.len == 0) break false;
+    } else test_filters.len > 0;
+    const local_dev = !ci_mode and !pr_ci and reach_dir == null and filtered;
+    if (local_dev) {
+        const aggregate = tests[0];
+        const debug_tests = b.addTest(.{
+            .name = aggregate.name,
+            .use_llvm = aggregate.use_llvm,
+            .root_module = b.createModule(.{
+                .root_source_file = aggregate.root_module.root_source_file,
+                .target = target,
+                .optimize = .Debug,
+            }),
+            .filters = test_filters,
+            .test_runner = aggregate.test_runner,
+        });
+        product.configureUnitRoot(b, debug_tests, target, pinned_transport, .ReleaseSafe);
+        native_dev.dependOn(filteredUnitRun(ci, debug_tests));
+    } else {
+        const fail = b.addFail("Debug test targets require a nonempty local -Dtest-filter without coverage");
+        dev_step.dependOn(&fail.step);
+        native_dev.dependOn(&fail.step);
+    }
     for ([_]std.builtin.OptimizeMode{ .ReleaseSafe, .Debug }) |mode| {
-        if (mode == .debug) {
-            const filtered = for (test_filters) |filter| {
-                if (filter.len == 0) break false;
-            } else test_filters.len > 0;
-            if (ci_mode or pr_ci or reach_dir != null or !filtered) {
-                dev_step.dependOn(&b.addFail("test-logic-dev requires a nonempty local -Dtest-filter without coverage").step);
-                continue;
-            }
-        }
+        if (mode == .debug and !local_dev) continue;
         const logic_tests = b.addTest(.{
             .name = root(.logic).name,
             .use_llvm = if (target.result.cpu.arch == .x86_64) false else null,

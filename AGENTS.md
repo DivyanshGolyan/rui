@@ -1,8 +1,8 @@
 # Working on Rui
 
 Toolchain: Zig 0.17.1 and Python 3; Python CI tools and their tests live in tests/ci.
-Build with `zig build`. For quick local logic edits, run `zig build test-logic-dev -Dtest-filter='<test name text>'` in Debug.
-Verify portable tests with `zig build test-logic-only -Dtest-filter='<test name text>'` in ReleaseSafe, including the separate HTTP and URL suites that Debug skips. Run the rest with `zig build test-native`.
+Build with `zig build`. For quick local Debug runs, use `zig build test-logic-dev -Dtest-filter='<name>'` for logic or `zig build test-native-dev -Dtest-filter='<name>'` for native and Store tests.
+Verify portable tests with `zig build test-logic-only -Dtest-filter='<test name text>'` in ReleaseSafe, including the separate HTTP and URL suites that Debug skips. Use `test-native` or `test-store` for verification with the standard checks.
 The unit and Store tests that ran the functions your change edits: `python3 tests/ci/unit_reach.py touched`.
 Python tests: `python3 -m pytest -q tests/ci/<file>`.
 Before finishing: `python3 tests/ci/prepush.py`.
