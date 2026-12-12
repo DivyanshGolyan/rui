@@ -15,6 +15,7 @@ pub const Background = enum { ground, bar, input_surface, user_message, selectio
 pub const Style = struct {
     colour: Colour = .normal,
     background: Background = .ground,
+    session_title: bool = false,
     dim: bool = false,
     bold: bool = false,
     reverse: bool = false,

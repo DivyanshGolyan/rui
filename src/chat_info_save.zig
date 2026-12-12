@@ -62,7 +62,8 @@ pub fn awaitingCurrent(effect: Effect) bool {
     return effect == .refreshing or effect == .refreshing_unconfirmed;
 }
 
-pub fn currentUnknown(effect: Effect) bool {
+pub fn currentUnknown(effect: Effect, footer_choice: bool) bool {
+    if (footer_choice) return effect == .refreshing_unconfirmed;
     return effect == .configure or awaitingCurrent(effect);
 }
 
@@ -101,7 +102,8 @@ test "chat info save transition table covers every effect and event" {
     for (std.enums.values(Effect), 0..) |effect, i| {
         try std.testing.expectEqual(states[i], saveState(effect));
         try std.testing.expectEqual(awaiting[i], awaitingCurrent(effect));
-        try std.testing.expectEqual(awaiting[i] or effect == .configure, currentUnknown(effect));
+        try std.testing.expectEqual(awaiting[i] or effect == .configure, currentUnknown(effect, false));
+        try std.testing.expectEqual(effect == .refreshing_unconfirmed, currentUnknown(effect, true));
     }
 }
 
