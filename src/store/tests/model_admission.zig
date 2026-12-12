@@ -1198,6 +1198,43 @@ test "reopening rebuilds waiting weights from current and legacy heads after adm
     }.run);
 }
 
+test "picked message skips deleted retry successors and drops a deleted retry" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "range-config");
+            const id: change_ring.Id = session.slice()[0..change_ring.id_bytes].*;
+            try submitTestMessage(&storage, &tmp, "range-start", "range-start", session.slice(), "start");
+            const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+            var retry: protocol.SessionRetryCommand = .{ .retry_offer = binding.turn_id };
+            try retry.session.set(session.slice());
+            try retry.key.set("range-retry");
+            try std.testing.expect(storage.retrySession(&retry, .{}) == .accepted);
+            const alone = (try agreedSelection(&storage, .message, &id)).?;
+            try std.testing.expect(alone.session_retry and alone.next_admission == null);
+            try submitTestMessage(&storage, &tmp, "range-middle", "range-middle", session.slice(), "middle");
+            try submitTestMessage(&storage, &tmp, "range-last", "range-last", session.slice(), "last");
+            const before = (try agreedSelection(&storage, .message, &id)).?;
+            const last = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM admission WHERE session_ref=?1", .{session.slice()});
+            try std.testing.expect(before.next_admission.?.get() < last);
+            try store_testing.handDelete(&storage, "DELETE FROM admission WHERE admission_id=?1", .{before.next_admission.?.get()});
+            const after = (try agreedSelection(&storage, .message, &id)).?;
+            try std.testing.expectEqual(last, after.next_admission.?.get());
+            try std.testing.expectEqual(@as(u64, 1), after.selected);
+            try store_testing.handDelete(&storage, "DELETE FROM admission WHERE admission_id=?1", .{last});
+            const remaining = (try agreedSelection(&storage, .message, &id)).?;
+            try std.testing.expect(remaining.session_retry and remaining.next_admission == null);
+            try store_testing.handDelete(&storage, "DELETE FROM admission WHERE admission_id=?1", .{alone.first_admission.get()});
+            try std.testing.expect((try agreedSelection(&storage, .message, &id)) == null);
+        }
+    }.run);
+}
+
 test "picked tool continuation waits only for surviving input after the stop cutoff" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
