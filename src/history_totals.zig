@@ -43,44 +43,33 @@ pub const Sized = struct { bytes: u64, part: bool = false };
 
 pub const Piece = union(enum) { entry: Sized, item: u64, rejection: u64, result: Sized };
 
-/// Totals at the compaction base the request replays from.
-pub const Base = struct {
-    /// Item bytes before the base's anchor item: older output is compacted away.
-    items: u64,
-    /// Result totals at the base's admission.
-    results: u64,
-    result_parts: u64,
-};
-
 /// Input not yet in history that the next call will carry.
 pub const Pending = struct { bytes: u64 = 0, parts: u64 = 0 };
 
-pub const Measure = struct {
-    totals: Totals,
-    /// Totals through the measured call's last item; null when no call measured this request.
-    covered: ?Totals,
-    base: ?Base,
-    pending: Pending,
+/// What the request replays from: `covered` is the measured call's last item position
+/// (0 when no call measured this request), `frontier` the compaction base's admission
+/// position (0 without a base), and `snapshot` the totals through `covered`.
+pub const Coverage = struct { covered: u64, frontier: u64, snapshot: ?Totals };
+
+pub const Uncovered = union(enum) {
+    /// The totals cannot answer: the base is newer than the measured call, or no
+    /// snapshot was kept at the measured call.
+    unknown,
+    /// A non-text piece the measured call did not see needs the parts-aware weighing.
+    parts,
+    bytes: u64,
 };
 
-/// How entries are weighed: `plain` refuses to weigh non-text pieces (answers null);
-/// `parts` replaces the entries' stored bytes of non-text pieces (manifest) with their
-/// weighed text equivalent.
-pub const Weighing = union(enum) { plain, parts: struct { manifest: u64, text: u64 } };
-
-pub fn uncovered(m: Measure, weighing: Weighing) ?u64 {
-    const covered = m.covered orelse Totals{};
-    const base = m.base orelse Base{ .items = 0, .results = 0, .result_parts = 0 };
-    const entry_parts = m.totals.entry_parts - covered.entry_parts;
-    const result_parts = m.totals.result_parts - @max(covered.result_parts, base.result_parts);
-    const entries = m.totals.entry - covered.entry;
-    const weighed_entries = switch (weighing) {
-        .plain => if (entry_parts != 0 or result_parts != 0 or m.pending.parts != 0) return null else entries,
-        .parts => |parts| entries - parts.manifest + parts.text,
-    };
-    const items = m.totals.item -| @max(covered.item, base.items);
-    const results = m.totals.result -| @max(covered.result, base.results);
-    return weighed_entries + items + results + m.pending.bytes;
+/// Bytes the next request carries beyond what the measured call saw. Output items older
+/// than the base's anchor are compacted away, but every anchor sits at or before
+/// `covered` once `covered >= frontier`, so the snapshot alone bounds every kind.
+pub fn uncovered(totals: Totals, coverage: Coverage, pending: Pending) Uncovered {
+    if (coverage.frontier > coverage.covered) return .unknown;
+    const seen: Totals = if (coverage.covered == 0) .{} else coverage.snapshot orelse return .unknown;
+    if (totals.entry < seen.entry or totals.item < seen.item or totals.result < seen.result or
+        totals.entry_parts < seen.entry_parts or totals.result_parts < seen.result_parts) return .unknown;
+    if (totals.entry_parts != seen.entry_parts or totals.result_parts != seen.result_parts or pending.parts != 0) return .parts;
+    return .{ .bytes = (totals.entry - seen.entry) + (totals.item - seen.item) + (totals.result - seen.result) + pending.bytes };
 }
 
 test "uncovered bytes count what the measured call did not see" {
@@ -89,29 +78,37 @@ test "uncovered bytes count what the measured call did not see" {
     totals.add(.{ .item = 40 });
     totals.add(.{ .rejection = 5 });
     totals.add(.{ .result = .{ .bytes = 7 } });
-    const covered = totals;
+    const seen = totals;
     totals.add(.{ .entry = .{ .bytes = 10 } });
     totals.add(.{ .item = 4 });
     totals.add(.{ .result = .{ .bytes = 3 } });
-    const cases = [_]struct { covered: ?Totals, base: ?Base, pending: Pending, want: u64 }{
-        .{ .covered = null, .base = null, .pending = .{}, .want = 169 },
-        .{ .covered = covered, .base = null, .pending = .{}, .want = 17 },
-        .{ .covered = covered, .base = null, .pending = .{ .bytes = 9 }, .want = 26 },
-        .{ .covered = null, .base = .{ .items = 30, .results = 12, .result_parts = 0 }, .pending = .{}, .want = 110 + 14 + 3 },
-        .{ .covered = covered, .base = .{ .items = 42, .results = 0, .result_parts = 0 }, .pending = .{}, .want = 10 + 2 + 3 },
+    const cases = [_]struct { coverage: Coverage, pending: Pending, want: Uncovered }{
+        .{ .coverage = .{ .covered = 0, .frontier = 0, .snapshot = null }, .pending = .{}, .want = .{ .bytes = 169 } },
+        .{ .coverage = .{ .covered = 0, .frontier = 0, .snapshot = seen }, .pending = .{ .bytes = 1 }, .want = .{ .bytes = 170 } },
+        .{ .coverage = .{ .covered = 9, .frontier = 0, .snapshot = seen }, .pending = .{}, .want = .{ .bytes = 17 } },
+        .{ .coverage = .{ .covered = 9, .frontier = 9, .snapshot = seen }, .pending = .{ .bytes = 9 }, .want = .{ .bytes = 26 } },
+        .{ .coverage = .{ .covered = 9, .frontier = 4, .snapshot = seen }, .pending = .{}, .want = .{ .bytes = 17 } },
+        .{ .coverage = .{ .covered = 9, .frontier = 10, .snapshot = seen }, .pending = .{}, .want = .unknown },
+        .{ .coverage = .{ .covered = 0, .frontier = 3, .snapshot = null }, .pending = .{}, .want = .unknown },
+        .{ .coverage = .{ .covered = 9, .frontier = 0, .snapshot = null }, .pending = .{}, .want = .unknown },
+        .{ .coverage = .{ .covered = 9, .frontier = 0, .snapshot = totals }, .pending = .{}, .want = .{ .bytes = 0 } },
     };
-    for (cases) |case| try std.testing.expectEqual(@as(?u64, case.want), uncovered(.{ .totals = totals, .covered = case.covered, .base = case.base, .pending = case.pending }, .plain));
+    for (cases) |case| try std.testing.expectEqual(case.want, uncovered(totals, case.coverage, case.pending));
+    try std.testing.expectEqual(Uncovered.unknown, uncovered(seen, .{ .covered = 9, .frontier = 0, .snapshot = totals }, .{}));
 }
 
-test "plain weighing refuses non-text pieces the measured call did not see; parts weighing swaps their bytes" {
+test "non-text pieces the measured call did not see need the parts-aware weighing" {
     var totals: Totals = .{};
     totals.add(.{ .entry = .{ .bytes = 500, .part = true } });
-    const covered = totals;
-    try std.testing.expectEqual(@as(?u64, 0), uncovered(.{ .totals = totals, .covered = covered, .base = null, .pending = .{} }, .plain));
-    try std.testing.expectEqual(@as(?u64, null), uncovered(.{ .totals = totals, .covered = null, .base = null, .pending = .{} }, .plain));
-    try std.testing.expectEqual(@as(?u64, null), uncovered(.{ .totals = covered, .covered = covered, .base = null, .pending = .{ .bytes = 3, .parts = 1 } }, .plain));
-    var later = covered;
+    const seen = totals;
+    const at: Coverage = .{ .covered = 5, .frontier = 0, .snapshot = seen };
+    try std.testing.expectEqual(Uncovered{ .bytes = 0 }, uncovered(totals, at, .{}));
+    try std.testing.expectEqual(Uncovered.parts, uncovered(totals, .{ .covered = 0, .frontier = 0, .snapshot = null }, .{}));
+    try std.testing.expectEqual(Uncovered.parts, uncovered(totals, at, .{ .bytes = 3, .parts = 1 }));
+    var later = seen;
     later.add(.{ .result = .{ .bytes = 9, .part = true } });
-    try std.testing.expectEqual(@as(?u64, null), uncovered(.{ .totals = later, .covered = covered, .base = null, .pending = .{} }, .plain));
-    try std.testing.expectEqual(@as(?u64, 500 - 480 + 20), uncovered(.{ .totals = totals, .covered = null, .base = null, .pending = .{} }, .{ .parts = .{ .manifest = 480, .text = 20 } }));
+    try std.testing.expectEqual(Uncovered.parts, uncovered(later, at, .{}));
+    later = seen;
+    later.add(.{ .rejection = 9 });
+    try std.testing.expectEqual(Uncovered{ .bytes = 9 }, uncovered(later, at, .{}));
 }

@@ -1,5 +1,6 @@
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
+const history_totals = @import("../../history_totals.zig");
 const session_state = @import("../../session_state.zig");
 const model_attempt = @import("model_attempt.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
@@ -716,7 +717,8 @@ const settle_facts = rsql.Read(.{
         "s.permission_mode,s.revision," ++
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
-        "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context " ++
+        "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
+        "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts " ++
         "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "LEFT JOIN tool_set offered ON offered.tool_set_id=o.tool_set_id " ++
         "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
@@ -745,6 +747,11 @@ const settle_facts = rsql.Read(.{
         call_codec: ?provider_name.Codec = null,
         call_model: *Bounded(model_capability.max_model_bytes),
         context: *StoredContext.Text,
+        history_entry_bytes: u64 = 0,
+        history_entry_parts: u64 = 0,
+        history_item_bytes: u64 = 0,
+        history_result_bytes: u64 = 0,
+        history_result_parts: u64 = 0,
     },
     .cardinality = .optional,
 });
@@ -1525,7 +1532,7 @@ pub const SettleSuccess = struct {
             .session = row.session,
         });
         const last_item = if (output.item_count == 0) row.admission_position.get() else s.first_item_position + output.item_count - 1;
-        const context = try settledContext(row, s.purpose, turn_policy.Resolution.of(output_fact), usage, last_item);
+        const context = try settledContext(row, s.purpose, turn_policy.Resolution.of(output_fact), usage, last_item, if (output.item_count == 0) null else seenTotals(row, s.positions.history));
         const batch = t.input.batch;
         batch.context = context.encode();
         s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else 0);
@@ -1543,7 +1550,22 @@ pub const SettleSuccess = struct {
     }
 };
 
-fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, resolution: turn_policy.Resolution, usage: ?output_format.Usage, last_item: u64) error{CorruptStore}!StoredContext {
+/// History totals through the call's last item. Every position this Access took before
+/// the rejections is one of the call's items, and every result older than this Access
+/// sits before its first item; this Access's rejection texts come after the last item.
+fn seenTotals(row: *const settle_facts.Row, added: history_totals.Totals) history_totals.Totals {
+    return .{
+        .entry = row.history_entry_bytes + added.entry,
+        .entry_parts = row.history_entry_parts + added.entry_parts,
+        .item = row.history_item_bytes + added.item,
+        .result = row.history_result_bytes,
+        .result_parts = row.history_result_parts,
+    };
+}
+
+/// `totals` is null when the call wrote no item: Action results that arrived while it ran
+/// sit after its admission position, so no snapshot can be kept at that position.
+fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, resolution: turn_policy.Resolution, usage: ?output_format.Usage, last_item: u64, totals: ?history_totals.Totals) error{CorruptStore}!StoredContext {
     var context = try StoredContext.decode(row.context.slice());
     const call: StoredContext.Binding = .{
         .provider = row.call_provider orelse return error.CorruptStore,
@@ -1552,7 +1574,7 @@ fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, res
     };
     const floor = if (row.floor) |value| value.get() else 0;
     const admission = row.admission_position.get();
-    context.usage = .{ .counts = usage, .position = last_item, .result = admission, .floor = floor, .binding = call, .base = context.base };
+    context.usage = .{ .counts = usage, .position = last_item, .result = admission, .floor = floor, .binding = call, .base = context.base, .totals = totals };
     if (purpose == .compaction and resolution == .compacted) context.base = .{ .position = admission, .floor = floor, .binding = call, .host = compaction_writer.hostWrote(row.imported_call, row.call_codec, row.compaction_instructions) };
     return context;
 }
