@@ -118,7 +118,7 @@ pub const Relist = struct {
     }
 
     fn dispose(self: *Relist, server: *Server) void {
-        const use: @import("McpCapacity.zig").Use = if (server.transport == .stdio) .child else if (server.dynamic) .http else .startup_http;
+        const use = server.capacityUse();
         Connections.dispose(self.allocator, server);
         if (self.capacity) |budget| budget.release(use);
     }
