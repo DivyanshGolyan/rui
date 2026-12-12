@@ -40,9 +40,11 @@ stream: EventStream,
 challenge: ?Challenge,
 answer: std.Io.Writer,
 overflowed: bool,
+received: usize,
 
 pub fn init(self: *Request, server: Transport.Server, request: post.Request, id: u64, buffer: []u8) error{ OutOfMemory, InvalidRequest }!void {
     self.id = id;
+    self.received = 0;
     self.reading = .head;
     self.stream = .{};
     self.challenge = null;
@@ -90,6 +92,7 @@ fn advanceInner(self: *Request) Error!Outcome {
         switch (try self.exchange.advance()) {
             .waiting => return .waiting,
             .head => |head| {
+                self.received += 1;
                 self.challenge = head.challenge;
                 self.reading = switch (reply.reading(head.status, head.content_type)) {
                     .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
@@ -106,6 +109,7 @@ fn advanceInner(self: *Request) Error!Outcome {
 }
 
 fn take(self: *Request, bytes: []const u8) Error!?Outcome {
+    self.received +%= bytes.len;
     switch (self.reading) {
         .head => unreachable,
         .failed => {

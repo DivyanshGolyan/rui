@@ -24,7 +24,7 @@ const projected = rsql.Read(.{
         content.Field.textColumns("description", "tool.description_content_id") ++ ",member.tool_set_id AS source,1 AS loaded " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE member.tool_set_id=?3 AND tool.owner='app' AND (NOT EXISTS(" ++ appNamesSql("?1") ++ ") OR tool.name IN (" ++ appNamesSql("?1") ++ ")) AND NOT " ++ tool_set.hostShadowsSql("tool") ++ " ORDER BY name",
+        "WHERE member.tool_set_id=?3 AND tool.owner='app' AND " ++ eligibleAppSql("?1", "tool") ++ " ORDER BY name",
     .Args = struct { allowed: u64, loaded: u64, app: u64, discover: u64 },
     .Row = struct {
         name: Bounded(tools.max_name_bytes),
@@ -95,18 +95,37 @@ fn appNamesSql(comptime set: []const u8) []const u8 {
         "WHERE an_member.tool_set_id=" ++ set ++ " AND an_tool.owner='app'";
 }
 
-fn offeredAppSql(comptime offered: []const u8) []const u8 {
+fn eligibleAppSql(comptime allowed: []const u8, comptime tool: []const u8) []const u8 {
+    return "(NOT EXISTS(" ++ appNamesSql(allowed) ++ ") OR " ++ tool ++ ".name IN (" ++ appNamesSql(allowed) ++ ")) AND NOT " ++ tool_set.hostShadowsSql(tool);
+}
+
+pub const lane_join_sql = " LEFT JOIN session offer_lane ON offer_lane.session_ref=s.app_lane ";
+
+const offered = tool_set.offeredSetSql("s");
+const obsolete_record_sql = "EXISTS(SELECT 1 FROM tool_set_member tm JOIN tool_record tool ON tool.tool_record_id=tm.tool_record_id " ++
+    "WHERE tm.tool_set_id=" ++ offered ++ " AND (" ++ tools.sql.retired("tool.owner", "tool.name") ++
+    " OR (tool.owner='mcp' AND tm.tool_record_id NOT IN " ++
+    "(SELECT hm.tool_record_id FROM store host JOIN tool_set_member hm ON hm.tool_set_id=host.host_tool_set_id WHERE host.slot=1))" ++
+    " OR (tool.owner='app' AND tm.tool_record_id NOT IN " ++
+    "(SELECT am.tool_record_id FROM tool_set_member am WHERE am.tool_set_id=offer_lane.app_tool_set_id))))";
+
+const lane_mismatch_sql = "EXISTS(SELECT 1 FROM tool_set_member lm JOIN tool_record lt ON lt.tool_record_id=lm.tool_record_id " ++
+    "WHERE lm.tool_set_id=offer_lane.app_tool_set_id AND lt.owner='app' AND (" ++ eligibleAppSql("s.tool_set_id", "lt") ++ ") <> " ++
+    "(lm.tool_record_id IN (SELECT om.tool_record_id FROM tool_set_member om WHERE om.tool_set_id=" ++ offered ++ ")))";
+
+pub const stale_sql = obsolete_record_sql ++ " OR " ++ lane_mismatch_sql;
+
+fn offeredAppSql(comptime set: []const u8) []const u8 {
     return "SELECT o_member.tool_record_id FROM tool_set_member o_member JOIN tool_record o_tool ON o_tool.tool_record_id=o_member.tool_record_id " ++
-        "WHERE o_member.tool_set_id=" ++ offered ++ " AND o_tool.owner='app'";
+        "WHERE o_member.tool_set_id=" ++ set ++ " AND o_tool.owner='app'";
 }
 
 fn expectedAppSql(comptime session_alias: []const u8) []const u8 {
     return "SELECT e_member.tool_record_id FROM tool_set_member e_member JOIN tool_record e_tool ON e_tool.tool_record_id=e_member.tool_record_id " ++
-        "WHERE e_member.tool_set_id=" ++ laneAppSetSql(session_alias) ++ " AND e_tool.owner='app' AND (NOT EXISTS(" ++ appNamesSql(session_alias ++ ".tool_set_id") ++
-        ") OR e_tool.name IN (" ++ appNamesSql(session_alias ++ ".tool_set_id") ++ ")) AND NOT " ++ tool_set.hostShadowsSql("e_tool");
+        "WHERE e_member.tool_set_id=" ++ laneAppSetSql(session_alias) ++ " AND e_tool.owner='app' AND " ++ eligibleAppSql(session_alias ++ ".tool_set_id", "e_tool");
 }
 
-pub const stale_sql = "EXISTS(SELECT 1 FROM tool_set_member rm JOIN tool_record rt ON rt.tool_record_id=rm.tool_record_id " ++
+pub const stale_oracle_sql = "EXISTS(SELECT 1 FROM tool_set_member rm JOIN tool_record rt ON rt.tool_record_id=rm.tool_record_id " ++
     "WHERE rm.tool_set_id=" ++ tool_set.offeredSetSql("s") ++ " AND " ++ tools.sql.retired("rt.owner", "rt.name") ++ ") OR " ++
     "EXISTS(SELECT 1 FROM tool_set_member tm JOIN tool_record tool ON tool.tool_record_id=tm.tool_record_id " ++
     "WHERE tm.tool_set_id=" ++ tool_set.offeredSetSql("s") ++ " AND tool.owner='mcp' AND tm.tool_record_id NOT IN " ++

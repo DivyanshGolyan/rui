@@ -8,6 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { prepareSettings, type HostSettings, type PreparedSettings } from "./settings.ts";
+import { McpServers } from "./mcp.ts";
 import { Follows } from "./follow.ts";
 import { readPage } from "./feed.ts";
 import { importHistory, type ImportedHistory, type ImportHistoryOptions } from "./history-import.ts";
@@ -115,6 +116,8 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		frame: (frame) => this.#lineFrame(frame),
 		closed: (line, error) => this.#lineClosed(line, error),
 	};
+	/** Inspect and change this Host's live MCP servers across Sessions. */
+	readonly mcp = new McpServers((path, build, retry) => this.#exchange(path, build, retry));
 	/** Create, list and search Sessions. */
 	readonly sessions: Sessions = new Sessions(this);
 	/** Answer app tool calls: `serve(lane, tools)` claims the calls a lane's Sessions make to `tools`. */
@@ -229,6 +232,10 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	}
 
 	exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer> {
+		return this.#exchange(path, build, true, environment, limits, signal);
+	}
+
+	#exchange(path: string, build: (store: string) => string, retry: boolean, environment?: Buffer, limits?: ReplyLimits, signal?: AbortSignal): Promise<Buffer> {
 		if (this.#storeFailed) return Promise.reject(this.#storeFailed);
 		if (signal?.aborted) return Promise.reject(signal.reason);
 		return new Promise((resolve, reject) => {
@@ -245,15 +252,15 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 			};
 			const abort = signal && addAbortListener(signal, () => fail(signal.reason));
 			this.#exchanges.add(fail);
-			void this.#runExchange(path, build, environment, limits, cancellation.signal).then((reply) => {
+			void this.#runExchange(path, build, retry, environment, limits, cancellation.signal).then((reply) => {
 				if (finish()) resolve(reply);
 			}, fail);
 		});
 	}
 
-	async #runExchange(path: string, build: (store: string) => string, environment: Buffer | undefined, limits: ReplyLimits | undefined, signal: AbortSignal): Promise<Buffer> {
+	async #runExchange(path: string, build: (store: string) => string, retry: boolean, environment: Buffer | undefined, limits: ReplyLimits | undefined, signal: AbortSignal): Promise<Buffer> {
 		let body: string | undefined;
-		for (let retried = false; ; retried = true) {
+		for (let canRetry = retry; ; canRetry = false) {
 			const host = await this.#ready(signal);
 			signal.throwIfAborted();
 			body ??= build(host.info.store);
@@ -268,7 +275,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 					...(limits ? { limits } : {}),
 				});
 			} catch (error) {
-				await this.#retryAfter(host, error, retried, signal);
+				await this.#retryAfter(host, error, !canRetry, signal);
 			}
 		}
 	}

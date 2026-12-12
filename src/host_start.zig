@@ -136,7 +136,31 @@ pub fn savedEdit(init: std.process.Init, dir: []const u8, path: []const u8, valu
     return savedEditExpecting(init, dir, path, value, .any, failure);
 }
 
-pub const Expect = enum { any, absent, present };
+pub const Expect = enum { any, absent, present, add_mcp, replace_mcp };
+
+pub fn replaceMcp(init: std.process.Init, dir: []const u8, name: []const u8, value: ?[]const u8, expect: Expect, failure: *start_report.Failure) !void {
+    if (!hs.validName(name)) return invalid(failure, "tools.mcp", "invalid server name");
+    var buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name});
+    const edit: Expect = if (value == null) expect else switch (expect) {
+        .absent => .add_mcp,
+        .present => .replace_mcp,
+        else => unreachable,
+    };
+    try savedEditExpecting(init, dir, path, value, edit, failure);
+}
+
+pub fn configureMcp(init: std.process.Init, settings: *hs.Settings, name: []const u8, config: []const u8, enabled: ?bool, mode: enum { saved, live }, failure: *start_report.Failure) !void {
+    if (!hs.validName(name)) return invalid(failure, "tools.mcp", "invalid server name");
+    var buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name});
+    try assign(settings, init.gpa, path, config, failure);
+    const server = settings.tools.mcp.get(name) orelse return invalid(failure, "tools.mcp", "expected a server object");
+    if (enabled) |value| server.enabled.value = value;
+    if (mode == .saved) return hs.checkMcpShape(name, server, failure);
+    try resolveMcp(init, name, server, failure);
+    try hs.checkMcp(name, server, failure);
+}
 
 pub fn savedEditExpecting(init: std.process.Init, dir: []const u8, path: []const u8, value: ?[]const u8, expect: Expect, failure: *start_report.Failure) !void {
     if (std.mem.eql(u8, path, "connections")) {
@@ -235,12 +259,17 @@ fn editSaved(init: std.process.Init, gpa: std.mem.Allocator, path: []const u8, v
     }
     if (expect != .any) {
         const present = lookup(try complete(gpa, settings, failure), path) != null;
-        if (present != (expect == .present)) return error.SavedPresence;
+        if (present != (expect != .absent and expect != .add_mcp)) return error.SavedPresence;
     }
     var automatic_buffer: AutomaticBuffer = undefined;
     const automatic_set: []const protocol.Provider = if (!document.object.contains("providers")) automaticProviders(init, &automatic_buffer) else &.{};
     if (value) |given| {
-        try input(init, settings, path, given, failure);
+        if (expect == .replace_mcp or expect == .add_mcp) {
+            const name = path["tools.mcp.".len..];
+            const enabled = if (settings.tools.mcp.get(name)) |old| old.enabled.value else null;
+            if (enabled != null) try assign(settings, init.gpa, path, "null", failure);
+            try configureMcp(init, settings, name, given, enabled, .saved, failure);
+        } else try input(init, settings, path, given, failure);
         const all = try complete(gpa, settings, failure);
         const admitted = lookup(all, path) orelse return invalid(failure, "settings", "assignment did not produce a setting");
         if (hs.supersededStoreKind(path, &document, all)) |superseded| superseded.drop();
@@ -1423,22 +1452,27 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     try resolveProviders(init, settings, failure);
     if (settings.store == .mysql) resolve(init, &settings.store.mysql.url) catch |err| return resolutionFailure(failure, "store.mysql.url", settings.store.mysql.url.source, err);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.values[0..settings.tools.mcp.len]) |*name, *server| {
-        if (server.stdio) |stdio| {
-            for (stdio.env.names[0..stdio.env.len], stdio.env.values[0..stdio.env.len]) |*key, *source| {
-                resolve(init, source) catch |err| {
-                    var path_buffer: [start_report.max_refusal_message_bytes]u8 = undefined;
-                    const path = try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name.slice(), key.slice() });
-                    return resolutionFailure(failure, path, source.source, err);
-                };
-            }
-        } else if (server.url.slice().len != 0 and server.bearer_token.source != .default) {
-            resolve(init, &server.bearer_token) catch |err| {
-                var path_buffer: [128]u8 = undefined;
-                return resolutionFailure(failure, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}), server.bearer_token.source, err);
-            };
-        }
+        try resolveMcp(init, name.slice(), server, failure);
     }
     return hs.seal(settings, failure);
+}
+
+pub fn resolveMcp(init: std.process.Init, name: []const u8, server: *hs.McpServer, failure: *start_report.Failure) !void {
+    if (!server.enabled.value) return;
+    if (server.stdio) |stdio| {
+        for (stdio.env.names[0..stdio.env.len], stdio.env.values[0..stdio.env.len]) |*key, *source| {
+            resolve(init, source) catch |err| {
+                var path_buffer: [start_report.max_refusal_message_bytes]u8 = undefined;
+                const path = try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name, key.slice() });
+                return resolutionFailure(failure, path, source.source, err);
+            };
+        }
+    } else if (server.url.slice().len != 0 and server.bearer_token.source != .default) {
+        resolve(init, &server.bearer_token) catch |err| {
+            var path_buffer: [128]u8 = undefined;
+            return resolutionFailure(failure, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.bearerToken", .{name}), server.bearer_token.source, err);
+        };
+    }
 }
 
 pub const ConnectionResolution = union(enum) { admission, serving: struct { deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool) } };
@@ -2120,6 +2154,49 @@ test "Host start every generated leaf saves shows loads and unsets to defaults" 
     defer listed.deinit();
     try listPaths(&listed.writer);
     for (hs.leaves) |leaf| try std.testing.expect(std.mem.indexOf(u8, listed.written(), leaf.pattern) != null);
+}
+
+test "MCP replacement keeps disabled state, drops old transport and leaves adjacent settings alone" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var private = try tmp.dir.createDirPathOpen(init.io, "host", .{ .permissions = .fromMode(0o700) });
+    defer private.close(init.io);
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = root[0..try private.realPath(init.io, &root)];
+    var failure: start_report.Failure = undefined;
+    try savedEdit(init, dir, "tools.bash.timeoutMs", "17", &failure);
+    const original =
+        \\{"url":"https://example.org/mcp","bearerToken":{"env":"UNSET"}}
+    ;
+    try std.testing.expectError(error.SettingsInvalid, replaceMcp(init, dir, "sample", "{}", .absent, &failure));
+    try replaceMcp(init, dir, "sample", original, .absent, &failure);
+    try replaceMcp(init, dir, "sample", original, .present, &failure);
+    try std.testing.expectError(error.SavedPresence, replaceMcp(init, dir, "sample", original, .absent, &failure));
+    try savedEditExpecting(init, dir, "tools.mcp.sample.enabled", "false", .present, &failure);
+    const replacement =
+        \\{"stdio":{"command":"example","env":{"TOKEN":{"env":"UNSET"}}}}
+    ;
+    try replaceMcp(init, dir, "sample", replacement, .present, &failure);
+    try std.testing.expectError(error.SettingsInvalid, replaceMcp(init, dir, "sample", "{}", .present, &failure));
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    try readSaved(init, dir, settings, &failure);
+    const server = settings.tools.mcp.get("sample").?;
+    try std.testing.expect(!server.enabled.value);
+    try std.testing.expectEqualStrings("", server.url.slice());
+    try std.testing.expectEqualStrings("example", server.stdio.?.command.slice());
+    try std.testing.expect(server.bearer_token.source == .default);
+    try std.testing.expectEqual(17, settings.tools.bash.timeout_ms.value);
+    try replaceMcp(init, dir, "sample", null, .present, &failure);
+    try std.testing.expectError(error.SavedPresence, replaceMcp(init, dir, "sample", null, .present, &failure));
 }
 
 test "Host start saved input is sparse ordered private and JSON files carry OS paths" {

@@ -78,6 +78,9 @@ Every later control or settlement rechecks its own canonical authority.
 An MCP server that answers a call with a task takes custody of it: one commit records the task handle and backgrounds the Action, and the Host's custody ends there.
 A server-held Action survives Host death, recovery skips it, and whichever Host runs polls it until its result, its time to live, a stop, a question or its server leaving the configuration settles it once; a stop or question settles first and then sends one best-effort cancel.
 
+New task handles record a fingerprint of the server name and target. An HTTP target uses the URL, so renewing its credentials preserves the binding. A stdio target uses the command, arguments, working directory and configured environment.
+On restart, a missing or changed target leaves the outcome indeterminate. The Host sends no poll or cancellation to a different target. Older handles identify the server by name alone.
+
 ### Effect interfaces and evidence
 
 Effect modules own handles, bounded windows and charged scratch, never SQLite, permission or Attempt retry policy.

@@ -262,11 +262,11 @@ test "find_tools caps eight sorted matches skips loaded and out of set and rolls
 test "find_tools reload report names one server singularly and several as a comma list" {
     var buffer: [512]u8 = undefined;
     var one = std.Io.Writer.fixed(&buffer);
-    try loader.writeReload(&one, &.{.{ .server = "docs", .generation = 2 }});
+    try loader.writeReload(&one, &.{.{ .server = try .from("docs"), .generation = 2 }});
     try std.testing.expectEqualStrings("Asked 1 MCP server to list its tools again: docs. New tools can be searched for with find_tools after a server answers.", one.buffered());
 
     var several = std.Io.Writer.fixed(&buffer);
-    try loader.writeReload(&several, &.{ .{ .server = "docs", .generation = 2 }, .{ .server = "search", .generation = 5 } });
+    try loader.writeReload(&several, &.{ .{ .server = try .from("docs"), .generation = 2 }, .{ .server = try .from("search"), .generation = 5 } });
     try std.testing.expectEqualStrings("Asked 2 MCP servers to list their tools again: docs, search. New tools can be searched for with find_tools after a server answers.", several.buffered());
 
     var none = std.Io.Writer.fixed(&buffer);

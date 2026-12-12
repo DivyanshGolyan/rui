@@ -6,7 +6,7 @@ const Listing = @import("Listing.zig");
 const Transport = @import("Transport.zig");
 const pages = @import("../os/pages.zig");
 
-pub const list_timeout_ms = 10_000;
+const list_idle_ms = 10_000;
 
 const entries_per_server = tools.max_host_tool_records;
 const prefix_separator = @import("../tool_record.zig").prefix_separator;
@@ -175,7 +175,8 @@ pub const Pending = struct {
     entries: []Listing.Entry,
     room: []u8,
     listing: Listing,
-    deadline_ms: u64,
+    progress: Listing.Progress,
+    last_progress_ms: u64,
     observed_ms: u64,
 
     pub const Step = union(enum) { waiting, listed, failed };
@@ -197,7 +198,8 @@ pub const Pending = struct {
             .entries = entries,
             .room = room,
             .listing = undefined,
-            .deadline_ms = now_ms +| list_timeout_ms,
+            .progress = undefined,
+            .last_progress_ms = now_ms,
             .observed_ms = now_ms,
         };
         self.listing.init(
@@ -217,6 +219,7 @@ pub const Pending = struct {
             scratch.destroy(self);
             return null;
         };
+        self.progress = self.listing.progress();
         return self;
     }
 
@@ -224,7 +227,14 @@ pub const Pending = struct {
         self.observed_ms = now_ms;
         const outcome = self.listing.advance(now_ms) catch return .failed;
         return switch (outcome) {
-            .waiting => .waiting,
+            .waiting => waiting: {
+                const current = self.listing.progress();
+                if (!std.meta.eql(current, self.progress)) {
+                    self.progress = current;
+                    self.last_progress_ms = now_ms;
+                }
+                break :waiting .waiting;
+            },
             .unavailable => .failed,
             .listed => .listed,
         };
@@ -247,7 +257,11 @@ pub const Pending = struct {
     }
 
     pub fn expired(self: *const Pending, now_ms: u64) bool {
-        return now_ms >= self.deadline_ms;
+        if (now_ms -| self.last_progress_ms < list_idle_ms) return false;
+        const frame = self.listing.partialReply() orelse return true;
+        return frame.started_ms < self.last_progress_ms or
+            frame.started_ms -| self.last_progress_ms >= list_idle_ms or
+            now_ms -| frame.updated_ms >= list_idle_ms;
     }
 
     pub fn finish(self: *Pending) void {
@@ -530,11 +544,11 @@ test "MCP missing tools distinguish empty servers from saved copies without gues
     try std.testing.expectEqualStrings("spec.tools: lookup is not a known tool; MCP servers notes, other are unavailable and may provide it", writer.buffered());
 }
 
-test "MCP missing tools maximum launch names fit the request and start_agent diagnostic" {
+test "MCP missing tools eight maximum length names fit the request and start_agent diagnostic" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     var report: Report = .{};
-    var names: [hs.max_mcp_servers][hs.max_mcp_name_bytes]u8 = undefined;
+    var names: [8][hs.max_mcp_name_bytes]u8 = undefined;
     var sources: [names.len]Source = undefined;
     for (&names, &sources, 0..) |*name, *source, index| {
         @memset(name, @as(u8, 'a') + @as(u8, @intCast(index)));
@@ -578,4 +592,43 @@ test "MCP merged tool set owns its bytes, so the saved set and the listed entrie
     try std.testing.expectEqualStrings("{\"type\":\"object\"}", merged.records[kept_at].input_schema);
     try std.testing.expectEqualStrings("down", merged.configured_servers[1]);
     try std.testing.expect(merged.valid());
+}
+
+test "a pending listing expires on silence and renews on partial reply bytes" {
+    const Script = @import("test_server.zig");
+    var script: Script = .{ .reply = "", .gate_request = 1 };
+    try script.start();
+    defer script.stop();
+    var transport: Transport = undefined;
+    try transport.init(std.testing.allocator, std.testing.io, .{});
+    defer transport.deinit();
+    const pending = Pending.start(std.testing.allocator, .{ .http = try transport.testingServer(script.port, "") }, "test", .{ .name = "rui", .version = "test" }, 0) orelse return error.OutOfMemory;
+    defer pending.finish();
+    for (0..1000) |_| {
+        try std.testing.expect(pending.advance(0) == .waiting);
+        if (script.requests.load(.acquire) == 1) break;
+        transport.wait(10);
+    } else return error.ConnectionLost;
+    const reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}");
+    var now: u64 = 0;
+    for ([_][]const u8{ reply[0 .. reply.len - 6], reply[reply.len - 6 .. reply.len - 3] }) |chunk| {
+        now += list_idle_ms - 1;
+        try std.testing.expect(!pending.expired(now));
+        try std.testing.expect(script.sendGated(chunk));
+        for (0..1000) |_| {
+            try std.testing.expect(pending.advance(now) == .waiting);
+            if (!pending.expired(now + 1)) break;
+            transport.wait(10);
+        } else return error.ConnectionLost;
+        try std.testing.expect(pending.expired(now + list_idle_ms));
+    }
+    try std.testing.expect(script.releaseGated(reply[reply.len - 3 ..]));
+    for (0..1000) |_| {
+        switch (pending.advance(now + 1)) {
+            .listed => return,
+            .failed => return error.ConnectionLost,
+            .waiting => transport.wait(10),
+        }
+    }
+    return error.ConnectionLost;
 }

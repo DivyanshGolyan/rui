@@ -11,7 +11,6 @@ const core_tools = @import("core_tools.zig");
 const failed_responses = @import("failed_responses.zig");
 const host_drain = @import("host_drain.zig");
 const host_reply = @import("host_reply.zig");
-const host_settings = @import("host_settings.zig");
 const named_scratch = @import("named_scratch.zig");
 const output_retention = @import("output_retention.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
@@ -65,6 +64,7 @@ pub const Prepared = struct {
 pub const DropMode = enum { none, before_admission, during_admission, after_commit };
 
 pub const Shared = struct {
+    mcp_management: ?*@import("mcp_management.zig").Manager = null,
     io: std.Io,
     allocator: std.mem.Allocator,
     lease: *platform.StoreLease,
@@ -96,6 +96,7 @@ fn factsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: 
 }
 
 pub const Replies = struct {
+    mcp_management: ?*@import("mcp_management.zig").Manager = null,
     io: std.Io,
     allocator: std.mem.Allocator,
     lists: *ModelLists,
@@ -136,6 +137,7 @@ pub const Replies = struct {
             .probes = shared.probes,
             .retention = shared.retention,
             .execution = execution_state,
+            .mcp_management = shared.mcp_management,
             .scratch_used = shared.scratch_used,
             .instance = facts.instance,
             .intake_capacity = facts.intake_capacity,
@@ -197,6 +199,7 @@ pub const Replies = struct {
             .activity_content => |*command| try Replies.replyActivityContent(self, reply, command, number),
             .skill_suggestions => |*command| try Replies.replySkillSuggestions(self, reply, command),
             .model_list => |*model_request| try Replies.replyModelList(self, reply, model_request),
+            .mcp_manage => |manage| try Replies.replyMcpManage(self, reply, manage.command),
             .tools_reload => |*reload| try Replies.replyToolsReload(self, reply, reload),
             .tools_status => try Replies.replyToolsStatus(self, reply),
         }
@@ -710,20 +713,27 @@ pub const Replies = struct {
         };
     }
 
+    noinline fn replyMcpManage(self: *Replies, fd: *Reply, command: []const u8) !void {
+        if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
+        const manager = self.mcp_management orelse return refuse(fd, 503, .host_unavailable, "mcp_unavailable");
+        const bytes = try manager.execute(server_reply.allocatorOf(fd), command);
+        _ = try fd.start(.{ .rendered = .{ .status = 200, .bytes = bytes } }, .{});
+    }
+
     noinline fn replyToolsReload(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "tools_reload")) !void {
         if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
-        var asked_by_owner: [host_settings.max_mcp_servers]server_mcp_relist.Relist.Asked = undefined;
-        const count = self.execution.askMcpLists(if (request.server) |name| name.slice() else null, &asked_by_owner);
-        if (request.server != null and count == 0) return refuse(fd, 400, .invocation_error, "unknown_mcp_server");
-        var asked: [host_settings.max_mcp_servers]host_reply.ToolAsk = undefined;
-        for (asked_by_owner[0..count], asked[0..count]) |ask, *each| each.* = .{ .server = ask.server, .generation = ask.generation };
-        try replyJson(fd, 200, protocol.tools_reload_reply.maxBytes(host_settings.max_mcp_servers), host_reply.renderToolsReload, .{ self.instance, asked[0..count] });
+        const allocator = server_reply.allocatorOf(fd);
+        const asked = try self.execution.askMcpLists(allocator, if (request.server) |name| name.slice() else null);
+        defer allocator.free(asked);
+        if (request.server != null and asked.len == 0) return refuse(fd, 400, .invocation_error, "unknown_mcp_server");
+        try replyJsonGrowing(fd, 200, protocol.tools_reload_reply.maxBytes(asked.len), host_reply.renderToolsReload, .{ self.instance, asked });
     }
 
     noinline fn replyToolsStatus(self: *Replies, fd: *Reply) !void {
-        var rows: [host_settings.max_mcp_servers]host_reply.ToolServerStatus = undefined;
-        const count = self.execution.mcpStatuses(&rows);
-        try replyJson(fd, 200, protocol.tools_status_reply.maxBytes(host_settings.max_mcp_servers), host_reply.renderToolsStatus, .{ self.instance, rows[0..count] });
+        const allocator = server_reply.allocatorOf(fd);
+        const rows = try self.execution.mcpStatuses(allocator);
+        defer allocator.free(rows);
+        try replyJsonGrowing(fd, 200, protocol.tools_status_reply.maxBytes(rows.len), host_reply.renderToolsStatus, .{ self.instance, rows });
     }
 
     fn deliverPublicContent(self: *Replies, fd: *Reply, location: store_module.ContentLocation, start: u64, stream: bool) !void {
@@ -1405,7 +1415,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
     var notes: server_mcp_settings.Server = .{ .background_after_ms = null };
     try notes.label.set("notes");
     var servers = [_]server_mcp_settings.Server{ docs, notes };
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined, .instance = @splat(0x7e) };
     var host_parts: TestParts = undefined;
@@ -1427,7 +1437,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 400 "));
         try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "\"code\":\"unknown_mcp_server\"") != null);
     }
-    try std.testing.expectEqual(@as(u64, 0), owner.asks[0].load(.acquire) + owner.asks[1].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), owner.rows[0].ask_generation.load(.acquire) + owner.rows[1].ask_generation.load(.acquire));
     try std.testing.expect(!host.lifecycle.dispatchWakeIsSet());
 
     _ = host.lifecycle.advance(.stopping);
@@ -1443,7 +1453,7 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 503 "));
         try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "dispatch_fenced") != null);
     }
-    try std.testing.expectEqual(@as(u64, 0), owner.asks[0].load(.acquire) + owner.asks[1].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), owner.rows[0].ask_generation.load(.acquire) + owner.rows[1].ask_generation.load(.acquire));
     host_parts.attach(&host, undefined);
 
     request.server = .{};
@@ -1459,8 +1469,8 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 200 "));
         try std.testing.expectEqualStrings("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"tools_reload_reply\",\"instance\":\"" ++ instance_hex ++ "\",\"asked\":[{\"server\":\"notes\",\"generation\":\"1\"}]}", server_reply.bodyOf(wire));
     }
-    try std.testing.expectEqual(@as(u64, 0), owner.asks[0].load(.acquire));
-    try std.testing.expectEqual(@as(u64, 1), owner.asks[1].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), owner.rows[0].ask_generation.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), owner.rows[1].ask_generation.load(.acquire));
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
 
     host.lifecycle.resetDispatchWake();
@@ -2199,4 +2209,21 @@ test "IMP-4 an import item whose parts pass the capture's limits refuses the req
 
     try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
+}
+
+test "MCP management refuses a Host without a manager" {
+    const io = std.testing.io;
+    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined, .instance = @splat(0x7e) };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, undefined);
+    var execution_state: execution_owner.Execution = undefined;
+    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var reply: Reply = undefined;
+    reply.init(io, std.testing.allocator, null);
+    defer reply.deinit();
+    try replies.replyMcpManage(&reply, "{\"operation\":\"list\"}");
+    const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
+    defer std.testing.allocator.free(wire);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 503 "));
+    try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "\"code\":\"mcp_unavailable\"") != null);
 }

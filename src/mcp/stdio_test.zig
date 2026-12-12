@@ -598,3 +598,84 @@ test "MCP stdio Listing settles complete pages across EOF and rejects incomplete
         try testing.expect(!connection.hasTickets());
     }
 }
+
+test "MCP stdio listing renews inactivity for a partial frame and for the next page" {
+    try partialListing("{\"jsonrpc\":\"2.0\",\"id\":2,", "\"result\":{\"tools\":[],\"nextCursor\":\"next\"}}");
+    try partialListing("{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[]", ",\"nextCursor\":\"next\"},\"id\":2}");
+}
+
+fn partialListing(comptime prefix: []const u8, comptime suffix: []const u8) !void {
+    const Pending = @import("offered.zig").Pending;
+    const connection = try begin(probe_script ++
+        "IFS= read -r first || exit 1\n" ++
+        "printf '%s' '" ++ prefix ++ "'\n" ++
+        "IFS= read -r gate || exit 2\n" ++
+        "printf '%s\\n' '" ++ suffix ++ "'\n" ++
+        \\IFS= read -r second || exit 3
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"tools":[]}}'
+    , null, 29);
+    defer connection.deinit();
+    try ready(connection);
+    const pending = Pending.start(testing.allocator, .{ .stdio = connection }, "fixture", test_client, 0) orelse return error.OutOfMemory;
+    defer pending.finish();
+    for ([_]u64{ 9000, 18000 }) |now| {
+        while (true) {
+            connection.step(now);
+            try testing.expect(pending.advance(now) == .waiting);
+            if (!pending.expired(now + 9000)) break;
+            try waitForPipe(connection);
+        }
+        try testing.expect(pending.expired(now + 10000));
+        if (now == 9000) _ = try connection.queue(.{ .list = null });
+    }
+    while (true) {
+        connection.step(27000);
+        switch (pending.advance(27000)) {
+            .listed => return,
+            .failed => return error.ConnectionLost,
+            .waiting => try waitForPipe(connection),
+        }
+    }
+}
+
+test "MCP stdio split call replies cannot keep a silent listing alive" {
+    const Pending = @import("offered.zig").Pending;
+    const connection = try begin(probe_script ++
+        \\IFS= read -r list && IFS= read -r call || exit 1
+        \\printf '%s' '{"jsonrpc":"2.0","id":3,"result":{'
+        \\IFS= read -r next || exit 2
+        \\printf '%s\n' '}}'
+        \\IFS= read -r gate || exit 3
+        \\printf '%s' '{"jsonrpc":"2.0","result":{"id":2'
+        \\IFS= read -r gate || exit 4
+        \\printf '%s\n%s' '},"id":4}' '{"jsonrpc":"2.0","result":{'
+        \\IFS= read -r gate || exit 5
+    , null, 30);
+    defer connection.deinit();
+    try ready(connection);
+    const pending = Pending.start(testing.allocator, .{ .stdio = connection }, "fixture", test_client, 0) orelse return error.OutOfMemory;
+    defer pending.finish();
+    connection.step(0);
+    const first = try queueCall(connection, "{}");
+    try dispatch(connection, first);
+    try waitForPipe(connection);
+    connection.step(4000);
+    try testing.expect(pending.advance(4000) == .waiting);
+    try testing.expect(pending.expired(10000));
+    const second = try queueCall(connection, "{}");
+    try dispatch(connection, second);
+    try expectReply(connection, first, "{}");
+    try testing.expect(pending.advance(6000) == .waiting);
+    try testing.expect(pending.expired(10000));
+    try dispatch(connection, try queueCall(connection, "{}"));
+    try waitForPipe(connection);
+    connection.step(9000);
+    try testing.expect(pending.advance(9000) == .waiting);
+    try testing.expect(!pending.expired(11000));
+    try dispatch(connection, try queueCall(connection, "{}"));
+    try waitForPipe(connection);
+    connection.step(12000);
+    try testing.expect(pending.advance(12000) == .waiting);
+    try testing.expect(pending.expired(12000));
+    try expectReply(connection, second, "{\"id\":2}");
+}

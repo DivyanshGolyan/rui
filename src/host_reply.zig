@@ -313,24 +313,22 @@ pub fn renderSkillSuggestions(out: protocol.JsonOut, page: *const skill_suggesti
     try out.append(protocol.skill_suggestions_reply.tail);
 }
 
-pub const ToolAsk = struct { server: []const u8, generation: u64 };
-
-pub fn renderToolsReload(response: protocol.JsonOut, instance: protocol.InstanceId, asked: []const ToolAsk) error{BufferTooLarge}!void {
+pub fn renderToolsReload(response: protocol.JsonOut, instance: protocol.InstanceId, asked: anytype) error{BufferTooLarge}!void {
     try response.appendShape(protocol.tools_reload_reply.head, .{instance});
     for (asked, 0..) |ask, index| {
         if (index != 0) try response.append(",");
-        try response.appendShape(protocol.tools_reload_reply.entry, .{ ask.server, ask.generation });
+        try response.appendShape(protocol.tools_reload_reply.entry, .{ ask.server.slice(), ask.generation });
     }
     try response.append(protocol.tools_reload_reply.tail);
 }
 
-pub const ToolServerStatus = struct { server: []const u8, status: @import("mcp/relist.zig").Status, listen: @import("mcp/listen.zig").State };
+pub const ToolServerStatus = struct { server: protocol.Bounded(@import("host_settings.zig").max_mcp_name_bytes), status: @import("mcp/relist.zig").Status, listen: @import("mcp/listen.zig").State };
 
 pub fn renderToolsStatus(response: protocol.JsonOut, instance: protocol.InstanceId, servers: []const ToolServerStatus) error{BufferTooLarge}!void {
     try response.appendShape(protocol.tools_status_reply.head, .{instance});
     for (servers, 0..) |row, index| {
         if (index != 0) try response.append(",");
-        try response.appendShape(protocol.tools_status_reply.entry, .{ row.server, row.status.state, row.status.last, row.status.finished, row.status.tools, row.status.left_out, row.listen });
+        try response.appendShape(protocol.tools_status_reply.entry, .{ row.server.slice(), row.status.state, row.status.last, row.status.finished, row.status.tools, row.status.left_out, row.listen });
     }
     try response.append(protocol.tools_status_reply.tail);
 }
@@ -345,7 +343,7 @@ test "EXR-93 tools_status reports each server's listen state" {
     const states = [_]listen.State{ .off, .opening, .open, .unsupported };
     const wire = [_][]const u8{ "off", "opening", "open", "unsupported" };
     var rows: [states.len]ToolServerStatus = undefined;
-    for (&rows, states) |*row, state| row.* = .{ .server = "docs", .status = .{ .state = .idle, .last = .listed, .finished = 1, .tools = 2, .left_out = 0 }, .listen = state };
+    for (&rows, states) |*row, state| row.* = .{ .server = try .from("docs"), .status = .{ .state = .idle, .last = .listed, .finished = 1, .tools = 2, .left_out = 0 }, .listen = state };
     var buffer: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     try renderToolsStatus(.{ .writer = &writer }, instance, &rows);
