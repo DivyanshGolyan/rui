@@ -1662,6 +1662,46 @@ test "content_link_render delimiter ownership keeps markers in targets" {
     try expectRendered("*[x](https://x.y/a*b)*", "\x1b[3m" ++ TerminalText.link_open ++ "https://x.y/a*b" ++ TerminalText.link_end ++ "\x1b[0m\x1b[3m\x1b[4mx\x1b[0m\x1b[3m" ++ TerminalText.link_close ++ "\x1b[0m");
 }
 
+test "content_link_render both destination forms own internal emphasis markers" {
+    const reset = "\x1b[0m";
+    inline for (.{ "*", "**", "***", "_", "__", "___" }) |marker| {
+        const style = switch (marker.len) {
+            1 => "\x1b[3m",
+            2 => "\x1b[1m",
+            else => "\x1b[1m\x1b[3m",
+        };
+        const url = "https://x.y/a" ++ marker ++ "b";
+        const start = style ++ TerminalText.link_open ++ url ++ TerminalText.link_end ++ reset ++ style ++ "\x1b[4m";
+        const end = reset ++ style ++ TerminalText.link_close ++ reset;
+        try expectRendered(marker ++ "<" ++ url ++ ">" ++ marker, start ++ url ++ end);
+        try expectRendered(marker ++ "[x](" ++ url ++ ")" ++ marker, start ++ "x" ++ end);
+        inline for (.{ "<https://x.y/a", "[x](https://x.y/a" }) |prefix| {
+            const tail = if (prefix[0] == '<') ">" else ")";
+            try expectRendered(marker ++ "\\" ++ prefix ++ marker ++ tail, style ++ "\\" ++ prefix ++ reset ++ tail);
+            try expectRendered(marker ++ "`" ++ prefix ++ "`" ++ marker ++ tail, style ++ reset ++ style ++ "\x1b[94m" ++ prefix ++ reset ++ style ++ reset ++ tail);
+        }
+    }
+}
+
+test "content_link_render rejected destinations release emphasis before following spans" {
+    const reset = "\x1b[0m";
+    inline for (.{ "*", "**", "***", "_", "__", "___" }) |marker| {
+        const style = switch (marker.len) {
+            1 => "\x1b[3m",
+            2 => "\x1b[1m",
+            else => "\x1b[1m\x1b[3m",
+        };
+        inline for (.{ "[x](bad", "<https://x.y/bad" }) |prefix| {
+            const input = prefix ++ marker ++ " after " ++ marker ++ "next" ++ marker;
+            const expected = prefix ++ reset ++ " after " ++ style ++ "next" ++ reset;
+            try expectRendered(marker ++ input, style ++ expected);
+            const target = "https://x.y/a" ++ marker ++ "b";
+            const linked_prefix = style ++ TerminalText.link_open ++ target ++ TerminalText.link_end ++ reset ++ style ++ "\x1b[4mok" ++ reset ++ style ++ TerminalText.link_close;
+            try expectRendered(marker ++ "[ok](" ++ target ++ ") " ++ input, linked_prefix ++ " " ++ expected);
+        }
+    }
+}
+
 test "content_link_render delimiter ownership for bare paths and URLs" {
     try expectRendered("{\\[x](/a)}", "{\\[x](" ++ comptime linked("file:///a", "/a") ++ ")}");
     try expectRendered("/a{b}", comptime linked("file:///a%7Bb%7D", "/a{b}"));
