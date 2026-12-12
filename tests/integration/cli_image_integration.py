@@ -242,7 +242,7 @@ def unsupported_model(root):
         processes.append(fixture.start_host(store, url))
         result = fixture.command("session", "start", "--store", store,
             "--record", state / "message.json", "--key", "message", "--workspace", state,
-            "--connection", "codex", "--model", "gpt-3.5-turbo", "--tools", "none",
+            "--connection", "codex", "--model", "gpt-3.5-turbo-0125", "--tools", "none",
             "--text", "image", "--image", image)
         assert result["answer"]["status"] == "accepted", result
         observed, _ = wait_message(store, "message")

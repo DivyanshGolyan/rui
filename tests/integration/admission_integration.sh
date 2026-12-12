@@ -487,7 +487,7 @@ import sys
 from product_defaults import compaction_trigger
 
 binary, store, records, workspace = sys.argv[1:]
-model = "gpt-6.2-astra"
+model = "claude-opus-5-5"
 old = str(compaction_trigger("codex", model))
 new = str(compaction_trigger("openai", model))
 assert old != new

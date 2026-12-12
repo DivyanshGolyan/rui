@@ -2507,7 +2507,7 @@ fn sh2_store_mysql_live_a_connection_lost_around() !void {
                 try got.result;
                 try std.testing.expectEqual(@as(u64, 1), rows_saved);
             },
-            .none, .next_pass => unreachable,
+            .none, .next_pass, .after_commit_answer => unreachable,
         }
         try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
         try std.testing.expect(state.connection_id != old_connection);
@@ -2611,9 +2611,10 @@ fn sh2_store_mysql_live_a_connection_lost_after() !void {
     try mysql.startPass();
     try std.testing.expectEqual(seq + 1, state.commit_seq);
     state.connection.disconnect();
-    try std.testing.expectError(error.StoreConnectionLost, mt.countAfterCommit(&storage));
+    try std.testing.expectError(error.FailedAfterCommit, mt.countAfterCommit(&storage));
     try std.testing.expect(!mysql.defersFence());
     try std.testing.expect(!mysql.recover());
+    try std.testing.expect(!mysql.rewinds());
     try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000410)}));
     try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
 }
@@ -2658,7 +2659,7 @@ fn sh2_store_mysql_live_a_commit_lost_with() !void {
                 try std.testing.expect(!mysql.defersFence());
                 try std.testing.expect(!mysql.recover());
             },
-            .none, .next_pass => unreachable,
+            .none, .next_pass, .after_commit_answer => unreachable,
         }
         try std.testing.expectEqual(seq + 1, state.commit_seq);
         try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
@@ -2742,6 +2743,35 @@ fn sh2_store_mysql_live_a_write_that_loses() !void {
     try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
     try storage.queue().write(mt.insertHeld, .{ &storage, 9000200 });
     try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
+}
+
+fn sh2_store_mysql_live_a_survey_lost_after() !void {
+    for ([_]bool{ false, true }, 0..) |grouped, index| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: mt.Store = undefined;
+        try mt.openLive(&storage, &tmp);
+        defer storage.close() catch {};
+        const state = storage.engine.mysql.state;
+        const id: u64 = 9000700 + index;
+        _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+        if (grouped) {
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            try storage.queue().write(mt.insertHeld, .{ &storage, id });
+            try std.testing.expect(storage.engine.mysql.inTransaction());
+            state.testing_drop = .after_commit_answer;
+            try std.testing.expectError(error.StoreFenced, storage.closePass());
+        } else {
+            state.testing_drop = .after_commit_answer;
+            if (storage.queue().write(mt.insertHeld, .{ &storage, id })) |_| return error.TestUnexpectedResult else |_| {}
+        }
+        try std.testing.expect(storage.isFenced());
+        try std.testing.expect(!storage.redoPending());
+        try std.testing.expectEqual(@as(?anyerror, error.FailedAfterCommit), state.failure);
+        try std.testing.expectEqual(@as(u64, 0), state.testing_shape.reconnects);
+        try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
+    }
 }
 
 fn sh27_store_mysql_live_get_lock_excludes_a() !void {
@@ -3254,6 +3284,7 @@ test "SH-2 a COMMIT whose answer was lost is saved once or not at all, and the c
             if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_write_whose_connection();
             if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_batch_that_loses();
             if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_write_that_loses();
+            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_survey_lost_after();
         }
     }.run);
 }
