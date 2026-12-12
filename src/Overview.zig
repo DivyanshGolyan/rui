@@ -305,7 +305,6 @@ const background_wait_ms = 200;
 const Line = @import("first_line_answer.zig");
 
 const Confirmation = struct {
-    const Result = struct { outcome: anyerror!void, origin: client.FailureOrigin };
     const Input = struct {
         init: std.process.Init,
         store: []const u8,
@@ -327,10 +326,10 @@ const Confirmation = struct {
         try self.task.start(init.io, &self.input, Input.run);
     }
 
-    fn join(self: *Confirmation) Result {
+    fn join(self: *Confirmation) view.Opening.Result {
         const joined = self.task.joinRead();
         self.input.init.gpa.free(self.input.store);
-        return .{ .outcome = joined.outcome, .origin = self.task.result.failure_origin };
+        return .from(joined.outcome, self.task.result.failure_origin == .host_transport);
     }
 };
 
@@ -469,16 +468,11 @@ fn reportSettled(raw: *anyopaque, fence: u16) !void {
 
 fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const current = self.app_session;
     if (self.confirmation.task.thread != null and self.confirmation.task.completed()) {
-        const result = self.confirmation.join();
-        switch (self.state.opening.take()) {
-            .idle => {},
-            .queued => |destination| return self.beginOpen(ctx, destination),
-            .checking => |destination| return self.finishOpen(ctx, destination, result),
-        }
+        try self.applyOpen(ctx, .{ .completed = self.confirmation.join() });
     }
-    const current = self.app_session orelse return;
-    const frontend = current.frontend orelse return;
+    const frontend = (current orelse return).frontend orelse return;
     const first_command = ctx.cmds.items.len;
     try frontend.readerWake(ctx);
     self.root.keepBackgroundFocus(ctx, first_command);
@@ -539,7 +533,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.options.open) |reference| {
                 const initial = (try self.event(.{ .open = reference })).?.open;
                 try self.root.showMain(ctx);
-                try self.finishOpen(ctx, initial, self.confirmInitial(initial.reference));
+                try self.applyOpen(ctx, .{ .initial = initial.reference });
             }
         },
         .focus_in => try ctx.requestFocus(self.widget()),
@@ -753,9 +747,9 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
                 return self.landSearch(ctx, frontend, target);
             }
         };
-        _ = self.search.step(.{ .landing = target });
-        try self.appNext(ctx, try self.event(.{ .open = target.chat() }));
-        if (self.app_session != null and self.follow.pending == null) _ = self.search.step(.abandon_landing);
+        var next = (try self.event(.{ .open = target.chat() })).?;
+        next.open.landing = target;
+        try self.appNext(ctx, next);
     }
 }
 
@@ -893,7 +887,7 @@ fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void
 
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     const destination = next orelse return;
-    self.cancelOpen();
+    if (destination != .open) self.cancelOpen();
     switch (destination) {
         .leave => {
             self.root.closePresentations();
@@ -926,13 +920,8 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
         },
 
         .open => |opening| {
-            const reference = opening.reference;
             try self.root.showMain(ctx);
-            if (self.root.session != null) {
-                try self.app_session.?.frontend.?.openPeer(ctx, &reference);
-            } else {
-                self.beginOpen(ctx, opening);
-            }
+            try self.applyOpen(ctx, .{ .request = opening });
         },
     }
 }
@@ -948,49 +937,67 @@ fn appListEntered(raw: *anyopaque) !void {
     std.debug.assert(next == null);
 }
 
-fn confirmInitial(self: *Self, reference: view.Reference) Confirmation.Result {
+fn confirmInitial(self: *Self, reference: view.Reference) view.Opening.Result {
     var origin: client.FailureOrigin = .local;
     var failure: ?protocol_reply.ReadFailure = null;
     const read: client.ReadContext = .{ .io = self.init.io, .origin = &origin, .cancellation = self.interrupted, .read_failure = &failure };
     const outcome = self.hooks.confirm(self.init, read, self.options.store, &reference);
-    return .{ .outcome = outcome, .origin = origin };
+    return .from(outcome, origin == .host_transport);
+}
+
+fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Operation {
+    const decision = self.state.opening.step(change, .{ .attached = self.root.session != null, .follow = self.follow });
+    if (decision.cancel) self.confirmation.task.cancel();
+    if (decision.clear_return) self.follow.return_to = null;
+    switch (decision.search) {
+        .keep => {},
+        .abandon => _ = self.search.step(.abandon_landing),
+        .land => |target| _ = self.search.step(.{ .landing = target }),
+    }
+    return decision.action;
 }
 
 fn cancelOpen(self: *Self) void {
-    if (self.state.opening.take() == .idle) return;
-    self.confirmation.task.cancel();
-    self.follow.return_to = null;
-    _ = self.search.step(.abandon_landing);
+    const action = self.stepOpen(.cancel);
+    std.debug.assert(action == .none);
 }
 
-fn beginOpen(self: *Self, ctx: *vxfw.EventContext, destination: view.Opening.Destination) void {
-    if (self.confirmation.task.thread != null) {
-        self.state.opening = .{ .queued = destination };
-        return;
+fn applyOpen(self: *Self, ctx: *vxfw.EventContext, first: view.Opening.Change) !void {
+    var change = first;
+    while (true) {
+        const action = self.stepOpen(change);
+        switch (action) {
+            .none => return,
+            .open_peer => |reference| {
+                try self.app_session.?.frontend.?.openPeer(ctx, &reference);
+                change = .peer_returned;
+            },
+            .confirm_initial => |reference| change = .{ .completed = self.confirmInitial(reference) },
+            .start, .recover => |reference| {
+                if (action == .recover) try self.dropFailedOpen(ctx);
+                self.confirmation.start(self.init, self.options.store, self.hooks.confirm, reference) catch |err| {
+                    change = .{ .completed = .{ .failed = err } };
+                    continue;
+                };
+                return;
+            },
+            .attach => |check| {
+                self.opened = check.reference;
+                self.opening_notice = check.notice;
+                defer self.opening_notice = null;
+                self.ops.open(self, ctx) catch |err| {
+                    change = .{ .failed = .{ .reference = check.reference, .err = err } };
+                    continue;
+                };
+                return;
+            },
+            .diagnose_transport => |failure| change = .{ .failed = .{
+                .reference = failure.reference,
+                .err = self.hooks.transport_failure(self.init.io, self.options.store, failure.err),
+            } },
+            .fail => |failure| return self.endFailedOpen(ctx, failure.reference, failure.err),
+        }
     }
-    self.confirmation.start(self.init, self.options.store, self.hooks.confirm, destination.reference) catch |err| return self.endFailedOpen(ctx, destination.reference, err);
-    self.state.opening = .{ .checking = destination };
-}
-
-fn finishOpen(self: *Self, ctx: *vxfw.EventContext, destination: view.Opening.Destination, result: Confirmation.Result) !void {
-    const reference = destination.reference;
-    const opened: anyerror!void = if (result.outcome) |_| attach: {
-        self.opened = reference;
-        if (destination.recovering) self.opening_notice = .quiet("That Session no longer exists.");
-        defer self.opening_notice = null;
-        break :attach self.ops.open(self, ctx);
-    } else |err| switch (err) {
-        error.SessionNotConfigured => error.SessionNotFound,
-        else => if (result.origin == .host_transport) self.hooks.transport_failure(self.init.io, self.options.store, err) else err,
-    };
-    opened catch |err| {
-        const back = self.follow.return_to orelse return self.endFailedOpen(ctx, reference, err);
-        if (err != error.SessionNotFound) return self.endFailedOpen(ctx, reference, err);
-        self.follow.return_to = null;
-        _ = self.search.step(.abandon_landing);
-        try self.dropFailedOpen(ctx);
-        self.beginOpen(ctx, .{ .reference = back, .recovering = true });
-    };
 }
 
 fn endFailedOpen(self: *Self, ctx: *vxfw.EventContext, reference: view.Reference, err: anyerror) void {
@@ -1177,7 +1184,8 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });
     try self.root.openSession(ctx, child, frontend.keyOwner());
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
-        self.follow.return_to = null;
+        const action = self.stepOpen(.search_landed);
+        std.debug.assert(action == .none);
         return self.landSearch(ctx, frontend, target);
     };
     if (self.search.presentation() != null and app_input.sideBySide(self.root.size.width)) try self.root.focusSearch(ctx);
@@ -1906,7 +1914,10 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 
 fn destroy(self: *Self) void {
     self.cancelOpen();
-    if (self.confirmation.task.thread != null) _ = self.confirmation.join();
+    if (self.confirmation.task.thread != null) {
+        const action = self.stepOpen(.{ .completed = self.confirmation.join() });
+        std.debug.assert(action == .none);
+    }
     if (self.search_worker) |*search_worker| search_worker.deinit();
     self.root.closeSettingsReference();
     self.connection_failures.deinit(self.init.gpa);
@@ -5652,10 +5663,12 @@ test "Session confirmation keeps a stop off the highlighted row until the user r
     defer frame.deinit();
     try std.testing.expect(std.mem.indexOf(u8, try frame.text(), @import("session_notice.zig").opening_not_ready.words) != null);
     try app_events.send(&ctx, "\x1b", overview.root.widget(), overview.widget());
+    try std.testing.expect(view.footerNotice(&overview.state) == null);
+    try app_events.send(&ctx, "\x18", overview.root.widget(), overview.widget());
+    try std.testing.expectEqual(@as(usize, 1), overview.state.request_count);
     Gate.release.store(true, .release);
     try rig.finishOpen(&ctx);
     try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
-    try std.testing.expect(try rig.press("\x18") == null);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.stops);
     try std.testing.expectEqualStrings(&highlighted, &Seen.now.stopped);
@@ -5705,6 +5718,33 @@ test "Session confirmation redraws the overview while the roster waits and only 
         try std.testing.expect(overview.root.session.?.eql(frontend.widget()));
         try std.testing.expect(overview.follow.return_to == null);
     }
+}
+
+test "Session confirmation lands the latest search match when it replaces a pending link" {
+    const Gate = HeldConfirmation;
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    overview.ops.open = openSession;
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    defer Gate.release.store(true, .release);
+    overview.openSearch();
+    _ = overview.search.step(.{ .typed = .{ .text = "needle", .cursor = 6 } });
+    const target: overview_search.Target = .{ .session = "a1b2c3".*, .position = 17, .ordinal = 2 };
+    const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+    try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{row}, .next = null, .catching_up = false }));
+    try Gate.begin(rig, &ctx, error.SessionNotConfigured);
+    _ = overview.search.step(.{ .key = .enter });
+    try overview.pumpSearch(&ctx);
+    Gate.release.store(true, .release);
+    try rig.finishOpen(&ctx);
+    try std.testing.expect(Gate.observed_cancel and !Gate.reported and !ctx.quit);
+    try std.testing.expectEqualSlices(view.Reference, &.{ "b4n8wd".*, target.session }, Gate.calls[0..Gate.count]);
+    const frontend = overview.app_session.?.frontend.?;
+    try std.testing.expectEqualStrings(&target.session, frontend.session);
+    try std.testing.expectEqualDeep(@as(?feed_window.Key, .{ .position = target.position, .ordinal = target.ordinal }), frontend.asks.reveal.queued);
+    try std.testing.expect(overview.follow.return_to == null);
 }
 
 test "Session confirmation discards late failures on departure and navigation and reports a current failure on wake" {
@@ -5783,7 +5823,7 @@ test "a Session link that no longer opens returns to the Session it left with a 
     const reopened = overview.app_session.?;
     try std.testing.expectEqualStrings("k7m2qx", &reopened.session);
     const now_ms: u64 = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0));
-    try say_text.expect("That Session no longer exists.", reopened.frontend.?.notice.current(now_ms).?);
+    try say_text.expect(view.Opening.missing_notice.words, reopened.frontend.?.notice.current(now_ms).?);
     try std.testing.expectEqual(@as(?view.Reference, null), overview.follow.return_to);
     try std.testing.expectEqual(@as(?view.Reference, null), overview.follow.pending);
 }
