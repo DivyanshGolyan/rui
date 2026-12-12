@@ -168,9 +168,19 @@ test "skills catalog provenance fences readSkills and reload, answers SessionDam
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             switch (corruption) {
-                .detached => if (consumer == .skills) {
-                    try std.testing.expectEqual(@as(usize, 0), (try storage.readSkills(arena.allocator(), session.slice())).catalog.entries.len);
-                    try std.testing.expect(!storage.isFenced());
+                .detached => switch (consumer) {
+                    .skills => {
+                        try std.testing.expectEqual(@as(usize, 0), (try storage.readSkills(arena.allocator(), session.slice())).catalog.entries.len);
+                        try std.testing.expect(!storage.isFenced());
+                    },
+                    .history => {
+                        var after: [1024]u8 = undefined;
+                        const rendered = try shared_fixtures.renderTestingRequest(&storage, binding, &after);
+                        try std.testing.expect(std.mem.indexOf(u8, before, skills_fixture_initial.ready.instruction.?) != null);
+                        try std.testing.expect(std.mem.indexOf(u8, rendered, skills_fixture_initial.ready.instruction.?) == null);
+                        try std.testing.expect(!storage.isFenced());
+                    },
+                    .full_report, .reload => {},
                 },
                 .private_metadata, .private_instruction => {
                     switch (consumer) {
