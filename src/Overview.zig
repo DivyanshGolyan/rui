@@ -946,7 +946,7 @@ fn confirmInitial(self: *Self, reference: view.Reference) view.Opening.Result {
 }
 
 fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Operation {
-    const decision = self.state.opening.step(change, .{
+    const decision = self.state.stepOpening(change, .{
         .attached = self.root.session != null,
         .peer_pending = self.follow.pending != null,
         .return_to = self.follow.return_to,
@@ -995,6 +995,7 @@ fn applyOpen(self: *Self, ctx: *vxfw.EventContext, first: view.Opening.Change) !
                 };
                 return;
             },
+            .store_failure => return error.CanonicalStoreFailure,
             .diagnose_transport => |failure| change = .{ .failed = .{
                 .reference = failure.reference,
                 .err = self.hooks.transport_failure(self.init.io, self.options.store, failure.err),
@@ -1303,6 +1304,16 @@ fn disposeSession(self: *Self, left: Left) void {
     }
 }
 
+fn settleReads(self: *Self) error{CanonicalStoreFailure}!void {
+    self.cancelOpen();
+    const action = if (self.confirmation.task.thread != null) self.stepOpen(.{ .completed = self.confirmation.join() }) else .none;
+    if (self.search_worker) |*worker| {
+        if (worker.task.thread != null) _ = try worker.join().answer();
+    }
+    if (action == .store_failure) return error.CanonicalStoreFailure;
+    std.debug.assert(action == .none);
+}
+
 fn finishApp(self: *Self, ended: anyerror!void) !?Relaunch {
     const sign_in_ended = self.sign_in.stop();
     defer {
@@ -1315,16 +1326,7 @@ fn finishApp(self: *Self, ended: anyerror!void) !?Relaunch {
     const kept = self.keepUpgrade();
     self.worker.cancel();
     const completed: anyerror!?Next = if (self.event(.leave)) |_| self.complete() else |err| err;
-    const search_ended: anyerror!void = if (self.search_worker) |*worker| result: {
-        if (worker.task.thread == null) break :result {};
-        const result = worker.join();
-        _ = result.outcome catch |err| {
-            if (err == error.CanonicalStoreFailure) break :result err;
-            break :result {};
-        };
-        break :result {};
-    } else {};
-    const answered: anyerror!?Next = if (search_ended) |_| completed else |err| err;
+    const answered: anyerror!?Next = if (self.settleReads()) |_| completed else |err| err;
     const saved = self.flushSaves();
     var left = self.app_session;
     self.app_session = null;
@@ -1920,11 +1922,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 }
 
 fn destroy(self: *Self) void {
-    self.cancelOpen();
-    if (self.confirmation.task.thread != null) {
-        const action = self.stepOpen(.{ .completed = self.confirmation.join() });
-        std.debug.assert(action == .none);
-    }
+    std.debug.assert(self.confirmation.task.thread == null);
     if (self.search_worker) |*search_worker| search_worker.deinit();
     self.root.closeSettingsReference();
     self.connection_failures.deinit(self.init.gpa);
@@ -3093,6 +3091,8 @@ const Rig = struct {
     }
 
     fn close(rig: *Rig) void {
+        rig.overview.cancelOpen();
+        if (rig.overview.confirmation.task.thread != null) _ = rig.overview.confirmation.join();
         rig.overview.worker.cancel();
         if (rig.overview.worker.thread != null) rig.overview.worker.join() catch {};
         if (rig.overview.hooks.scratch == scratch) {
@@ -5752,6 +5752,35 @@ test "Session confirmation lands the latest search match when it replaces a pend
     try std.testing.expectEqualStrings(&target.session, frontend.session);
     try std.testing.expectEqualDeep(@as(?feed_window.Key, .{ .position = target.position, .ordinal = target.ordinal }), frontend.asks.reveal.queued);
     try std.testing.expect(overview.follow.return_to == null);
+}
+
+test "Session confirmation propagates a fatal Store failure on wake and during departure" {
+    const Gate = HeldConfirmation;
+    const Action = enum { current, escape, replace, leave, departure };
+    for (std.enums.values(Action)) |action| {
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        defer Gate.release.store(true, .release);
+        try Gate.begin(rig, &ctx, error.CanonicalStoreFailure);
+        switch (action) {
+            .current => {},
+            .escape => try app_events.send(&ctx, "\x1b", overview.root.widget(), overview.widget()),
+            .replace => try overview.appNext(&ctx, .{ .open = .{ .reference = "k7m2qx".* } }),
+            .leave => _ = try overview.event(.leave),
+            .departure => overview.stopApp(),
+        }
+        Gate.release.store(true, .release);
+        if (action == .departure) {
+            var buffer: [4096]u8 = undefined;
+            _ = try finishedWith(rig, {}, error.CanonicalStoreFailure, &buffer);
+        } else try std.testing.expectError(error.CanonicalStoreFailure, rig.finishOpen(&ctx));
+        try std.testing.expectEqual(@as(usize, 1), Gate.count);
+        try std.testing.expect(!Gate.reported);
+        try std.testing.expectEqual(action != .current, Gate.observed_cancel);
+    }
 }
 
 test "Session confirmation discards late failures on departure and navigation and reports a current failure on wake" {

@@ -1553,6 +1553,7 @@ pub const Opening = union(enum) {
         confirm_initial: Reference,
         attach: Check,
         recover: Reference,
+        store_failure,
         diagnose_transport: Failure,
         fail: Failure,
     };
@@ -1598,27 +1599,36 @@ pub const Opening = union(enum) {
                 } else self.* = .{ .queued = destination.reference };
                 return decision;
             },
-            .completed => |result| switch (self.*) {
-                .idle, .draining => {
-                    self.* = .idle;
-                    return .{};
-                },
-                .queued => |reference| {
-                    self.* = .{ .checking = .{ .reference = reference } };
-                    return .{ .action = .{ .start = reference } };
-                },
-                .checking => |check| {
-                    self.* = .idle;
-                    switch (result) {
-                        .confirmed => return .{ .action = .{ .attach = check } },
-                        .failed, .transport => |err| {
-                            if (err == error.SessionNotConfigured) return self.failure(.{ .reference = check.reference, .err = error.SessionNotFound }, facts.return_to);
-                            const failed: Failure = .{ .reference = check.reference, .err = err };
-                            if (result == .transport) return .{ .action = .{ .diagnose_transport = failed } };
-                            return self.failure(failed, facts.return_to);
-                        },
-                    }
-                },
+            .completed => |result| {
+                switch (result) {
+                    .confirmed => {},
+                    .failed, .transport => |err| if (err == error.CanonicalStoreFailure) {
+                        self.* = .idle;
+                        return .{ .clear_return = true, .search = .abandon, .action = .store_failure };
+                    },
+                }
+                switch (self.*) {
+                    .idle, .draining => {
+                        self.* = .idle;
+                        return .{};
+                    },
+                    .queued => |reference| {
+                        self.* = .{ .checking = .{ .reference = reference } };
+                        return .{ .action = .{ .start = reference } };
+                    },
+                    .checking => |check| {
+                        self.* = .idle;
+                        switch (result) {
+                            .confirmed => return .{ .action = .{ .attach = check } },
+                            .failed, .transport => |err| {
+                                if (err == error.SessionNotConfigured) return self.failure(.{ .reference = check.reference, .err = error.SessionNotFound }, facts.return_to);
+                                const failed: Failure = .{ .reference = check.reference, .err = err };
+                                if (result == .transport) return .{ .action = .{ .diagnose_transport = failed } };
+                                return self.failure(failed, facts.return_to);
+                            },
+                        }
+                    },
+                }
             },
             .failed => |failed| return self.failure(failed, facts.return_to),
         }
@@ -1726,6 +1736,10 @@ pub const State = struct {
         login_at: ?u64 = null,
         default: ?Default = null,
     };
+
+    pub fn stepOpening(self: *State, change: Opening.Change, facts: Opening.Facts) Opening.Decision {
+        return self.opening.step(change, facts);
+    }
 
     pub fn modelRefreshOpportunity(self: *State, now: i128, ordinary_queued: bool) ?Refresh.Work {
         return switch (self.models.refresh.opportunity(now, ordinary_queued)) {
@@ -5734,6 +5748,18 @@ const stale_confirmations = [_]Opening.Result{
     .{ .failed = error.Cancelled },
 };
 
+test "Session confirmation preserves fatal Store failures before discarding or replacing a read" {
+    for ([_]Opening{ .idle, .{ .checking = .{ .reference = "aaaaaa".* } }, .{ .queued = "bbbbbb".* }, .draining }) |initial| {
+        for ([_]bool{ false, true }) |transport| {
+            var opening = initial;
+            const result = Opening.Result.from(error.CanonicalStoreFailure, transport);
+            const decision = opening.step(.{ .completed = result }, .{ .return_to = "cccccc".* });
+            try std.testing.expectEqualDeep(Opening.Decision{ .clear_return = true, .search = .abandon, .action = .store_failure }, decision);
+            try std.testing.expect(opening == .idle);
+        }
+    }
+}
+
 test "Session confirmation cancellation discards checking and queued choices until the single worker drains" {
     const first: Opening.Change = .{ .request = .{ .reference = "aaaaaa".* } };
     const next: Opening.Change = .{ .request = .{ .reference = "bbbbbb".* } };
@@ -5831,11 +5857,11 @@ test "Session confirmation shows a notice and withholds stop only for a visible 
     var state = try opened(&.{listed});
     defer testRelease(&state);
     for ([_]Reference{ "aaaaaa".*, "bbbbbb".* }) |reference| {
-        _ = state.opening.step(.{ .request = .{ .reference = reference } }, .{});
+        _ = state.stepOpening(.{ .request = .{ .reference = reference } }, .{});
         try std.testing.expectEqualStrings(@import("session_notice.zig").opening_not_ready.words, footerNotice(&state).?.words);
         try expectEffects(&.{}, try press(&state, .stop));
     }
-    _ = state.opening.step(.cancel, .{});
+    _ = state.stepOpening(.cancel, .{});
     try std.testing.expect(footerNotice(&state) == null);
     try expectEffects(&.{.{ .stop = listed.reference }}, try press(&state, .stop));
 }
