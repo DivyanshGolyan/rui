@@ -10,7 +10,6 @@ const stderr = @import("../stderr.zig");
 
 const Listing = @This();
 
-pub const max_pages = 16;
 pub const max_name_bytes = 64;
 
 pub const Entry = struct {
@@ -28,7 +27,7 @@ pub const Storage = struct {
 };
 
 pub const Error = Request.Error || post.Error || error{
-    TooMany,
+    RepeatedCursor,
     NoRoom,
     BadSchema,
 };
@@ -50,11 +49,9 @@ current: union(enum) {
 },
 page_open: bool,
 auth_refusal: ?enum { unauthorized, insufficient_scope } = null,
-pages: usize,
-cursor_len: ?usize,
-cursor_bytes: [256]u8,
+cursors: std.StringHashMapUnmanaged(void) = .empty,
 count: usize,
-arena_used: usize,
+arena: std.heap.FixedBufferAllocator,
 left_out: usize,
 ttl_ms: ?u64,
 
@@ -76,15 +73,12 @@ pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Clie
         .storage = storage,
         .current = current,
         .page_open = false,
-        .pages = 0,
-        .cursor_len = null,
-        .cursor_bytes = undefined,
         .count = 0,
-        .arena_used = 0,
+        .arena = .init(storage.arena),
         .left_out = 0,
         .ttl_ms = null,
     };
-    try self.openPage();
+    try self.openPage(null);
 }
 
 pub fn deinit(self: *Listing, now_ms: u64) void {
@@ -112,18 +106,35 @@ pub fn ttlMs(self: *const Listing) ?u64 {
     return self.ttl_ms;
 }
 
-fn openPage(self: *Listing) !void {
-    if (self.pages == max_pages) return error.TooMany;
-    self.pages += 1;
-    const cursor: ?[]const u8 = if (self.cursor_len) |length| self.cursor_bytes[0..length] else null;
+pub const Progress = struct { pages: usize, received: usize };
+
+pub fn progress(self: *const Listing) Progress {
+    return .{
+        .pages = self.cursors.count(),
+        .received = switch (self.current) {
+            .http => |*http| http.request.received,
+            .stdio => 0,
+        },
+    };
+}
+
+pub fn partialReply(self: *const Listing) ?Connection.Activity {
+    return switch (self.current) {
+        .http => null,
+        .stdio => |stdio| stdio.connection.partialReply(stdio.ticket),
+    };
+}
+
+fn openPage(self: *Listing, cursor: ?[]const u8) !void {
+    const id = self.cursors.count() + 1;
     switch (self.current) {
         .http => |*http| {
             var writer: std.Io.Writer = .fixed(self.storage.request);
-            const request = post.writeList(&writer, http.server.bearer_token, self.client, self.pages, cursor) catch |err| switch (err) {
+            const request = post.writeList(&writer, http.server.bearer_token, self.client, id, cursor) catch |err| switch (err) {
                 error.WriteFailed => return error.NoRoom,
                 else => |other| return other,
             };
-            try http.request.init(http.server, request, self.pages, self.storage.answer);
+            try http.request.init(http.server, request, id, self.storage.answer);
         },
         .stdio => |*stdio| stdio.ticket = try stdio.connection.queue(.{ .list = cursor }),
     }
@@ -159,13 +170,13 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
                 }
             },
         } orelse return .unavailable;
-        if (!try self.take(result)) return .listed;
+        const cursor = try self.take(result) orelse return .listed;
         self.deinit(now_ms);
-        try self.openPage();
+        try self.openPage(cursor);
     }
 }
 
-fn take(self: *Listing, result: []const u8) Error!bool {
+fn take(self: *Listing, result: []const u8) Error!?[]const u8 {
     const list = reply.readList(result) catch return error.BadSchema;
     self.ttl_ms = list.shortestTtl(self.ttl_ms);
     var tools = reply.Tools.init(list);
@@ -173,11 +184,11 @@ fn take(self: *Listing, result: []const u8) Error!bool {
         .left_out => |left| self.leave(left.name, "bad definition"),
         .tool => |tool| try self.add(tool),
     };
-    const cursor = list.next_cursor orelse return false;
-    if (cursor.len > self.cursor_bytes.len) return error.NoRoom;
-    @memcpy(self.cursor_bytes[0..cursor.len], cursor);
-    self.cursor_len = cursor.len;
-    return true;
+    const cursor = list.next_cursor orelse return null;
+    if (self.cursors.contains(cursor)) return error.RepeatedCursor;
+    const kept = try self.copy(cursor);
+    self.cursors.putNoClobber(self.arena.allocator(), kept, {}) catch return error.NoRoom;
+    return kept;
 }
 
 fn leave(self: *Listing, name: ?[]const u8, reason: []const u8) void {
@@ -195,31 +206,27 @@ fn add(self: *Listing, tool: reply.Tool) Error!void {
         self.leave(tool.name, "bad definition");
         return;
     }
-    const mark = self.arena_used;
+    const mark = self.arena.end_index;
     const name = try self.copy(tool.name);
     const description: ?[]const u8 = if (tool.description) |text| try self.copy(text) else null;
-    const room = self.storage.arena[self.arena_used..];
+    const room = self.storage.arena[self.arena.end_index..];
     var writer: std.Io.Writer = .fixed(room);
     shape.writeSchema(&writer, tool.input_schema) catch |err| switch (err) {
         error.WriteFailed => return error.NoRoom,
         error.NameTaken, error.Malformed => {
-            self.arena_used = mark;
+            self.arena.end_index = mark;
             self.leave(tool.name, "bad definition");
             return;
         },
     };
     const schema = writer.buffered();
-    self.arena_used += schema.len;
+    self.arena.end_index += schema.len;
     self.storage.entries[self.count] = .{ .name = name, .description = description, .input_schema = schema };
     self.count += 1;
 }
 
 fn copy(self: *Listing, bytes: []const u8) Error![]const u8 {
-    const room = self.storage.arena[self.arena_used..];
-    if (bytes.len > room.len) return error.NoRoom;
-    @memcpy(room[0..bytes.len], bytes);
-    self.arena_used += bytes.len;
-    return room[0..bytes.len];
+    return self.arena.allocator().dupe(u8, bytes) catch error.NoRoom;
 }
 
 fn functionName(name: []const u8) bool {
@@ -259,19 +266,41 @@ const TestRoom = struct {
 };
 
 fn pageOf(comptime tools: []const u8, comptime cursor: ?[]const u8) []const u8 {
-    const next = if (cursor) |c| ",\"nextCursor\":\"" ++ c ++ "\"" else "";
-    return Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[" ++ tools ++ "]" ++ next ++ "}}");
+    return numberedPage(1, tools, cursor);
 }
 
-fn pageId(comptime id: u8, comptime tools: []const u8) []const u8 {
-    return Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":" ++ &[_]u8{'0' + id} ++ ",\"result\":{\"tools\":[" ++ tools ++ "]}}");
+fn numberedPage(comptime id: usize, comptime tools: []const u8, comptime cursor: ?[]const u8) []const u8 {
+    const next = if (cursor) |c| ",\"nextCursor\":\"" ++ c ++ "\"" else "";
+    return Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":" ++ std.fmt.comptimePrint("{d}", .{id}) ++ ",\"result\":{\"tools\":[" ++ tools ++ "]" ++ next ++ "}}");
 }
 
 const search = "{\"name\":\"search\",\"description\":\"Find things\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}},\"required\":[\"q\"]},\"annotations\":{\"readOnlyHint\":true}}";
 const write = "{\"name\":\"write\",\"inputSchema\":{\"type\":\"object\"}}";
 
+test "a listing follows distinct cursors through empty pages until the last tool" {
+    var more: [16][]const u8 = undefined;
+    inline for (0..15) |i| more[i] = numberedPage(i + 2, "", std.fmt.comptimePrint("p{d}", .{i + 3}));
+    more[15] = numberedPage(17, write, null);
+    var script: Script = .{ .reply = pageOf("", "p2"), .more = &more };
+    var room: TestRoom = .{};
+    var listing: Listing = undefined;
+    try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
+    try std.testing.expectEqualStrings("write", listing.entries()[0].name);
+}
+
+test "a listing rejects a cursor cycle and exhausts only the supplied arena" {
+    var cycle: Script = .{ .reply = pageOf("", "a"), .more = &.{ numberedPage(2, "", "b"), numberedPage(3, "", "a") } };
+    var room: TestRoom = .{};
+    var listing: Listing = undefined;
+    try std.testing.expectError(error.RepeatedCursor, run(&cycle, room.storage(), &listing));
+    var tiny = room.storage();
+    tiny.arena = tiny.arena[0..1];
+    var script: Script = .{ .reply = pageOf("", "a") };
+    try std.testing.expectError(error.NoRoom, run(&script, tiny, &listing));
+}
+
 test "a listing collects tools across pages and shapes their schemas" {
-    var script: Script = .{ .reply = pageOf(search, "p2"), .more = &.{pageId(2, write)} };
+    var script: Script = .{ .reply = pageOf(search, "p2"), .more = &.{numberedPage(2, write, null)} };
     var room: TestRoom = .{};
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
@@ -359,7 +388,7 @@ test "EXR-70 a listing keeps the smallest positive ttlMs over its pages" {
 }
 
 test "every page carries the token the listing started with, whatever its source holds later" {
-    var script: Script = .{ .reply = pageOf(search, "p2"), .more = &.{pageId(2, write)} };
+    var script: Script = .{ .reply = pageOf(search, "p2"), .more = &.{numberedPage(2, write, null)} };
     try script.start();
     defer script.stop();
     var transport: Transport = undefined;

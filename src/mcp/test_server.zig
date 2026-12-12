@@ -197,6 +197,11 @@ fn requestIn(self: *const Script) bool {
     return seen.len >= head_end + length;
 }
 
+pub fn sendGated(self: *Script, bytes: []const u8) bool {
+    const socket = self.gated_fd.load(.acquire);
+    return socket >= 0 and sendAll(socket, bytes);
+}
+
 pub fn releaseGated(self: *Script, reply: []const u8) bool {
     const socket = self.gated_fd.swap(-1, .acq_rel);
     if (socket < 0) return false;
