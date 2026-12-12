@@ -1127,7 +1127,7 @@ const selected_base_sql = "CASE WHEN s_state.context_base_position=0 THEN NULL "
 
 const anchor_sql = "(SELECT CASE WHEN count(*)=1 AND count(bag.content_id)=1 THEN min(anchor.session_position) END " ++
     "FROM model_output_item anchor @index(model_output_compaction_anchor) " ++
-    "LEFT JOIN content bag ON bag.content_id=coalesce(anchor.extras_content_id,anchor.message_content_id) " ++
+    content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)") ++
     "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base") ++ ")";
 
 const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
