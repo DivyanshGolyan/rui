@@ -69,6 +69,9 @@ class PreviousTest(unittest.TestCase):
     def test_newest_earlier_recorded_run_of_this_pr(self):
         self.assertEqual(lookup([run(9), run(3), run(2), run(1)], {9, 2, 1}), ("u2", 2))
 
+    def test_never_a_later_run(self):
+        self.assertEqual(lookup([run(12), run(9)], {12}), (None, None))
+
     def test_never_a_fork(self):
         self.assertEqual(lookup([run(2, repo="fork/r")], {2}), (None, None))
 
