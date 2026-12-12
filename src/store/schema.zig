@@ -572,7 +572,7 @@ pub const mysql_recursive_limit: u64 = blk: {
     break :blk limit;
 };
 
-pub const mysql_group_concat_max_len: u64 = tool_name.max_offered_names_bytes;
+pub const mysql_group_concat_max_len: u64 = @max(tool_name.max_offered_names_bytes, @import("../tool_record.zig").max_set_detail_bytes);
 
 pub const mysql_sql_mode = "ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE," ++
     "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES";
