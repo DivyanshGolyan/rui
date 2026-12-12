@@ -54,6 +54,7 @@ const Action = union(enum) {
     server: usize,
     add,
     review,
+    advanced,
     edit,
     tools,
     run: Operation,
@@ -309,6 +310,12 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, at: usize) !void {
             if (draft.replacing) self.panel.place(1);
         },
         .review => self.review(),
+        .advanced => {
+            const draft = self.view.edit;
+            self.panel.place(draft.fields().len);
+            draft.advanced = true;
+            self.notice = null;
+        },
         .save => {
             const draft = self.view.edit;
             const bytes = draft.command(backend.allocator) catch |err| {
@@ -467,9 +474,19 @@ pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Er
                 self.fields[i].selectable = i != 0 or !draft.replacing;
                 self.fields[i].quiet = value.len == 0;
             }
-            if (draft.transport == null) self.button("Continue", .review) else self.button(if (draft.replacing) "Replace server" else "Save server", .save);
+            if (draft.transport == null) {
+                self.button("Review server", .review);
+                status = "Paste a server URL or startup command.";
+            } else if (draft.replacing) {
+                self.button("Replace server", .save);
+                status = "Replaces the full configuration. Blank credentials are removed.";
+            } else {
+                const local_process = draft.transport == .stdio;
+                self.button(if (local_process) "Save and run" else "Save and connect", .save);
+                if (!draft.advanced) self.button("Advanced", .advanced);
+                status = if (local_process) "The Host runs this command directly." else "You can sign in after saving.";
+            }
             self.button("Cancel", .cancel);
-            status = if (draft.transport == null) "Paste a server URL or startup command. Review it before saving." else if (draft.replacing) "Replaces the full configuration. Blank credentials are removed." else if (draft.transport != .http) "The Host runs this command directly. Use JSON for arguments and environment." else "Leave credentials blank to sign in later.";
         },
     }
     if (self.pending != null and self.pending != .get and self.pending != .list) status = glyphs.text(caps.unicode, "Waiting for the Host…");
@@ -605,9 +622,10 @@ test "MCP panel saves HTTP and stdio drafts and preserves fields after a refused
         try drive.expectText("URL or command");
         try drive.keys(if (transport == .stdio) "helper \"a b\"\r" else "https://x.test\r");
         try std.testing.expectEqualStrings("{\"operation\":\"list\"}", drive.sent.?);
-        try drive.keys("\x15test\t\t");
-        try drive.expectText("Save server");
-        try drive.keys(if (transport == .stdio) "\t/tmp\t{\"KEY\":{\"env\":\"KEY\"}}" else "env:TOKEN\t\t");
+        try drive.expectText(if (transport == .stdio) "Save and run" else "Save and connect");
+        try std.testing.expect(std.mem.find(u8, try drive.frame(), if (transport == .stdio) "Environment" else "Bearer token") == null);
+        try drive.keys(if (transport == .stdio) "\x15test\t\t\t\t\r" else "\x15test\t\t\t\r");
+        try drive.keys(if (transport == .stdio) "/tmp\t{\"KEY\":{\"env\":\"KEY\"}}" else "env:TOKEN\t\t");
         try drive.keys("\t\r");
         const parsed = try std.json.parseFromSlice(struct { operation: []const u8, name: []const u8, config: form.Config }, std.testing.allocator, drive.sent.?, .{});
         defer parsed.deinit();
@@ -720,4 +738,19 @@ test "MCP panel shows server errors and pages through tool names on demand" {
     try std.testing.expect(std.mem.indexOf(u8, try drive.frame(), "last_tool") == null);
     try drive.keys("\x1b[6~");
     try drive.expectText("last_tool");
+}
+
+test "MCP panel keeps an incomplete URL editable without launching a process" {
+    var drive: Driver = .{};
+    defer drive.deinit();
+    drive.start();
+    drive.page.receive("{\"servers\":[]}");
+    try drive.keys("\rexample.org\r");
+    try drive.expectText("example.org");
+    try drive.expectText("Enter a complete");
+    try drive.keys("\x15https://example.org\r");
+    try drive.expectText("Save and connect");
+    try std.testing.expectEqualStrings("{\"operation\":\"list\"}", drive.sent.?);
+    try drive.keys("\t\t\r");
+    try std.testing.expect(std.mem.find(u8, drive.sent.?, "\"url\":\"https://example.org\"") != null);
 }

@@ -83,6 +83,7 @@ const stdio = [_]Field{
 pub const Draft = struct {
     transport: ?Transport,
     replacing: bool,
+    advanced: bool = false,
     timeout: ?u32,
     background_after: ?u64,
     storage: [http.len][8192]u8 = undefined,
@@ -90,7 +91,9 @@ pub const Draft = struct {
 
     pub fn fields(self: *const Draft) []const Field {
         if (self.transport == null) return &.{.{ .label = "URL or command", .hint = "Paste here" }};
-        return if (self.transport == .stdio) &stdio else &http;
+        const all = self.replacing or self.advanced;
+        if (self.transport == .stdio) return if (all) &stdio else stdio[0..3];
+        return if (all) &http else http[0..2];
     }
 
     pub fn create(gpa: Allocator, transport: ?Transport, name: []const u8, existing: ?Config) !*Draft {

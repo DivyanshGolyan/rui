@@ -28,6 +28,7 @@ test {
     _ = @import("ConnectionEditor.zig");
     _ = @import("McpPanel.zig");
     _ = @import("mcp_form.zig");
+    _ = @import("mcp_target.zig");
     _ = @import("connection_edit_job.zig");
     _ = @import("connection_settings_rows.zig");
     _ = @import("chat_info.zig");
