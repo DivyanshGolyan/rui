@@ -281,6 +281,7 @@ pub const Reason = enum(u8) {
     invalid_json_number,
     invalid_json_value,
     json_too_deep,
+    reasoning_deadline_exceeded,
 };
 
 pub fn reasonName(comptime reason: Reason) []const u8 {

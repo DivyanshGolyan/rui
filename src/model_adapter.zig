@@ -482,6 +482,7 @@ test "provider interpretation retries clean close but not incomplete framing or 
     try expectStreamFailure("data: {\"type\":\"response.created\"}\n\n", .temporary, "provider_transport_failure");
     try expectStreamFailure("data: {\"type\":\"response.created\"}\n", .permanent, "malformed_provider_output");
     try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n", .permanent, "malformed_provider_output");
+    try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}\n\n", .permanent, "provider_reasoning_deadline_exceeded");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":123}\n\n", .permanent, "malformed_provider_output");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":\"slow_down\",\"code\":\"future\"}\n\n", .permanent, "malformed_provider_output");
 }

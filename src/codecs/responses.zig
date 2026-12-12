@@ -648,6 +648,7 @@ const Failure = error{
     IncompleteProviderOutput,
     TemporaryProviderFailure,
     ContextOverflow,
+    ReasoningDeadlineExceeded,
     ReportedProviderFailure,
 } || Judge.Incompatibility || json.Error;
 
@@ -679,6 +680,7 @@ const Word = enum {
     failed,
     incomplete,
     context_length_exceeded,
+    reasoning_deadline_exceeded,
     reasoning,
     compaction,
     function_call,
@@ -1577,7 +1579,11 @@ fn verdict(stream: *Stream, scratch: *InterpretScratch, data: []const u8, at: *c
             const reported = try scratch.response.getPtrConst(.@"error").get() orelse return error.TemporaryProviderFailure;
             try streamError(scratch, data, reported, &scratch.response_error, .typed);
         },
-        .incomplete => return if (incompleteOverflow(scratch)) error.ContextOverflow else error.IncompleteProviderOutput,
+        .incomplete => return switch (incompleteReason(scratch) orelse .incomplete) {
+            .context_length_exceeded => error.ContextOverflow,
+            .reasoning_deadline_exceeded => error.ReasoningDeadlineExceeded,
+            else => error.IncompleteProviderOutput,
+        },
         .unsupported => return error.UnsupportedEventType,
         .other => return .other,
     }
@@ -1750,21 +1756,21 @@ fn reportRange(member: *const Named) codec_abi.ReportRange {
     return .{ .escape = .json_string_v1, .start = member.range.start, .length = member.range.length };
 }
 
-fn incompleteOverflow(scratch: *const InterpretScratch) bool {
-    const response = (scratch.outer.getPtrConst(.response).required() catch return false);
-    if (response.shape != .object) return false;
-    const status = scratch.response.getPtrConst(.status).required() catch return false;
-    if ((status.compared() catch return false) != .incomplete) return false;
-    if (scratch.response.getPtrConst(.@"error").get() catch return false) |reported| if (reported.shape != .null_value) {
-        if (reported.shape != .object) return false;
-        if (scratch.response_error.getPtrConst(.code).get() catch return false) |code| {
-            if ((code.compared() catch return false) == .context_length_exceeded) return true;
+fn incompleteReason(scratch: *const InterpretScratch) ?Word {
+    const response = (scratch.outer.getPtrConst(.response).required() catch return null);
+    if (response.shape != .object) return null;
+    const status = scratch.response.getPtrConst(.status).required() catch return null;
+    if ((status.compared() catch return null) != .incomplete) return null;
+    if (scratch.response.getPtrConst(.@"error").get() catch return null) |reported| if (reported.shape != .null_value) {
+        if (reported.shape != .object) return null;
+        if (scratch.response_error.getPtrConst(.code).get() catch return null) |code| {
+            if ((code.compared() catch return null) == .context_length_exceeded) return .context_length_exceeded;
         }
     };
-    const details = (scratch.response.getPtrConst(.incomplete_details).get() catch return false) orelse return false;
-    if (details.shape != .object) return false;
-    const reason = scratch.details_reason.required() catch return false;
-    return (reason.compared() catch return false) == .context_length_exceeded;
+    const details = (scratch.response.getPtrConst(.incomplete_details).get() catch return null) orelse return null;
+    if (details.shape != .object) return null;
+    const reason = scratch.details_reason.required() catch return null;
+    return reason.compared() catch null;
 }
 
 pub fn nextMember(data: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member {
@@ -2392,6 +2398,20 @@ test "a provider's error names its report, its refusal and context overflow" {
         \\finish provider_connection_closed
         \\
     );
+}
+
+test "an incomplete response names a reasoning deadline apart from its other reasons" {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}", "reasoning_deadline_exceeded" },
+        .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"context_length_exceeded\"}}}", "context_overflow" },
+        .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}", "incomplete_provider_output" },
+        .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded_later\"}}}", "incomplete_provider_output" },
+        .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"completed\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}", "incomplete_provider_output" },
+        .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":7}}}", "incomplete_provider_output" },
+        .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"error\":{\"code\":\"context_length_exceeded\"},\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}", "context_overflow" },
+    };
+    var expected: [256]u8 = undefined;
+    for (cases) |case| try expectDescribed(&.{case[0]}, try std.fmt.bufPrint(&expected, "at event null\nfailed {s}\nfinish provider_connection_closed\n", .{case[1]}));
 }
 
 test "every entry point answers the same with 0xAA or leftover scratch" {

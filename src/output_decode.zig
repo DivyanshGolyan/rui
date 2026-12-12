@@ -4,6 +4,7 @@ const codecs = @import("codecs.zig");
 const connection = @import("connection.zig");
 const error_response = @import("error_response.zig");
 const execution = @import("execution.zig");
+const failure_class = @import("failure_class.zig");
 const failure_report = @import("failure_report.zig");
 const json = @import("codecs/json.zig");
 const named_scratch = @import("named_scratch.zig");
@@ -567,6 +568,7 @@ fn appendFragments(event_data: *EventData, limit: u64, source: []const u8, norma
 pub fn failureCode(err: anyerror) []const u8 {
     return switch (err) {
         error.ContextOverflow => "provider_context_overflow",
+        error.ReasoningDeadlineExceeded => failure_class.reasoning_deadline_exceeded,
         error.TemporaryProviderFailure => "provider_temporary_error",
         error.ProviderConnectionClosed => "provider_transport_failure",
         error.EventDataScratchExhausted => "response_data_exhausted",
@@ -2306,7 +2308,7 @@ test "responses usage distinguishes recorded counts from unusable summaries" {
     }
 }
 
-test "context overflow requires exact valid provider code over SSE" {
+test "context overflow and a reasoning deadline require the exact provider word over SSE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const failures = [_][]const u8{
@@ -2326,6 +2328,8 @@ test "context overflow requires exact valid provider code over SSE" {
         .{ error.IncompleteProviderOutput, "{\"type\":\"response.failed\",\"response\":{\"status\":\"completed\",\"error\":{\"code\":\"context_length_exceeded\"}}}" },
         .{ error.TemporaryProviderFailure, "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"context_length_exceeded\"}}}" },
         .{ error.IncompleteProviderOutput, "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}" },
+        .{ error.ReasoningDeadlineExceeded, "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}" },
+        .{ error.IncompleteProviderOutput, "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded_later\"}}}" },
         .{ error.DuplicateJsonField, "{\"type\":\"error\",\"code\":\"context_length_exceeded\",\"code\":\"other\"}" },
     };
     for (lookalikes) |case| {
