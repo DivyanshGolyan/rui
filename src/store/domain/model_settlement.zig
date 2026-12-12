@@ -2525,11 +2525,11 @@ pub fn validateJsonBytes(bytes: []const u8) !bool {
 }
 
 pub noinline fn validateJsonFile(io: std.Io, field: *const @import("../../content_custody.zig").ContentField) !bool {
-    const file = field.file orelse return error.MissingContentCustody;
+    const range = field.sealedRange() orelse return error.MissingContentCustody;
     var read_buffer: [@import("../../conversation_read.zig").content_window_bytes]u8 = undefined;
-    var file_reader = file.reader(io, &.{});
-    try file_reader.seekTo(field.offset);
-    var body = file_reader.interface.limited(.limited64(field.length), &read_buffer);
+    var file_reader = range.file.reader(io, &.{});
+    try file_reader.seekTo(range.offset);
+    var body = file_reader.interface.limited(.limited64(range.length), &read_buffer);
     var json_reader = std.json.Reader.init(std.heap.c_allocator, &body.interface);
     defer json_reader.deinit();
     try json_reader.ensureTotalStackCapacity(@import("../../json_limits.zig").max_depth);

@@ -400,14 +400,7 @@ const ContentCapture = struct {
         self.sealed = try std.Io.Dir.openFileAbsolute(self.options.io, self.path[0..self.path_len], .{});
         self.sink.file.close(self.options.io);
         try std.Io.Dir.deleteFileAbsolute(self.options.io, self.path[0..self.path_len]);
-        const spool = if (fields.len > 1) try allocator.create(ContentField.Spool) else null;
-        if (spool) |shared| shared.* = .{ .allocator = allocator, .remaining = fields.len, .length = self.length };
-        for (fields) |*field| {
-            field.file = self.sealed;
-            field.spool = spool;
-            field.scratch_budget = self.sink.scratch_budget;
-            field.charged = self.sink.charged;
-        }
+        try ContentField.adoptSealed(allocator, fields, self.sealed.?, self.sink.scratch_budget, self.sink.charged, self.length);
         self.transferred = true;
     }
 
@@ -596,9 +589,9 @@ test "creating Message content sealing has a fixed descriptor peak with plain te
         const before = used.load(.acquire);
         try configuration.instructions.removeTemporaryContent(io);
         try std.testing.expectEqual(before, used.load(.acquire));
-        const schema = configuration.output_schema;
+        const schema = configuration.output_schema.sealedRange().?;
         var bytes: [2]u8 = undefined;
-        try std.testing.expectEqual(bytes.len, try schema.file.?.readPositionalAll(io, &bytes, schema.offset));
+        try std.testing.expectEqual(bytes.len, try schema.file.readPositionalAll(io, &bytes, schema.offset));
         try std.testing.expectEqualStrings("{}", &bytes);
         try request.removeTemporaryContent(io);
         ingress.deinit();
@@ -715,9 +708,23 @@ test "failed ingress unlink retains an actionable owner and only the affected ch
     const budget = ScratchBudget{ .used = &used, .limit = 8 };
     try std.testing.expect(budget.charge(2));
     var good_field = ContentField{ .file = good_file, .scratch_budget = budget, .charged = 2 };
-    var field = ContentField{};
-    try std.testing.expectError(error.AccessDenied, captureForTest(&field, options, 1, json));
-    try std.testing.expect(!field.hasFile());
+    for ([_]bool{ false, true }) |fail_delete| {
+        vtable.dirDeleteFile = if (fail_delete) FailDelete.delete else io.vtable.dirDeleteFile;
+        var capture: ContentCapture = undefined;
+        try capture.init(options, 1);
+        try capture.sink.write("ab");
+        const first = try capture.finishField();
+        try capture.sink.write("c");
+        var fields = [_]ContentField{ first, try capture.finishField() };
+        var empty = std.heap.FixedBufferAllocator.init(&.{});
+        try std.testing.expectError(if (fail_delete) error.AccessDenied else error.OutOfMemory, capture.seal(empty.allocator(), &fields));
+        capture.deinit();
+        for (fields) |field| try std.testing.expect(!field.hasFile());
+        if (!fail_delete) {
+            try std.testing.expectEqual(@as(u64, 2), used.load(.acquire));
+            try std.testing.expect(retained == null);
+        }
+    }
     try std.testing.expectEqual(@as(u64, 5), used.load(.acquire));
     try good_field.removeTemporaryContent(io);
     try std.testing.expectEqual(@as(u64, 3), used.load(.acquire));
@@ -862,6 +869,14 @@ test "initial Message ingress streams the plain spec and transfers all three con
             try std.testing.expect(request.message.text.hasFile());
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("task"), &request.message.text.digest);
             try std.testing.expectEqual(@as(u64, large.len * @as(usize, if (null_schema) 1 else 2) + 4 + @as(usize, if (null_schema) 0 else "{\"description\":\"\"}".len)), used.load(.acquire));
+            const charge = used.load(.acquire);
+            if (text_first) try request.message.text.removeTemporaryContent(io) else try configuration.removeTemporaryContent(io);
+            try std.testing.expectEqual(charge, used.load(.acquire));
+            const held = if (text_first) &configuration.instructions else &request.message.text;
+            const range = held.sealedRange().?;
+            var bytes: [4]u8 = undefined;
+            try std.testing.expectEqual(bytes.len, try range.file.readPositionalAll(io, &bytes, range.offset));
+            try std.testing.expectEqualStrings(if (text_first) "xxxx" else "task", &bytes);
             try request.removeTemporaryContent(io);
             try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
             try std.testing.expect(retained == null);
@@ -980,6 +995,21 @@ test "incremental ingress preserves grammar and releases both captures after lat
     };
     var used = std.atomic.Value(u64).init(0);
     var retained: ?named_scratch.Owner = null;
+    var cancelled: Ingress = undefined;
+    cancelled.init(std.testing.allocator, .{
+        .io = io,
+        .content_length = configure.len + 1,
+        .scratch_path = root[0..root_len],
+        .request_number = 1,
+        .retained_scratch = &retained,
+        .scratch_budget = .{ .used = &used, .limit = 8 },
+        .expected_kind = .configure,
+    });
+    try cancelled.feed(configure[0 .. configure.len - 2]);
+    try std.testing.expect(used.load(.acquire) >= 6);
+    cancelled.deinit();
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+    try std.testing.expect(retained == null);
     for (cases, 0..) |case, index| {
         for (0..case.bytes.len + 1) |split| {
             var ingress: Ingress = undefined;
@@ -1008,7 +1038,8 @@ test "incremental ingress preserves grammar and releases both captures after lat
                 const expected = [_][]const u8{ "first\n", "{}" };
                 for (fields, expected) |field, bytes| {
                     var buffer: [8]u8 = undefined;
-                    const count = try field.file.?.readPositionalAll(io, buffer[0..@intCast(field.length)], field.offset);
+                    const range = field.sealedRange().?;
+                    const count = try range.file.readPositionalAll(io, buffer[0..@intCast(range.length)], range.offset);
                     try std.testing.expectEqualStrings(bytes, buffer[0..count]);
                 }
                 try request.removeTemporaryContent(io);
@@ -1055,7 +1086,8 @@ test "a request's members may come in any order, and its content lands in its ow
             const fields = [_]ContentField{ configuration.instructions, configuration.output_schema };
             for (fields, [_][]const u8{ "first\n", "{}" }) |field, expected| {
                 var buffer: [8]u8 = undefined;
-                const count = try field.file.?.readPositionalAll(io, buffer[0..@intCast(field.length)], field.offset);
+                const range = field.sealedRange().?;
+                const count = try range.file.readPositionalAll(io, buffer[0..@intCast(range.length)], range.offset);
                 try std.testing.expectEqualStrings(expected, buffer[0..count]);
             }
             digests[index] = request.configure.semanticDigest();
