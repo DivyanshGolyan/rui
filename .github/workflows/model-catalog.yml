@@ -36,19 +36,6 @@ jobs:
           GH_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error::STATEMENT_TABLE_TOKEN is missing: add a fine-grained token with Contents and Pull requests write; github.token pushes start no workflows" >&2
-            exit 1
-          fi
-          branch="model-catalog/main"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$branch"
-          git add src/model_catalog_snapshot.zig
-          git commit -m "Refresh the shipped model catalog from models.dev"
-          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$branch"
-          open=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${branch}" --jq length)
-          if [ "$open" = 0 ]; then
           {
             echo "No issue: the daily model-catalog run found models.dev's facts differing from src/model_catalog_snapshot.zig."
             echo
@@ -63,9 +50,5 @@ jobs:
             echo
             echo "It merges itself once CI is green."
           } > "${RUNNER_TEMP}/body.md"
-          gh pr create --base main --head "$branch" \
-            --title "Refresh the shipped model catalog from models.dev" \
-            --body-file "${RUNNER_TEMP}/body.md"
-          fi
-          gh pr ready "$branch" --repo "$GITHUB_REPOSITORY" || true
-          gh pr merge "$branch" --repo "$GITHUB_REPOSITORY" --auto --squash
+          python3 -B tests/ci/generated_pr.py --branch model-catalog/main --title "Refresh the shipped model catalog from models.dev" \
+            --body-file "${RUNNER_TEMP}/body.md" src/model_catalog_snapshot.zig
