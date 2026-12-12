@@ -8,7 +8,7 @@ The frame states and the journey below own each sub-feature. The `disclosure` an
 
 ## How to get to it (user POV)
 
-Run `rui` in a project. Press Esc from a chat at its latest messages to return to Overview. Select a chat and press Enter, or click and release on its name. Click the arrow or count next to a parent Session to collapse or expand it. Alt-Left and Alt-Right collapse and expand the highlighted parent. Drag the gap beside the list to resize it in a wide chat. At narrow widths the list and chat take turns using the screen.
+Run `rui` in a project. Press Esc from a chat at its latest messages to return to Overview. Select a chat and press Enter, or click and release on its name. Click the arrow or count next to a parent Session to collapse or expand it. Alt-Left and Alt-Right collapse and expand the highlighted parent. Drag the right border of the list or the gap beside it to resize it in a wide chat. At narrow widths the list and chat take turns using the screen.
 
 ## Driving it with verify-rui
 

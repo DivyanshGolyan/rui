@@ -6,7 +6,6 @@ import re
 import shutil
 import subprocess
 import threading
-from unittest.mock import patch
 
 import model_fixture as fixture
 import canonical_fixture
@@ -309,10 +308,9 @@ def sidebar_resize_case():
             col = start + offset
             mouse = capture.mouse
             chrome.settled(master, mouse("move", start - 1, row))
-            with patch.object(capture, "feed", wraps=capture.feed) as feed:
-                chrome.settled(master, mouse("move", col, row))
-                output = b"".join(call.args[0] for call in feed.call_args_list)
-                assert b"\x1b]22;ew-resize\x1b\\" in output, (col, output)
+            output = bytearray()
+            settled_frame(master, mouse("move", col, row), output=output)
+            assert b"\x1b]22;ew-resize\x1b\\" in output, (col, output)
             chrome.settled(master, mouse("press", col, row))
             for distance in (delta // 2, delta):
                 screen = chrome.settled(master, mouse("move", col + distance, row, pressed=True))
