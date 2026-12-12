@@ -11514,8 +11514,8 @@ test "App Session palette total budget stays between input rules and reserves fe
         }
     };
     for ([_]struct { width: u16, height: u16, more: []const u8 }{
-        .{ .width = 140, .height = 40, .more = "2 more" },
-        .{ .width = 46, .height = 30, .more = "5 more" },
+        .{ .width = 140, .height = 40, .more = "3 more" },
+        .{ .width = 46, .height = 30, .more = "6 more" },
     }) |case| {
         const held = try HeldFrontend.withEmptySkills();
         defer held.destroy();
