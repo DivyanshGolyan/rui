@@ -16,14 +16,11 @@ pub const Target = struct {
     session: Reference,
     position: u64,
     ordinal: u64,
+};
 
-    pub fn chat(self: Target) Reference {
-        return self.session;
-    }
-
-    pub fn activity(self: Target) Activity {
-        return .{ .position = self.position, .ordinal = self.ordinal };
-    }
+pub const Destination = struct {
+    session: Reference,
+    activity: ?Activity,
 };
 
 pub const Row = struct {
@@ -33,6 +30,16 @@ pub const Row = struct {
     highlights: @import("session_search.zig").Highlights = .{},
     kind: enum { user, assistant, call, label } = .user,
     archived: bool,
+
+    pub fn destination(self: *const Row) Destination {
+        return .{
+            .session = self.target.session,
+            .activity = switch (self.kind) {
+                .label => null,
+                .user, .assistant, .call => .{ .position = self.target.position, .ordinal = self.target.ordinal },
+            },
+        };
+    }
 };
 
 pub const Choice = struct { generation: u64, target: Target };
@@ -75,7 +82,7 @@ pub const Event = union(enum) {
     take_target,
     poll: struct { busy: bool, upgrading: bool, at_ms: u64 },
     interrupted,
-    landing: Target,
+    landing: Destination,
     arrived: Reference,
     abandon_landing,
 };
@@ -85,7 +92,7 @@ pub const Effect = struct {
     focus_chat: bool = false,
     follow: bool = false,
     work: ?Work = null,
-    target: ?Target = null,
+    target: ?Destination = null,
     cancel: bool = false,
 };
 
@@ -104,18 +111,18 @@ pub const Search = struct {
     selected: ?usize = null,
     next: ?Cursor = null,
     phase: Phase = .idle,
-    stale: bool = false,
+    rows_generation: u64 = 0,
     catching_up: bool = false,
     work: ?Work = null,
     pending: ?Work = null,
-    target: ?Target = null,
-    landing_target: ?Target = null,
+    activation: union(enum) { none, waiting, ready: Destination } = .none,
+    landing_target: ?Destination = null,
     retry_at: u64 = 0,
 
     pub fn presentation(self: *const Search) ?Presentation {
         if (!self.opened) return null;
         return .{
-            .generation = self.generation,
+            .generation = self.rows_generation,
             .query = self.query.slice(),
             .cursor = self.cursor,
             .rows = self.rows[0..self.count],
@@ -151,13 +158,14 @@ pub const Search = struct {
                 self.phase = .idle;
                 self.work = null;
                 self.pending = null;
-                self.target = null;
+                self.activation = .none;
             },
             .typed => |typed| {
                 if (!self.opened or typed.text.len > self.query.bytes.len or typed.cursor > typed.text.len or !std.unicode.utf8ValidateSlice(typed.text)) return effect;
                 self.cursor = typed.cursor;
                 if (std.mem.eql(u8, self.query.slice(), typed.text)) return effect;
                 self.query.set(typed.text) catch unreachable;
+                self.activation = .none;
                 self.phase = self.begin();
                 effect.follow = true;
             },
@@ -173,20 +181,21 @@ pub const Search = struct {
                         effect.follow = true;
                     },
                     .enter => {
-                        self.target = if (self.selected) |index| self.rows[index].target else null;
-                        if (self.target == null) self.phase = self.retry();
+                        if (self.selected == null) self.phase = self.retry();
+                        self.activate();
                     },
                     .refresh => {
+                        self.activation = .none;
                         self.phase = self.begin();
                         effect.follow = true;
                     },
                 }
             },
-            .choose => |choice| if (self.opened and choice.generation == self.generation) {
+            .choose => |choice| if (self.opened and choice.generation == self.generation and choice.generation == self.rows_generation) {
                 for (self.rows[0..self.count], 0..) |row, index| {
                     if (std.meta.eql(row.target, choice.target)) {
                         self.selected = index;
-                        self.target = choice.target;
+                        self.activate();
                         effect.follow = true;
                         break;
                     }
@@ -199,7 +208,7 @@ pub const Search = struct {
                 if (answered.upgrading) return self.step(.interrupted);
                 if (!self.opened or answered.work.generation != self.generation) return effect;
                 if (answered.answer != .restart and !self.inFlight()) return effect;
-                if (answered.answer != .restart and self.stale) self.reset();
+                if (answered.answer != .restart and self.rows_generation != self.generation) self.reset();
                 switch (answered.answer) {
                     .restart => self.phase = self.begin(),
                     .ready => |page| {
@@ -215,6 +224,7 @@ pub const Search = struct {
                     .unsupported => self.phase = .unsupported,
                     .failed => self.phase = .failed,
                 }
+                if (self.activation == .waiting) self.activate();
                 effect.accepted = true;
             },
             .retry => if (self.opened) {
@@ -224,9 +234,9 @@ pub const Search = struct {
                 effect.work = self.work;
                 self.work = null;
             },
-            .take_target => {
-                effect.target = self.target;
-                self.target = null;
+            .take_target => if (self.activation == .ready) {
+                effect.target = self.activation.ready;
+                self.activation = .none;
             },
             .interrupted => if (self.opened) {
                 self.phase = self.begin();
@@ -276,12 +286,22 @@ pub const Search = struct {
         return effect;
     }
 
+    fn activate(self: *Search) void {
+        if (self.rows_generation == self.generation) {
+            if (self.selected) |index| {
+                self.activation = .{ .ready = self.rows[index].destination() };
+                return;
+            }
+        }
+        self.activation = if (self.inFlight() or self.phase == .building) .waiting else .none;
+    }
+
     fn inFlight(self: *const Search) bool {
         return self.phase == .loading or self.phase == .paging;
     }
 
     fn reset(self: *Search) void {
-        self.stale = false;
+        self.rows_generation = self.generation;
         self.count = 0;
         self.seen_count = 0;
         self.limited = false;
@@ -293,16 +313,14 @@ pub const Search = struct {
     fn begin(self: *Search) Phase {
         self.generation +%= 1;
         self.next = null;
-        self.target = null;
+        if (self.activation == .ready) self.activation = .none;
         self.pending = null;
         if (std.mem.trim(u8, self.query.slice(), " \t\r\n").len == 0) {
             self.reset();
             self.work = null;
             return .idle;
         }
-        if (self.count == 0) self.reset() else {
-            self.stale = true;
-        }
+        if (self.count == 0) self.reset();
         self.work = .{ .generation = self.generation, .request = .{ .start = self.query } };
         return .loading;
     }
@@ -605,7 +623,7 @@ test "overview search keeps the selected target when paging evicts rows" {
     _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
     try std.testing.expect(search.step(.take_work).work == null);
     _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[63].target } });
-    try std.testing.expectEqual(rows[63].target, search.step(.take_target).target.?);
+    try std.testing.expectEqual(rows[63].destination(), search.step(.take_target).target.?);
     _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
     try std.testing.expect(search.step(.take_work).work != null);
     const shown = search.presentation().?;
@@ -702,7 +720,7 @@ test "overview search rejects an obsolete drawn result rather than opening a new
     _ = search.step(.{ .choose = drawn });
     try std.testing.expect(search.step(.take_target).target == null);
     _ = search.step(.{ .choose = .{ .generation = second.generation, .target = row.target } });
-    try std.testing.expectEqual(row.target, search.step(.take_target).target.?);
+    try std.testing.expectEqual(row.destination(), search.step(.take_target).target.?);
 }
 
 test "overview search arrows only move the highlight; Enter or a click names the hit to open" {
@@ -724,11 +742,11 @@ test "overview search arrows only move the highlight; Enter or a click names the
             .none => try std.testing.expect(search.step(.take_target).target == null),
             .enter => {
                 _ = search.step(.{ .key = .enter });
-                try std.testing.expectEqual(rows[at].target, search.step(.take_target).target.?);
+                try std.testing.expectEqual(rows[at].destination(), search.step(.take_target).target.?);
             },
             .click => {
                 _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[0].target } });
-                try std.testing.expectEqual(rows[0].target, search.step(.take_target).target.?);
+                try std.testing.expectEqual(rows[0].destination(), search.step(.take_target).target.?);
             },
         }
     };

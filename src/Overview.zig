@@ -604,11 +604,12 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
     return self.search.step(.take_work).work;
 }
 
-fn revealSearchMatch(frontend: *SessionFrontend, activity: overview_search.Activity) void {
-    frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
+fn landSearch(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, target: overview_search.Destination) !void {
+    if (target.activity) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
+    try self.root.focusInput(ctx);
 }
 
-pub fn takeSearchTarget(self: *Self) ?overview_search.Target {
+pub fn takeSearchTarget(self: *Self) ?overview_search.Destination {
     return self.search.step(.take_target).target;
 }
 
@@ -700,15 +701,12 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     }
     if (self.takeSearchTarget()) |target| {
         if (self.app_session) |current| if (current.frontend) |frontend| {
-            if (std.mem.eql(u8, &current.session, &target.chat())) {
-                revealSearchMatch(frontend, target.activity());
-                if (!app_input.sideBySide(self.root.size.width)) try self.root.focusChat(ctx);
-                ctx.redraw = true;
-                return;
+            if (std.mem.eql(u8, &current.session, &target.session)) {
+                return self.landSearch(ctx, frontend, target);
             }
         };
         _ = self.search.step(.{ .landing = target });
-        try self.appNext(ctx, try self.event(.{ .open = target.chat() }));
+        try self.appNext(ctx, try self.event(.{ .open = target.session }));
         if (self.app_session != null and self.follow.pending == null) _ = self.search.step(.abandon_landing);
     }
 }
@@ -1099,13 +1097,13 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     }
     const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = .of(&self.root), .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
-    if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
-        self.follow.return_to = null;
-        revealSearchMatch(frontend, target.activity());
-    };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });
     try self.root.openSession(ctx, child, frontend.keyOwner());
+    if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
+        self.follow.return_to = null;
+        return self.landSearch(ctx, frontend, target);
+    };
     if (self.search.presentation() != null and app_input.sideBySide(self.root.size.width)) try self.root.focusSearch(ctx);
 }
 
@@ -9512,7 +9510,7 @@ test "overview search routes input, targets and invalidates closed requests" {
     try std.testing.expect(overview.takeSearchTarget() == null);
     try std.testing.expectEqualStrings("more", overview.takeSearchWork().?.request.next.slice());
     try std.testing.expect(try rig.press("\r") == null);
-    try std.testing.expectEqualDeep(second.target, overview.takeSearchTarget().?);
+    try std.testing.expectEqualDeep(second.destination(), overview.takeSearchTarget().?);
     try std.testing.expect(try rig.press("\x1b") == null);
     try std.testing.expect(overview.search.presentation() == null);
     try std.testing.expect(overview.root.input.mainFocused());
