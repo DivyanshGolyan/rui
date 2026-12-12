@@ -671,7 +671,8 @@ test "retry transitions preserve age and settle one exhausted outcome per call" 
         try sqlite.bindText(insert_operation, 2, session.slice());
         try sqlite.expectDone(insert_operation);
     }
-    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
+    try storage.close();
+    try testingStore(&storage, &tmp, std.testing.io);
 
     var active_exhausted: [100]u64 = undefined;
     for (&active_exhausted, 0..) |*operation_id, index| operation_id.* = 6000 + @as(u64, @intCast(index));

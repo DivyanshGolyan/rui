@@ -1,7 +1,6 @@
 const std = @import("std");
 const session_id = @import("../session_id.zig");
 const store_path = @import("../store_path.zig");
-const tool_name = @import("../tool_name.zig");
 const Bounded = @import("../bounded.zig").Bounded;
 const rsql = @import("rsql.zig");
 const sqlite = @import("sqlite.zig");
@@ -33,7 +32,7 @@ pub const migrations = numbered: {
     for (migration_steps.steps, &numbered, migration_baseline..) |step, *migration, from| {
         var plain: []const [:0]const u8 = &.{};
         for (step.sqlite) |statement| plain = plain ++ .{if (from < first_formed_step) statement else plainStatement(statement)};
-        migration.* = .{ .from = from, .sqlite = step.sqlite, .sqlite_plain = plain, .mysql = step.mysql };
+        migration.* = .{ .from = from, .sqlite = step.sqlite, .sqlite_plain = if (step.sqlite_strict_only) &.{} else plain, .mysql = step.mysql };
     }
     const result = numbered;
     break :numbered result;
@@ -468,14 +467,12 @@ pub const mysql_recursive_limit: u64 = blk: {
     break :blk limit;
 };
 
-pub const mysql_group_concat_max_len: u64 = @max(tool_name.max_offered_names_bytes, @import("../tool_record.zig").max_set_detail_bytes);
-
 pub const mysql_sql_mode = "ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE," ++
     "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES";
 
 pub const mysql_session = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin" ++
     ",SESSION sql_mode='" ++ mysql_sql_mode ++ "'" ++
-    std.fmt.comptimePrint(",SESSION group_concat_max_len={d}", .{mysql_group_concat_max_len}) ++
+    ",SESSION group_concat_max_len=@@session.max_allowed_packet" ++
     std.fmt.comptimePrint(",SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}) ++
     ",SESSION autocommit=1" ++
     // MySQL 8.4.13 (#3264): a hash join whose build side filters on the outer row reuses one outer row's
@@ -1490,7 +1487,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "model_call", .step = 154 },
     .{ .name = "model_output_item", .step = 151 },
     .{ .name = "model_output_part", .step = 120 },
-    .{ .name = "action_operation", .step = 133 },
+    .{ .name = "action_operation", .step = 157 },
     .{ .name = "session_inbox", .step = 134 },
     .{ .name = "store", .step = 134 },
     .{ .name = "model_fact", .step = 154 },
@@ -2214,7 +2211,14 @@ test "a step from format 106 on creates each catalog table exactly as a fresh St
             if (plain.kind == .table and createsTable(statement, plain.name) and !recreatedAfter(steps[index + 1 ..], .sqlite, plain.name)) {
                 const kept = try withoutDroppedColumns(std.testing.allocator, statement, .sqlite, plain.name, steps[index + 1 ..]);
                 defer std.testing.allocator.free(kept);
-                try std.testing.expect(std.mem.eql(u8, plain.sql, kept) or std.mem.eql(u8, strict.sql, kept));
+                if (migration_steps.steps[step.from - migration_baseline].sqlite_strict_only) {
+                    for (comptime objects(.sqlite)) |full| {
+                        if (full.kind == .table and std.mem.eql(u8, full.name, strict.name)) {
+                            try std.testing.expectEqualStrings(full.sql, kept);
+                            break;
+                        }
+                    } else return error.MissingTable;
+                } else try std.testing.expect(std.mem.eql(u8, plain.sql, kept) or std.mem.eql(u8, strict.sql, kept));
             }
         };
     }
@@ -2627,10 +2631,29 @@ test "the item-entry step gives every saved output item one history row with its
     try std.testing.expectEqual(published, try sqlite.pragmaInt(database, "SELECT count(*) FROM conversation_entry WHERE entry_kind=3 AND entry_ordinal IS NOT NULL"));
 }
 
+test "schema 158 preserves finite Action deadlines and permits no deadline" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, "CREATE TABLE tool_set(id INTEGER CHECK(id>0))");
+    for (migrations[133 - migration_baseline].sqlite) |statement| {
+        if (std.mem.startsWith(u8, statement, "CREATE TABLE action_operation(") or std.mem.startsWith(u8, statement, "ALTER TABLE action_operation ADD COLUMN")) try sqlite.exec(database, statement);
+    }
+    try sqlite.exec(database, "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,decided_at,attempt_ordinal,attempt_at,attempt_timeout_ms) VALUES(1,1,0,'abc123',1,1,1,2,1,3,17)");
+    try applySqliteStep(database, migrations[157 - migration_baseline]);
+    try std.testing.expectEqual(@as(u32, 17), try sqlite.pragmaInt(database, "SELECT attempt_timeout_ms FROM action_operation WHERE action_id=1"));
+    try sqlite.exec(database, "UPDATE action_operation SET attempt_timeout_ms=NULL");
+    try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE action_operation SET attempt_timeout_ms=0"));
+}
+
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
     const canonical = comptime objectsAsCreated(.sqlite, .strict);
     for (rebuilt_tables) |table| {
-        const object = for (canonical) |object| {
+        const step = migration_steps.steps[table.step - migration_baseline];
+        const expected = if (step.sqlite_strict_only) comptime objects(.sqlite) else canonical;
+        const object = for (expected) |object| {
             if (std.mem.eql(u8, object.name, table.name)) break object;
         } else return error.MissingTable;
         var found = false;
@@ -2969,6 +2992,30 @@ test "schema 89 migration leaves each saved tool record's remote name empty, its
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_table_info('tool_record') WHERE name='remote_name'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_record WHERE remote_name<>''"));
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,description_content_id,input_schema_content_id) SELECT 999999,'a__b','c d',owner,server,description_content_id,input_schema_content_id FROM tool_record LIMIT 1"));
+}
+
+test "catalog migration preserves tool sets and admits large catalogs in both SQLite forms" {
+    const step = migrations[156 - migration_baseline];
+    inline for (.{ Form.strict, Form.plain }) |form| {
+        var raw: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(raw);
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+        const database = raw.?;
+        const old = if (form == .strict)
+            "CREATE TABLE tool_set(tool_set_id INTEGER PRIMARY KEY NOT NULL CHECK(tool_set_id>0), digest BLOB NOT NULL UNIQUE CHECK(length(digest)=32), member_count INTEGER NOT NULL CHECK(member_count BETWEEN 0 AND 1024), created_at INTEGER, updated_at INTEGER, detail TEXT CHECK(detail IS NULL OR length(CAST(detail AS BLOB)) BETWEEN 2 AND 69697)) STRICT"
+        else
+            comptime std.fmt.comptimePrint("{s}", .{plainTable(plainObjects(.sqlite), "tool_set")});
+        try sqlite.exec(database, old);
+        try sqlite.exec(database, "CREATE INDEX tool_set_created_at ON tool_set(created_at);CREATE INDEX tool_set_updated_at ON tool_set(updated_at)");
+        try sqlite.exec(database, "INSERT INTO tool_set VALUES(1,zeroblob(32),0,3,4,'{}')");
+        const before = try sqlite.pragmaInt(database, "PRAGMA schema_version");
+        try applySqliteStep(database, step);
+        if (form == .plain) try std.testing.expectEqual(before, try sqlite.pragmaInt(database, "PRAGMA schema_version"));
+        try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_index_list('tool_set') WHERE name IN ('tool_set_created_at','tool_set_updated_at')"));
+        try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM tool_set WHERE tool_set_id=1 AND digest=zeroblob(32) AND member_count=0 AND created_at=3 AND updated_at=4 AND detail='{}'"));
+        try sqlite.exec(database, "UPDATE tool_set SET member_count=2048,detail=json_object('mcp',printf('%070000d',1))");
+        try std.testing.expectEqual(@as(u32, 2048), try sqlite.pragmaInt(database, "SELECT member_count FROM tool_set WHERE length(detail)>69697"));
+    }
 }
 
 test "SH-182 the plain form drops every CHECK and FOREIGN KEY and keeps each table, column, key and index on both engines" {
