@@ -50,6 +50,7 @@ pub const State = struct {
     commit_result: u8 = 0,
     inline_commit: enum { none, buffered, sent } = .none,
     commit_out: bool = false,
+    unchecked_write: bool = false,
     sink: content.SinkState = .{},
     doublewrite: Bounded(32) = .{},
     store_id: [32]u8 = undefined,
@@ -367,9 +368,9 @@ pub fn noteIdentityPass(self: *Mysql) void {
     if (is_test) self.state.testing_shape.identity_passes += 1;
 }
 
-pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
+pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, extra: usize) Failure!bool {
     try self.check();
-    const n = try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
+    const n = extra + try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
     if (self.state.long_query) return false;
     return self.state.connection.batchLen() == 0 or n + 1 <= self.state.connection.batchRoom();
 }
@@ -383,11 +384,44 @@ pub const fence_bytes = blk: {
 // MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
 // server runs nothing after it in the message.
 const fence_refused: u16 = 1048;
-// MySQL: an UPDATE that matches no row is not an error, so a deleted store row would let COMMIT run. ROW_COUNT()
-// is the UPDATE's changed rows; anything but 1 hands JSON_EXTRACT an empty document, error 3141, which stops the
-// message before COMMIT.
-const fence_guard = "DO JSON_EXTRACT(IF(ROW_COUNT()=1,'1',''),'$');";
+// MySQL: a write that changes the wrong number of rows is no error, so COMMIT later in the same message would
+// still run. ROW_COUNT() is the previous statement's count, the same one its OK packet reports; outside the
+// bound it hands JSON_EXTRACT an empty document, error 3141, and the server runs nothing after it.
+fn rowGuard(comptime compare: []const u8) []const u8 {
+    return "DO JSON_EXTRACT(IF(ROW_COUNT()" ++ compare ++ "{d},'1',''),'$');";
+}
 const guard_refused: u16 = 3141;
+const fence_guard = std.fmt.comptimePrint(rowGuard("="), .{1});
+pub const row_guard_bytes = rowGuard("<=").len + 20;
+
+/// Appends a guard after the statement just bound, so the server stops the message unless it changed exactly
+/// (or at most) `rows` rows. false when the statement went alone or no guard fits; appendCommit then keeps
+/// COMMIT out of this message, so the client checks the count before COMMIT is sent.
+pub fn guardRows(self: *Mysql, rows: u64, at_most: bool) bool {
+    const s = self.state;
+    if (s.long_query) return false;
+    if (row_guard_bytes > s.connection.batchRoom()) {
+        s.unchecked_write = true;
+        return false;
+    }
+    const w = s.connection.batch();
+    (if (at_most) w.print(comptime rowGuard("<="), .{rows}) else w.print(comptime rowGuard("="), .{rows})) catch {
+        s.unchecked_write = true;
+        return false;
+    };
+    return true;
+}
+
+pub fn stepGuard(self: *Mysql) Failure!void {
+    switch (try self.next()) {
+        .ok => {},
+        .err => |err| {
+            const failed = self.serverError(err);
+            if (err.code != guard_refused) return failed;
+        },
+        else => return error.CorruptStore,
+    }
+}
 
 fn writeSave(s: *State) !void {
     const w = s.connection.batch();
@@ -402,14 +436,13 @@ pub fn trackIssued(self: *Mysql, counters: *const engine.Marks) void {
 }
 
 fn fenceResult(stepped: Failure!u64, code: u16) Failure!u64 {
-    return stepped catch |err| if (err == error.StatementFailed and (code == fence_refused or code == guard_refused)) error.OwnershipLost else err;
+    return stepped catch |err| if (err == error.StatementFailed and code == fence_refused) error.OwnershipLost else err;
 }
 
 fn stepFence(self: *Mysql) Failure!void {
     const updated = self.stepWrite();
     const changed = fenceResult(updated, self.state.last_error.code) catch |err| return self.keepFailure(err);
-    const guarded = self.stepWrite();
-    _ = fenceResult(guarded, self.state.last_error.code) catch |err| return self.keepFailure(err);
+    self.stepGuard() catch |err| return self.keepFailure(err);
     if (changed != 1) return self.keepFailure(error.OwnershipLost);
 }
 
@@ -492,6 +525,7 @@ fn sendPass(self: *Mysql) Failure!void {
     if (!self.state.long_query and self.state.connection.batchLen() != 0) {
         self.state.countGroupBytes(self.state.connection.batchLen());
         self.state.connection.sendBatch() catch return self.lost();
+        self.state.unchecked_write = false;
         if (self.state.inline_commit == .buffered) self.state.inline_commit = .sent;
         if (is_test and self.state.inline_commit == .sent and self.state.testing_drop == .after_commit) {
             self.state.testing_drop = .none;
@@ -716,7 +750,7 @@ pub fn groupBytes(self: *const Mysql) u64 {
 pub fn appendCommit(self: *Mysql) bool {
     const s = self.state;
     std.debug.assert(s.inline_commit == .none);
-    if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0) return false;
+    if (s.failure != null or s.long_query or s.commit_out or s.unchecked_write or s.commit_result != 0) return false;
     if (s.begin == .none or s.begin == .pending or fence_bytes + 8 > s.connection.batchRoom()) return false;
     writeSave(s) catch return false;
     s.committing = true;

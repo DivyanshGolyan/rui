@@ -116,10 +116,27 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn fits(e: *Engine, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
+    pub inline fn fits(e: *Engine, comptime S: type, args: *const S.Args, now: i64, extra: usize) Failure!bool {
         return switch (e.*) {
             .sqlite => true,
-            .mysql => |*s| s.fits(S, args, now),
+            .mysql => |*s| s.fits(S, args, now, extra),
+        };
+    }
+
+    pub const row_guard_bytes = Mysql.row_guard_bytes;
+
+    /// SQLite steps and checks each write before COMMIT, so only MySQL needs a guard in the message.
+    pub inline fn guardRows(e: *Engine, rows: u64, at_most: bool) bool {
+        return switch (e.*) {
+            .sqlite => false,
+            .mysql => |*s| s.guardRows(rows, at_most),
+        };
+    }
+
+    pub inline fn stepGuard(e: *Engine) Failure!void {
+        return switch (e.*) {
+            .sqlite => unreachable,
+            .mysql => |*s| s.stepGuard(),
         };
     }
 
