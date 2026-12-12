@@ -440,6 +440,71 @@ fn expectFrozenToolNames(storage: *Store, binding: store_core.AttemptBinding, ex
     try std.testing.expect(!try view.nextTool(&tool));
 }
 
+fn expectOfferStale(storage: *Store, session: []const u8, expected: bool) !void {
+    const oracle = try store_testing.queryU64(storage, "SELECT CASE WHEN (" ++ tool_offer_domain.stale_oracle_sql ++ ") THEN 1 ELSE 0 END FROM session s WHERE s.session_ref=?1", .{session});
+    const stale = try store_testing.queryU64(storage, "SELECT CASE WHEN (" ++ tool_offer_domain.stale_sql ++ ") THEN 1 ELSE 0 END FROM session s" ++ tool_offer_domain.lane_join_sql ++ "WHERE s.session_ref=?1", .{session});
+    try std.testing.expectEqual(@as(u64, @intFromBool(expected)), oracle);
+    try std.testing.expectEqual(oracle, stale);
+}
+
+fn expectFrozenDescription(storage: *Store, binding: AttemptBinding, name: []const u8, description: []const u8) !void {
+    var view: TestingPage = undefined;
+    view.open(storage, binding);
+    defer view.close();
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try view.settings(&settings);
+    var tool: historical_domain.HistoricalTool = .{};
+    while (try view.nextTool(&tool)) {
+        if (!std.mem.eql(u8, tool.name.slice(), name)) continue;
+        var bytes: [128]u8 = undefined;
+        var out = std.Io.Writer.fixed(&bytes);
+        try shared_fixtures.readTestingContent(&view, tool.description, &out);
+        return std.testing.expectEqualStrings(description, out.buffered());
+    }
+    return error.MissingFrozenTool;
+}
+
+test "model admission drops a retired Rui tool from a saved selection" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureMembership(&storage, &.{ "bash", "read_transcript" }, null);
+            try store_testing.exec(&storage, "UPDATE tool_record SET name='read_action' WHERE owner='rui' AND name='read_transcript'", .{});
+            try expectOfferStale(&storage, session.slice(), true);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "retired-message", session.slice()), &.{"bash"});
+        }
+    }.run);
+}
+
+test "model admission replaces a loaded MCP record by name while leaving unloaded tools out" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var digests: [membership_records.len][32]u8 = undefined;
+            const host = membershipToolSet(&digests);
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
+            defer storage.close() catch unreachable;
+            const loaded: []const []const u8 = &.{ "fetch_page", "find_tools" };
+            const session = try configureMembership(&storage, &.{ "bash", "fetch_page", "find_tools" }, loaded);
+            try expectOfferStale(&storage, session.slice(), false);
+            const replacement = comptime testingHostToolRecords(&.{.{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Updated page reader.", .input_schema = "{\"type\":\"object\"}" }});
+            var next_digests: [replacement.len][32]u8 = undefined;
+            for (&replacement, &next_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
+            try opening.saveHostToolSet(&storage, &.{ .records = &replacement, .digests = &next_digests });
+            try expectOfferStale(&storage, session.slice(), true);
+            const binding = try admitMessage(&storage, &tmp, "mcp-replaced", session.slice());
+            try expectFrozenToolNames(&storage, binding, loaded);
+            try expectFrozenDescription(&storage, binding, "fetch_page", "Updated page reader.");
+        }
+    }.run);
+}
+
 test "tool inspection distinguishes allowed loaded and frozen operation offers through edits" {
     try store_testing.forEachEngine(struct {
         fn run(engine: *store_testing.Case) !void {
@@ -1532,6 +1597,7 @@ test "SH-163 a re-declare changes the next request's tools, and the admitted req
             defer storage.close() catch unreachable;
             var buffer: [128]u8 = undefined;
             const root = try createRoot(&storage, "sh150-root", two_app_tools, &buffer);
+            try expectOfferStale(&storage, root, true);
             const first = try admitMessage(&storage, &tmp, "sh150-first", root);
             var before: Offered = undefined;
             try offerOf(&storage, first, &before);
@@ -1550,6 +1616,49 @@ test "SH-163 a re-declare changes the next request's tools, and the admitted req
             try std.testing.expect(after.owner("ask") != null);
             try std.testing.expect(after.owner("other") == null);
             try std.testing.expect(before.owner("other") != null);
+        }
+    }.run);
+}
+
+test "model admission follows a named app record through a host shadow, replacement and lane clear" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var refs: [4][128]u8 = undefined;
+            const root = try createRoot(&storage, "app-offer-root", two_app_tools, &refs[0]);
+            const names: []const []const u8 = &.{ "ask", "bash" };
+            const shadowed = (try configureChild(&storage, "app-shadowed", root, names, &refs[1])).accepted;
+            const replaced = (try configureChild(&storage, "app-replaced", root, names, &refs[2])).accepted;
+            const cleared = (try configureChild(&storage, "app-cleared", root, names, &refs[3])).accepted;
+
+            try expectOfferStale(&storage, shadowed, false);
+            const shadow = comptime testingHostToolRecords(&.{.{ .name = "ask", .owner = .mcp, .server = "notes", .description = "Host ask.", .input_schema = "{\"type\":\"object\"}" }});
+            var digests: [shadow.len][32]u8 = undefined;
+            for (&shadow, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
+            try opening.saveHostToolSet(&storage, &.{ .records = &shadow, .digests = &digests });
+            try expectOfferStale(&storage, shadowed, true);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "app-shadow-message", shadowed), &.{"bash"});
+            try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
+
+            var update: wire_request.ConfigureCommand = .{};
+            try update.session.set(root);
+            try update.key.set("app-replace");
+            declareAppTools(&update.configuration, "[{\"name\":\"ask\",\"description\":\"Ask again.\",\"input_schema\":{\"type\":\"object\"}}]");
+            try std.testing.expect((try storage.configure(&update, .{})) == .accepted);
+            try expectOfferStale(&storage, replaced, true);
+            const binding = try admitMessage(&storage, &tmp, "app-replace-message", replaced);
+            try expectFrozenToolNames(&storage, binding, names);
+            try expectFrozenDescription(&storage, binding, "ask", "Ask again.");
+
+            try update.key.set("app-clear");
+            declareAppTools(&update.configuration, "[]");
+            try std.testing.expect((try storage.configure(&update, .{})) == .accepted);
+            try expectOfferStale(&storage, cleared, true);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "app-clear-message", cleared), &.{"bash"});
         }
     }.run);
 }
@@ -1677,8 +1786,7 @@ test "SH-169 a Session whose lane declares no app set is never stale for its app
             defer storage.close() catch unreachable;
             var buffer: [128]u8 = undefined;
             const root = try createRoot(&storage, "sh156-root", null, &buffer);
-            const stale = try store_testing.queryU64(&storage, "SELECT CASE WHEN (" ++ tool_offer_domain.stale_sql ++ ") THEN 1 ELSE 0 END FROM session s WHERE s.session_ref=?1", .{root});
-            try std.testing.expectEqual(@as(u64, 0), stale);
+            try expectOfferStale(&storage, root, false);
         }
     }.run);
 }
