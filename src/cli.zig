@@ -325,29 +325,15 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
             try out.interface.flush();
         } else try checkStore(init, parsed.get("store")),
         .host_start, .host_pause, .host_status => try host(init, command, parsed),
-        .mcp_sign_in, .mcp_sign_out => try mcpSignIn(init, command, parsed),
-        .mcp_add, .mcp_remove => {
-            var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const selected = try selectedStore(init, parsed.get("store"), &fallback);
-            var failure: start_report.Failure = undefined;
-            mcp_commands.edit(init, if (command == .mcp_add) .add else .remove, selected, parsed.positional.?, parsed.positional_tail, parsed.all("arg"), &failure) catch |err| {
-                if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, .save, &failure, caller_exit.knownError(err));
-                return err;
-            };
-            switch (client.hostStatus(init.io, selected)) {
-                .ready => |ready| diagnoseRetainedHost(selected, savedRetention(ready.settings_digest != null)),
-                else => {},
-            }
-        },
-        .mcp_list => {
-            var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const selected = try selectedStore(init, parsed.get("store"), &fallback);
-            var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const directory = try mcpSignIns(init, "rui mcp list", &directory_buffer);
-            var output: JsonOutput = undefined;
-            try mcp_commands.list(init, selected, directory, output.init(init.io, .stdout));
-            try output.finish();
-        },
+        .mcp_list => try manageMcp(init, .list, parsed),
+        .mcp_get => try manageMcp(init, .get, parsed),
+        .mcp_add => try manageMcp(init, .add, parsed),
+        .mcp_update => try manageMcp(init, .update, parsed),
+        .mcp_enable => try manageMcp(init, .enable, parsed),
+        .mcp_disable => try manageMcp(init, .disable, parsed),
+        .mcp_remove => try manageMcp(init, .remove, parsed),
+        .mcp_sign_in => try manageMcp(init, .sign_in, parsed),
+        .mcp_sign_out => try manageMcp(init, .sign_out, parsed),
         .mcp_reload => {
             var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
             try reloadTools(init.io, init.gpa, try selectedStore(init, parsed.get("store"), &fallback), parsed.positional);
@@ -1213,14 +1199,55 @@ fn mcpSignIns(init: std.process.Init, words: []const u8, buffer: []u8) error{Rep
     };
 }
 
-fn mcpSignIn(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
+fn manageMcp(init: std.process.Init, command: mcp_commands.Command, parsed: *const cli_args.Parsed) !void {
     var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const selected = try selectedStore(init, parsed.get("store"), &fallback);
-    const name = parsed.positional.?;
-    const words = if (command == .mcp_sign_out) "rui mcp sign-out" else "rui mcp sign-in";
+    var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
+    var arena = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const config = try mcp_commands.configuration(init.io, gpa, command, parsed.positional_tail, parsed.all("arg"), parsed.get("config-file"));
+    var body: std.Io.Writer.Allocating = .init(gpa);
+    try mcp_commands.writeCommand(&body.writer, command, parsed.positional, config);
+    const reply = @import("mcp_client.zig").request(init.io, wiping.allocator(), selected, body.written()) catch |err| switch (err) {
+        error.HostAbsent => return offlineMcp(init, selected, command, parsed.positional, config),
+        else => return err,
+    };
+    defer wiping.allocator().free(reply);
+    const result = try std.json.parseFromSliceLeaky(struct { @"error": ?[]const u8 = null }, gpa, reply, .{ .ignore_unknown_fields = true });
+    var output: JsonOutput = undefined;
+    const writer = output.init(init.io, .stdout);
+    try writer.writeAll(std.mem.trimEnd(u8, reply, "\r\n"));
+    try writer.writeAll("\n");
+    try output.finish();
+    if (result.@"error") |detail| {
+        stderr.diagnostic("{s}: {s}\n", .{ command.words(), detail });
+        return error.Reported;
+    }
+}
+
+fn offlineMcp(init: std.process.Init, selected: []const u8, command: mcp_commands.Command, server: ?[]const u8, config: ?[]const u8) !void {
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const directory = try mcpSignIns(init, words, &directory_buffer);
-    if (command == .mcp_sign_out) return mcp_commands.signOut(init, selected, name, directory);
+    switch (command) {
+        .add, .update, .enable, .disable, .remove => {
+            var failure: start_report.Failure = undefined;
+            mcp_commands.edit(init, command, selected, server.?, config, &failure) catch |err| {
+                if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, .save, &failure, caller_exit.knownError(err));
+                return err;
+            };
+            return;
+        },
+        .list, .get => {
+            const directory = try mcpSignIns(init, command.words(), &directory_buffer);
+            var output: JsonOutput = undefined;
+            try mcp_commands.list(init, selected, directory, server, output.init(init.io, .stdout));
+            return output.finish();
+        },
+        .sign_in, .sign_out => {},
+    }
+    const name = server.?;
+    const directory = try mcpSignIns(init, command.words(), &directory_buffer);
+    if (command == .sign_out) return mcp_commands.signOut(init, selected, name, directory);
     var interrupt = LoginInterrupt.init();
     defer interrupt.deinit();
     mcp_commands.signIn(init, selected, name, directory, .{ .fd = std.Io.File.stdin().handle, .read = readStdin }, loginInterrupted) catch |err| {

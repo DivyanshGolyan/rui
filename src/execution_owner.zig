@@ -73,8 +73,10 @@ pub const Execution = struct {
     pub fn mcpStatuses(self: *const Execution, rows: *[host_settings.max_mcp_servers]host_reply.ToolServerStatus) usize {
         const owner = self.relist orelse return 0;
         var count: usize = 0;
-        for (owner.servers, 0..) |*server, index| {
-            rows[count] = .{ .server = server.name(), .status = owner.status(index), .listen = owner.streamState(index) };
+        owner.lock();
+        defer owner.unlock();
+        for (owner.servers.slice(), 0..) |server, index| {
+            rows[count] = .{ .server = server.label, .status = owner.status(index), .listen = owner.streamState(index) };
             count += 1;
         }
         return count;

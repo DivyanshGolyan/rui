@@ -15,7 +15,10 @@ const response_limit = 64 * 1024;
 const Url = Bounded(auth_record.max_url_bytes);
 pub const max_link_bytes = 8 * 1024;
 
+pub const wait_minutes = 30;
+
 pub const Net = struct {
+    cancelled: ?*const fn () bool = null,
     trust: http.Trust = .system,
     proxy: ?http.Proxy = null,
     connect_ns: u64 = 15 * std.time.ns_per_s,
@@ -257,17 +260,25 @@ pub fn run(io: std.Io, configured: []const u8, client: ?grant.Client, path: []co
     var listener = loopback.listen(io, &registration.redirect_ports);
     defer if (listener) |*server| server.deinit(io);
     const port = if (listener) |server| server.socket.address.getPort() else registration.redirect_ports[0];
+    const link = try prepare(io, configured, client, port, net, rooms);
+    display(Shown{ .link = link }) catch |err| return narrow(err);
+    if (wait.opener) |opener| opener.open(io, link) catch {};
+    return receive(io, if (listener) |*server| server else null, path, net, wait, rooms, display);
+}
+
+pub fn prepare(io: std.Io, configured: []const u8, client: ?grant.Client, port: u16, net: Net, rooms: *Rooms) RunError![]const u8 {
     var random: [2 * authorize.secret_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &random);
     std.Io.randomSecure(io, &random) catch return error.Unavailable;
     try begin(io, configured, client, null, port, &random, net, &rooms.flow, &rooms.pending);
-    const link = try rooms.pending.link(&rooms.link);
-    display(Shown{ .link = link }) catch |err| return narrow(err);
-    if (wait.opener) |opener| opener.open(io, link) catch {};
+    return try rooms.pending.link(&rooms.link);
+}
+
+pub fn receive(io: std.Io, listener: ?*std.Io.net.Server, path: []const u8, net: Net, wait: Wait, rooms: *Rooms, display: anytype) RunError!void {
     rooms.loop.open();
     defer rooms.loop.close(io);
     const judge: Judge(display) = .{ .io = io, .path = path, .net = net, .rooms = rooms };
-    const arrived = loopback.wait(io, &rooms.loop, if (listener) |*server| server else null, wait.paste, wait.cancelled, wait.wait_ns, judge) catch |err| return narrow(err);
+    const arrived = loopback.wait(io, &rooms.loop, listener, wait.paste, wait.cancelled, wait.wait_ns, judge) catch |err| return narrow(err);
     switch (arrived) {
         .browser => |connection| connection.answer(io, loopback.page_signed_in),
         .pasted => {},
@@ -367,6 +378,7 @@ fn send(io: std.Io, outgoing: Outgoing, net: Net, room: *Room) ?Answer {
         .proxy = net.proxy,
         .connect_timeout_ns = net.connect_ns,
         .total_timeout_ns = net.total_ns,
+        .cancelled = net.cancelled,
     }) catch return null;
     return switch (outcome) {
         .answered => |answer| .{ .status = answer.status, .body = answer.body },
@@ -501,14 +513,22 @@ const TestPerson = struct {
     var at: usize = 0;
     var server_port: u16 = 0;
 
+    fn callback(buffer: []u8, link: []const u8, answer: []const u8, issuer_port: u16) ![]const u8 {
+        const state_at = (std.mem.indexOf(u8, link, "&state=") orelse return error.TestUnexpectedResult) + "&state=".len;
+        const state = link[state_at .. std.mem.indexOfScalarPos(u8, link, state_at, '&') orelse link.len];
+        const port_at = (std.mem.indexOf(u8, link, "127.0.0.1%3A") orelse return error.TestUnexpectedResult) + "127.0.0.1%3A".len;
+        const port = link[port_at .. std.mem.indexOfScalarPos(u8, link, port_at, '%') orelse return error.TestUnexpectedResult];
+        return std.fmt.bufPrint(buffer, "http://127.0.0.1:{s}/auth/callback?{s}&state={s}&iss=http%3A%2F%2F127.0.0.1%3A{d}", .{ port, answer, state, issuer_port });
+    }
+
     fn display(shown: Shown) !void {
         switch (shown) {
             .link => |link| {
-                const state_at = (std.mem.indexOf(u8, link, "&state=") orelse return error.TestUnexpectedResult) + "&state=".len;
-                const state = link[state_at .. std.mem.indexOfScalarPos(u8, link, state_at, '&') orelse link.len];
-                const port_at = (std.mem.indexOf(u8, link, "127.0.0.1%3A3341") orelse return error.TestUnexpectedResult) + "127.0.0.1%3A".len;
-                const port = link[port_at..][0..5];
-                pasted_len = (try std.fmt.bufPrint(&pasted, "not it\nhttp://127.0.0.1:{s}/auth/callback?code=code-1&state={s}&iss=http%3A%2F%2F127.0.0.1%3A{d}\n", .{ port, state, server_port })).len;
+                const prefix = "not it\n";
+                @memcpy(pasted[0..prefix.len], prefix);
+                const url = try callback(pasted[prefix.len..], link, "code=code-1", server_port);
+                pasted[prefix.len + url.len] = '\n';
+                pasted_len = prefix.len + url.len + 1;
                 at = 0;
             },
             .stray_paste => {},
@@ -587,4 +607,81 @@ test "a configured client signs in without registering, and its secret goes to t
     const stored = (try auth_file.read(path, &room.file)).?;
     try std.testing.expectEqualStrings("own-app", stored.client().id);
     try std.testing.expectEqualStrings("own-secret", stored.client().secret.?);
+}
+
+fn browserAnswer(auth: *@import("Auth.zig"), url: []const u8, link: []const u8, issuer_port: u16, answer: []const u8, status: u16) !void {
+    const io = std.testing.io;
+    var buffer: [1024]u8 = undefined;
+    const callback = try TestPerson.callback(&buffer, link, answer, issuer_port);
+    var response: [1024]u8 = undefined;
+    const outcome = try http.exchange(io, .{
+        .url = callback,
+        .method = .get,
+        .fields = &.{},
+        .body = "",
+        .response = &response,
+        .connect_timeout_ns = std.time.ns_per_s,
+        .total_timeout_ns = 5 * std.time.ns_per_s,
+    });
+    try std.testing.expect(outcome == .answered and outcome.answered.status == status);
+    const started = std.Io.Clock.Timestamp.now(io, .boot);
+    while (auth.status(url) == .pending) {
+        if (started.durationTo(std.Io.Clock.Timestamp.now(io, .boot)).raw.nanoseconds > std.time.ns_per_s) return error.TimedOut;
+        try std.Thread.yield();
+    }
+}
+
+test "Host sign-in returns a browser link, stores the callback, revokes and cancels pending work" {
+    const Auth = @import("Auth.zig");
+    const hs = @import("../host_settings.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const fixture = try gpa.create(Fixture);
+    defer gpa.destroy(fixture);
+    const prepare_only = Fixture.sign_in[0..3].*;
+    try fixture.start(&(Fixture.sign_in ++ [_]Fixture.Served{.revoked} ++ prepare_only ++ prepare_only ++ prepare_only));
+    defer fixture.stop();
+    const url = try fixture.url();
+    var server: hs.McpServer = .{};
+    try server.url.text.set(url);
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const Notifications = struct {
+        endpoint: []const u8,
+        calls: usize = 0,
+
+        fn notify(raw: *anyopaque, name: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(std.mem.eql(u8, name, self.endpoint));
+            self.calls += 1;
+        }
+    };
+    var notifications: Notifications = .{ .endpoint = url };
+    var auth: Auth = .{
+        .init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = gpa, .io = io, .environ_map = &environment, .preopens = .empty },
+        .directory = std.fs.path.dirname(try fixture.recordPath()).?,
+        .on_signed_in = .{ .context = &notifications, .notify = Notifications.notify },
+    };
+    defer auth.deinit();
+    const link = try auth.signIn(gpa, "local", &server, null);
+    defer gpa.free(link);
+    try std.testing.expectEqual(Auth.Status.pending, auth.status(url));
+    try browserAnswer(&auth, url, link, fixture.script.port, "code=code-1", 200);
+    try std.testing.expectEqual(Auth.Status.succeeded, auth.status(url));
+    try std.testing.expectEqual(SignedOut.revoked, try auth.signOut(&server, null));
+    try std.testing.expectEqual(1, notifications.calls);
+    try std.testing.expectEqual(Auth.Status.idle, auth.status(url));
+    const denied = try auth.signIn(gpa, "local", &server, null);
+    defer gpa.free(denied);
+    try browserAnswer(&auth, url, denied, fixture.script.port, "error=access_denied", 400);
+    try std.testing.expectEqual(Auth.Status.failed, auth.status(url));
+    try std.testing.expectEqual(SignedOut.absent, try auth.signOut(&server, null));
+    gpa.free(try auth.signIn(gpa, "local", &server, null));
+    try std.testing.expectEqual(SignedOut.absent, try auth.signOut(&server, null));
+    try std.testing.expectEqual(1, notifications.calls);
+    try std.testing.expectEqual(Auth.Status.idle, auth.status(url));
+    gpa.free(try auth.signIn(gpa, "local", &server, null));
+    try std.testing.expectEqual(Auth.Status.pending, auth.status(url));
 }

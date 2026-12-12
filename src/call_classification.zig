@@ -305,7 +305,7 @@ pub const CallSettlement = union(enum) {
     pub fn of(facts: *const CallFacts, permission_mode: bool, item_position: u64) CallSettlement {
         if (classifyCall(facts)) |code| return .{ .rejected = code };
         const tool = &facts.tool.?;
-        const authorized = !tool.runner().asksFirst() or permission_mode;
+        const authorized = !tool.asksFirst() or permission_mode;
         return .{ .action = .{
             .authorized = authorized,
             .approval_position = if (authorized) null else item_position,

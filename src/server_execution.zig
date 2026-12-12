@@ -113,7 +113,7 @@ const AuthWorker = struct {
             };
         }
     };
-    const McpEnded = struct { server: usize, ended: auth_machine.Ended };
+    const McpEnded = struct { server: *server_mcp_settings.Server, ended: auth_machine.Ended };
 
     const Job = union(enum) { acquire: providers.Authentication, refresh: providers.Credential.Refresh };
     const State = union(enum) { idle, requested: Job, ready, in_use, refreshed: bool, failed: anyerror };
@@ -233,7 +233,10 @@ const BashWork = union {
     prepared_cleanup: bash.PreparedCleanup,
 };
 
+const McpToolCalls = @import("server_mcp_tools.zig").Calls;
+
 const Run = struct {
+    mcp_tools: McpToolCalls = .{},
     shared: Shared,
     settings: Settings,
     execution: *execution_owner.Execution,
@@ -293,6 +296,7 @@ pub const CatalogUrl = union(enum) {
 };
 
 pub const Settings = struct {
+    mcp_management: ?*@import("mcp_management.zig").Manager = null,
     bash_path: []const u8 = server_host.default_bash_path,
     bash_timeout_ms: u64 = server_host.default_bash_timeout_ms,
     background_after_ms: u64 = @import("host_settings.zig").default_background_after_ms,
@@ -1099,6 +1103,7 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     defer github_pr_watches.shutdown(toolResults(run));
     var timers: server_timer.Calls = .{};
     defer timers.shutdown(run.shared.allocator);
+    defer _ = run.mcp_tools.service(true);
 
     serveTurns(run, workspace, reactor, &mcp_calls, &github_pr_watches, &timers, attempts);
 }
@@ -1302,12 +1307,13 @@ const NativeTurn = struct {
             }
         }
         const sign_in_progress = serviceSignIns(self.run);
-        const relist_progress = serviceRelist(self.run);
         const mcp_progress = self.mcp.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers);
+        const management_progress = self.run.mcp_tools.service(false);
+        const relist_progress = serviceRelist(self.run);
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
-        return advanceBash(self.run, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress or timer_progress or sign_in_progress;
+        return advanceBash(self.run, self.workspace) or mcp_progress or management_progress or relist_progress or image_progress or watch_progress or timer_progress or sign_in_progress;
     }
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
@@ -1370,7 +1376,7 @@ const NativeTurn = struct {
     }
 
     pub fn workInFlight(self: *const NativeTurn) bool {
-        if (self.run.slots.occupied != 0 or self.mcp.any()) return true;
+        if (self.run.slots.occupied != 0 or self.mcp.any() or self.run.mcp_tools.first != null) return true;
         if (self.watches) |watches| if (watches.any()) return true;
         if (self.timers) |timers| if (timers.any()) return true;
         return if (self.images) |images| images.any() else false;
@@ -1383,7 +1389,7 @@ const NativeTurn = struct {
     }
 
     pub fn hasBash(self: *const NativeTurn) bool {
-        return runsBash(&self.run.slots) or self.mcp.any() or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
+        return runsBash(&self.run.slots) or self.mcp.any() or self.run.mcp_tools.first != null or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
     }
 
     pub noinline fn applyOwedStops(self: *NativeTurn) error{Fence}!bool {
@@ -1403,7 +1409,7 @@ const NativeTurn = struct {
     }
 
     pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
-        const active_slots = ActiveSlots{ .slots = &self.run.slots, .mcp = self.mcp, .images = self.images, .watches = self.watches, .timers = self.timers };
+        const active_slots = ActiveSlots{ .slots = &self.run.slots, .mcp = self.mcp, .mcp_tools = self.run.mcp_tools, .images = self.images, .watches = self.watches, .timers = self.timers };
         const active_actions = store_module.ActiveOperationFilter{
             .context = &active_slots,
             .containsFn = activeActionContains,
@@ -2108,6 +2114,7 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
 }
 
 const ActiveSlots = struct {
+    mcp_tools: McpToolCalls = .{},
     slots: *SlotTable,
     mcp: ?*const server_mcp.Calls = null,
     images: ?*const server_read_image.Calls = null,
@@ -2126,6 +2133,7 @@ fn activeOperationContains(context: *const anyopaque, operation_id: u64) bool {
 
 fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
     const active: *const ActiveSlots = @ptrCast(@alignCast(context));
+    if (active.mcp_tools.contains(action_id)) return true;
     if (active.mcp) |mcp| if (mcp.contains(action_id)) return true;
     if (active.images) |images| if (images.contains(action_id)) return true;
     if (active.watches) |watches| if (watches.contains(action_id)) return true;
@@ -2297,6 +2305,7 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
             .stop_action => runStopAction(run, input),
             .read_transcript => runCoreRead(run, input, run.shared.store, read_transcript),
             .search_sessions => runCoreRead(run, input, run.shared.store, search_sessions),
+            .list_mcp_servers, .configure_mcp_server => run.mcp_tools.admit(attempts, run.shared.allocator, run.shared.io, run.settings.mcp_management, input),
             .list_models => runCoreRead(run, input, run, ListModels),
             .start_agent => runStartAgent(run, input),
             .skill => runSkill(run, input),

@@ -145,6 +145,7 @@ recover_line: [slash_commands_shared.recover_line_bytes]u8 = undefined,
 reader: Task = .{},
 skills: skill_completion.Reads = .{},
 menu: slash_menu.Menu = .{},
+open_mcp: bool = false,
 skill_task: Task = .{},
 skill_job: SkillJob = .{},
 skill_read: SkillRead = clientSkills,
@@ -1590,6 +1591,10 @@ fn presentState(self: *Self, ctx: *vxfw.EventContext) void {
 }
 
 fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
+    if (self.open_mcp) {
+        self.open_mcp = false;
+        try self.app_hooks.root.openMcp(ctx);
+    }
     self.presentState(ctx);
     if (self.presence == .here and try self.serviceSkills()) ctx.redraw = true;
     try self.screen.prepare();
@@ -2575,6 +2580,7 @@ fn slashCommand(self: *Self, text: []const u8) !void {
     })) {
         .say => |said| self.notice.update(.{ .post = said }),
         .new_session => try self.newChat(),
+        .mcp => self.open_mcp = true,
         .model => self.requestFooterChoice(.model),
         .archive => try self.perform(.archive),
         .unarchive => try self.converse(.unarchive),
@@ -5879,6 +5885,16 @@ test "every way out of the conversation ends consent, from the card, and keeps t
         try std.testing.expect(!held.self.app_consent.asking());
         try std.testing.expectEqualStrings("kept", held.self.input.composition().bytes);
     }
+}
+
+test "MCP panel opens from /mcp without submitting a message" {
+    const held = try HeldFrontend.withEmptySkills();
+    defer held.destroy();
+    try held.keys("/mcp\r");
+    try std.testing.expect(held.root.input.settingsOpen());
+    try std.testing.expect(held.root.settings_page.shownPage() == .mcp);
+    try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
+    try std.testing.expect(held.self.pending.command() == null);
 }
 
 test "dismissing a slash menu or running a built-in command keeps the composer attachment" {

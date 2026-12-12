@@ -114,7 +114,7 @@ Bash runs with your user's full privileges, not in a sandbox.
 Approval settings are per Session.
 An `ask` Session needs your application to review `approval_requested` entries and call `session.decide` before the command can run.
 
-Use `settings.tools.mcp` to register named MCP servers and choose their discovered tool names in the Session's `tools`.
+Use `settings.tools.mcp` to register named MCP servers at startup. Use `rui.mcp` to manage them while the Host is running. Default Sessions can discover tools through `find_tools` as servers come online. Pass `tools` to restrict a Session to a specific list.
 A Host can run local stdio servers alongside HTTP servers (HTTPS, or plain HTTP on loopback). Each name selects one transport.
 
 ```ts
@@ -139,7 +139,7 @@ const tools = {
 The Host passes each argument directly to the executable. Without `cwd`, it uses the Host directory for every call.
 The child receives a fixed system `PATH` and the configured environment entries. Set `stdio.env.PATH` to use another search path.
 Environment values use the existing secret sources and accept 1 to 1024 visible ASCII bytes. The TypeScript SDK can pass a literal as `{ value: "…" }` through its settings pipe.
-From the CLI, `rui mcp add local /opt/example/bin/mcp-server --arg --stdio` saves a local server and `rui mcp add web https://mcp.example.com/mcp` saves an HTTP one; `rui mcp remove NAME` deletes it. Set `cwd`, `env`, `bearerToken` and the rest with `--set` or in the settings document.
+From the CLI, `rui mcp add local /opt/example/bin/mcp-server --arg --stdio` saves a local server and `rui mcp add web https://mcp.example.com/mcp` saves an HTTP one; `rui mcp remove NAME` deletes it. Supply the complete server object with `rui mcp add NAME --config-file FILE` or `rui mcp update NAME --config-file FILE` to set `cwd`, `env`, `bearerToken` and other fields. See [Managing MCP servers](using-rui.md#managing-mcp-servers) for live edits and persistence.
 
 An HTTP server that signs in with OAuth needs no `bearerToken`: run `rui mcp sign-in web` once, open the link it prints, and the Host uses that sign-in, renewing it as it expires. `rui mcp sign-out web` ends it, and `rui mcp list` shows each saved server and whether it is signed in. The sign-in is kept beside the Host in `~/.config/rui/mcp` (or `RUI_MCP_SIGN_IN_DIR`), not in the Store.
 Rui registers itself with the server's sign-in service. If that service only accepts a client you registered yourself, set the server's `oauthClient.id`, and `oauthClient.secret` (an `env` or `file` source) if it gave you a secret.

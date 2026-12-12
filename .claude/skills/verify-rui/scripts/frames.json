@@ -5995,6 +5995,51 @@
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "settings-mcp",
+      "note": "The chat shortcut opens Host MCP servers without sending a message.",
+      "open": "New chat navigation",
+      "needs": ["appcmds-agent-commands"],
+      "steps": [
+        {"text": "/mcp"},
+        {"keys": ["Enter"]},
+        {"wait": "MCP servers"},
+        {"gone": "Reading servers"}
+      ],
+      "expect": ["Add HTTP", "Add stdio", "Refresh"],
+      "absent": ["Unknown command", "Unreadable Host reply", "No reply"]
+    },
+    {
+      "name": "settings-mcp-http",
+      "note": "Settings opens the HTTP server form next to Connections.",
+      "open": "Fix retry deadline",
+      "needs": ["settings-mcp"],
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"mouse": {"at": "MCP servers", "do": "click"}},
+        {"wait": "Add HTTP"},
+        {"gone": "Reading servers"},
+        {"mouse": {"at": "Add HTTP", "do": "click"}},
+        {"wait": "Add HTTP server"}
+      ],
+      "expect": ["URL", "Bearer token", "OAuth client ID", "Save server"]
+    },
+    {
+      "name": "settings-mcp-stdio",
+      "note": "The local server form separates command and arguments.",
+      "open": "New chat navigation",
+      "needs": ["settings-mcp"],
+      "steps": [
+        {"text": "/mcp"},
+        {"keys": ["Enter"]},
+        {"wait": "Add stdio"},
+        {"gone": "Reading servers"},
+        {"mouse": {"at": "Add stdio", "do": "click"}},
+        {"wait": "Add stdio server"}
+      ],
+      "expect": ["Command", "Arguments", "Directory", "Environment", "Save server"]
+    },
+    {
       "name": "settings-connections-editor",
       "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
       "open": "Fix retry deadline",

@@ -355,6 +355,24 @@ pub const Requests = struct {
         };
     }
 
+    pub fn manageMcp(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, command: []const u8) ![]u8 {
+        try self.check();
+        if (command.len > protocol.mcp_manage.max_command_bytes) return error.ValueTooLong;
+        const selected = platform.resolveClientPaths(self.io, store_path) catch |err| switch (err) {
+            error.FileNotFound => return error.HostAbsent,
+            else => return err,
+        };
+        if (hostLockStateAt(self.io, &selected) == .free) return error.HostAbsent;
+        const paths = try resolveClientIdentity(self.io, selected);
+        var body: std.Io.Writer.Allocating = .init(gpa);
+        defer body.deinit();
+        defer std.crypto.secureZero(u8, body.written());
+        try protocol.writeShape(&body.writer, protocol.mcp_manage.request, .{ paths.store_identity.slice(), command });
+        const fd = try openRead(self, &paths, protocol.mcp_manage.path, body.written(), null);
+        defer closeSocket(self.io, fd);
+        return readReportBody(self, fd, gpa, toolsRefusal, null);
+    }
+
     pub fn reloadTools(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, server: ?[]const u8) !ToolsAsked {
         try self.check();
         const paths = try resolveClientPaths(self.io, store_path);
@@ -858,7 +876,11 @@ pub fn hostStatus(io: std.Io, store_path: []const u8) protocol_reply.HostStatus 
 }
 
 pub fn resolveClientPaths(io: std.Io, supplied: []const u8) !platform.Paths {
-    var paths = try platform.resolveClientPaths(io, supplied);
+    return resolveClientIdentity(io, try platform.resolveClientPaths(io, supplied));
+}
+
+fn resolveClientIdentity(io: std.Io, selected: platform.Paths) !platform.Paths {
+    var paths = selected;
     if (paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice())) try resolveMysqlIdentity(io, &paths);
     return paths;
 }
@@ -7992,4 +8014,41 @@ test "shared report reader rejects truncated ordinary and deadline responses" {
         const deadline: ?i128 = if (bounded) std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + std.time.ns_per_s else null;
         try std.testing.expectError(error.TruncatedResponse, readReportBody(.{ .io = io }, pipe[0], std.testing.allocator, modelListRefusal, deadline));
     }
+}
+
+test "MCP management sends once and distinguishes a lost reply from an absent Host" {
+    const Peer = struct {
+        var fd: std.posix.fd_t = undefined;
+        var connections: usize = 0;
+        fn connect(_: ?*anyopaque, _: *const std.Io.net.UnixAddress) std.Io.net.UnixAddress.ConnectError!std.Io.net.Socket.Handle {
+            connections += 1;
+            return fd;
+        }
+    };
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    var lease = try platform.StoreLease.acquire(io, root);
+    defer lease.release();
+    const sockets = try socketPair();
+    defer closeTestDescriptor(sockets[1]);
+    Peer.fd = sockets[0];
+    Peer.connections = 0;
+    var vtable = io.vtable.*;
+    vtable.netConnectUnix = Peer.connect;
+    const connected: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    try std.testing.expectEqual(socket_os.Shutdown.done, socket_os.shutdown(sockets[1], std.c.SHUT.WR));
+    const command = "{\"operation\":\"remove\",\"name\":\"docs\"}";
+    try std.testing.expectError(error.TruncatedResponse, @import("mcp_client.zig").request(connected, std.testing.allocator, root, command));
+    try std.testing.expectEqual(1, Peer.connections);
+    var buffer: [4096]u8 = undefined;
+    var used: usize = 0;
+    while (used < buffer.len) {
+        const n = try std.posix.read(sockets[1], buffer[used..]);
+        if (n == 0) break;
+        used += n;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, buffer[0..used], "POST /v1/control/mcp-manage HTTP/1.1\r\n"));
+    try std.testing.expect(std.mem.endsWith(u8, buffer[0..used], "\"command\":" ++ command ++ "}"));
 }

@@ -1,5 +1,4 @@
 const std = @import("std");
-const http = @import("http");
 const os = @import("os");
 const hs = @import("host_settings.zig");
 const host_start = @import("host_start.zig");
@@ -10,22 +9,28 @@ const auth_record = @import("mcp/auth_record.zig");
 const protocol = @import("protocol.zig");
 const flow = @import("mcp/sign_in_flow.zig");
 const loopback = @import("oauth/loopback.zig");
-const grant = @import("oauth/grant.zig");
-const secret_value = @import("secret_value.zig");
 
-pub const wait_minutes = 30;
+pub const wait_minutes = flow.wait_minutes;
 
 pub const Command = enum {
     list,
+    get,
     add,
+    update,
+    enable,
+    disable,
     remove,
     sign_in,
     sign_out,
 
-    fn words(self: Command) []const u8 {
+    pub fn words(self: Command) []const u8 {
         return switch (self) {
             .list => "rui mcp list",
+            .get => "rui mcp get",
             .add => "rui mcp add",
+            .update => "rui mcp update",
+            .enable => "rui mcp enable",
+            .disable => "rui mcp disable",
             .remove => "rui mcp remove",
             .sign_in => "rui mcp sign-in",
             .sign_out => "rui mcp sign-out",
@@ -45,20 +50,28 @@ pub fn authOf(server: *const hs.McpServer, record: anyerror!?*const auth_record.
     };
 }
 
-pub fn list(init: std.process.Init, store: []const u8, directory: []const u8, writer: *std.Io.Writer) !void {
-    const settings = try readSettings(init, .list, store);
+pub fn list(init: std.process.Init, store: []const u8, directory: []const u8, filter: ?[]const u8, writer: *std.Io.Writer) !void {
+    const settings = try readSettings(init, if (filter == null) .list else .get, store);
     defer init.gpa.destroy(settings);
     defer std.crypto.secureZero(u8, std.mem.asBytes(settings));
     defer settings.deinit();
     const scratch = try init.gpa.create(auth_file.Scratch);
     defer init.gpa.destroy(scratch);
     defer std.crypto.secureZero(u8, std.mem.asBytes(scratch));
-    try writer.print("{{\"version\":\"{s}\",\"type\":\"mcp_list\",\"servers\":[", .{protocol.wire_version});
     const servers = &settings.tools.mcp;
-    for (servers.names[0..servers.len], servers.values[0..servers.len], 0..) |*name, *server, index| {
+    const first = if (filter) |wanted| match: {
+        for (servers.names[0..servers.len], 0..) |*saved, i| {
+            if (std.mem.eql(u8, saved.slice(), wanted)) break :match i;
+        }
+        return refuse(.get, "no MCP server named {s} is saved in this Store's Host settings.", .{wanted});
+    } else 0;
+    const end = if (filter != null) first + 1 else servers.len;
+    try writer.print("{{\"version\":\"{s}\",\"type\":\"mcp_list\",\"servers\":[", .{protocol.wire_version});
+    for (servers.names[first..end], servers.values[first..end], 0..) |*name, *server, index| {
         if (index != 0) try writer.writeAll(",");
         try writer.writeAll("{\"name\":");
         try std.json.Stringify.value(name.slice(), .{}, writer);
+        try writer.print(",\"enabled\":{}", .{server.enabled.value});
         if (server.stdio) |stdio| {
             try writer.writeAll(",\"command\":");
             try std.json.Stringify.value(stdio.command.slice(), .{}, writer);
@@ -80,34 +93,7 @@ pub fn list(init: std.process.Init, store: []const u8, directory: []const u8, wr
     try writer.writeAll("]}\n");
 }
 
-const Target = struct {
-    url: [hs.Url.max_bytes]u8 = undefined,
-    url_len: usize = 0,
-    path: [std.Io.Dir.max_path_bytes]u8 = undefined,
-    path_len: usize = 0,
-    ca_file: [hs.max_ca_file_bytes]u8 = undefined,
-    ca_file_len: ?usize = null,
-    client_id: [hs.max_mcp_client_id_bytes]u8 = undefined,
-    client_id_len: usize = 0,
-    client_secret: [secret_value.max_key_bytes]u8 = undefined,
-    client_secret_len: ?usize = null,
-
-    fn client(self: *const Target) ?grant.Client {
-        if (self.client_id_len == 0) return null;
-        return .{ .id = self.client_id[0..self.client_id_len], .secret = if (self.client_secret_len) |len| self.client_secret[0..len] else null };
-    }
-
-    fn net(self: *const Target) flow.Net {
-        return .{
-            .trust = if (self.ca_file_len) |len| .{ .ca_file = self.ca_file[0..len] } else .system,
-            .proxy = http.proxyFromEnvironment(),
-        };
-    }
-
-    fn recordPath(self: *const Target) []const u8 {
-        return self.path[0..self.path_len];
-    }
-};
+const Target = @import("mcp/AuthTarget.zig");
 
 pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, directory: []const u8, paste: loopback.Paste, cancelled: *const fn () bool) !void {
     var target: Target = .{};
@@ -172,36 +158,13 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
     const server = for (servers.names[0..servers.len], servers.values[0..servers.len]) |*saved_name, *server| {
         if (std.mem.eql(u8, saved_name.slice(), name)) break server;
     } else return refuse(command, "no MCP server named {s} is saved in this Store's Host settings (tools.mcp). Nothing was changed.", .{name});
-    if (server.stdio != null or server.url.slice().len == 0)
-        return refuse(command, "MCP server {s} is a local process; only an HTTP server has a sign-in. Nothing was changed.", .{name});
-    if (server.bearer_token.source != .default)
-        return refuse(command, "MCP server {s} has a bearerToken setting, which it uses instead of a sign-in; run rui host unset tools.mcp.{s}.bearerToken first. Nothing was changed.", .{ name, name });
-    const url = server.url.slice();
-    @memcpy(target.url[0..url.len], url);
-    target.url_len = url.len;
-    if (command == .sign_in) if (server.oauth_client) |client| {
-        const id = client.id.slice();
-        @memcpy(target.client_id[0..id.len], id);
-        target.client_id_len = id.len;
-        host_start.resolveMcpClientSecret(init, name, server, &failure) catch |err| {
-            if (err != error.SettingsInvalid) return err;
-            return refuse(command, "{s}", .{failure.message.slice()});
-        };
-        if (client.secret.source != .default) {
-            const secret = client.secret.value();
-            @memcpy(target.client_secret[0..secret.len], secret);
-            target.client_secret_len = secret.len;
-        }
+    const ca_file = if (settings.network.ca_file) |*file| file.slice() else null;
+    target.load(init, name, server, command == .sign_in, ca_file, directory, &failure) catch |err| switch (err) {
+        error.NotHttp => return refuse(command, "MCP server {s} is a local process; only an HTTP server has a sign-in. Nothing was changed.", .{name}),
+        error.BearerTokenConfigured => return refuse(command, "MCP server {s} has a bearerToken setting, which it uses instead of a sign-in; run rui host unset tools.mcp.{s}.bearerToken first. Nothing was changed.", .{ name, name }),
+        error.SettingsInvalid => return refuse(command, "{s}", .{failure.message.slice()}),
+        else => return err,
     };
-    if (settings.network.ca_file) |*ca_file| {
-        const bytes = ca_file.slice();
-        @memcpy(target.ca_file[0..bytes.len], bytes);
-        target.ca_file_len = bytes.len;
-    }
-
-    var private = try std.Io.Dir.cwd().createDirPathOpen(init.io, directory, .{ .permissions = .fromMode(0o700) });
-    private.close(init.io);
-    target.path_len = (try auth_file.path(directory, url, &target.path)).len;
 }
 
 pub fn serverValue(writer: *std.Io.Writer, target: []const u8, args: []const []const u8) !void {
@@ -218,18 +181,47 @@ pub fn serverValue(writer: *std.Io.Writer, target: []const u8, args: []const []c
     try writer.writeAll("}}");
 }
 
-pub fn edit(init: std.process.Init, command: Command, store: []const u8, name: []const u8, target: ?[]const u8, args: []const []const u8, failure: *start_report.Failure) !void {
-    var path_buffer: [128]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}", .{name}) catch return refuse(command, "{s} is too long for an MCP server name. Nothing was changed.", .{name});
-    var value: std.Io.Writer.Allocating = .init(init.gpa);
-    defer value.deinit();
-    if (target) |given| serverValue(&value.writer, given, args) catch |err| switch (err) {
+pub fn configuration(io: std.Io, gpa: std.mem.Allocator, command: Command, target: ?[]const u8, args: []const []const u8, file: ?[]const u8) !?[]const u8 {
+    if (file) |path| {
+        if (target != null or args.len != 0) return refuse(command, "use --config-file without TARGET or --arg. Nothing was changed.", .{});
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(hs.max_document_bytes)) catch return refuse(command, "--config-file must be readable and at most {d} bytes.", .{hs.max_document_bytes});
+        const object = std.mem.trim(u8, bytes, " \t\r\n");
+        if (!std.mem.startsWith(u8, object, "{") or !try std.json.validate(gpa, object)) return refuse(command, "--config-file must contain one JSON object.", .{});
+        return object;
+    }
+    const given = target orelse return null;
+    var value: std.Io.Writer.Allocating = .init(gpa);
+    serverValue(&value.writer, given, args) catch |err| switch (err) {
         error.ArgumentsNeedCommand => return refuse(command, "--arg passes arguments to a local command; a URL takes none. Nothing was changed.", .{}),
         else => return err,
     };
-    host_start.savedEditExpecting(init, store, path, if (target != null) value.written() else null, if (command == .add) .absent else .present, failure) catch |err| switch (err) {
+    return value.written();
+}
+
+pub fn writeCommand(writer: *std.Io.Writer, command: Command, name: ?[]const u8, config: ?[]const u8) !void {
+    try writer.print("{{\"operation\":\"{s}\"", .{@tagName(command)});
+    if (name) |server| {
+        try writer.writeAll(",\"name\":");
+        try std.json.Stringify.value(server, .{}, writer);
+    }
+    if (config) |value| {
+        try writer.writeAll(",\"config\":");
+        try writer.writeAll(value);
+    }
+    try writer.writeAll("}");
+}
+
+pub fn edit(init: std.process.Init, command: Command, store: []const u8, name: []const u8, config: ?[]const u8, failure: *start_report.Failure) !void {
+    if (!hs.validName(name)) return refuse(command, "invalid MCP server name. Nothing was changed.", .{});
+    var path_buffer: [128]u8 = undefined;
+    const result = switch (command) {
+        .enable, .disable => host_start.savedEditExpecting(init, store, try std.fmt.bufPrint(&path_buffer, "tools.mcp.{s}.enabled", .{name}), if (command == .enable) "true" else "false", .present, failure),
+        .add, .update, .remove => host_start.replaceMcp(init, store, name, config, if (command == .add) .absent else .present, failure),
+        else => unreachable,
+    };
+    result catch |err| switch (err) {
         error.SavedPresence => return switch (command) {
-            .add => refuse(command, "MCP server {s} is already saved; run rui mcp remove {s} first to replace it. Nothing was changed.", .{ name, name }),
+            .add => refuse(command, "MCP server {s} is already saved; use rui mcp update {s} to replace it. Nothing was changed.", .{ name, name }),
             else => refuse(command, "no MCP server named {s} is saved in this Store's Host settings. Nothing was changed.", .{name}),
         },
         else => return err,
@@ -329,4 +321,22 @@ test "rui mcp add saves a URL as an HTTP server and anything else as a local com
     try std.testing.expectEqualStrings("{\"stdio\":{\"command\":\"mcp-agent\",\"args\":[\"--flag\",\"a \\\"quoted\\\" arg\"]}}", writer.buffered());
     writer = .fixed(&buffer);
     try std.testing.expectError(error.ArgumentsNeedCommand, serverValue(&writer, "http://127.0.0.1:8765/mcp", &.{"x"}));
+}
+
+test "mcp management emits just the operation for list, names for actions and nested configuration for replacements" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const config = try configuration(std.testing.io, arena.allocator(), .update, "node", &.{ "a b", "--json" }, null);
+    var buffer: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeCommand(&writer, .update, "docs", config);
+    try std.testing.expectEqualStrings(
+        \\{"operation":"update","name":"docs","config":{"stdio":{"command":"node","args":["a b","--json"]}}}
+    , writer.buffered());
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeCommand(&writer, .list, null, null);
+    try std.testing.expectEqualStrings("{\"operation\":\"list\"}", writer.buffered());
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeCommand(&writer, .sign_in, "docs", null);
+    try std.testing.expectEqualStrings("{\"operation\":\"sign_in\",\"name\":\"docs\"}", writer.buffered());
 }

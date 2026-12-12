@@ -11,7 +11,6 @@ pub const Listen = struct {
     pub const Asked = std.StaticBitSet(hs.max_mcp_servers);
 
     allocator: std.mem.Allocator,
-    servers: []const mcp_servers.Server,
     seed: u64,
     lines: [hs.max_mcp_servers]listen.Line = @splat(.{}),
     cells: [hs.max_mcp_servers]?Cell = @splat(null),
@@ -63,8 +62,8 @@ pub const Listen = struct {
         }
     };
 
-    pub fn init(allocator: std.mem.Allocator, servers: []const mcp_servers.Server, seed: u64) Listen {
-        return .{ .allocator = allocator, .servers = servers, .seed = seed };
+    pub fn init(allocator: std.mem.Allocator, seed: u64) Listen {
+        return .{ .allocator = allocator, .seed = seed };
     }
 
     pub fn deinit(self: *Listen) void {
@@ -74,10 +73,18 @@ pub const Listen = struct {
         }
     }
 
-    pub fn service(self: *Listen, now_ms: u64) Asked {
+    pub fn discard(self: *Listen, index: usize, last: usize) void {
+        if (self.cells[index]) |cell| cell.close(self.allocator, self.observed_ms);
+        self.cells[index] = self.cells[last];
+        self.lines[index] = self.lines[last];
+        self.cells[last] = null;
+        self.lines[last] = .{};
+    }
+
+    pub fn service(self: *Listen, servers: []const *mcp_servers.Server, now_ms: u64) Asked {
         self.observed_ms = now_ms;
         var asked: Asked = .empty;
-        for (0..self.servers.len) |index| {
+        for (0..servers.len) |index| {
             while (self.cells[index]) |cell| {
                 const event = cell.advance() orelse break;
                 if (self.lines[index].step(event, now_ms, self.seedFor(index, now_ms))) asked.set(index);
@@ -87,7 +94,7 @@ pub const Listen = struct {
                 _ = self.lines[index].step(.timed_out, now_ms, self.seedFor(index, now_ms));
                 self.settleCell(index);
             }
-            const server = &self.servers[index];
+            const server = servers[index];
             const link = server.link();
             if (self.cells[index] == null and (link == .http or link == .connected) and self.lines[index].due(now_ms)) {
                 const id = self.lines[index].begin(now_ms);
@@ -101,9 +108,9 @@ pub const Listen = struct {
         return asked;
     }
 
-    pub fn wakeAt(self: *const Listen) ?u64 {
+    pub fn wakeAt(self: *const Listen, servers: []const *mcp_servers.Server) ?u64 {
         var earliest: ?u64 = null;
-        for (self.lines[0..self.servers.len], self.servers) |*line, *server| {
+        for (self.lines[0..servers.len], servers) |*line, server| {
             const link = server.link();
             if (line.state == .off and link != .http and link != .connected) continue;
             const at = line.wakeAt() orelse continue;

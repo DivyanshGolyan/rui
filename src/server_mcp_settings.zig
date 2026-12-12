@@ -19,7 +19,29 @@ pub const spawn_transient_fds = 4;
 
 pub const default_timeout_ms = hs.default_mcp_call_timeout_ms;
 
+pub const Registry = struct {
+    entries: [hs.max_mcp_servers]*Server = undefined,
+    len: usize = 0,
+    retired: ?*Server = null,
+
+    pub fn slice(self: *const Registry) []const *Server {
+        return self.entries[0..self.len];
+    }
+
+    pub fn indexOf(self: *const Registry, name: []const u8) ?usize {
+        for (self.slice(), 0..) |server, index| if (std.mem.eql(u8, server.name(), name)) return index;
+        return null;
+    }
+};
+
 pub const Server = struct {
+    pins: usize = 0,
+    fallback: ?*Server = null,
+    next_retired: ?*Server = null,
+    dynamic: bool = false,
+    auth_required: bool = false,
+    listing_generation: ?u64 = null,
+
     label: protocol.Bounded(hs.max_mcp_name_bytes) = .{},
     timeout_ms: u64 = default_timeout_ms,
     background_after_ms: ?u64,
@@ -27,6 +49,67 @@ pub const Server = struct {
         http: Http,
         stdio: Stdio,
     } = .{ .http = .{} },
+
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const task_prefix = "@1:";
+    const TaskKey = [task_prefix.len + encoder.calcSize(Sha256.digest_length)]u8;
+
+    comptime {
+        std.debug.assert(@sizeOf(TaskKey) <= @import("tool_record.zig").max_server_bytes);
+    }
+
+    fn hashField(hash: *Sha256, value: []const u8) void {
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, value.len, .big);
+        hash.update(&length);
+        hash.update(value);
+    }
+
+    pub fn taskKey(self: *const Server) TaskKey {
+        var hash = Sha256.init(.{});
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&hash));
+        hashField(&hash, self.name());
+        switch (self.transport) {
+            .http => |*connection| {
+                hashField(&hash, "http");
+                hashField(&hash, connection.url.slice());
+            },
+            .stdio => |*stdio| {
+                const launch = &stdio.launch;
+                hashField(&hash, "stdio");
+                hashField(&hash, launch.cwd);
+                var count: [8]u8 = undefined;
+                std.mem.writeInt(u64, &count, launch.argv.len, .big);
+                hash.update(&count);
+                for (launch.argv) |arg| hashField(&hash, std.mem.span(arg.?));
+                var environment: [hs.McpStdio.max_environment + 1][]const u8 = undefined;
+                const entries = environment[0..launch.envp.len];
+                for (launch.envp, entries) |env, *entry| entry.* = std.mem.span(env.?);
+                std.mem.sort([]const u8, entries, {}, struct {
+                    fn less(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.lessThan(u8, a, b);
+                    }
+                }.less);
+                for (entries) |entry| hashField(&hash, entry);
+            },
+        }
+        var digest: [Sha256.digest_length]u8 = undefined;
+        hash.final(&digest);
+        var key: TaskKey = undefined;
+        @memcpy(key[0..task_prefix.len], task_prefix);
+        _ = encoder.encode(key[task_prefix.len..], &digest);
+        return key;
+    }
+
+    pub fn pin(self: *Server) *Server {
+        self.pins += 1;
+        return self;
+    }
+
+    pub fn release(self: *Server) void {
+        self.pins -= 1;
+    }
 
     const Http = struct {
         url: protocol.Bounded(hs.Url.max_bytes) = .{},
@@ -240,56 +323,101 @@ pub const Connections = struct {
     trust: http.Trust = .system,
     proxy: ?http.Proxy = null,
 
-    pub const Refresh = struct { server: usize, path: []const u8, generation: u64, trust: http.Trust, proxy: ?http.Proxy };
+    live: ?*Registry = null,
+    host_directory: []const u8 = "",
+    sign_ins: ?[]const u8 = null,
+
+    pub const Refresh = struct { server: *Server, path: []const u8, generation: u64, trust: http.Trust, proxy: ?http.Proxy };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8) !Connections {
-        const servers = try gpa.alloc(Server, settings.tools.mcp.len);
+        var count: usize = 0;
+        for (settings.tools.mcp.slice()) |*source| count += @intFromBool(source.enabled.value);
+        var result: Connections = .{
+            .servers = try gpa.alloc(Server, count),
+            .host_directory = host_directory,
+            .sign_ins = sign_ins,
+            .trust = if (settings.network.ca_file) |*path| .{ .ca_file = path.slice() } else .system,
+            .proxy = http.proxyFromEnvironment(),
+        };
         var made: usize = 0;
-        var http_client: ?*Transport = null;
-        var scratch: ?*auth_file.Scratch = null;
-        const trust: http.Trust = if (settings.network.ca_file) |*path| .{ .ca_file = path.slice() } else .system;
-        const proxy = http.proxyFromEnvironment();
         errdefer {
-            for (servers[0..made]) |*server| freeServer(gpa, server);
-            gpa.free(servers);
-            if (http_client) |owned| destroyClient(gpa, owned);
-            if (scratch) |owned| destroyScratch(gpa, owned);
+            for (result.servers[0..made]) |*server| freeServer(gpa, server);
+            gpa.free(result.servers);
+            if (result.http_client) |owned| destroyClient(gpa, owned);
+            if (result.scratch) |owned| destroyScratch(gpa, owned);
         }
-        for (servers, settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice(), 1..) |*dest, *name, *source, generation| {
-            dest.* = .{ .timeout_ms = source.call_timeout_ms.value, .background_after_ms = backgroundAfter(settings, source) };
-            dest.label.set(name.slice()) catch unreachable;
-            if (source.stdio) |options| {
-                dest.transport = .{ .stdio = .{ .launch = try StdioLaunch.init(gpa, options, host_directory), .next_generation = generation } };
-            } else {
-                dest.transport.http.url.set(source.url.slice()) catch unreachable;
-                dest.transport.http.token = source.bearer_token.bytes;
-                if (http_client == null) http_client = try createClient(gpa, io, trust, proxy);
-                try dest.attach(http_client.?);
-                if (source.bearer_token.value().len == 0) if (sign_ins) |directory| {
-                    if (scratch == null) scratch = try createScratch(gpa);
-                    const signed = try gpa.create(Server.SignedIn);
-                    errdefer gpa.destroy(signed);
-                    signed.* = .{ .state = undefined, .scratch = scratch.?, .io = io };
-                    try signed.state.init(directory, source.url.slice());
-                    dest.transport.http.sign_in = signed;
-                };
-            }
+        if (sign_ins != null) result.scratch = try createScratch(gpa);
+        for (settings.tools.mcp.slice(), 0..) |*source, index| {
+            if (!source.enabled.value) continue;
+            if (source.stdio == null and result.http_client == null) result.http_client = try createClient(gpa, io, result.trust, result.proxy);
+            try result.configure(gpa, io, &result.servers[made], settings, index, result.http_client);
             made += 1;
         }
-        return .{ .servers = servers, .http_client = http_client, .scratch = scratch, .trust = trust, .proxy = proxy };
+        return result;
+    }
+
+    fn configure(self: Connections, gpa: std.mem.Allocator, io: std.Io, dest: *Server, settings: *const hs.Settings, index: usize, transport: ?*Transport) !void {
+        const source = &settings.tools.mcp.slice()[index];
+        dest.* = .{ .timeout_ms = source.call_timeout_ms.value, .background_after_ms = backgroundAfter(settings, source) };
+        dest.label.set(settings.tools.mcp.names[index].slice()) catch unreachable;
+        if (source.stdio) |options| {
+            dest.transport = .{ .stdio = .{ .launch = try StdioLaunch.init(gpa, options, self.host_directory), .next_generation = index + 1 } };
+        } else {
+            dest.transport.http.url.set(source.url.slice()) catch unreachable;
+            dest.transport.http.token = source.bearer_token.bytes;
+            errdefer dest.transport.http.token.wipe();
+            try dest.attach(transport.?);
+            if (source.bearer_token.value().len == 0) if (self.sign_ins) |directory| {
+                const signed = try gpa.create(Server.SignedIn);
+                errdefer gpa.destroy(signed);
+                signed.* = .{ .state = undefined, .scratch = self.scratch.?, .io = io };
+                try signed.state.init(directory, source.url.slice());
+                dest.transport.http.sign_in = signed;
+            };
+        }
+    }
+
+    pub fn createServer(self: Connections, gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, index: usize) !*Server {
+        const dest = try gpa.create(Server);
+        errdefer gpa.destroy(dest);
+        const transport = if (settings.tools.mcp.slice()[index].stdio == null) try createClient(gpa, io, self.trust, self.proxy) else null;
+        errdefer if (transport) |owned| destroyClient(gpa, owned);
+        try self.configure(gpa, io, dest, settings, index, transport);
+        dest.dynamic = true;
+        return dest;
+    }
+
+    pub fn dispose(gpa: std.mem.Allocator, server: *Server) void {
+        freeServer(gpa, server);
+        if (server.dynamic) {
+            if (server.transport == .http) destroyClient(gpa, server.transport.http.route.?.transport);
+            gpa.destroy(server);
+        } else server.* = .{ .background_after_ms = null };
     }
 
     pub fn nextRefresh(self: Connections) ?Refresh {
-        for (self.servers, 0..) |*server, index| {
-            const signed = signedIn(server) orelse continue;
-            const generation = signed.state.takeRefresh() orelse continue;
-            return .{ .server = index, .path = signed.state.path.slice(), .generation = generation, .trust = self.trust, .proxy = self.proxy };
-        }
+        if (self.live) |live| {
+            for (live.slice()) |server| {
+                if (self.refreshFor(server)) |refresh| return refresh;
+                if (server.fallback) |old| if (self.refreshFor(old)) |refresh| return refresh;
+            }
+            var retired = live.retired;
+            while (retired) |server| : (retired = server.next_retired) {
+                if (server.pins != 0) if (self.refreshFor(server)) |refresh| return refresh;
+            }
+        } else for (self.servers) |*server| if (self.refreshFor(server)) |refresh| return refresh;
         return null;
     }
 
-    pub fn refreshEnded(self: Connections, server: usize, ended: @import("mcp/auth_machine.zig").Ended) void {
-        const signed = signedIn(&self.servers[server]) orelse return;
+    fn refreshFor(self: Connections, server: *Server) ?Refresh {
+        const signed = signedIn(server) orelse return null;
+        const generation = signed.state.takeRefresh() orelse return null;
+        return .{ .server = server.pin(), .path = signed.state.path.slice(), .generation = generation, .trust = self.trust, .proxy = self.proxy };
+    }
+
+    pub fn refreshEnded(_: Connections, server: *Server, ended: @import("mcp/auth_machine.zig").Ended) void {
+        defer server.release();
+        const signed = signedIn(server).?;
         signed.state.refreshEnded(signed.scratch, ended, signed.nowSeconds());
     }
 
@@ -345,33 +473,25 @@ pub const Connections = struct {
         }
     }
 
-    pub fn shutdown(self: Connections, io: std.Io) void {
-        const now = nowMs(io);
-        for (self.servers) |*server| if (server.transport == .stdio) {
-            if (server.transport.stdio.connection) |connection| connection.shutdown(now);
-        };
-        while (true) {
-            var next: ?u64 = null;
-            const observed = nowMs(io);
-            for (self.servers) |*server| if (server.transport == .stdio) {
-                if (server.transport.stdio.connection) |connection| {
-                    connection.step(observed);
-                    if (connection.wakeAt()) |at| next = if (next) |prior| @min(prior, at) else at;
-                }
-            };
-            const at = next orelse break;
-            var empty: [0]std.posix.pollfd = .{};
-            _ = std.posix.poll(&empty, @intCast(@min(25, at -| observed))) catch {};
+    pub fn recoverTask(self: Connections, key: []const u8) ?*Server {
+        if (hs.validName(key)) return self.find(key);
+        if (!std.mem.startsWith(u8, key, Server.task_prefix)) return null;
+        if (self.live) |live| {
+            for (live.slice()) |server| {
+                if (std.mem.eql(u8, &server.taskKey(), key)) return server;
+                if (server.fallback) |old| if (std.mem.eql(u8, &old.taskKey(), key)) return old;
+            }
+        } else for (self.servers) |*server| {
+            if (std.mem.eql(u8, &server.taskKey(), key)) return server;
         }
-    }
-
-    pub fn stdioCount(self: Connections) usize {
-        var count: usize = 0;
-        for (self.servers) |*server| count += @intFromBool(server.transport == .stdio);
-        return count;
+        return null;
     }
 
     pub fn find(self: Connections, name: []const u8) ?*Server {
+        if (self.live) |live| {
+            const server = live.entries[live.indexOf(name) orelse return null];
+            return server.fallback orelse server;
+        }
         for (self.servers) |*server| if (std.mem.eql(u8, server.name(), name)) return server;
         return null;
     }
@@ -425,6 +545,16 @@ test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
     try std.testing.expectEqualStrings("TOKEN=local-key", std.mem.span(launch.envp[0].?));
     try std.testing.expectEqualStrings("PATH=" ++ system_path.fixed, std.mem.span(launch.envp[1].?));
     try std.testing.expectEqualStrings("/host", launch.cwd);
+    const key = local.taskKey();
+    try std.testing.expect(!hs.validName(&key));
+    try std.testing.expect(std.mem.indexOf(u8, &key, "local-key") == null);
+    try std.testing.expect(runtime.recoverTask("local") == local);
+    try std.testing.expect(runtime.recoverTask(&key) == local);
+    try std.testing.expect(runtime.recoverTask("@2:unknown") == null);
+    std.mem.swap(?[*:0]const u8, &launch.envp[0], &launch.envp[1]);
+    try std.testing.expect(runtime.recoverTask(&key) == local);
+    std.mem.swap(?[*:0]const u8, &launch.argv[1], &launch.argv[2]);
+    try std.testing.expect(runtime.recoverTask(&key) == null);
     try std.testing.expectEqual(@as(u64, 17), local.timeout_ms);
     try std.testing.expectEqual(@as(?u64, 5), runtime.find("web").?.background_after_ms);
     try std.testing.expectEqual(@as(?u64, null), local.background_after_ms);

@@ -29,7 +29,7 @@ pub fn writeReload(out: *std.Io.Writer, asked: []const relist.Asked) !void {
     try out.print("Asked {d} MCP server{s} to list {s} tools again: ", .{ asked.len, if (asked.len == 1) "" else "s", if (asked.len == 1) "its" else "their" });
     for (asked, 0..) |each, index| {
         if (index != 0) try out.writeAll(", ");
-        try out.writeAll(each.server);
+        try out.writeAll(each.server.slice());
     }
     try out.writeAll(". New tools can be searched for with find_tools after a server answers.");
 }

@@ -141,6 +141,11 @@ pub const Link = struct {
         return &self.root().input;
     }
 
+    pub fn openMcp(self: Link, ctx: *vxfw.EventContext) !void {
+        try self.root().openSettings(ctx);
+        self.root().settings_page.openMcp();
+    }
+
     pub fn sessionMain(self: Link) bool {
         const shown = self.root();
         return app_input.mainPane(shown.input, shown.session != null, app_input.sideBySide(shown.size.width)) == .session;

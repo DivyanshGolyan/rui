@@ -69,12 +69,19 @@ pub const Ingress = struct {
         if (self.parts_capture) |*capture| capture.close();
         self.content_state = .metadata;
         for (&self.contents) |*field| field.removeTemporaryContent(self.options.io) catch unreachable;
+        if (self.options.expected_kind == .mcp_manage) std.crypto.secureZero(u8, self.metadata.items);
         self.metadata.deinit(self.allocator);
         self.metadata = .empty;
     }
 
     pub fn feed(self: *Ingress, bytes: []const u8) !void {
         if (bytes.len > self.options.content_length - self.received) return error.TrailingInput;
+        if (self.options.expected_kind == .mcp_manage) {
+            if (self.options.content_length > protocol.shapeBytes(protocol.mcp_manage.request)) return error.ValueTooLong;
+            try self.metadata.appendSlice(self.allocator, bytes);
+            self.received += bytes.len;
+            return;
+        }
         for (bytes) |byte| {
             if (self.complete) return error.TrailingInput;
             self.received += 1;
@@ -211,6 +218,7 @@ pub const Ingress = struct {
         const request = &self.request;
         var moved: usize = 0;
         switch (request.*) {
+            .mcp_manage => return request,
             .configure => |*command| moved += self.takeConfiguration(&command.configuration),
             .action_publish => |*command| {
                 self.take(&command.text);
@@ -1530,4 +1538,28 @@ test "SH-67 ordered wire input accepts the part limit and refuses the next part"
             try std.testing.expect((try cursor.next()) == null);
         }
     }
+}
+
+test "MCP management preserves a fragmented nested command until dispatch" {
+    const command =
+        \\{"operation":"add","name":"docs","config":{"stdio":{"command":"demo","args":["x y"],"env":{"TOKEN":{"env":"DEMO_TOKEN"}}}}}
+    ;
+    var body: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer body.deinit();
+    try protocol.writeShape(&body.writer, protocol.mcp_manage.request, .{ "store", command });
+    var retained: ?named_scratch.Owner = null;
+    var ingress: Ingress = undefined;
+    ingress.init(std.testing.allocator, .{
+        .io = std.testing.io,
+        .content_length = body.written().len,
+        .scratch_path = "",
+        .request_number = 1,
+        .retained_scratch = &retained,
+        .expected_kind = .mcp_manage,
+    });
+    defer ingress.deinit();
+    for (body.written(), 0..) |_, i| try ingress.feed(body.written()[i..][0..1]);
+    const request = try ingress.finish();
+    try std.testing.expectEqualStrings(command, request.mcp_manage.command);
+    try std.testing.expectEqualStrings("store", request.store());
 }

@@ -458,7 +458,11 @@ const task_done = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"
 const task_asks = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"input_required\",\"ttlMs\":600000}}");
 const task_proxy_error = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 9\r\n\r\n<h1>503\n";
 const task_cancelled = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
-const TaskCase = enum { completed, unreadable_poll, restart, stop, question, server_gone };
+const TaskCase = enum { completed, live_remove, unreadable_poll, restart, replaced, readded, stop, question, server_gone };
+
+test "live MCP removal keeps an admitted call and its later task on the retiring server" {
+    try runTask(.live_remove);
+}
 
 test "Host MCP task the server holds is polled until its result settles the call once" {
     try runTask(.completed);
@@ -470,6 +474,11 @@ test "Host MCP task outlives a poll answered without the task's state" {
 
 test "Host MCP task survives a Host restart and is polled from the Store" {
     try runTask(.restart);
+}
+
+test "live MCP recovery never polls a replacement under the same name" {
+    try runTask(.replaced);
+    try runTask(.readded);
 }
 
 test "Host MCP Session stop settles a held task and asks the server to cancel it" {
@@ -514,11 +523,11 @@ fn runTask(case: TaskCase) !void {
     const script = try allocator.create(Script);
     defer allocator.destroy(script);
     script.* = .{ .reply = task_created, .more = switch (case) {
-        .completed, .restart => &.{task_done},
+        .completed, .live_remove, .restart => &.{task_done},
         .unreadable_poll => &.{ task_proxy_error, task_done },
         .stop => &.{task_cancelled},
         .question => &.{ task_asks, task_cancelled },
-        .server_gone => &.{},
+        .server_gone, .replaced, .readded => &.{},
     } };
     try script.start();
     defer script.stop();
@@ -543,11 +552,28 @@ fn runTask(case: TaskCase) !void {
     execution_state.init(&custody, null, &host_parts.lifecycle, &host.scratch_used, null);
     const parts: action_attempt.Parts = .{ .store = storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
     const results: tool_result.Results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention };
+    const changed = case == .replaced or case == .readded;
+    var replacement: Script = .{ .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}"), .more = &.{task_done} };
+    if (changed) try replacement.start();
+    defer if (changed) replacement.stop();
+    var owner = @import("server_mcp_relist.zig").Relist.init(allocator, &servers, 1);
+    defer owner.deinit();
+    if (case == .live_remove or changed) owner.enableLive(std.testing.io, &host.mcp_servers);
     var active: mcp.Calls = .{};
     defer active.shutdown(results);
     const work = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?;
     try expectHere(@src(), work == .mcp);
     try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, active.admit(parts, results, host.mcp_servers, work.mcp));
+
+    if (case == .live_remove) {
+        const settings = try allocator.create(@import("host_settings.zig").Settings);
+        defer allocator.destroy(settings);
+        settings.* = .{};
+        defer settings.deinit();
+        try owner.reconcile(settings, "docs", false);
+        try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
+        try std.testing.expect(host.mcp_servers.find("docs") == null);
+    }
 
     const Drive = struct {
         active: *mcp.Calls,
@@ -566,9 +592,9 @@ fn runTask(case: TaskCase) !void {
         }
     };
     const requests: usize = switch (case) {
-        .completed, .restart, .stop => 2,
+        .completed, .live_remove, .restart, .stop => 2,
         .question, .unreadable_poll => 3,
-        .server_gone => 1,
+        .server_gone, .replaced, .readded => 1,
     };
     var drive: Drive = .{ .active = &active, .parts = parts, .results = results, .servers = host.mcp_servers, .script = script, .requests = requests };
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), drive, Drive.held);
@@ -576,8 +602,30 @@ fn runTask(case: TaskCase) !void {
     const sql = store.testing.sqlite_only;
     try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE task_handed_at IS NOT NULL", .{}));
     try std.testing.expectEqual(@as(u64, 0), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
+    var recovered: [1]mcp.Server = undefined;
+    var replacement_url: [128]u8 = undefined;
     switch (case) {
-        .restart => {
+        .restart, .replaced, .readded => {
+            const target = if (changed) try std.fmt.bufPrint(&replacement_url, "http://127.0.0.1:{d}/mcp", .{replacement.port}) else url;
+            if (changed) {
+                const settings = try allocator.create(@import("host_settings.zig").Settings);
+                defer allocator.destroy(settings);
+                settings.* = .{};
+                defer settings.deinit();
+                if (case == .readded) {
+                    try owner.reconcile(settings, "docs", false);
+                    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
+                    try std.testing.expect(host.mcp_servers.find("docs") == null);
+                }
+                settings.tools.mcp.len = 1;
+                try settings.tools.mcp.names[0].set("docs");
+                try settings.tools.mcp.values[0].url.text.set(target);
+                try owner.reconcile(settings, "docs", false);
+                try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
+                try std.testing.expectEqual(.connected, owner.inspectServer("docs").?.status);
+            }
+            recovered[0] = try .testingHttp(&mcp_client, "docs", target, "rotated", 4_000);
+            drive.servers = .{ .servers = &recovered };
             active.shutdown(results);
             try storage.close();
             try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
@@ -589,10 +637,15 @@ fn runTask(case: TaskCase) !void {
             stop.session = session;
             try expectHere(@src(), storage.stopSession(&stop, .{}) == .accepted);
         },
-        .server_gone => drive.servers = .{ .servers = &.{} },
-        .completed, .unreadable_poll, .question => {},
+        .server_gone => {
+            active.shutdown(results);
+            drive.servers = .{};
+        },
+        .completed, .live_remove, .unreadable_poll, .question => {},
     }
+    if (case == .live_remove) try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), drive, Drive.done);
+    if (changed) try std.testing.expectEqual(1, replacement.requests.load(.acquire));
     try expectHere(@src(), !storage.isFenced());
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
     const seen = script.seen[0..script.seen_len];
@@ -601,23 +654,23 @@ fn runTask(case: TaskCase) !void {
     defer parsed.deinit();
     const last = parsed.value.object;
     try std.testing.expectEqualStrings(switch (case) {
-        .completed, .unreadable_poll, .restart => "tasks/get",
+        .completed, .live_remove, .unreadable_poll, .restart => "tasks/get",
         .stop, .question => "tasks/cancel",
-        .server_gone => "tools/call",
+        .server_gone, .replaced, .readded => "tools/call",
     }, last.get("method").?.string);
-    if (case != .server_gone) try std.testing.expectEqualStrings("t-1", last.get("params").?.object.get("taskId").?.string);
+    if (requests > 1) try std.testing.expectEqualStrings("t-1", last.get("params").?.object.get("taskId").?.string);
     const code = switch (case) {
-        .completed, .unreadable_poll, .restart => "succeeded",
-        .stop, .question, .server_gone => "indeterminate",
+        .completed, .live_remove, .unreadable_poll, .restart => "succeeded",
+        .stop, .question, .server_gone, .replaced, .readded => "indeterminate",
     };
     try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1", .{code}));
     const report = try store.testingSessionReportWithProfile(storage, &tmp, session.slice(), 1024 * 1024, .full);
     defer allocator.free(report);
     try expectHere(@src(), std.mem.indexOf(u8, report, switch (case) {
-        .completed, .unreadable_poll, .restart => "task payload",
+        .completed, .live_remove, .unreadable_poll, .restart => "task payload",
         .stop => "stopped",
         .question => "asked a question",
-        .server_gone => "no longer configured",
+        .server_gone, .replaced, .readded => "no longer configured",
     }) != null);
     if (case == .completed) try expectHere(@src(), (try storage.admitNextModelAttempt(.{})) != null);
 }

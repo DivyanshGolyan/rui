@@ -96,6 +96,7 @@ fn factsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: 
 }
 
 pub const Replies = struct {
+    mcp_management: ?*@import("mcp_management.zig").Manager = null,
     io: std.Io,
     allocator: std.mem.Allocator,
     lists: *ModelLists,
@@ -197,6 +198,7 @@ pub const Replies = struct {
             .activity_content => |*command| try Replies.replyActivityContent(self, reply, command, number),
             .skill_suggestions => |*command| try Replies.replySkillSuggestions(self, reply, command),
             .model_list => |*model_request| try Replies.replyModelList(self, reply, model_request),
+            .mcp_manage => |manage| try Replies.replyMcpManage(self, reply, manage.command),
             .tools_reload => |*reload| try Replies.replyToolsReload(self, reply, reload),
             .tools_status => try Replies.replyToolsStatus(self, reply),
         }
@@ -710,13 +712,20 @@ pub const Replies = struct {
         };
     }
 
+    noinline fn replyMcpManage(self: *Replies, fd: *Reply, command: []const u8) !void {
+        if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
+        const manager = self.mcp_management orelse return refuse(fd, 503, .host_unavailable, "mcp_unavailable");
+        const bytes = try manager.execute(server_reply.allocatorOf(fd), command);
+        _ = try fd.start(.{ .rendered = .{ .status = 200, .bytes = bytes } }, .{});
+    }
+
     noinline fn replyToolsReload(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "tools_reload")) !void {
         if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
         var asked_by_owner: [host_settings.max_mcp_servers]server_mcp_relist.Relist.Asked = undefined;
         const count = self.execution.askMcpLists(if (request.server) |name| name.slice() else null, &asked_by_owner);
         if (request.server != null and count == 0) return refuse(fd, 400, .invocation_error, "unknown_mcp_server");
         var asked: [host_settings.max_mcp_servers]host_reply.ToolAsk = undefined;
-        for (asked_by_owner[0..count], asked[0..count]) |ask, *each| each.* = .{ .server = ask.server, .generation = ask.generation };
+        for (asked_by_owner[0..count], asked[0..count]) |*ask, *each| each.* = .{ .server = ask.server.slice(), .generation = ask.generation };
         try replyJson(fd, 200, protocol.tools_reload_reply.maxBytes(host_settings.max_mcp_servers), host_reply.renderToolsReload, .{ self.instance, asked[0..count] });
     }
 
@@ -2199,4 +2208,21 @@ test "IMP-4 an import item whose parts pass the capture's limits refuses the req
 
     try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
+}
+
+test "MCP management refuses a Host without a manager" {
+    const io = std.testing.io;
+    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined, .instance = @splat(0x7e) };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, undefined);
+    var execution_state: execution_owner.Execution = undefined;
+    var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+    var reply: Reply = undefined;
+    reply.init(io, std.testing.allocator, null);
+    defer reply.deinit();
+    try replies.replyMcpManage(&reply, "{\"operation\":\"list\"}");
+    const wire = try server_reply.sentWire(io, std.testing.allocator, &reply);
+    defer std.testing.allocator.free(wire);
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 503 "));
+    try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), "\"code\":\"mcp_unavailable\"") != null);
 }

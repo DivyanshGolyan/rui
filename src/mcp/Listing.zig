@@ -49,6 +49,7 @@ current: union(enum) {
     stdio: struct { connection: *Connection, ticket: Connection.Ticket = undefined },
 },
 page_open: bool,
+auth_refusal: ?enum { unauthorized, insufficient_scope } = null,
 pages: usize,
 cursor_len: ?usize,
 cursor_bytes: [256]u8,
@@ -136,7 +137,14 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
         const result = switch (self.current) {
             .http => |*http| switch (try http.request.advance()) {
                 .waiting => return .waiting,
-                .failed => return .unavailable,
+                .failed => |failure| {
+                    self.auth_refusal = switch (failure.status) {
+                        401 => .unauthorized,
+                        403 => .insufficient_scope,
+                        else => null,
+                    };
+                    return .unavailable;
+                },
                 .answered => |message| reply.ListPage.result(message),
             },
             .stdio => |*stdio| found: {

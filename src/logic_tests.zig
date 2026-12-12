@@ -24,6 +24,8 @@ const per_client = .{
     .{ "Composer.zig", @import("Composer.zig") },
     .{ "composer_thumbnails.zig", @import("composer_thumbnails.zig") },
     .{ "ConnectionEditor.zig", @import("ConnectionEditor.zig") },
+    .{ "McpPanel.zig", @import("McpPanel.zig") },
+    .{ "mcp_form.zig", @import("mcp_form.zig") },
     .{ "connections_cache.zig", @import("connections_cache.zig") },
     .{ "connections_panel.zig", @import("connections_panel.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },

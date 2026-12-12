@@ -179,6 +179,12 @@ pub fn Named(comptime capacity: usize, comptime V: type) type {
         names: [capacity]Text(max_mcp_name_bytes) = @splat(.{}),
         values: [capacity]V = @splat(.{}),
         len: usize = 0,
+        pub fn get(self: *@This(), name: []const u8) ?*V {
+            for (self.names[0..self.len], self.values[0..self.len]) |*key, *entry| {
+                if (std.mem.eql(u8, key.slice(), name)) return entry;
+            }
+            return null;
+        }
         pub fn slice(self: *const @This()) []const V {
             return self.values[0..self.len];
         }
@@ -280,6 +286,7 @@ pub const Tools = struct {
     pub const doc = .{ .bash = "The built-in Bash tool.", .mcp = "Named MCP servers whose tools Sessions may use." };
 };
 pub const McpServer = struct {
+    enabled: Flag = .{ .value = true },
     url: Url = .{},
     bearer_token: Secret(.required) = .{},
     oauth_client: ?*McpClient = null,
@@ -287,6 +294,7 @@ pub const McpServer = struct {
     call_timeout_ms: Count(u32, 1, std.math.maxInt(u32), default_mcp_call_timeout_ms) = .{},
     background_after_ms: ?Count(u64, 0, std.math.maxInt(i64), default_background_after_ms) = null,
     pub const doc = .{
+        .enabled = "Run this server and offer its tools. Disable to retain configuration and sign-in without connecting.",
         .url = "HTTPS, or plain HTTP to a loopback host.",
         .bearer_token = "HTTP bearer-token source. Leave it unset for a server that needs no token, or one you sign in to with rui mcp sign-in.",
         .oauth_client = "The OAuth client you registered with the server's sign-in service, for rui mcp sign-in. Leave it unset to let Rui register itself.",
@@ -1701,26 +1709,91 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
     }
     try checkServedConnections(settings, failure);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice()) |*name, *server| {
-        var buffer: [max_leaf_path_bytes]u8 = undefined;
-        if (server.stdio) |stdio| {
-            if (server.url.slice().len != 0 or server.bearer_token.source != .default or server.bearer_token.value().len != 0 or server.oauth_client != null)
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
-            if (stdio.command.slice().len == 0)
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.command", .{name.slice()}) catch unreachable, "must name an executable");
-            for (stdio.env.names[0..stdio.env.len], stdio.env.slice()) |*key, *source| {
-                if (!secret_value.valid(source.value()))
-                    return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name.slice(), key.slice() }) catch unreachable, "credential source has not been resolved");
-            }
-        } else {
-            if (server.url.slice().len == 0)
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
-            if (server.bearer_token.source != .default and !secret_value.valid(server.bearer_token.value()))
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}) catch unreachable, "credential source has not been resolved");
-            if (server.oauth_client) |client| if (client.id.len == 0)
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.oauthClient.id", .{name.slice()}) catch unreachable, "must name the registered client");
-        }
+        try checkMcp(name.slice(), server, failure);
     }
     return .{ .proof = @ptrCast(settings) };
+}
+
+pub fn checkMcp(name: []const u8, server: *const McpServer, failure: *start_report.Failure) error{SettingsInvalid}!void {
+    try checkMcpShape(name, server, failure);
+    if (!server.enabled.value) return;
+    var buffer: [max_leaf_path_bytes]u8 = undefined;
+    if (server.stdio) |stdio| {
+        for (stdio.env.names[0..stdio.env.len], stdio.env.slice()) |*key, *source| {
+            if (!secret_value.valid(source.value()))
+                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name, key.slice() }) catch unreachable, "credential source has not been resolved");
+        }
+    } else {
+        if (server.bearer_token.source != .default and !secret_value.valid(server.bearer_token.value()))
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name}) catch unreachable, "credential source has not been resolved");
+    }
+}
+
+pub fn checkMcpShape(name: []const u8, server: *const McpServer, failure: *start_report.Failure) error{SettingsInvalid}!void {
+    var buffer: [max_leaf_path_bytes]u8 = undefined;
+    if (server.stdio) |stdio| {
+        if (server.url.slice().len != 0 or server.bearer_token.source != .default or server.bearer_token.value().len != 0 or server.oauth_client != null)
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name}) catch unreachable, "select either HTTP or stdio");
+        if (stdio.command.slice().len == 0)
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.command", .{name}) catch unreachable, "must name an executable");
+    } else {
+        if (server.url.slice().len == 0)
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name}) catch unreachable, "select either HTTP or stdio");
+        if (server.oauth_client) |client| if (client.id.len == 0)
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.oauthClient.id", .{name}) catch unreachable, "must name the registered client");
+    }
+}
+
+pub fn copyMcp(to: *Settings, from: *const Settings, allocator: std.mem.Allocator) !void {
+    const servers = &to.tools.mcp;
+    std.debug.assert(servers.len == 0);
+    for (from.tools.mcp.slice(), 0..) |*original, i| {
+        const dest = &servers.values[i];
+        servers.names[i] = from.tools.mcp.names[i];
+        servers.len += 1;
+        dest.* = original.*;
+        dest.stdio = null;
+        dest.oauth_client = null;
+        if (original.oauth_client) |client| {
+            try ensurePresent(?*McpClient, &dest.oauth_client, allocator);
+            dest.oauth_client.?.* = client.*;
+        }
+        if (original.stdio) |child| {
+            try ensurePresent(?*McpStdio, &dest.stdio, allocator);
+            const command = dest.stdio.?;
+            command.* = child.*;
+            command.args = .{};
+            command.args.entries = try allocator.alloc([]u8, child.args.entries.len);
+            command.args.allocator = allocator;
+            @memset(command.args.entries, &.{});
+            for (command.args.entries, child.args.entries) |*arg, source| arg.* = try allocator.dupe(u8, source);
+        }
+    }
+}
+
+pub fn takeMcp(settings: *Settings, name: []const u8, replacement: ?*McpServer) void {
+    const servers = &settings.tools.mcp;
+    const index = for (servers.names[0..servers.len], 0..) |*key, i| {
+        if (std.mem.eql(u8, name, key.slice())) break i;
+    } else servers.len;
+    if (replacement) |server| {
+        if (index == servers.len) {
+            servers.names[index].set(name) catch unreachable;
+            servers.len += 1;
+        }
+        moveSlot(McpServer, &servers.values[index], server);
+    } else if (index < servers.len) {
+        vacate(McpServer, &servers.values[index], .{});
+        for (index + 1..servers.len) |i| {
+            servers.names[i - 1] = servers.names[i];
+            moveSlot(McpServer, &servers.values[i - 1], &servers.values[i]);
+        }
+        servers.len -= 1;
+    }
+}
+
+pub fn writeMcp(server: *const McpServer, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writeValue(McpServer, server, out);
 }
 
 pub fn write(settings: *const Settings, out: *std.Io.Writer) std.Io.Writer.Error!void {

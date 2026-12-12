@@ -8,6 +8,9 @@ const tools = @import("tools.zig");
 const stderr = @import("stderr.zig");
 const store_module = @import("store.zig");
 const server_mcp_settings = @import("server_mcp_settings.zig");
+const Server = server_mcp_settings.Server;
+const Connections = server_mcp_settings.Connections;
+const Name = @FieldType(Server, "label");
 const Listen = @import("server_mcp_listen.zig").Listen;
 const listen_core = @import("mcp/listen.zig");
 
@@ -21,10 +24,11 @@ pub const Relist = struct {
     const View = struct {
         finished: std.atomic.Value(u64) = .init(0),
         status: std.atomic.Value(u64) = .init(0),
+        auth_required: std.atomic.Value(bool) = .init(false),
     };
 
     allocator: std.mem.Allocator,
-    servers: []server_mcp_settings.Server,
+    servers: server_mcp_settings.Registry = .{},
     seed: u64,
     slots: [hs.max_mcp_servers]relist.Slot = @splat(.{}),
     asks: [hs.max_mcp_servers]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
@@ -33,11 +37,226 @@ pub const Relist = struct {
     tools: [hs.max_mcp_servers]u28 = @splat(0),
     left_out: [hs.max_mcp_servers]u32 = @splat(0),
     held: ?*[hs.max_mcp_servers]bool = null,
-    names: [hs.max_mcp_servers][]const u8 = undefined,
     current: ?std.heap.ArenaAllocator = null,
     kept: [hs.max_mcp_servers]Kept = @splat(.{}),
     reprobed: [hs.max_mcp_servers]u64 = @splat(0),
     listen: Listen,
+
+    io: ?std.Io = null,
+    connections: Connections = .{},
+    mutex: std.Io.Mutex = .init,
+    edits: [hs.max_mcp_servers * 2]?Edit = @splat(null),
+    dynamic_count: std.atomic.Value(usize) = .init(0),
+
+    pub const max_dynamic = 3 * hs.max_mcp_servers;
+    const Edit = struct { label: Name, target: ?*Server, force: bool };
+    pub const Snapshot = struct {
+        status: enum { connected, connecting, disconnected, authentication_required },
+        tools: usize = 0,
+        left_out: usize = 0,
+        failure: ?[]const u8 = null,
+    };
+
+    pub fn enableLive(self: *Relist, io: std.Io, connections: *Connections) void {
+        self.io = io;
+        connections.live = &self.servers;
+        self.connections = connections.*;
+    }
+
+    pub fn lock(self: *Relist) void {
+        if (self.io) |io| self.mutex.lockUncancelable(io);
+    }
+
+    pub fn unlock(self: *Relist) void {
+        if (self.io) |io| self.mutex.unlock(io);
+    }
+
+    pub fn inspectServer(self: *Relist, name: []const u8) ?Snapshot {
+        self.lock();
+        defer self.unlock();
+        for (self.edits) |entry| if (entry) |edit| {
+            if (std.mem.eql(u8, name, edit.label.slice())) return if (edit.target != null) .{ .status = .connecting } else null;
+        };
+        const index = self.servers.indexOf(name) orelse return null;
+        const view = self.status(index);
+        const auth = self.views[index].auth_required.load(.acquire);
+        return .{
+            .status = switch (view.last) {
+                .listed => .connected,
+                .never => .connecting,
+                .failed => if (auth) .authentication_required else .disconnected,
+            },
+            .tools = view.tools,
+            .left_out = view.left_out,
+            .failure = if (view.last != .failed) null else if (auth) "Authentication required" else "Could not list MCP tools",
+        };
+    }
+
+    pub fn reconcile(self: *Relist, settings: *const hs.Settings, name: []const u8, force: bool) !void {
+        const io = self.io orelse return error.McpUnavailable;
+        var edit: Edit = .{ .label = .{}, .target = null, .force = force };
+        try edit.label.set(name);
+        for (settings.tools.mcp.slice(), 0..) |*config, index| {
+            if (!std.mem.eql(u8, settings.tools.mcp.names[index].slice(), name) or !config.enabled.value) continue;
+            if (self.dynamic_count.fetchAdd(1, .acq_rel) >= max_dynamic) {
+                _ = self.dynamic_count.fetchSub(1, .acq_rel);
+                return error.McpQueueFull;
+            }
+            errdefer _ = self.dynamic_count.fetchSub(1, .acq_rel);
+            edit.target = try self.connections.createServer(self.allocator, io, settings, index);
+            break;
+        }
+        errdefer if (edit.target) |server| self.dispose(server);
+        self.lock();
+        defer self.unlock();
+        var free: ?*?Edit = null;
+        var projected = self.servers.len;
+        var replace: ?*?Edit = null;
+        for (&self.edits) |*entry| {
+            const prior = entry.* orelse {
+                free = entry;
+                continue;
+            };
+            if (prior.label.eql(name)) {
+                replace = entry;
+                continue;
+            }
+            const exists = self.servers.indexOf(prior.label.slice()) != null;
+            if (!exists and prior.target != null) projected += 1;
+            if (exists and prior.target == null) projected -= 1;
+        }
+        const exists = self.servers.indexOf(name) != null;
+        if (!exists and edit.target != null and projected >= hs.max_mcp_servers) return error.McpQueueFull;
+        if (replace) |entry| {
+            const prior = entry.*.?;
+            if (prior.target) |server| self.dispose(server);
+            edit.force = edit.force or prior.force or prior.target == null;
+            entry.* = if (exists or edit.target != null) edit else null;
+        } else if (exists or edit.target != null) {
+            const entry = free orelse return error.McpQueueFull;
+            entry.* = edit;
+        }
+    }
+
+    fn dispose(self: *Relist, server: *Server) void {
+        const dynamic = server.dynamic;
+        Connections.dispose(self.allocator, server);
+        if (dynamic) _ = self.dynamic_count.fetchSub(1, .acq_rel);
+    }
+
+    fn retire(self: *Relist, server: *Server) void {
+        server.next_retired = self.servers.retired;
+        self.servers.retired = server;
+    }
+
+    fn drain(self: *Relist, now_ms: u64, mode: enum { serving, shutdown }) void {
+        var link = &self.servers.retired;
+        while (link.*) |server| {
+            if (mode == .serving and server.pins != 0) {
+                _ = server.service(self.allocator, now_ms);
+                link = &server.next_retired;
+                continue;
+            }
+            if (server.transport == .stdio) if (server.transport.stdio.connection) |child| {
+                child.shutdown(now_ms);
+                child.step(now_ms);
+                if (!child.isReaped()) {
+                    link = &server.next_retired;
+                    continue;
+                }
+            };
+            link.* = server.next_retired;
+            self.dispose(server);
+        }
+    }
+
+    fn closeLive(self: *Relist) void {
+        const io = self.io orelse return;
+        for (self.edits) |entry| if (entry) |edit| {
+            if (edit.target) |server| self.dispose(server);
+        };
+        for (self.servers.slice()) |server| {
+            if (server.fallback) |old| self.retire(old);
+            self.retire(server);
+        }
+        while (self.servers.retired != null) {
+            self.drain(server_mcp_settings.nowMs(io), .shutdown);
+            if (self.servers.retired != null) _ = std.posix.poll(&.{}, 10) catch {};
+        }
+    }
+
+    fn applyEdits(self: *Relist, store: *store_module.Store, now_ms: u64) !bool {
+        if (self.io == null) return false;
+        var changed = false;
+        {
+            self.lock();
+            defer self.unlock();
+            for (&self.edits) |*entry| {
+                const edit = entry.* orelse continue;
+                if (edit.target != null) continue;
+                entry.* = null;
+                const index = self.servers.indexOf(edit.label.slice()) orelse continue;
+                self.remove(index);
+                changed = true;
+            }
+            for (&self.edits) |*entry| {
+                const edit = entry.* orelse continue;
+                const server = edit.target.?;
+                const index = self.servers.indexOf(server.name()) orelse self.servers.len;
+                if (index == self.servers.len) {
+                    std.debug.assert(index < hs.max_mcp_servers);
+                    self.servers.len += 1;
+                } else {
+                    self.cancelListing(index, index);
+                    const previous = self.servers.entries[index];
+                    const working = previous.fallback orelse previous;
+                    if (previous != working) self.retire(previous);
+                    if (edit.force) {
+                        self.retire(working);
+                        self.kept[index].deinit();
+                        self.kept[index] = .{ .arena = .init(self.allocator) };
+                    } else server.fallback = working;
+                }
+                self.servers.entries[index] = server;
+                const generation = self.ask(index);
+                self.slots[index] = .{ .asked = generation };
+                self.publishView(index);
+                entry.* = null;
+                changed = true;
+            }
+        }
+        if (changed) try self.publish(store, store.hostTools().host_tool_set, &.{});
+        self.drain(now_ms, .serving);
+        return changed;
+    }
+
+    fn cancelListing(self: *Relist, index: usize, last: usize) void {
+        self.listen.discard(index, last);
+        if (self.pending[index]) |pending| pending.finish();
+        self.pending[index] = self.pending[last];
+        self.pending[last] = null;
+    }
+
+    fn remove(self: *Relist, index: usize) void {
+        const server = self.servers.entries[index];
+        if (server.fallback) |old| self.retire(old);
+        self.retire(server);
+        self.servers.len -= 1;
+        const last = self.servers.len;
+        self.cancelListing(index, last);
+        self.kept[index].deinit();
+        inline for (.{ "kept", "slots", "asks", "reprobed", "tools", "left_out", "views" }) |field| {
+            @field(self, field)[index] = @field(self, field)[last];
+        }
+        self.servers.entries[index] = self.servers.entries[last];
+        self.kept[last] = .{};
+        self.slots[last] = .{};
+        self.asks[last] = .init(0);
+        self.reprobed[last] = 0;
+        self.tools[last] = 0;
+        self.left_out[last] = 0;
+        self.views[last] = .{};
+    }
 
     const Kept = struct {
         arena: ?std.heap.ArenaAllocator = null,
@@ -64,7 +283,10 @@ pub const Relist = struct {
     };
 
     pub fn init(allocator: std.mem.Allocator, servers: []server_mcp_settings.Server, seed: u64) Relist {
-        return .{ .allocator = allocator, .servers = servers, .seed = seed, .listen = Listen.init(allocator, servers, seed) };
+        var owner: Relist = .{ .allocator = allocator, .seed = seed, .listen = Listen.init(allocator, seed) };
+        for (servers, 0..) |*server, index| owner.servers.entries[index] = server;
+        owner.servers.len = servers.len;
+        return owner;
     }
 
     pub fn deinit(self: *Relist) void {
@@ -76,19 +298,32 @@ pub const Relist = struct {
         for (&self.kept) |*each| each.deinit();
         if (self.current) |*arena| arena.deinit();
         self.current = null;
+        self.closeLive();
     }
 
     pub fn ask(self: *Relist, index: usize) u64 {
         return self.asks[index].fetchAdd(1, .acq_rel) + 1;
     }
 
-    pub const Asked = struct { server: []const u8, generation: u64 };
+    pub const Asked = struct { server: Name, generation: u64 };
+
+    pub fn signedIn(self: *Relist, url: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        for (self.servers.slice(), 0..) |server, index| {
+            if (server.transport != .http) continue;
+            const target = &server.transport.http;
+            if (target.sign_in != null and target.url.eql(url)) _ = self.ask(index);
+        }
+    }
 
     pub fn askAll(self: *Relist, only: ?[]const u8, out: *[hs.max_mcp_servers]Asked) usize {
+        self.lock();
+        defer self.unlock();
         var count: usize = 0;
-        for (self.servers, 0..) |*server, index| {
+        for (self.servers.slice(), 0..) |server, index| {
             if (only) |name| if (!std.mem.eql(u8, name, server.name())) continue;
-            out[count] = .{ .server = server.name(), .generation = self.ask(index) };
+            out[count] = .{ .server = server.label, .generation = self.ask(index) };
             count += 1;
         }
         return count;
@@ -110,6 +345,7 @@ pub const Relist = struct {
         const slot = &self.slots[index];
         const view = &self.views[index];
         const packed_status: Packed = .{ .state = @backingInt(slot.state), .last = @backingInt(slot.last), .listen = @backingInt(self.listen.state(index)), .tools = @intCast(self.tools[index]), .left_out = self.left_out[index] };
+        view.auth_required.store(self.servers.entries[index].auth_required, .release);
         view.status.store(@bitCast(packed_status), .release);
         view.finished.store(slot.finished, .release);
     }
@@ -120,8 +356,8 @@ pub const Relist = struct {
     }
 
     pub fn wakeAt(self: *const Relist) ?u64 {
-        var earliest: ?u64 = self.listen.wakeAt();
-        for (self.slots[0..self.servers.len], self.servers) |*slot, *server| {
+        var earliest: ?u64 = self.listen.wakeAt(self.servers.slice());
+        for (self.slots[0..self.servers.len], self.servers.slice()) |*slot, server| {
             if (server.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
             if (server.link() != .probing) {
                 if (slot.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
@@ -147,7 +383,7 @@ pub const Relist = struct {
             for (self.pending[0..self.servers.len], held[0..self.servers.len]) |slot_pending, waiting| if (slot_pending) |pending| if (!waiting) {
                 if (pending.httpClient()) |client| http_client = client;
             };
-            for (self.servers) |*server| {
+            for (self.servers.slice()) |server| {
                 const child_fds = server.pollfds();
                 if (child_fds[0].fd < 0) continue;
                 @memcpy(fds[polled..][0..child_fds.len], &child_fds);
@@ -191,8 +427,12 @@ pub const Relist = struct {
     }
 
     pub fn service(self: *Relist, store: *store_module.Store, now_ms: u64, failure: *?anyerror) bool {
-        var progress = false;
-        for (self.servers, 0..) |*server, index| {
+        var progress = self.applyEdits(store, now_ms) catch |err| {
+            failure.* = err;
+            return false;
+        };
+        for (self.servers.slice(), 0..) |server, index| {
+            if (server.fallback) |old| _ = old.service(self.allocator, now_ms);
             if (server.service(self.allocator, now_ms)) {
                 if (self.held == null) _ = self.ask(index);
                 self.listen.reconnect(index, now_ms);
@@ -207,7 +447,7 @@ pub const Relist = struct {
             }
         }
         if (self.held == null) {
-            var asked = self.listen.service(now_ms);
+            var asked = self.listen.service(self.servers.slice(), now_ms);
             while (asked.findFirstSet()) |index| {
                 asked.unset(index);
                 _ = self.ask(index);
@@ -251,7 +491,7 @@ pub const Relist = struct {
                     progress = true;
                 },
             };
-            if (self.pending[index] == null and self.servers[index].link() != .probing and slot.due(now_ms)) {
+            if (self.pending[index] == null and self.servers.entries[index].link() != .probing and slot.due(now_ms)) {
                 slot.begin();
                 self.publishView(index);
                 progress = true;
@@ -267,9 +507,21 @@ pub const Relist = struct {
     }
 
     fn startList(self: *Relist, index: usize, now_ms: u64) ?*offered.Pending {
-        const server = &self.servers[index];
+        const server = self.servers.entries[index];
+        server.auth_required = false;
+        server.listing_generation = null;
         const target: Listing.Target = switch (server.link()) {
-            .http => .{ .http = server.sendable() orelse return null },
+            .http => switch (server.httpTarget() orelse return null) {
+                .ready => |ready| ready: {
+                    server.listing_generation = ready.generation;
+                    break :ready .{ .http = ready.server };
+                },
+                .hold => return null,
+                .sign_in => {
+                    server.auth_required = true;
+                    return null;
+                },
+            },
             .connected => |connection| .{ .stdio = connection },
             .probing, .unavailable => return null,
         };
@@ -287,6 +539,14 @@ pub const Relist = struct {
     }
 
     fn settle(self: *Relist, index: usize, outcome: relist.Outcome, now_ms: u64) void {
+        const server = self.servers.entries[index];
+        if (outcome == .listed) {
+            if (server.fallback) |old| self.retire(old);
+            server.fallback = null;
+        } else if (self.pending[index].?.listing.auth_refusal) |refusal| {
+            server.auth_required = true;
+            if (server.listing_generation) |generation| server.transport.http.sign_in.?.refused(generation, if (refusal == .unauthorized) .unauthorized else .insufficient_scope);
+        }
         self.pending[index].?.finish();
         self.pending[index] = null;
         self.slots[index].end(outcome, now_ms);
@@ -302,7 +562,7 @@ pub const Relist = struct {
     }
 
     fn diagnoseFailure(self: *const Relist, index: usize) void {
-        stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers[index].name()});
+        stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers.entries[index].name()});
     }
 
     fn publish(self: *Relist, store: *store_module.Store, base: ?*const tools.HostToolSet, landed: []const bool) !void {
@@ -316,7 +576,7 @@ pub const Relist = struct {
         errdefer arena.deinit();
         const memory = arena.allocator();
         const sources = try memory.alloc(offered.Source, self.servers.len);
-        for (self.servers, sources, 0..) |*server, *source, index| {
+        for (self.servers.slice(), sources, 0..) |server, *source, index| {
             const kept = if (next[index].arena != null) &next[index] else &self.kept[index];
             source.* = .{
                 .server = server.name(),
@@ -326,11 +586,9 @@ pub const Relist = struct {
         }
         var report: offered.Report = .{};
         const set = try offered.merge(memory, base, sources, &report);
-        for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers[drop.source].name(), drop.name, drop.reason.text() });
+        for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers.entries[drop.source].name(), drop.name, drop.reason.text() });
         const owned = try memory.create(tools.HostToolSet);
         owned.* = set;
-        for (self.servers, self.names[0..self.servers.len]) |*server, *name| name.* = server.name();
-        owned.configured_servers = self.names[0..self.servers.len];
         try store_module.opening.saveHostToolSet(store, owned);
 
         for (&next, &self.kept) |*copy, *kept| if (copy.arena != null) {
@@ -338,7 +596,7 @@ pub const Relist = struct {
             kept.* = copy.*;
             copy.* = .{};
         };
-        for (self.servers, 0..) |*server, index| {
+        for (self.servers.slice(), 0..) |server, index| {
             self.tools[index] = countOwned(owned, server.name());
             self.left_out[index] = sources[index].listed_left_out + report.droppedFrom(index);
             self.publishView(index);
@@ -1071,4 +1329,135 @@ test "EXR-88 two notices that arrive while a list is in flight fold into one mor
     try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 4, .tool = "gamma" });
     try std.testing.expectEqual(owner.asks[0].load(.acquire), owner.status(0).finished);
     listening.finish();
+}
+
+test "live MCP from empty startup keeps a working target on failed replacement and retires it after success" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Script = @import("mcp/test_server.zig");
+    var first: Script = .{ .reply = listReply(&.{"before"}) };
+    try first.start();
+    defer first.stop();
+    var denied: Script = .{ .reply = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n" };
+    try denied.start();
+    defer denied.stop();
+    var next: Script = .{ .reply = listReply(&.{"after"}) };
+    try next.start();
+    defer next.stop();
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    const configured = &settings.tools.mcp;
+    configured.len = 1;
+    try configured.names[0].set("docs");
+    const config = &configured.values[0];
+    config.enabled.value = false;
+    var connections = try Connections.init(gpa, io, settings, "/", null);
+    defer connections.deinit(gpa);
+    try std.testing.expectEqual(0, connections.servers.len);
+    var owner = Relist.init(gpa, connections.servers, 1);
+    owner.enableLive(io, &connections);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try store_module.testing.testingStoreToolSet(&storage, &tmp, io, null);
+    defer storage.close() catch unreachable;
+    try owner.startup(io, &storage, null, null);
+    config.enabled.value = true;
+    var buffer: [128]u8 = undefined;
+    var asked: [hs.max_mcp_servers]Relist.Asked = undefined;
+    var original: *Server = undefined;
+    for ([_]u16{ first.port, denied.port, next.port }, 0..) |port, i| {
+        try config.url.text.set(try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}/mcp", .{port}));
+        try owner.reconcile(settings, "docs", false);
+        try std.testing.expectEqual(.connecting, owner.inspectServer("docs").?.status);
+        try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
+        const snapshot = owner.inspectServer("docs").?;
+        const set = storage.hostTools().host_tool_set;
+        try std.testing.expectEqual(1, snapshot.tools);
+        try std.testing.expectEqual(i != 2, set.find("before") != null);
+        try std.testing.expectEqual(i == 2, set.find("after") != null);
+        if (i == 0) {
+            original = connections.find("docs").?;
+            try std.testing.expectEqual(1, owner.askAll(null, &asked));
+        }
+        try std.testing.expectEqual(i != 2, original == connections.find("docs").?);
+        if (i == 1) {
+            try std.testing.expectEqual(.authentication_required, snapshot.status);
+        } else try std.testing.expectEqual(.connected, snapshot.status);
+    }
+    config.enabled.value = false;
+    try owner.reconcile(settings, "docs", false);
+    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
+    try std.testing.expect(owner.inspectServer("docs") == null);
+    try std.testing.expect(connections.find("docs") == null);
+    try std.testing.expect(storage.hostTools().host_tool_set.find("after") == null);
+    try std.testing.expectEqualStrings("docs", asked[0].server.slice());
+}
+
+test "live MCP stdio removal retires the child and preserves a second server's listing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var connections = try Connections.init(gpa, io, settings, "/", null);
+    defer connections.deinit(gpa);
+    var owner = Relist.init(gpa, connections.servers, 1);
+    owner.enableLive(io, &connections);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try store_module.testing.testingStoreToolSet(&storage, &tmp, io, null);
+    defer storage.close() catch unreachable;
+    try owner.startup(io, &storage, null, null);
+    const script =
+        \\while IFS= read -r line; do
+        \\  id=${line#*\"id\":}; id=${id%%,*}
+        \\  case "$line" in
+        \\    *server/discover*) result='"result":{"resultType":"complete","supportedVersions":["VERSION"],"capabilities":{}}' ;;
+        \\    *tools/list*) result='"result":{"tools":[{"name":"local_tool","inputSchema":{"type":"object"}}]}' ;;
+        \\    *) result='"error":{"code":-32601,"message":"unsupported"}' ;;
+        \\  esac
+        \\  printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$result"
+        \\done
+    ;
+    var failure: @import("start_report.zig").Failure = undefined;
+    const checks: hs.Checks = .{ .preset = @import("host_settings_file.zig").checkPreset, .host_field = @import("host_headers.zig").reservedForConnection };
+    try hs.assign(settings, gpa, "tools.mcp.local.stdio.command", "/bin/sh", checks, &failure);
+    const child = settings.tools.mcp.values[0].stdio.?;
+    const body = try std.mem.replaceOwned(u8, gpa, script, "VERSION", @import("mcp/message.zig").protocol_version);
+    defer gpa.free(body);
+    var args = [_][]u8{ @constCast("-c"), body };
+    child.args.entries = &args;
+    try owner.reconcile(settings, "local", false);
+    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
+    try std.testing.expect(storage.hostTools().host_tool_set.find("local_tool") != null);
+    const Script = @import("mcp/test_server.zig");
+    var web: Script = .{ .reply = listReply(&.{"web_tool"}), .more = &.{listReply(&.{"web_again"})} };
+    try web.start();
+    defer web.stop();
+    var buffer: [128]u8 = undefined;
+    try hs.assign(settings, gpa, "tools.mcp.web.url", try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}/mcp", .{web.port}), checks, &failure);
+    try owner.reconcile(settings, "web", false);
+    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
+    try std.testing.expect(storage.hostTools().host_tool_set.find("web_tool") != null);
+    var asked: [hs.max_mcp_servers]Relist.Asked = undefined;
+    try std.testing.expectEqual(1, owner.askAll("web", &asked));
+    settings.deinit();
+    try owner.reconcile(settings, "local", false);
+    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
+    try std.testing.expect(storage.hostTools().host_tool_set.find("local_tool") == null);
+    try std.testing.expect(storage.hostTools().host_tool_set.find("web_again") != null);
+    const poll = @import("test_poll");
+    try poll.waitUntil(io, poll.after(io, .fromSeconds(5)), &owner, struct {
+        fn reaped(live: *Relist) bool {
+            live.drain(server_mcp_settings.nowMs(std.testing.io), .serving);
+            return live.servers.retired == null;
+        }
+    }.reaped);
 }
