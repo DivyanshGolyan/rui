@@ -59,7 +59,7 @@ pub fn descriptors(self: *const Self) usize {
     const live = self.counts.get(.http);
     const remote = live + self.counts.get(.startup_http);
     if (remote == 0) return base;
-    const streams = @import("server_mcp_tasks.zig").max_running + 2 * remote;
+    const streams = settings.Connections.backgroundStreams(remote);
     const refresh = if (self.refresh) auth else 0;
     return base + refresh + live * wake + streams * @import("http").max_dial_attempts;
 }

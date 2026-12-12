@@ -557,8 +557,12 @@ pub const Connections = struct {
         gpa.free(self.http_clients);
     }
 
+    pub fn backgroundStreams(endpoints: usize) usize {
+        return @import("server_mcp_tasks.zig").max_running + 2 * endpoints;
+    }
+
     fn createClient(self: Connections, gpa: std.mem.Allocator, io: std.Io, endpoints: usize) !*Transport {
-        const streams = std.math.cast(u32, self.call_capacity +| 2 * endpoints) orelse return error.TransportCapacityTooLarge;
+        const streams = std.math.cast(u32, self.call_capacity +| backgroundStreams(endpoints)) orelse return error.TransportCapacityTooLarge;
         const made = try gpa.create(Transport);
         errdefer gpa.destroy(made);
         try made.init(gpa, io, .{ .trust = self.trust, .proxy = self.proxy, .stream_capacity = streams });
@@ -748,7 +752,7 @@ test "MCP HTTP sends every admitted request concurrently even when no reply arri
     const transport = try connections.createClient(gpa, io, 1);
     defer Connections.destroyClient(gpa, transport);
     const server = try transport.testingServer(listener.socket.address.getPort(), "");
-    const requests = try gpa.alloc(Running, connections.call_capacity + 2);
+    const requests = try gpa.alloc(Running, connections.call_capacity + Connections.backgroundStreams(1));
     defer gpa.free(requests);
     var count: usize = 0;
     defer for (requests[0..count]) |*request| request.deinit();
