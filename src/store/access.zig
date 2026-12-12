@@ -868,7 +868,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
             slot.borrowed = .of(S.Args, args);
             if (guard) |g| slot.guarded = a.store.engine.guardRows(g.rows, g.at_most);
-            if (comptime S.kind == .write and !reads_only and refuses(S.expect)) a.store.engine.keepCommitOut();
+            if (comptime S.kind == .write and !reads_only) if (refuses(S.expect) or !slot.guarded) a.store.engine.keepCommitOut();
             a.queued += 1;
             return true;
         }

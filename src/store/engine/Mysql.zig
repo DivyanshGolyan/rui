@@ -396,15 +396,9 @@ pub const row_guard_bytes = rowGuard("<=").len + 20;
 pub fn guardRows(self: *Mysql, rows: u64, at_most: bool) bool {
     const s = self.state;
     if (s.long_query) return false;
-    if (row_guard_bytes > s.connection.batchRoom()) {
-        self.keepCommitOut();
-        return false;
-    }
+    if (row_guard_bytes > s.connection.batchRoom()) return false;
     const w = s.connection.batch();
-    (if (at_most) w.print(comptime rowGuard("<="), .{rows}) else w.print(comptime rowGuard("="), .{rows})) catch {
-        self.keepCommitOut();
-        return false;
-    };
+    (if (at_most) w.print(comptime rowGuard("<="), .{rows}) else w.print(comptime rowGuard("="), .{rows})) catch return false;
     return true;
 }
 
