@@ -7170,7 +7170,7 @@ test "canonical ordered Action Resolution background final prefixes the same par
 test "image model policy checks retained Message and Action inputs" {
     const image = OrderedTestPart{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } };
     const text = OrderedTestPart{ .bytes = "plain" };
-    for ([_][]const u8{ "gpt-3.5-turbo", "gpt-4.1", "unlisted-image-policy-model" }) |model_name| {
+    for ([_][]const u8{ "gpt-3.5-turbo-0125", "gpt-4.1", "unlisted-image-policy-model" }) |model_name| {
         for (0..3) |producer| {
             var setup: PreparationTestSetup = undefined;
             try setup.init();
@@ -7199,7 +7199,7 @@ test "image model policy checks retained Message and Action inputs" {
                     var retry = (try setup.storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
                     binding = try retry.permit.consume();
                 }
-                if (std.mem.eql(u8, model_name, "gpt-3.5-turbo") and producer != 0) {
+                if (std.mem.eql(u8, model_name, "gpt-3.5-turbo-0125") and producer != 0) {
                     try std.testing.expectError(error.ModelImageUnsupported, prepareMemoForTesting(&setup, binding, null, .{}));
                     try std.testing.expectEqualStrings("model_image_input_unsupported", preparationFailureCode(error.ModelImageUnsupported));
                 } else {
@@ -7216,7 +7216,7 @@ test "image model policy checks retained Message and Action inputs" {
 test "image model policy rechecks retained inputs after model switch" {
     const image = OrderedTestPart{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } };
     const text = OrderedTestPart{ .bytes = "plain" };
-    for ([_][]const u8{ "gpt-3.5-turbo", "gpt-4.1", "unlisted-image-policy-model" }) |model_name| {
+    for ([_][]const u8{ "gpt-3.5-turbo-0125", "gpt-4.1", "unlisted-image-policy-model" }) |model_name| {
         for (0..3) |producer| {
             var setup: PreparationTestSetup = undefined;
             try setup.init();
@@ -7241,7 +7241,7 @@ test "image model policy rechecks retained inputs after model switch" {
             try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
             try setup.submit("image-switch-next", "image-switch-next", session.slice(), "continue");
             binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
-            if (std.mem.eql(u8, model_name, "gpt-3.5-turbo") and producer != 0) {
+            if (std.mem.eql(u8, model_name, "gpt-3.5-turbo-0125") and producer != 0) {
                 try std.testing.expectError(error.ModelImageUnsupported, prepareMemoForTesting(&setup, binding, null, .{}));
             } else {
                 const result = try prepareMemoForTesting(&setup, binding, null, .{});
