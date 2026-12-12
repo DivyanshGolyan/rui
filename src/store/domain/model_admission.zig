@@ -1660,6 +1660,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         }, opening.bound);
         if (opening.skills != 0) r.writeCount(project_skills, .{ .session = session, .turn_id = turn_id, .first_admission = opening.first_admission }, opening.skills);
         positions.addedInput(opening.weight);
+        std.debug.print("OPEN-DEBUG weight={any} bound={d} skills={d}\n", .{ opening.weight, opening.bound, opening.skills });
     }
     if (opening.instructions != 0) {
         r.writeCount(project_instructions, .{
