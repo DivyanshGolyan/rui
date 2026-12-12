@@ -1,0 +1,315 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "quiet-sidebar",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "quiet-sidebar",
+        "size": "140x40",
+        "files": {
+          "png": "quiet-sidebar@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "The collapsed family keeps its child and attention counts. Narrow terminals show only the conversation.",
+        "cells_sha256": "4b5d8c8c04f5c0b3bdfa59154d3610b9a7aaec19074a77534ad784ab80cfb5d4"
+      }
+    },
+    {
+      "name": "quiet-sidebar",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "quiet-sidebar",
+        "size": "46x30",
+        "files": {
+          "png": "quiet-sidebar@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "The collapsed family keeps its child and attention counts. Narrow terminals show only the conversation.",
+        "cells_sha256": "2e81e09d95598284cc9a4f1ed3e80ee79b32a0ca2ec3dfa8b3ec7d60b428b863"
+      }
+    },
+    {
+      "name": "quiet-sidebar-expanded",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "quiet-sidebar-expanded",
+        "size": "140x40",
+        "files": {
+          "png": "quiet-sidebar-expanded@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Expand the family and check that only quiet children dim",
+        "cells_sha256": "c12f9cc0bac43629982c7039e81ab31a57e636a976068f13e31b2cca79687d23"
+      }
+    },
+    {
+      "name": "archived-view",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "archived-view",
+        "size": "140x40",
+        "files": {
+          "png": "archived-view@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+        "cells_sha256": "b4c356293fb7635d88a7dc4e33c8cdf00284171f54044440e22735817f09c76a"
+      }
+    },
+    {
+      "name": "archived-view",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "archived-view",
+        "size": "46x30",
+        "files": {
+          "png": "archived-view@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+        "cells_sha256": "51ec7471c91820ce6c155f2bb40cdc6fef164bcffebdc078f54ef467c37c57ba"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "140x40",
+        "files": {
+          "png": "chat-effort@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "d95e5d155c4f719170b5902aa2eaa5f614b4ab05b685aa9448d4ce38a9492e05"
+      }
+    },
+    {
+      "name": "chat-effort",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-effort",
+        "size": "46x30",
+        "files": {
+          "png": "chat-effort@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+        "cells_sha256": "adff43b6288df1a37c23b94b63d6ec95c9694de68648a22d174ff8ea5c9f2d8d"
+      }
+    },
+    {
+      "name": "model-refused-picker",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "model-refused-picker",
+        "size": "140x40",
+        "files": {
+          "png": "model-refused-picker@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Model picker marks the refused pair with a quiet refused earlier note and keeps the row selectable. Narrowed at 46x30: the note is cut to refused there, so that size expects refused and not refused earlier; 140x40 expects the full note",
+        "cells_sha256": "854144b74bb47e8d5482b5f08ad1fd7dfcac6044755d38e3bc2fd906472df1f6"
+      }
+    },
+    {
+      "name": "model-refused-picker",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "model-refused-picker",
+        "size": "46x30",
+        "files": {
+          "png": "model-refused-picker@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Model picker marks the refused pair with a quiet refused earlier note and keeps the row selectable. Narrowed at 46x30: the note is cut to refused there, so that size expects refused and not refused earlier; 140x40 expects the full note",
+        "cells_sha256": "1e05ef38ef86ae714f78c4d5e33da6cbb1cff8626ae5114978b5e5033fa076bd"
+      }
+    },
+    {
+      "name": "long-labels",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "long-labels",
+        "size": "140x40",
+        "files": {
+          "png": "long-labels@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "50c-long-label",
+        "cells_sha256": "a98f7839715f5dd44ec8c8f808172c221db8c4a9801f1960d1020d9db6f9d678"
+      }
+    },
+    {
+      "name": "long-labels",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "long-labels",
+        "size": "46x30",
+        "files": {
+          "png": "long-labels@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "50c-long-label",
+        "cells_sha256": "8c9efd3c4c47c639d4e67362e3e8216ed1f8db6768b57aa3c7f1109383d925bd"
+      }
+    },
+    {
+      "name": "chat-sidebar-rows",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-sidebar-rows",
+        "size": "140x40",
+        "files": {
+          "png": "chat-sidebar-rows@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "51e-chat-sidebar-populated",
+        "cells_sha256": "2f8aea7a6fa183a04bff0bba34f905408ed3e9ca7d65037fdf44361148a6cf08"
+      }
+    },
+    {
+      "name": "focus-chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "focus-chat",
+        "size": "140x40",
+        "files": {
+          "png": "focus-chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Comparison screen: chat input focused with bright box edge and caret, list selection inactive.",
+        "cells_sha256": "e93bc1a023905ba181675f657f5eb11653e2a4d9fee13e38393306e4c77fd112"
+      }
+    },
+    {
+      "name": "left-to-list",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "left-to-list",
+        "size": "140x40",
+        "files": {
+          "png": "left-to-list@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+        "cells_sha256": "f0893d44476dd98dd2ed2ae798d2b394fb11c1d6f8f5ac2affe4ce873e3c7627"
+      }
+    },
+    {
+      "name": "left-to-list",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "left-to-list",
+        "size": "46x30",
+        "files": {
+          "png": "left-to-list@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+        "cells_sha256": "91af424fdd0dfb34b020b3e54b391d07e4878ff2df63da8280afabbfe81e9eb3"
+      }
+    },
+    {
+      "name": "focus-list-A",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "focus-list-A",
+        "size": "140x40",
+        "files": {
+          "png": "focus-list-A@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Ship A: focused list row, no chat caret, quiet box edge, unchanged feed.",
+        "cells_sha256": "8030698136ae24623f1329d44cc512794066b4fe27477d5c7e76b8576d41dad2"
+      }
+    },
+    {
+      "name": "list-to-chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "list-to-chat",
+        "size": "140x40",
+        "files": {
+          "png": "list-to-chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "7511e811e1277a2a5e61853ca4604cca902739f6",
+        "note": "Right on the open row returns to its retained input, without reopening the feed.",
+        "cells_sha256": "b8d3abbd908f8dbefd13570f1fd6357dd4fdfe6ad3bd0df1002638e9bca25cc2"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
