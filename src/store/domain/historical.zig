@@ -1319,9 +1319,16 @@ const history_batch_sql = "WITH entry_positions AS (SELECT e.session_position,NU
     "batch AS (SELECT session_position,header_id,source_operation_id,source_item_ordinal FROM entry_positions UNION ALL " ++
     "SELECT session_position,header_id,source_operation_id,source_item_ordinal FROM operation_positions ORDER BY 1" ++ entry_limit ++ ") ";
 
+const page_calls_sql = ", prior_call AS (SELECT p.session_ref,p.admission_position,p.tool_set_id " ++
+    "FROM model_call current JOIN model_call p @index(model_call_admission) ON p.session_ref=current.session_ref " ++
+    "WHERE current.operation_id=?1 AND p.admission_position<=?2 AND p.admission_position>=?6 ORDER BY p.admission_position DESC LIMIT 1)," ++
+    "page_calls AS (SELECT session_ref,admission_position,tool_set_id FROM prior_call UNION ALL " ++
+    "SELECT p.session_ref,p.admission_position,p.tool_set_id FROM model_call current JOIN model_call p @index(model_call_admission) ON p.session_ref=current.session_ref " ++
+    "WHERE current.operation_id=?1 AND p.admission_position>?2 AND p.admission_position>=?6 AND p.admission_position<(SELECT max(session_position) FROM batch WHERE header_id IS NOT NULL)) ";
+
 const historical_entries = rsql.Read(.{
     .loop_debt = true,
-    .sql = history_batch_sql ++ "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 WHEN 6 THEN 3 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",r.model,r.provider,r.codec,e.item_kind," ++
+    .sql = history_batch_sql ++ page_calls_sql ++ "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 WHEN 6 THEN 3 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",r.model,r.provider,r.codec,e.item_kind," ++
         "CASE WHEN e.entry_kind IN (3,6) THEN " ++ item_consistent_sql ++ " WHEN e.entry_kind=7 THEN owner.session_ref=e.session_ref AND " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ " ELSE " ++ entry_consistent_sql ++ " END AS consistent," ++
         "(SELECT m.sender_session_ref FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",CASE WHEN e.entry_kind=7 THEN e.source_operation_id END AS group_source," ++
@@ -1333,7 +1340,7 @@ const historical_entries = rsql.Read(.{
         content_domain.Field.join("content", "e.content_id") ++ itemFieldJoins() ++
         "WHERE batch.header_id IS NULL UNION ALL " ++
         "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
-        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("earlier.tool_set_id", "earlier.admission_position", "?6") ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declarationsFrom("earlier.tool_set_id", "earlier.admission_position", "?6", "page_calls") ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
         nullColumns(6 * item_fields.len) ++ " " ++
         "FROM batch JOIN model_call current ON current.operation_id=?1 CROSS JOIN model_call earlier ON earlier.operation_id=batch.header_id " ++
         "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision ORDER BY 1",
@@ -1419,9 +1426,13 @@ fn dropReadAhead(view: *RequestPage) void {
 const declared_members_from = "tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id";
 
 fn declared_members_where(comptime set: []const u8, comptime position: []const u8, comptime anchor: []const u8) []const u8 {
+    return declarationsFrom(set, position, anchor, "model_call");
+}
+
+fn declarationsFrom(comptime set: []const u8, comptime position: []const u8, comptime anchor: []const u8, comptime calls: []const u8) []const u8 {
     return "member.tool_set_id=" ++ set ++ " AND tool.owner<>'provider' AND " ++ tool_defs.sql.offered("tool.owner") ++ " AND member.tool_record_id NOT IN (" ++
         "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce((" ++
-        "SELECT previous.tool_set_id FROM model_call previous " ++
+        "SELECT previous.tool_set_id FROM " ++ calls ++ " previous " ++
         "WHERE previous.session_ref=current.session_ref AND previous.admission_position<" ++ position ++
         " AND " ++ anchored.sql("previous.admission_position", anchor) ++ " ORDER BY previous.admission_position DESC LIMIT 1),0))";
 }
