@@ -1,6 +1,6 @@
 const std = @import("std");
 const hs = @import("host_settings.zig");
-const Target = @import("McpAuthTarget.zig");
+const Target = @import("host_mcp_auth.zig").Target;
 const flow = @import("mcp/sign_in_flow.zig");
 const registration = @import("oauth/registration.zig");
 const loopback = @import("oauth/loopback.zig");

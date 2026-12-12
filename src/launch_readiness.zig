@@ -1,7 +1,6 @@
 const std = @import("std");
-const host_facts = @import("host_facts.zig");
 
-const Kind = host_facts.Launch.Failure.Kind;
+pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format, restore_failed };
 const ns_per_ms = 1_000_000;
 
 pub const identity_mismatch_tag = "[store_identity_mismatch]\n";

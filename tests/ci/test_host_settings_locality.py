@@ -18,6 +18,17 @@ class HostSettingsLocalityTest(unittest.TestCase):
         found = violations()
         self.assertEqual(found, [], "move Host-setting knowledge to its owner:\n" + "\n".join(found))
 
+    def test_mcp_settings_subdocument_keeps_host_only_keys(self):
+        keys, _, shared, _ = self.derived
+        for key in ("bearerToken", "oauthClient", "callTimeoutMs"):
+            self.assertIn(key, keys)
+            self.assertNotIn(key, shared)
+
+    def test_server_status_inside_reply_array_is_shared(self):
+        _, _, shared, paths = self.derived
+        self.assertIn("enabled", shared)
+        self.assertIn(("servers", "*", "enabled"), paths)
+
     def test_every_derived_path_is_rejected(self):
         _, paths, _, _ = self.derived
         for path in paths:

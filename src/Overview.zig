@@ -2545,7 +2545,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const line = hostLine(state);
     const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.failedStart();
     const mark = marks.marks.get(if (detail != null and detail.?.* == .failed) .failed else line.mark);
-    const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
+    const key = if (self.hostNext()) |next| if (self.root.session != null) host_facts.nextLabel(next) else @tagName(next) else "";
     const script: glyphs.Script = .of(self.caps.drawsUnicode());
     const between = glyphs.get(script).separator;
     const parts = .{ if (self.caps.drawsUnicode()) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else between, key };

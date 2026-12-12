@@ -6006,23 +6006,25 @@
         {"gone": "Reading servers"}
       ],
       "expect": ["Add HTTP", "Add stdio", "Refresh"],
-      "absent": ["Unknown command", "Unreadable Host reply", "No reply"]
+      "absent": ["Unknown command", "Unreadable Host reply", "No reply"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-mcp-http",
       "note": "Settings opens the HTTP server form next to Connections.",
       "open": "Fix retry deadline",
-      "needs": ["settings-mcp"],
+      "needs": ["start", "settings-mcp"],
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"mouse": {"at": "MCP servers", "do": "click"}},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Add HTTP"},
         {"gone": "Reading servers"},
         {"mouse": {"at": "Add HTTP", "do": "click"}},
         {"wait": "Add HTTP server"}
       ],
-      "expect": ["URL", "Bearer token", "OAuth client ID", "Save server"]
+      "expect": ["URL", "Bearer token", "OAuth client ID", "Save server"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-mcp-stdio",
@@ -6037,7 +6039,8 @@
         {"mouse": {"at": "Add stdio", "do": "click"}},
         {"wait": "Add stdio server"}
       ],
-      "expect": ["Command", "Arguments", "Directory", "Environment", "Save server"]
+      "expect": ["Command", "Arguments", "Directory", "Environment", "Save server"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "settings-connections-editor",

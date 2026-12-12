@@ -3,7 +3,46 @@ const Editor = @import("DraftEditor.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 
-pub const Transport = enum { http, stdio };
+pub const Transport = enum {
+    http,
+    stdio,
+
+    pub fn label(self: Transport) []const u8 {
+        return if (self == .http) "HTTP" else "stdio";
+    }
+};
+
+pub const Auth = enum {
+    none,
+    bearer_token,
+    signed_in,
+    renewing,
+    signed_out,
+    unreadable,
+    pending,
+    failed,
+
+    pub fn label(self: Auth) []const u8 {
+        return switch (self) {
+            .none => "None",
+            .bearer_token => "Bearer token",
+            .signed_in => "Signed in",
+            .renewing => "Renewing",
+            .signed_out => "Signed out",
+            .unreadable => "Unreadable",
+            .pending => "Waiting for sign-in",
+            .failed => "Sign-in failed",
+        };
+    }
+
+    pub fn action(self: Auth) enum { sign_in, sign_out, none } {
+        return switch (self) {
+            .none, .signed_out, .unreadable, .failed => .sign_in,
+            .signed_in, .renewing, .pending => .sign_out,
+            .bearer_token => .none,
+        };
+    }
+};
 const OAuth = struct { id: []const u8, secret: ?Json = null };
 const Stdio = struct {
     command: []const u8,

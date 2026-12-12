@@ -93,7 +93,7 @@ pub fn list(init: std.process.Init, store: []const u8, directory: []const u8, fi
     try writer.writeAll("]}\n");
 }
 
-const Target = @import("McpAuthTarget.zig");
+const Target = @import("host_mcp_auth.zig").Target;
 
 pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, directory: []const u8, paste: loopback.Paste, cancelled: *const fn () bool) !void {
     var target: Target = .{};

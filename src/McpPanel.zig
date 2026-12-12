@@ -25,7 +25,7 @@ const Server = struct {
     url: ?[]const u8 = null,
     command: ?[]const u8 = null,
     status: enum { connected, connecting, disconnected, disabled, authentication_required },
-    auth: []const u8,
+    auth: form.Auth,
     tools: usize,
     left_out: usize,
     tool_names: []const []const u8 = &.{},
@@ -40,9 +40,6 @@ const Server = struct {
             .disconnected => "Disconnected",
             .disabled => "Disabled",
         };
-    }
-    fn authIs(self: Server, value: []const u8) bool {
-        return std.mem.eql(u8, self.auth, value);
     }
 };
 const Reply = struct {
@@ -245,7 +242,7 @@ pub fn receive(self: *Self, result: anyerror![]const u8) void {
             if (self.detail) |old| old.deinit();
             self.detail = snapshot;
             kept = true;
-            if (!reply.servers[0].authIs("pending")) self.clearLink();
+            if (reply.servers[0].auth != .pending) self.clearLink();
             self.refreshFrame();
         },
         .add, .update, .remove => {
@@ -380,27 +377,26 @@ fn drawList(self: *Self, ctx: vxfw.DrawContext, separator: []const u8) !void {
         }
     }
     if (self.servers().len != 0) self.row("", "", null);
-    self.button("Add HTTP", .{ .add = .http });
-    self.button("Add stdio", .{ .add = .stdio });
+    inline for (std.enums.values(form.Transport)) |transport| self.button(comptime "Add " ++ transport.label(), .{ .add = transport });
     self.button("Refresh", .{ .run = .list });
     if (self.servers().len != 0) self.button("Reload all", .{ .run = .reload });
 }
 
 fn drawDetail(self: *Self, ctx: vxfw.DrawContext, s: Server, separator: []const u8) !void {
-    self.row(if (s.transport == .http) "HTTP" else "stdio", s.url orelse s.command orelse "", null);
+    self.row(s.transport.label(), s.url orelse s.command orelse "", null);
     self.row("Status", s.state(), null);
-    self.row("Authentication", if (s.authIs("signed_in")) "Signed in" else if (s.authIs("signed_out")) "Signed out" else if (s.authIs("bearer_token")) "Bearer token" else s.auth, null);
+    self.row("Authentication", s.auth.label(), null);
     self.row("Tools", try std.fmt.allocPrint(ctx.arena, "{d} ready{s}{d} left out", .{ s.tools, separator, s.left_out }), null);
     self.row("", "", null);
     if (self.link != null) {
         self.button("Open browser", .browser);
         self.button("Copy URL", .copy);
     }
-    if (s.transport == .http and !s.authIs("bearer_token")) {
-        if (s.authIs("signed_in") or s.authIs("renewing") or s.authIs("pending")) {
-            self.button("Sign out", .{ .confirm = .sign_out });
-        } else if (s.enabled) self.button("Sign in", .{ .run = .sign_in });
-    }
+    if (s.transport == .http) switch (s.auth.action()) {
+        .sign_in => if (s.enabled) self.button("Sign in", .{ .run = .sign_in }),
+        .sign_out => self.button("Sign out", .{ .confirm = .sign_out }),
+        .none => {},
+    };
     if (s.tool_names.len != 0) self.button("View tools", .tools);
     self.button("Refresh", .{ .run = .get });
     if (s.enabled) self.button("Reload", .{ .run = .reload });
@@ -458,7 +454,7 @@ pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Er
             }
             self.button(if (draft.replacing) "Replace server" else "Save server", .save);
             self.button("Cancel", .cancel);
-            status = if (draft.replacing) "Replaces the full configuration. Blank credentials are removed." else if (draft.transport == .stdio) "The Host runs this command directly. Use JSON for arguments and environment." else "Leave credentials blank to sign in later.";
+            status = if (draft.replacing) "Replaces the full configuration. Blank credentials are removed." else if (draft.transport != .http) "The Host runs this command directly. Use JSON for arguments and environment." else "Leave credentials blank to sign in later.";
         },
     }
     if (self.pending != null and self.pending != .get and self.pending != .list) status = glyphs.text(caps.unicode, "Waiting for the Host…");
@@ -692,7 +688,7 @@ test "MCP panel shows server errors and pages through tool names on demand" {
         .name = "local",
         .enabled = true,
         .transport = .stdio,
-        .auth = "none",
+        .auth = .none,
         .status = .connected,
         .tools = names.len,
         .left_out = 1,
