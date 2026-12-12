@@ -89,6 +89,10 @@ pub const Parser = struct {
         return .{ .hold = .literal_at_limit };
     }
 
+    pub fn pendingDestination(self: *const Parser) bool {
+        return self.phase == .tail and self.phase.tail.destination.phase != .opener;
+    }
+
     pub fn finish(self: *const Parser, retained: []const u8, replayed_with_lookahead: bool) Finish {
         if (!self.inLabel()) return .replay;
         if (!replayed_with_lookahead and self.label.code.unclosed() and std.mem.indexOf(u8, retained, "](") != null) return .lookahead;
@@ -263,24 +267,6 @@ const Destination = struct {
         return .{ .complete = .{ .start = self.start, .end = self.end } };
     }
 };
-
-pub fn pendingLinkStart(span: []const u8) ?usize {
-    if (std.mem.indexOf(u8, span, "](") == null) return null;
-    var start: usize = 0;
-    var candidate: ?Parser = null;
-    for (span, 0..) |byte, offset| {
-        if (candidate) |*parser| {
-            switch (parser.step(@intCast(offset - start), .{ .byte = byte })) {
-                .hold => continue,
-                .match, .reject => candidate = null,
-            }
-        }
-        start = offset;
-        candidate = Parser.start(byte, .top_level);
-    }
-    const parser = candidate orelse return null;
-    return if (parser.phase == .tail and parser.phase.tail.destination.phase != .opener) start else null;
-}
 
 const InlineLink = struct { label: []const u8, target: []const u8, end: usize };
 

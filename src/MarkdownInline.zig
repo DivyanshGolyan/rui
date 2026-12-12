@@ -4,6 +4,7 @@ const Inline = @This();
 const MarkdownLink = @import("markdown_link.zig");
 
 pub const limit = 256;
+pub const Bits = [limit / 8]u8;
 
 const Emphasis = struct {
     marker: u8,
@@ -38,7 +39,7 @@ pub const Input = union(enum) {
 
 const Boundary = enum { prose, label };
 const LabelNeighbor = enum(u8) { bang = '!', bracket = '[', alt_end = ']' };
-const Byte = struct { value: u8, literal_ticks: bool, probe_destination: bool = true };
+const Byte = struct { value: u8, literal_ticks: bool, code_bytes: ?*const Bits = null };
 const Code = struct { start: usize, width: usize };
 const Replay = struct { end_of_opener: usize, emit_prefix: bool };
 
@@ -147,11 +148,11 @@ fn push(self: *Inline, input: Byte, span: []const u8) Step {
         }
         emphasis.opening = false;
         const eligible = !escaped and !self.ticks.active();
-        if (eligible and (byte == emphasis.marker or tick) and input.probe_destination and retained < limit) {
-            if (MarkdownLink.pendingLinkStart(span)) |start| {
+        if (eligible and (byte == emphasis.marker or tick) and retained < limit) {
+            if (input.code_bytes) |bits| if (pendingLinkStart(span, bits)) |start| {
                 emphasis.pending_link = @intCast(start);
                 return .{ .effect = .append };
-            }
+            };
         }
         if (eligible and byte == emphasis.marker) {
             if (emphasis.closer == 0) emphasis.left = previous;
@@ -167,6 +168,39 @@ fn push(self: *Inline, input: Byte, span: []const u8) Step {
     if (retained < limit) return .{ .effect = .append };
     self.retention = .literal;
     return .{ .effect = .overflow };
+}
+
+pub fn bit(bits: *const Bits, index: usize) bool {
+    return bits[index / 8] & (@as(u8, 1) << @intCast(index % 8)) != 0;
+}
+
+pub fn nextOpener(span: []const u8, code_bytes: *const Bits, from: usize) ?usize {
+    var pos = from;
+    while (pos < span.len) : (pos += 1) {
+        if (bit(code_bytes, pos)) continue;
+        switch (span[pos]) {
+            '\\' => pos += 1,
+            '[', '!', '<' => return pos,
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn pendingLinkStart(span: []const u8, code_bytes: *const Bits) ?usize {
+    if (std.mem.indexOf(u8, span, "](") == null) return null;
+    var cursor: usize = 0;
+    while (nextOpener(span, code_bytes, cursor)) |start| {
+        cursor = start + 1;
+        var parser = MarkdownLink.Parser.start(span[start], .top_level) orelse continue;
+        while (cursor < span.len) : (cursor += 1) {
+            switch (parser.step(@intCast(cursor - start), .{ .byte = span[cursor] })) {
+                .hold => {},
+                .match, .reject => break,
+            }
+        } else if (parser.pendingDestination()) return start;
+    }
+    return null;
 }
 
 fn escapedBy(self: *Inline, byte: u8) bool {

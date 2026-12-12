@@ -71,8 +71,8 @@ prefix: [prefix_limit]u8 = undefined,
 prefix_len: usize = 0,
 span: [span_limit]u8 = undefined,
 span_len: usize = 0,
-code_bytes: [span_limit / 8]u8 = @splat(0),
-syntax_bytes: [span_limit / 8]u8 = @splat(0),
+code_bytes: Inline.Bits = @splat(0),
+syntax_bytes: Inline.Bits = @splat(0),
 inline_state: Inline = .{},
 fence: ?Fence = null,
 fence_literal: bool = false,
@@ -615,7 +615,11 @@ fn proseWithLinks(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (s
     const before = self.link_neighbor;
     self.link_neighbor = @fromBackingInt(@intCast(byte));
     if (!self.inline_state.plainByte(byte) and
-        try self.applyInline(.{ .byte = .{ .value = byte, .literal_ticks = mode == .literal_ticks, .probe_destination = mode != .retry_emphasis and self.label_style == .none } }) != .prose) return;
+        try self.applyInline(.{ .byte = .{
+            .value = byte,
+            .literal_ticks = mode == .literal_ticks,
+            .code_bytes = if (mode != .retry_emphasis and self.label_style == .none) &self.code_bytes else null,
+        } }) != .prose) return;
     if (self.label_style != .none) return self.safe(byte);
     switch (byte) {
         '[', '!' => if (mode != .bare_web) {
@@ -644,22 +648,17 @@ fn renderInlineEmphasis(self: *Renderer, width: u3) !void {
     var start: usize = width;
     if (self.label_style == .none) {
         const saved = self.span;
-        var pos = start;
-        while (pos < end) : (pos += 1) {
-            if (bit(&self.code_bytes, pos)) continue;
+        var cursor = start;
+        while (Inline.nextOpener(saved[0..end], &self.code_bytes, cursor)) |pos| {
+            cursor = pos + 1;
             const bytes = saved[pos..end];
-            if (bytes[0] == '\\') {
-                pos += 1;
-                continue;
-            }
-            if (bytes[0] != '[' and bytes[0] != '!' and bytes[0] != '<') continue;
             var scratch: [span_limit]u8 = undefined;
             const link = self.emphasizedLink(bytes, &scratch) orelse continue;
             try self.renderRetained(outer, start, pos);
             try self.renderEmphasizedLabel(outer, link);
             self.span = saved;
             start = pos + link.end;
-            pos = start - 1;
+            cursor = start;
         }
     }
     try self.renderRetained(outer, start, end);
@@ -707,12 +706,12 @@ fn renderEmphasizedLabel(self: *Renderer, outer: Style, link: EmphasizedLink) (s
 fn renderRetained(self: *Renderer, outer: Style, start: usize, end: usize) !void {
     try self.transition(outer);
     for (start..end) |i| {
-        if (bit(&self.syntax_bytes, i)) {
+        if (Inline.bit(&self.syntax_bytes, i)) {
             try self.transition(outer);
             continue;
         }
         var style = outer;
-        style.code = bit(&self.code_bytes, i);
+        style.code = Inline.bit(&self.code_bytes, i);
         try self.transition(style);
         try self.safe(self.span[i]);
     }
@@ -1081,11 +1080,7 @@ fn transition(self: *Renderer, requested: Style) !void {
     self.active_style = requested;
 }
 
-fn bit(bits: *const [span_limit / 8]u8, index: usize) bool {
-    return bits[index / 8] & (@as(u8, 1) << @intCast(index % 8)) != 0;
-}
-
-fn setBit(bits: *[span_limit / 8]u8, index: usize, value: bool) void {
+fn setBit(bits: *Inline.Bits, index: usize, value: bool) void {
     const mask = @as(u8, 1) << @intCast(index % 8);
     if (value) bits[index / 8] |= mask else bits[index / 8] &= ~mask;
 }
