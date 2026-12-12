@@ -1,0 +1,99 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "search-typed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-typed",
+        "size": "140x40",
+        "files": {
+          "png": "search-typed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0d3c30109cf6b2c6f73eeb8f50139bc6934e81ce",
+        "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+        "cells_sha256": "eb5adba8354d9434756b4e85960391af8038a7feed7ac65d4473a5fce41cc051"
+      }
+    },
+    {
+      "name": "search-typed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "search-typed",
+        "size": "46x30",
+        "files": {
+          "png": "search-typed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0d3c30109cf6b2c6f73eeb8f50139bc6934e81ce",
+        "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+        "cells_sha256": "b45a5c048c57f9c2e9a7b5eeb342263a49032131772003aa1b94253488420c7c"
+      }
+    },
+    {
+      "name": "search-names",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-names",
+        "size": "140x40",
+        "files": {
+          "png": "search-names@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0d3c30109cf6b2c6f73eeb8f50139bc6934e81ce",
+        "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+        "cells_sha256": "6198720cee2d65fc58b68df025d731a99b29281871e447e661889eee6744c869"
+      }
+    },
+    {
+      "name": "search-names",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "search-names",
+        "size": "46x30",
+        "files": {
+          "png": "search-names@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0d3c30109cf6b2c6f73eeb8f50139bc6934e81ce",
+        "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+        "cells_sha256": "70ebf4c3dfad029a3a5c2aaf20f01e7b8e88ae3a333ccd536b0fc75af26fd826"
+      }
+    },
+    {
+      "name": "search-lands-tool",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "search-lands-tool",
+        "size": "140x40",
+        "files": {
+          "png": "search-lands-tool@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "0d3c30109cf6b2c6f73eeb8f50139bc6934e81ce",
+        "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+        "cells_sha256": "afc09f079ff802f4e58544dd8e0a1de43ae1e411edeb42f517c536b4ed5a8c06"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
