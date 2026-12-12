@@ -957,7 +957,8 @@ const HostedRead = struct {
 };
 
 const page_session = rsql.Read(.{
-    .sql = "SELECT model,permission_mode,revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,compaction_trigger,output_reservation,reasoning_effort,created_at,provider,workspace,creator_ref " ++
+    .sql = "SELECT model,permission_mode,revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,compaction_trigger,output_reservation,reasoning_effort,created_at,provider,workspace,creator_ref," ++
+        "EXISTS(SELECT 1 FROM model_output_item item @index(model_output_kind_history) WHERE item.session_ref=session.session_ref AND item.item_kind=1) AS has_reasoning " ++
         "FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -972,6 +973,7 @@ const page_session = rsql.Read(.{
         provider: connection.Name,
         workspace: *Bounded(workspace_path.max_bytes),
         creator_ref: ?Bounded(session_id.bytes),
+        has_reasoning: bool,
     },
     .cardinality = .optional,
 });
@@ -1016,7 +1018,7 @@ pub noinline fn activityPage(a: *EdgeReadAccess, request: *const activity_read.A
     var at: [page.items.len + 1]ItemAt = undefined;
     for (rows.slice(), at[0..rows.len]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
     var merged: ReasoningScan = .{ .items = at[0 .. limit + 1], .count = rows.len, .forward = window.direction == .forward };
-    if (request.kinds.contains(.reasoning)) {
+    if (session.has_reasoning and request.kinds.contains(.reasoning)) {
         if (merged.forward) {
             try merged.scan(a, session_ref, .{ .position = start.position, .ordinal = start.ordinal + 1 }, .{ .position = end, .ordinal = std.math.maxInt(i64) });
         } else if (start.position != 0) {
