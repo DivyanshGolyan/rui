@@ -98,11 +98,11 @@ def stored_message_parts(database):
     text = bytes(text)
     parts, offset = [], 0
     for index, kind, length, bag in database.execute(
-            "WITH pages AS (SELECT item_parts FROM conversation_entry WHERE source_operation_id=?1 AND source_item_ordinal=?2 "
-            "UNION ALL SELECT item_parts FROM model_output_page WHERE operation_id=?1 AND item_ordinal=?2) "
+            "WITH pages AS (SELECT item_parts FROM conversation_entry WHERE source_operation_id=:operation AND source_item_ordinal=:ordinal "
+            "UNION ALL SELECT item_parts FROM model_output_page WHERE operation_id=:operation AND item_ordinal=:ordinal) "
             "SELECT json_extract(p.value,'$[0]'),json_extract(p.value,'$[2]'),json_extract(p.value,'$[3]'),b.payload "
             "FROM pages,json_each(pages.item_parts) p JOIN content b ON b.content_id=json_extract(p.value,'$[5]') "
-            "ORDER BY 1", (operation, ordinal)):
+            "ORDER BY 1", {"operation": operation, "ordinal": ordinal}):
         assert index == len(parts), (index, len(parts))
         parts.append((kind, text[offset:offset + length], bytes(bag)))
         offset += length

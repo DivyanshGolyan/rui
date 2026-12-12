@@ -1231,7 +1231,9 @@ const ItemAt = struct {
     position: u64,
     ordinal: u64,
     field: u8 = 0,
-    reasoning: ?struct { resolved_at: u64, id: u64, value: activity_facts.Item.Reasoning } = null,
+    reasoning: ?Reasoning = null,
+
+    const Reasoning = struct { resolved_at: u64, id: u64, value: activity_facts.Item.Reasoning };
 };
 
 const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND background_position IS NULL " ++
@@ -1983,9 +1985,15 @@ pub const ItemRead = struct {
         }
     }
 
-    fn take(read: *ItemRead) !void {
+    fn take(read: *ItemRead, reasoning: ?ItemAt.Reasoning) !void {
         defer read.round += 1;
         const item = read.item;
+        if (reasoning) |fact| {
+            item.* = .{ .position = read.position, .ordinal = read.ordinal, .at = fact.resolved_at, .value = .{ .reasoning = fact.value } };
+            if (fact.value.content == .value) read.exposes(fact.id, fact.value.content.value);
+            read.done = true;
+            return;
+        }
         if (read.round == 0) return read.takeRow();
         switch (read.kind) {
             1, 2, 11 => |kind| {
@@ -2148,13 +2156,6 @@ pub const ItemRead = struct {
         read.done = true;
     }
 
-    fn finishReasoning(read: *ItemRead, place: ItemAt) void {
-        const fact = place.reasoning.?;
-        read.item.* = .{ .position = place.position, .ordinal = place.ordinal, .at = fact.resolved_at, .value = .{ .reasoning = fact.value } };
-        if (fact.value.content == .value) read.exposes(fact.id, fact.value.content.value);
-        read.done = true;
-    }
-
     fn takeRow(read: *ItemRead) !void {
         const first = read.state.first;
         if (first.missing != null) return error.CorruptStore;
@@ -2242,7 +2243,7 @@ noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end:
     const reads = &a.store.reportScratch(ActivityItemReads).items;
     for (at, items, reads[0..at.len]) |place, *item, *read| {
         read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
-        if (place.reasoning != null) read.finishReasoning(place);
+        if (place.reasoning) |fact| try read.take(fact);
     }
     var round: u8 = 0;
     while (true) : (round += 1) {
@@ -2265,8 +2266,8 @@ noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end:
                 const cursor: ReasoningScan.Cursor = .{ .position = read.position, .ordinal = read.ordinal };
                 try exact.scan(a, session, cursor, cursor);
                 if (exact.count == 0) return error.ContentNotFound;
-                read.finishReasoning(result[0]);
-            } else try read.take();
+                try read.take(result[0].reasoning.?);
+            } else try read.take(null);
         };
         if (calls) |activity| try activity.take(round);
     }
