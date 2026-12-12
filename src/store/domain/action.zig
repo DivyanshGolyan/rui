@@ -532,6 +532,11 @@ const owed_stop_on = rsql.Read(.{
 });
 
 pub const OwedStopOn = owed_stop_on.Result;
+pub const FirstOwedStop = owed_stop.Result;
+
+pub fn queueFirstOwedStop(a: anytype, found: *FirstOwedStop) void {
+    a.read(owed_stop, .{}, found);
+}
 
 pub fn queueOwedStopOn(a: anytype, links: *const link_probe.State, session: []const u8, found: *OwedStopOn) void {
     found.* = null;

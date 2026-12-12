@@ -727,6 +727,44 @@ test "a stop owed after the pass drained stops keeps the trusted ready set from 
     }.run);
 }
 
+test "a child's model request admitted before its attached parent's stop never reaches the provider" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "handoff-parent");
+            var spawn: wire_request.ConfigureCommand = .{};
+            try spawn.key.set("handoff-child");
+            spawn.configuration = try shared_fixtures.testingAgentSpec(&.{}, "ask");
+            spawn.configuration.parent.state = .value;
+            try spawn.configuration.parent.value.set(parent.slice());
+            spawn.configuration.model.state = .value;
+            try spawn.configuration.model.value.set("model-a");
+            const spawned = try storage.configure(&spawn, .{});
+            try std.testing.expect(spawned == .accepted);
+            const child = spawned.accepted.session;
+            try submitTestMessage(&storage, &tmp, "handoff-child-task", "handoff-child-task", child.slice(), "work");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var stop = try completeSessionStop("handoff-parent-stop", parent.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try std.testing.expect((try storage.nextOwedStop()) != null);
+            const Launch = struct {
+                fn run(calls: *usize) !void {
+                    calls.* += 1;
+                }
+            };
+            var calls: usize = 0;
+            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, try storage.durableTicket(), &calls, Launch.run));
+            try applyOwedStops(&storage);
+            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, try storage.durableTicket(), &calls, Launch.run));
+            try std.testing.expectEqual(@as(usize, 0), calls);
+        }
+    }.run);
+}
+
 test "a tree stop owes every descendant below Sessions that already owe a stop, in the same save, and records nothing for those Sessions" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
