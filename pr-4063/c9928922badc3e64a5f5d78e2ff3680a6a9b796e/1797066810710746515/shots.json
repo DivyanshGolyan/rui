@@ -1,0 +1,41 @@
+[
+  {
+    "name": "sidebar-resize-start",
+    "size": "140x40",
+    "files": {
+      "png": "sidebar-resize-start@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c9928922badc3e64a5f5d78e2ff3680a6a9b796e",
+    "note": "The open chat starts with a 40-column sidebar.",
+    "cells_sha256": "98f9f7d303025de40d73d2ae1b069362fd562cf8fda90daef53933741078642c"
+  },
+  {
+    "name": "sidebar-resize-wide",
+    "size": "140x40",
+    "files": {
+      "png": "sidebar-resize-wide@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c9928922badc3e64a5f5d78e2ff3680a6a9b796e",
+    "note": "Drag the visible right border into the chat and release at 65 columns.",
+    "cells_sha256": "d244cc32818022e3b94953f6b29b6cc5e99b17fd3e939c044695471254c48315"
+  },
+  {
+    "name": "sidebar-resize",
+    "size": "140x40",
+    "files": {
+      "png": "sidebar-resize@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "c9928922badc3e64a5f5d78e2ff3680a6a9b796e",
+    "note": "Drag the wide sidebar gap across both panes, then release at the minimum width.",
+    "cells_sha256": "d87e51f584cd413161d6585c64a5dacfc8eb17c4e377837f415a5aced7123fa3"
+  }
+]
