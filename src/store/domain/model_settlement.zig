@@ -1,3 +1,4 @@
+const session_id = @import("../../session_id.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
 const session_state = @import("../../session_state.zig");
@@ -32,7 +33,6 @@ const rsql = @import("../rsql.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_schema = @import("../schema.zig");
 const rules = @import("../rules/rule.zig");
-const session_inbox = @import("session_inbox.zig");
 const action_domain = @import("action.zig");
 const app_call_domain = @import("app_call.zig");
 const command_domain = @import("command.zig");
@@ -169,19 +169,34 @@ pub noinline fn readAttemptKind(entry: *const store_core.Entry, binding: Attempt
     var a: store_access.Access(.read, error{}) = .open(entry);
     defer a.deinit();
     var found: attempt_standing.Result = undefined;
-    var owed: owed_stop_on_call.Result = null;
     queueAttemptKind(&a, binding, &found);
-    if (!entry.store.links().stopsQuiet()) a.read(owed_stop_on_call, .{ .operation_id = binding.operation_id }, &owed);
+    const links = entry.store.links();
+    if (links.stopsQuiet()) {
+        try runOperationRead(&a);
+        return attemptKindOf(found, binding);
+    }
+    const seen = links.writes;
+    var session: call_session.Result = undefined;
+    var first: action_domain.FirstOwedStop = null;
+    a.read(call_session, .{ .operation_id = binding.operation_id }, &session);
+    action_domain.queueFirstOwedStop(&a, &first);
     try runOperationRead(&a);
+    links.foundStops(seen, first != null);
     const kind = try attemptKindOf(found, binding);
+    const target = first orelse return kind;
+    const call = session orelse return error.StaleAttemptBinding;
+    if (std.mem.eql(u8, target.target_ref.slice(), call.session_ref.slice())) return error.SupersededByControl;
+    var owed: action_domain.OwedStopOn = null;
+    action_domain.queueOwedStopOn(&a, links, call.session_ref.slice(), &owed);
+    try runOperationRead(&a);
     if (owed != null) return error.SupersededByControl;
     return kind;
 }
 
-const owed_stop_on_call = rsql.Read(.{
-    .sql = "SELECT f.inbox_id FROM model_call o JOIN session_inbox f ON f.target_ref=o.session_ref WHERE o.operation_id=?1 AND " ++ session_inbox.openStop("f.") ++ " LIMIT 1",
+const call_session = rsql.Read(.{
+    .sql = "SELECT session_ref FROM model_call WHERE operation_id=?1",
     .Args = struct { operation_id: u64 },
-    .Row = struct { inbox_id: rsql.Positive },
+    .Row = struct { session_ref: Bounded(session_id.bytes) },
     .cardinality = .optional,
 });
 
