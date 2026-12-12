@@ -9708,8 +9708,8 @@ test "overview search leaves focus traversal and Ctrl-C to the app" {
     try std.testing.expectEqual(@as(?Ending, .overview), try rig.press("\x03"));
 }
 
-test "search opens exact Activity and preserves a prospective composer" {
-    for ([_]u16{ 46, 140 }) |width| {
+test "search opens a chat name or exact Activity and preserves a prospective composer" {
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ true, false }) |name| {
         const fixture = try EmptySessionOwner.create();
         defer fixture.destroy();
         const reference = try fixture.resumeHistoricalEmpty();
@@ -9729,7 +9729,7 @@ test "search opens exact Activity and preserves a prospective composer" {
         try std.testing.expect(try rig.press("\x13needle") == null);
         const pending = overview.takeSearchWork().?;
         const target: overview_search.Target = .{ .session = reference, .position = 17, .ordinal = 2 };
-        const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+        const row: overview_search.Row = .{ .target = target, .kind = if (name) .label else .call, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
         try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{row}, .next = null, .catching_up = false }));
         try std.testing.expect(try rig.press("\r") == null);
         {
@@ -9741,7 +9741,17 @@ test "search opens exact Activity and preserves a prospective composer" {
         const opened = fixture.frontend();
         try std.testing.expect(!opened.isDraft());
         try std.testing.expectEqualStrings(&reference, opened.session);
-        try std.testing.expectEqualDeep(@as(?@import("feed_window.zig").Key, .{ .position = target.position, .ordinal = target.ordinal }), opened.asks.reveal.queued);
+        if (name) {
+            try std.testing.expect(opened.asks.reveal == .none);
+        } else {
+            try std.testing.expectEqualDeep(@as(?@import("feed_window.zig").Key, .{ .position = target.position, .ordinal = target.ordinal }), opened.asks.reveal.queued);
+        }
+        try std.testing.expect(try rig.press("hello") == null);
+        try std.testing.expectEqualStrings("hello", opened.input.composition().bytes);
+        try std.testing.expect(try rig.press("\x13") == null);
+        try std.testing.expect(overview.root.input.listFocused());
+        try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
+        try std.testing.expectEqual(@as(usize, 1), overview.search.presentation().?.rows.len);
         try std.testing.expectEqualStrings("unsent draft", overview.prospect.?.input.snapshot.bytes);
         try std.testing.expectEqual(@as(usize, 4), overview.prospect.?.input.snapshot.cursor);
         try std.testing.expect(try rig.press("\x1b") == null);
@@ -9752,5 +9762,27 @@ test "search opens exact Activity and preserves a prospective composer" {
         try std.testing.expectEqualStrings("unsent draft", fixture.frontend().input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), fixture.frontend().input.composition().cursor);
         try std.testing.expect(overview.prospect == null and !overview.state.prospect_kept);
-    }
+    };
+}
+
+test "searching for the current chat by name returns to its input without a reveal" {
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    const reference = try fixture.resumeHistoricalEmpty();
+    const rig = fixture.rig;
+    const overview = rig.overview;
+    var shown = try rig.shown(140, 30);
+    defer shown.deinit();
+    try std.testing.expect(try rig.press("\x13needle") == null);
+    const row: overview_search.Row = .{ .target = .{ .session = reference, .position = 5, .ordinal = 0 }, .kind = .label, .label = try overview_search.Label.from("needle"), .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+    const pending = overview.takeSearchWork().?;
+    try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{row}, .next = null, .catching_up = false }));
+    try std.testing.expect(try rig.press("\r") == null);
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try overview.pumpSearch(&ctx);
+    try std.testing.expect(fixture.frontend().asks.reveal == .none);
+    try std.testing.expect(try rig.press("reply") == null);
+    try std.testing.expectEqualStrings("reply", fixture.frontend().input.composition().bytes);
+    try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
 }

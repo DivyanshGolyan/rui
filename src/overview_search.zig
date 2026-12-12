@@ -613,6 +613,80 @@ test "overview search keeps the selected target when paging evicts rows" {
     try std.testing.expectEqual(rows[63].target, shown.rows[shown.selected.?].target);
 }
 
+test "search Enter waits for the first match of this query only, even across empty pages" {
+    const old: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("red"), .archived = false };
+    const fresh: Row = .{ .target = .{ .session = "bbbbbb".*, .position = 2, .ordinal = 1 }, .label = null, .snippet = try Snippet.from("red kite"), .archived = false };
+    const Outcome = enum { match, empty, more, edit, close, failed, unsupported, restart, building };
+    for ([_]bool{ false, true }) |retained| for (std.enums.values(Outcome)) |outcome| {
+        var search: Search = .{};
+        _ = search.step(.{ .open = false });
+        if (retained) {
+            _ = search.step(typedAll("red"));
+            const first = search.step(.take_work).work.?;
+            _ = search.step(.{ .answered = .{ .work = first, .answer = .{ .ready = .{ .rows = &.{old}, .next = null, .catching_up = false } } } });
+        }
+        _ = search.step(typedAll("red k"));
+        var work = search.step(.take_work).work.?;
+        _ = search.step(.{ .key = .enter });
+        try std.testing.expect(search.step(.take_target).target == null);
+        switch (outcome) {
+            .match => {},
+            .edit, .close => {
+                if (outcome == .close) {
+                    _ = search.step(.close);
+                    _ = search.step(.{ .open = false });
+                }
+                _ = search.step(typedAll("red kite"));
+                try std.testing.expect(!search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{fresh}, .next = null, .catching_up = false } } } }).accepted);
+                work = search.step(.take_work).work.?;
+            },
+            else => {
+                const answer: Answer = switch (outcome) {
+                    .empty, .more => .{ .ready = .{ .rows = &.{}, .next = if (outcome == .more) try Cursor.from("next") else null, .catching_up = false } },
+                    .failed => .failed,
+                    .unsupported => .unsupported,
+                    .restart => .restart,
+                    .building => .building,
+                    else => unreachable,
+                };
+                _ = search.step(.{ .answered = .{ .work = work, .answer = answer } });
+                try std.testing.expect(search.step(.take_target).target == null);
+                switch (outcome) {
+                    .empty, .unsupported => _ = search.step(.{ .key = .refresh }),
+                    .failed, .building => _ = search.step(.retry),
+                    else => {},
+                }
+                work = search.step(.take_work).work.?;
+            },
+        }
+        _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{fresh}, .next = null, .catching_up = false } } } });
+        const target = search.step(.take_target).target;
+        switch (outcome) {
+            .match, .more, .restart, .building => try std.testing.expectEqual(fresh.target.session, target.?.session),
+            else => try std.testing.expect(target == null),
+        }
+        try std.testing.expect(search.step(.take_target).target == null);
+    };
+}
+
+test "a click drawn during refinement cannot open a retained row even if it also matches the new query" {
+    var search: Search = .{};
+    _ = search.step(.{ .open = false });
+    _ = search.step(typedAll("red"));
+    const first = search.step(.take_work).work.?;
+    const row: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("red kite"), .archived = false };
+    const page: Page = .{ .rows = &.{row}, .next = null, .catching_up = false };
+    _ = search.step(.{ .answered = .{ .work = first, .answer = .{ .ready = page } } });
+    _ = search.step(typedAll("red k"));
+    const second = search.step(.take_work).work.?;
+    const drawn: Choice = .{ .generation = search.presentation().?.generation, .target = row.target };
+    _ = search.step(.{ .choose = drawn });
+    try std.testing.expect(search.step(.take_target).target == null);
+    _ = search.step(.{ .answered = .{ .work = second, .answer = .{ .ready = page } } });
+    _ = search.step(.{ .choose = drawn });
+    try std.testing.expect(search.step(.take_target).target == null);
+}
+
 test "overview search rejects an obsolete drawn result rather than opening a newer witness" {
     var search: Search = .{};
     _ = search.step(.{ .open = false });
