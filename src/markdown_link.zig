@@ -264,16 +264,38 @@ const Destination = struct {
     }
 };
 
-const InlineLink = struct { label: []const u8, end: usize };
+pub fn pendingLinkStart(span: []const u8) ?usize {
+    if (std.mem.indexOf(u8, span, "](") == null) return null;
+    var start: usize = 0;
+    var candidate: ?Parser = null;
+    for (span, 0..) |byte, offset| {
+        if (candidate) |*parser| {
+            switch (parser.step(@intCast(offset - start), .{ .byte = byte })) {
+                .hold => continue,
+                .match, .reject => candidate = null,
+            }
+        }
+        start = offset;
+        candidate = Parser.start(byte, .top_level);
+    }
+    const parser = candidate orelse return null;
+    return if (parser.phase == .tail and parser.phase.tail.destination.phase != .opener) start else null;
+}
 
-pub fn inlineAt(bytes: []const u8) ?InlineLink {
+const InlineLink = struct { label: []const u8, target: []const u8, end: usize };
+
+pub fn inlineAt(bytes: []const u8, usage: Parser.Usage) ?InlineLink {
     if (bytes.len == 0) return null;
-    var parser = Parser.start(bytes[0], .nested) orelse return null;
+    var parser = Parser.start(bytes[0], usage) orelse return null;
     for (bytes[1..], 1..) |byte, offset| {
         switch (parser.step(@intCast(offset), .{ .byte = byte, .suffix = bytes[offset..] })) {
             .hold => {},
             .reject => return null,
-            .match => |matched| return .{ .label = bytes[matched.label.start..matched.label.end], .end = offset + 1 },
+            .match => |matched| return .{
+                .label = bytes[matched.label.start..matched.label.end],
+                .target = bytes[matched.target.start..matched.target.end],
+                .end = offset + 1,
+            },
         }
     }
     return null;
@@ -404,6 +426,6 @@ test "inline link recovery uses bounded lookahead once" {
         try std.testing.expectEqual(case.outcome, parser.finish(case.input, false));
         try std.testing.expectEqual(if (case.outcome == .lookahead) .bare_web else case.outcome, parser.finish(case.input, true));
     }
-    const recovered = inlineAt("[a `b](/x)").?;
+    const recovered = inlineAt("[a `b](/x)", .nested).?;
     try std.testing.expectEqualStrings("a `b", recovered.label);
 }

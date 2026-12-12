@@ -1,6 +1,7 @@
 const std = @import("std");
 const Backticks = @import("MarkdownCode.zig");
 const Inline = @This();
+const MarkdownLink = @import("markdown_link.zig");
 
 pub const limit = 256;
 
@@ -10,6 +11,7 @@ const Emphasis = struct {
     width: u3 = 1,
     closer: u3 = 0,
     opening: bool = true,
+    pending_link: ?u8 = null,
 
     fn closes(self: Emphasis, following: u8) bool {
         if (self.closer != self.width) return false;
@@ -36,7 +38,7 @@ pub const Input = union(enum) {
 
 const Boundary = enum { prose, label };
 const LabelNeighbor = enum(u8) { bang = '!', bracket = '[', alt_end = ']' };
-const Byte = struct { value: u8, literal_ticks: bool };
+const Byte = struct { value: u8, literal_ticks: bool, probe_destination: bool = true };
 const Code = struct { start: usize, width: usize };
 const Replay = struct { end_of_opener: usize, emit_prefix: bool };
 
@@ -55,6 +57,7 @@ pub const Effect = union(enum) {
     mark_code: Code,
     replay_code: Replay,
     replay_links: u3,
+    retry_emphasis,
 };
 
 pub const Step = struct {
@@ -75,7 +78,7 @@ pub inline fn plainByte(self: *Inline, byte: u8) bool {
 
 pub inline fn step(self: *Inline, input: Input, span: []const u8) Step {
     switch (input) {
-        .byte => |byte| return self.push(byte, span.len),
+        .byte => |byte| return self.push(byte, span),
         .literal_byte => |byte| self.previous = byte,
         .reset_context => |previous| {
             self.previous = previous;
@@ -94,7 +97,8 @@ pub inline fn step(self: *Inline, input: Input, span: []const u8) Step {
     return .{ .effect = .done };
 }
 
-fn push(self: *Inline, input: Byte, retained: usize) Step {
+fn push(self: *Inline, input: Byte, span: []const u8) Step {
+    const retained = span.len;
     const byte = input.value;
     if (byte != '`') {
         if (self.endTicks()) |effect| return .{ .effect = effect, .again = true };
@@ -142,7 +146,14 @@ fn push(self: *Inline, input: Byte, retained: usize) Step {
             return .{ .effect = .append };
         }
         emphasis.opening = false;
-        if (!escaped and !self.ticks.active() and byte == emphasis.marker) {
+        const eligible = !escaped and !self.ticks.active();
+        if (eligible and (byte == emphasis.marker or tick) and input.probe_destination and retained < limit) {
+            if (MarkdownLink.pendingLinkStart(span)) |start| {
+                emphasis.pending_link = @intCast(start);
+                return .{ .effect = .append };
+            }
+        }
+        if (eligible and byte == emphasis.marker) {
             if (emphasis.closer == 0) emphasis.left = previous;
             emphasis.closer = @min(emphasis.closer + 1, 4);
             if (emphasis.marker == '*' and emphasis.closer > emphasis.width) return .{ .effect = self.rejectRun(byte) };
@@ -186,6 +197,14 @@ fn closeEmphasisBefore(self: *Inline, following: u8) ?Effect {
 
 fn recoverLinks(self: *Inline, span: []const u8) ?Effect {
     if (self.run == .emphasis and self.retention == .candidate) {
+        if (self.run.emphasis.pending_link) |start| {
+            if (start < span.len and MarkdownLink.inlineAt(span[start..], .top_level) == null) {
+                const left = self.run.emphasis.left;
+                self.clearRun();
+                self.previous = left;
+                return .retry_emphasis;
+            }
+        }
         const width = self.run.emphasis.width;
         if (span.len > width and std.mem.indexOfAny(u8, span[width..], "[<") != null) {
             self.clearRun();
