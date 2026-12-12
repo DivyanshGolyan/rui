@@ -2,6 +2,7 @@ const std = @import("std");
 const codec_abi = @import("../codec_abi.zig");
 const json = @import("json.zig");
 const import_transcript = @import("../import_transcript.zig");
+const Codec = @import("../provider_name.zig").Codec;
 
 pub const dialect: codec_abi.Dialect = .openai_responses;
 pub const text_before_calls = false;
@@ -39,10 +40,17 @@ pub const Version = enum {
         return self == .two;
     }
 
-    // OpenAI: persistent reasoning starts only from a configuration_update input item, which the ChatGPT plan
-    // endpoint (version three's) refuses.
+    pub fn codec(self: Version) Codec {
+        return switch (self) {
+            .one => .@"openai-responses/1",
+            .two => .@"openai-responses/2",
+            .three => .@"openai-responses/3",
+            .open => .@"open-responses/1",
+        };
+    }
+
     pub fn reasonsPersistently(self: Version) bool {
-        return self == .one or self == .two;
+        return self.codec().reasonsPersistently();
     }
 
     pub fn instructsAtTop(self: Version) bool {
