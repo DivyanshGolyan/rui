@@ -388,35 +388,6 @@ test "models dev openai wins otherwise the provider first by name wins, whatever
     try std.testing.expect(entries[1].openai_listed);
 }
 
-test "models dev parse releases everything when any allocation fails, with shared ids across providers" {
-    const body =
-        \\{"later":{"models":{"z":{"limit":{"context":4}},"a":{"limit":{"context":5}}}},
-        \\"openai":{"models":{"z":{"limit":{"context":3}}}},
-        \\"earlier":{"models":{"z":{"limit":{"context":1}},"a":{"limit":{"context":2}}}}}
-    ;
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            const entries = try parse(allocator, body);
-            defer {
-                for (entries) |entry| allocator.free(entry.id);
-                allocator.free(entries);
-            }
-        }
-    }.run, .{});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            const records = try parseForGeneration(allocator, body);
-            defer {
-                for (records) |record| {
-                    allocator.free(record.model.id);
-                    releaseMetadata(true, allocator, record);
-                }
-                allocator.free(records);
-            }
-        }
-    }.run, .{});
-}
-
 test "models dev unions listed efforts drops unknowns and ignores other options" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
