@@ -1660,6 +1660,9 @@ test "content_link_render emphasized images, autolinks and escaped brackets obey
 }
 
 test "content_link_render delimiter ownership keeps markers in targets" {
+    try expectRendered("**\\[x](**)", "\x1b[1m\\[x](\x1b[0m)");
+    try expectRendered("**`[x](`**)", "\x1b[1m\x1b[0m\x1b[1m\x1b[94m[x](\x1b[0m\x1b[1m\x1b[0m)");
+    try expectRendered("**\\\\[x](/a**b)**", "\x1b[1m\\\\" ++ TerminalText.link_open ++ "file:///a%2A%2Ab" ++ TerminalText.link_end ++ "\x1b[0m\x1b[1m\x1b[4mx\x1b[0m\x1b[1m" ++ TerminalText.link_close ++ "\x1b[0m");
     try expectRendered("**[x](bad** after", "\x1b[1m[x](bad\x1b[0m after");
     try expectRendered("*[x](https://x.y/a*b)*", "\x1b[3m" ++ TerminalText.link_open ++ "https://x.y/a*b" ++ TerminalText.link_end ++ "\x1b[0m\x1b[3m\x1b[4mx\x1b[0m\x1b[3m" ++ TerminalText.link_close ++ "\x1b[0m");
 }
