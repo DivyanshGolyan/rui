@@ -881,11 +881,39 @@ const DuplicateIds = extern struct {
 
 const DuplicateRow = struct { digest: [32]u8 };
 
-const insert_part = rsql.Write(.{
-    .sql = "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-    .Args = struct { operation_id: u64, item_ordinal: u64, part_ordinal: u64, part_array: u64, part_kind: u64, text_length: ?u64, text_content_id: ?u64, extras_content_id: u64 },
+const packed_parts = @import("../../packed_parts.zig");
+const EncodedPage = Bounded(packed_parts.max_bytes);
+const insert_page = rsql.Write(.{
+    .sql = "INSERT INTO model_output_page(operation_id,item_ordinal,first_ordinal,item_parts) VALUES(?1,?2,?3,?4)",
+    .Args = struct { operation_id: u64, item_ordinal: u64, first_ordinal: u64, item_parts: EncodedPage },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
+
+pub const OutputPages = struct {
+    first: ?EncodedPage = null,
+    pending: [packed_parts.capacity]packed_parts.Part = undefined,
+    count: usize = 0,
+    bytes: u64 = 0,
+
+    fn append(self: *OutputPages, a: anytype, operation: u64, item: u64, part: packed_parts.Part) !void {
+        self.pending[self.count] = part;
+        self.count += 1;
+        if (self.count == self.pending.len) try self.flush(a, operation, item);
+    }
+
+    fn flush(self: *OutputPages, a: anytype, operation: u64, item: u64) !void {
+        if (self.count == 0) return;
+        const start = self.pending[0].ordinal;
+        var page: EncodedPage = .{};
+        page.len = (try packed_parts.encode(packed_parts.pageIndex(start), self.pending[0..self.count], &page.bytes)).len;
+        if (start == 0) {
+            self.first = page;
+        } else {
+            a.write(insert_page, .{ .operation_id = operation, .item_ordinal = item, .first_ordinal = start, .item_parts = page });
+        }
+        self.count = 0;
+    }
+};
 
 const insert_item = rsql.Write(.{
     .sql = "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest," ++
@@ -923,17 +951,10 @@ const insert_item = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-const insert_hosted_target = rsql.Write(.{
-    .sql = "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) " ++
-        "VALUES(?1,?2,?3,3,0,NULL,NULL,?4)",
-    .Args = struct { operation_id: u64, item_ordinal: u64, target_ordinal: u64, content_id: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
 const insert_entry = rsql.Write(.{
     .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_operation_id,source_item_ordinal,content_id,recorded_at," ++
-        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count,call_name_content_id,call_id_content_id,call_arguments_content_id) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,?8,@now,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+        "item_kind,item_phase,item_omits_reasoning_text,item_attempt_ordinal,item_extras_content_id,item_part_count,call_name_content_id,call_id_content_id,call_arguments_content_id,item_parts,item_part_bytes) " ++
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,?8,@now,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
     .Args = struct {
         session: rsql.SessionHead,
         ordinal: ?u64,
@@ -952,6 +973,8 @@ const insert_entry = rsql.Write(.{
         name_content_id: ?u64,
         call_id_content_id: ?u64,
         arguments_content_id: ?u64,
+        item_parts: ?EncodedPage,
+        item_part_bytes: u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -1462,6 +1485,7 @@ pub const SettleSuccess = struct {
         output: *const ValidatedOutput,
         faults: Faults,
         batch: *Batch,
+        pages: *OutputPages,
         imported: ?*const ImportedItem = null,
     };
     pub const Result = void;
@@ -1524,6 +1548,7 @@ pub const SettleSuccess = struct {
         t.input_waiting = positions.claim.inputWaiting() orelse return error.CorruptStore;
         const first_item_position = try positions.take(output.item_count);
         t.settlement = .{
+            .pages = t.input.pages,
             .io = io,
             .binding = binding,
             .output = output,
@@ -1624,6 +1649,7 @@ const ItemProgress = struct {
 const ContentRow = struct { id: u64, fresh: bool };
 
 const Settlement = struct {
+    pages: *OutputPages,
     io: std.Io,
     binding: AttemptBinding,
     output: *const ValidatedOutput,
@@ -1703,12 +1729,13 @@ const Settlement = struct {
                 batch.stopped = null;
                 return;
             }
+            s.pages.* = .{};
             var progress: ItemProgress = .{ .offset = region_start };
             const neutral = try s.importItem(a, batch, record, region_start, reader.offset, &progress, oversized.cut) orelse {
                 oversized.paused = .{ .item_at = record_start, .region_start = region_start, .progress = progress };
                 return;
             };
-            try s.recordItem(a, batch, record, batch.ids.digests[index], neutral, .{ .start = region_start, .end = reader.offset }, call_index);
+            try s.recordItem(a, batch, record, batch.ids.digests[index], neutral, call_index);
             if (neutral.call != null) call_index += 1;
             index += 1;
         }
@@ -1723,7 +1750,7 @@ const Settlement = struct {
         const record = try reader.next() orelse return error.CorruptOutputMetadata;
         const neutral = try s.importItem(a, batch, record, paused.region_start, reader.offset, &paused.progress, oversized.cut) orelse return;
         oversized.paused = null;
-        try s.recordItem(a, batch, record, record.id_digest, neutral, .{ .start = paused.region_start, .end = reader.offset }, 0);
+        try s.recordItem(a, batch, record, record.id_digest, neutral, 0);
     }
 
     fn callNeedsReads(s: *Settlement, start: u64, end: u64) !bool {
@@ -1740,7 +1767,7 @@ const Settlement = struct {
         return error.CorruptOutputMetadata;
     }
 
-    fn recordItem(s: *Settlement, a: anytype, batch: *Batch, record: OutputMetadataRecord, id_digest: [32]u8, neutral: ImportedNeutral, region: struct { start: u64, end: u64 }, call_index: u8) !void {
+    fn recordItem(s: *Settlement, a: anytype, batch: *Batch, record: OutputMetadataRecord, id_digest: [32]u8, neutral: ImportedNeutral, call_index: u8) !void {
         const call: ?CallRow = if (neutral.call) |fields| try s.settleCall(a, batch, call_index, &fields) else null;
         const call_ids: [3]?u64 = if (call) |row| row.content_ids else @splat(null);
         a.write(insert_item, .{
@@ -1774,7 +1801,8 @@ const Settlement = struct {
         s.positions.event(session_state.proposed(s.binding.operation_id, record.kind == .function_call));
         const publication = output_item.Publication.of(s.purpose, record.kind, neutral.hosted_action != null);
         if (publication.call) try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .call);
-        if (neutral.hosted_action != null) try s.recordTargets(a, batch, record.ordinal, neutral.target_count, region.start, region.end);
+        try s.pages.flush(a, s.binding.operation_id, record.ordinal);
+        s.positions.added(.{ .item = s.pages.bytes });
         s.imported_items += 1;
         if (publication.entry) {
             if (try s.output.answerAt(record.ordinal, neutral.text_length, &neutral.text_digest)) |answer| s.answer_id = switch (answer) {
@@ -1801,27 +1829,14 @@ const Settlement = struct {
             .name_content_id = call_ids[0],
             .call_id_content_id = call_ids[1],
             .arguments_content_id = call_ids[2],
+            .item_parts = s.pages.first,
+            .item_part_bytes = s.pages.bytes,
         });
         if (publication.entry) try a.registerCorpusPublication(&s.session.ref, s.first_item_position + record.ordinal, .assistant);
         if (call) |*row| {
             try s.bindCall(a, row);
             s.imported_calls += 1;
         }
-    }
-
-    noinline fn recordTargets(s: *Settlement, a: anytype, batch: *Batch, item_ordinal: u64, expected: u64, start: u64, end: u64) !void {
-        var metadata = try OutputMetadataReader.init(s.io, s.output.metadata);
-        metadata.offset = start;
-        metadata.length = end;
-        var written: u64 = 0;
-        while (try metadata.next()) |record| {
-            if (record.tag == .item) break;
-            if (record.tag != .target) continue;
-            const row = try content(a, batch, recordImport(&record).?);
-            a.write(insert_hosted_target, .{ .operation_id = s.binding.operation_id, .item_ordinal = item_ordinal, .target_ordinal = written, .content_id = row.id });
-            written += 1;
-        }
-        if (written != expected) return error.CorruptOutputMetadata;
     }
 
     fn importItem(s: *Settlement, a: anytype, batch: *Batch, item: OutputMetadataRecord, metadata_start: u64, metadata_end: u64, progress: *ItemProgress, cut: ?u64) !?ImportedNeutral {
@@ -1853,19 +1868,23 @@ const Settlement = struct {
                 .message_text => try s.importMessageText(a, batch, record, metadata_start, metadata.offset),
             };
             switch (import) {
+                .target => try s.pages.append(a, s.binding.operation_id, item.ordinal, .{
+                    .ordinal = shape.target_count - 1,
+                    .array = 3,
+                    .kind = 0,
+                    .extras_content_id = id,
+                }),
                 .part_bag => part_bag_length = record.decoded_length,
                 .item_bag => s.positions.added(.{ .item = record.decoded_length }),
                 else => {},
             }
             const part = shape.took(import, id) orelse continue;
-            s.positions.added(.{ .item = (if (part.record.part_kind == .opaque_block) 0 else part.record.decoded_length) + part_bag_length });
+            s.pages.bytes += (if (part.record.part_kind == .opaque_block) 0 else part.record.decoded_length) + part_bag_length;
             part_bag_length = 0;
-            a.write(insert_part, .{
-                .operation_id = s.binding.operation_id,
-                .item_ordinal = item.ordinal,
-                .part_ordinal = part.ordinal,
-                .part_array = @backingInt(part.record.part_array),
-                .part_kind = @backingInt(part.record.part_kind),
+            try s.pages.append(a, s.binding.operation_id, item.ordinal, .{
+                .ordinal = part.ordinal,
+                .array = @intCast(@backingInt(part.record.part_array)),
+                .kind = @intCast(@backingInt(part.record.part_kind)),
                 .text_length = part.textLength(),
                 .text_content_id = part.text,
                 .extras_content_id = part.extras,
@@ -2006,7 +2025,7 @@ const CallShape = struct {
     }
 };
 
-const ImportedNeutral = struct { bag: u64, part_count: u64, text: ?u64, text_length: u64, text_digest: [32]u8, hosted_action: ?u64, pattern: ?u64, target_count: u64, call_failed: bool, call: ?CallShape.Fields = null };
+const ImportedNeutral = struct { bag: u64, part_count: u64, text: ?u64, text_length: u64, text_digest: [32]u8, hosted_action: ?u64, pattern: ?u64, call_failed: bool, call: ?CallShape.Fields = null };
 
 const ItemShape = struct {
     item: OutputMetadataRecord,
@@ -2112,7 +2131,6 @@ const ItemShape = struct {
             .text_digest = if (self.text_record) |record| record.content_digest else @splat(0),
             .hosted_action = if (self.action) |call| @backingInt(call.action) else null,
             .pattern = self.pattern,
-            .target_count = self.target_count,
             .call_failed = if (self.action) |call| call.call_failed else false,
         };
     }
@@ -2524,10 +2542,13 @@ pub fn validateJsonBytes(bytes: []const u8) !bool {
     }
 }
 
-pub noinline fn validateJsonFile(io: std.Io, file: std.Io.File) !bool {
+pub noinline fn validateJsonFile(io: std.Io, field: *const @import("../../content_custody.zig").ContentField) !bool {
+    const range = field.sealedRange() orelse return error.MissingContentCustody;
     var read_buffer: [@import("../../conversation_read.zig").content_window_bytes]u8 = undefined;
-    var file_reader = file.reader(io, &read_buffer);
-    var json_reader = std.json.Reader.init(std.heap.c_allocator, &file_reader.interface);
+    var file_reader = range.file.reader(io, &.{});
+    try file_reader.seekTo(range.offset);
+    var body = file_reader.interface.limited(.limited64(range.length), &read_buffer);
+    var json_reader = std.json.Reader.init(std.heap.c_allocator, &body.interface);
     defer json_reader.deinit();
     try json_reader.ensureTotalStackCapacity(@import("../../json_limits.zig").max_depth);
     while (true) {

@@ -1023,9 +1023,9 @@ fn isChild(request: *const Request, reads: *const ConfigurationReads) bool {
 
 fn declarationBytes(io: std.Io, field: *const content_custody.ContentField, arena: std.mem.Allocator) ![]const u8 {
     if (field.borrowedBytes()) |bytes| return bytes;
-    const file = field.file orelse return error.MissingContentCustody;
-    const bytes = try arena.alloc(u8, @intCast(field.length));
-    const read = try file.readPositionalAll(io, bytes, 0);
+    const range = field.sealedRange() orelse return error.MissingContentCustody;
+    const bytes = try arena.alloc(u8, @intCast(range.length));
+    const read = try range.file.readPositionalAll(io, bytes, range.offset);
     if (read != bytes.len) return error.ContentChanged;
     return bytes;
 }
@@ -1045,7 +1045,7 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
         const valid = if (configuration.output_schema.borrowedBytes()) |bytes|
             try model_settlement_domain.validateJsonBytes(bytes)
         else
-            try model_settlement_domain.validateJsonFile(request.io, configuration.output_schema.file orelse return error.MissingContentCustody);
+            try model_settlement_domain.validateJsonFile(request.io, configuration.output_schema);
         if (!valid) return .{ .rejected = .invalid_output_schema };
     }
 

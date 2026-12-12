@@ -2551,7 +2551,8 @@ pub const Store = struct {
         const entry = try enter(self, .fromSettlement(faults.settlement_trace));
         defer entry.release();
         const Settle = model_settlement_domain.SettleSuccess;
-        var settlement: Settle = .{ .input = .{ .io = self.io, .binding = binding, .output = output, .faults = faults, .batch = self.settlementBatch(), .imported = if (imported) |*item| item else null } };
+        var pages: model_settlement_domain.OutputPages = undefined;
+        var settlement: Settle = .{ .input = .{ .pages = &pages, .io = self.io, .binding = binding, .output = output, .faults = faults, .batch = self.settlementBatch(), .imported = if (imported) |*item| item else null } };
         return entry.finishTransaction(Ordinary.model_success, faults, transition.run(&entry, Settle, &settlement, faults));
     }
 

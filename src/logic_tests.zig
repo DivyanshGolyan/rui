@@ -326,6 +326,7 @@ const cores = .{
     .{ "overview_search.zig", @import("overview_search.zig") },
     .{ "overview_style.zig", @import("overview_style.zig") },
     .{ "overview_view.zig", @import("overview_view.zig") },
+    .{ "packed_parts.zig", @import("packed_parts.zig") },
     .{ "part_text.zig", @import("part_text.zig") },
     .{ "path_list.zig", @import("path_list.zig") },
     .{ "pending_command.zig", @import("pending_command.zig") },

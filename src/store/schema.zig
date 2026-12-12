@@ -2463,6 +2463,7 @@ pub const unfold_action_for_testing: []const u8 =
     "ALTER TABLE action_operation DROP COLUMN app_wait_until;ALTER TABLE action_operation DROP COLUMN app_wait_ms;";
 
 pub const unfold_output_items_for_testing: []const u8 =
+    "DROP TABLE model_output_page;ALTER TABLE conversation_entry DROP COLUMN item_parts;ALTER TABLE conversation_entry DROP COLUMN item_part_bytes;" ++
     "DROP INDEX model_output_kind_history;DROP INDEX model_output_compaction_anchor;" ++
     "CREATE INDEX model_output_call_history ON model_output_item(session_ref,session_position) WHERE item_kind=3;" ++
     "CREATE INDEX model_output_hosted_history ON model_output_item(session_ref,session_position) WHERE item_kind=5;" ++
@@ -2646,6 +2647,32 @@ test "schema 158 preserves finite Action deadlines and permits no deadline" {
     try std.testing.expectEqual(@as(u32, 17), try sqlite.pragmaInt(database, "SELECT attempt_timeout_ms FROM action_operation WHERE action_id=1"));
     try sqlite.exec(database, "UPDATE action_operation SET attempt_timeout_ms=NULL");
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE action_operation SET attempt_timeout_ms=0"));
+}
+
+test "schema 159 packs absolute part ordinals and retains orphan pages and hosted targets" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    const at = 158 - migration_baseline;
+    for (migrations[0..at]) |step| try applySqliteStep(database, step);
+    try sqlite.exec(database, "WITH RECURSIVE ord(n) AS (SELECT 31 UNION ALL SELECT n-1 FROM ord WHERE n>1) " ++
+        "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,extras_content_id) SELECT 1,0,n,1,1,1,3 FROM ord;" ++
+        "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_content_id,extras_content_id) VALUES" ++
+        "(1,0,64,1,4,5,999),(1,0,63,2,3,999,2),(1,0,32,1,4,5,3),(2,0,0,3,0,NULL,2),(99,1,0,3,0,NULL,999),(99,1,64,1,4,5,3)");
+    try applySqliteStep(database, migrations[at]);
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM conversation_entry WHERE source_operation_id=1 AND source_item_ordinal=0 " ++
+        "AND json_array_length(item_parts)=32 AND json_extract(item_parts,'$[31][0]')=31 AND item_part_bytes=11+31+11+5+11"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM conversation_entry WHERE source_operation_id=2 AND source_item_ordinal=0 AND item_parts='[[0,3,0,null,null,2]]' AND item_part_bytes=0"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM conversation_entry WHERE source_operation_id=2 AND source_item_ordinal=1 AND item_parts IS NULL AND item_part_bytes=0"));
+    try std.testing.expectEqual(@as(u32, 4), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_page"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_page WHERE operation_id=1 AND first_ordinal=32 AND item_parts='[[32,1,4,null,5,3],[63,2,3,null,999,2]]'"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_page WHERE operation_id=1 AND first_ordinal=64 AND item_parts='[[64,1,4,null,5,999]]'"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_page WHERE operation_id=99 AND item_ordinal=1 AND first_ordinal=0 AND item_parts='[[0,3,0,null,null,999]]'"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_page WHERE operation_id=99 AND item_ordinal=1 AND first_ordinal=64 AND item_parts='[[64,1,4,null,5,3]]'"));
 }
 
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {

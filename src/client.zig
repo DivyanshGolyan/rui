@@ -3950,11 +3950,10 @@ pub const ModelRefreshReply = protocol_reply.ModelRefreshReply;
 pub const ToolsAsked = struct {
     pub const Ask = struct { server: Bounded(@import("tool_record.zig").max_server_bytes) = .{}, generation: u64 = 0 };
     instance: protocol.InstanceId = @splat(0),
-    len: usize = 0,
-    items: [@import("host_settings.zig").max_mcp_servers]Ask = @splat(.{}),
+    items: []Ask = &.{},
 
-    pub fn slice(self: *const ToolsAsked) []const Ask {
-        return self.items[0..self.len];
+    pub fn deinit(self: ToolsAsked, gpa: std.mem.Allocator) void {
+        gpa.free(self.items);
     }
 };
 
@@ -3966,46 +3965,44 @@ pub const ToolServerStatus = struct {
     tools: u64 = 0,
     left_out: u64 = 0,
     listen: @import("mcp/listen.zig").State = .off,
+
+    fn order(name: []const u8, row: ToolServerStatus) std.math.Order {
+        return std.mem.order(u8, name, row.server.slice());
+    }
+
+    fn lessThan(_: void, a: ToolServerStatus, b: ToolServerStatus) bool {
+        return order(a.server.slice(), b) == .lt;
+    }
 };
 
 pub const ToolsStatus = struct {
     instance: protocol.InstanceId = @splat(0),
-    len: usize = 0,
-    items: [@import("host_settings.zig").max_mcp_servers]ToolServerStatus = @splat(.{}),
+    items: []ToolServerStatus = &.{},
 
-    pub fn slice(self: *const ToolsStatus) []const ToolServerStatus {
-        return self.items[0..self.len];
+    pub fn deinit(self: ToolsStatus, gpa: std.mem.Allocator) void {
+        gpa.free(self.items);
     }
 };
 
 pub const ToolOutcome = enum { listed, failed };
 
-pub const ToolsOutcomes = struct {
-    pub const Row = struct { server: Bounded(@import("tool_record.zig").max_server_bytes) = .{}, outcome: ToolOutcome = .listed, tools: u64 = 0, left_out: u64 = 0 };
-    len: usize = 0,
-    items: [@import("host_settings.zig").max_mcp_servers]Row = @splat(.{}),
-
-    pub fn slice(self: *const ToolsOutcomes) []const Row {
-        return self.items[0..self.len];
-    }
-};
+pub const ToolResult = struct { server: Bounded(@import("tool_record.zig").max_server_bytes) = .{}, outcome: ToolOutcome = .listed, tools: u64 = 0, left_out: u64 = 0 };
 
 pub const ToolsProgress = enum { waiting, landed };
 
-pub fn toolsProgress(asked: *const ToolsAsked, status: ?*const ToolsStatus, outcomes: *ToolsOutcomes) error{InvalidResponse}!ToolsProgress {
-    outcomes.len = 0;
-    if (asked.len == 0) return .landed;
+pub fn toolsProgress(asked: *const ToolsAsked, status: ?*const ToolsStatus, outcomes: []ToolResult) error{InvalidResponse}!ToolsProgress {
+    std.debug.assert(outcomes.len == asked.items.len);
+    if (asked.items.len == 0) return .landed;
     const read = status orelse return .waiting;
     var waiting = false;
-    for (asked.slice()) |ask| {
+    for (asked.items) |ask| {
         if (!try serverLanded(asked, read, ask)) waiting = true;
     }
     if (waiting) return .waiting;
-    for (asked.slice(), 0..) |ask, index| {
+    for (asked.items, 0..) |ask, index| {
         const row = try statusRow(read, ask.server.slice());
-        outcomes.items[index] = .{ .server = ask.server, .outcome = toolOutcome(row.last) orelse return error.InvalidResponse, .tools = row.tools, .left_out = row.left_out };
+        outcomes[index] = .{ .server = ask.server, .outcome = toolOutcome(row.last) orelse return error.InvalidResponse, .tools = row.tools, .left_out = row.left_out };
     }
-    outcomes.len = asked.len;
     return .landed;
 }
 
@@ -4020,8 +4017,8 @@ pub fn serverLanded(asked: *const ToolsAsked, status: *const ToolsStatus, ask: T
 }
 
 fn statusRow(status: *const ToolsStatus, name: []const u8) error{InvalidResponse}!ToolServerStatus {
-    for (status.slice()) |row| if (std.mem.eql(u8, row.server.slice(), name)) return row;
-    return error.InvalidResponse;
+    const index = std.sort.binarySearch(ToolServerStatus, status.items, name, ToolServerStatus.order) orelse return error.InvalidResponse;
+    return status.items[index];
 }
 
 fn toolOutcome(last: @import("mcp/relist.zig").Last) ?ToolOutcome {
@@ -4043,9 +4040,13 @@ fn parseToolsAsked(gpa: std.mem.Allocator, reply: []const u8) !ToolsAsked {
     defer arena.deinit();
     const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), reply, .{}) catch return error.InvalidResponse;
     if (!std.mem.eql(u8, wire.version, protocol.wire_version) or !std.mem.eql(u8, wire.type, "tools_reload_reply")) return error.InvalidResponse;
-    if (wire.asked.len > @import("host_settings.zig").max_mcp_servers) return error.InvalidResponse;
-    var out: ToolsAsked = .{ .instance = protocol.parseInstanceId(wire.instance) catch return error.InvalidResponse, .len = wire.asked.len };
-    for (wire.asked, out.items[0..wire.asked.len]) |entry, *ask| {
+    const out: ToolsAsked = .{
+        .instance = protocol.parseInstanceId(wire.instance) catch return error.InvalidResponse,
+        .items = try gpa.alloc(ToolsAsked.Ask, wire.asked.len),
+    };
+    errdefer out.deinit(gpa);
+    for (wire.asked, out.items) |entry, *ask| {
+        ask.* = .{};
         ask.server.set(entry.server) catch return error.InvalidResponse;
         ask.generation = std.fmt.parseInt(u64, entry.generation, 10) catch return error.InvalidResponse;
     }
@@ -4064,9 +4065,13 @@ fn parseToolsStatus(gpa: std.mem.Allocator, reply: []const u8) !ToolsStatus {
     defer arena.deinit();
     const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), reply, .{}) catch return error.InvalidResponse;
     if (!std.mem.eql(u8, wire.version, protocol.wire_version) or !std.mem.eql(u8, wire.type, "tools_status")) return error.InvalidResponse;
-    if (wire.servers.len > @import("host_settings.zig").max_mcp_servers) return error.InvalidResponse;
-    var out: ToolsStatus = .{ .instance = protocol.parseInstanceId(wire.instance) catch return error.InvalidResponse, .len = wire.servers.len };
-    for (wire.servers, out.items[0..wire.servers.len]) |entry, *row| {
+    const out: ToolsStatus = .{
+        .instance = protocol.parseInstanceId(wire.instance) catch return error.InvalidResponse,
+        .items = try gpa.alloc(ToolServerStatus, wire.servers.len),
+    };
+    errdefer out.deinit(gpa);
+    for (wire.servers, out.items) |entry, *row| {
+        row.* = .{};
         row.server.set(entry.server) catch return error.InvalidResponse;
         row.state = std.meta.stringToEnum(relist.State, entry.state) orelse return error.InvalidResponse;
         row.last = std.meta.stringToEnum(relist.Last, entry.last) orelse return error.InvalidResponse;
@@ -4075,6 +4080,7 @@ fn parseToolsStatus(gpa: std.mem.Allocator, reply: []const u8) !ToolsStatus {
         row.left_out = std.fmt.parseInt(u64, entry.left_out, 10) catch return error.InvalidResponse;
         row.listen = std.meta.stringToEnum(@import("mcp/listen.zig").State, entry.listen) orelse return error.InvalidResponse;
     }
+    std.mem.sort(ToolServerStatus, out.items, {}, ToolServerStatus.lessThan);
     return out;
 }
 
@@ -7838,23 +7844,26 @@ test "tools reload and status replies parse into typed rows with the Host instan
     };
     const instance = "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e";
     const asked = try parseToolsAsked(allocator, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"tools_reload_reply\",\"instance\":\"" ++ instance ++ "\",\"asked\":[{\"server\":\"docs\",\"generation\":\"3\"},{\"server\":\"wiki\",\"generation\":\"1\"}]}");
-    try std.testing.expectEqual(@as(usize, 2), asked.slice().len);
+    defer asked.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), asked.items.len);
     try std.testing.expectEqual(@as(u8, 0x7e), asked.instance[0]);
-    try std.testing.expectEqualStrings("docs", asked.slice()[0].server.slice());
-    try std.testing.expectEqual(@as(u64, 3), asked.slice()[0].generation);
-    try std.testing.expectEqualStrings("wiki", asked.slice()[1].server.slice());
+    try std.testing.expectEqualStrings("docs", asked.items[0].server.slice());
+    try std.testing.expectEqual(@as(u64, 3), asked.items[0].generation);
+    try std.testing.expectEqualStrings("wiki", asked.items[1].server.slice());
     const none = try parseToolsAsked(allocator, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"tools_reload_reply\",\"instance\":\"" ++ instance ++ "\",\"asked\":[]}");
-    try std.testing.expectEqual(@as(usize, 0), none.slice().len);
+    defer none.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), none.items.len);
     try std.testing.expectError(error.InvalidResponse, parseToolsAsked(allocator, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"tools_reload_reply\",\"instance\":\"xyz\",\"asked\":[]}"));
 
     const status = try parseToolsStatus(allocator, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"tools_status\",\"instance\":\"" ++ instance ++ "\",\"servers\":[{\"server\":\"docs\",\"state\":\"waiting\",\"last\":\"failed\",\"finished\":\"3\",\"tools\":\"12\",\"left_out\":\"2\",\"listen\":\"unsupported\"}]}");
+    defer status.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0x7e), status.instance[15]);
-    try std.testing.expectEqual(relist_state.waiting, status.slice()[0].state);
-    try std.testing.expectEqual(relist_state.failed, status.slice()[0].last);
-    try std.testing.expectEqual(@as(u64, 3), status.slice()[0].finished);
-    try std.testing.expectEqual(@as(u64, 12), status.slice()[0].tools);
-    try std.testing.expectEqual(@as(u64, 2), status.slice()[0].left_out);
-    try std.testing.expectEqual(@import("mcp/listen.zig").State.unsupported, status.slice()[0].listen);
+    try std.testing.expectEqual(relist_state.waiting, status.items[0].state);
+    try std.testing.expectEqual(relist_state.failed, status.items[0].last);
+    try std.testing.expectEqual(@as(u64, 3), status.items[0].finished);
+    try std.testing.expectEqual(@as(u64, 12), status.items[0].tools);
+    try std.testing.expectEqual(@as(u64, 2), status.items[0].left_out);
+    try std.testing.expectEqual(@import("mcp/listen.zig").State.unsupported, status.items[0].listen);
     try std.testing.expectError(error.InvalidResponse, parseToolsStatus(allocator, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"tools_status\",\"instance\":\"" ++ instance ++ "\",\"servers\":[{\"server\":\"docs\",\"state\":\"paused\",\"last\":\"failed\",\"finished\":\"3\",\"tools\":\"12\",\"left_out\":\"2\"}]}"));
 }
 
@@ -7893,31 +7902,35 @@ test "MCP tool list landing: empty, pending, landed, missing, never and restarte
         .{ .name = "restarted Host reporting never once landed is invalid", .asked_instance = same, .asks = &.{.{ .name = "docs", .generation = 2 }}, .status_instance = restarted, .rows = &.{.{ .name = "docs", .last = .never, .finished = 1 }}, .expect = .invalid },
     };
     for (cases) |case| {
-        var asked: ToolsAsked = .{ .instance = case.asked_instance, .len = case.asks.len };
-        for (case.asks, asked.items[0..case.asks.len]) |ask, *slot| {
+        const asked: ToolsAsked = .{ .instance = case.asked_instance, .items = try std.testing.allocator.alloc(ToolsAsked.Ask, case.asks.len) };
+        defer asked.deinit(std.testing.allocator);
+        for (case.asks, asked.items) |ask, *slot| {
+            slot.* = .{};
             try slot.server.set(ask.name);
             slot.generation = ask.generation;
         }
-        var status: ToolsStatus = .{ .instance = case.status_instance orelse same, .len = case.rows.len };
-        for (case.rows, status.items[0..case.rows.len]) |row, *slot| {
+        const status: ToolsStatus = .{ .instance = case.status_instance orelse same, .items = try std.testing.allocator.alloc(ToolServerStatus, case.rows.len) };
+        defer status.deinit(std.testing.allocator);
+        for (case.rows, status.items) |row, *slot| {
+            slot.* = .{};
             try slot.server.set(row.name);
             slot.last = row.last;
             slot.finished = row.finished;
             slot.tools = row.tools;
         }
-        var outcomes: ToolsOutcomes = .{};
+        const outcomes = try std.testing.allocator.alloc(ToolResult, asked.items.len);
+        defer std.testing.allocator.free(outcomes);
         const read: ?*const ToolsStatus = if (case.status_instance == null) null else &status;
-        const result = toolsProgress(&asked, read, &outcomes);
+        const result = toolsProgress(&asked, read, outcomes);
         switch (case.expect) {
             .waiting => {
                 try std.testing.expectEqual(ToolsProgress.waiting, try result);
-                try std.testing.expectEqual(@as(usize, 0), outcomes.slice().len);
             },
             .invalid => try std.testing.expectError(error.InvalidResponse, result),
             .landed => |expected| {
                 try std.testing.expectEqual(ToolsProgress.landed, try result);
-                try std.testing.expectEqual(expected.len, outcomes.slice().len);
-                for (expected, outcomes.slice()) |want, got| {
+                try std.testing.expectEqual(expected.len, outcomes.len);
+                for (expected, outcomes) |want, got| {
                     try std.testing.expectEqualStrings(want.server, got.server.slice());
                     try std.testing.expectEqual(want.outcome, got.outcome);
                     try std.testing.expectEqual(want.tools, got.tools);
@@ -8046,4 +8059,33 @@ test "MCP management sends once and distinguishes a lost reply from an absent Ho
     }
     try std.testing.expect(std.mem.startsWith(u8, buffer[0..used], "POST /v1/control/mcp-manage HTTP/1.1\r\n"));
     try std.testing.expect(std.mem.endsWith(u8, buffer[0..used], "\"command\":" ++ command ++ "}"));
+}
+
+test "tools reload matches more than eight servers in request order" {
+    const gpa = std.testing.allocator;
+    const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"instance\":\"7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e\",\"type\":";
+    var asks: std.Io.Writer.Allocating = .init(gpa);
+    defer asks.deinit();
+    var rows: std.Io.Writer.Allocating = .init(gpa);
+    defer rows.deinit();
+    try asks.writer.writeAll(prefix ++ "\"tools_reload_reply\",\"asked\":[");
+    try rows.writer.writeAll(prefix ++ "\"tools_status\",\"servers\":[");
+    for (0..32) |i| {
+        if (i != 0) {
+            try asks.writer.writeByte(',');
+            try rows.writer.writeByte(',');
+        }
+        try asks.writer.print("{{\"server\":\"s{d}\",\"generation\":\"1\"}}", .{i});
+        try rows.writer.print("{{\"server\":\"s{d}\",\"state\":\"idle\",\"last\":\"listed\",\"finished\":\"1\",\"tools\":\"{d}\",\"left_out\":\"0\",\"listen\":\"off\"}}", .{ 31 - i, 31 - i });
+    }
+    try asks.writer.writeAll("]}");
+    try rows.writer.writeAll("]}");
+    const asked = try parseToolsAsked(gpa, asks.written());
+    defer asked.deinit(gpa);
+    const status = try parseToolsStatus(gpa, rows.written());
+    defer status.deinit(gpa);
+    try std.testing.expectEqual(32, asked.items.len);
+    var outcomes: [32]ToolResult = undefined;
+    try std.testing.expectEqual(ToolsProgress.landed, try toolsProgress(&asked, &status, &outcomes));
+    for (outcomes, 0..) |row, i| try std.testing.expectEqual(i, row.tools);
 }

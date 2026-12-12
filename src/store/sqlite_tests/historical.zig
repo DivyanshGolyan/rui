@@ -369,13 +369,83 @@ test "historical accepted output selection work excludes failed Operation popula
     try std.testing.expect(large <= small + 100);
 }
 
+test "historical message ranges stream in order across packed pages" {
+    for ([_]usize{ 32, 33, 300 }) |count| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try configureTestSession(&storage, "packed-config");
+        var labels: [300][4]u8 = undefined;
+        var answer: [300]TestingAnswerPart = undefined;
+        var expected_buffer: [8192]u8 = undefined;
+        var expected = std.Io.Writer.fixed(&expected_buffer);
+        for (answer[0..count], 0..) |*part, index| {
+            const text = try std.fmt.bufPrint(&labels[index], "{d}", .{index});
+            part.* = .{ .encoded = text, .decoded = text };
+            try expected.print("|content.output_text={s}", .{text});
+        }
+        try answerTestTurn(&storage, &tmp, session.slice(), "packed", answer[0..count]);
+        try submitTestMessage(&storage, &tmp, "packed-next", "packed-next", session.slice(), "next");
+        const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        var view: TestingPage = undefined;
+        view.open(&storage, next);
+        defer view.close();
+        var cursor: TestingHistoryCursor = .{};
+        var bytes: [8192]u8 = undefined;
+        while (try cursor.next(&view)) |entry| {
+            if (entry.kind != .provider_output) continue;
+            const before = storage.testing_content_work.rounds;
+            const rendered = try renderTestingEntry(&view, entry, &bytes);
+            const pages = (count + 31) / 32;
+            try std.testing.expect(storage.testing_content_work.rounds - before <= 2 * pages - 1);
+            const start = std.mem.indexOfScalar(u8, rendered, '|') orelse return error.MissingParts;
+            try std.testing.expectEqualStrings(expected.buffered(), rendered[start..]);
+            break;
+        } else return error.MissingOutput;
+    }
+}
+
+test "historical replay rejects missing, misplaced and malformed overflow pages" {
+    for ([_][:0]const u8{
+        "DELETE FROM model_output_page WHERE first_ordinal=32",
+        "UPDATE model_output_page SET first_ordinal=33 WHERE first_ordinal=32",
+        "UPDATE model_output_page SET item_parts=json_set(item_parts,'$[0][0]',33) WHERE first_ordinal=32",
+        "UPDATE model_output_page SET item_parts='[]' WHERE first_ordinal=32",
+    }) |fault| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try configureTestSession(&storage, "overflow-config");
+        const answer: [65]TestingAnswerPart = @splat(.{ .encoded = "a", .decoded = "a" });
+        try answerTestTurn(&storage, &tmp, session.slice(), "overflow", &answer);
+        try submitTestMessage(&storage, &tmp, "overflow-next", "overflow-next", session.slice(), "next");
+        const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try sqlite.exec(storage.sqliteDatabase(), fault);
+        var view: TestingPage = undefined;
+        view.open(&storage, next);
+        defer view.close();
+        var cursor: TestingHistoryCursor = .{};
+        var bytes: [2048]u8 = undefined;
+        while (try cursor.next(&view)) |entry| {
+            if (entry.kind != .provider_output) continue;
+            try std.testing.expectError(error.SessionDamaged, renderTestingEntry(&view, entry, &bytes));
+            try std.testing.expect(!storage.isFenced());
+            break;
+        } else return error.MissingOutput;
+    }
+}
+
 test "replay answers part damage as a damaged Session and fences only content damage" {
     for ([_][:0]const u8{
-        "DELETE FROM model_output_part WHERE part_ordinal=1",
+        "UPDATE conversation_entry SET item_parts=json_remove(item_parts,'$[1]') WHERE item_kind=2",
         "UPDATE conversation_entry SET item_part_count=item_part_count+1 WHERE item_kind=2",
-        "UPDATE model_output_part SET part_array=2,part_kind=3,text_length=NULL,text_content_id=extras_content_id WHERE part_ordinal=0",
-        "UPDATE model_output_part SET text_length=text_length+1 WHERE part_ordinal=0",
-        "UPDATE model_output_part SET text_length=text_length-1 WHERE part_ordinal=1",
+        "UPDATE conversation_entry SET item_parts=json_set(item_parts,'$[0][1]',2,'$[0][2]',3,'$[0][3]',NULL,'$[0][4]',json_extract(item_parts,'$[0][5]')) WHERE item_kind=2",
+        "UPDATE conversation_entry SET item_parts=json_set(item_parts,'$[0][3]',4) WHERE item_kind=2",
+        "UPDATE conversation_entry SET item_parts=json_set(item_parts,'$[1][3]',2) WHERE item_kind=2",
         "UPDATE content SET payload=CAST('onetwx' AS BLOB) WHERE payload=CAST('onetwo' AS BLOB)",
     }) |fault| {
         var tmp = std.testing.tmpDir(.{});

@@ -118,11 +118,10 @@ pub fn firstMessageSkillSql(comptime e: []const u8, comptime first_message: []co
 }
 
 pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length,0) + " ++
-    "(SELECT coalesce(sum(coalesce(p.text_length,text.byte_length,0)+coalesce(bag.byte_length,0)),0) FROM model_output_part p " ++
-    content_domain.Field.join("text", "p.text_content_id") ++ content_domain.Field.join("bag", "p.extras_content_id") ++
-    "WHERE p.operation_id=i.operation_id AND p.item_ordinal=i.item_ordinal AND p.part_array<>3) + " ++
+    "coalesce(parts.item_part_bytes,0) + " ++
     "coalesce(name.byte_length+call_id.byte_length+arguments.byte_length,0)),0) " ++
-    "FROM model_output_item i " ++ content_domain.Field.join("item_extras", "i.extras_content_id") ++
+    "FROM model_output_item i LEFT JOIN conversation_entry parts ON parts.session_ref=i.session_ref AND parts.source_operation_id=i.operation_id AND parts.source_item_ordinal=i.item_ordinal " ++
+    content_domain.Field.join("item_extras", "i.extras_content_id") ++
     content_domain.Field.join("name", "i.name_content_id") ++ content_domain.Field.join("call_id", "i.call_id_content_id") ++
     content_domain.Field.join("arguments", "i.arguments_content_id");
 

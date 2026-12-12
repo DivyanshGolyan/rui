@@ -4,6 +4,7 @@ const agents_md_domain = @import("agents_md.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const command_reply = @import("../../command_reply.zig");
 const word_search = @import("../../word_search.zig");
+const packed_parts = @import("../../packed_parts.zig");
 const pages = @import("../../os/pages.zig");
 const activity_facts = @import("../../activity_facts.zig");
 const activity_window = @import("../../activity_window.zig");
@@ -66,6 +67,7 @@ const SessionText = Bounded(session_id.max_reference_bytes);
 
 fn Collected(comptime Row: type, comptime max: usize) type {
     return struct {
+        decoded: Row = undefined,
         items: [max]Row = undefined,
         len: usize = 0,
 
@@ -144,7 +146,11 @@ pub const read_failures = .{
     .{ session_change, error.ActivityReadFailed },
     .{ compaction_row, error.ActivityReadFailed },
     .{ model_call_row, error.ActivityReadFailed },
-    .{ reasoning_part, error.ActivityReadFailed },
+    .{ reasoning_forward, error.ActivityReadFailed },
+    .{ reasoning_backward, error.ActivityReadFailed },
+    .{ parts_forward, error.ActivityReadFailed },
+    .{ parts_backward, error.ActivityReadFailed },
+    .{ reasoning_metadata, error.ActivityReadFailed },
     .{ peer_label, error.SessionReadFailed },
     .{ proposal_row, error.StatementFailed },
     .{ call_activity, error.CallReadFailed },
@@ -245,9 +251,6 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             "WHERE session_ref=?1 AND item_kind=5 AND " ++ on(10) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT approval_position,1,12,action_id FROM action_operation @index(action_operation_approval) " ++
             "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++
-            " UNION ALL SELECT item.session_position,part.part_ordinal,19,item.operation_id FROM model_output_item item @index(model_output_kind_history) " ++
-            "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
-            "WHERE item.session_ref=?1 AND item.item_kind=1 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND " ++ on(19) ++ " AND " ++ range("item.session_position", "part.part_ordinal") ++
             " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @index(model_call_compaction_bases) " ++
             "JOIN model_output_item summary ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
             "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWroteSql("o") ++
@@ -828,19 +831,20 @@ pub fn presentationOf(
     return tool_presentation.ToolPresentation.of(try call.line(), derived, .done, publication_position);
 }
 
+const HostedPrefix = rsql.Blob(tool_line.WebSearchCall.excerpt_bytes);
+
 const hosted_call = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT item.hosted_action,item.call_failed,item.hosted_pattern_content_id AS pattern_content_id,op.resolved_at," ++
         "op.session_ref=item.session_ref AND op.attempt_ordinal=item.attempt_ordinal AND op.purpose=0 AND " ++
         store_schema.oneOf("op.resolution_code", &accepted_resolutions) ++
-        " AND (first_content.content_id IS NULL OR (first_content.private=0 AND first_content.form=0)) AND (pattern.content_id IS NULL OR (pattern.private=0 AND pattern.form=0))" ++
-        " AS consistent,(SELECT count(*) FROM model_output_part total WHERE total.operation_id=item.operation_id AND total.item_ordinal=item.item_ordinal AND total.part_array=3) AS targets_total," ++
-        content_domain.Field.publicTextHead("first_content", 400) ++ " AS target_prefix," ++
-        content_domain.Field.publicTextHead("pattern", 400) ++ " AS pattern_prefix," ++
-        "pattern.byte_length AS pattern_length,pattern.digest AS pattern_digest " ++
+        " AND (entry.source_operation_id IS NULL OR orphan.operation_id IS NULL) AND NOT EXISTS(" ++
+        "SELECT 1 FROM model_output_page extra WHERE extra.operation_id=item.operation_id AND extra.item_ordinal=item.item_ordinal AND extra.first_ordinal NOT IN (0,32)) AS consistent," ++
+        "coalesce(entry.item_parts,orphan.item_parts) AS first_parts,overflow_page.item_parts AS more_parts " ++
         "FROM model_output_item item @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=item.operation_id " ++
-        "LEFT JOIN model_output_part first_target ON first_target.operation_id=item.operation_id AND first_target.item_ordinal=item.item_ordinal AND first_target.part_array=3 AND first_target.part_ordinal=0 " ++
-        content_domain.Field.join("first_content", "first_target.extras_content_id") ++ content_domain.Field.join("pattern", "item.hosted_pattern_content_id") ++
+        "LEFT JOIN conversation_entry entry ON entry.source_operation_id=item.operation_id AND entry.source_item_ordinal=item.item_ordinal " ++
+        "LEFT JOIN model_output_page orphan ON orphan.operation_id=item.operation_id AND orphan.item_ordinal=item.item_ordinal AND orphan.first_ordinal=0 " ++
+        "LEFT JOIN model_output_page overflow_page ON overflow_page.operation_id=item.operation_id AND overflow_page.item_ordinal=item.item_ordinal AND overflow_page.first_ordinal=32 " ++
         "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.item_kind=5",
     .Args = struct { session: []const u8, position: u64 },
     .Row = struct {
@@ -849,68 +853,65 @@ const hosted_call = rsql.Read(.{
         pattern_content_id: ?rsql.Positive,
         resolved_at: ?rsql.Positive,
         consistent: bool,
-        targets_total: u64,
-        target_prefix: ?rsql.Blob(tool_line.WebSearchCall.excerpt_bytes),
-        pattern_prefix: ?rsql.Blob(tool_line.WebSearchCall.excerpt_bytes),
-        pattern_length: ?u64,
-        pattern_digest: ?[32]u8,
+        first_parts: ?PartBytes,
+        more_parts: ?PartBytes,
     },
     .cardinality = .each,
 });
 
 const hosted_targets = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT target.part_ordinal AS ordinal,target.extras_content_id AS content_id,target_content.byte_length AS length,target_content.digest,target_content.content_id IS NULL OR (target_content.private=0 AND target_content.form=0) AS public_or_gone " ++
-        "FROM model_output_item item @index(model_output_kind_history) JOIN model_output_part target ON target.operation_id=item.operation_id AND target.item_ordinal=item.item_ordinal AND target.part_array=3 " ++
-        content_domain.Field.join("target_content", "target.extras_content_id") ++
-        "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.item_kind=5 AND target.part_ordinal<" ++ std.fmt.comptimePrint("{d}", .{activity_facts.Item.HostedAction.Targets.max_served}) ++ " " ++
-        "ORDER BY target.part_ordinal",
-    .Args = struct { session: []const u8, position: u64 },
-    .Row = struct { ordinal: u64, content_id: rsql.Positive, length: ?u64, digest: ?[32]u8, public_or_gone: bool },
+    .sql = "SELECT c.content_id,c.byte_length,c.digest,c.private=0 AND c.form=0 AS public_text," ++
+        "CASE WHEN c.content_id IN (?1,?9) THEN " ++ content_domain.Field.publicTextHead("c", 400) ++ " END AS prefix" ++
+        content_domain.IdBatch(9).from,
+    .Args = struct { t0: ?u64, t1: ?u64, t2: ?u64, t3: ?u64, t4: ?u64, t5: ?u64, t6: ?u64, t7: ?u64, pattern: ?u64 },
+    .Row = struct { content_id: rsql.Positive, byte_length: u64, digest: [32]u8, public_text: bool, prefix: ?HostedPrefix },
     .cardinality = .each,
 });
 
 const HostedRead = struct {
     position: u64,
     presentation: *tool_presentation.ToolPresentation,
-    action: ?*activity_facts.Item.HostedAction = null,
+    action: *activity_facts.Item.HostedAction,
+    decoded: *hosted_call.Row = undefined,
     at: u64 = 0,
     count: RowCount = .{},
+    failed: bool = false,
     served: ServedTargets = .{},
-    target_ids: [activity_facts.Item.HostedAction.Targets.max_served]u64 = undefined,
-    pattern_id: ?u64 = null,
 
     const ServedTargets = struct {
-        out: ?*activity_facts.Item.HostedAction.Targets = null,
-        ids: ?*[activity_facts.Item.HostedAction.Targets.max_served]u64 = null,
+        action: *activity_facts.Item.HostedAction = undefined,
+        ids: [activity_facts.Item.HostedAction.Targets.max_served]?u64 = @splat(null),
+        pattern_id: ?u64 = null,
+        target: HostedPrefix = .{},
+        pattern: HostedPrefix = .{},
         failure: ?error{CorruptStore} = null,
 
         pub fn visit(read: *ServedTargets, row: *const hosted_targets.Row) bool {
-            const out = read.out orelse return false;
-            if (row.ordinal != out.len or !row.public_or_gone) {
+            if (!row.public_text) {
                 read.failure = error.CorruptStore;
                 return false;
             }
-            read.ids.?[out.len] = row.content_id.get();
-            const target: activity_facts.Item.HostedAction.Text = if (row.length) |length| .{ .text = .{ .length = length, .digest = row.digest orelse {
-                read.failure = error.CorruptStore;
-                return false;
-            } } } else .unavailable;
-            out.append(target) catch {
-                read.failure = error.CorruptStore;
-                return false;
+            const id = row.content_id.get();
+            const text: activity_facts.Item.HostedAction.Text = .{ .text = .{ .length = row.byte_length, .digest = row.digest } };
+            for (read.ids, 0..) |target, i| if (id == target) {
+                read.action.targets.list[i] = text;
+                if (i == 0) read.target = row.prefix orelse .{};
             };
+            if (id == read.pattern_id) {
+                read.action.pattern = text;
+                read.pattern = row.prefix orelse .{};
+            }
             return true;
         }
     };
 
-    fn queue(read: *HostedRead, a: anytype, session: []const u8) void {
-        readRow(a, hosted_call, .{ .session = session, .position = read.position }, read);
-        if (read.action) |action| {
-            action.targets = .{};
-            read.served = .{ .out = &action.targets, .ids = &read.target_ids };
-            a.readEach(hosted_targets, .{ .session = session, .position = read.position }, activity_facts.Item.HostedAction.Targets.max_served, &read.served);
+    fn queue(read: *HostedRead, a: anytype, session: []const u8, round: u8) void {
+        if (round == 1) {
+            readRow(a, hosted_call, .{ .session = session, .position = read.position }, read);
+            return;
         }
+        const ids = read.served.ids;
+        a.readEach(hosted_targets, .{ .t0 = ids[0], .t1 = ids[1], .t2 = ids[2], .t3 = ids[3], .t4 = ids[4], .t5 = ids[5], .t6 = ids[6], .t7 = ids[7], .pattern = read.served.pattern_id }, ids.len + 1, &read.served);
     }
 
     pub fn visit(read: *HostedRead, row: *const hosted_call.Row) bool {
@@ -919,38 +920,45 @@ const HostedRead = struct {
 
     fn keep(read: *HostedRead, row: *const hosted_call.Row) error{CorruptStore}!void {
         if (!row.consistent) return error.CorruptStore;
-        const kind = std.enums.fromInt(hosted_action.HostedAction, row.hosted_action) orelse return error.CorruptStore;
-        if (kind == .none and (row.targets_total != 0 or row.pattern_content_id != null)) return error.CorruptStore;
-        if (row.targets_total > hosted_action.max_targets) return error.CorruptStore;
-        const target: []const u8 = if (row.target_prefix) |*prefix| prefix.slice() else "";
-        const pattern: []const u8 = if (row.pattern_prefix) |*prefix| prefix.slice() else "";
-        read.presentation.* = try tool_presentation.ToolPresentation.of(tool_presentation.Line.ofSaved(tool_line.ofHosted(kind, target, pattern).slice()), if (row.call_failed) .failed else .succeeded, .done, read.position);
         read.at = (row.resolved_at orelse return error.CorruptStore).get();
-        const action = read.action orelse return;
-        action.kind = kind;
-        action.targets_total = row.targets_total;
-        action.pattern = if (row.pattern_content_id == null) null else if (row.pattern_length) |length| .{ .text = .{ .length = length, .digest = row.pattern_digest orelse return error.CorruptStore } } else .unavailable;
-        read.pattern_id = if (row.pattern_content_id) |id| id.get() else null;
+        read.failed = row.call_failed;
+        const action = read.action;
+        action.kind = std.enums.fromInt(hosted_action.HostedAction, row.hosted_action) orelse return error.CorruptStore;
+        read.served.action = action;
+        read.served.pattern_id = rsql.Positive.optional(row.pattern_content_id);
+        if (row.pattern_content_id != null) action.pattern = .unavailable;
+        for ([_]*const ?PartBytes{ &row.first_parts, &row.more_parts }, 0..) |page, index| {
+            const bytes = if (page.*) |*value| value.slice() else continue;
+            var parts: [packed_parts.capacity]packed_parts.Part = undefined;
+            for (try packed_parts.decode(index, bytes, &parts)) |part| {
+                if (part.array != 3 or part.ordinal != action.targets_total or part.ordinal >= hosted_action.max_targets) return error.CorruptStore;
+                if (part.ordinal < read.served.ids.len) {
+                    read.served.ids[action.targets.len] = part.extras_content_id;
+                    action.targets.append(.unavailable) catch return error.CorruptStore;
+                }
+                action.targets_total += 1;
+            }
+        }
+        if (action.kind == .none and (action.targets_total != 0 or action.pattern != null)) return error.CorruptStore;
     }
 
-    fn found(read: *const HostedRead) !void {
-        if (!try read.count.found()) return error.ContentNotFound;
+    fn finish(read: *const HostedRead) !void {
         if (read.served.failure) |err| return err;
-        const action = read.action orelse return;
-        if (action.targets.len != @min(action.targets_total, activity_facts.Item.HostedAction.Targets.max_served)) return error.CorruptStore;
+        const line = tool_line.ofHosted(read.action.kind, read.served.target.slice(), read.served.pattern.slice());
+        read.presentation.* = try tool_presentation.ToolPresentation.of(tool_presentation.Line.ofSaved(line.slice()), if (read.failed) .failed else .succeeded, .done, read.position);
     }
 
     fn content(read: *const HostedRead, field: u8) ?struct { id: u64, reference: content_value.Reference } {
-        const action = read.action orelse return null;
-        const served = action.targets.served();
-        if (field < served.len) return .{ .id = read.target_ids[field], .reference = served[field].reference() orelse return null };
-        if (field == served.len) if (action.pattern) |pattern| return .{ .id = read.pattern_id.?, .reference = pattern.reference() orelse return null };
+        const served = read.action.targets.served();
+        if (field < served.len) return .{ .id = read.served.ids[field].?, .reference = served[field].reference() orelse return null };
+        if (field == served.len) if (read.action.pattern) |pattern| return .{ .id = read.served.pattern_id.?, .reference = pattern.reference() orelse return null };
         return null;
     }
 };
 
 const page_session = rsql.Read(.{
-    .sql = "SELECT model,permission_mode,revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,compaction_trigger,output_reservation,reasoning_effort,created_at,provider,workspace,creator_ref " ++
+    .sql = "SELECT model,permission_mode,revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,compaction_trigger,output_reservation,reasoning_effort,created_at,provider,workspace,creator_ref," ++
+        "EXISTS(SELECT 1 FROM model_output_item item @index(model_output_kind_history) WHERE item.session_ref=session.session_ref AND item.item_kind=1) AS has_reasoning " ++
         "FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -965,6 +973,7 @@ const page_session = rsql.Read(.{
         provider: connection.Name,
         workspace: *Bounded(workspace_path.max_bytes),
         creator_ref: ?Bounded(session_id.bytes),
+        has_reasoning: bool,
     },
     .cardinality = .optional,
 });
@@ -992,10 +1001,10 @@ pub noinline fn activityPage(a: *EdgeReadAccess, request: *const activity_read.A
     const limit: usize = request.limit;
     var rows: Collected(ActivityPageRow, page.items.len + 1) = .{};
     const start = window.start;
-    switch (window.direction) {
+    if (!request.kinds.eql(.initOne(.reasoning))) switch (window.direction) {
         .forward => a.readEach(activity_forward, .{ .session = session_ref, .end = end, .position = start.position, .ordinal = start.ordinal, .kinds = kinds }, limit + 1, &rows),
         .backward => a.readEach(activity_backward, .{ .session = session_ref, .position = start.position, .ordinal = start.ordinal, .kinds = kinds }, limit + 1, &rows),
-    }
+    };
     _ = work.queue(a);
     if (request.ordinal) |ordinal| {
         readItems(1, a, session_ref, end, &.{.{ .position = request.position, .ordinal = ordinal }}, page.items[0..1], null, null) catch |err| switch (err) {
@@ -1006,10 +1015,22 @@ pub noinline fn activityPage(a: *EdgeReadAccess, request: *const activity_read.A
     try work.advance();
     try report_domain.readWorks(a, (&work)[0..1]);
     page.work.work = try work.work(session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
-    page.count = @min(rows.len, limit);
-    page.more = rows.len > limit;
-    var at: [page.items.len]ItemAt = undefined;
-    for (rows.slice()[0..page.count], at[0..page.count]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
+    var at: [page.items.len + 1]ItemAt = undefined;
+    for (rows.slice(), at[0..rows.len]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
+    var merged: ReasoningScan = .{ .items = at[0 .. limit + 1], .count = rows.len, .forward = window.direction == .forward };
+    if (session.has_reasoning and request.kinds.contains(.reasoning)) {
+        if (merged.forward) {
+            try merged.scan(a, session_ref, .{ .position = start.position, .ordinal = start.ordinal + 1 }, .{ .position = end, .ordinal = std.math.maxInt(i64) });
+        } else if (start.position != 0) {
+            const upper: ReasoningScan.Cursor = if (start.ordinal == 0)
+                .{ .position = start.position - 1, .ordinal = std.math.maxInt(i64) }
+            else
+                .{ .position = start.position, .ordinal = start.ordinal - 1 };
+            try merged.scan(a, session_ref, .{ .position = 1, .ordinal = 0 }, upper);
+        }
+    }
+    page.count = @min(merged.count, limit);
+    page.more = merged.count > limit;
     const tail = window.tail(if (page.more) .{ .position = at[page.count - 1].position, .ordinal = at[page.count - 1].ordinal } else null);
     const call_position = tail.aggregates_at;
     var missing: missing_assistant_entry.Result = null;
@@ -1206,7 +1227,14 @@ fn searchContent(a: anytype, scratch: *SearchScratch, location: ContentLocation,
 
 const ActivityPageRow = struct { position: rsql.Positive, ordinal: u64 };
 
-const ItemAt = struct { position: u64, ordinal: u64, field: u8 = 0 };
+const ItemAt = struct {
+    position: u64,
+    ordinal: u64,
+    field: u8 = 0,
+    reasoning: ?Reasoning = null,
+
+    const Reasoning = struct { resolved_at: u64, id: u64, value: activity_facts.Item.Reasoning };
+};
 
 const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND background_position IS NULL " ++
     "UNION SELECT operation_id FROM model_output_item @index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?2 " ++
@@ -1405,18 +1433,160 @@ const compaction_row = rsql.Read(.{
     .cardinality = .one,
 });
 
-const reasoning_public = content_domain.Field.notPrivate("part.text_content_id");
+const PartBytes = Bounded(packed_parts.max_bytes);
+const ReasoningEntry = struct {
+    session_position: rsql.Positive,
+    operation_id: rsql.Positive,
+    item_ordinal: u64,
+    resolved_at: rsql.Positive,
+    item_parts: ?PartBytes,
+    last_page: ?u64,
+};
 
-const reasoning_part = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT part.part_kind,part.text_content_id AS content_id,op.resolved_at FROM model_output_item item " ++
-        "JOIN model_output_part part ON part.operation_id=item.operation_id AND part.item_ordinal=item.item_ordinal " ++
-        "JOIN model_call op ON op.operation_id=item.operation_id " ++
-        "WHERE item.session_ref=?1 AND item.session_position=?2 AND item.operation_id=?3 AND item.item_kind=1 AND part.part_ordinal=?4 AND part.part_kind IN(3,4) AND " ++ reasoning_public ++ " AND op.resolution_code IS NOT NULL",
-    .Args = struct { session: []const u8, position: u64, operation: u64, ordinal: u64 },
-    .Row = struct { part_kind: u8, content_id: rsql.Positive, resolved_at: rsql.Positive },
-    .cardinality = .optional,
+const reasoning_batch = 4;
+fn reasoningOrder(comptime forward: bool) []const u8 {
+    return (if (forward) "" else " DESC") ++ std.fmt.comptimePrint(" LIMIT {d}", .{reasoning_batch});
+}
+
+const EntryRange = struct { session: []const u8, lower: u64, upper: u64 };
+
+fn ReasoningEntries(comptime forward: bool) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT item.session_position,item.operation_id,item.item_ordinal,op.resolved_at,entry.item_parts," ++
+            "(SELECT p.first_ordinal FROM model_output_page p WHERE p.operation_id=item.operation_id AND p.item_ordinal=item.item_ordinal ORDER BY p.first_ordinal DESC LIMIT 1) AS last_page " ++
+            "FROM model_output_item item @index(model_output_kind_history) JOIN model_call op ON op.operation_id=item.operation_id " ++
+            "LEFT JOIN conversation_entry entry ON entry.source_operation_id=item.operation_id AND entry.source_item_ordinal=item.item_ordinal " ++
+            "WHERE item.session_ref=?1 AND item.item_kind=1 AND item.session_position>=?2 AND item.session_position<=?3 AND op.resolution_code IS NOT NULL " ++
+            "ORDER BY item.session_position" ++ reasoningOrder(forward),
+        .Args = EntryRange,
+        .Row = ReasoningEntry,
+        .cardinality = .each,
+    });
+}
+
+const reasoning_forward = ReasoningEntries(true);
+const reasoning_backward = ReasoningEntries(false);
+const PartPage = struct { first_ordinal: u64, item_parts: PartBytes };
+
+const PartRange = struct { operation: u64, item: u64, lower: u64, upper: u64 };
+
+fn PartPages(comptime forward: bool) type {
+    return rsql.Read(.{
+        .sql = "SELECT first_ordinal,item_parts FROM model_output_page WHERE operation_id=?1 AND item_ordinal=?2 AND first_ordinal>=?3 AND first_ordinal<=?4 ORDER BY first_ordinal" ++ reasoningOrder(forward),
+        .Args = PartRange,
+        .Row = PartPage,
+        .cardinality = .each,
+    });
+}
+
+const parts_forward = PartPages(true);
+const parts_backward = PartPages(false);
+
+const reasoning_metadata = rsql.Read(.{
+    .sql = "SELECT content_id,byte_length,digest,private,form" ++ content_domain.IdBatch(packed_parts.capacity).from,
+    .Args = content_domain.IdBatch(packed_parts.capacity).Args,
+    .Row = struct { content_id: rsql.Positive, byte_length: u64, digest: [32]u8, private: bool, form: u8 },
+    .cardinality = .each,
 });
+
+const ReasoningScan = struct {
+    items: []ItemAt,
+    count: usize,
+    forward: bool,
+    next: usize = 0,
+
+    const Cursor = activity_facts.Search.Cursor;
+
+    noinline fn scan(self: *ReasoningScan, a: anytype, session: []const u8, lower: Cursor, upper: Cursor) !void {
+        var lo = lower.position;
+        var hi = upper.position;
+        if (self.count == self.items.len) {
+            const boundary = self.items[self.count - 1].position;
+            if (self.forward) hi = @min(hi, boundary) else lo = @max(lo, boundary);
+        }
+        while (lo <= hi) {
+            var batch: Collected(ReasoningEntry, reasoning_batch) = .{};
+            const range: EntryRange = .{ .session = session, .lower = lo, .upper = hi };
+            if (self.forward) a.readEach(reasoning_forward, range, reasoning_batch, &batch) else a.readEach(reasoning_backward, range, reasoning_batch, &batch);
+            try runRows(a);
+            for (batch.slice()) |*entry| {
+                const position = entry.session_position.get();
+                while (self.next < self.count) : (self.next += 1) {
+                    const other = self.items[self.next].position;
+                    if (if (self.forward) other > position else other < position) break;
+                }
+                if (self.next == self.items.len) return;
+                const min = if (position == lower.position) lower.ordinal else 0;
+                const max = if (position == upper.position) upper.ordinal else std.math.maxInt(i64);
+                if (min <= max) try self.readEntry(a, entry, min, max);
+                if (self.next == self.items.len) return;
+                if (self.forward) lo = position + 1 else hi = position - 1;
+            }
+            if (batch.len < batch.items.len) break;
+        }
+    }
+
+    noinline fn readEntry(self: *ReasoningScan, a: anytype, entry: *const ReasoningEntry, min: u64, max: u64) !void {
+        const inline_page = if (min < packed_parts.capacity and entry.item_parts != null) entry.item_parts.?.slice() else null;
+        if (self.forward) if (inline_page) |bytes| try self.appendPage(a, entry, 0, bytes, min, max);
+        if (entry.last_page) |last_page| {
+            var lo = @max(if (entry.item_parts == null) @as(u64, 0) else packed_parts.capacity, packed_parts.pageIndex(min) * packed_parts.capacity);
+            var hi = @min(max, last_page);
+            while (lo <= hi and self.next < self.items.len) {
+                var batch: Collected(PartPage, reasoning_batch) = .{};
+                const range: PartRange = .{ .operation = entry.operation_id.get(), .item = entry.item_ordinal, .lower = lo, .upper = hi };
+                if (self.forward) a.readEach(parts_forward, range, reasoning_batch, &batch) else a.readEach(parts_backward, range, reasoning_batch, &batch);
+                try runRows(a);
+                for (batch.slice()) |*page| {
+                    const start = page.first_ordinal;
+                    if (start % packed_parts.capacity != 0) return error.CorruptStore;
+                    try self.appendPage(a, entry, start, page.item_parts.slice(), min, max);
+                    if (self.next == self.items.len) return;
+                    if (self.forward) lo = start + 1 else if (start == 0) return else hi = start - 1;
+                }
+                if (batch.len < batch.items.len) break;
+            }
+        }
+        if (!self.forward) if (inline_page) |bytes| try self.appendPage(a, entry, 0, bytes, min, max);
+    }
+
+    fn appendPage(self: *ReasoningScan, a: anytype, entry: *const ReasoningEntry, start: u64, bytes: []const u8, min: u64, max: u64) !void {
+        var buffer: [packed_parts.capacity]packed_parts.Part = undefined;
+        const parts = try packed_parts.decode(packed_parts.pageIndex(start), bytes, &buffer);
+        var args: reasoning_metadata.Args = undefined;
+        var any = false;
+        inline for (@typeInfo(reasoning_metadata.Args).@"struct".field_names, 0..) |name, i| {
+            const id = if (i < parts.len and parts[i].ordinal >= min and parts[i].ordinal <= max) parts[i].text_content_id else null;
+            @field(args, name) = id orelse 0;
+            any = any or id != null;
+        }
+        if (!any) return;
+        var metadata: Collected(reasoning_metadata.Row, packed_parts.capacity) = .{};
+        a.readEach(reasoning_metadata, args, packed_parts.capacity, &metadata);
+        try runRows(a);
+        for (0..parts.len) |i| {
+            const part = parts[if (self.forward) i else parts.len - i - 1];
+            if (part.ordinal < min or part.ordinal > max) continue;
+            const id = part.text_content_id orelse continue;
+            const field: content_domain.content_field.Result = for (metadata.slice()) |row| {
+                if (row.content_id.get() == id) break .{ .byte_length = row.byte_length, .digest = row.digest, .private = row.private, .form = row.form };
+            } else null;
+            if (field) |row| if (row.private) continue;
+            const content = try content_parts.publicAvailable(.ofMetadata(id, field), null);
+            const end = @min(self.count + 1, self.items.len);
+            std.mem.copyBackwards(ItemAt, self.items[self.next + 1 .. end], self.items[self.next .. end - 1]);
+            self.items[self.next] = .{ .position = entry.session_position.get(), .ordinal = part.ordinal, .reasoning = .{
+                .id = id,
+                .resolved_at = entry.resolved_at.get(),
+                .value = .{ .operation = entry.operation_id.get(), .part = if (part.kind == 3) .summary else .text, .content = content },
+            } };
+            self.count = end;
+            self.next += 1;
+            if (self.next == self.items.len) return;
+        }
+    }
+};
 
 const model_call_row = rsql.Read(.{
     .loop_debt = true,
@@ -1729,7 +1899,6 @@ pub const ItemRead = struct {
         change: struct { row: session_change.Row = undefined, found: store_access.Found = undefined },
         compaction: struct { row: compaction_row.Row = undefined, metadata: content_domain.content_field.Result = null },
         model_call: ModelCallRead,
-        reasoning: struct { row: reasoning_part.Result = null, metadata: content_domain.content_field.Result = null },
     } = undefined,
 
     fn queue(read: *ItemRead, a: anytype, session: []const u8, end: u64) void {
@@ -1780,7 +1949,7 @@ pub const ItemRead = struct {
                     a.readInto(call_details, .{ .operation = item.value.call.operation, .session = session, .ordinal = item.value.call.call_ordinal }, &call.resolved, &call.found);
                 }
             },
-            10 => read.state.hosted.queue(a, session),
+            10 => read.state.hosted.queue(a, session, read.round),
             6 => {
                 const outcome = &read.state.outcome;
                 if (read.round == 1) outcome.read.queue(a, session) else a.read(content_domain.content_field, .{ .content_id = outcome.read.content_id.? }, &outcome.metadata);
@@ -1812,19 +1981,19 @@ pub const ItemRead = struct {
                 call.decoded = &a.store.reportScratch(ActivityItemReads).model_call;
                 readRow(a, model_call_row, .{ .operation = call.operation, .session = session }, call);
             },
-            19 => {
-                const reasoning = &read.state.reasoning;
-                if (read.round == 1) {
-                    a.read(reasoning_part, .{ .session = session, .position = read.position, .operation = item.value.reasoning.operation, .ordinal = read.ordinal }, &reasoning.row);
-                } else a.read(content_domain.content_field, .{ .content_id = reasoning.row.?.content_id.get() }, &reasoning.metadata);
-            },
             else => unreachable,
         }
     }
 
-    fn take(read: *ItemRead) !void {
+    fn take(read: *ItemRead, reasoning: ?ItemAt.Reasoning) !void {
         defer read.round += 1;
         const item = read.item;
+        if (reasoning) |fact| {
+            item.* = .{ .position = read.position, .ordinal = read.ordinal, .at = fact.resolved_at, .value = .{ .reasoning = fact.value } };
+            if (fact.value.content == .value) read.exposes(fact.id, fact.value.content.value);
+            read.done = true;
+            return;
+        }
         if (read.round == 0) return read.takeRow();
         switch (read.kind) {
             1, 2, 11 => |kind| {
@@ -1899,7 +2068,11 @@ pub const ItemRead = struct {
             },
             10 => {
                 const hosted = &read.state.hosted;
-                try hosted.found();
+                if (read.round == 1) {
+                    if (!try hosted.count.found()) return error.ContentNotFound;
+                    if (hosted.action.targets_total != 0 or hosted.action.pattern != null) return;
+                }
+                try hosted.finish();
                 item.at = hosted.at;
                 if (hosted.content(read.field)) |found| read.exposes(found.id, .{ .text = found.reference });
             },
@@ -1978,26 +2151,6 @@ pub const ItemRead = struct {
                 }
             },
             15 => if (!try read.state.model_call.count.found()) return error.CorruptStore,
-            19 => {
-                const reasoning = &read.state.reasoning;
-                const row = reasoning.row orelse return error.CorruptStore;
-                if (read.round == 1) {
-                    item.at = row.resolved_at.get();
-                    item.value.reasoning.part = switch (row.part_kind) {
-                        3 => .summary,
-                        4 => .text,
-                        else => return error.CorruptStore,
-                    };
-                    return;
-                }
-                const content = try content_parts.publicAvailable(.ofMetadata(row.content_id.get(), reasoning.metadata), null);
-                if (content == .value and content.value != .text) return error.CorruptStore;
-                item.value.reasoning.content = content;
-                switch (content) {
-                    .value => |value| read.exposes(row.content_id.get(), value),
-                    .unavailable => {},
-                }
-            },
             else => unreachable,
         }
         read.done = true;
@@ -2055,10 +2208,6 @@ pub const ItemRead = struct {
                 read.state = .{ .compaction = .{} };
             },
             15 => read.state = .{ .model_call = .{ .operation = (row.id orelse return error.CorruptStore).get(), .item = item } },
-            19 => {
-                item.value = .{ .reasoning = .{ .operation = (row.id orelse return error.CorruptStore).get(), .part = undefined, .content = undefined } };
-                read.state = .{ .reasoning = .{} };
-            },
             16, 18 => read.state = .{ .content = .{ .read = .{ .position = read.position, .ordinal = read.ordinal, .values = true } } },
             17 => {
                 item.value = .{ .skill = undefined };
@@ -2090,13 +2239,18 @@ const ActivityItemReads = struct {
 
 noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows, projection: ?*ItemProjection) !void {
     std.debug.assert(at.len <= max and max <= activity_read.ActivityPage.items);
+    var hosted_row: hosted_call.Row = undefined;
     const reads = &a.store.reportScratch(ActivityItemReads).items;
-    for (at, items, reads[0..at.len]) |place, *item, *read| read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
+    for (at, items, reads[0..at.len]) |place, *item, *read| {
+        read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
+        if (place.reasoning) |fact| try read.take(fact);
+    }
     var round: u8 = 0;
     while (true) : (round += 1) {
         var busy = round == 0;
         for (reads[0..at.len]) |*read| if (!read.done) {
             if (read.kind == 7) read.state.stop.end = end;
+            if (read.kind == 10) read.state.hosted.decoded = &hosted_row;
             read.queue(a, session, end);
             busy = true;
         };
@@ -2105,7 +2259,16 @@ noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end:
         };
         if (!busy) break;
         try runRows(a);
-        for (reads[0..at.len]) |*read| if (!read.done) try read.take();
+        for (reads[0..at.len]) |*read| if (!read.done) {
+            if (max == 1 and round == 0 and read.state.first.row == null and read.state.first.missing == null and read.position <= end) {
+                var result: [1]ItemAt = undefined;
+                var exact: ReasoningScan = .{ .items = &result, .count = 0, .forward = true };
+                const cursor: ReasoningScan.Cursor = .{ .position = read.position, .ordinal = read.ordinal };
+                try exact.scan(a, session, cursor, cursor);
+                if (exact.count == 0) return error.ContentNotFound;
+                try read.take(result[0].reasoning.?);
+            } else try read.take(null);
+        };
         if (calls) |activity| try activity.take(round);
     }
     if (projection) |first| first.* = reads[0].projected();

@@ -97,10 +97,13 @@ def stored_message_parts(database):
         "ORDER BY i.operation_id,i.item_ordinal LIMIT 1").fetchone()
     text = bytes(text)
     parts, offset = [], 0
-    for kind, length, bag in database.execute(
-            "SELECT p.part_kind,p.text_length,b.payload FROM model_output_part p "
-            "JOIN content b ON b.content_id=p.extras_content_id "
-            "WHERE p.operation_id=? AND p.item_ordinal=? ORDER BY p.part_ordinal", (operation, ordinal)):
+    for index, kind, length, bag in database.execute(
+            "WITH pages AS (SELECT item_parts FROM conversation_entry WHERE source_operation_id=:operation AND source_item_ordinal=:ordinal "
+            "UNION ALL SELECT item_parts FROM model_output_page WHERE operation_id=:operation AND item_ordinal=:ordinal) "
+            "SELECT json_extract(p.value,'$[0]'),json_extract(p.value,'$[2]'),json_extract(p.value,'$[3]'),b.payload "
+            "FROM pages,json_each(pages.item_parts) p JOIN content b ON b.content_id=json_extract(p.value,'$[5]') "
+            "ORDER BY 1", {"operation": operation, "ordinal": ordinal}):
+        assert index == len(parts), (index, len(parts))
         parts.append((kind, text[offset:offset + length], bytes(bag)))
         offset += length
     assert offset == len(text), (offset, len(text))
@@ -3424,7 +3427,7 @@ def main(mode="all", correlation_case="all"):
         processes.remove(host)
         with sqlite3.connect(projection_store / "rui.sqlite3") as database:
             assert database.execute("SELECT c.payload FROM model_call o JOIN content c ON c.content_id=o.resolution_content_id ORDER BY o.operation_id").fetchall() == [(projected_answer,), (b"caller-first",)]
-            assert database.execute("SELECT count(*) FROM model_output_part WHERE operation_id=1 AND part_kind=1").fetchone()[0] == len(parts)
+            assert [(kind, text) for kind, text, _ in stored_message_parts(database)] == [(1, part.encode()) for part in parts]
             assert database.execute("SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id WHERE c.private<>0").fetchone()[0] == 0
         host = start_host(projection_store, projection_url)
         processes.append(host)

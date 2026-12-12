@@ -332,6 +332,7 @@ pub fn readNullableEffort(statement: *c.sqlite3_stmt, index: c_int) !?model_capa
 }
 
 pub const max_copied_bytes = 256;
+const max_copied_text_bytes = 4096;
 
 var transient: extern union { bits: usize, destructor: c.sqlite3_destructor_type } = .{ .bits = std.math.maxInt(usize) };
 
@@ -375,7 +376,7 @@ fn bindValue(statement: *c.sqlite3_stmt, index: c_int, comptime T: type, value: 
     if (T == rsql.SessionHead) return bindCopied(statement, index, &value.ref, true);
     if (T == connection.Name) return bindCopied(statement, index, value.slice(), true);
     if (comptime isBounded(T)) {
-        comptime std.debug.assert(@typeInfo(@FieldType(T, "bytes")).array.len <= max_copied_bytes);
+        if (comptime @typeInfo(@FieldType(T, "bytes")).array.len > max_copied_text_bytes) @compileError("rsql: bounded text arguments are copied at bind time and hold at most 4096 bytes");
         return bindCopied(statement, index, if (value.len == 0) "" else value.slice(), true);
     }
     switch (@typeInfo(T)) {

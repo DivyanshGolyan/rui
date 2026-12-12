@@ -32,6 +32,26 @@ pub fn publicIdsOf(comptime digest: []const u8, comptime byte_length: []const u8
     return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=" ++ byte_length ++ " AND private=0)";
 }
 
+pub fn emptyPrivateId(comptime digest: []const u8) []const u8 {
+    return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=0 AND private=1 AND form=0)";
+}
+
+pub fn IdBatch(comptime count: usize) type {
+    @setEvalBranchQuota(100_000);
+    var names: [count][]const u8 = undefined;
+    var ids: []const u8 = "";
+    for (&names, 1..) |*name, i| {
+        name.* = std.fmt.comptimePrint("id{d}", .{i});
+        ids = ids ++ (if (i == 1) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{i});
+    }
+    const fields = names;
+    const parameters = ids;
+    return struct {
+        pub const Args = @Struct(.auto, null, &fields, &@as([count]type, @splat(u64)), &@splat(.{}));
+        pub const from = " FROM content c WHERE c.content_id IN (" ++ parameters ++ ")";
+    };
+}
+
 pub const Field = union(enum) {
     present: Present,
     unavailable,
@@ -500,18 +520,8 @@ noinline fn importBorrowed(a: anytype, field: *const content_custody.ContentFiel
 pub fn importSealed(a: anytype, io: std.Io, field: *const content_custody.ContentField, value: *Import, faults: Faults) !u64 {
     std.debug.assert(field.state == .value);
     if (field.borrowedBytes()) |bytes| return importBorrowed(a, field, bytes, value);
-    if (field.file) |source| {
-        if (try source.length(io) != field.length) return error.ContentChanged;
-    } else if (field.length != 0 or !std.mem.eql(u8, &content_string.digest(""), &field.digest)) {
-        return error.MissingContentCustody;
-    }
-    if (field.file) |file| return importRangeSlot(a, io, .{
-        .file = file,
-        .offset = 0,
-        .length = field.length,
-        .digest = field.digest,
-        .sealed_length = field.length,
-    }, try importSlot(a, value), faults);
+    if (field.sealedRange()) |range| return importRangeSlot(a, io, range, try importSlot(a, value), faults);
+    if (field.length != 0 or !std.mem.eql(u8, &content_string.digest(""), &field.digest)) return error.MissingContentCustody;
     return @intCast((try importSlot(a, value)).id);
 }
 
