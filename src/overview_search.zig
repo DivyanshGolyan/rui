@@ -18,9 +18,23 @@ pub const Target = struct {
     ordinal: u64,
 };
 
-pub const Destination = struct {
+pub const Destination = union(enum) {
     session: Reference,
-    activity: ?Activity,
+    match: Target,
+
+    pub fn chat(self: Destination) Reference {
+        return switch (self) {
+            .session => |ref| ref,
+            .match => |target| target.session,
+        };
+    }
+
+    pub fn activity(self: Destination) ?Activity {
+        return switch (self) {
+            .session => null,
+            .match => |target| .{ .position = target.position, .ordinal = target.ordinal },
+        };
+    }
 };
 
 pub const Row = struct {
@@ -32,12 +46,9 @@ pub const Row = struct {
     archived: bool,
 
     pub fn destination(self: *const Row) Destination {
-        return .{
-            .session = self.target.session,
-            .activity = switch (self.kind) {
-                .label => null,
-                .user, .assistant, .call => .{ .position = self.target.position, .ordinal = self.target.ordinal },
-            },
+        return switch (self.kind) {
+            .label => .{ .session = self.target.session },
+            .user, .assistant, .call => .{ .match = self.target },
         };
     }
 };
@@ -97,6 +108,7 @@ pub const Effect = struct {
 };
 
 pub const Search = struct {
+    const Activation = union(enum) { none, waiting, ready: Destination };
     const Phase = enum { idle, loading, ready, paging, building, failed, unsupported };
     opened: bool = false,
     return_chat: bool = false,
@@ -115,7 +127,7 @@ pub const Search = struct {
     catching_up: bool = false,
     work: ?Work = null,
     pending: ?Work = null,
-    activation: union(enum) { none, waiting, ready: Destination } = .none,
+    activation: Activation = .none,
     landing_target: ?Destination = null,
     retry_at: u64 = 0,
 
@@ -182,7 +194,7 @@ pub const Search = struct {
                     },
                     .enter => {
                         if (self.selected == null) self.phase = self.retry();
-                        self.activate();
+                        self.activation = self.selection();
                     },
                     .refresh => {
                         self.activation = .none;
@@ -195,7 +207,7 @@ pub const Search = struct {
                 for (self.rows[0..self.count], 0..) |row, index| {
                     if (std.meta.eql(row.target, choice.target)) {
                         self.selected = index;
-                        self.activate();
+                        self.activation = self.selection();
                         effect.follow = true;
                         break;
                     }
@@ -210,7 +222,7 @@ pub const Search = struct {
                 if (answered.answer != .restart and !self.inFlight()) return effect;
                 if (answered.answer != .restart and self.rows_generation != self.generation) self.reset();
                 switch (answered.answer) {
-                    .restart => self.phase = self.begin(),
+                    .restart => _ = self.step(.interrupted),
                     .ready => |page| {
                         const before = self.count;
                         self.add(page);
@@ -224,7 +236,7 @@ pub const Search = struct {
                     .unsupported => self.phase = .unsupported,
                     .failed => self.phase = .failed,
                 }
-                if (self.activation == .waiting) self.activate();
+                if (self.activation == .waiting) self.activation = self.selection();
                 effect.accepted = true;
             },
             .retry => if (self.opened) {
@@ -239,13 +251,14 @@ pub const Search = struct {
                 self.activation = .none;
             },
             .interrupted => if (self.opened) {
+                if (self.activation == .ready) self.activation = .none;
                 self.phase = self.begin();
             },
             .landing => |target| {
                 self.landing_target = target;
             },
             .arrived => |session| if (self.landing_target) |target| {
-                if (std.mem.eql(u8, &target.session, &session)) {
+                if (std.mem.eql(u8, &target.chat(), &session)) {
                     effect.target = target;
                     self.landing_target = null;
                 }
@@ -256,7 +269,7 @@ pub const Search = struct {
             .poll => |poll| {
                 if (poll.upgrading) {
                     effect.cancel = poll.busy;
-                    if (self.pending != null and self.opened) self.phase = self.begin();
+                    if (self.pending != null) _ = self.step(.interrupted);
                     self.pending = null;
                     return effect;
                 }
@@ -286,14 +299,11 @@ pub const Search = struct {
         return effect;
     }
 
-    fn activate(self: *Search) void {
+    fn selection(self: *const Search) Activation {
         if (self.rows_generation == self.generation) {
-            if (self.selected) |index| {
-                self.activation = .{ .ready = self.rows[index].destination() };
-                return;
-            }
+            if (self.selected) |index| return .{ .ready = self.rows[index].destination() };
         }
-        self.activation = if (self.inFlight() or self.phase == .building) .waiting else .none;
+        return if (self.inFlight() or self.phase == .building) .waiting else .none;
     }
 
     fn inFlight(self: *const Search) bool {
@@ -313,7 +323,6 @@ pub const Search = struct {
     fn begin(self: *Search) Phase {
         self.generation +%= 1;
         self.next = null;
-        if (self.activation == .ready) self.activation = .none;
         self.pending = null;
         if (std.mem.trim(u8, self.query.slice(), " \t\r\n").len == 0) {
             self.reset();
@@ -634,7 +643,7 @@ test "overview search keeps the selected target when paging evicts rows" {
 test "search Enter waits for the first match of this query only, even across empty pages" {
     const old: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("red"), .archived = false };
     const fresh: Row = .{ .target = .{ .session = "bbbbbb".*, .position = 2, .ordinal = 1 }, .label = null, .snippet = try Snippet.from("red kite"), .archived = false };
-    const Outcome = enum { match, empty, more, edit, close, failed, unsupported, restart, building };
+    const Outcome = enum { match, empty, more, edit, close, refresh, failed, unsupported, restart, building };
     for ([_]bool{ false, true }) |retained| for (std.enums.values(Outcome)) |outcome| {
         var search: Search = .{};
         _ = search.step(.{ .open = false });
@@ -649,12 +658,12 @@ test "search Enter waits for the first match of this query only, even across emp
         try std.testing.expect(search.step(.take_target).target == null);
         switch (outcome) {
             .match => {},
-            .edit, .close => {
+            .edit, .close, .refresh => {
                 if (outcome == .close) {
                     _ = search.step(.close);
                     _ = search.step(.{ .open = false });
                 }
-                _ = search.step(typedAll("red kite"));
+                _ = search.step(if (outcome == .refresh) .{ .key = .refresh } else typedAll("red kite"));
                 try std.testing.expect(!search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{fresh}, .next = null, .catching_up = false } } } }).accepted);
                 work = search.step(.take_work).work.?;
             },
@@ -670,7 +679,7 @@ test "search Enter waits for the first match of this query only, even across emp
                 _ = search.step(.{ .answered = .{ .work = work, .answer = answer } });
                 try std.testing.expect(search.step(.take_target).target == null);
                 switch (outcome) {
-                    .empty, .unsupported => _ = search.step(.{ .key = .refresh }),
+                    .empty, .unsupported => _ = search.step(.{ .answered = .{ .work = work, .answer = .restart } }),
                     .failed, .building => _ = search.step(.retry),
                     else => {},
                 }
@@ -680,7 +689,7 @@ test "search Enter waits for the first match of this query only, even across emp
         _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{fresh}, .next = null, .catching_up = false } } } });
         const target = search.step(.take_target).target;
         switch (outcome) {
-            .match, .more, .restart, .building => try std.testing.expectEqual(fresh.target.session, target.?.session),
+            .match, .more, .restart, .building => try std.testing.expectEqualDeep(@as(?Destination, .{ .match = fresh.target }), target),
             else => try std.testing.expect(target == null),
         }
         try std.testing.expect(search.step(.take_target).target == null);

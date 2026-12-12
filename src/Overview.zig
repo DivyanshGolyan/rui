@@ -605,7 +605,7 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
 }
 
 fn landSearch(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, target: overview_search.Destination) !void {
-    if (target.activity) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
+    if (target.activity()) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
     try self.root.focusInput(ctx);
 }
 
@@ -701,12 +701,12 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     }
     if (self.takeSearchTarget()) |target| {
         if (self.app_session) |current| if (current.frontend) |frontend| {
-            if (std.mem.eql(u8, &current.session, &target.session)) {
+            if (std.mem.eql(u8, &current.session, &target.chat())) {
                 return self.landSearch(ctx, frontend, target);
             }
         };
         _ = self.search.step(.{ .landing = target });
-        try self.appNext(ctx, try self.event(.{ .open = target.session }));
+        try self.appNext(ctx, try self.event(.{ .open = target.chat() }));
         if (self.app_session != null and self.follow.pending == null) _ = self.search.step(.abandon_landing);
     }
 }
@@ -9753,6 +9753,8 @@ test "search opens a chat name or exact Activity and preserves a prospective com
         try std.testing.expectEqualStrings("unsent draft", overview.prospect.?.input.snapshot.bytes);
         try std.testing.expectEqual(@as(usize, 4), overview.prospect.?.input.snapshot.cursor);
         try std.testing.expect(try rig.press("\x1b") == null);
+        try std.testing.expectEqualStrings("hello", opened.input.composition().bytes);
+        try std.testing.expect(try rig.press("\x15") == null);
         try fixture.leave();
         try std.testing.expect(try rig.clickNewSession(width, 30) == null);
         try std.testing.expect(try rig.settle() == null);
