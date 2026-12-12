@@ -49,6 +49,8 @@ pub const price_steps = [_]struct { model: []const u8, tokens: u64 }{
     .{ .model = "gpt-6.1-sol", .tokens = 272000 },
     .{ .model = "gpt-6.1-terra", .tokens = 272000 },
     .{ .model = "gpt-6.2-sol", .tokens = 272000 },
+    .{ .model = "gpt-6.2-astra", .tokens = 272000 },
+    .{ .model = "gpt-6.3-astra", .tokens = 272000 },
 };
 
 pub const unlisted_context_window: u64 = 128000;
@@ -74,8 +76,8 @@ test "approved product defaults" {
         try std.testing.expectEqualStrings(name, entry.provider);
         try std.testing.expectEqual(@as(u64, 244800), entry.tokens);
     }
-    try std.testing.expectEqual(@as(usize, 3), price_steps.len);
-    for (price_steps, [_][]const u8{ "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol" }) |entry, model| {
+    try std.testing.expectEqual(@as(usize, 5), price_steps.len);
+    for (price_steps, [_][]const u8{ "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra" }) |entry, model| {
         try std.testing.expectEqualStrings(model, entry.model);
         try std.testing.expectEqual(@as(u64, 272000), entry.tokens);
     }
