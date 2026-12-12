@@ -2466,6 +2466,16 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "ALTER TABLE model_call ADD COLUMN starting_effort TEXT CHECK(starting_effort IS NULL OR (starting_effort='none' OR starting_effort='low' OR starting_effort='medium' OR starting_effort='high' OR starting_effort='xhigh' OR starting_effort='max'))",
+            "UPDATE model_call SET starting_effort=firsts.effort FROM (SELECT c.operation_id,first_value(c.reasoning_effort) OVER (PARTITION BY c.session_ref,r.provider,CASE r.codec WHEN 'openai-responses/1' THEN 'openai_responses' WHEN 'openai-responses/2' THEN 'openai_responses' WHEN 'openai-responses/3' THEN 'openai_responses' WHEN 'anthropic-messages/1' THEN 'anthropic_messages' WHEN 'open-responses/1' THEN 'openai_responses' WHEN 'openai-chat-completions/1' THEN 'openai_chat_completions' END,r.model ORDER BY c.admission_position) AS effort FROM model_call c JOIN session_revision r ON r.session_ref=c.session_ref AND r.revision=c.settings_revision) firsts WHERE firsts.operation_id=model_call.operation_id",
+        },
+        .mysql = &.{
+            "ALTER TABLE model_call ADD COLUMN starting_effort VARCHAR(6) AFTER import_ordinal",
+            "UPDATE model_call m JOIN (SELECT c.operation_id,first_value(c.reasoning_effort) OVER (PARTITION BY c.session_ref,r.provider,CASE r.codec WHEN 'openai-responses/1' THEN 'openai_responses' WHEN 'openai-responses/2' THEN 'openai_responses' WHEN 'openai-responses/3' THEN 'openai_responses' WHEN 'anthropic-messages/1' THEN 'anthropic_messages' WHEN 'open-responses/1' THEN 'openai_responses' WHEN 'openai-chat-completions/1' THEN 'openai_chat_completions' END,r.model ORDER BY c.admission_position) AS effort FROM model_call c JOIN session_revision r ON r.session_ref=c.session_ref AND r.revision=c.settings_revision) firsts ON firsts.operation_id=m.operation_id SET m.starting_effort=firsts.effort",
+        },
+    },
+    .{
+        .sqlite = &.{
             "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":2}' AND session_ref IN (SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)",
             "UPDATE session_state SET detail='{\"v\":3}' WHERE detail='{\"v\":2}'",
         },

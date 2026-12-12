@@ -221,6 +221,8 @@ pub fn clearTouchOracleForTesting(self: *Mysql) void {
     drainClear(root);
 }
 
+const no_ring: change_ring.Ring = .{};
+
 pub fn untouchedForTesting(self: *Mysql, touched: *const change_ring.Touched) ?change_ring.Id {
     const oracle = self.touchOracle();
     oracle.lock();
@@ -237,7 +239,7 @@ pub fn untouchedForTesting(self: *Mysql, touched: *const change_ring.Touched) ?c
         .row => {
             var row: Row = undefined;
             row_decoder.decodeRow(Row, &columns, root, &row) catch @panic("touch oracle row failed");
-            if (!touched.contains(row.session.slice())) {
+            if (row.session.len != change_ring.id_bytes or !no_ring.mayHave(row.session.bytes[0..change_ring.id_bytes], 0, 0, .change, touched)) {
                 var id: change_ring.Id = @splat('?');
                 @memcpy(id[0..row.session.len], row.session.slice());
                 missing = id;

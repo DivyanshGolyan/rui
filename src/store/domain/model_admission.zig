@@ -1288,13 +1288,17 @@ const project_instructions = rsql.Write(.{
 
 const inserted_effort = operation_effort.Derived("selected_revision", "?6", "?11", "?10");
 
+const prior_on_binding = "FROM model_call first JOIN session_revision first_revision ON first_revision.session_ref=first.session_ref AND first_revision.revision=first.settings_revision " ++
+    "WHERE first.session_ref=selected_revision.session_ref AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_revision"), replay_wire.revisionSide("selected_revision"));
+
 const insert_operation = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
-        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal) " ++
+        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
         "SELECT ?1,?2,selected_revision.session_ref,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?17," ++
         model_facts_domain.contextWindowSql("?14", "?15", "?16") ++ "," ++ model_facts_domain.outputLimitSql("?14", "?18", "?19") ++ "," ++
-        inserted_effort.source_revision ++ "," ++ inserted_effort.previous ++ "," ++ inserted_effort.update ++ "," ++ inserted_effort.override ++ ",?20 " ++
+        inserted_effort.source_revision ++ "," ++ inserted_effort.previous ++ "," ++ inserted_effort.update ++ "," ++ inserted_effort.override ++ ",?20," ++
+        "CASE WHEN EXISTS(SELECT 1 " ++ prior_on_binding ++ ") THEN (SELECT first.reasoning_effort " ++ prior_on_binding ++ " ORDER BY first.admission_position LIMIT 1) ELSE ?10 END " ++
         "FROM session_revision selected_revision JOIN session selected_session ON selected_session.session_ref=selected_revision.session_ref WHERE selected_revision.session_ref=@session(?3) AND selected_revision.revision=?4",
     .Args = struct {
         operation_id: u64,
@@ -1321,21 +1325,12 @@ const insert_operation = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-const inserted_side: replay_wire.Side = .{
-    .provider = "(SELECT inserted_revision.provider" ++ inserted_from ++ ")",
-    .codec = "(SELECT inserted_revision.codec" ++ inserted_from ++ ")",
-    .model = "(SELECT inserted_revision.model" ++ inserted_from ++ ")",
-};
-const inserted_from = " FROM model_call inserted JOIN session_revision inserted_revision ON inserted_revision.session_ref=inserted.session_ref AND inserted_revision.revision=inserted.settings_revision WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)";
-
 const reseed_effort = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE session_state SET effort_binding=?3,effort_revision=coalesce((SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)),0)," ++
         "effort_last=(SELECT inserted.reasoning_effort FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1))," ++
         "effort_override=" ++ operation_effort.sourceOverrideSql("session_state.session_ref", "(SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1))") ++ "," ++
-        "effort_first=(SELECT first.reasoning_effort FROM model_call first @index(model_call_admission) WHERE first.session_ref=session_state.session_ref AND " ++
-        "(SELECT 1 FROM session_revision first_model WHERE first_model.session_ref=first.session_ref AND first_model.revision=first.settings_revision AND " ++
-        replay_wire.sameBindingSql(replay_wire.revisionSide("first_model"), inserted_side) ++ ") IS NOT NULL ORDER BY first.admission_position LIMIT 1) " ++
+        "effort_first=(SELECT inserted.starting_effort FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)) " ++
         "WHERE session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, operation_id: u64, binding: ?u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
@@ -1343,8 +1338,8 @@ const reseed_effort = rsql.Write(.{
 
 const insert_known_operation = rsql.Write(.{
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
-        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal) " ++
-        "VALUES(?1,?2,@session(?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?14,?15,?16,?17,?18,?19,?20,?21)",
+        "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
+        "VALUES(?1,?2,@session(?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
     .Args = struct {
         operation_id: u64,
         turn_id: u64,
@@ -1367,6 +1362,7 @@ const insert_known_operation = rsql.Write(.{
         effort_update: bool,
         previous_effort_override: ?model_capability.ReasoningEffort,
         import_ordinal: ?u64,
+        starting_effort: ?model_capability.ReasoningEffort,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -1641,6 +1637,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
                 .effort_update = known.columns.update,
                 .previous_effort_override = known.columns.override,
                 .import_ordinal = values.import_ordinal,
+                .starting_effort = known.next.first,
             });
             positions.effort = .{ .set = known.next };
         },

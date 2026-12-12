@@ -1208,7 +1208,7 @@ pub const Store = struct {
         if (!std.mem.eql(u8, &token.instance, &self.instance) or token.generation > generation) return null;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return if (changes.mayHave(&token.session, token.generation, generation, .change)) null else token.at(generation);
+        return if (changes.mayHave(&token.session, token.generation, generation, .change, null)) null else token.at(generation);
     }
 
     fn sessionSince(session: []const u8, since: ?change_ring.SessionToken) ?change_ring.SessionToken {
@@ -1770,10 +1770,9 @@ pub const Store = struct {
     }
 
     fn mayHaveControl(self: *Store, session: *const change_ring.Id, since: u64) bool {
-        if (self.touched.mayHave(session, .control)) return true;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return changes.mayHave(session, since, changes.newest, .control);
+        return changes.mayHave(session, since, changes.newest, .control, &self.touched);
     }
 
     fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
@@ -1800,7 +1799,7 @@ pub const Store = struct {
     pub fn sessionMessaged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return changes.mayHave(session, since, through, .message);
+        return changes.mayHave(session, since, through, .message, null);
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {

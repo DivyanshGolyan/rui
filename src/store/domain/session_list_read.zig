@@ -258,7 +258,7 @@ pub const RetryCrossings = struct {
             self.corrupt = true;
             return false;
         }
-        if (self.touched.needsEntry(ref)) self.touched.add(.{ .session = ref[0..change_ring.id_bytes].*, .workspace = row.workspace_key.get() });
+        self.touched.touch(ref, row.workspace_key.get());
         return !self.touched.everything;
     }
 
@@ -286,7 +286,7 @@ test "retry crossings publish a commit only when a Session crossed its deadline"
     try std.testing.expectEqual(@as(u8, 1), touched.count);
     try std.testing.expectEqualStrings("000001", &touched.listed()[0].session);
     var many: RetryCrossings = .{};
-    _ = many.touched.needsEntry("not-a-session-id");
+    many.touched.touch("not-a-session-id", 1);
     try std.testing.expect(many.touchedSessions().?.everything);
 }
 
