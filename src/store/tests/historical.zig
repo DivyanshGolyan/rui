@@ -619,6 +619,59 @@ test "a history batch's items, parts and small contents cost no round after its 
     }.run);
 }
 
+test "historical page work excludes parts beyond the last operation header" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const one = try measure(case, 1);
+            const many = try measure(case, 70);
+            try std.testing.expect(one > 0 and many > 0 and many <= one + one / 10);
+        }
+
+        fn measure(case: *store_testing.Case, comptime count: usize) !u64 {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "boundary-config");
+            for (0..15) |index| {
+                var buffer: [32]u8 = undefined;
+                const key = try std.fmt.bufPrint(&buffer, "boundary-{d}", .{index});
+                try submitTestMessage(&storage, &tmp, key, key, session.slice(), "question");
+            }
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var item: [4096]u8 = undefined;
+            var answer: [512]u8 = undefined;
+            const message = try manyPartMessage(&item, &answer, count);
+            try settleItemsForTesting(&storage, &tmp, first, &.{message.item}, message.answer);
+            try submitTestMessage(&storage, &tmp, "boundary-next", "boundary-next", session.slice(), "follow-up");
+            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var view: TestingPage = undefined;
+            view.open(&storage, next);
+            defer view.close();
+            _ = try view.coverage();
+            var work: store_testing.ReadWork = .{};
+            try work.begin(case, &storage);
+            var position: u64 = 0;
+            const reads = measured: {
+                errdefer work.cancel();
+                for (0..16) |index| {
+                    const entry = (try view.nextEntry(position)) orelse return error.TestUnexpectedResult;
+                    try std.testing.expect(if (index == 15) entry.kind == .operation else entry.kind == .user);
+                    position = entry.position;
+                }
+                break :measured try work.finish();
+            };
+            const output = (try view.nextEntry(position)) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(output.kind == .provider_output);
+            var rendered: [4096]u8 = undefined;
+            const bytes = try renderTestingEntry(&view, output, &rendered);
+            try std.testing.expectEqual(count, std.mem.count(u8, bytes, "|content.output_text="));
+            return reads;
+        }
+    }.run);
+}
+
 test "an output item with more parts than a page holds reads the rest from its next part" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -971,6 +1024,46 @@ const failed_operations_sql = "INSERT INTO model_call(operation_id,turn_id,sessi
     "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<?1) " ++
     "SELECT 100+value,current.turn_id,current.session_ref,current.settings_revision,current.input_cutoff,100+value," ++
     "1,0,'failed',1,current.tool_set_id,current.context_window FROM sequence CROSS JOIN model_call current WHERE current.operation_id=?2";
+
+test "historical operation pages read bounded work at the start and end of a long suffix" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "suffix-config");
+            try submitTestMessage(&storage, &tmp, "suffix-input", "suffix-input", session.slice(), "retain");
+            const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE resolution_code IS NULL", .{});
+            const population: usize = 512;
+            try store_testing.exec(&storage, failed_operations_sql, .{ population, current.operation_id });
+            const start = 100;
+            const tail = try readPage(case, &storage, current, start + population - 16);
+            const head = try readPage(case, &storage, current, start);
+            try std.testing.expect(tail > 0 and head > 0 and head <= 2 * tail and tail <= 2 * head);
+        }
+
+        fn readPage(case: *store_testing.Case, storage: *Store, binding: AttemptBinding, after: u64) !u64 {
+            var view: TestingPage = undefined;
+            view.open(storage, binding);
+            defer view.close();
+            _ = try view.coverage();
+            var work: store_testing.ReadWork = .{};
+            try work.begin(case, storage);
+            errdefer work.cancel();
+            var position = after;
+            for (0..16) |_| {
+                const entry = (try view.nextEntry(position)) orelse return error.TestUnexpectedResult;
+                try std.testing.expect(entry.kind == .operation);
+                try std.testing.expectEqual(position + 1, entry.position);
+                position = entry.position;
+            }
+            return work.finish();
+        }
+    }.run);
+}
 
 test "historical accepted output selection work excludes failed Operation population, in rounds" {
     try store_testing.forEachEngine(struct {
