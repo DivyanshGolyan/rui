@@ -1583,6 +1583,7 @@ const page_parts = rsql.Read(.{
         bag_bytes: ?InlineBytes,
     },
     .cardinality = .each,
+    .compound = true,
 });
 
 const Page = struct {
