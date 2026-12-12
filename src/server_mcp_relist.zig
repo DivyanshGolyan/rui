@@ -1352,10 +1352,14 @@ test "live MCP from empty startup keeps a working target on failed replacement a
     try std.testing.expectEqual(0, connections.servers.len);
     var owner = try Relist.init(gpa, connections.servers, 1);
     owner.enableLive(io, &connections);
-    var budget = @import("McpCapacity.zig").init(io, 160, .{});
+    var needs: @import("descriptor_capacity.zig").Needs = .{ .inherited = 3, .line_capacity = 32, .ordinary_exchanges = 100, .control_exchanges = 3, .transport = .{ .listings = 0 }, .authentication_configured = false, .os_tag = @import("os").tag };
     var records: [26]@import("execution.zig").CustodyRecord = @splat(.{});
+    const limit = (try needs.requirement(records.len)).total;
+    var budget = try @import("McpCapacity.zig").forHost(io, &needs, limit, null, false, .{});
     var custody = @import("execution.zig").CustodyPool.initialize(&records);
-    budget.custody = &custody;
+    var dispatch: std.Io.Event = .unset;
+    budget.bind(&custody, &dispatch);
+    defer budget.unbind();
     owner.capacity = &budget;
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});

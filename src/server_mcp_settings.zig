@@ -397,6 +397,28 @@ pub const Live = struct {
     }
 };
 
+pub const Population = struct {
+    children: usize = 0,
+    endpoints: usize = 0,
+
+    pub fn fromSettings(settings: *const hs.Settings) Population {
+        var result: Population = .{};
+        for (settings.tools.mcp.slice()) |*source| {
+            if (!source.enabled.value) continue;
+            if (source.stdio == null) result.endpoints += 1 else result.children += 1;
+        }
+        return result;
+    }
+
+    pub fn batchCount(endpoints: usize) usize {
+        return std.math.divCeil(usize, endpoints, http.max_endpoints) catch unreachable;
+    }
+
+    pub fn backgroundStreams(endpoints: usize) usize {
+        return 2 * endpoints;
+    }
+};
+
 pub const Connections = struct {
     servers: []Server = &.{},
     http_clients: []*Transport = &.{},
@@ -411,26 +433,8 @@ pub const Connections = struct {
 
     pub const Refresh = struct { server: *Server, path: []const u8, generation: u64, trust: http.Trust, proxy: ?http.Proxy };
 
-    pub const Population = struct {
-        children: usize = 0,
-        endpoints: usize = 0,
-    };
-
-    pub fn population(settings: *const hs.Settings) Population {
-        var result: Population = .{};
-        for (settings.tools.mcp.slice()) |*source| {
-            if (!source.enabled.value) continue;
-            if (source.stdio == null) result.endpoints += 1 else result.children += 1;
-        }
-        return result;
-    }
-
-    pub fn batchCount(endpoints: usize) usize {
-        return std.math.divCeil(usize, endpoints, http.max_endpoints) catch unreachable;
-    }
-
     pub fn init(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8) !Connections {
-        return initWithCapacity(gpa, io, settings, host_directory, sign_ins, population(settings), 1);
+        return initWithCapacity(gpa, io, settings, host_directory, sign_ins, Population.fromSettings(settings), 1);
     }
 
     pub fn initWithCapacity(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8, hosts: Population, call_capacity: usize) !Connections {
@@ -534,7 +538,7 @@ pub const Connections = struct {
     }
 
     fn createClients(self: Connections, gpa: std.mem.Allocator, io: std.Io, endpoints: usize) ![]*Transport {
-        const clients = try gpa.alloc(*Transport, batchCount(endpoints));
+        const clients = try gpa.alloc(*Transport, Population.batchCount(endpoints));
         var made: usize = 0;
         errdefer {
             for (clients[0..made]) |transport| destroyClient(gpa, transport);
@@ -557,12 +561,8 @@ pub const Connections = struct {
         gpa.free(self.http_clients);
     }
 
-    pub fn backgroundStreams(endpoints: usize) usize {
-        return 2 * endpoints;
-    }
-
     fn createClient(self: Connections, gpa: std.mem.Allocator, io: std.Io, endpoints: usize) !*Transport {
-        const streams = std.math.cast(u32, self.call_capacity +| backgroundStreams(endpoints)) orelse return error.TransportCapacityTooLarge;
+        const streams = std.math.cast(u32, self.call_capacity +| Population.backgroundStreams(endpoints)) orelse return error.TransportCapacityTooLarge;
         const made = try gpa.create(Transport);
         errdefer gpa.destroy(made);
         try made.init(gpa, io, .{ .trust = self.trust, .proxy = self.proxy, .stream_capacity = streams });
@@ -752,7 +752,7 @@ test "MCP HTTP sends every admitted request concurrently even when no reply arri
     const transport = try connections.createClient(gpa, io, 1);
     defer Connections.destroyClient(gpa, transport);
     const server = try transport.testingServer(listener.socket.address.getPort(), "");
-    const requests = try gpa.alloc(Running, connections.call_capacity + Connections.backgroundStreams(1));
+    const requests = try gpa.alloc(Running, connections.call_capacity + Population.backgroundStreams(1));
     defer gpa.free(requests);
     var count: usize = 0;
     defer for (requests[0..count]) |*request| request.deinit();

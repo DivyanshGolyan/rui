@@ -960,10 +960,9 @@ pub noinline fn serve(
     const served = &served_value;
     descriptor_limit.raise(std.math.maxInt(usize));
     const descriptor_observation = try descriptor_limit.observe(io);
-    const hosts = server_mcp_settings.Connections.population(settings);
+    const hosts = server_mcp_settings.Population.fromSettings(settings);
     var needs = hostNeeds(descriptor_observation, line_capacity, served);
-    var mcp_capacity = try @import("McpCapacity.zig").forHost(io, needs, descriptor_observation.soft_limit, limits.test_call_ceiling, tuning.mcp_sign_ins != null, hosts);
-    needs.extra_execution = mcp_capacity.descriptors();
+    var mcp_capacity = try @import("McpCapacity.zig").forHost(io, &needs, descriptor_observation.soft_limit, limits.test_call_ceiling, tuning.mcp_sign_ins != null, hosts);
     const capacity = switch (try descriptor_capacity.plan(needs, descriptor_observation.soft_limit, limits.test_call_ceiling)) {
         .serving => |serving| serving,
         .short => |one_call| {

@@ -30,18 +30,19 @@ dispatch: ?*std.Io.Event = null,
 ceiling: ?usize = null,
 refresh: bool = false,
 
-pub fn init(io: std.Io, room: usize, hosts: settings.Connections.Population) Self {
-    var self = Self{ .io = io, .room = room, .startup_wakes = settings.Connections.batchCount(hosts.endpoints) * wake };
+fn init(io: std.Io, room: usize, hosts: settings.Population) Self {
+    var self = Self{ .io = io, .room = room, .startup_wakes = settings.Population.batchCount(hosts.endpoints) * wake };
     self.counts.set(.child, hosts.children);
     self.counts.set(.startup_http, hosts.endpoints);
     return self;
 }
 
-pub fn forHost(io: std.Io, needs: descriptor.Needs, limit: usize, ceiling: ?usize, sign_ins: bool, hosts: settings.Connections.Population) !Self {
+pub fn forHost(io: std.Io, needs: *descriptor.Needs, limit: usize, ceiling: ?usize, sign_ins: bool, hosts: settings.Population) !Self {
     const reserve = (try needs.requirement(1)).total - try descriptor.callDescriptors(1);
     var self = init(io, limit -| reserve, hosts);
     self.ceiling = ceiling;
     self.refresh = !needs.authentication_configured and sign_ins;
+    needs.extra_execution = self.descriptors();
     return self;
 }
 
@@ -65,7 +66,7 @@ pub fn unbind(self: *Self) void {
     self.dispatch = null;
 }
 
-pub fn descriptors(self: *const Self) usize {
+fn descriptors(self: *const Self) usize {
     const auth = descriptor.authenticationDescriptors(os.tag) catch unreachable;
     const children = self.counts.get(.child);
     const local = if (children == 0) 0 else children * settings.pollfds_per_child + settings.spawn_transient_fds;
@@ -73,7 +74,7 @@ pub fn descriptors(self: *const Self) usize {
     const live = self.counts.get(.http);
     const remote = live + self.counts.get(.startup_http);
     if (remote == 0) return base;
-    const streams = task_requests + settings.Connections.backgroundStreams(remote);
+    const streams = task_requests + settings.Population.backgroundStreams(remote);
     const refresh = if (self.refresh) auth else 0;
     return base + refresh + live * wake + streams * @import("http").max_dial_attempts;
 }
@@ -134,9 +135,8 @@ test "live MCP admission agrees with startup and keeps the shared transport char
     const needs: descriptor.Needs = .{ .inherited = 3, .line_capacity = 32, .ordinary_exchanges = 100, .control_exchanges = 3, .transport = .{ .listings = 0 }, .authentication_configured = true, .os_tag = os.tag };
     const limit = (try needs.requirement(27)).total;
     for ([_]?usize{ null, 1, 0 }) |ceiling| {
-        var budget = try forHost(io, needs, limit, ceiling, true, .{ .endpoints = 1 });
         var current = needs;
-        current.extra_execution = budget.descriptors();
+        var budget = try forHost(io, &current, limit, ceiling, true, .{ .endpoints = 1 });
         const plan = try descriptor.plan(current, limit, ceiling);
         var custody = try Custody.growing(try budget.maximumCalls());
         defer custody.deinit();
