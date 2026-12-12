@@ -2,6 +2,7 @@ const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
 const wire_request = @import("../../wire_request.zig");
+const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const reads_domain = @import("../domain/reads.zig");
@@ -295,4 +296,41 @@ test "a lone Session's obligation follows its own input through a Turn with no o
     try std.testing.expect(reconcileReadRuns(database) > 0);
     const child_admitted = try store_testing.queryU64(&storage, "SELECT admitted_at FROM admission WHERE command_key='tree-message'", .{});
     try std.testing.expectEqual(child_admitted, try store_testing.queryU64(&storage, saved, .{lone.slice()}));
+}
+
+test "a parent whose child's row a database team deleted stops owing that child's work once the Store reopens, whether its last Turn failed or finished" {
+    for ([_]bool{ true, false }) |failed_turn| {
+        errdefer std.debug.print("failed turn {}\n", .{failed_turn});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        var opened = true;
+        defer if (opened) storage.close() catch unreachable;
+        const parent = try configureTestSession(&storage, "gone-child-parent");
+        try submitTestMessage(&storage, &tmp, "gone-child-parent-file", "gone-child-parent-message", parent.slice(), "work");
+        const turn = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        if (failed_turn) {
+            try storage.settleModelAttemptFailure(turn, .{ .uncorrelated = "provider_authentication_backend_failed" }, .ordinary, .{});
+        } else {
+            try store_testing.settleItemsForTesting(&storage, &tmp, turn, &.{"{\"type\":\"message\",\"id\":\"parent-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
+        }
+        const child = try configureTestSession(&storage, "gone-child");
+        try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+        try submitTestMessage(&storage, &tmp, "gone-child-file", "gone-child-message", child.slice(), "work");
+        const owed = "SELECT count(*) FROM session WHERE session_ref=?1 AND obligation_since IS NOT NULL";
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, owed, .{parent.slice()}));
+        var retry: protocol.SessionRetryCommand = .{ .retry_offer = turn.turn_id };
+        try retry.session.set(parent.slice());
+        try retry.key.set("gone-child-blocked");
+        try std.testing.expect(storage.retrySession(&retry, .{}) != .accepted);
+        try store_testing.sqlite_only.withoutForeignKeys(&storage, "DELETE FROM session WHERE session_ref=?1", .{child.slice()});
+        try storage.close();
+        opened = false;
+        try testingStore(&storage, &tmp, std.testing.io);
+        opened = true;
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, owed, .{parent.slice()}));
+        try retry.key.set("gone-child-retry");
+        try std.testing.expectEqual(failed_turn, storage.retrySession(&retry, .{}) == .accepted);
+    }
 }
