@@ -1023,9 +1023,9 @@ fn isChild(request: *const Request, reads: *const ConfigurationReads) bool {
 
 fn declarationBytes(io: std.Io, field: *const content_custody.ContentField, arena: std.mem.Allocator) ![]const u8 {
     if (field.borrowedBytes()) |bytes| return bytes;
-    const file = field.file orelse return error.MissingContentCustody;
-    const bytes = try arena.alloc(u8, @intCast(field.length));
-    const read = try file.readPositionalAll(io, bytes, field.offset);
+    const range = field.sealedRange() orelse return error.MissingContentCustody;
+    const bytes = try arena.alloc(u8, @intCast(range.length));
+    const read = try range.file.readPositionalAll(io, bytes, range.offset);
     if (read != bytes.len) return error.ContentChanged;
     return bytes;
 }
