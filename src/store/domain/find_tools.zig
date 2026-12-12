@@ -17,10 +17,16 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 
 const settings = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id,CASE WHEN discover_mcp=1 THEN coalesce((SELECT host_tool_set_id FROM store WHERE slot=1),0) ELSE 0 END AS discover FROM session WHERE session_ref=?1",
+    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id,discover_mcp FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive, discover: u64 },
+    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive, discover_mcp: ?bool },
+    .cardinality = .one,
+});
+
+const host_catalog = rsql.Read(.{
+    .sql = "SELECT host_tool_set_id FROM store WHERE slot=1",
+    .Args = struct {},
+    .Row = struct { host_tool_set_id: ?rsql.Positive },
     .cardinality = .one,
 });
 
@@ -144,6 +150,7 @@ pub const FindTools = struct {
     key: []const u8 = &.{},
     facts: action.core_facts.Result = undefined,
     current: settings.Result = undefined,
+    catalog: host_catalog.Result = undefined,
     matches: *Matches = undefined,
     pending: *Candidates = undefined,
     scratch: *SearchScratch = undefined,
@@ -191,7 +198,13 @@ pub const FindTools = struct {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (found.stopped) return .{ .done = false };
         r.read(settings, .{ .session = &found.session.ref }, &t.current);
+        r.read(host_catalog, .{}, &t.catalog);
         return .{ .round = .settings };
+    }
+
+    fn discoverySet(t: *const FindTools) u64 {
+        if (!(t.current.discover_mcp orelse false)) return 0;
+        return if (t.catalog.host_tool_set_id) |id| id.get() else 0;
     }
 
     fn configured(t: *const FindTools) u64 {
@@ -208,8 +221,8 @@ pub const FindTools = struct {
         t.matches.* = .{};
         if (t.input.refusal != null or t.input.words.count == 0) return t.writeResult(r);
         t.pending = try arena.create(Candidates);
-        t.pending.* = .{ .rows = try arena.alloc(Candidate, if (t.current.discover == 0) tool_name.max_tools else tool_set.max_discovery_records) };
-        tool_offer.project(r, t.configured(), t.loadedIntent(), 0, t.current.discover, t.pending);
+        t.pending.* = .{ .rows = try arena.alloc(Candidate, if (t.discoverySet() == 0) tool_name.max_tools else tool_set.max_discovery_records) };
+        tool_offer.project(r, t.configured(), t.loadedIntent(), 0, t.discoverySet(), t.pending);
         return .{ .round = .offer };
     }
 
@@ -276,7 +289,7 @@ pub const FindTools = struct {
     fn includeLoadedFirst(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
         if (t.matches.count == 0) return t.writeResult(r);
         t.loaded = try t.readNames(r, t.loadedIntent() orelse t.configured());
-        if (t.current.discover != 0) t.allowed = try t.readNames(r, t.configured());
+        if (t.discoverySet() != 0) t.allowed = try t.readNames(r, t.configured());
         return .{ .round = .loaded };
     }
 
@@ -379,8 +392,8 @@ pub const FindTools = struct {
         t.digest = content_string.digest(t.key);
         const found = &t.facts.?;
         if (t.matches.count > 0) {
-            t.loaded.queue(r, t.configured(), t.current.discover);
-            if (t.expansion == .separate) t.allowed.?.queue(r, t.configured(), t.current.discover);
+            t.loaded.queue(r, t.configured(), t.discoverySet());
+            if (t.expansion == .separate) t.allowed.?.queue(r, t.configured(), t.discoverySet());
             t.outcome_id = outcome_id;
             return .{ .round = .selection };
         }
@@ -397,11 +410,11 @@ pub const FindTools = struct {
     noinline fn load(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
         const found = &t.facts.?;
         const revision = t.answer.revision;
-        const selected_set = try tool_set.finishSelection(r, &t.loaded.selection.selected, t.configured(), t.current.discover);
+        const selected_set = try tool_set.finishSelection(r, &t.loaded.selection.selected, t.configured(), t.discoverySet());
         const configured_set = switch (t.expansion) {
             .unchanged => t.configured(),
             .same_as_loaded => selected_set,
-            .separate => try tool_set.finishSelection(r, &t.allowed.?.selection.selected, t.configured(), t.current.discover),
+            .separate => try tool_set.finishSelection(r, &t.allowed.?.selection.selected, t.configured(), t.discoverySet()),
         };
         r.write(update_loaded, .{ .session = found.session, .configured = configured_set, .loaded = if (selected_set == configured_set) null else selected_set, .revision = revision });
         const applied = try t.input.arena.create(configuration.Applied);
