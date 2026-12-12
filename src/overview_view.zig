@@ -689,10 +689,10 @@ const Shown = struct {
     rows: []const Row,
     order: []const u32,
     archive: ArchiveFilter,
-    selected_at: ?usize,
-    selected_included: bool,
-    selected_held: bool,
-    viewport_top: ?usize,
+    selected_at: ?usize = null,
+    selected_included: bool = false,
+    selected_held: bool = false,
+    viewport_top: ?usize = null,
 
     fn ref(self: Shown, at: usize) Reference {
         return self.rows[self.order[at]].reference;
@@ -3635,7 +3635,7 @@ fn arrange(state: *State) error{OutOfMemory}!void {
     if (state.cursor.selected != .session) return;
     const index = lookup(state.by_reference.items, state.cursor.selected.session) orelse return;
     const representative = state.nodes.items[index].representative orelse return;
-    selectCursor(state, .{ .row = state.rows.items[representative].reference });
+    state.cursor.apply(.{ .row = rows[representative].reference }, .{ .rows = rows, .order = state.order.items, .archive = state.archive });
 }
 
 fn holding(state: *const State) bool {
@@ -9525,7 +9525,9 @@ test "archived window: a viewport's lines map to rows past a pinned gap" {
     var host: [1200]Listed = undefined;
     var state = try archivedWheelFixture(&refs, &host);
     defer testRelease(&state);
-    state.pin_end = 3;
+    for (state.order.items[0..3], 0..) |index, i| state.rows.items[index].pin_order = 3 - i;
+    try arrange(&state);
+    try std.testing.expectEqual(@as(?usize, 3), Lines.gapAt(&state));
     _ = try step(&state, .{ .viewport = .{ .first = 2, .end = 6 } });
     try std.testing.expectEqual(Focus{ .first = 2, .end = 5 }, archivedFocus(&state));
 }

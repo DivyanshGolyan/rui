@@ -5,6 +5,7 @@ const info_save = @import("chat_info_save.zig");
 pub const Panel = struct {
     open: bool = false,
     save: info_save.Effect = .idle,
+    footer_edit: bool = false,
     status: chat_status.Status = .{},
 
     pub const Event = union(enum) {
@@ -32,7 +33,7 @@ pub const Panel = struct {
                 return .none;
             },
             .save => |step| {
-                self.save = info_save.step(self.save, step);
+                self.advanceSave(step);
                 return switch (step) {
                     .edit_done => if (info_save.awaitingCurrent(self.save)) self.status.update(.ask) else .none,
                     .receipt_observed => self.status.update(.ask),
@@ -41,7 +42,7 @@ pub const Panel = struct {
             },
             .ask => self.status.update(.ask),
             .served => {
-                self.save = info_save.step(self.save, .status_refreshed);
+                self.advanceSave(.status_refreshed);
                 return self.status.update(.served);
             },
             .command_started => self.status.update(.{ .command_started = .{ .panel_open = self.open, .awaited = awaited } }),
@@ -60,6 +61,16 @@ pub const Panel = struct {
 
     pub fn statusPage(self: *const Panel) ?*const @import("status_page.zig").Session {
         return self.status.page();
+    }
+
+    fn advanceSave(self: *Panel, event: info_save.Event) void {
+        self.save = info_save.step(self.save, event);
+        if (event == .started) self.footer_edit = event.started == .footer_edit;
+        if (!info_save.saving(self.save)) self.footer_edit = false;
+    }
+
+    pub fn footerEdit(self: *const Panel) bool {
+        return self.footer_edit;
     }
 
     pub fn saveEffect(self: *const Panel) info_save.Effect {
@@ -175,4 +186,19 @@ test "chat info covers the chat while the panel is open or a footer choice shows
         if (case.open) _ = panel.update(.open);
         try std.testing.expectEqual(case.covers, panel.covers(case.choice_shown));
     }
+}
+
+test "chat footer save origin follows the edit through refresh and clears on settlement" {
+    for ([_]info_save.Kind{ .edit, .footer_edit }) |kind| for (std.enums.values(info_save.EditResult)) |result| {
+        var panel: Panel = .{};
+        _ = panel.update(.{ .save = .{ .started = kind } });
+        _ = panel.update(.close);
+        try std.testing.expectEqual(kind == .footer_edit, panel.footerEdit());
+        _ = panel.update(.{ .save = .{ .edit_done = result } });
+        try std.testing.expectEqual(kind == .footer_edit and result != .failed, panel.footerEdit());
+        _ = panel.update(.served);
+        try std.testing.expect(!panel.footerEdit());
+        _ = panel.update(.{ .save = .receipt_observed });
+        try std.testing.expect(!panel.footerEdit());
+    };
 }

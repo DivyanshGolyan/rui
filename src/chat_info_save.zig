@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub const Effect = enum { idle, configure, refreshing, refreshing_unconfirmed, copy, archive, saved, failed, unconfirmed };
-pub const Kind = enum { edit, copy, archive };
+pub const Kind = enum { edit, footer_edit, copy, archive };
 pub const EditResult = @import("configure_outcome.zig").Settled;
 pub const Event = union(enum) {
     started: Kind,
@@ -18,7 +18,7 @@ pub const Hold = packed struct { host: bool, upgrade: bool, opening: bool, comma
 pub fn step(effect: Effect, event: Event) Effect {
     return switch (event) {
         .started => |kind| switch (kind) {
-            .edit => .configure,
+            .edit, .footer_edit => .configure,
             .copy => .copy,
             .archive => .archive,
         },
@@ -79,6 +79,7 @@ test "chat info save transition table covers every effect and event" {
     const Row = struct { event: Event, expected: [9]Effect };
     const rows = [_]Row{
         .{ .event = .{ .started = .edit }, .expected = @splat(.configure) },
+        .{ .event = .{ .started = .footer_edit }, .expected = @splat(.configure) },
         .{ .event = .{ .started = .copy }, .expected = @splat(.copy) },
         .{ .event = .{ .started = .archive }, .expected = @splat(.archive) },
         .{ .event = .{ .edit_done = .saved }, .expected = .{ .idle, .refreshing, .refreshing, .refreshing_unconfirmed, .copy, .archive, .saved, .failed, .unconfirmed } },
