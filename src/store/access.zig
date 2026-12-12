@@ -94,6 +94,7 @@ pub const Positions = struct {
             .writes_context = self.context != null,
             .context = if (self.context) |context| context.text else "",
             .context_base_position = if (self.context) |context| context.base_position else 0,
+            .queue_first = open.queue_first,
             .entry_bytes = self.history.entry,
             .entry_parts = self.history.entry_parts,
             .item_bytes = self.history.item,
@@ -139,7 +140,7 @@ const record_state = rsql.Write(.{
         "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END," ++
         "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END," ++
         "history_entry_bytes=history_entry_bytes+?19,history_entry_parts=history_entry_parts+?20,history_item_bytes=history_item_bytes+?21," ++
-        "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23 " ++
+        "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23,queue_first=CASE WHEN ?6 THEN ?24 ELSE queue_first END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -165,6 +166,7 @@ const record_state = rsql.Write(.{
         item_bytes: u64,
         result_bytes: u64,
         result_parts: u64,
+        queue_first: ?u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -274,23 +276,6 @@ fn failureClass(err: ?anyerror) pass_plan.Class {
     return if (pass_plan.fences(failure)) .fencing else .ordinary;
 }
 
-fn refuses(comptime expect: rsql.Expect) bool {
-    return switch (expect) {
-        .exact => |exact| exact.otherwise != error.CorruptStore,
-        .counted => |counted| counted.otherwise != error.CorruptStore,
-        .at_most => false,
-    };
-}
-
-fn rowCheck(comptime expect: rsql.Expect, target: anytype) ?engine.RowCheck {
-    if (comptime refuses(expect)) return null;
-    return switch (expect) {
-        .exact => |exact| .{ .rows = exact.rows, .at_most = false },
-        .counted => .{ .rows = target.counted, .at_most = false },
-        .at_most => |rows| .{ .rows = rows, .at_most = true },
-    };
-}
-
 fn identityMarks(took: bool, issued: anytype, fence_saves_marks: bool) ?store_core.IdentityMarks.Args {
     if (fence_saves_marks or !took) return null;
     var marks: store_core.IdentityMarks.Args = undefined;
@@ -366,7 +351,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 none: void,
             },
             borrowed: Borrowed = .{},
-            guarded: bool = false,
         };
 
         pub fn open(entry: *const store_core.Entry) Self {
@@ -875,21 +859,20 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .sqlite => .sqlite,
                 .mysql => |*mysql| mysql.loopPlanner(now),
             }, args);
-            const check = if (comptime S.kind == .write and !reads_only) rowCheck(S.expect, target) else null;
-            const fits = a.store.engine.fits(S, args, now, check) catch |err| {
+            const fits = a.store.engine.fits(S, args, now) catch |err| {
                 a.failure = err;
                 return false;
             };
             if (pass_plan.flushBefore(0, max_queued, false, fits)) a.pass();
             const slot = a.reserve() orelse return false;
             slot.* = .{ .statement = statement, .run = runner, .target = target };
-            slot.guarded = a.store.engine.bindWrite(statement, S, args, now, check) catch |err| {
+            a.store.engine.bind(statement, S, args, now) catch |err| {
                 a.store.engine.discard(statement);
                 a.failure = err;
                 return false;
             };
             slot.borrowed = .of(S.Args, args);
-            if (comptime S.kind == .write and !reads_only) if (refuses(S.expect) or !slot.guarded) a.store.engine.keepCommitOut();
+            if (comptime S.kind == .write and !reads_only) a.store.engine.keepCommitOut();
             a.queued += 1;
             return true;
         }
@@ -1000,7 +983,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
-                    if (entry.guarded) try a.store.engine.stepGuard();
                     const expected: pass_plan.Expect = switch (S.expect) {
                         .exact => |guard| .{ .exact = guard.rows },
                         .at_most => |rows| .{ .at_most = rows },

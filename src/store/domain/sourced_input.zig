@@ -7,8 +7,8 @@ const rules = @import("../rules/rule.zig");
 const SourceKind = @import("../../source_kind.zig").SourceKind;
 
 pub const Source = union(enum) {
-    person: []const u8,
-    peer: struct { key: []const u8, session: rsql.SessionHead },
+    person: struct { key: []const u8, skills: u32 },
+    peer: struct { key: []const u8, session: rsql.SessionHead, skills: u32 },
     action_final: struct { key: []const u8, action_id: u64 },
     action_value: struct { key: []const u8, action_id: u64, ordinal: u64 },
 
@@ -35,7 +35,7 @@ pub fn message(comptime m: []const u8) rules.Expr {
 }
 
 pub fn actionConsistent(comptime m: []const u8) rules.Expr {
-    return rules.of("({m}.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id={m}.source_action_id AND source.session_ref={m}.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id={m}.content_id)) AND (({m}.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id={m}.admission_id)) OR ({m}.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id={m}.admission_id AND v.content_id={m}.content_id AND source.session_ref={m}.session_ref AND source.background_position IS NOT NULL)))", .{ .m = m });
+    return rules.of("({m}.source_action_id IS NULL OR NOT EXISTS(SELECT 1 FROM action_operation gone WHERE gone.action_id={m}.source_action_id) OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id={m}.source_action_id AND source.session_ref={m}.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id={m}.content_id)) AND (({m}.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id={m}.admission_id)) OR ({m}.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v LEFT JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id={m}.admission_id AND v.content_id={m}.content_id AND (source.action_id IS NULL OR (source.session_ref={m}.session_ref AND source.background_position IS NOT NULL)))))", .{ .m = m });
 }
 
 pub fn consistent(comptime m: []const u8, comptime command: []const u8) rules.Expr {
@@ -47,9 +47,9 @@ test "sourced input rules render the text the source statements were built from"
     try std.testing.expectEqualStrings("admission.source_kind=1", comptime rules.render(person("admission")));
     try std.testing.expectEqualStrings("m.source_kind IN (1,2)", comptime rules.render(message("m")));
     try std.testing.expectEqualStrings("coalesce(m.source_action_id,(SELECT v.action_id FROM action_value v WHERE v.admission_id=m.admission_id))", comptime rules.render(actionId("m")));
-    try std.testing.expectEqualStrings("(m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(actionConsistent("m")));
-    try std.testing.expectEqualStrings("command.kind=2 AND command.accepted=1 AND command.target=m.session_ref AND command.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(consistent("m", "command")));
-    try std.testing.expectEqualStrings("c.kind=2 AND c.accepted=1 AND c.target=m.session_ref AND c.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(consistent("m", "c")));
+    try std.testing.expectEqualStrings("(m.source_action_id IS NULL OR NOT EXISTS(SELECT 1 FROM action_operation gone WHERE gone.action_id=m.source_action_id) OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v LEFT JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND (source.action_id IS NULL OR (source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))))", comptime rules.render(actionConsistent("m")));
+    try std.testing.expectEqualStrings("command.kind=2 AND command.accepted=1 AND command.target=m.session_ref AND command.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR NOT EXISTS(SELECT 1 FROM action_operation gone WHERE gone.action_id=m.source_action_id) OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v LEFT JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND (source.action_id IS NULL OR (source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))))", comptime rules.render(consistent("m", "command")));
+    try std.testing.expectEqualStrings("c.kind=2 AND c.accepted=1 AND c.target=m.session_ref AND c.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR NOT EXISTS(SELECT 1 FROM action_operation gone WHERE gone.action_id=m.source_action_id) OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v LEFT JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND (source.action_id IS NULL OR (source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))))", comptime rules.render(consistent("m", "c")));
 }
 
 pub const admit_retry = rsql.Write(.{
@@ -114,10 +114,10 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .position = position,
             .source_kind = source_kind,
         }),
-        .person => |key| a.write(admit_message, .{
+        .person => |person_source| a.write(admit_message, .{
             .admission_id = admission_id,
             .session = target.*,
-            .key = key,
+            .key = person_source.key,
             .content_id = content_id,
             .position = position,
             .source_kind = source_kind,
@@ -132,7 +132,12 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .sender = peer.session,
         }),
     }
-    positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second() } });
+    const skills: u64 = switch (source) {
+        .person => |person_source| person_source.skills,
+        .peer => |peer| peer.skills,
+        .action_final, .action_value => 0,
+    };
+    positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second(), .skills = skills } });
     switch (source) {
         .person, .peer => positions.messageAdmitted(),
         .action_final, .action_value => {},

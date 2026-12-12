@@ -56,10 +56,11 @@ pub fn uncoveredInputSql(comptime sessions: []const u8) []const u8 {
 
 pub const session_facts = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
-        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last,min(m.admitted_at) AS earliest_at FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last,min(m.admitted_at) AS earliest_at,count(k.admission_id) AS skills FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
         "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN attempt_ordinal=0 THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
-        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last," ++
+        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last,coalesce(queued.skills,0) AS queued_skills," ++
         "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++
         "initial.admitted_at AS turn_admitted_at,(s.parent_ref IS NOT NULL OR EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)) AS tree," ++
         "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce((SELECT continues_state.turn_continues FROM session_state continues_state WHERE continues_state.session_ref=active.session_ref),0)=1 AS continues," ++
@@ -204,6 +205,7 @@ pub const SessionRow = struct {
     importing: bool,
     queued: ?rsql.Positive,
     queued_last: ?rsql.Positive,
+    queued_skills: u64,
     queued_first_at: ?u64,
     queued_earliest_at: ?u64,
     turn_admitted_at: ?u64,
@@ -258,6 +260,7 @@ pub fn headOf(row: *const SessionRow) session_state.State {
         .first = first.get(),
         .last = row.queued_last.?.get(),
         .at = if (row.queued_first_at) |at| .{ .first = at, .earliest = row.queued_earliest_at orelse at } else null,
+        .skills = row.queued_skills,
     } else null;
     const turn = sessionOf(row).turn orelse return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue, .tree = row.tree };
     return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue, .tree = row.tree, .turn = .{
@@ -272,23 +275,31 @@ pub fn headOf(row: *const SessionRow) session_state.State {
 pub fn Derived(comptime capacity: usize) type {
     comptime std.debug.assert(capacity <= batch);
     return struct {
-        ids: []const change_ring.Id,
-        heads: [capacity]?session_state.State = @splat(null),
+        ids: [capacity]change_ring.Id = undefined,
+        count: u8 = 0,
+        seen: std.StaticBitSet(capacity) = .empty,
+        heads: [capacity]session_state.State = undefined,
 
         const Self = @This();
 
         pub fn found(derived: *const Self, heads: []session_state.State) error{CorruptStore}!void {
-            for (heads, derived.heads[0..heads.len]) |*head, read| head.* = read orelse return error.CorruptStore;
+            for (heads, 0..) |*into, at| into.* = derived.head(at) orelse return error.CorruptStore;
+        }
+
+        pub fn head(derived: *const Self, at: usize) ?session_state.State {
+            return if (derived.seen.isSet(at)) derived.heads[at] else null;
         }
 
         pub fn queue(derived: *Self, reader: anytype, sessions: []const change_ring.Id) void {
-            derived.* = .{ .ids = sessions };
-            reader.readEach(session_facts, named(sessions), capacity, derived);
+            derived.* = .{ .count = @intCast(sessions.len) };
+            @memcpy(derived.ids[0..sessions.len], sessions);
+            reader.readEach(session_facts, named(derived.ids[0..derived.count]), capacity, derived);
         }
 
         pub fn visit(derived: *Self, row: *const SessionRow) bool {
-            for (derived.ids, 0..) |*id, at| if (std.mem.eql(u8, id, row.session_ref.slice())) {
+            for (derived.ids[0..derived.count], 0..) |*id, at| if (std.mem.eql(u8, id, row.session_ref.slice())) {
                 derived.heads[at] = headOf(row);
+                derived.seen.set(at);
             };
             return true;
         }
@@ -303,9 +314,9 @@ const oracle_facts = rsql.Read(.{
 });
 
 const stored_heads = rsql.Read(.{
-    .sql = "SELECT touched_oracle.session_ref,touched_oracle.detail,touched_oracle.turn_continues FROM session_state touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.detail,touched_oracle.turn_continues,touched_oracle.queue_first FROM session_state touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
     .Args = Named,
-    .Row = struct { session_ref: Ref, detail: ?Bounded(session_state.detail.max_bytes), turn_continues: bool },
+    .Row = struct { session_ref: Ref, detail: ?Bounded(session_state.detail.max_bytes), turn_continues: bool, queue_first: ?u64 },
     .cardinality = .each,
 });
 
@@ -370,6 +381,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     stored: [batch]?session_state.State = @splat(null),
     encoded: [batch]bool = @splat(false),
     continues: [batch]bool = @splat(false),
+    queue_first: [batch]?u64 = @splat(null),
     broken: ?state_invariants.Row = null,
     effort_broken: ?effort_oracle.Row = null,
     opened_calls: []const u64 = &.{},
@@ -411,6 +423,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
             SessionRow => oracle.derived[at] = headOf(row),
             stored_heads.Row => {
                 oracle.continues[at] = row.turn_continues;
+                oracle.queue_first[at] = row.queue_first;
                 if (row.detail) |*text| {
                     oracle.encoded[at] = true;
                     oracle.stored[at] = session_state.detail.decode(text.slice());
@@ -439,6 +452,10 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
             if (oracle.stored[at]) |stored| if (session_state.openOf(stored).continues != oracle.continues[at]) {
                 std.debug.print("session {x}: stored head {any}, turn_continues {}\n", .{ id, stored, oracle.continues[at] });
                 @panic("a Session's turn_continues differs from its stored head");
+            };
+            if (oracle.stored[at]) |stored| if (session_state.openOf(stored).queue_first != oracle.queue_first[at]) {
+                std.debug.print("session {x}: stored head {any}, queue_first {?d}\n", .{ id, stored, oracle.queue_first[at] });
+                @panic("a Session's queue_first differs from its stored head");
             };
             const derived = oracle.derived[at] orelse continue;
             if (oracle.stored[at]) |stored| if (session_state.agrees(stored, derived)) continue;
@@ -469,21 +486,22 @@ pub const Picked = struct {
             .first_admission = turn.first_admission,
             .input_cutoff = turn.input_cutoff,
             .state = turn.facts,
-        } else null };
+        } else null, .waiting_skills = if (head.queue) |waiting| waiting.skills else 0 };
         return false;
     }
 };
 
 const picked_queue = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH " ++ stoppedSql("=?1") ++ " SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills," ++
+    .sql = "SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry," ++
         "coalesce(max(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) AS message_bytes," ++
         "coalesce(max(CASE WHEN m.source_kind IS NOT NULL AND message.form<>0 THEN 1 END),0) AS message_parts,coalesce(sum(skill.byte_length),0) AS skill_bytes " ++
-        "FROM admission m @index(admission_session_order) LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "FROM session_state waiting JOIN admission m @index(admission_session_order) ON m.session_ref=waiting.session_ref " ++
         content_domain.Field.join("message", "m.content_id") ++
-        "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++ content_domain.Field.join("skill", "k.content_id") ++ "WHERE " ++ uncoveredInputSql("=?1") ++ " GROUP BY m.admission_id,m.retry_turn_id",
+        "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++ content_domain.Field.join("skill", "k.content_id") ++
+        "WHERE waiting.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>=waiting.queue_first GROUP BY m.admission_id,m.retry_turn_id",
     .Args = struct { session: []const u8 },
-    .Row = struct { admission_id: rsql.Positive, retry: bool, skills: u64, message_bytes: u64, message_parts: u64, skill_bytes: u64 },
+    .Row = struct { admission_id: rsql.Positive, retry: bool, message_bytes: u64, message_parts: u64, skill_bytes: u64 },
     .cardinality = .each,
 });
 
@@ -498,7 +516,7 @@ pub const PickedReads = struct {
     }
 
     pub fn visit(reads: *PickedReads, row: *const picked_queue.Row) bool {
-        reads.queue.add(.{ .admission = row.admission_id.get(), .retry = row.retry, .skills = row.skills, .weight = .{ .bytes = row.message_bytes, .parts = row.message_parts, .skill_bytes = row.skill_bytes } });
+        reads.queue.add(.{ .admission = row.admission_id.get(), .retry = row.retry, .weight = .{ .bytes = row.message_bytes, .parts = row.message_parts, .skill_bytes = row.skill_bytes } });
         return true;
     }
 

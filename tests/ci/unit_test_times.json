@@ -3627,7 +3627,6 @@
   "widgets.Stack.test.Stack keeps every composed cell in cell_arena and metadata in arena": 7.8457999990178e-05,
   "widgets.Stack.test.Stack preserves the requested edge when natural rows compete": 9.307000001967936e-05,
   "widgets.Stack.test.Stack reserves natural rows before giving the remainder to one child": 6.255400001009548e-05,
-  "widgets.cell_line.test.a cell line stops at a line end and before the first grapheme that does not fit": 2.5026999992405763e-05,
   "wire_field.test.a JSON enum field names a tag, up to the longest tag's length": 6.389000020590174e-06,
   "wire_field.test.a JSON string field holds at most its limit, decoded, and only from a string": 4.104200002075231e-05,
   "wire_field.test.a decimal ID is canonical digits within u64, and zero only where allowed": 1.8036999961168476e-05,

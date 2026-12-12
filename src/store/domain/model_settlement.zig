@@ -1,3 +1,4 @@
+const session_id = @import("../../session_id.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
 const history_totals = @import("../../history_totals.zig");
@@ -168,8 +169,37 @@ fn checkAttemptHeld(self: *Store, binding: AttemptBinding) !ModelOperationKind {
 pub noinline fn readAttemptKind(entry: *const store_core.Entry, binding: AttemptBinding) !ModelOperationKind {
     var a: store_access.Access(.read, error{}) = .open(entry);
     defer a.deinit();
-    return attemptKind(&a, binding);
+    var found: attempt_standing.Result = undefined;
+    queueAttemptKind(&a, binding, &found);
+    const links = entry.store.links();
+    if (links.stopsQuiet()) {
+        try runOperationRead(&a);
+        return attemptKindOf(found, binding);
+    }
+    const seen = links.writes;
+    var session: call_session.Result = undefined;
+    var first: action_domain.FirstOwedStop = null;
+    a.read(call_session, .{ .operation_id = binding.operation_id }, &session);
+    action_domain.queueFirstOwedStop(&a, &first);
+    try runOperationRead(&a);
+    links.foundStops(seen, first != null);
+    const kind = try attemptKindOf(found, binding);
+    const target = first orelse return kind;
+    const call = session orelse return error.StaleAttemptBinding;
+    if (std.mem.eql(u8, target.target_ref.slice(), call.session_ref.slice())) return error.SupersededByControl;
+    var owed: action_domain.OwedStopOn = null;
+    action_domain.queueOwedStopOn(&a, links, call.session_ref.slice(), &owed);
+    try runOperationRead(&a);
+    if (owed != null) return error.SupersededByControl;
+    return kind;
 }
+
+const call_session = rsql.Read(.{
+    .sql = "SELECT session_ref FROM model_call WHERE operation_id=?1",
+    .Args = struct { operation_id: u64 },
+    .Row = struct { session_ref: Bounded(session_id.bytes) },
+    .cardinality = .optional,
+});
 
 const standing_columns = "o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved,o.interrupted_by_command_key IS NOT NULL AS interrupted";
 

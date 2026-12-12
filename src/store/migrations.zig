@@ -2531,6 +2531,16 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN queue_first INTEGER CHECK(queue_first IS NULL OR queue_first>0)",
+            "UPDATE session_state SET queue_first=(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=session_state.session_ref AND m.turn_id IS NULL AND m.admission_id>coalesce((SELECT max(c.admission_cutoff) FROM command c WHERE c.session_ref=session_state.session_ref),0))",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN queue_first BIGINT AFTER history_result_parts",
+            "UPDATE session_state SET queue_first=(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=session_state.session_ref AND m.turn_id IS NULL AND m.admission_id>coalesce((SELECT max(c.admission_cutoff) FROM command c WHERE c.session_ref=session_state.session_ref),0))",
+        },
+    },
+    .{
+        .sqlite = &.{
             "ALTER TABLE model_fact RENAME TO model_fact_before_persistent",
             "CREATE TABLE model_fact(\n model_id TEXT PRIMARY KEY NOT NULL CHECK(length(CAST(model_id AS BLOB)) BETWEEN 1 AND 256),\n context_window INTEGER,\n efforts INTEGER NOT NULL CHECK(efforts BETWEEN 0 AND 127),\n openai_listed INTEGER NOT NULL CHECK(openai_listed IN (0,1)),\n generation INTEGER NOT NULL,\n output_limit INTEGER CHECK(output_limit IS NULL OR output_limit BETWEEN 0 AND 4294967295)\n) STRICT",
             "ALTER TABLE model_fact ADD COLUMN created_at INTEGER",
@@ -2569,7 +2579,8 @@ pub const steps = [_]Step{
             "ALTER TABLE session_state ADD COLUMN history_item_bytes INTEGER NOT NULL DEFAULT 0 CHECK(history_item_bytes>=0)",
             "ALTER TABLE session_state ADD COLUMN history_result_bytes INTEGER NOT NULL DEFAULT 0 CHECK(history_result_bytes>=0)",
             "ALTER TABLE session_state ADD COLUMN history_result_parts INTEGER NOT NULL DEFAULT 0 CHECK(history_result_parts>=0)",
-            "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,created_at,updated_at,detail,turn_continues,effort_binding,effort_revision,effort_first,effort_last,effort_override,context,context_base_position,prefix_seal,history_entry_bytes,history_entry_parts,history_item_bytes,history_result_bytes,history_result_parts) SELECT session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,created_at,updated_at,detail,turn_continues,effort_binding,effort_revision,effort_first,effort_last,effort_override,context,context_base_position,prefix_seal,history_entry_bytes,history_entry_parts,history_item_bytes,history_result_bytes,history_result_parts FROM session_state_before_persistent",
+            "ALTER TABLE session_state ADD COLUMN queue_first INTEGER CHECK(queue_first IS NULL OR queue_first>0)",
+            "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,created_at,updated_at,detail,turn_continues,effort_binding,effort_revision,effort_first,effort_last,effort_override,context,context_base_position,prefix_seal,history_entry_bytes,history_entry_parts,history_item_bytes,history_result_bytes,history_result_parts,queue_first) SELECT session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,created_at,updated_at,detail,turn_continues,effort_binding,effort_revision,effort_first,effort_last,effort_override,context,context_base_position,prefix_seal,history_entry_bytes,history_entry_parts,history_item_bytes,history_result_bytes,history_result_parts,queue_first FROM session_state_before_persistent",
             "DROP TABLE session_state_before_persistent",
             "CREATE INDEX session_state_created_at ON session_state(created_at)",
             "CREATE INDEX session_state_updated_at ON session_state(updated_at)",

@@ -71,7 +71,7 @@ pub const Attention = struct {
     }
 
     pub fn queryGround(self: *Attention, reset: bool) !void {
-        if (reset) try self.out.writeAll(vaxis.ctlseqs.osc11_reset);
+        if (reset) try self.vx.resetTerminalBackgroundColor(self.out);
         try self.vx.queryColor(self.out, .bg);
     }
 

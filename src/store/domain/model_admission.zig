@@ -1642,7 +1642,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     }
     if (opening.bound != 0) {
         r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = session, .cutoff = opening.cutoff }, opening.bound);
-        positions.event(.{ .inputs_taken = .{ .through = opening.cutoff, .next = opening.next } });
+        positions.event(.{ .inputs_taken = .{ .through = opening.cutoff, .next = opening.next, .skills = opening.skills } });
     }
     if (opening.bound != 0 and opening.project) {
         r.writeCount(project_messages, .{

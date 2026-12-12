@@ -14,7 +14,7 @@ import time
 import model_fixture as fixture
 from session_list_fixture import session_values
 import host_process
-from product_defaults import DEFAULTS, compaction_trigger, start_effort
+from product_defaults import DEFAULTS, chat_model, compaction_trigger, start_effort
 from host_process import TestHTTPServer, assert_caller_error, canonical_fixture_root, dispose_all, retain_failure_state, start_ready_process, stop_process, wait_for
 import os_semantics
 
@@ -552,14 +552,15 @@ def stdin_start_contract():
         second = destinations.pop()
         assert [row["reference"] for row in fixture.command("session", "list", "--store", store, "--all")["sessions"]] == [session, second]
         assert fixture.command("session", "inspect", "--store", store, "--session", second)["pending_messages"] == "1"
-        defaults_reply = invoke("defaults", "configure", "--connection", "codex", "--model", "gpt-6.1-sol",
+        reasoning = chat_model(listed=("high", "xhigh"))
+        defaults_reply = invoke("defaults", "configure", "--connection", "codex", "--model", reasoning,
             "--reasoning-effort", "high")
         assert defaults_reply.returncode == 0, defaults_reply
         for arguments, model, effort, source in (
-            (("--connection", "codex", "--model", "gpt-6.1-sol"), "gpt-6.1-sol", "high", "saved"),
-            (("--model", "gpt-6.1-sol"), "gpt-6.1-sol", "high", "saved"),
-            (("--model", "gpt-6.1-sol", "--reasoning-effort", "xhigh"), "gpt-6.1-sol", "xhigh", "flag"),
-            (("--model", "gpt-6.1-sol", "--reasoning-effort", "default"), "gpt-6.1-sol", start_effort("gpt-6.1-sol"), "flag"),
+            (("--connection", "codex", "--model", reasoning), reasoning, "high", "saved"),
+            (("--model", reasoning), reasoning, "high", "saved"),
+            (("--model", reasoning, "--reasoning-effort", "xhigh"), reasoning, "xhigh", "flag"),
+            (("--model", reasoning, "--reasoning-effort", "default"), reasoning, start_effort(reasoning), "flag"),
             (("--model", "unlisted-model"), "unlisted-model", "high", "saved"),
         ):
             started = invoke("session", "start", "--store", store, "--workspace", state, *arguments,

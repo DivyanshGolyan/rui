@@ -1,7 +1,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
-const cell_line = @import("cell_line.zig");
+const cell_line = vxfw.cell_line;
 const Self = @This();
 
 left: []const u8,

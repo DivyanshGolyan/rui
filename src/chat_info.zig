@@ -7,7 +7,7 @@ const connection_names = @import("connection_names.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Panel = @import("widgets/Panel.zig");
-const cell_line = @import("widgets/cell_line.zig");
+const cell_line = vxfw.cell_line;
 const provider_route = @import("provider_route.zig");
 const Footer = @import("widgets/Footer.zig");
 const status = @import("status_page.zig");
@@ -836,7 +836,7 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
         for (page.panel.cursor.choice.?.list.labels) |label| if (std.mem.eql(u8, label, @tagName(effort))) {
             offered = true;
         };
-        try std.testing.expectEqual(capability.supportsReasoningEffort(catalog.shipped, page.read.session.model.slice(), effort), offered);
+        try std.testing.expectEqual(capability.admitsReasoningEffort(catalog.shipped, null, page.read.session.model.slice(), effort), offered);
     }
     page.panel.cursor.point(0);
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1666,8 +1666,7 @@ test "Chat info Rename recovers refused input without reopening its field" {
         try std.testing.expectEqualStrings(retained, page.rename_editor.text());
         try std.testing.expectEqual(caret, page.rename_editor.cursor());
         try std.testing.expect(page.rename_editor.rejected == null);
-        try std.testing.expectEqual(@as(u3, 0), page.rename_editor.area.partial_length);
-        try std.testing.expect(!page.rename_editor.pasting());
+        try std.testing.expect(page.rename_editor.takesInsertion());
         for ([_]u16{ 99, 46 }) |width| {
             try std.testing.expectEqual(fault != .unbound, std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 12), "couldn't be entered") != null);
         }
