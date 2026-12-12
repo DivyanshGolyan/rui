@@ -436,6 +436,7 @@ const written_tables = blk: {
                 .{ .name = "context", .type = .{ .text = .{ .min = 2, .max = session_context_max_bytes } }, .nullable = true, .after_stamps = true },
                 .{ .name = "context_base_position", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
                 .{ .name = "prefix_seal", .type = .{ .bytes = .{ .min = prefix_seal.encoded_bytes, .max = prefix_seal.encoded_bytes } }, .nullable = true, .after_stamps = true },
+                .{ .name = "queue_first", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
         },

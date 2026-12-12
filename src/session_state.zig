@@ -285,6 +285,7 @@ pub const Open = struct {
     call_id: u64,
     action_count: u64,
     continues: bool = false,
+    queue_first: ?u64 = null,
 
     pub const none: Open = .{ .turn_id = 0, .call_id = 0, .action_count = 0 };
 };
@@ -421,9 +422,10 @@ pub const detail = struct {
 };
 
 pub fn openOf(state: State) Open {
-    const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = state.open_actions };
+    const queue_first = if (state.queue) |queue| queue.first else null;
+    const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = state.open_actions, .queue_first = queue_first };
     const calling = if (turn.facts.current) |current| current.resolution == .unresolved else false;
-    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = state.open_actions, .continues = turn.facts.continues };
+    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = state.open_actions, .continues = turn.facts.continues, .queue_first = queue_first };
 }
 
 fn openState() State {

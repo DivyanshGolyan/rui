@@ -91,6 +91,7 @@ pub const Positions = struct {
             .writes_context = self.context != null,
             .context = if (self.context) |context| context.text else "",
             .context_base_position = if (self.context) |context| context.base_position else 0,
+            .queue_first = open.queue_first,
         };
     }
 
@@ -120,7 +121,7 @@ const record_state = rsql.Write(.{
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
         "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,turn_continues=CASE WHEN ?6 THEN ?9 ELSE turn_continues END,effort_binding=CASE WHEN ?10 THEN ?11 ELSE effort_binding END,effort_revision=CASE WHEN ?10 THEN ?12 ELSE effort_revision END," ++
         "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END," ++
-        "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END " ++
+        "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END,queue_first=CASE WHEN ?6 THEN ?19 ELSE queue_first END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -141,6 +142,7 @@ const record_state = rsql.Write(.{
         writes_context: bool,
         context: []const u8,
         context_base_position: u64,
+        queue_first: ?u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

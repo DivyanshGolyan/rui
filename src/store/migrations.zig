@@ -2484,4 +2484,14 @@ pub const steps = [_]Step{
             "UPDATE session_state SET detail='{\"v\":3}' WHERE detail='{\"v\":2}'",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN queue_first INTEGER CHECK(queue_first IS NULL OR queue_first>=1)",
+            "UPDATE session_state SET queue_first=(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=session_state.session_ref AND m.turn_id IS NULL AND m.admission_id>coalesce((SELECT max(c.admission_cutoff) FROM command c WHERE c.session_ref=session_state.session_ref),0))",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN queue_first BIGINT AFTER prefix_seal",
+            "UPDATE session_state SET queue_first=(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=session_state.session_ref AND m.turn_id IS NULL AND m.admission_id>coalesce((SELECT max(c.admission_cutoff) FROM command c WHERE c.session_ref=session_state.session_ref),0))",
+        },
+    },
 };

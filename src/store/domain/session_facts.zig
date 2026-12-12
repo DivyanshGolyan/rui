@@ -302,9 +302,9 @@ const oracle_facts = rsql.Read(.{
 });
 
 const stored_heads = rsql.Read(.{
-    .sql = "SELECT touched_oracle.session_ref,touched_oracle.detail,touched_oracle.turn_continues FROM session_state touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
+    .sql = "SELECT touched_oracle.session_ref,touched_oracle.detail,touched_oracle.turn_continues,touched_oracle.queue_first FROM session_state touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
     .Args = Named,
-    .Row = struct { session_ref: Ref, detail: ?Bounded(session_state.detail.max_bytes), turn_continues: bool },
+    .Row = struct { session_ref: Ref, detail: ?Bounded(session_state.detail.max_bytes), turn_continues: bool, queue_first: ?u64 },
     .cardinality = .each,
 });
 
@@ -369,6 +369,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     stored: [batch]?session_state.State = @splat(null),
     encoded: [batch]bool = @splat(false),
     continues: [batch]bool = @splat(false),
+    queue_first: [batch]?u64 = @splat(null),
     broken: ?state_invariants.Row = null,
     effort_broken: ?effort_oracle.Row = null,
     opened_calls: []const u64 = &.{},
@@ -410,6 +411,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
             SessionRow => oracle.derived[at] = headOf(row),
             stored_heads.Row => {
                 oracle.continues[at] = row.turn_continues;
+                oracle.queue_first[at] = row.queue_first;
                 if (row.detail) |*text| {
                     oracle.encoded[at] = true;
                     oracle.stored[at] = session_state.detail.decode(text.slice());
@@ -438,6 +440,10 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
             if (oracle.stored[at]) |stored| if (session_state.openOf(stored).continues != oracle.continues[at]) {
                 std.debug.print("session {x}: stored head {any}, turn_continues {}\n", .{ id, stored, oracle.continues[at] });
                 @panic("a Session's turn_continues differs from its stored head");
+            };
+            if (oracle.stored[at]) |stored| if (session_state.openOf(stored).queue_first != oracle.queue_first[at]) {
+                std.debug.print("session {x}: stored head {any}, queue_first {?d}\n", .{ id, stored, oracle.queue_first[at] });
+                @panic("a Session's queue_first differs from its stored head");
             };
             const derived = oracle.derived[at] orelse continue;
             if (oracle.stored[at]) |stored| if (session_state.agrees(stored, derived)) continue;
@@ -475,9 +481,10 @@ pub const Picked = struct {
 
 const picked_queue = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH " ++ stoppedSql("=?1") ++ " SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills " ++
-        "FROM admission m @index(admission_session_order) LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
-        "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE " ++ uncoveredInputSql("=?1") ++ " GROUP BY m.admission_id,m.retry_turn_id",
+    .sql = "SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills " ++
+        "FROM session_state waiting JOIN admission m @index(admission_session_order) ON m.session_ref=waiting.session_ref " ++
+        "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
+        "WHERE waiting.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>=waiting.queue_first GROUP BY m.admission_id,m.retry_turn_id",
     .Args = struct { session: []const u8 },
     .Row = struct { admission_id: rsql.Positive, retry: bool, skills: u64 },
     .cardinality = .each,
