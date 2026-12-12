@@ -2,31 +2,19 @@ const std = @import("std");
 const Tokenizer = std.zig.Tokenizer;
 const Token = std.zig.Token;
 
-pub fn hashCode(hash: anytype, source: [:0]const u8, skipped: []const []const u8) void {
-    var tokens: Code = .{ .tokenizer = .init(source) };
-    var depth: usize = 0;
-    var after_const = false;
-    while (tokens.next()) |token| {
-        const text = source[token.loc.start..token.loc.end];
-        hash.update(text);
-        hash.update(&.{0});
-        if (depth == 0 and after_const and token.tag == .identifier and isSkipped(text, skipped)) {
-            tokens.skipValue();
-            hash.update(";");
-            hash.update(&.{0});
-        }
-        after_const = depth == 0 and token.tag == .keyword_const;
-        switch (token.tag) {
-            .l_brace, .l_paren, .l_bracket => depth += 1,
-            .r_brace, .r_paren, .r_bracket => depth -|= 1,
-            else => {},
-        }
-    }
+pub fn hashFile(hash: *Sha, path: []const u8, source: [:0]const u8, code: bool) void {
+    hash.update(path);
+    hash.update(&.{0});
+    if (code) hashCode(hash, source) else hash.update(source);
+    hash.update(&.{0});
 }
 
-fn isSkipped(name: []const u8, skipped: []const []const u8) bool {
-    for (skipped) |each| if (std.mem.eql(u8, each, name)) return true;
-    return false;
+fn hashCode(hash: anytype, source: [:0]const u8) void {
+    var tokens: Code = .{ .tokenizer = .init(source) };
+    while (tokens.next()) |token| {
+        hash.update(source[token.loc.start..token.loc.end]);
+        hash.update(&.{0});
+    }
 }
 
 pub const Input = union(enum) { file: []const u8, module: []const u8, embed: []const u8 };
@@ -62,20 +50,6 @@ const Code = struct {
         }
     }
 
-    fn skipValue(code: *Code) void {
-        var depth: usize = 0;
-        while (true) {
-            const token = code.tokenizer.next();
-            switch (token.tag) {
-                .eof => return,
-                .l_brace, .l_paren, .l_bracket => depth += 1,
-                .r_brace, .r_paren, .r_bracket => depth -|= 1,
-                .semicolon => if (depth == 0) return,
-                else => {},
-            }
-        }
-    }
-
     fn skipBody(code: *Code) void {
         var depth: usize = 0;
         while (true) {
@@ -97,7 +71,7 @@ const Sha = std.crypto.hash.sha2.Sha256;
 
 fn digestOf(source: [:0]const u8) [Sha.digest_length]u8 {
     var hash = Sha.init(.{});
-    hashCode(&hash, source, &.{"data"});
+    hashCode(&hash, source);
     return hash.finalResult();
 }
 
@@ -114,18 +88,6 @@ test "code digest ignores comments, doc comments, formatting and tests, and move
         "const a = 1;\npub fn f() u32 { return a + 0; }\n",
         "const a = 1;\npub fn f() u32 { return a; }\nconst b = \"test { }\";\n",
         "const a = 1;\npub fn ff() u32 { return a; }\n",
-    };
-    for (moved) |source| try std.testing.expect(!std.mem.eql(u8, &base, &digestOf(source)));
-}
-
-test "code digest leaves out the values of the named top-level constants, and nothing else" {
-    const base = digestOf("pub const data = [_]u8{ 1, 2 };\nconst b = 1;\nfn f() u32 { const data = 3; return data; }\n");
-    try std.testing.expectEqual(base, digestOf("pub const data = [_]u8{ 1, 2, 3 };\nconst b = 1;\nfn f() u32 { const data = 3; return data; }\n"));
-    try std.testing.expectEqual(base, digestOf("pub const data: [2]u8 = .{ 4, 5 };\nconst b = 1;\nfn f() u32 { const data = 3; return data; }\n"));
-    const moved = [_][:0]const u8{
-        "pub const data = [_]u8{ 1, 2 };\nconst b = 2;\nfn f() u32 { const data = 3; return data; }\n",
-        "pub const data = [_]u8{ 1, 2 };\nconst b = 1;\nfn f() u32 { const data = 4; return data; }\n",
-        "pub const datum = [_]u8{ 1, 2 };\nconst b = 1;\nfn f() u32 { const data = 3; return data; }\n",
     };
     for (moved) |source| try std.testing.expect(!std.mem.eql(u8, &base, &digestOf(source)));
 }
@@ -158,4 +120,14 @@ test "imports outside tests are the files, modules and embedded files the code n
             inline else => |path| path,
         });
     }
+}
+
+test "the statement checker key covers only the checker, its input boundary and schema lookups" {
+    var hash = Sha.init(.{});
+    inline for (.{ "store/rsql.zig", "store/rsql_inputs.zig" }) |path| {
+        hashFile(&hash, "src/" ++ path, @embedFile(path), true);
+    }
+    const digest = hash.finalResult();
+    const expected = std.fmt.bytesToHex(digest[0..16], .lower);
+    try std.testing.expectEqualStrings(&expected, @import("build_options").rsql_checker);
 }

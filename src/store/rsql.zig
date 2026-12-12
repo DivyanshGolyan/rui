@@ -1,15 +1,10 @@
-const connection = @import("../connection.zig");
 const std = @import("std");
-const change_ring = @import("../change_ring.zig");
-const row_value = @import("row_value.zig");
-const session_state = @import("../session_state.zig");
-const readiness_rule = @import("../readiness_rule.zig");
-const schema = @import("schema.zig");
-const provider_name = @import("../provider_name.zig");
-const provider_route = @import("../provider_route.zig");
-
-const catalog = @import("catalog.zig");
-pub const Dialect = catalog.Dialect;
+const statement_inputs = @import("rsql_inputs.zig");
+const connection = statement_inputs.connection;
+const change_ring = statement_inputs.change_ring;
+const session_state = statement_inputs.session_state;
+const readiness_rule = statement_inputs.readiness_rule;
+pub const Dialect = statement_inputs.Dialect;
 
 pub const reserved_names_checked = true;
 
@@ -236,9 +231,9 @@ pub fn render(comptime dialect: Dialect, comptime text: []const u8) []const u8 {
 
 pub const Bytes = struct { bytes: []const u8 };
 
-pub const Blob = row_value.Blob;
-pub const isBlob = row_value.isBlob;
-pub const Positive = row_value.Positive;
+pub const Blob = statement_inputs.Blob;
+pub const isBlob = statement_inputs.isBlob;
+pub const Positive = statement_inputs.Positive;
 
 pub fn sessionHeadColumnsOf(comptime session: []const u8) []const u8 {
     return session ++ ".session_ref," ++ session ++ ".workspace_key," ++ session ++ "_state.next_position," ++ session ++ "_state.detail," ++
@@ -249,7 +244,7 @@ pub const session_head_columns = sessionHeadColumnsOf("s");
 
 pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "next_position", "detail", "provider", "importing" };
 
-pub const SessionHead = row_value.SessionHead;
+pub const SessionHead = statement_inputs.SessionHead;
 
 pub const HeadsRead = struct {
     pub const capacity = 16;
@@ -354,7 +349,7 @@ pub const PlanDebt = enum {
     sqlite,
     both,
 
-    pub fn owes(debt: PlanDebt, engine: @import("../store_target.zig").Kind) bool {
+    pub fn owes(debt: PlanDebt, engine: statement_inputs.Engine) bool {
         return debt == .both or switch (engine) {
             .sqlite => debt == .sqlite,
             .mysql => debt == .mysql,
@@ -558,7 +553,7 @@ test "a write names the columns it writes" {
 
 fn stampError(comptime sql: []const u8) ?[]const u8 {
     comptime {
-        for (writtenColumns(sql)) |token| for (catalog.stamp_columns) |name| {
+        for (writtenColumns(sql)) |token| for (statement_inputs.stamp_columns) |name| {
             if (token.is(name)) return "rsql: rsql writes " ++ name ++ " itself; drop it from the statement";
         };
         return null;
@@ -631,13 +626,175 @@ pub const TableEntry = struct {
 
 pub const FixtureEntry = struct { template: Template, key: Key };
 
+pub const schema = struct {
+    const Table = statement_inputs.Table;
+    pub const Column = statement_inputs.Column;
+    pub const Index = statement_inputs.Index;
+    pub const tables = statement_inputs.tables;
+    pub const indexes = statement_inputs.indexes;
+    pub const mysqlCanForceIndex = statement_inputs.mysqlCanForceIndex;
+
+    pub fn carriesSessions(comptime table: []const u8) bool {
+        return comptime session_ownership.get(table) orelse @compileError("schema: no table named " ++ table);
+    }
+
+    const session_ownership = blk: {
+        @setEvalBranchQuota(20_000);
+        var entries: [tables.len]struct { []const u8, bool } = undefined;
+        for (tables, &entries) |table, *entry| entry.* = .{ table.name, tableCarriesSessions(table) };
+        break :blk std.StaticStringMap(bool).initComptime(entries);
+    };
+
+    pub const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref" };
+
+    pub fn tableCarriesSessions(comptime table: Table) bool {
+        for (table.columns) |column| if (contains(&session_column_names, column.name)) return true;
+        return false;
+    }
+
+    pub fn lacks(comptime dialect: Dialect, comptime table: []const u8, comptime column: []const u8) bool {
+        comptime {
+            @setEvalBranchQuota(10_000);
+            for (tables) |candidate| if (std.mem.eql(u8, candidate.name, table)) {
+                for (candidate.columns) |each| if (std.mem.eql(u8, each.name, column)) return !each.engines.on(dialect);
+            };
+            return false;
+        }
+    }
+
+    pub fn hasColumn(comptime table: []const u8, comptime column: []const u8) bool {
+        comptime {
+            @setEvalBranchQuota(10_000);
+            for (tables) |candidate| {
+                if (!std.mem.eql(u8, candidate.name, table)) continue;
+                for (candidate.columns) |each| if (std.mem.eql(u8, each.name, column)) return true;
+                return false;
+            }
+            @compileError("schema: no table named " ++ table);
+        }
+    }
+
+    pub fn sessionColumns(comptime table: []const u8) []const []const u8 {
+        comptime {
+            var columns: []const []const u8 = &.{};
+            for (session_column_names) |column| {
+                if (hasColumn(table, column)) columns = columns ++ .{column};
+            }
+            return columns;
+        }
+    }
+
+    pub fn readByBoth(comptime table: []const u8) []const []const u8 {
+        comptime {
+            for (tables) |candidate| {
+                if (!std.mem.eql(u8, candidate.name, table)) continue;
+                var columns: []const []const u8 = &.{};
+                for (candidate.columns) |column| if (column.read_by == .both) {
+                    columns = columns ++ .{column.name};
+                };
+                if (columns.len != 0 and sessionColumns(table).len != 2) @compileError("schema: only a table that names two Sessions reads a column by both: " ++ table);
+                return columns;
+            }
+            @compileError("schema: no table named " ++ table);
+        }
+    }
+
+    pub fn isNullable(comptime table: []const u8, comptime column: []const u8) bool {
+        comptime {
+            for (tables) |candidate| {
+                if (!std.mem.eql(u8, candidate.name, table)) continue;
+                for (candidate.columns) |each| if (std.mem.eql(u8, each.name, column)) return each.nullable;
+                @compileError("schema: no column " ++ column ++ " in " ++ table);
+            }
+            @compileError("schema: no table named " ++ table);
+        }
+    }
+
+    pub fn keys(comptime table: []const u8) []const []const []const u8 {
+        comptime {
+            for (tables) |candidate| {
+                if (!std.mem.eql(u8, candidate.name, table)) continue;
+                var found: []const []const []const u8 = &.{candidate.primary_key};
+                found = found ++ candidate.uniques;
+                for (indexes) |index| {
+                    if (index.unique and index.where == null and std.mem.eql(u8, index.table, table)) found = found ++ .{index.columns};
+                }
+                return found;
+            }
+            @compileError("schema: no table named " ++ table);
+        }
+    }
+
+    pub const objects_quota = 120_000 * (tables.len + indexes.len);
+
+    pub fn hasIndex(comptime name: []const u8) bool {
+        comptime {
+            for (indexes) |index| if (std.mem.eql(u8, index.name, name)) return true;
+            return false;
+        }
+    }
+
+    pub fn partialIndex(comptime name: []const u8) ?Index {
+        comptime {
+            for (indexes) |index| if (std.mem.eql(u8, index.name, name)) return if (index.where == null) null else index;
+            return null;
+        }
+    }
+
+    pub fn columnNullable(comptime table: []const u8, comptime column: []const u8) bool {
+        comptime {
+            for (tables) |candidate| {
+                if (!std.mem.eql(u8, candidate.name, table)) continue;
+                for (candidate.columns) |found| if (std.mem.eql(u8, found.name, column)) return found.nullable;
+            }
+            @compileError("schema: no column " ++ table ++ "." ++ column);
+        }
+    }
+
+    pub fn leadingColumnName(comptime index: Index) []const u8 {
+        return leadingColumn(index);
+    }
+
+    pub const MysqlIndexForm = enum {
+        leading,
+        plain_unique,
+    };
+
+    pub fn mysqlIndexForm(comptime index: Index) ?MysqlIndexForm {
+        const where = index.where orelse return null;
+        if (!index.unique) return .leading;
+        for (index.columns) |column| if (std.mem.eql(u8, where, column ++ " IS NOT NULL")) return .plain_unique;
+        @compileError("schema: MySQL keeps no partial unique index, so " ++ index.name ++ " may only skip rows whose key column IS NULL; state any other rule as a relation check");
+    }
+
+    pub fn leadingColumn(comptime index: Index) []const u8 {
+        const name = index.name ++ "_lead";
+        checkIdentifier(name);
+        if (name.len > 64) @compileError("schema: MySQL names are at most 64 characters: " ++ name);
+        return name;
+    }
+
+    pub fn contains(comptime choices: []const []const u8, comptime name: []const u8) bool {
+        for (choices) |each| if (std.mem.eql(u8, each, name)) return true;
+        return false;
+    }
+
+    pub fn checkIdentifier(comptime name: []const u8) void {
+        if (identifierError(name, reserved_names_checked)) |message| @compileError(message);
+    }
+};
+
 pub const Key = struct { checker: []const u8, tables: []const TableKey };
 pub const TableKey = struct { name: []const u8, digest: u64 };
 
 const Hit = struct { sqlite: [:0]const u8, mysql: Template, facts: Facts };
 
 fn checkerKey() []const u8 {
-    return @import("build_options").rsql_checker;
+    return comptime checkerKeyFor(statement_inputs.max_served, &statement_inputs.stamp_columns);
+}
+
+fn checkerKeyFor(comptime slots: usize, comptime stamps: []const []const u8) []const u8 {
+    return @import("build_options").rsql_checker ++ std.fmt.comptimePrint("{x}", .{valueDigest(.{ .slots = slots, .stamps = stamps })});
 }
 
 fn keyHolds(comptime key: Key) bool {
@@ -652,13 +809,31 @@ fn keyOf(comptime texts: []const []const u8, comptime rendered: []const []const 
     comptime {
         @setEvalBranchQuota(10_000_000);
         var tables: []const TableKey = &.{};
-        for (schema.tables) |table| {
+        const tokens = tokenize(texts[0]);
+        var with = false;
+        var index_owners: []const []const u8 = &.{};
+        for (tokens, 0..) |token, at| {
+            if (token.is("WITH")) with = true;
+            if (token.kind != .marker) continue;
+            const hint = std.mem.eql(u8, token.text, "@index");
+            if (!hint and !std.mem.eql(u8, token.text, "@in_index") and !std.mem.eql(u8, token.text, "@seek")) continue;
+            const end = closingToken(tokens, at + 1, tokens.len).?;
+            const arguments = argumentRanges(tokens, at + 1, end);
+            const name = tokens[arguments[if (hint) 0 else 1][0]].text;
+            if (hint) tables = tables ++ .{TableKey{ .name = index_key_prefix ++ name, .digest = @intFromBool(schema.mysqlCanForceIndex(name)) }};
+            for (schema.indexes) |index| if (std.mem.eql(u8, index.name, name)) {
+                index_owners = index_owners ++ .{index.table};
+                break;
+            };
+        }
+        if (with) tables = tables ++ .{TableKey{ .name = table_names_key, .digest = table_names_digest }};
+        for (schema.tables, table_digests) |table, digest| {
             const named = for (texts) |text| {
                 if (namesWord(text, table.name)) break true;
             } else for (rendered) |text| {
                 if (namesWord(text, table.name)) break true;
-            } else false;
-            if (named) tables = tables ++ .{TableKey{ .name = table.name, .digest = tableDigest(table.name).? }};
+            } else schema.contains(index_owners, table.name);
+            if (named) tables = tables ++ .{TableKey{ .name = table.name, .digest = digest }};
         }
         return .{ .checker = checkerKey(), .tables = tables };
     }
@@ -668,7 +843,7 @@ fn namesWord(comptime text: []const u8, comptime word: []const u8) bool {
     comptime {
         var at: usize = 0;
         while (std.mem.indexOfPos(u8, text, at, word)) |found| : (at = found + 1) {
-            const before = found == 0 or !isWordByte(text[found - 1]);
+            const before = found == 0 or (text[found - 1] != '@' and !isWordByte(text[found - 1]));
             const after = found + word.len == text.len or !isWordByte(text[found + word.len]);
             if (before and after) return true;
         }
@@ -680,9 +855,20 @@ fn isWordByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
+const index_key_prefix = "@index/";
+const table_names_key = "@tables";
+const table_names_digest = blk: {
+    @setEvalBranchQuota(100_000);
+    var hash = std.hash.Wyhash.init(0);
+    for (schema.tables) |table| digestValue(&hash, table.name);
+    break :blk hash.final();
+};
+
 pub fn tableDigest(comptime name: []const u8) ?u64 {
     comptime {
         @setEvalBranchQuota(100_000);
+        if (std.mem.startsWith(u8, name, index_key_prefix)) return @intFromBool(schema.mysqlCanForceIndex(name[index_key_prefix.len..]));
+        if (std.mem.eql(u8, name, table_names_key)) return table_names_digest;
         for (schema.tables, table_digests) |table, digest| if (std.mem.eql(u8, table.name, name)) return digest;
         return null;
     }
@@ -692,13 +878,26 @@ const table_digests = blk: {
     @setEvalBranchQuota(20_000_000);
     var digests: [schema.tables.len]u64 = undefined;
     for (schema.tables, &digests) |table, *digest| {
-        var hash = std.hash.Wyhash.init(0);
-        digestValue(&hash, table);
-        for (schema.indexes) |index| if (std.mem.eql(u8, index.table, table.name)) digestValue(&hash, index);
-        digest.* = hash.final();
+        digest.* = digestTable(table, &schema.indexes);
     }
     break :blk digests;
 };
+
+fn digestTable(comptime table: statement_inputs.Table, comptime indexes: []const schema.Index) u64 {
+    comptime {
+        @setEvalBranchQuota(20_000_000);
+        var hash = std.hash.Wyhash.init(0);
+        digestValue(&hash, table);
+        for (table.columns) |column| {
+            digestValue(&hash, column.engines.on(.sqlite));
+            digestValue(&hash, column.engines.on(.mysql));
+        }
+        for (indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
+            digestValue(&hash, index);
+        };
+        return hash.final();
+    }
+}
 
 fn valueDigest(comptime value: anytype) u64 {
     comptime {
@@ -2742,11 +2941,11 @@ const MysqlRenderer = struct {
                 arg_a[0] => try r.range(arguments[0][0], arguments[0][1]),
                 arg_b[0] => try r.range(arguments[1][0], arguments[1][1]),
                 arg_set[0] => r.emit(try r.set(arguments[1])),
-                served_slots[0] => for (0..provider_route.max_served) |position| {
+                served_slots[0] => for (0..statement_inputs.max_served) |position| {
                     if (position != 0) r.emit(",");
                     r.slot(.{ .served = position });
                 },
-                admits_slots[0] => for (0..provider_route.max_served) |position| {
+                admits_slots[0] => for (0..statement_inputs.max_served) |position| {
                     if (position != 0) r.emit(",");
                     r.slot(.{ .admits = position });
                 },
@@ -3349,7 +3548,7 @@ test "@served is the opening's function on SQLite and a slot per served position
     try std.testing.expectEqualStrings("SELECT created_seq FROM session WHERE rui_served(provider) AND created_seq>?1", S.sql);
     comptime var list: []const u8 = "";
     comptime var slots: []const Slot = &.{};
-    inline for (0..provider_route.max_served) |index| {
+    inline for (0..statement_inputs.max_served) |index| {
         list = list ++ (if (index == 0) "?" else ",?");
         slots = slots ++ .{Slot{ .served = index }};
     }
@@ -3367,7 +3566,7 @@ test "@admits is rui_admits on SQLite and a slot per served position on MySQL, a
     try std.testing.expectEqualStrings("SELECT created_seq FROM session WHERE rui_admits(provider) AND created_seq>?1", S.sql);
     comptime var list: []const u8 = "";
     comptime var slots: []const Slot = &.{};
-    inline for (0..provider_route.max_served) |index| {
+    inline for (0..statement_inputs.max_served) |index| {
         list = list ++ (if (index == 0) "?" else ",?");
         slots = slots ++ .{Slot{ .admits = index }};
     }
@@ -3552,7 +3751,44 @@ test "an entry's key names each table its text or rendering names, and no other"
     }, listed);
 }
 
+test "an index marker depends on its owner even when the SQL names only the index" {
+    inline for (.{ "@in_index(m,model_output_call_acceptance)", "@seek(m,model_output_call_acceptance,?1)", "@index(model_output_call_acceptance)" }) |marker_text| {
+        const key = comptime keyOf(&.{marker_text}, &.{});
+        const hint = comptime std.mem.startsWith(u8, marker_text, "@index(");
+        try std.testing.expectEqual(@as(usize, if (hint) 2 else 1), key.tables.len);
+        try std.testing.expectEqualStrings("model_output_item", key.tables[key.tables.len - 1].name);
+        if (hint) {
+            const forced = key.tables[0];
+            try std.testing.expect(!comptime keyHolds(.{ .checker = key.checker, .tables = &.{.{ .name = forced.name, .digest = forced.digest ^ 1 }} }));
+        }
+        try std.testing.expect(comptime keyHolds(key));
+    }
+}
+
+test "a session parameter is not a reference to the session table" {
+    const key = comptime keyOf(&.{"UPDATE turn SET outcome_at=@now WHERE turn_id=?1 AND session_ref=@session(?2)"}, &.{});
+    try std.testing.expectEqual(@as(usize, 1), key.tables.len);
+    try std.testing.expectEqualStrings("turn", key.tables[0].name);
+}
+
+test "a WITH name must stay distinct from newly added tables" {
+    const key = comptime keyOf(&.{"with recent AS (SELECT 1 AS n) SELECT n FROM recent"}, &.{});
+    try std.testing.expectEqual(@as(usize, 1), key.tables.len);
+    try std.testing.expect(comptime keyHolds(key));
+    const table_names = key.tables[0];
+    try std.testing.expect(!comptime keyHolds(.{ .checker = key.checker, .tables = &.{.{ .name = table_names.name, .digest = table_names.digest +% 1 }} }));
+}
+
+test "the checker rejects entries rendered with different provider slots or stamp columns" {
+    const slots = statement_inputs.max_served;
+    const stamps = &statement_inputs.stamp_columns;
+    inline for (comptime .{ checkerKeyFor(slots + 1, stamps), checkerKeyFor(slots, &.{"another_stamp"}) }) |checker| {
+        try std.testing.expect(!comptime keyHolds(.{ .checker = checker, .tables = &.{} }));
+    }
+}
+
 test "tableDigest moves with every field of a table, a column and an index, and with the table's indexes" {
+    const catalog = @import("catalog.zig");
     const fixture = struct {
         const column: catalog.Column = .{
             .name = "c",
@@ -3584,10 +3820,11 @@ test "tableDigest moves with every field of a table, a column and an index, and 
     try expectEveryFieldMoves(fixture.column);
     try expectEveryFieldMoves(fixture.table);
     try expectEveryFieldMoves(fixture.index);
-    const indexed = comptime for (schema.indexes) |each| break each.table else unreachable;
-    try std.testing.expect(comptime tableDigest(indexed).? != valueDigest(for (schema.tables) |each| {
-        if (std.mem.eql(u8, each.name, indexed)) break each;
-    } else unreachable));
+    const indexed = comptime for (schema.tables) |table| {
+        if (std.mem.eql(u8, table.name, schema.indexes[0].table)) break table;
+    } else unreachable;
+    try std.testing.expect(comptime tableDigest(indexed.name).? != digestTable(indexed, &.{}));
+    try std.testing.expect(comptime digestTable(fixture.table, &.{}) == digestTable(fixture.table, &schema.indexes));
     try std.testing.expectEqual(@as(?u64, null), comptime tableDigest("no_such_table"));
 }
 
@@ -3645,18 +3882,18 @@ test "a served slot never binds NULL, so NOT @served(x) agrees with rui_served" 
     const c = sqlite.c;
     const text = comptime mysqlRendering("SELECT NOT @served(?1)").rendered.prepared();
     comptime var list: []const u8 = "?";
-    inline for (1..provider_route.max_served) |_| list = list ++ ",?";
+    inline for (1..statement_inputs.max_served) |_| list = list ++ ",?";
     try std.testing.expectEqualStrings("SELECT NOT (? IN (" ++ list ++ "))", text);
     var database: ?*c.sqlite3 = null;
     try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &database));
     defer _ = c.sqlite3_close(database);
     const statement = try sqlite.prepare(database.?, text);
     defer _ = c.sqlite3_finalize(statement);
-    const providers = comptime std.enums.values(provider_name.Provider);
+    const providers = comptime std.enums.values(@import("../provider_name.zig").Provider);
     for (providers) |served_one| for (providers) |x| {
         _ = c.sqlite3_reset(statement);
         try sqlite.bindText(statement, 1, @tagName(x));
-        for (0..provider_route.max_served) |slot| {
+        for (0..statement_inputs.max_served) |slot| {
             const served_text = if (slot < providers.len and providers[slot] == served_one) @tagName(providers[slot]) else "";
             try sqlite.bindText(statement, @intCast(slot + 2), served_text);
         }
@@ -3666,7 +3903,7 @@ test "a served slot never binds NULL, so NOT @served(x) agrees with rui_served" 
     };
     _ = c.sqlite3_reset(statement);
     try sqlite.bindText(statement, 1, @tagName(providers[0]));
-    for (2..provider_route.max_served + 2) |index| _ = c.sqlite3_bind_null(statement, @intCast(index));
+    for (2..statement_inputs.max_served + 2) |index| _ = c.sqlite3_bind_null(statement, @intCast(index));
     try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
     try std.testing.expectEqual(c.SQLITE_NULL, c.sqlite3_column_type(statement, 0));
 }
