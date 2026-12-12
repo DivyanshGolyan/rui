@@ -21,8 +21,6 @@ const nowMs = server_settings.nowMs;
 pub const Server = server_settings.Server;
 pub const Servers = server_settings.Connections;
 
-pub const capacity = 16;
-
 const labels: action_attempt.Labels = .{
     .admission = "MCP admission",
     .custody = "MCP custody attachment",
@@ -58,40 +56,32 @@ pub const Active = struct {
 };
 
 pub const Calls = struct {
-    entries: [capacity]?*Active = @splat(null),
+    entries: std.ArrayList(*Active) = .empty,
     tasks: server_mcp_tasks.Tasks = .{},
 
     pub fn holdsToken(self: *const Calls, token: execution.CustodyToken) bool {
-        for (self.entries) |entry| if (entry) |active| if (std.meta.eql(active.attempt.token, token)) return true;
-        return false;
+        for (self.entries.items) |active| if (std.meta.eql(active.attempt.token, token)) return true;
+        return self.tasks.holdsToken(token);
     }
 
     pub fn checkCustody(self: *const Calls, custody: *execution.CustodyPool) !usize {
-        var count: usize = 0;
-        for (self.entries, 0..) |entry, i| if (entry) |active| {
+        for (self.entries.items, 0..) |active, i| {
             try custody.checkAttached(active.attempt.token, .{ .action = active.attempt.binding });
-            count += 1;
-            for (self.entries[i + 1 ..]) |later| if (later) |other| {
+            for (self.entries.items[i + 1 ..]) |other| {
                 if (std.meta.eql(active.attempt.token, other.attempt.token)) return error.DuplicateExecutionToken;
-            };
-        };
-        return count;
+            }
+        }
+        return self.entries.items.len + try self.tasks.checkCustody(custody);
     }
 
     pub fn any(self: *const Calls) bool {
-        for (self.entries) |entry| if (entry != null) return true;
-        return false;
-    }
-
-    pub fn full(self: *const Calls) bool {
-        for (self.entries) |entry| if (entry == null) return false;
-        return true;
+        return self.entries.items.len != 0 or self.tasks.inFlight();
     }
 
     pub fn contains(self: *const Calls, action_id: u64) bool {
-        for (self.entries) |entry| if (entry) |active| {
+        for (self.entries.items) |active| {
             if (active.attempt.binding.action_id == action_id) return true;
-        };
+        }
         return false;
     }
 
@@ -105,12 +95,7 @@ pub const Calls = struct {
     }
 
     pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, servers: Servers, call: store.ReadyAction) @import("execution_turn.zig").Admission {
-        var place: ?*?*Active = null;
-        for (&self.entries) |*entry| if (entry.* == null) {
-            place = entry;
-            break;
-        };
-        const entry = place orelse return .retry_later;
+        self.entries.ensureUnusedCapacity(results.allocator, 1) catch return .retry_later;
         const active = results.allocator.create(Active) catch return .retry_later;
         active.* = .{ .store = parts.store, .arena = .init(results.allocator) };
         const limits = callLimits(parts, servers, call.server.slice());
@@ -130,13 +115,16 @@ pub const Calls = struct {
             active.destroy(results);
             return .admitted;
         }
-        entry.* = active;
+        self.entries.appendAssumeCapacity(active);
         return .admitted;
     }
 
     pub fn service(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, servers: Servers) bool {
-        var progress = self.tasks.service(parts, results, servers);
-        for (&self.entries) |*entry| if (entry.*) |active| {
+        var progress = false;
+        var index = self.entries.items.len;
+        while (index > 0) {
+            index -= 1;
+            const active = self.entries.items[index];
             const now = nowMs(results.io);
             const running = &active.running.?;
             var outcome: Running.Step = switch (active.attempt.stopped()) {
@@ -154,7 +142,7 @@ pub const Calls = struct {
                     .fence, .unproven, .unsettled => |failure| {
                         if (failure != .unsettled) _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } });
                         active.destroy(results);
-                        entry.* = null;
+                        _ = self.entries.swapRemove(index);
                         progress = true;
                         continue;
                     },
@@ -175,19 +163,18 @@ pub const Calls = struct {
                         },
                     };
                     active.release(results, handed orelse active.attempt.close());
-                    entry.* = null;
+                    _ = self.entries.swapRemove(index);
                     progress = true;
                 },
             }
-        };
-        return progress;
+        }
+        return self.tasks.service(parts, results, servers) or progress;
     }
 
     pub fn shutdown(self: *Calls, results: tool_result.Results) void {
-        for (&self.entries) |*entry| if (entry.*) |active| {
-            active.destroy(results);
-            entry.* = null;
-        };
+        for (self.entries.items) |active| active.destroy(results);
+        self.entries.deinit(results.allocator);
+        self.entries = .empty;
         self.tasks.shutdown(results);
     }
 };
@@ -327,16 +314,6 @@ fn settleStop(active: *Active, sent: bool) void {
 }
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
-
-test "MCP Host call bound refuses admission before touching the Store" {
-    var active: Active = .{ .attempt = .{ .parts = undefined, .token = undefined, .labels = undefined, .background_after_ms = null, .binding = .{ .action_id = 1, .parent_operation_id = 1, .turn_id = 1 } }, .arena = .init(std.testing.allocator) };
-    defer active.arena.deinit();
-    var calls: Calls = .{ .entries = @splat(&active) };
-    try std.testing.expect(calls.full());
-    try std.testing.expectEqual(@import("execution_turn.zig").Admission.retry_later, calls.admit(undefined, undefined, undefined, .{ .action_id = 17, .runner = .mcp, .server = .{} }));
-    calls.entries[0] = null;
-    try std.testing.expect(!calls.full());
-}
 
 test "MCP full output hints follow the frozen Bash offer despite later settings" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
@@ -553,7 +530,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
     const store_testing = store.testing;
     const tools = @import("tools.zig");
     const output_retention = @import("output_retention.zig");
-    const Case = enum { capacity_zero, capacity_occupied, capacity_detached, allocation, preparation, unavailable, init_failed, stop, stop_preparation, shutdown, settlement };
+    const Case = enum { shared_capacity, capacity_zero, capacity_occupied, capacity_detached, allocation, preparation, unavailable, init_failed, stop, stop_preparation, shutdown, settlement };
     const records = comptime store_testing.hostToolRecordsWith(&.{.{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Fetch.", .input_schema = "{\"type\":\"object\"}" }});
     var digests: [records.len][32]u8 = undefined;
     for (&records, &digests) |*record, *digest| digest.* = tools.recordDigest(record);
@@ -572,7 +549,13 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         const session = (try storage.configure(&configure, .{})).accepted.session;
         try store_testing.submitTestMessage(&storage, &tmp, "input", "task", session.slice(), "fetch");
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        try store.settleCallsForTesting(&storage, &tmp, model, "calls", &.{.{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+        var proposals: [18]store.TestingCall = undefined;
+        var ids: [proposals.len][16]u8 = undefined;
+        for (&proposals, &ids, 0..) |*proposal, *id, index| {
+            const name = try std.fmt.bufPrint(id, "call-{d}", .{index});
+            proposal.* = .{ .item_id = name, .name = "fetch_page", .encoded_call_id = name, .decoded_call_id = name, .encoded_arguments = "{}", .decoded_arguments = "{}" };
+        }
+        try store.settleCallsForTesting(&storage, &tmp, model, "calls", proposals[0..if (case == .shared_capacity) proposals.len else 1]);
         const selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
         var configs = [_]Server{try Server.testingHttp(&mcp_client, "docs", "http://127.0.0.1:1/mcp", "invalid\nheader", 30_000)};
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -582,7 +565,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes }, &retained);
         defer retention.cleanupAll();
         var custody_records: [2]execution.CustodyRecord = @splat(.{});
-        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = if (case == .allocation) 0 else 1 });
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = if (case == .allocation) 0 else 2 });
         var host: Fixture = .{ .io = std.testing.io, .allocator = if (case == .allocation or case == .preparation) failing.allocator() else std.testing.allocator, .lease = undefined, .store = &storage, .mcp_servers = .{ .servers = if (case == .unavailable) &.{} else &configs }, .retention = &retention };
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, undefined);
@@ -603,6 +586,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
             const held = if (case == .capacity_occupied) execution_state.custody.reserve() else null;
             const other = if (case == .capacity_occupied) execution_state.custody.reserve() else null;
             var blocked: Calls = .{};
+            defer blocked.shutdown(results);
             try std.testing.expectEqual(@import("execution_turn.zig").Admission.retry_later, blocked.admit(parts, results, host.mcp_servers, selected));
             try std.testing.expect(!blocked.any());
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT attempt_ordinal FROM action_operation WHERE action_id=?1", .{selected.action_id}));
@@ -641,6 +625,22 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
             _ = host.lifecycle.advance(.stopping);
             calls.shutdown(results);
         }
+        if (case == .shared_capacity) {
+            var shared: [proposals.len - 1]execution.CustodyRecord = @splat(.{});
+            execution_state.custody = execution.CustodyPool.initialize(&shared);
+            defer calls.shutdown(results);
+            for (0..shared.len) |_| {
+                const next = (try storage.nextAction(.mcp, parts.custody.dispatchCapacity(true))).?;
+                try std.testing.expectEqual(.admitted, calls.admit(parts, results, host.mcp_servers, next));
+                try std.testing.expect(calls.contains(next.action_id));
+            }
+            try std.testing.expectEqual(shared.len, try calls.checkCustody(parts.custody));
+            try std.testing.expect(try storage.nextAction(.mcp, parts.custody.dispatchCapacity(true)) == null);
+            _ = host.lifecycle.advance(.stopping);
+            calls.shutdown(results);
+            try std.testing.expectEqual(0, parts.custody.occupied());
+            continue;
+        }
         const admitted = calls.admit(parts, results, host.mcp_servers, selected);
         if (case == .allocation) {
             try std.testing.expectEqual(@import("execution_turn.zig").Admission.retry_later, admitted);
@@ -649,7 +649,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
             try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, admitted);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT attempt_ordinal FROM action_operation WHERE action_id=?1", .{selected.action_id}));
             if (case != .preparation and case != .unavailable) {
-                const active = calls.entries[0].?;
+                const active = calls.entries.items[0];
                 try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
                 try std.testing.expect(!active.running.?.holdsRequest());
                 try std.testing.expectError(error.DispatchPermitConsumed, execution_state.custody.consumeLaunchAuthority(active.attempt.token, .{ .action = active.attempt.binding }, std.Io.Clock.Timestamp.now(host.io, .awake), null));

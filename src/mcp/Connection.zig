@@ -61,7 +61,6 @@ pub const OwnedReply = struct {
 };
 
 pub const max_frame_bytes = @import("result_text.zig").max_answer_bytes;
-const max_requests = 32;
 const max_request_id = (1 << 53) - 1;
 const max_owned_bytes = 2 * max_frame_bytes;
 const io_chunk = 4096;
@@ -120,22 +119,29 @@ const Notices = struct {
 };
 
 const Cancels = struct {
-    ids: [max_requests]u64 = undefined,
+    ids: std.ArrayList(u64) = .empty,
     head: usize = 0,
-    count: usize = 0,
     offset: usize = 0,
 
-    fn push(self: *Cancels, id: u64) bool {
-        if (self.count == self.ids.len) return false;
-        self.ids[(self.head + self.count) % self.ids.len] = id;
-        self.count += 1;
+    fn push(self: *Cancels, allocator: Allocator, id: u64, limit: usize) bool {
+        if (self.ids.items.len - self.head >= limit) return false;
+        if (self.ids.items.len == self.ids.capacity and self.head != 0) {
+            const remaining = self.ids.items[self.head..];
+            @memmove(self.ids.items[0..remaining.len], remaining);
+            self.ids.items.len = remaining.len;
+            self.head = 0;
+        }
+        self.ids.append(allocator, id) catch return false;
         return true;
     }
 
     fn pop(self: *Cancels) void {
-        self.head = (self.head + 1) % self.ids.len;
-        self.count -= 1;
+        self.head += 1;
         self.offset = 0;
+        if (self.head == self.ids.items.len) {
+            self.ids.clearRetainingCapacity();
+            self.head = 0;
+        }
     }
 };
 
@@ -146,7 +152,7 @@ client: message.Client,
 probe_due_ms: u64,
 status: State,
 next_id: u64,
-exchanges: [max_requests]?Exchange,
+exchanges: std.ArrayList(?Exchange),
 cancels: Cancels,
 owned_bytes: usize,
 inbound: std.ArrayList(u8),
@@ -170,7 +176,9 @@ pub fn start(gpa: Allocator, options: Options, now_ms: u64) !*Connection {
     self.probe_due_ms = now_ms +| probe_timeout_ms;
     self.status = .probing;
     self.next_id = 1;
-    @memset(&self.exchanges, null);
+    self.exchanges = .empty;
+    try self.exchanges.append(gpa, null);
+    errdefer self.exchanges.deinit(gpa);
     self.cancels = .{};
     self.owned_bytes = 0;
     self.inbound = .empty;
@@ -180,13 +188,13 @@ pub fn start(gpa: Allocator, options: Options, now_ms: u64) !*Connection {
     const frame = try self.encode(probe);
     errdefer self.release(frame.allocation);
     self.child = try .start(.{ .argv = options.argv, .envp = options.envp, .cwd = options.cwd }, now_ms);
-    _ = self.insert(&self.exchanges[0], .discover, frame);
+    _ = self.insert(&self.exchanges.items[0], .discover, frame);
     return self;
 }
 
 pub fn deinit(self: *Connection) void {
     self.child.deinit();
-    for (&self.exchanges) |*slot| {
+    for (self.exchanges.items) |*slot| {
         if (slot.*) |*exchange| switch (exchange.wait) {
             .outgoing => |frame| self.release(frame.allocation),
             .completed => |*completion| switch (completion.*) {
@@ -196,6 +204,8 @@ pub fn deinit(self: *Connection) void {
             .awaiting => {},
         };
     }
+    self.exchanges.deinit(self.gpa);
+    self.cancels.ids.deinit(self.gpa);
     self.inbound.deinit(self.gpa);
     self.gpa.free(self.client.name);
     self.gpa.free(self.client.version);
@@ -229,7 +239,7 @@ pub fn isReaped(self: *const Connection) bool {
 }
 
 pub fn hasTickets(self: *const Connection) bool {
-    for (self.exchanges) |slot| if (slot) |exchange| {
+    for (self.exchanges.items) |slot| if (slot) |exchange| {
         if (exchange.kind != .discover) return true;
     };
     return false;
@@ -247,9 +257,12 @@ pub fn pollfds(self: *const Connection) [3]std.posix.pollfd {
 pub fn queue(self: *Connection, request: Request) !Ticket {
     if (self.status != .ready or !self.child.acceptsWrites()) return error.ConnectionNotReady;
     if (self.next_id > max_request_id) return error.RequestIdsExhausted;
-    const slot = for (&self.exchanges) |*entry| {
+    const slot = for (self.exchanges.items) |*entry| {
         if (entry.* == null) break entry;
-    } else return error.QueueFull;
+    } else grow: {
+        try self.exchanges.append(self.gpa, null);
+        break :grow &self.exchanges.items[self.exchanges.items.len - 1];
+    };
     const id = self.next_id;
     return switch (request) {
         .list => |cursor| self.insert(slot, .list, try self.encode(message.List{ .client = self.client, .id = id, .cursor = cursor })),
@@ -324,7 +337,7 @@ fn release(self: *Connection, bytes: []u8) void {
 }
 
 fn slotFor(self: *Connection, id: u64) ?*?Exchange {
-    for (&self.exchanges) |*slot| if (slot.*) |exchange| {
+    for (self.exchanges.items) |*slot| if (slot.*) |exchange| {
         if (exchange.id == id) return slot;
     };
     return null;
@@ -339,12 +352,12 @@ const Output = union(enum) { cancel, exchange: usize };
 fn nextWrite(self: *const Connection) ?Output {
     if (!self.child.acceptsWrites()) return null;
     var oldest: ?usize = null;
-    for (&self.exchanges, 0..) |*slot, index| if (slot.*) |*exchange| {
+    for (self.exchanges.items, 0..) |*slot, index| if (slot.*) |*exchange| {
         if (exchange.wait != .outgoing) continue;
         if (exchange.wait.outgoing.offset > 0) return .{ .exchange = index };
-        if (oldest == null or exchange.id < self.exchanges[oldest.?].?.id) oldest = index;
+        if (oldest == null or exchange.id < self.exchanges.items[oldest.?].?.id) oldest = index;
     };
-    if (self.cancels.count != 0) return .cancel;
+    if (self.cancels.ids.items.len != 0) return .cancel;
     return .{ .exchange = oldest orelse return null };
 }
 
@@ -352,7 +365,7 @@ pub fn mayAdvanceCall(self: *const Connection, ticket: Ticket) bool {
     if (ticket.generation != self.generation) return false;
     return switch (self.nextWrite() orelse return false) {
         .cancel => false,
-        .exchange => |index| self.exchanges[index].?.kind == .call and self.exchanges[index].?.id == ticket.id,
+        .exchange => |index| self.exchanges.items[index].?.kind == .call and self.exchanges.items[index].?.id == ticket.id,
     };
 }
 
@@ -388,7 +401,7 @@ fn writeExchange(self: *Connection, exchange: *Exchange, now_ms: u64) WriteProgr
 fn writeCancel(self: *Connection, now_ms: u64) void {
     var bytes: [128]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&bytes);
-    message.writeCancellation(&writer, self.cancels.ids[self.cancels.head]) catch unreachable;
+    message.writeCancellation(&writer, self.cancels.ids.items[self.cancels.head]) catch unreachable;
     writer.writeByte('\n') catch unreachable;
     switch (self.child.write(writer.buffered()[self.cancels.offset..])) {
         .bytes => |count| self.cancels.offset += count,
@@ -429,7 +442,7 @@ pub fn cancel(self: *Connection, ticket: Ticket, now_ms: u64) void {
         },
         .awaiting => {
             self.lose(exchange, .cancelled);
-            if (!self.cancels.push(ticket.id)) self.retire(.buffer_full, now_ms);
+            if (!self.cancels.push(self.gpa, ticket.id, self.exchanges.items.len)) self.retire(.buffer_full, now_ms);
         },
     }
 }
@@ -455,9 +468,10 @@ fn transition(self: *Connection, next: State, now_ms: u64) void {
     self.status = next;
     if (next != .closed) return;
     self.child.service(.{ .retire = now_ms });
+    self.cancels.ids.deinit(self.gpa);
     self.cancels = .{};
     self.inbound.clearAndFree(self.gpa);
-    for (&self.exchanges) |*slot| if (slot.*) |*exchange| {
+    for (self.exchanges.items) |*slot| if (slot.*) |*exchange| {
         self.lose(exchange, next.closed);
         if (exchange.kind == .discover) slot.* = null;
     };
@@ -473,7 +487,7 @@ pub fn step(self: *Connection, now_ms: u64) void {
     switch (self.nextWrite() orelse return) {
         .cancel => self.writeCancel(now_ms),
         .exchange => |index| {
-            const exchange = &self.exchanges[index].?;
+            const exchange = &self.exchanges.items[index].?;
             if (exchange.kind != .call) _ = self.writeExchange(exchange, now_ms);
         },
     }
