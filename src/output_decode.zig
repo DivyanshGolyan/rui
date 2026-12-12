@@ -695,7 +695,7 @@ const Transcript = struct {
 
     fn commitsRaw(kind: output_format.OutputItemKind) bool {
         return switch (kind) {
-            .reasoning, .compaction => false,
+            .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => false,
             .message, .function_call, .web_search_call => true,
         };
     }
@@ -820,7 +820,7 @@ const ItemRecords = struct {
             .function_call => .{ .fields = 0 },
             .message => .text,
             .web_search_call => .action,
-            .reasoning, .compaction => .done,
+            .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => .done,
         };
         return record;
     }
@@ -973,7 +973,7 @@ const Grammar = struct {
             .compaction => self.compacted = true,
             .message => self.answer.accept(&.{ .ordinal = ordinal, .phase = item.answer_phase, .length = records.text_length, .digest = records.text_digest, .non_whitespace = records.non_whitespace }),
             .function_call => self.call_count += 1,
-            .reasoning, .web_search_call => {},
+            .reasoning, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => {},
         }
         const record: output_format.OutputMetadataRecord = .{
             .tag = .item,
@@ -1274,6 +1274,17 @@ const replay_cases = [_]struct { item: []const u8, operation: output_format.Mode
     .{ .item = "{\"type\":\"web_search_call\",\"id\":\"ws\",\"encrypted_content\":7}", .import = error.ExpectedJsonString },
     .{ .item = "{\"type\":\"web_search_call\",\"id\":\"\"}", .import = error.EmptyProviderIdentity },
     .{ .item = "{\"type\":\"web_search_call\",\"id\":\"ws\",\"status\":\"completed\"}", .operation = .compaction, .import = error.UnsupportedProviderOutput },
+    .{ .item = "{\"type\":\"reasoning_deadline\",\"id\":\"rd\",\"deadline\":\"2026-12-13T01:41:46.637600058Z\",\"reason\":\"activated\"}" },
+    .{ .item = "{\"type\":\"current_time_reminder\",\"id\":\"ctr\",\"current_time\":\"2026-12-12T01:41:46.752490911Z\"}" },
+    .{ .item = "{\"type\":\"clock_call\",\"id\":\"cc\",\"call_id\":\"call\"}" },
+    .{ .item = "{\"type\":\"clock_call_output\",\"id\":\"cco\",\"call_id\":\"call\",\"output\":\"2026-12-12T01:41:47.84991537Z\"}" },
+    .{ .item = "{\"type\":\"reasoning_deadline\",\"id\":\"rd\",\"status\":\"completed\",\"reason\":{\"future\":[1]},\"reason\":7}" },
+    .{ .item = "{\"type\":\"clock_call_output\",\"id\":\"cco\",\"call_id\":\"call\",\"output\":null,\"output\":\"a\"}" },
+    .{ .item = "{\"type\":\"current_time_reminder\",\"id\":\"ctr\",\"status\":\"in_progress\",\"current_time\":\"t\"}", .import = error.UnsupportedItemStatus },
+    .{ .item = "{\"type\":\"clock_call\",\"id\":\"cc\",\"status\":null,\"call_id\":\"call\"}", .import = error.ExpectedJsonString },
+    .{ .item = "{\"type\":\"clock_call\",\"id\":\"\",\"call_id\":\"call\"}", .import = error.EmptyProviderIdentity },
+    .{ .item = "{\"type\":\"clock_call_output\",\"call_id\":\"call\",\"output\":\"t\"}", .import = error.MissingProviderField },
+    .{ .item = "{\"type\":\"reasoning_deadline\",\"id\":\"rd\",\"internal_chat_message_metadata_passthrough\":{\"cell_id\":null}}", .import = error.UnsupportedMetadataAuthority },
     .{ .item = "{\"type\":\"compaction_v2\",\"id\":\"c\",\"encrypted_content\":\"opaque\"}", .import = error.UnsupportedItemType },
     .{ .item = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}" },
     .{ .item = "{\"id\":\"msg_partial\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"First result.\"}],\"phase\":\"partial_answer\"}" },
@@ -1320,6 +1331,8 @@ const replay_failure_cases = [_]struct { item: []const u8, operation: output_for
     .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"opaque\",\"summary\":[{\"type\":\"future_text\"},{\"type\":\"summary_text\",\"text\":\"a\",\"text\":\"b\"}]}", .import = error.UnsupportedReasoningBlock },
     .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"opaque\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"a\",\"text\":\"b\"},{\"type\":\"future_text\"}]}", .import = error.DuplicateJsonField },
     .{ .item = "{\"type\":\"future\",\"id\":\"r\",\"open\":[true,]}", .import = error.InvalidJsonValue },
+    .{ .item = "{\"type\":\"clock_call\",\"id\":\"a\",\"id\":\"b\",\"call_id\":\"call\"}", .import = error.DuplicateJsonField },
+    .{ .item = "{\"type\":\"reasoning_deadline\",\"id\":\"rd\",\"status\":\"completed\",\"status\":\"completed\"}", .import = error.DuplicateJsonField },
     .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"opaque\",\"future\":\"\xff\"}", .import = error.InvalidJsonUtf8 },
 };
 
@@ -1658,6 +1671,10 @@ test "a later compaction item supersedes everything before it, and a first one n
     const after = "{\"type\":\"message\",\"id\":\"n\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"after\"}]}";
     const reasoning = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"thought\",\"summary\":[]}";
     const call = "{\"type\":\"function_call\",\"id\":\"f\",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{}\"}";
+    const deadline = "{\"type\":\"reasoning_deadline\",\"id\":\"rd\",\"deadline\":\"2026-12-13T01:41:46.637600058Z\",\"reason\":\"activated\"}";
+    const reminder = "{\"type\":\"current_time_reminder\",\"id\":\"ctr\",\"current_time\":\"2026-12-12T02:07:50.144282885Z\"}";
+    const clock = "{\"type\":\"clock_call\",\"id\":\"cc\",\"call_id\":\"k\"}";
+    const clock_output = "{\"type\":\"clock_call_output\",\"id\":\"cco\",\"call_id\":\"k\",\"output\":\"2026-12-12T02:07:51Z\"}";
     const Kept = struct { first: []const u8, items: u64, answer: u64 };
     const cases = [_]struct { items: []const []const u8, kept: anyerror!Kept }{
         .{ .items = &.{last}, .kept = .{ .first = last, .items = 1, .answer = 0 } },
@@ -1668,6 +1685,8 @@ test "a later compaction item supersedes everything before it, and a first one n
         .{ .items = &.{ reasoning, first, between, last }, .kept = .{ .first = last, .items = 1, .answer = 0 } },
         .{ .items = &.{ first, last }, .kept = .{ .first = last, .items = 1, .answer = 0 } },
         .{ .items = &.{ first, between, last, after }, .kept = .{ .first = last, .items = 2, .answer = "after".len } },
+        .{ .items = &.{ first, deadline, reminder, reasoning, last, deadline, reminder, reasoning, after }, .kept = .{ .first = last, .items = 5, .answer = "after".len } },
+        .{ .items = &.{ deadline, reminder, first, clock, clock_output }, .kept = .{ .first = deadline, .items = 5, .answer = 0 } },
         .{ .items = &.{between}, .kept = error.MissingCompactionItem },
         .{ .items = &.{ reasoning, between }, .kept = error.MissingCompactionItem },
         .{ .items = &.{ call, first, between, last }, .kept = error.UnsupportedProviderOutput },

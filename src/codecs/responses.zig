@@ -177,6 +177,10 @@ pub const Encoder = struct {
                     .reasoning => out.literal("{\"type\":\"reasoning\""),
                     .compaction => out.literal("{\"type\":\"compaction\""),
                     .web_search_call => out.literal("{\"type\":\"web_search_call\""),
+                    .reasoning_deadline => out.literal("{\"type\":\"reasoning_deadline\""),
+                    .current_time_reminder => out.literal("{\"type\":\"current_time_reminder\""),
+                    .clock_call => out.literal("{\"type\":\"clock_call\""),
+                    .clock_call_output => out.literal("{\"type\":\"clock_call_output\""),
                     .message => out.literal(switch (output.phase) {
                         .unphased => "{\"type\":\"message\",\"role\":\"assistant\"",
                         .commentary => "{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\"",
@@ -680,6 +684,10 @@ const Word = enum {
     function_call,
     message,
     web_search_call,
+    reasoning_deadline,
+    current_time_reminder,
+    clock_call,
+    clock_call_output,
     completed,
     assistant,
     commentary,
@@ -703,6 +711,10 @@ const Word = enum {
             .function_call => .function_call,
             .message => .message,
             .web_search_call => .web_search_call,
+            .reasoning_deadline => .reasoning_deadline,
+            .current_time_reminder => .current_time_reminder,
+            .clock_call => .clock_call,
+            .clock_call_output => .clock_call_output,
             else => null,
         };
     }
@@ -925,6 +937,7 @@ const Judge = struct {
             .reasoning => .{ .plain = &.{ .text, .encrypted_content }, .nested = &.{ .{ .summary, .summary }, .{ .content, .reasoning } } },
             .compaction => .{ .plain = &.{.encrypted_content} },
             .web_search_call => .{ .plain = &.{.encrypted_content} },
+            .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => .{},
             .function_call => .{ .plain = &.{ .name, .call_id, .arguments, .caller, .async, .namespace, .encrypted_function_args } },
             .message => .{ .plain = &.{ .role, .phase }, .nested = &.{.{ .content, .output }} },
         });
@@ -1173,6 +1186,7 @@ const Judge = struct {
                             else => return error.ExpectedJsonString,
                         }
                     },
+                    .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => try item.completed(),
                     .function_call => {
                         const rules = Rules(kindFields(.function_call)){ .frame = frame };
                         if (self.operation == .compaction) return error.UnsupportedProviderOutput;
@@ -1850,7 +1864,7 @@ fn itemMember(data: []const u8, cursor: *const codec_abi.Cursor, member: *const 
             .name, .call_id, .arguments => .neutral,
             else => .bag,
         },
-        .compaction, .web_search_call => return .bag,
+        .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => return .bag,
     };
     const value: usize = @intCast(member.value);
     if (data[value] != '[' or data[json.skipSpace(data, value + 1)] == ']') return .bag;
@@ -2322,6 +2336,12 @@ test "the judge's verdict on an item reaches the shell as its reason or replay r
         .{ "{\"type\":\"compaction_v2\",\"id\":\"c\",\"encrypted_content\":\"opaque\"}", "failed unsupported_item_type" },
         .{ "{\"type\":\"message\",\"id\":\"m\",\"role\":\"user\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}", "failed unsupported_message_role" },
         .{ "{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"partial_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}", "item message unphased commentary" },
+        .{ "{\"type\":\"reasoning_deadline\",\"id\":\"rd\",\"deadline\":\"2026-12-13T01:41:46Z\",\"reason\":\"turn_start\"}", "item reasoning_deadline unphased unphased" },
+        .{ "{\"type\":\"current_time_reminder\",\"id\":\"ctr\",\"current_time\":\"2026-12-12T01:41:46Z\"}", "item current_time_reminder unphased unphased" },
+        .{ "{\"type\":\"clock_call\",\"id\":\"cc\",\"call_id\":\"k\",\"status\":\"completed\"}", "item clock_call unphased unphased" },
+        .{ "{\"type\":\"clock_call_output\",\"id\":\"cco\",\"call_id\":\"k\",\"output\":\"t\"}", "item clock_call_output unphased unphased" },
+        .{ "{\"type\":\"clock_call\",\"id\":\"cc\",\"status\":\"in_progress\",\"call_id\":\"k\"}", "failed unsupported_item_status" },
+        .{ "{\"type\":\"clock_call_output\",\"type\":\"clock_call_output\",\"id\":\"cco\"}", "failed duplicate_json_field" },
     };
     var event: [512]u8 = undefined;
     var buffer: [4096]u8 = undefined;
@@ -2333,6 +2353,22 @@ test "the judge's verdict on an item reaches the shell as its reason or replay r
             return error.TestExpectedLine;
         }
     }
+}
+
+test "a persistent reasoning item walks as one bag of every member but its type" {
+    const added = "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"clock_call_output\",\"id\":\"cco\",\"call_id\":\"k\",\"output\":\"t\"}}";
+    const done = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"clock_call_output\",\"id\":\"cco\",\"call_id\":\"k\",\"output\":\"t\",\"created_by\":\"z\"}}";
+    try expectDescribed(&.{ added, done },
+        \\at event 0
+        \\added clock_call_output 95+3
+        \\at item 0
+        \\item clock_call_output unphased unphased 60+83 id 94+3
+        \\  bag "id":"cco"
+        \\  bag "call_id":"k"
+        \\  bag "output":"t"
+        \\finish provider_connection_closed
+        \\
+    );
 }
 
 test "a provider's error names its report, its refusal and context overflow" {
