@@ -221,7 +221,7 @@ pub const Encoder = struct {
                 out.literal("}}");
             },
             .text_format => {
-                if (!self.carry.effort_seen) return error.Declined;
+                if (!self.carry.effort_seen or self.carry.effort == .persistent) return error.Declined;
                 if (self.carry.tools_open) {
                     out.literal("]");
                     self.carry.tools_open = false;
@@ -1265,6 +1265,11 @@ test "CC-5 the widest items fit the piece budget, and what the wire cannot take 
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .{ .output_part = .{ .array = .content, .kind = .output_text } }, .handles = 0b1 }, &pieces));
     for ([_]codec_abi.Item{ .compaction_trigger, .web_search, .declare_open, openedOutput(.compaction), openedOutput(.web_search_call), openedOutput(.reasoning_deadline), openedOutput(.current_time_reminder), openedOutput(.clock_call), openedOutput(.clock_call_output) }) |item| {
         try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = item, .handles = 0 }, &pieces));
+    }
+    for ([_]codec_abi.Item{ .{ .operation = .persistent }, .{ .effort_update = .persistent } }) |effort| {
+        var persistent: Encoder = .{ .carry = initial(null) };
+        try persistent.encodeItem(&.{ .item = effort, .handles = 0 }, &pieces);
+        try std.testing.expectError(error.Declined, persistent.encodeItem(&.{ .item = .text_format, .handles = 0 }, &pieces));
     }
 }
 

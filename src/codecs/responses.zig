@@ -39,6 +39,10 @@ pub const Version = enum {
         return self == .two;
     }
 
+    pub fn reasonsPersistently(self: Version) bool {
+        return self != .open;
+    }
+
     pub fn instructsAtTop(self: Version) bool {
         return self == .one or self == .open;
     }
@@ -119,7 +123,25 @@ pub const Carry = struct {
 pub fn initial(version: Version, starting_effort: ?codec_abi.Effort) Carry {
     return switch (version) {
         .one, .three, .open => .{ .version = version },
-        .two => .{ .version = .two, .effort = starting_effort },
+        .two => .{ .version = .two, .effort = effortAtTop(starting_effort) },
+    };
+}
+
+fn effortAtTop(effort: ?codec_abi.Effort) ?codec_abi.Effort {
+    return if (effort == .persistent) null else effort;
+}
+
+// OpenAI (probed 2026-12-12): persistent reasoning is no reasoning.effort value; a configuration_update input item
+// turns it on and off on both the API and the Codex backend, which refuses a top-level clock tool.
+const persistent_on = "{\"type\":\"configuration_update\",\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}}";
+
+fn effortSwitch(in_force: ?codec_abi.Effort, next: codec_abi.Effort) ?[]const u8 {
+    return switch (next) {
+        .persistent => if (in_force == .persistent) null else persistent_on,
+        inline else => |value| if (in_force == .persistent)
+            "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"" ++ @tagName(value) ++ "\"},\"tools\":{\"remove\":[{\"type\":\"clock\"}]}}"
+        else
+            "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"" ++ @tagName(value) ++ "\"}}",
     };
 }
 
@@ -141,11 +163,12 @@ pub const Encoder = struct {
                 out.content(0, .json_string_v1);
                 out.literal(envelope);
                 if (self.carry.version.routesCacheByKey()) out.literal(cache_key);
-                const top = switch (self.carry.version) {
+                const requested = switch (self.carry.version) {
                     .one, .three, .open => settings.effort,
                     .two => settings.starting_effort,
                 };
-                if (top) |effort| out.literal(switch (effort) {
+                if (requested == .persistent and !self.carry.version.reasonsPersistently()) return error.Declined;
+                if (effortAtTop(requested)) |effort| out.literal(switch (effort) {
                     inline else => |value| ",\"reasoning\":{\"effort\":\"" ++ @tagName(value) ++ "\"}",
                 });
             },
@@ -275,10 +298,8 @@ pub const Encoder = struct {
                 out.literal("\",\"detail\":\"auto\"}");
             },
             .image_message_close, .image_tool_close => out.literal("]}"),
-            .operation => |effort| if (self.carry.version.carriesEffort() and !std.meta.eql(effort, self.carry.effort)) {
-                try self.changeEffort(effort orelse return error.Declined, out);
-            },
-            .effort_update => |effort| if (self.carry.version.carriesEffort()) try self.changeEffort(effort, out),
+            .operation => |effort| try self.operationEffort(effort, out),
+            .effort_update => |effort| if (self.carry.version.carriesEffort()) try self.changeEffort(effort, out) else try self.operationEffort(effort, out),
             .declare_open => {
                 if (!self.carry.version.declaresTools()) return error.Declined;
                 try self.moveInput(out, .item);
@@ -344,11 +365,21 @@ pub const Encoder = struct {
         out.literal("}");
     }
 
+    fn operationEffort(self: *Encoder, effort: ?codec_abi.Effort, out: *Pieces) error{Declined}!void {
+        const version = self.carry.version;
+        if (!version.reasonsPersistently()) {
+            if (effort == .persistent) return error.Declined;
+            return;
+        }
+        if (std.meta.eql(effort, self.carry.effort)) return;
+        if (!version.carriesEffort() and self.carry.effort == null and effort != .persistent) return;
+        try self.changeEffort(effort orelse return error.Declined, out);
+    }
+
     fn changeEffort(self: *Encoder, effort: codec_abi.Effort, out: *Pieces) error{Declined}!void {
+        const item = effortSwitch(self.carry.effort, effort) orelse return;
         try self.moveInput(out, .item);
-        out.literal(switch (effort) {
-            inline else => |value| "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"" ++ @tagName(value) ++ "\"}}",
-        });
+        out.literal(item);
         self.carry.effort = effort;
     }
 
@@ -2086,7 +2117,9 @@ test "every item at its longest fits max_pieces and names only handles it has" {
             const header: ItemHeader = .{ .item = case.item, .handles = handles };
             var pieces: Pieces = .{ .len = 0 };
             const declined = switch (case.item) {
-                .operation => |value| value == null and version == .two,
+                .settings => |settings| settings.effort == .persistent and !version.reasonsPersistently(),
+                .operation => |value| if (version.reasonsPersistently()) value == null else value == .persistent,
+                .effort_update => |value| value == .persistent and !version.reasonsPersistently(),
                 .tool => version.declaresTools(),
                 .declare_open, .declared_tool, .declare_close => !version.declaresTools(),
                 .compaction_trigger => !version.compacts(),
@@ -2116,6 +2149,10 @@ test "CM-43 provider effort encoding" {
             const settings: codec_abi.Settings = .{ .effort = effort, .starting_effort = effort, .session_affinity = @splat(0), .model_length = 0 };
             const header: ItemHeader = .{ .item = .{ .settings = settings }, .handles = 0b1 };
             var encoded: Pieces = .{ .len = 0 };
+            if (effort == .persistent and !version.reasonsPersistently()) {
+                try std.testing.expectError(error.Declined, encoder.encodeItem(&header, &encoded));
+                continue;
+            }
             try encoder.encodeItem(&header, &encoded);
             var found: ?[]const u8 = null;
             for (encoded.slice()) |piece| switch (piece) {
@@ -2125,9 +2162,9 @@ test "CM-43 provider effort encoding" {
                 },
                 else => {},
             };
-            if (effort) |value| {
+            if (effort != null and effort != .persistent) {
                 var buffer: [64]u8 = undefined;
-                const expected = try std.fmt.bufPrint(&buffer, ",\"reasoning\":{{\"effort\":\"{s}\"}}", .{@tagName(value)});
+                const expected = try std.fmt.bufPrint(&buffer, ",\"reasoning\":{{\"effort\":\"{s}\"}}", .{@tagName(effort.?)});
                 try std.testing.expectEqualStrings(expected, found orelse return error.MissingReasoning);
             } else try std.testing.expect(found == null);
         }
@@ -2154,6 +2191,87 @@ test "CM-43 provider effort encoding" {
     try std.testing.expectEqual(@as(u8, 0), pieces.len);
     try one.encodeItem(&.{ .item = .{ .operation = .high }, .handles = 0 }, &pieces);
     try std.testing.expectEqual(@as(u8, 0), pieces.len);
+}
+
+test "persistent reasoning is one configuration item where an Operation starts it, and leaving it names the next effort" {
+    const Effort = codec_abi.Effort;
+    const on = "{\"type\":\"configuration_update\",\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}}";
+    const off_high = "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"high\"},\"tools\":{\"remove\":[{\"type\":\"clock\"}]}}";
+    const low = "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}}";
+    const head = "{\"model\":\"m" ++ envelope;
+    const input = ",\"input\":[";
+    const tail = "],\"tools\":[],\"text\":{\"verbosity\":\"low\"}}";
+    const top_low = ",\"reasoning\":{\"effort\":\"low\"}";
+    const top_high = ",\"reasoning\":{\"effort\":\"high\"}";
+    const Case = struct { versions: []const Version, starting: ?Effort, earlier: []const ?Effort, current: Effort, request: ?[]const u8 };
+    const top_set: []const Version = &.{ .one, .three };
+    const cases = [_]Case{
+        .{ .versions = &.{ .one, .two, .three }, .starting = .persistent, .earlier = &.{}, .current = .persistent, .request = head ++ input ++ on ++ tail },
+        .{ .versions = &.{.two}, .starting = .low, .earlier = &.{.low}, .current = .persistent, .request = head ++ top_low ++ input ++ on ++ tail },
+        .{ .versions = top_set, .starting = .low, .earlier = &.{.low}, .current = .persistent, .request = head ++ input ++ on ++ tail },
+        .{ .versions = &.{.two}, .starting = .persistent, .earlier = &.{.persistent}, .current = .high, .request = head ++ input ++ on ++ "," ++ off_high ++ tail },
+        .{ .versions = top_set, .starting = .persistent, .earlier = &.{.persistent}, .current = .high, .request = head ++ top_high ++ input ++ on ++ "," ++ off_high ++ tail },
+        .{ .versions = &.{ .one, .two, .three }, .starting = .persistent, .earlier = &.{.persistent}, .current = .persistent, .request = head ++ input ++ on ++ tail },
+        .{ .versions = &.{.two}, .starting = .low, .earlier = &.{ .persistent, .high }, .current = .low, .request = head ++ top_low ++ input ++ on ++ "," ++ off_high ++ "," ++ low ++ tail },
+        .{ .versions = top_set, .starting = .low, .earlier = &.{ .persistent, .high }, .current = .low, .request = head ++ top_low ++ input ++ on ++ "," ++ off_high ++ "," ++ low ++ tail },
+        .{ .versions = top_set, .starting = .low, .earlier = &.{.high}, .current = .low, .request = head ++ top_low ++ input ++ tail },
+        .{ .versions = &.{.open}, .starting = .persistent, .earlier = &.{}, .current = .persistent, .request = null },
+        .{ .versions = &.{.open}, .starting = .low, .earlier = &.{.persistent}, .current = .low, .request = null },
+    };
+    for (cases) |case| for (case.versions) |version| {
+        var items: [9]codec_abi.Item = undefined;
+        var count: usize = 0;
+        items[count] = .{ .settings = .{ .effort = case.current, .starting_effort = case.starting, .session_affinity = @splat(0), .model_length = 1 } };
+        count += 1;
+        items[count] = .history_start;
+        count += 1;
+        for (case.earlier) |effort| {
+            items[count] = .{ .operation = effort };
+            count += 1;
+        }
+        for ([_]codec_abi.Item{ .history_end, .{ .operation = case.current }, .tools_start, .text_format, .request_end }) |item| {
+            items[count] = item;
+            count += 1;
+        }
+        var request: std.ArrayList(u8) = .empty;
+        defer request.deinit(std.testing.allocator);
+        var carry = initial(version, case.starting);
+        var encoder: Encoder = .{ .carry = carry };
+        const declined = for (items[0..count]) |item| {
+            const kind: codec_abi.ItemKind = item;
+            if (kind.resumes()) encoder = .{ .carry = carry };
+            var pieces: Pieces = .{ .len = 0 };
+            encoder.encodeItem(&.{ .item = item, .handles = if (kind == .settings) 0b1 else 0 }, &pieces) catch break true;
+            if (kind.endsElement()) carry = encoder.carry;
+            for (pieces.slice()) |piece| try request.appendSlice(std.testing.allocator, switch (piece) {
+                .literal => |bytes| bytes,
+                .content => "m",
+                .base64 => unreachable,
+            });
+        } else false;
+        if (case.request) |expected| {
+            try std.testing.expect(!declined);
+            try std.testing.expectEqualStrings(expected, request.items);
+        } else try std.testing.expect(declined);
+    };
+}
+
+test "the item that starts persistent reasoning is the configuration item OpenAI accepted live" {
+    const probe = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @embedFile("fixtures/persistent-reasoning/switch-request.json"), .{});
+    defer probe.deinit();
+    const accepted = for (probe.value.object.get("input").?.array.items) |item| {
+        const kind = item.object.get("type") orelse continue;
+        if (std.mem.eql(u8, kind.string, "configuration_update")) break item;
+    } else return error.MissingSwitch;
+    const expected = try std.json.Stringify.valueAlloc(std.testing.allocator, accepted, .{});
+    defer std.testing.allocator.free(expected);
+    for ([_]Version{ .one, .two, .three }) |version| {
+        var encoder: Encoder = .{ .carry = .{ .version = version, .input = .first, .effort = .low } };
+        var pieces: Pieces = .{ .len = 0 };
+        try encoder.encodeItem(&.{ .item = .{ .operation = .persistent }, .handles = 0 }, &pieces);
+        try std.testing.expectEqual(@as(u8, 1), pieces.len);
+        try std.testing.expectEqualStrings(expected, pieces.items[0].literal);
+    }
 }
 
 test "the request headers ask for the stream, the Session's id and Rui as originator" {
