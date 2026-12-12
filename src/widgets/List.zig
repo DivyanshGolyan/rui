@@ -144,7 +144,7 @@ pub fn List(comptime Target: type) type {
             if (self.on_pointer) |pointer| {
                 const phase: ?@FieldType(Held, "phase") = switch (mouse.type) {
                     .drag => if (mouse.button == .left) .held else null,
-                    .release => if (mouse.button == .left or mouse.button == .none) .released else null,
+                    .release => if (mouse.releases(.left)) .released else null,
                     .motion, .press => null,
                 };
                 if (phase) |held| {

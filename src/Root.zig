@@ -185,13 +185,7 @@ pub fn closePresentations(self: *Self) void {
 
 pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, first_command: usize) void {
     if (self.input.onMain() and self.input.mainFocused()) return;
-    var kept = first_command;
-    for (ctx.cmds.items[first_command..]) |command| {
-        if (command == .request_focus) continue;
-        ctx.cmds.items[kept] = command;
-        kept += 1;
-    }
-    ctx.cmds.items.len = kept;
+    ctx.discardFocusRequestsSince(first_command);
 }
 
 pub fn openSession(self: *Self, ctx: *vxfw.EventContext, session: vxfw.Widget, keys: ?Keys) !void {

@@ -634,7 +634,7 @@ fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: va
         .release => {
             self.tile_press = null;
             ctx.consumeEvent();
-            if ((value.button != .left and value.button != .none) or !std.meta.eql(at, pressed.cell)) return true;
+            if (!value.releases(.left) or !std.meta.eql(at, pressed.cell)) return true;
             const released = self.tileAt(at) orelse return true;
             if (std.meta.eql(released, pressed.opened)) {
                 if (handler.on_image) |open| try open(handler.userdata, ctx, released);
@@ -836,9 +836,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const gap = self.window.placeTail(tail_height);
     const entries = self.laidEntries();
     const visible = self.anchor.visible(entries, self.size.height);
-    var screen: vaxis.Screen = .{ .width = self.size.width, .height = self.size.height, .width_method = self.look.method, .buf = surface.buffer };
+    var screen: vaxis.Screen = undefined;
+    const win = surface.window(&screen, self.look.method);
     defer self.window.fitDisplayCells(screen);
-    const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = screen.height, .screen = &screen };
     const pin_caret = try self.window.drawWithPin(visible, win, self.props.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
     if (self.props.welcome and self.window.count == 0 and self.size.height >= 2) {
         const title = "rui";

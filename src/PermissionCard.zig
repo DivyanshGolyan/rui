@@ -110,8 +110,8 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
     self.choice_width = size.width - 2 * self.choice_column;
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.look.style });
-    var screen: vaxis.Screen = .{ .width = size.width, .height = size.height, .width_method = self.look.method, .buf = surface.buffer };
-    const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = size.width, .height = size.height, .screen = &screen };
+    var screen: vaxis.Screen = undefined;
+    const window = surface.window(&screen, self.look.method);
     const children = try ctx.arena.alloc(vxfw.SubSurface, @intFromBool(body_height != 0) + @as(usize, @intFromBool(draft != null)));
     var count: usize = 0;
     if (body_height != 0) {

@@ -68,8 +68,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     @memset(surface.buffer, .{ .style = plain });
     const bounds = RowInset.bounds(width);
     if (bounds.width() == 0) return surface;
-    var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = self.caps.width, .buf = surface.buffer };
-    const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
+    var screen: vaxis.Screen = undefined;
+    const window = surface.window(&screen, self.caps.width);
     const selected = widget_style.of(self.caps, .{ .background = .selection });
     const selected_quiet = widget_style.of(self.caps, .{ .colour = .quiet, .background = .selection });
     for (shown[0..height], 0..) |*row, index| {

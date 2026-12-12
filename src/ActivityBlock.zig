@@ -275,8 +275,8 @@ fn drawBubble(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, w
     const first = @max(band_top, 0);
     const last = @min(band_top + band_rows, @as(i32, surface.size.height));
     if (first >= last) return;
-    var screen: vaxis.Screen = .{ .width = width, .height = surface.size.height, .width_method = self.view.method, .buf = surface.buffer };
-    const whole: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = screen.height, .screen = &screen };
+    var screen: vaxis.Screen = undefined;
+    const whole = surface.window(&screen, self.view.method);
     const window = whole.child(.{ .y_off = @intCast(first), .height = @intCast(last - first) });
     const skipped: u16 = @intCast(first - band_top + @as(i32, if (height == 1) 1 else 0));
     var plain = self.view.styles.normal;

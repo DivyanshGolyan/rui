@@ -73,8 +73,7 @@ test "Panel editor refusal domain keeps usable text and caret then edits and sub
         try std.testing.expectEqualStrings(retained[0..length], editor.text());
         try std.testing.expectEqual(caret, editor.cursor());
         try std.testing.expectEqual(@as(?keymap.Refusal, null), editor.rejected);
-        try std.testing.expectEqual(@as(u3, 0), editor.area.partial_length);
-        try std.testing.expect(!editor.pasting());
+        try std.testing.expect(editor.takesInsertion());
         if (caret == 0) _ = press(&editor, vaxis.Key.right, &failure);
         _ = press(&editor, vaxis.Key.backspace, &failure);
         try std.testing.expectEqual(length - 1, editor.text().len);
