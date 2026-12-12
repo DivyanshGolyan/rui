@@ -167,33 +167,49 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
     try positions.queueEnding(a, turn_id);
 }
 
-fn uncoveredSql(comptime target: []const u8, comptime stopper: []const u8) []const u8 {
-    return target ++ "<>" ++ stopper ++ " AND NOT " ++ session_inbox.stopOwed(target) ++
+fn guardSql(comptime target: []const u8, comptime stopper: []const u8) []const u8 {
+    return target ++ "<>" ++ stopper ++
         " AND NOT EXISTS(SELECT 1 FROM session_inbox mine WHERE " ++ session_inbox.openStop("mine.") ++ " AND mine.target_ref=" ++ stopper ++
         " AND (mine.source_ref=" ++ target ++ " OR EXISTS(SELECT 1 FROM session_inbox done WHERE done.kind='stop' AND done.target_ref=" ++ target ++
         " AND done.source_ref=mine.source_ref AND done.cause_position=mine.cause_position)))";
+}
+
+fn uncoveredSql(comptime target: []const u8, comptime stopper: []const u8) []const u8 {
+    return guardSql(target, stopper) ++ " AND NOT " ++ session_inbox.stopOwed(target);
 }
 
 pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
     return "(SELECT count(*) FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ uncoveredSql("child.session_ref", parent) ++ ")";
 }
 
-const level_sql = "FROM session child WHERE (child.parent_ref=?1 OR child.parent_ref IN (SELECT owed.target_ref FROM session_inbox owed WHERE owed.kind='stop' AND owed.source_ref=?1 AND owed.cause_position=?2)) AND " ++
-    uncoveredSql("child.session_ref", "?1");
+pub fn guardedChildSql(comptime parent: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ guardSql("child.session_ref", parent) ++ ")";
+}
 
-pub const next_level = rsql.Read(.{
-    .sql = "SELECT count(*) AS count " ++ level_sql,
-    .Args = struct { stopper: []const u8, position: u64 },
-    .Row = struct { count: u64 },
-    .cardinality = .one,
+pub const descendant_page = 8;
+
+pub const unowed_descendants = rsql.Read(.{
+    .sql = "WITH RECURSIVE tree(session_ref) AS (SELECT child.session_ref FROM session child @index(session_obligation_parent) WHERE child.parent_ref=?1 AND " ++ guardSql("child.session_ref", "?1") ++
+        " UNION SELECT child.session_ref FROM session child @index(session_obligation_parent) JOIN tree ON child.parent_ref=tree.session_ref WHERE " ++ guardSql("child.session_ref", "?1") ++ ") " ++
+        "SELECT tree.session_ref AS session FROM tree WHERE NOT " ++ session_inbox.stopOwed("tree.session_ref") ++ " ORDER BY tree.session_ref LIMIT " ++ std.fmt.comptimePrint("{d}", .{descendant_page}),
+    .Args = struct { stopper: []const u8 },
+    .Row = struct { session: Bounded(session_id.bytes) },
+    .compound = true,
+    .cardinality = .{ .at_most = descendant_page },
 });
 
 const owe_level_stops = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position) " ++
-        "SELECT ?3+ROW_NUMBER() OVER (ORDER BY child.session_ref)-1,child.session_ref,?1,'stop',NULL,NULL,NULL,0,?2 " ++ level_sql,
+        "SELECT ?3+ROW_NUMBER() OVER (ORDER BY child.session_ref)-1,child.session_ref,?1,'stop',NULL,NULL,NULL,0,?2 FROM session child WHERE child.parent_ref=?1 AND " ++ uncoveredSql("child.session_ref", "?1"),
     .Args = struct { stopper: []const u8, position: u64, first_id: u64 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+});
+
+const owe_stop = rsql.Write(.{
+    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position) VALUES(?1,?2,?3,'stop',NULL,NULL,NULL,0,?4)",
+    .Args = struct { inbox_id: u64, target: Bounded(session_id.bytes), stopper: []const u8, position: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 pub fn queueOwedLevel(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, unowed: u64) !void {
@@ -201,6 +217,10 @@ pub fn queueOwedLevel(a: anytype, stopper: *const [session_id.bytes]u8, position
     const first_id = try a.identity(.inbox_id);
     for (1..unowed) |_| _ = try a.identity(.inbox_id);
     a.writeCount(owe_level_stops, .{ .stopper = stopper, .position = position, .first_id = first_id }, unowed);
+}
+
+pub fn queueOwedStop(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, target: Bounded(session_id.bytes)) !void {
+    a.write(owe_stop, .{ .inbox_id = try a.identity(.inbox_id), .target = target, .stopper = stopper, .position = position });
 }
 
 pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64) !void {
