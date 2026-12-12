@@ -958,14 +958,11 @@ pub noinline fn serve(
     const limits = tuning.limits;
     const served_value = providers.fromSettings(settings, connected);
     const served = &served_value;
-    var connections = try server_mcp_settings.Connections.init(allocator, io, settings, host_directory, tuning.mcp_sign_ins);
-    defer connections.deinit(allocator);
-    const mcp_servers = connections.servers;
     descriptor_limit.raise(std.math.maxInt(usize));
     const descriptor_observation = try descriptor_limit.observe(io);
+    const hosts = server_mcp_settings.Population.fromSettings(settings);
     var needs = hostNeeds(descriptor_observation, line_capacity, served);
-    var mcp_capacity = try @import("McpCapacity.zig").forHost(io, needs, descriptor_observation.soft_limit, limits.test_call_ceiling, tuning.mcp_sign_ins != null, mcp_servers);
-    needs.extra_execution = mcp_capacity.descriptors();
+    var mcp_capacity = try @import("McpCapacity.zig").forHost(io, &needs, descriptor_observation.soft_limit, limits.test_call_ceiling, tuning.mcp_sign_ins != null, hosts);
     const capacity = switch (try descriptor_capacity.plan(needs, descriptor_observation.soft_limit, limits.test_call_ceiling)) {
         .serving => |serving| serving,
         .short => |one_call| {
@@ -984,6 +981,9 @@ pub noinline fn serve(
             return error.DescriptorCapacityInsufficient;
         },
     };
+    var connections = try server_mcp_settings.Connections.initWithCapacity(allocator, io, settings, host_directory, tuning.mcp_sign_ins, hosts, try mcp_capacity.maximumRequests());
+    defer connections.deinit(allocator);
+    const mcp_servers = connections.servers;
     const active_capacity = capacity.calls;
     const descriptor_requirement = capacity.requirement;
     const intake_capacity = product_defaults.intake_capacity;
@@ -1020,7 +1020,7 @@ pub noinline fn serve(
     defer allocator.destroy(mcp_relist);
     var instance: protocol.InstanceId = undefined;
     try std.Io.randomSecure(io, &instance);
-    mcp_relist.* = server_mcp_relist.Relist.init(allocator, mcp_servers, std.mem.readInt(u64, instance[0..8], .little));
+    mcp_relist.* = try server_mcp_relist.Relist.init(allocator, mcp_servers, std.mem.readInt(u64, instance[0..8], .little));
     mcp_relist.enableLive(io, &connections);
     mcp_relist.capacity = &mcp_capacity;
     defer mcp_relist.deinit();
@@ -4345,7 +4345,7 @@ test "Host startup offers a clashing MCP tool under its prefix and leaves excess
         try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
         try server.attach(&mcp_client);
         var servers = [_]server_mcp_settings.Server{server};
-        var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
+        var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
         try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
         const offered = storage.hostTools().host_tool_set;
@@ -4389,7 +4389,7 @@ test "Host startup projects MCP offers after a changed listing and restart" {
         try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
         try server.attach(&mcp_client);
         var servers = [_]server_mcp_settings.Server{server};
-        var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
+        var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
         try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
         if (round == 0) {
@@ -4443,7 +4443,7 @@ test "startup publishes every first list in one merge, so a tool moving between 
             try server.transport.http.url.set(try std.fmt.bufPrint(url, "http://127.0.0.1:{d}/mcp", .{port}));
             try server.attach(&mcp_client);
         }
-        var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
+        var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
         try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
         const set = storage.hostTools().host_tool_set;
@@ -4473,11 +4473,11 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     var url: [128]u8 = undefined;
     try servers[0].transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{down.port}));
     try servers[0].attach(&mcp_client);
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
     try std.testing.expect(storage.hostTools().host_tool_set.find("remote_lookup") == null);
-    try std.testing.expectEqual(relist.Last.failed, owner.slots[0].last);
+    try std.testing.expectEqual(relist.Last.failed, owner.rows[0].slot.last);
 
     const description = "remote page";
     var up: Script = .{ .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"remote_lookup\",\"description\":\"" ++ description ++ "\",\"inputSchema\":{\"type\":\"object\"}}]}}") };
@@ -4486,12 +4486,12 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     try servers[0].transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{up.port}));
     try servers[0].attach(&mcp_client);
 
-    const retry_at = owner.slots[0].retry_at_ms;
+    const retry_at = owner.rows[0].slot.retry_at_ms;
     var publish_failure: ?anyerror = null;
     try std.testing.expect(!owner.service(&storage, retry_at - 1, &publish_failure));
     try std.testing.expectEqual(@as(?anyerror, null), publish_failure);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, &storage, retry_at));
-    try std.testing.expectEqual(relist.Last.listed, owner.slots[0].last);
+    try std.testing.expectEqual(relist.Last.listed, owner.rows[0].slot.last);
     try std.testing.expect(storage.hostTools().host_tool_set.find("remote_lookup") != null);
 
     var session: protocol.Bounded(protocol.max_session_bytes) = .{};

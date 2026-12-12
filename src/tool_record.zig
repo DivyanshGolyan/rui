@@ -258,33 +258,43 @@ pub const HostToolSet = struct {
     pub const max_refusal_message_bytes = 768;
 
     pub const MissingTool = struct {
-        name: Bounded(tool_name.max_bytes) = .{},
-        empty: std.bit_set.IntegerBitSet(max_servers) = .empty,
-        servers: []const []const u8 = &.{},
+        const start_agent_suffix = " (mcp_server_unavailable). Nothing was started.";
+        text: Bounded(max_refusal_message_bytes - start_agent_suffix.len) = .{},
 
         pub fn write(self: *const MissingTool, out: *std.Io.Writer) !void {
-            try out.print("spec.tools: {s} is not a known tool", .{self.name.slice()});
-            var empty = self.empty.iterator(.{});
-            const first = empty.next() orelse return;
-            if (empty.next()) |second| {
-                try out.print("; MCP servers {s}, {s}", .{ self.servers[first], self.servers[second] });
-                while (empty.next()) |server| try out.print(", {s}", .{self.servers[server]});
-                try out.writeAll(" are unavailable and may provide it");
-            } else try out.print("; MCP server {s} is unavailable and may provide it", .{self.servers[first]});
+            try out.writeAll(self.text.slice());
         }
     };
 
-    pub const max_servers = 16;
-
     pub fn missingTool(self: *const HostToolSet, name: []const u8) MissingTool {
-        var detail: MissingTool = .{ .servers = self.configured_servers };
-        detail.name.set(name) catch unreachable;
-        for (self.configured_servers, 0..) |server, at| {
-            for (self.records) |entry| {
-                if (entry.owner == .mcp and std.mem.eql(u8, entry.server, server)) break;
-            } else detail.empty.set(at);
-        }
+        var detail: MissingTool = .{};
+        var writer = std.Io.Writer.fixed(&detail.text.bytes);
+        self.describeMissingTool(name, &writer) catch unreachable;
+        detail.text.len = writer.buffered().len;
         return detail;
+    }
+
+    fn describeMissingTool(self: *const HostToolSet, name: []const u8, out: *std.Io.Writer) !void {
+        try out.print("spec.tools: {s} is not a known tool", .{name});
+        var empty = self.emptyServers();
+        const first = empty.next() orelse return;
+        const second = empty.next() orelse return out.print("; MCP server {s} is unavailable and may provide it", .{first});
+        try out.print("; MCP servers {s}", .{first});
+        const after_first = out.end;
+        const suffix = " are unavailable and may provide it";
+        var others: usize = 0;
+        var next: ?[]const u8 = second;
+        while (next) |server| : (next = empty.next()) {
+            others += 1;
+            if (out.unusedCapacityLen() < ", ".len + server.len + suffix.len) {
+                while (empty.next() != null) others += 1;
+                out.end = after_first;
+                try out.print(" and {d} others", .{others});
+                break;
+            }
+            try out.print(", {s}", .{server});
+        }
+        try out.writeAll(suffix);
     }
 
     pub fn resolve(self: *const HostToolSet, name: []const u8) Resolution {
@@ -994,6 +1004,29 @@ test "SH-160 an app record resolves after the Host set, and a Host record of the
     try std.testing.expectEqual(@as(usize, 0), host_tool_set.resolve("bash").found);
     try std.testing.expectEqual(@as(usize, 0), host_tool_set.resolve("ask").app);
     try std.testing.expectEqualStrings("unknown_tool", @tagName(host_tool_set.resolve("lookup")));
+}
+
+test "MCP missing tools reports late servers and keeps long refusals within the start_agent buffer" {
+    var names: [20][max_server_bytes]u8 = undefined;
+    var servers: [names.len][]const u8 = undefined;
+    for (&names, &servers, 0..) |*name, *server, index| {
+        @memset(name, 'a' + @as(u8, @intCast(index)));
+        server.* = name[0..1];
+    }
+    const set: HostToolSet = .{ .records = &.{}, .digests = &.{}, .configured_servers = &servers };
+    var buffer: [HostToolSet.max_refusal_message_bytes]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try set.writeMissingTool("lookup", &writer);
+    try std.testing.expectEqualStrings("spec.tools: lookup is not a known tool; MCP servers a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t are unavailable and may provide it", writer.buffered());
+
+    for (&names, &servers) |*name, *server| server.* = name;
+    const tool: [tool_name.max_bytes]u8 = @splat('z');
+    const detail = set.missingTool(&tool);
+    @memset(&names[0], 'x');
+    writer = .fixed(&buffer);
+    try detail.write(&writer);
+    try writer.writeAll(" (mcp_server_unavailable). Nothing was started.");
+    try std.testing.expectEqualStrings("spec.tools: " ++ tool ++ " is not a known tool; MCP servers " ++ @as([max_server_bytes]u8, @splat('a')) ++ " and 19 others are unavailable and may provide it (mcp_server_unavailable). Nothing was started.", writer.buffered());
 }
 
 test "MCP missing tools tool set resolution covers every empty-server combination" {

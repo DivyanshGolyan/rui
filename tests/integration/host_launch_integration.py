@@ -1147,7 +1147,17 @@ def live_mcp_settings(store, env, server):
     url = f"http://127.0.0.1:{server.server_port}/mcp"
     mcp("add", "extra", url)
     assert observe("extra", "connected")["tool_names"] == ["extra__search"]
-    assert int(status(store, env)["active_capacity"]) <= int(initial["active_capacity"])
+    added = [f"live{i}" for i in range(7)]
+    for name in added:
+        mcp("add", name, url)
+    assert observe(added[-1], "connected")["tool_names"] == [added[-1] + "__search"]
+    expected = {"docs", "clash", "extra", *added}
+    rows = mcp("reload")
+    assert len(rows) == len(expected) and {row["server"] for row in rows} == expected, rows
+    assert all(row["outcome"] == "listed" for row in rows), rows
+    assert int(status(store, env)["active_capacity"]) < int(initial["active_capacity"])
+    for name in added:
+        mcp("remove", name)
     mcp("disable", "extra")
     assert observe("extra", "disabled")["tool_names"] == []
     mcp("update", "extra", "http://127.0.0.1:1/mcp")

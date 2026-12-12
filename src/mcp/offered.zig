@@ -544,11 +544,11 @@ test "MCP missing tools distinguish empty servers from saved copies without gues
     try std.testing.expectEqualStrings("spec.tools: lookup is not a known tool; MCP servers notes, other are unavailable and may provide it", writer.buffered());
 }
 
-test "MCP missing tools maximum launch names fit the request and start_agent diagnostic" {
+test "MCP missing tools eight maximum length names fit the request and start_agent diagnostic" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     var report: Report = .{};
-    var names: [hs.max_mcp_servers][hs.max_mcp_name_bytes]u8 = undefined;
+    var names: [8][hs.max_mcp_name_bytes]u8 = undefined;
     var sources: [names.len]Source = undefined;
     for (&names, &sources, 0..) |*name, *source, index| {
         @memset(name, @as(u8, 'a') + @as(u8, @intCast(index)));

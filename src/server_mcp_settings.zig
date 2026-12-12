@@ -20,7 +20,8 @@ pub const spawn_transient_fds = 4;
 pub const default_timeout_ms = hs.default_mcp_call_timeout_ms;
 
 pub const Registry = struct {
-    entries: [hs.max_mcp_servers]*Server = undefined,
+    entries: []*Server = &.{},
+    next_generation: u64 = 1,
     len: usize = 0,
     retired: ?*Server = null,
 
@@ -33,17 +34,16 @@ pub const Registry = struct {
         return null;
     }
 
-    pub fn service(self: *const Registry, gpa: std.mem.Allocator, now_ms: u64) std.StaticBitSet(hs.max_mcp_servers) {
-        var ready: std.StaticBitSet(hs.max_mcp_servers) = .empty;
-        for (self.slice(), 0..) |server, index| {
-            if (server.fallback) |old| _ = old.service(gpa, now_ms);
-            if (server.service(gpa, now_ms)) ready.set(index);
-        }
+    pub fn service(self: *Registry, gpa: std.mem.Allocator, server: *Server, now_ms: u64) bool {
+        if (server.fallback) |old| _ = old.service(gpa, now_ms, &self.next_generation);
+        return server.service(gpa, now_ms, &self.next_generation);
+    }
+
+    pub fn serviceRetired(self: *Registry, gpa: std.mem.Allocator, now_ms: u64) void {
         var retired = self.retired;
         while (retired) |server| : (retired = server.next_retired) {
-            if (server.pins != 0) _ = server.service(gpa, now_ms);
+            if (server.pins != 0) _ = server.service(gpa, now_ms, &self.next_generation);
         }
-        return ready;
     }
 
     pub fn wakeAt(self: *const Registry) ?u64 {
@@ -61,15 +61,37 @@ pub const Registry = struct {
         return earliest;
     }
 
-    pub fn pollfds(self: *const Registry, fds: *[hs.max_mcp_servers * pollfds_per_child]std.posix.pollfd) []std.posix.pollfd {
+    pub fn pollCapacity(self: *const Registry) usize {
+        var count: usize = 0;
+        for (self.slice()) |server| {
+            count += @intFromBool(server.transport == .stdio);
+            if (server.fallback) |old| count += @intFromBool(old.transport == .stdio);
+        }
+        var retired = self.retired;
+        while (retired) |server| : (retired = server.next_retired) {
+            if (server.pins != 0) count += @intFromBool(server.transport == .stdio);
+        }
+        return count * pollfds_per_child;
+    }
+
+    pub fn pollfds(self: *const Registry, fds: []std.posix.pollfd) []std.posix.pollfd {
         var polled: usize = 0;
         for (self.slice()) |server| {
-            const child_fds = server.pollfds();
-            if (child_fds[0].fd < 0) continue;
-            @memcpy(fds[polled..][0..child_fds.len], &child_fds);
-            polled += child_fds.len;
+            polled += appendPollfds(server, fds[polled..]);
+            if (server.fallback) |old| polled += appendPollfds(old, fds[polled..]);
+        }
+        var retired = self.retired;
+        while (retired) |server| : (retired = server.next_retired) {
+            if (server.pins != 0) polled += appendPollfds(server, fds[polled..]);
         }
         return fds[0..polled];
+    }
+
+    fn appendPollfds(server: *Server, fds: []std.posix.pollfd) usize {
+        const child_fds = server.pollfds();
+        if (child_fds[0].fd < 0) return 0;
+        @memcpy(fds[0..child_fds.len], &child_fds);
+        return child_fds.len;
     }
 };
 
@@ -233,10 +255,10 @@ pub const Server = struct {
         };
     }
 
-    fn service(self: *Server, gpa: std.mem.Allocator, now_ms: u64) bool {
+    fn service(self: *Server, gpa: std.mem.Allocator, now_ms: u64, next_generation: *u64) bool {
         return switch (self.transport) {
             .http => false,
-            .stdio => |*stdio| stdio.service(gpa, self.name(), now_ms),
+            .stdio => |*stdio| stdio.service(gpa, self.name(), now_ms, next_generation),
         };
     }
 
@@ -269,11 +291,10 @@ pub const Server = struct {
 
 const Stdio = struct {
     launch: StdioLaunch,
-    next_generation: u64,
     connection: ?*Connection = null,
     lifecycle: reconnect.Slot = .{},
 
-    fn service(self: *Stdio, gpa: std.mem.Allocator, name: []const u8, now_ms: u64) bool {
+    fn service(self: *Stdio, gpa: std.mem.Allocator, name: []const u8, now_ms: u64, next_generation: *u64) bool {
         if (self.connection) |connection| {
             connection.step(now_ms);
             const state = connection.state();
@@ -282,7 +303,7 @@ const Stdio = struct {
                 .ready => .ready,
                 .closed => .{ .closed = .{ .reaped = connection.isReaped(), .drained = !connection.hasTickets() } },
             };
-            const effect = self.lifecycle.apply(event, now_ms, self.next_generation);
+            const effect = self.lifecycle.apply(event, now_ms, next_generation.*);
             if (effect == .diagnose or effect == .diagnose_and_release) {
                 stderr.diagnostic("rui: MCP stdio server {s} disconnected ({s})\n", .{ name, @tagName(state.closed) });
             }
@@ -292,9 +313,9 @@ const Stdio = struct {
             }
             return effect == .publish_ready;
         }
-        if (self.lifecycle.apply(.idle, now_ms, self.next_generation) != .launch) return false;
-        const generation = self.next_generation;
-        self.next_generation += hs.max_mcp_servers;
+        if (self.lifecycle.apply(.idle, now_ms, next_generation.*) != .launch) return false;
+        const generation = next_generation.*;
+        next_generation.* += 1;
         self.connection = Connection.start(gpa, .{
             .generation = generation,
             .argv = self.launch.argv.ptr,
@@ -303,10 +324,10 @@ const Stdio = struct {
             .client = client,
         }, now_ms) catch |err| {
             stderr.diagnostic("rui: MCP stdio server {s} could not start ({s})\n", .{ name, @errorName(err) });
-            _ = self.lifecycle.apply(.launch_failed, now_ms, self.next_generation);
+            _ = self.lifecycle.apply(.launch_failed, now_ms, next_generation.*);
             return false;
         };
-        _ = self.lifecycle.apply(.started, now_ms, self.next_generation);
+        _ = self.lifecycle.apply(.started, now_ms, next_generation.*);
         return false;
     }
 };
@@ -368,7 +389,7 @@ pub const Live = struct {
         const gpa = self.allocator;
         const dest = try gpa.create(Server);
         errdefer gpa.destroy(dest);
-        const transport = if (settings.tools.mcp.slice()[index].stdio == null) try Connections.createClient(gpa, self.io, self.connections.trust, self.connections.proxy) else null;
+        const transport = if (settings.tools.mcp.slice()[index].stdio == null) try self.connections.createClient(gpa, self.io, 1) else null;
         errdefer if (transport) |owned| Connections.destroyClient(gpa, owned);
         try self.connections.configure(gpa, self.io, dest, settings, index, transport);
         dest.dynamic = true;
@@ -376,9 +397,32 @@ pub const Live = struct {
     }
 };
 
+pub const Population = struct {
+    children: usize = 0,
+    endpoints: usize = 0,
+
+    pub fn fromSettings(settings: *const hs.Settings) Population {
+        var result: Population = .{};
+        for (settings.tools.mcp.slice()) |*source| {
+            if (!source.enabled.value) continue;
+            if (source.stdio == null) result.endpoints += 1 else result.children += 1;
+        }
+        return result;
+    }
+
+    pub fn batchCount(endpoints: usize) usize {
+        return std.math.divCeil(usize, endpoints, http.max_endpoints) catch unreachable;
+    }
+
+    pub fn backgroundStreams(endpoints: usize) usize {
+        return 2 * endpoints;
+    }
+};
+
 pub const Connections = struct {
     servers: []Server = &.{},
-    http_client: ?*Transport = null,
+    http_clients: []*Transport = &.{},
+    call_capacity: usize = 0,
     scratch: ?*auth_file.Scratch = null,
     trust: http.Trust = .system,
     proxy: ?http.Proxy = null,
@@ -390,10 +434,13 @@ pub const Connections = struct {
     pub const Refresh = struct { server: *Server, path: []const u8, generation: u64, trust: http.Trust, proxy: ?http.Proxy };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8) !Connections {
-        var count: usize = 0;
-        for (settings.tools.mcp.slice()) |*source| count += @intFromBool(source.enabled.value);
+        return initWithCapacity(gpa, io, settings, host_directory, sign_ins, Population.fromSettings(settings), 1);
+    }
+
+    pub fn initWithCapacity(gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, host_directory: []const u8, sign_ins: ?[]const u8, hosts: Population, call_capacity: usize) !Connections {
         var result: Connections = .{
-            .servers = try gpa.alloc(Server, count),
+            .servers = try gpa.alloc(Server, hosts.children + hosts.endpoints),
+            .call_capacity = call_capacity,
             .host_directory = host_directory,
             .sign_ins = sign_ins,
             .trust = if (settings.network.ca_file) |*path| .{ .ca_file = path.slice() } else .system,
@@ -403,14 +450,17 @@ pub const Connections = struct {
         errdefer {
             for (result.servers[0..made]) |*server| freeServer(gpa, server);
             gpa.free(result.servers);
-            if (result.http_client) |owned| destroyClient(gpa, owned);
+            result.destroyClients(gpa);
             if (result.scratch) |owned| destroyScratch(gpa, owned);
         }
+        result.http_clients = try result.createClients(gpa, io, hosts.endpoints);
+        var endpoint: usize = 0;
         if (sign_ins != null) result.scratch = try createScratch(gpa);
         for (settings.tools.mcp.slice(), 0..) |*source, index| {
             if (!source.enabled.value) continue;
-            if (source.stdio == null and result.http_client == null) result.http_client = try createClient(gpa, io, result.trust, result.proxy);
-            try result.configure(gpa, io, &result.servers[made], settings, index, result.http_client);
+            const transport = if (source.stdio == null) result.clientFor(endpoint) else null;
+            try result.configure(gpa, io, &result.servers[made], settings, index, transport);
+            endpoint += @intFromBool(transport != null);
             made += 1;
         }
         return result;
@@ -421,7 +471,7 @@ pub const Connections = struct {
         dest.* = .{ .timeout_ms = source.call_timeout_ms.value, .background_after_ms = backgroundAfter(settings, source) };
         dest.label.set(settings.tools.mcp.names[index].slice()) catch unreachable;
         if (source.stdio) |options| {
-            dest.transport = .{ .stdio = .{ .launch = try StdioLaunch.init(gpa, options, self.host_directory), .next_generation = index + 1 } };
+            dest.transport = .{ .stdio = .{ .launch = try StdioLaunch.init(gpa, options, self.host_directory) } };
         } else {
             dest.transport.http.url.set(source.url.slice()) catch unreachable;
             dest.transport.http.token = source.bearer_token.bytes;
@@ -487,10 +537,35 @@ pub const Connections = struct {
         gpa.destroy(owned);
     }
 
-    fn createClient(gpa: std.mem.Allocator, io: std.Io, trust: http.Trust, proxy: ?http.Proxy) !*Transport {
+    fn createClients(self: Connections, gpa: std.mem.Allocator, io: std.Io, endpoints: usize) ![]*Transport {
+        const clients = try gpa.alloc(*Transport, Population.batchCount(endpoints));
+        var made: usize = 0;
+        errdefer {
+            for (clients[0..made]) |transport| destroyClient(gpa, transport);
+            gpa.free(clients);
+        }
+        for (clients) |*transport| {
+            const count = @min(http.max_endpoints, endpoints - made * http.max_endpoints);
+            transport.* = try self.createClient(gpa, io, count);
+            made += 1;
+        }
+        return clients;
+    }
+
+    fn clientFor(self: Connections, endpoint: usize) *Transport {
+        return self.http_clients[endpoint / http.max_endpoints];
+    }
+
+    fn destroyClients(self: Connections, gpa: std.mem.Allocator) void {
+        for (self.http_clients) |owned| destroyClient(gpa, owned);
+        gpa.free(self.http_clients);
+    }
+
+    fn createClient(self: Connections, gpa: std.mem.Allocator, io: std.Io, endpoints: usize) !*Transport {
+        const streams = std.math.cast(u32, self.call_capacity +| Population.backgroundStreams(endpoints)) orelse return error.TransportCapacityTooLarge;
         const made = try gpa.create(Transport);
         errdefer gpa.destroy(made);
-        try made.init(gpa, io, .{ .trust = trust, .proxy = proxy });
+        try made.init(gpa, io, .{ .trust = self.trust, .proxy = self.proxy, .stream_capacity = streams });
         return made;
     }
 
@@ -502,7 +577,7 @@ pub const Connections = struct {
     pub fn deinit(self: *Connections, gpa: std.mem.Allocator) void {
         for (self.servers) |*server| freeServer(gpa, server);
         gpa.free(self.servers);
-        if (self.http_client) |owned| destroyClient(gpa, owned);
+        self.destroyClients(gpa);
         if (self.scratch) |owned| destroyScratch(gpa, owned);
         self.* = .{};
     }
@@ -584,7 +659,7 @@ test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
     defer runtime.deinit(gpa);
     settings.deinit();
     const web = runtime.find("web").?.sendable().?;
-    try std.testing.expectEqual(runtime.http_client.?, web.transport);
+    try std.testing.expectEqual(runtime.find("slow").?.sendable().?.transport, web.transport);
     try std.testing.expect(web.endpoint != runtime.find("slow").?.sendable().?.endpoint);
     try std.testing.expectEqualStrings("web-key", web.bearer_token);
     const local = runtime.find("local").?;
@@ -650,4 +725,18 @@ test "a server without a token sends what its sign-in file holds, and a refused 
     signed.refused(after.generation.?, .unauthorized);
     try std.testing.expectEqual(Server.HttpTarget{ .sign_in = .refused }, server.httpTarget().?);
     try std.testing.expectEqual(@as(?Transport.Server, null), server.sendable());
+}
+
+test "MCP startup assigns every HTTP endpoint a transport across complete and partial batches" {
+    const gpa = std.testing.allocator;
+    for ([_]usize{ 0, 1, http.max_endpoints, http.max_endpoints + 1, 2 * http.max_endpoints }) |count| {
+        var connections: Connections = .{ .call_capacity = 100 };
+        connections.http_clients = try connections.createClients(gpa, std.testing.io, count);
+        defer connections.destroyClients(gpa);
+        for (0..count) |index| {
+            const transport = connections.clientFor(index);
+            _ = try transport.addServer("http://127.0.0.1:1/mcp");
+            if (index != 0) try std.testing.expectEqual(index % http.max_endpoints == 0, transport != connections.clientFor(index - 1));
+        }
+    }
 }
