@@ -386,6 +386,13 @@ class WorkflowEntrypointsTest(unittest.TestCase):
                 if path.name != "promote.yml":
                     self.assertNotRegex(path.read_text(), r"github\.event_name\s*==\s*[\"']schedule[\"']")
 
+    def test_no_workflow_triggers_on_pull_request_target(self):
+        # GitHub: the default Actions policy refuses pull_request_target on public repositories,
+        # so such a run ends in startup_failure with no jobs and no log.
+        for path in sorted(Path(".github/workflows").glob("*.y*ml")):
+            with self.subTest(workflow=path.name):
+                self.assertNotIn("pull_request_target", path.read_text())
+
     def test_removed_scheduled_wrappers_have_no_live_references(self):
         removed = ("daily-macos.yml", "cold-acceptance.yml",
                    "Daily changed-main macOS", "Scheduled cold acceptance")

@@ -109,12 +109,13 @@ fn parseRecords(comptime generation: bool, scratch: std.mem.Allocator, body: []c
                     kept.* = record;
                     owners.getPtr(id).?.* = name;
                 } else {
+                    try models.ensureUnusedCapacity(1);
+                    try owners.ensureUnusedCapacity(1);
                     const owned = try scratch.dupe(u8, id);
-                    errdefer scratch.free(owned);
                     entry.id = owned;
                     entry.openai_listed = openai;
-                    try models.put(owned, record);
-                    try owners.put(owned, name);
+                    models.putAssumeCapacityNoClobber(owned, record);
+                    owners.putAssumeCapacityNoClobber(owned, name);
                 }
             }
         }
@@ -385,6 +386,35 @@ test "models dev openai wins otherwise the provider first by name wins, whatever
     try std.testing.expectEqualStrings("z", entries[1].id);
     try std.testing.expectEqual(@as(?u32, 3), entries[1].context_window);
     try std.testing.expect(entries[1].openai_listed);
+}
+
+test "models dev parse releases everything when any allocation fails, with shared ids across providers" {
+    const body =
+        \\{"later":{"models":{"z":{"limit":{"context":4}},"a":{"limit":{"context":5}}}},
+        \\"openai":{"models":{"z":{"limit":{"context":3}}}},
+        \\"earlier":{"models":{"z":{"limit":{"context":1}},"a":{"limit":{"context":2}}}}}
+    ;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const entries = try parse(allocator, body);
+            defer {
+                for (entries) |entry| allocator.free(entry.id);
+                allocator.free(entries);
+            }
+        }
+    }.run, .{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const records = try parseForGeneration(allocator, body);
+            defer {
+                for (records) |record| {
+                    allocator.free(record.model.id);
+                    releaseMetadata(true, allocator, record);
+                }
+                allocator.free(records);
+            }
+        }
+    }.run, .{});
 }
 
 test "models dev unions listed efforts drops unknowns and ignores other options" {

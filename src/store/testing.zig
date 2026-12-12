@@ -1765,6 +1765,10 @@ pub fn settleCompactionForTesting(storage: *Store, tmp: *std.testing.TmpDir, bin
             .function_call => ",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{}\"",
             .compaction => ",\"encrypted_content\":\"opaque\"",
             .web_search_call => ",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"q\"}",
+            .reasoning_deadline => ",\"deadline\":\"2026-12-13T01:41:46Z\",\"reason\":\"activated\"",
+            .current_time_reminder => ",\"current_time\":\"2026-12-12T02:07:50Z\"",
+            .clock_call => ",\"call_id\":\"k\"",
+            .clock_call_output => ",\"call_id\":\"k\",\"output\":\"2026-12-12T02:07:51Z\"",
             .message => ",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]",
         };
         var item_buffer: [256]u8 = undefined;
