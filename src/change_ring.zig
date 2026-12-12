@@ -14,7 +14,11 @@ pub const Touched = struct {
     controlled_all: bool = false,
     everything: bool = false,
 
-    pub fn needsEntry(self: *Touched, id: []const u8) bool {
+    pub fn touch(self: *Touched, id: []const u8, workspace: u64) void {
+        if (self.needsEntry(id)) self.add(.{ .session = id[0..id_bytes].*, .workspace = workspace });
+    }
+
+    fn needsEntry(self: *Touched, id: []const u8) bool {
         if (self.everything or self.contains(id)) return false;
         if (id.len != id_bytes or self.count == max) {
             self.everything = true;
@@ -40,7 +44,7 @@ pub const Touched = struct {
         return true;
     }
 
-    pub fn contains(self: *const Touched, id: []const u8) bool {
+    fn contains(self: *const Touched, id: []const u8) bool {
         for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return true;
         return false;
     }
@@ -285,7 +289,7 @@ pub const SessionToken = struct {
 
 fn touchedOf(workspace: u64, ids: []const []const u8) Touched {
     var result: Touched = .{};
-    for (ids) |id| if (result.needsEntry(id)) result.add(.{ .session = id[0..id_bytes].*, .workspace = workspace });
+    for (ids) |id| result.touch(id, workspace);
     return result;
 }
 
@@ -413,7 +417,7 @@ test "a move names one touched Session, or every one when it names none" {
 
 test "touching too many Sessions, or a non-Session, touches everything" {
     var many: Touched = .{};
-    for ([_][]const u8{ "000001", "000002", "000003", "000004", "000005" }) |id| if (many.needsEntry(id)) many.add(.{ .session = id[0..id_bytes].*, .workspace = 1 });
+    for ([_][]const u8{ "000001", "000002", "000003", "000004", "000005" }) |id| many.touch(id, 1);
     try std.testing.expect(many.everything);
     try std.testing.expect(touchedOf(1, &.{"short"}).everything);
     try std.testing.expectEqual(@as(u8, 1), touchedOf(1, &.{ "k7m2qx", "k7m2qx" }).count);
