@@ -1,0 +1,223 @@
+[
+  {
+    "name": "quiet-sidebar",
+    "size": "140x40",
+    "files": {
+      "png": "quiet-sidebar@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "The collapsed family keeps its child and attention counts. Narrow terminals show only the conversation.",
+    "cells_sha256": "ac171b1dee1b07b5d39ea078f06e16201afa9768c1af01f66413ce8545442107"
+  },
+  {
+    "name": "quiet-sidebar",
+    "size": "46x30",
+    "files": {
+      "png": "quiet-sidebar@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "The collapsed family keeps its child and attention counts. Narrow terminals show only the conversation.",
+    "cells_sha256": "6e32d0063e3cea58d2defcb452d27267f1a7427fa5f397eef09a8f69903a107d"
+  },
+  {
+    "name": "quiet-sidebar-expanded",
+    "size": "140x40",
+    "files": {
+      "png": "quiet-sidebar-expanded@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Expand the family and check that only quiet children dim",
+    "cells_sha256": "5eb3967163b991cbb4b78a5640381e8a1ba18a2965545a77a59b5916e148c773"
+  },
+  {
+    "name": "archived-view",
+    "size": "140x40",
+    "files": {
+      "png": "archived-view@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+    "cells_sha256": "4613597bfee55b0846fb0dba4bf65f8840bfcecb22a43199e76926633db37846"
+  },
+  {
+    "name": "archived-view",
+    "size": "46x30",
+    "files": {
+      "png": "archived-view@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+    "cells_sha256": "aa555e10b64ffdab8815aafd201b7f34b856421e1ef29c96b8eeabc77078bf5b"
+  },
+  {
+    "name": "chat-effort",
+    "size": "140x40",
+    "files": {
+      "png": "chat-effort@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "5b4f79e0bb94cc5528ff9fe0f8377a61ab25b84a11a86eaed47a8dfb31aea983"
+  },
+  {
+    "name": "chat-effort",
+    "size": "46x30",
+    "files": {
+      "png": "chat-effort@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
+    "cells_sha256": "adff43b6288df1a37c23b94b63d6ec95c9694de68648a22d174ff8ea5c9f2d8d"
+  },
+  {
+    "name": "model-refused-picker",
+    "size": "140x40",
+    "files": {
+      "png": "model-refused-picker@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Model picker marks the refused pair with a quiet refused earlier note and keeps the row selectable. Narrowed at 46x30: the note is cut to refused there, so that size expects refused and not refused earlier; 140x40 expects the full note",
+    "cells_sha256": "7304ff4b07706e7bae728dec7de35512e7f1413d246d707863c183a80e3da012"
+  },
+  {
+    "name": "model-refused-picker",
+    "size": "46x30",
+    "files": {
+      "png": "model-refused-picker@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Model picker marks the refused pair with a quiet refused earlier note and keeps the row selectable. Narrowed at 46x30: the note is cut to refused there, so that size expects refused and not refused earlier; 140x40 expects the full note",
+    "cells_sha256": "1e05ef38ef86ae714f78c4d5e33da6cbb1cff8626ae5114978b5e5033fa076bd"
+  },
+  {
+    "name": "long-labels",
+    "size": "140x40",
+    "files": {
+      "png": "long-labels@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "50c-long-label",
+    "cells_sha256": "d3bf85cd0a4e4d3bf0ace5379f706fa9199b95deffb7e4453df962357183f66e"
+  },
+  {
+    "name": "long-labels",
+    "size": "46x30",
+    "files": {
+      "png": "long-labels@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "50c-long-label",
+    "cells_sha256": "03f6f838a3fa4e951d12c00b79212c6ef4e4abe14b411661fce5dcb689fe1236"
+  },
+  {
+    "name": "chat-sidebar-rows",
+    "size": "140x40",
+    "files": {
+      "png": "chat-sidebar-rows@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "51e-chat-sidebar-populated",
+    "cells_sha256": "a6216b22bdc15001a6255fce278bbf82b1a5a852ca6b6317d8fb0dcc082bdde0"
+  },
+  {
+    "name": "focus-chat",
+    "size": "140x40",
+    "files": {
+      "png": "focus-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Comparison screen: chat input focused with bright box edge and caret, list selection inactive.",
+    "cells_sha256": "8dac404aa7f0851bd9f179e2eb6f06e85c531e14839c87d9c80d300ef7e50993"
+  },
+  {
+    "name": "left-to-list",
+    "size": "140x40",
+    "files": {
+      "png": "left-to-list@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+    "cells_sha256": "8030698136ae24623f1329d44cc512794066b4fe27477d5c7e76b8576d41dad2"
+  },
+  {
+    "name": "left-to-list",
+    "size": "46x30",
+    "files": {
+      "png": "left-to-list@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Left on an empty draft focuses the list beside a wide chat, keeping the feed; narrow has no list beside the chat, so Left leaves it. Esc always leaves.",
+    "cells_sha256": "35d5d6dec4b8eb7009d74d2388756a201e5ff87c2c814563f7cd5a5cdb675434"
+  },
+  {
+    "name": "focus-list-A",
+    "size": "140x40",
+    "files": {
+      "png": "focus-list-A@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Ship A: focused list row, no chat caret, quiet box edge, unchanged feed.",
+    "cells_sha256": "f0893d44476dd98dd2ed2ae798d2b394fb11c1d6f8f5ac2affe4ce873e3c7627"
+  },
+  {
+    "name": "list-to-chat",
+    "size": "140x40",
+    "files": {
+      "png": "list-to-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "19313e216e0b6e175b716a7756135fb87cd758ab",
+    "note": "Right on the open row returns to its retained input, without reopening the feed.",
+    "cells_sha256": "b8d3abbd908f8dbefd13570f1fd6357dd4fdfe6ad3bd0df1002638e9bca25cc2"
+  }
+]
