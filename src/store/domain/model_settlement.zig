@@ -32,6 +32,7 @@ const rsql = @import("../rsql.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_schema = @import("../schema.zig");
 const rules = @import("../rules/rule.zig");
+const session_inbox = @import("session_inbox.zig");
 const action_domain = @import("action.zig");
 const app_call_domain = @import("app_call.zig");
 const command_domain = @import("command.zig");
@@ -167,8 +168,22 @@ fn checkAttemptHeld(self: *Store, binding: AttemptBinding) !ModelOperationKind {
 pub noinline fn readAttemptKind(entry: *const store_core.Entry, binding: AttemptBinding) !ModelOperationKind {
     var a: store_access.Access(.read, error{}) = .open(entry);
     defer a.deinit();
-    return attemptKind(&a, binding);
+    var found: attempt_standing.Result = undefined;
+    var owed: owed_stop_on_call.Result = null;
+    queueAttemptKind(&a, binding, &found);
+    if (!entry.store.links().stopsQuiet()) a.read(owed_stop_on_call, .{ .operation_id = binding.operation_id }, &owed);
+    try runOperationRead(&a);
+    const kind = try attemptKindOf(found, binding);
+    if (owed != null) return error.SupersededByControl;
+    return kind;
 }
+
+const owed_stop_on_call = rsql.Read(.{
+    .sql = "SELECT f.inbox_id FROM model_call o JOIN session_inbox f ON f.target_ref=o.session_ref WHERE o.operation_id=?1 AND " ++ session_inbox.openStop("f.") ++ " LIMIT 1",
+    .Args = struct { operation_id: u64 },
+    .Row = struct { inbox_id: rsql.Positive },
+    .cardinality = .optional,
+});
 
 const standing_columns = "o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved,o.interrupted_by_command_key IS NOT NULL AS interrupted";
 

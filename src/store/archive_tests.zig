@@ -375,7 +375,7 @@ test "Session archive preserves child organization and suppresses owed endings" 
 test "Session archive ending causality survives restored parents and ordinary child stops" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            const Ordering = enum { backlog, ordinary_stop_in_flight, answer_after_owed_stop, fresh_after_restore };
+            const Ordering = enum { backlog, ordinary_stop_in_flight, close_before_owed_stop, fresh_after_restore };
             inline for (std.meta.tags(Ordering)) |ordering| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -411,8 +411,8 @@ test "Session archive ending causality survives restored parents and ordinary ch
                     try std.testing.expectEqual(protocol.SessionStopCompletion.pending, storage.stopSession(&stop, .{}).accepted.completion);
                     try std.testing.expect(!try storage.deliverChildEnding(child_model.?.turn_id, .{}));
                     try std.testing.expectEqual(action.ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(child_action.?, .cancelled, "Bash stopped.", .{})).outcome);
-                } else if (ordering == .answer_after_owed_stop) {
-                    try std.testing.expectError(error.SupersededByControl, finishAnswer(&storage, &tmp, child_model.?));
+                } else if (ordering == .close_before_owed_stop) {
+                    try finishAnswer(&storage, &tmp, child_model.?);
                     try std.testing.expect(!try storage.deliverChildEnding(child_model.?.turn_id, .{}));
                     try drainChildStop(&storage);
                 } else {
@@ -427,17 +427,20 @@ test "Session archive ending causality survives restored parents and ordinary ch
                 opened = false;
                 try testing.testingStore(case, &storage, &tmp, std.testing.io);
                 opened = true;
-                try std.testing.expect(try storage.deliverChildEnding(child_model.?.turn_id, .{}));
+                const delivered = try storage.deliverChildEnding(child_model.?.turn_id, .{});
+                try std.testing.expectEqual(ordering != .close_before_owed_stop, delivered);
                 const expected_pending: u64 = if (ordering == .fresh_after_restore) 1 else 0;
                 try std.testing.expectEqual(expected_pending, (try storage.inspectSessionForTesting(family.parent.slice())).pending_messages);
-                const forward = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedEndingForward).forward;
-                try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
-                const page = try store_core.activityPageForTesting(&storage, .{ .session = family.parent, .kinds = .initOne(.turn_ended) });
-                var forwarded: usize = 0;
-                for (page.items[0..page.count]) |item| {
-                    if (item.value.turn_ended.session.eql(family.child.slice())) forwarded += 1;
+                if (ordering != .close_before_owed_stop) {
+                    const forward = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedEndingForward).forward;
+                    try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
+                    const page = try store_core.activityPageForTesting(&storage, .{ .session = family.parent, .kinds = .initOne(.turn_ended) });
+                    var forwarded: usize = 0;
+                    for (page.items[0..page.count]) |item| {
+                        if (item.value.turn_ended.session.eql(family.child.slice())) forwarded += 1;
+                    }
+                    try std.testing.expectEqual(@as(usize, 1), forwarded);
                 }
-                try std.testing.expectEqual(@as(usize, 1), forwarded);
                 try expectState(&storage, family.child.slice(), .active);
                 if (ordering != .fresh_after_restore) try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
             }

@@ -1747,7 +1747,7 @@ fn stopObservation(row: *const stop_selection.Row) SessionStopObservation {
 
 pub const StopSession = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .calls = .{.paged}, .tree = .{.paged}, .cancel = .{.branch}, .page = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .tree = .{.paged}, .cancel = .{.branch}, .page = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
@@ -1785,7 +1785,7 @@ pub const StopSession = struct {
     interrupted: stop_interrupted.Result = undefined,
     answer: StoredAnswer = undefined,
     cancellation: content_domain.Import = unattempted_stop_content,
-    walk: union(enum) { calls: turn_domain.running_tree_calls.Result, descendants: turn_domain.unowed_descendants.Result, cancel: CancelChunk } = .{ .cancel = .{} },
+    walk: union(enum) { descendants: turn_domain.unowed_descendants.Result, cancel: CancelChunk } = .{ .cancel = .{} },
     reply: SessionStopReply = undefined,
     trace: ?store_core.ControlTrace = null,
 
@@ -1816,7 +1816,6 @@ pub const StopSession = struct {
                 _ = try content_domain.importBytes(r, &t.cancellation, unattempted_stop_text);
                 return t.cancelPage(r);
             },
-            .calls => return t.interruptTreeCalls(r),
             .tree => return t.oweDescendants(r),
             .page => return t.cancelPage(r),
         }
@@ -1877,23 +1876,11 @@ pub const StopSession = struct {
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
-        if (found.has_children) return t.readTreeCalls(r);
+        if (found.has_children) {
+            try turn_domain.queueOwedLevel(r, &head.ref, stop_position, found.unowed_children);
+            return t.readDescendants(r);
+        }
         return t.afterTree(r);
-    }
-
-    fn readTreeCalls(t: *StopSession, r: *transition.Round(StopSession)) transition.Next(StopSession) {
-        t.walk = .{ .calls = .{} };
-        r.read(turn_domain.running_tree_calls, .{ .stopper = t.input.session }, &t.walk.calls);
-        return .{ .round = .calls };
-    }
-
-    fn interruptTreeCalls(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
-        const found = &t.target.?;
-        const page = t.walk.calls;
-        for (page.slice()) |row| try interrupt_operation.queue(r, .{ .operation_id = row.operation_id.get(), .command_key = t.input.key, .session = row.session });
-        if (page.len == turn_domain.call_page) return t.readTreeCalls(r);
-        try turn_domain.queueOwedLevel(r, &found.session.ref, (try r.positions(found.session)).firstTaken(), found.unowed_children);
-        return t.readDescendants(r);
     }
 
     fn readDescendants(t: *StopSession, r: *transition.Round(StopSession)) transition.Next(StopSession) {
