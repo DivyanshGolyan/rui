@@ -478,6 +478,7 @@ fn waitingSql(comptime state: []const u8) []const u8 {
 pub const first_waiting_sql = "(SELECT min(m.admission_id) FROM admission m @index(admission_session_order) WHERE m.session_ref=s_state.session_ref AND " ++ waitingSql("s_state") ++ ")";
 
 const picked_queue = rsql.Read(.{
+    .loop_debt = true,
     .sql = "SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry " ++
         "FROM session_state waiting JOIN admission m @index(admission_session_order) ON m.session_ref=waiting.session_ref " ++
         "WHERE waiting.session_ref=?1 AND " ++ waitingSql("waiting"),
