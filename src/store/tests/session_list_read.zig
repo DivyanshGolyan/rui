@@ -153,3 +153,23 @@ test "a session list page reports a further page only when a ninth Session follo
         }
     }.run);
 }
+
+test "a Session whose state row a database team deleted leaves the other Sessions on its list page readable" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const gone = try configureTestSession(&storage, "state-gone");
+            _ = try configureTestSession(&storage, "state-kept");
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{gone.slice()});
+            var pages: session_list_read.Scratch = undefined;
+            var page: PageRecorder = .{};
+            try storage.readSessionList(&.{}, &page, &pages);
+            try std.testing.expectEqual(@as(usize, 2), page.rows);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
