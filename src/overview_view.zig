@@ -4227,16 +4227,28 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
     const glyphs = if (caps.unicode) unicode_glyphs else ascii_glyphs;
     const total = measured(caps, glyphs, bytes);
     const shown = text_cut.plan(total, room, .of(caps.unicode), .unicode);
-    const cut_mark = shown.mark;
-    const budget = shown.budget;
-    var out = try arena.alloc(u8, bytes.len * 3 + cut_mark.len);
-    var used: usize = 0;
+    return fitWindow(arena, caps, bytes, .{
+        .skip = if (keep == .tail) total - shown.budget else 0,
+        .budget = shown.budget,
+        .before = if (keep == .tail) shown.mark else "",
+        .after = if (keep == .head) shown.mark else "",
+    }, source_span);
+}
+
+const TextWindow = struct {
+    skip: usize,
+    budget: usize,
+    before: []const u8,
+    after: []const u8,
+};
+
+fn fitWindow(arena: Allocator, caps: Caps, bytes: []const u8, window: TextWindow, source_span: ?ByteSpan) error{OutOfMemory}!MarkedPiece {
+    const glyphs = if (caps.unicode) unicode_glyphs else ascii_glyphs;
+    var out = try arena.alloc(u8, bytes.len * 3 + window.before.len + window.after.len);
+    @memcpy(out[0..window.before.len], window.before);
+    var used = window.before.len;
     var cells: usize = 0;
-    if (keep == .tail) {
-        @memcpy(out[0..cut_mark.len], cut_mark);
-        used = cut_mark.len;
-    }
-    var skip = if (keep == .tail) total - budget else 0;
+    var skip = window.skip;
     var pieces: Pieces = .{ .bytes = bytes, .caps = caps, .glyphs = glyphs };
     var displayed: ?ByteSpan = null;
     while (true) {
@@ -4246,7 +4258,7 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
             skip -|= piece.cells;
             continue;
         }
-        if (cells + piece.cells > budget) break;
+        if (cells + piece.cells > window.budget) break;
         const display_start = used;
         @memcpy(out[used..][0..piece.bytes.len], piece.bytes);
         used += piece.bytes.len;
@@ -4257,11 +4269,10 @@ pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize
             }
         }
     }
-    if (keep == .head) {
-        @memcpy(out[used..][0..cut_mark.len], cut_mark);
-        used += cut_mark.len;
-    }
-    return .{ .piece = .{ .bytes = out[0..used], .cells = cells + text_cut.cells(cut_mark, .unicode) }, .span = displayed };
+    @memcpy(out[used..][0..window.after.len], window.after);
+    used += window.after.len;
+    cells += text_cut.cells(window.before, .unicode) + text_cut.cells(window.after, .unicode);
+    return .{ .piece = .{ .bytes = out[0..used], .cells = cells }, .span = displayed };
 }
 
 fn measured(caps: Caps, glyphs: Glyphs, bytes: []const u8) usize {
@@ -4594,7 +4605,7 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
         const show_badge = badge_width + 3 <= available;
         const room = available -| (if (show_badge) badge_width else 0);
         const used = if (row.kind == .label)
-            try putMarked(&built, arena, caps, 3, row.snippet.slice(), room, &row.highlights, .strong)
+            try putMarked(&built, 3, row.snippet.slice(), room, &row.highlights, .strong)
         else
             try built.put(3, name, room, .{ .colour = .strong });
         if (show_badge) _ = try built.put(3 + used, badge, badge_width, .{ .colour = .quiet });
@@ -4607,17 +4618,45 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
             .label => "Chat name",
         };
         column += try built.put(column, kind, width -| column -| 1, .{ .colour = .quiet });
-        if (row.kind != .label) _ = try putMarked(&built, arena, caps, column, row.snippet.slice(), width -| column -| 1, &row.highlights, .ink);
+        if (row.kind != .label) _ = try putMarked(&built, column, row.snippet.slice(), width -| column -| 1, &row.highlights, .ink);
     }
     return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .target = .{ .search_result = .{ .generation = search.generation, .target = row.target } } };
 }
 
-fn putMarked(built: *Spans, arena: Allocator, caps: Caps, column: usize, text: []const u8, room: usize, highlights: *const @import("session_search.zig").Highlights, colour: @FieldType(Style, "colour")) error{OutOfMemory}!usize {
-    const piece = (try fittedMarked(arena, caps, text, room, .head, null)).piece;
+fn searchWindow(built: *const Spans, text: []const u8, room: usize, highlights: []const @import("session_search.zig").Highlight) TextWindow {
+    var pieces: Pieces = .{ .bytes = text, .caps = built.caps, .glyphs = built.glyphs };
+    var total: usize = 0;
+    var first: usize = 0;
+    var end: usize = 0;
+    var next: usize = 0;
+    while (pieces.next()) |piece| {
+        if (pieces.at <= highlights[0].offset) first += piece.cells;
+        total += piece.cells;
+        while (next < highlights.len and pieces.at >= highlights[next].offset + highlights[next].length) : (next += 1) {
+            if (next == 0 or total - first <= room) end = total;
+        }
+    }
+    const matched = end - first;
+    const spare = room -| matched;
+    const left = @min(first, @max(spare / 2, spare -| (total - end)));
+    const before = text_cut.plan(first, left, built.script(), .unicode);
+    const after = text_cut.plan(total - end, spare - left, built.script(), .unicode);
+    return .{
+        .skip = first - before.budget,
+        .budget = before.budget + @min(room, matched) + after.budget,
+        .before = before.mark,
+        .after = after.mark,
+    };
+}
+
+fn putMarked(built: *Spans, column: usize, text: []const u8, room: usize, highlights: *const @import("session_search.zig").Highlights, colour: @FieldType(Style, "colour")) error{OutOfMemory}!usize {
+    if (room == 0 or highlights.count == 0) return built.put(column, text, room, .{ .colour = colour });
+    const window = searchWindow(built, text, room, highlights.slice());
+    const piece = (try fitWindow(built.arena, built.caps, text, window, null)).piece;
     var used: usize = 0;
     var at: usize = 0;
     for (highlights.slice()) |highlight| {
-        const span = (try fittedMarked(arena, caps, text, room, .head, .{ .start = highlight.offset, .len = highlight.length })).span orelse continue;
+        const span = (try fitWindow(built.arena, built.caps, text, window, .{ .start = highlight.offset, .len = highlight.length })).span orelse continue;
         if (span.start < at) continue;
         const before = piece.bytes[at..span.start];
         const matched = piece.bytes[span.start..][0..span.len];
@@ -12830,56 +12869,31 @@ test "overview search renders result lines and search control" {
     try std.testing.expect((try styleOf(empty_line.segments, "No matching chats")).colour == .quiet);
 }
 
-test "a search result centers its matches in the cells left for the name or excerpt" {
-    const search = @import("overview_search.zig");
+test "a search result centers its matches in the available cells and bolds only the visible query words" {
+    const search_module = @import("overview_search.zig");
     const Case = struct {
-        kind: @FieldType(search.Row, "kind"),
         width: u16,
+        kind: @FieldType(search_module.Row, "kind"),
+        text: []const u8 = "a long prefix abcdef ready ghijkl",
+        query: []const u8 = "ready",
+        bold: []const []const u8 = &.{"ready"},
         shown: []const u8,
         unicode: bool = true,
         archived: bool = false,
-        bold: []const u8 = "ready",
     };
     for ([_]Case{
         .{ .kind = .assistant, .width = 31, .shown = "Assistant · …def ready ghi…" },
         .{ .kind = .label, .width = 28, .archived = true, .shown = "▪ …def ready ghi… Archived" },
         .{ .kind = .label, .width = 17, .unicode = false, .shown = "* ... ready ..." },
         .{ .kind = .label, .width = 9, .shown = "▪ ready" },
-        .{ .kind = .label, .width = 7, .shown = "▪ rea", .bold = "rea" },
-    }) |case| {
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        const text = "a long prefix abcdef ready ghijkl";
-        const row: search.Row = .{
-            .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 },
-            .label = try search.Label.from(text),
-            .snippet = try search.Snippet.from(text),
-            .highlights = .of(&.{.{ .offset = 21, .length = 5 }}),
-            .kind = case.kind,
-            .archived = case.archived,
-        };
-        const line = (try searchLine(arena.allocator(), .{
-            .generation = 1,
-            .query = "ready",
-            .cursor = 5,
-            .rows = &.{row},
-            .selected = 0,
-            .status = .ready,
-            .catching_up = false,
-            .limited = false,
-        }, @intFromBool(case.kind != .label), case.width, .{ .unicode = case.unicode })).?;
-        try expectLine(line.segments, case.width, &.{case.shown});
-        try std.testing.expect((try styleOf(line.segments, case.bold)).bold);
-    }
-}
-
-test "a search result bolds every query word its excerpt shows, and only those, at any width" {
-    const search_module = @import("overview_search.zig");
-    const Case = struct { width: u16, kind: @FieldType(search_module.Row, "kind"), bold: []const []const u8 };
-    for ([_]Case{
-        .{ .width = 40, .kind = .label, .bold = &.{ "Chief", "of", "Staff" } },
-        .{ .width = 14, .kind = .label, .bold = &.{ "Chief", "of" } },
-        .{ .width = 60, .kind = .user, .bold = &.{ "Chief", "of", "Staff" } },
+        .{ .kind = .label, .width = 7, .shown = "▪ rea", .bold = &.{"rea"} },
+        .{ .kind = .label, .width = 4, .shown = "▪", .bold = &.{} },
+        .{ .kind = .label, .width = 14, .text = "abcde 界 ready", .shown = "▪ … 界 ready" },
+        .{ .kind = .label, .width = 9, .text = "abcde e\u{301} ghijkl", .query = "e", .shown = "▪ … e\u{301} …", .bold = &.{"e\u{301}"} },
+        .{ .kind = .label, .width = 40, .text = "Chief of Staff", .query = "chief of staff", .shown = "▪ Chief of Staff", .bold = &.{ "Chief", "of", "Staff" } },
+        .{ .kind = .label, .width = 14, .text = "Chief of Staff", .query = "chief of staff", .shown = "▪ Chief of …", .bold = &.{ "Chief", "of" } },
+        .{ .kind = .user, .width = 60, .text = "Chief of Staff", .query = "chief of staff", .shown = "User · Chief of Staff", .bold = &.{ "Chief", "of", "Staff" } },
+        .{ .kind = .call, .width = 21, .text = "a long prefix Chief of Staff", .query = "chief of", .shown = "Tool · …Chief of…", .bold = &.{ "Chief", "of" } },
     }) |case| {
         var state: State = undefined;
         try testInit(&state, .{ .home = "/h" });
@@ -12889,18 +12903,22 @@ test "a search result bolds every query word its excerpt shows, and only those, 
         var search: search_module.Search = .{};
         state.search = &search;
         _ = search.step(.{ .open = false });
-        _ = search.step(.{ .typed = .{ .text = "chief of staff", .cursor = 14 } });
+        _ = search.step(.{ .typed = .{ .text = case.query, .cursor = case.query.len } });
         const work = search.step(.take_work).work.?;
+        const cursor = @import("session_search_cursor.zig");
+        const words = try cursor.Terms.parse(case.query);
+        const excerpt = cursor.excerpt(case.text, words.slice()[0], words.slice()).?;
         const row: search_module.Row = .{
             .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 },
-            .label = try search_module.Label.from("Chief of Staff"),
-            .snippet = try search_module.Snippet.from("Chief of Staff"),
-            .highlights = .of(&.{ .{ .offset = 0, .length = 5 }, .{ .offset = 6, .length = 2 }, .{ .offset = 9, .length = 5 } }),
+            .label = try search_module.Label.from(case.text),
+            .snippet = try search_module.Snippet.from(case.text),
+            .highlights = excerpt.highlights,
             .kind = case.kind,
-            .archived = false,
+            .archived = case.archived,
         };
         _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
-        const line = (try Lines.at(arena.allocator(), &state, @intFromBool(case.kind != .label), case.width, .{}, 0)).?;
+        const line = (try Lines.at(arena.allocator(), &state, @intFromBool(case.kind != .label), case.width, .{ .unicode = case.unicode }, 0)).?;
+        try expectLine(line.segments, case.width, &.{case.shown});
         var bold: [8][]const u8 = undefined;
         var count: usize = 0;
         for (line.segments) |segment| if (segment.style.bold) {
