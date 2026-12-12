@@ -258,6 +258,17 @@ fn refuses(comptime expect: rsql.Expect) bool {
     };
 }
 
+const RowGuard = struct { rows: u64, at_most: bool };
+
+fn rowGuard(comptime expect: rsql.Expect, target: anytype) ?RowGuard {
+    if (comptime refuses(expect)) return null;
+    return switch (expect) {
+        .exact => |exact| .{ .rows = exact.rows, .at_most = false },
+        .counted => .{ .rows = target.counted, .at_most = false },
+        .at_most => |rows| .{ .rows = rows, .at_most = true },
+    };
+}
+
 fn identityMarks(took: bool, issued: anytype, fence_saves_marks: bool) ?store_core.IdentityMarks.Args {
     if (fence_saves_marks or !took) return null;
     var marks: store_core.IdentityMarks.Args = undefined;
@@ -333,6 +344,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 none: void,
             },
             borrowed: Borrowed = .{},
+            guarded: bool = false,
         };
 
         pub fn open(entry: *const store_core.Entry) Self {
@@ -841,7 +853,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .sqlite => .sqlite,
                 .mysql => |*mysql| mysql.loopPlanner(now),
             }, args);
-            const fits = a.store.engine.fits(S, args, now) catch |err| {
+            const guard = if (comptime S.kind == .write and !reads_only) rowGuard(S.expect, target) else null;
+            const fits = a.store.engine.fits(S, args, now, if (guard != null) engine.Engine.row_guard_bytes else 0) catch |err| {
                 a.failure = err;
                 return false;
             };
@@ -854,7 +867,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 return false;
             };
             slot.borrowed = .of(S.Args, args);
-            if (comptime S.kind == .write and !reads_only and refuses(S.expect)) a.store.engine.keepCommitOut();
+            if (guard) |g| slot.guarded = a.store.engine.guardRows(g.rows, g.at_most);
+            if (comptime S.kind == .write and !reads_only) if (refuses(S.expect) or !slot.guarded) a.store.engine.keepCommitOut();
             a.queued += 1;
             return true;
         }
@@ -965,6 +979,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
+                    if (entry.guarded) try a.store.engine.stepGuard();
                     const expected: pass_plan.Expect = switch (S.expect) {
                         .exact => |guard| .{ .exact = guard.rows },
                         .at_most => |rows| .{ .at_most = rows },

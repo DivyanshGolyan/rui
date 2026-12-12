@@ -367,26 +367,57 @@ pub fn noteIdentityPass(self: *Mysql) void {
     if (is_test) self.state.testing_shape.identity_passes += 1;
 }
 
-pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
+pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, extra: usize) Failure!bool {
     try self.check();
-    const n = try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
+    const n = extra + try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
     if (self.state.long_query) return false;
     return self.state.connection.batchLen() == 0 or n + 1 <= self.state.connection.batchRoom();
 }
 
 pub const fence_bytes = blk: {
-    var n = "UPDATE store SET commit_seq=IF(epoch= AND commit_seq=,commit_seq+1,NULL) WHERE slot=1;".len + 2 * 20;
+    var n = "UPDATE store SET commit_seq=IF(epoch= AND commit_seq=,commit_seq+1,NULL) WHERE slot=1;".len + 2 * 20 + fence_guard.len;
     for (engine.issued_identities) |issued| n += ",=".len + issued.mark().len + 20;
     break :blk n;
 };
 
 // MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
 // server runs nothing after it in the message.
+const fence_refused: u16 = 1048;
+// MySQL: a write that changes the wrong number of rows is no error, so COMMIT later in the same message would
+// still run. ROW_COUNT() is the previous statement's count, the same one its OK packet reports; outside the
+// bound it hands JSON_EXTRACT an empty document, error 3141, and the server runs nothing after it.
+fn rowGuard(comptime compare: []const u8) []const u8 {
+    return "DO JSON_EXTRACT(IF(ROW_COUNT()" ++ compare ++ "{d},'1',''),'$');";
+}
+const guard_refused: u16 = 3141;
+const fence_guard = std.fmt.comptimePrint(rowGuard("="), .{1});
+pub const row_guard_bytes = rowGuard("<=").len + 20;
+
+pub fn guardRows(self: *Mysql, rows: u64, at_most: bool) bool {
+    const s = self.state;
+    if (s.long_query) return false;
+    if (row_guard_bytes > s.connection.batchRoom()) return false;
+    const w = s.connection.batch();
+    (if (at_most) w.print(comptime rowGuard("<="), .{rows}) else w.print(comptime rowGuard("="), .{rows})) catch return false;
+    return true;
+}
+
+pub fn stepGuard(self: *Mysql) Failure!void {
+    switch (try self.next()) {
+        .ok => {},
+        .err => |err| {
+            const failed = self.serverError(err);
+            if (err.code != guard_refused) return failed;
+        },
+        else => return error.CorruptStore,
+    }
+}
+
 fn writeSave(s: *State) !void {
     const w = s.connection.batch();
     try w.print("UPDATE store SET commit_seq=IF(epoch={d} AND commit_seq={d},commit_seq+1,NULL)", .{ s.epoch, s.commit_seq });
     if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, value| try w.print("," ++ issued.mark() ++ "={d}", .{value - 1});
-    try w.writeAll(" WHERE slot=1;");
+    try w.writeAll(" WHERE slot=1;" ++ fence_guard);
     try s.connection.writeCommit();
 }
 
@@ -394,14 +425,15 @@ pub fn trackIssued(self: *Mysql, counters: *const engine.Marks) void {
     self.state.issued = counters;
 }
 
-fn fenceResult(stepped: Failure!u64, code: u16) Failure!void {
-    const changed = stepped catch |err| return if (err == error.StatementFailed and code == 1048) error.OwnershipLost else err;
-    if (changed != 1) return error.OwnershipLost;
+fn fenceResult(stepped: Failure!u64, code: u16) Failure!u64 {
+    return stepped catch |err| if (err == error.StatementFailed and code == fence_refused) error.OwnershipLost else err;
 }
 
 fn stepFence(self: *Mysql) Failure!void {
-    const stepped = self.stepWrite();
-    fenceResult(stepped, self.state.last_error.code) catch |err| return self.keepFailure(err);
+    const updated = self.stepWrite();
+    const changed = fenceResult(updated, self.state.last_error.code) catch |err| return self.keepFailure(err);
+    self.stepGuard() catch |err| return self.keepFailure(err);
+    if (changed != 1) return self.keepFailure(error.OwnershipLost);
 }
 
 fn keepFailure(self: *Mysql, err: Failure) Failure {
