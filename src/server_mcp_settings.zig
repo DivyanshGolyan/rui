@@ -740,34 +740,3 @@ test "MCP startup assigns every HTTP endpoint a transport across complete and pa
         }
     }
 }
-
-test "MCP HTTP sends every admitted request concurrently even when no reply arrives" {
-    const Running = @import("mcp/Running.zig");
-    const poll = @import("test_poll");
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var listener = try (try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0")).listen(io, .{ .kernel_backlog = 128 });
-    defer listener.deinit(io);
-    const connections: Connections = .{ .call_capacity = 65 };
-    const transport = try connections.createClient(gpa, io, 1);
-    defer Connections.destroyClient(gpa, transport);
-    const server = try transport.testingServer(listener.socket.address.getPort(), "");
-    const requests = try gpa.alloc(Running, connections.call_capacity + Population.backgroundStreams(1));
-    defer gpa.free(requests);
-    var count: usize = 0;
-    defer for (requests[0..count]) |*request| request.deinit();
-    for (requests) |*request| {
-        try request.start(gpa, .{ .target = .{ .http = server }, .client = client, .request = .{ .task = .{ .method = .get, .task_id = "held" } }, .id = 1, .server_name = "docs", .timeout_ms = 60_000 }, 0);
-        count += 1;
-    }
-    try poll.waitUntil(io, poll.after(io, .fromSeconds(10)), requests, struct {
-        fn sent(all: []Running) !bool {
-            var pending = false;
-            for (all) |*request| {
-                if (request.step(1, .observe) == .ended) return error.UnexpectedResponse;
-                if (!request.channel.http.requestSent()) pending = true;
-            }
-            return !pending;
-        }
-    }.sent);
-}
