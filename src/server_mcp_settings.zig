@@ -20,7 +20,8 @@ pub const spawn_transient_fds = 4;
 pub const default_timeout_ms = hs.default_mcp_call_timeout_ms;
 
 pub const Registry = struct {
-    entries: [hs.max_mcp_servers]*Server = undefined,
+    entries: []*Server = &.{},
+    next_generation: u64 = 1,
     len: usize = 0,
     retired: ?*Server = null,
 
@@ -33,17 +34,16 @@ pub const Registry = struct {
         return null;
     }
 
-    pub fn service(self: *const Registry, gpa: std.mem.Allocator, now_ms: u64) std.StaticBitSet(hs.max_mcp_servers) {
-        var ready: std.StaticBitSet(hs.max_mcp_servers) = .empty;
-        for (self.slice(), 0..) |server, index| {
-            if (server.fallback) |old| _ = old.service(gpa, now_ms);
-            if (server.service(gpa, now_ms)) ready.set(index);
-        }
+    pub fn service(self: *Registry, gpa: std.mem.Allocator, server: *Server, now_ms: u64) bool {
+        if (server.fallback) |old| _ = old.service(gpa, now_ms, &self.next_generation);
+        return server.service(gpa, now_ms, &self.next_generation);
+    }
+
+    pub fn serviceRetired(self: *Registry, gpa: std.mem.Allocator, now_ms: u64) void {
         var retired = self.retired;
         while (retired) |server| : (retired = server.next_retired) {
-            if (server.pins != 0) _ = server.service(gpa, now_ms);
+            if (server.pins != 0) _ = server.service(gpa, now_ms, &self.next_generation);
         }
-        return ready;
     }
 
     pub fn wakeAt(self: *const Registry) ?u64 {
@@ -61,15 +61,37 @@ pub const Registry = struct {
         return earliest;
     }
 
-    pub fn pollfds(self: *const Registry, fds: *[hs.max_mcp_servers * pollfds_per_child]std.posix.pollfd) []std.posix.pollfd {
+    pub fn pollCapacity(self: *const Registry) usize {
+        var count: usize = 0;
+        for (self.slice()) |server| {
+            count += @intFromBool(server.transport == .stdio);
+            if (server.fallback) |old| count += @intFromBool(old.transport == .stdio);
+        }
+        var retired = self.retired;
+        while (retired) |server| : (retired = server.next_retired) {
+            if (server.pins != 0) count += @intFromBool(server.transport == .stdio);
+        }
+        return count * pollfds_per_child;
+    }
+
+    pub fn pollfds(self: *const Registry, fds: []std.posix.pollfd) []std.posix.pollfd {
         var polled: usize = 0;
         for (self.slice()) |server| {
-            const child_fds = server.pollfds();
-            if (child_fds[0].fd < 0) continue;
-            @memcpy(fds[polled..][0..child_fds.len], &child_fds);
-            polled += child_fds.len;
+            polled += appendPollfds(server, fds[polled..]);
+            if (server.fallback) |old| polled += appendPollfds(old, fds[polled..]);
+        }
+        var retired = self.retired;
+        while (retired) |server| : (retired = server.next_retired) {
+            if (server.pins != 0) polled += appendPollfds(server, fds[polled..]);
         }
         return fds[0..polled];
+    }
+
+    fn appendPollfds(server: *Server, fds: []std.posix.pollfd) usize {
+        const child_fds = server.pollfds();
+        if (child_fds[0].fd < 0) return 0;
+        @memcpy(fds[0..child_fds.len], &child_fds);
+        return child_fds.len;
     }
 };
 
@@ -233,10 +255,10 @@ pub const Server = struct {
         };
     }
 
-    fn service(self: *Server, gpa: std.mem.Allocator, now_ms: u64) bool {
+    fn service(self: *Server, gpa: std.mem.Allocator, now_ms: u64, next_generation: *u64) bool {
         return switch (self.transport) {
             .http => false,
-            .stdio => |*stdio| stdio.service(gpa, self.name(), now_ms),
+            .stdio => |*stdio| stdio.service(gpa, self.name(), now_ms, next_generation),
         };
     }
 
@@ -269,11 +291,10 @@ pub const Server = struct {
 
 const Stdio = struct {
     launch: StdioLaunch,
-    next_generation: u64,
     connection: ?*Connection = null,
     lifecycle: reconnect.Slot = .{},
 
-    fn service(self: *Stdio, gpa: std.mem.Allocator, name: []const u8, now_ms: u64) bool {
+    fn service(self: *Stdio, gpa: std.mem.Allocator, name: []const u8, now_ms: u64, next_generation: *u64) bool {
         if (self.connection) |connection| {
             connection.step(now_ms);
             const state = connection.state();
@@ -282,7 +303,7 @@ const Stdio = struct {
                 .ready => .ready,
                 .closed => .{ .closed = .{ .reaped = connection.isReaped(), .drained = !connection.hasTickets() } },
             };
-            const effect = self.lifecycle.apply(event, now_ms, self.next_generation);
+            const effect = self.lifecycle.apply(event, now_ms, next_generation.*);
             if (effect == .diagnose or effect == .diagnose_and_release) {
                 stderr.diagnostic("rui: MCP stdio server {s} disconnected ({s})\n", .{ name, @tagName(state.closed) });
             }
@@ -292,9 +313,9 @@ const Stdio = struct {
             }
             return effect == .publish_ready;
         }
-        if (self.lifecycle.apply(.idle, now_ms, self.next_generation) != .launch) return false;
-        const generation = self.next_generation;
-        self.next_generation += hs.max_mcp_servers;
+        if (self.lifecycle.apply(.idle, now_ms, next_generation.*) != .launch) return false;
+        const generation = next_generation.*;
+        next_generation.* += 1;
         self.connection = Connection.start(gpa, .{
             .generation = generation,
             .argv = self.launch.argv.ptr,
@@ -303,10 +324,10 @@ const Stdio = struct {
             .client = client,
         }, now_ms) catch |err| {
             stderr.diagnostic("rui: MCP stdio server {s} could not start ({s})\n", .{ name, @errorName(err) });
-            _ = self.lifecycle.apply(.launch_failed, now_ms, self.next_generation);
+            _ = self.lifecycle.apply(.launch_failed, now_ms, next_generation.*);
             return false;
         };
-        _ = self.lifecycle.apply(.started, now_ms, self.next_generation);
+        _ = self.lifecycle.apply(.started, now_ms, next_generation.*);
         return false;
     }
 };
@@ -421,7 +442,7 @@ pub const Connections = struct {
         dest.* = .{ .timeout_ms = source.call_timeout_ms.value, .background_after_ms = backgroundAfter(settings, source) };
         dest.label.set(settings.tools.mcp.names[index].slice()) catch unreachable;
         if (source.stdio) |options| {
-            dest.transport = .{ .stdio = .{ .launch = try StdioLaunch.init(gpa, options, self.host_directory), .next_generation = index + 1 } };
+            dest.transport = .{ .stdio = .{ .launch = try StdioLaunch.init(gpa, options, self.host_directory) } };
         } else {
             dest.transport.http.url.set(source.url.slice()) catch unreachable;
             dest.transport.http.token = source.bearer_token.bytes;
