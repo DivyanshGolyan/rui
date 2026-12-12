@@ -32,7 +32,6 @@ pub const CheckHeads = struct {
 
     input: Input,
     sessions: [per_access]rsql.SessionHead = undefined,
-    ids: [per_access]change_ring.Id = undefined,
     count: usize = 0,
     derived: session_facts.Derived(per_access) = undefined,
 
@@ -44,8 +43,9 @@ pub const CheckHeads = struct {
         switch (at) {
             .unchecked => {
                 if (t.count == 0) return .{ .done = null };
-                for (t.sessions[0..t.count], t.ids[0..t.count]) |session, *id| id.* = session.ref;
-                t.derived.queue(r, t.ids[0..t.count]);
+                var ids: [per_access]change_ring.Id = undefined;
+                for (t.sessions[0..t.count], ids[0..t.count]) |session, *id| id.* = session.ref;
+                t.derived.queue(r, ids[0..t.count]);
                 return .{ .round = .derived };
             },
             .derived => {

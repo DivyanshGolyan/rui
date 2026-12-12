@@ -3249,7 +3249,7 @@ pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, hea
     var derived: session_facts.Derived(session_facts.batch) = undefined;
     derived.queue(&a, sessions);
     try entry.finish(Ordinary.none, a.run());
-    @memcpy(heads, derived.heads[0..sessions.len]);
+    for (heads[0..sessions.len], 0..) |*head, at| head.* = derived.head(at);
 }
 
 pub fn readSessionForTesting(self: *Store, session_ref: []const u8) !?CurrentConfiguration {

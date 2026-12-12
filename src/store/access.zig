@@ -94,6 +94,7 @@ pub const Positions = struct {
             .writes_context = self.context != null,
             .context = if (self.context) |context| context.text else "",
             .context_base_position = if (self.context) |context| context.base_position else 0,
+            .queue_first = open.queue_first,
             .entry_bytes = self.history.entry,
             .entry_parts = self.history.entry_parts,
             .item_bytes = self.history.item,
@@ -139,7 +140,7 @@ const record_state = rsql.Write(.{
         "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END," ++
         "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END," ++
         "history_entry_bytes=history_entry_bytes+?19,history_entry_parts=history_entry_parts+?20,history_item_bytes=history_item_bytes+?21," ++
-        "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23 " ++
+        "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23,queue_first=CASE WHEN ?6 THEN ?24 ELSE queue_first END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -165,6 +166,7 @@ const record_state = rsql.Write(.{
         item_bytes: u64,
         result_bytes: u64,
         result_parts: u64,
+        queue_first: ?u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

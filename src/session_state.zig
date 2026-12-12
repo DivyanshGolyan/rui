@@ -14,7 +14,7 @@ pub const State = struct {
     pub const in_tree: State = .{ .tree = true };
 };
 
-pub const Queue = struct { first: u64, last: u64, at: ?Admitted = null };
+pub const Queue = struct { first: u64, last: u64, at: ?Admitted = null, skills: u64 = 0 };
 
 pub const Admitted = struct { first: u64, earliest: u64 };
 
@@ -43,9 +43,9 @@ pub const Event = union(enum) {
     call_backgrounded: struct { operation: u64 },
     continuation_recorded: struct { turn: u64 },
     turn_selected: struct { turn: u64 },
-    input_admitted: struct { admission: u64, at: u64 },
+    input_admitted: struct { admission: u64, at: u64, skills: u64 = 0 },
     child_started,
-    inputs_taken: struct { through: u64, next: ?u64 },
+    inputs_taken: struct { through: u64, next: ?u64, skills: u64 = 0 },
 };
 
 pub fn proposed(operation: u64, call: bool) ?Event {
@@ -137,8 +137,13 @@ pub fn transition(state: State, event: Event) State {
                 .first = if (admitted.admission < queue.first) admitted.at else at.first,
                 .earliest = @min(at.earliest, admitted.at),
             } else null,
-        } else .{ .first = admitted.admission, .last = admitted.admission, .at = .{ .first = admitted.at, .earliest = admitted.at } },
-        .inputs_taken => |taken| next.queue = if (taken.next) |first| .{ .first = first, .last = if (next.queue) |queue| queue.last else first } else null,
+            .skills = queue.skills + admitted.skills,
+        } else .{ .first = admitted.admission, .last = admitted.admission, .at = .{ .first = admitted.at, .earliest = admitted.at }, .skills = admitted.skills },
+        .inputs_taken => |taken| next.queue = if (taken.next) |first| .{
+            .first = first,
+            .last = if (next.queue) |queue| queue.last else first,
+            .skills = if (next.queue) |queue| queue.skills -| taken.skills else 0,
+        } else null,
         .child_started => next.tree = true,
     }
     return next;
@@ -285,6 +290,7 @@ pub const Open = struct {
     call_id: u64,
     action_count: u64,
     continues: bool = false,
+    queue_first: ?u64 = null,
 
     pub const none: Open = .{ .turn_id = 0, .call_id = 0, .action_count = 0 };
 };
@@ -320,6 +326,7 @@ pub const detail = struct {
         if (state.queue) |queue| {
             try w.print(",\"queue\":{{\"first\":{d},\"last\":{d}", .{ queue.first, queue.last });
             if (queue.at) |at| try w.print(",\"first_at\":{d},\"earliest_at\":{d}", .{ at.first, at.earliest });
+            if (queue.skills != 0) try w.print(",\"skills\":{d}", .{queue.skills});
             try w.writeAll("}");
         }
         if (state.turn) |turn| {
@@ -345,7 +352,7 @@ pub const detail = struct {
         tree: bool = false,
         open_actions: u64 = 0,
         unattempted: u64 = 0,
-        queue: ?struct { first: u64, last: u64, first_at: ?u64 = null, earliest_at: ?u64 = null } = null,
+        queue: ?struct { first: u64, last: u64, first_at: ?u64 = null, earliest_at: ?u64 = null, skills: u64 = 0 } = null,
         turn: ?struct {
             id: u64,
             first_admission: u64,
@@ -378,7 +385,7 @@ pub const detail = struct {
         if (stored.queue) |queue| {
             if (queue.first == 0 or queue.first > queue.last) return null;
             if ((queue.first_at == null) != (queue.earliest_at == null)) return null;
-            state.queue = .{ .first = queue.first, .last = queue.last, .at = if (queue.first_at) |first| .{ .first = first, .earliest = queue.earliest_at.? } else null };
+            state.queue = .{ .first = queue.first, .last = queue.last, .at = if (queue.first_at) |first| .{ .first = first, .earliest = queue.earliest_at.? } else null, .skills = queue.skills };
         }
         if (stored.turn) |turn| state.turn = .{
             .id = turn.id,
@@ -421,9 +428,10 @@ pub const detail = struct {
 };
 
 pub fn openOf(state: State) Open {
-    const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = state.open_actions };
+    const queue_first = if (state.queue) |queue| queue.first else null;
+    const turn = state.turn orelse return .{ .turn_id = 0, .call_id = 0, .action_count = state.open_actions, .queue_first = queue_first };
     const calling = if (turn.facts.current) |current| current.resolution == .unresolved else false;
-    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = state.open_actions, .continues = turn.facts.continues };
+    return .{ .turn_id = turn.id, .call_id = if (calling) turn.facts.operation else 0, .action_count = state.open_actions, .continues = turn.facts.continues, .queue_first = queue_first };
 }
 
 fn openState() State {
@@ -731,7 +739,7 @@ test "a claim knows a model call's tool group closed once its state holds every 
     }
 }
 
-test "a Session's open Turn, model call, Action count and continuation come from its state" {
+test "a Session's open Turn, model call, Action count, continuation and first waiting input come from its state" {
     const unresolved: readiness_rule.Current = .{ .own = true, .resolution = .unresolved, .retry_due_at_ms = 0, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 };
     var resolved = unresolved;
     resolved.resolution = .{ .resolved = .answer };
@@ -747,7 +755,8 @@ test "a Session's open Turn, model call, Action count and continuation come from
         .{ .state = .{ .open_actions = 2 }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 2 } },
         .{ .state = .{ .turn = turn(null) }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
         .{ .state = .{ .turn = turn(unresolved), .open_actions = 1 }, .open = .{ .turn_id = 7, .call_id = 11, .action_count = 1 } },
-        .{ .state = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
+        .{ .state = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0, .queue_first = 5 } },
+        .{ .state = .{ .queue = .{ .first = 8, .last = 9, .skills = 2 } }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 0, .queue_first = 8 } },
         .{ .state = .{ .turn = continuing }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0, .continues = true } },
     };
     for (cases) |case| try std.testing.expectEqual(case.open, openOf(case.state));
@@ -929,4 +938,15 @@ test "a stored state agrees with a derived one except where it lost an admitted_
     try std.testing.expect(!agrees(queued, other));
     try std.testing.expect(!agrees(.idle, .in_tree));
     try std.testing.expect(agrees(.in_tree, .idle));
+}
+
+test "the waiting queue's skill total grows with each admitted input, keeps what a partial take leaves and empties with the queue" {
+    var state = transition(State.idle, .{ .input_admitted = .{ .admission = 5, .at = 105 } });
+    state = transition(state, .{ .input_admitted = .{ .admission = 6, .at = 106, .skills = 2 } });
+    state = transition(state, .{ .input_admitted = .{ .admission = 7, .at = 107, .skills = 1 } });
+    try std.testing.expectEqual(@as(u64, 3), state.queue.?.skills);
+    const partial = transition(state, .{ .inputs_taken = .{ .through = 6, .next = 7, .skills = 2 } });
+    try std.testing.expectEqual(@as(u64, 1), partial.queue.?.skills);
+    try std.testing.expectEqual(@as(?Queue, null), transition(partial, .{ .inputs_taken = .{ .through = 7, .next = null, .skills = 1 } }).queue);
+    try std.testing.expectEqual(@as(u64, 3), detail.decode(detail.encode(state).slice()).?.queue.?.skills);
 }

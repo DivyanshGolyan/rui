@@ -7,8 +7,8 @@ const rules = @import("../rules/rule.zig");
 const SourceKind = @import("../../source_kind.zig").SourceKind;
 
 pub const Source = union(enum) {
-    person: []const u8,
-    peer: struct { key: []const u8, session: rsql.SessionHead },
+    person: struct { key: []const u8, skills: u32 },
+    peer: struct { key: []const u8, session: rsql.SessionHead, skills: u32 },
     action_final: struct { key: []const u8, action_id: u64 },
     action_value: struct { key: []const u8, action_id: u64, ordinal: u64 },
 
@@ -114,10 +114,10 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .position = position,
             .source_kind = source_kind,
         }),
-        .person => |key| a.write(admit_message, .{
+        .person => |person_source| a.write(admit_message, .{
             .admission_id = admission_id,
             .session = target.*,
-            .key = key,
+            .key = person_source.key,
             .content_id = content_id,
             .position = position,
             .source_kind = source_kind,
@@ -132,7 +132,12 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .sender = peer.session,
         }),
     }
-    positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second() } });
+    const skills: u64 = switch (source) {
+        .person => |person_source| person_source.skills,
+        .peer => |peer| peer.skills,
+        .action_final, .action_value => 0,
+    };
+    positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second(), .skills = skills } });
     switch (source) {
         .person, .peer => positions.messageAdmitted(),
         .action_final, .action_value => {},
