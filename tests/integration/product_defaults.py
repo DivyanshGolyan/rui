@@ -83,22 +83,25 @@ def start_effort(model, saved=None):
 
 
 def models_where(test):
-    found = sorted((model for model in CATALOG if test(model)),
+    found = sorted((model for model in CATALOG if CATALOG[model].chat and test(model)),
                    key=lambda model: (not CATALOG[model].openai_listed, not model.startswith("gpt-"), model))
     assert found, "src/model_catalog_snapshot.zig lists no chat model with the facts this test needs"
     return found
 
 
-def model_with_efforts(listed=(), unlisted=()):
-    return models_where(lambda model: CATALOG[model].chat and set(listed) <= set(CATALOG[model].efforts)
-                        and not set(unlisted) & set(CATALOG[model].efforts))[0]
+def chat_model(*, image=None, listed=(), unlisted=(), effortless=False, min_window=0):
+    def fits(model):
+        row = CATALOG[model]
+        return ((image is None or row.image is image) and set(listed) <= set(row.efforts)
+                and not set(unlisted) & set(row.efforts) and not (effortless and row.efforts)
+                and context_window(model) >= min_window)
+    return models_where(fits)[0]
 
 
 def text_only_model():
-    return models_where(lambda model: CATALOG[model].chat and CATALOG[model].image is False
-                        and context_window(model) >= DEFAULTS.unlisted_context_window)[0]
+    return chat_model(image=False, effortless=True, min_window=DEFAULTS.unlisted_context_window)
 
 
 def trigger_differs_model(provider, other):
-    return models_where(lambda model: CATALOG[model].chat
+    return models_where(lambda model: DEFAULTS.reasoning_effort in CATALOG[model].efforts
                         and compaction_trigger(provider, model) != compaction_trigger(other, model))[0]

@@ -14,7 +14,7 @@ import host_process
 from host_process import canonical_fixture_root, dispose_all, retain_failure_state
 import human_cli_fixture as human
 import model_fixture as fixture
-from product_defaults import text_only_model
+from product_defaults import chat_model, text_only_model
 from terminal_process import terminal_process
 import os_semantics
 from bash_fixture import action_for, allow, rows
@@ -326,7 +326,7 @@ def prove_unsupported_retained(root):
         configured = fixture.command(
             "session", "configure", "--store", store, "--workspace", workspace,
             "--record", state / "configure.json", "--key", "configure",
-            "--connection", "codex", "--model", "gpt-4.1", "--tools", "read_image",
+            "--connection", "codex", "--model", chat_model(image=True, effortless=True), "--tools", "read_image",
             "--permission-mode", "bypass",
         )
         assert configured["answer"]["status"] == "accepted", configured

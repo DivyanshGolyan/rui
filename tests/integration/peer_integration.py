@@ -14,7 +14,7 @@ import time
 import model_fixture as fixture
 from session_list_fixture import session_values
 import host_process
-from product_defaults import DEFAULTS, compaction_trigger, model_with_efforts, start_effort
+from product_defaults import DEFAULTS, chat_model, compaction_trigger, start_effort
 from host_process import TestHTTPServer, assert_caller_error, canonical_fixture_root, dispose_all, retain_failure_state, start_ready_process, stop_process, wait_for
 import os_semantics
 
@@ -552,7 +552,7 @@ def stdin_start_contract():
         second = destinations.pop()
         assert [row["reference"] for row in fixture.command("session", "list", "--store", store, "--all")["sessions"]] == [session, second]
         assert fixture.command("session", "inspect", "--store", store, "--session", second)["pending_messages"] == "1"
-        reasoning = model_with_efforts(listed=("high", "xhigh"))
+        reasoning = chat_model(listed=("high", "xhigh"))
         defaults_reply = invoke("defaults", "configure", "--connection", "codex", "--model", reasoning,
             "--reasoning-effort", "high")
         assert defaults_reply.returncode == 0, defaults_reply

@@ -14,7 +14,7 @@ import time
 
 import bash_fixture as bash
 import model_fixture as fixture
-from product_defaults import DEFAULTS, compaction_trigger, model_with_efforts, start_effort
+from product_defaults import DEFAULTS, chat_model, compaction_trigger, start_effort
 import host_process
 import os_semantics
 from host_process import HostDiagnostics, PauseGate, READY_TRANSPORT, retain_failure_state, start_ready_process
@@ -109,8 +109,8 @@ def run():
         assert b" 200 " in head and len(listed) == 1, (head, listed)
         assert listed[0]["connection"] == "codex" and listed[0]["source"] == "catalog", listed
         assert listed[0]["models"] and all(model["known"] for model in listed[0]["models"]), listed
-        reasoning = model_with_efforts(listed=("high", "none"))
-        guard_model = model_with_efforts(listed=("high",), unlisted=("none",))
+        reasoning = chat_model(listed=("high", "none"))
+        guard_model = chat_model(listed=("high",), unlisted=("none",))
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json",
             "--key", "configure", "--workspace", fixture.fixture_workspace(),
@@ -345,7 +345,7 @@ def run():
                 rejected = fixture.command(
                     "session", "configure", "--store", stop_store, "--session", selected,
                     "--record", state / "effort-unsupported-max.json", "--key", "effort-unsupported-max",
-                    "--model", model_with_efforts(listed=("high",), unlisted=("max",)), "--reasoning-effort", "max", expect=3,
+                    "--model", chat_model(listed=("high",), unlisted=("max",)), "--reasoning-effort", "max", expect=3,
                 )
                 assert rejected["answer"]["status"] == "rejected", rejected
                 assert rejected["answer"]["code"] == "unsupported_reasoning_effort", rejected
