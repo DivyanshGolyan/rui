@@ -30,7 +30,7 @@ pub fn open(allocator: std.mem.Allocator, target: Transport.Server, client: post
         allocator.destroy(self);
         return null;
     };
-    self.exchange.init(target, request) catch {
+    self.exchange.init(target, request, null) catch {
         allocator.destroy(self);
         return null;
     };

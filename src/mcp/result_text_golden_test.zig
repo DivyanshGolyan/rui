@@ -29,8 +29,8 @@ test "result_text golden text and non-result endings" {
         .{ .ending = .{ .lost = error.NoAnswer }, .code = .indeterminate, .expected = "Outcome unknown: the connection to MCP server example failed after the call was sent (NoAnswer). The call may or may not have run; it was not retried." },
         .{ .ending = .{ .timed_out = .{ .after_ms = 1500, .sent = false } }, .code = .spawn_failed, .expected = "Failed, not run: MCP server example did not accept the call within 1.5 s." },
         .{ .ending = .{ .timed_out = .{ .after_ms = 1500, .sent = true } }, .code = .indeterminate, .expected = "Outcome unknown: no reply from MCP server example within 1.5 s. The call may or may not have run; it was not retried." },
-        .{ .ending = .{ .oversized = .{ .bytes = "prefix", .id = 7, .status = 500, .extent = .cut } }, .code = .indeterminate, .expected = "Outcome unknown: The MCP server's answer was larger than the 4194304-byte limit; the retained prefix follows. The call may or may not have run; it was not retried.\nprefix" },
-        .{ .ending = .{ .oversized = .{ .bytes = "prefix", .id = 7, .status = 403, .extent = .cut } }, .code = .failed, .expected = "The MCP server's answer was larger than the 4194304-byte limit; the retained prefix follows.\nprefix" },
+        .{ .ending = .{ .oversized = .{ .bytes = "prefix", .id = 7, .status = 500, .extent = .cut } }, .code = .indeterminate, .expected = "Outcome unknown: Rui could not keep the complete answer from the MCP server. The retained prefix follows. The call may or may not have run; it was not retried.\nprefix" },
+        .{ .ending = .{ .oversized = .{ .bytes = "prefix", .id = 7, .status = 403, .extent = .cut } }, .code = .failed, .expected = "Rui could not keep the complete answer from the MCP server. The retained prefix follows.\nprefix" },
         .{ .ending = .{ .truncated = .{ .bytes = "prefix", .id = 7, .extent = .cut } }, .code = .indeterminate, .expected = "Outcome unknown: The MCP connection closed before the answer was complete; the retained prefix follows. The call may or may not have run; it was not retried.\nprefix" },
     };
     for (cases) |case| {

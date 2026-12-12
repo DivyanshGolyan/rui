@@ -7,6 +7,7 @@ const reply = @import("reply.zig");
 const Challenge = @import("../oauth/challenge.zig").Challenge;
 
 const Request = @This();
+const AnswerCapture = @import("AnswerCapture.zig");
 
 pub const Error = Exchange.Error || reply.Invalid || @import("../codecs/json_document.zig").Error || error{
     OutOfMemory,
@@ -39,8 +40,9 @@ reading: Reading,
 stream: EventStream,
 challenge: ?Challenge,
 answer: std.Io.Writer,
-overflowed: bool,
+capture: ?*AnswerCapture,
 received: usize,
+pending: ?(Error!Outcome),
 
 pub fn init(self: *Request, server: Transport.Server, request: post.Request, id: u64, buffer: []u8) error{ OutOfMemory, InvalidRequest }!void {
     self.id = id;
@@ -49,8 +51,9 @@ pub fn init(self: *Request, server: Transport.Server, request: post.Request, id:
     self.stream = .{};
     self.challenge = null;
     self.answer = .fixed(buffer);
-    self.overflowed = false;
-    try self.exchange.init(server, request);
+    self.capture = null;
+    self.pending = null;
+    try self.exchange.init(server, request, consume);
 }
 
 pub fn deinit(self: *Request) void {
@@ -68,13 +71,14 @@ pub fn requestSent(self: *const Request) bool {
 pub fn answerEvidence(self: *const Request, extent: reply.Extent) reply.Answer {
     return switch (self.reading) {
         .head => unreachable,
-        .body => |body| .{ .bytes = self.answer.buffered(), .id = self.id, .status = body.status, .format = body.kind, .extent = extent },
-        .failed => |status| .{ .bytes = self.answer.buffered(), .id = self.id, .status = status, .format = null, .extent = extent },
+        .body => |body| .{ .bytes = self.evidence(), .id = self.id, .status = body.status, .format = body.kind, .extent = extent },
+        .failed => |status| .{ .bytes = self.evidence(), .id = self.id, .status = status, .format = null, .extent = extent },
     };
 }
 
 pub fn advance(self: *Request) Error!Outcome {
     return self.advanceInner() catch |err| {
+        self.seal() catch return error.AnswerTooLarge;
         if (err == error.AnswerTooLarge) return err;
         return switch (self.reading) {
             .failed => |status| .{ .failed = self.failed(status) },
@@ -87,72 +91,91 @@ pub fn advance(self: *Request) Error!Outcome {
     };
 }
 
+fn takeHead(self: *Request, head: Exchange.Head) void {
+    self.received += 1;
+    self.challenge = head.challenge;
+    self.reading = switch (reply.reading(head.status, head.content_type)) {
+        .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
+        .failed => |status| .{ .failed = status },
+    };
+}
+
+fn consume(exchange: *Exchange, bytes: []const u8) void {
+    const self: *Request = @fieldParentPtr("exchange", exchange);
+    if (self.pending != null) return;
+    if (exchange.takeHead()) |head| self.takeHead(head);
+    const outcome = self.take(bytes) catch |err| {
+        self.pending = err;
+        return;
+    };
+    if (outcome) |answer| self.pending = answer;
+}
+
 fn advanceInner(self: *Request) Error!Outcome {
-    while (true) {
-        switch (try self.exchange.advance()) {
+    while (self.pending == null) {
+        const next = self.exchange.advance();
+        if (self.pending != null) break;
+        switch (try next) {
             .waiting => return .waiting,
-            .head => |head| {
-                self.received += 1;
-                self.challenge = head.challenge;
-                self.reading = switch (reply.reading(head.status, head.content_type)) {
-                    .body => |body| .{ .body = .{ .kind = body, .status = head.status } },
-                    .failed => |status| .{ .failed = status },
-                };
-            },
-            .body => |bytes| if (try self.take(bytes)) |outcome| {
-                self.exchange.deinit();
-                return outcome;
-            },
+            .head => |head| self.takeHead(head),
+            .body => unreachable,
             .end => return self.ended(),
         }
     }
+    const outcome = try self.pending.?;
+    self.exchange.deinit();
+    return outcome;
+}
+
+fn evidence(self: *const Request) []const u8 {
+    const capture = self.capture orelse return self.answer.buffered();
+    return capture.prefix();
+}
+
+fn seal(self: *Request) Error!void {
+    const capture = self.capture orelse return;
+    _ = capture.finish() catch return error.AnswerTooLarge;
 }
 
 fn take(self: *Request, bytes: []const u8) Error!?Outcome {
     self.received +%= bytes.len;
-    switch (self.reading) {
-        .head => unreachable,
-        .failed => {
-            const room = self.answer.unusedCapacityLen();
-            self.answer.writeAll(bytes[0..@min(room, bytes.len)]) catch unreachable;
-            if (bytes.len > room) return error.AnswerTooLarge;
-            return null;
-        },
-        .body => |body| switch (body.kind) {
-            .json => {
-                const room = self.answer.unusedCapacityLen();
-                self.answer.writeAll(bytes[0..@min(room, bytes.len)]) catch unreachable;
-                if (bytes.len > room) return error.AnswerTooLarge;
-                return null;
-            },
-            .event_stream => {
-                var rest = bytes;
-                while (rest.len != 0) {
-                    const step = self.stream.next(rest, &self.answer) catch return error.AnswerTooLarge;
-                    rest = rest[step.used..];
-                    if (!step.dispatched) break;
-                    switch (try reply.readMessage(self.answer.buffered(), self.id)) {
-                        .notification, .progress => self.answer.end = 0,
-                        else => |message| return .{ .answered = message },
-                    }
-                }
-                return null;
-            },
-        },
+    const writer = if (self.capture) |capture| capture.sink() else &self.answer;
+    if (self.reading != .body or self.reading.body.kind == .json) {
+        const count = if (self.capture != null) bytes.len else @min(writer.unusedCapacityLen(), bytes.len);
+        writer.writeAll(bytes[0..count]) catch return error.AnswerTooLarge;
+        if (count < bytes.len) return error.AnswerTooLarge;
+        return null;
     }
+    var rest = bytes;
+    while (rest.len != 0) {
+        const step = self.stream.next(rest, writer) catch return error.AnswerTooLarge;
+        rest = rest[step.used..];
+        if (!step.dispatched) break;
+        try self.seal();
+        switch (try reply.readMessage(self.evidence(), self.id)) {
+            .notification, .progress => if (self.capture) |capture| {
+                capture.reset();
+            } else {
+                self.answer.end = 0;
+            },
+            else => |message| return .{ .answered = message },
+        }
+    }
+    return null;
 }
 
 fn failed(self: *const Request, status: u16) Failed {
-    return .{ .status = status, .body = self.answer.buffered(), .challenge = self.challenge };
+    return .{ .status = status, .body = self.evidence(), .challenge = self.challenge };
 }
 
 fn ended(self: *Request) Error!Outcome {
+    try self.seal();
     return switch (self.reading) {
         .head => unreachable,
         .failed => |status| .{ .failed = self.failed(status) },
         .body => |body| switch (body.kind) {
             .json => json: {
-                break :json switch (try reply.readMessage(self.answer.buffered(), self.id)) {
+                break :json switch (try reply.readMessage(self.evidence(), self.id)) {
                     .notification, .progress => error.NoAnswer,
                     else => |message| .{ .answered = message },
                 };
@@ -333,4 +356,50 @@ test "a request reaches an HTTPS server over HTTP/2 or HTTP/1.1 only when the Ho
             try std.testing.expectEqualStrings("Bearer t", peer.streams.items[0].authorization.items);
         }
     }
+}
+
+test "MCP sibling drives drain a combined HTTP head and large body before cancellation" {
+    const gpa = std.testing.allocator;
+    const body = try gpa.alloc(u8, 3 * Exchange.sink_bytes);
+    defer gpa.free(body);
+    @memset(body, ' ');
+    @memcpy(body[0..tools_result.len], tools_result);
+    const response = try std.fmt.allocPrint(gpa, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    defer gpa.free(response);
+    var large: Script = .{ .reply = response };
+    try large.start();
+    defer large.stop();
+    var held: Script = .{ .reply = "", .hold_reply = true };
+    try held.start();
+    defer held.stop();
+    var transport: Transport = undefined;
+    try transport.init(gpa, std.testing.io, .{});
+    defer transport.deinit();
+    const first = try transport.testingServer(large.port, "t");
+    const second = try transport.testingServer(held.port, "t");
+    var bytes: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&bytes);
+    const request = try post.writeList(&writer, first.bearer_token, .{ .name = "rui", .version = "test" }, 5, null);
+    const buffer = try gpa.alloc(u8, body.len);
+    defer gpa.free(buffer);
+    const owner = try gpa.create(Request);
+    defer gpa.destroy(owner);
+    try owner.init(first, request, 5, buffer);
+    defer owner.deinit();
+    {
+        const sibling = try gpa.create(Request);
+        defer gpa.destroy(sibling);
+        var small: [256]u8 = undefined;
+        try sibling.init(second, request, 5, &small);
+        defer sibling.deinit();
+        try std.testing.expect((try owner.advance()) == .waiting);
+        for (0..1000) |_| {
+            try std.testing.expect((try sibling.advance()) == .waiting);
+            if (owner.exchange.collected and held.request_received.load(.acquire)) break;
+            transport.wait(10);
+        } else return error.ConnectionLost;
+        try std.testing.expectEqualStrings(body, owner.answer.buffered());
+        try std.testing.expectEqual(@as(usize, 0), sibling.answer.end);
+    }
+    try std.testing.expectEqualStrings("{\"tools\":[]}", (try owner.advance()).answered.result);
 }
