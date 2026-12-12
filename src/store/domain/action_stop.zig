@@ -148,6 +148,7 @@ pub const Stop = struct {
             .model => .{ .done = .{ .model = .{ .final = choice.final } } },
             .command => t.record(r, .{ .accepted = .{ .replayed = false, .action_id = id, .resolution = choice.final } }),
         };
+        r.stopped(found.session);
         switch (t.input.source) {
             .model => |m| {
                 t.result = .{ .model = if (choice == .pending) .pending else .selected };
