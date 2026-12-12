@@ -172,6 +172,20 @@ class FixtureLiteralsTest(unittest.TestCase):
             self.assertEqual(line_numbers(tool_list_findings(root, ["bash", "skill", "web_search"])),
                              [("src/store/pinned_tests.zig", 1), ("tests/integration/pinned.py", 5)])
 
+    def test_fact_pickers_find_a_model_in_the_shipped_catalog(self):
+        defaults, catalog = product_defaults.DEFAULTS, product_defaults.CATALOG
+        text_only = catalog[product_defaults.text_only_model()]
+        self.assertTrue(text_only.chat and text_only.image is False and not text_only.efforts)
+        self.assertGreaterEqual(product_defaults.context_window(product_defaults.text_only_model()), defaults.unlisted_context_window)
+        image = catalog[product_defaults.chat_model(image=True, effortless=True)]
+        self.assertTrue(image.chat and image.image is True and not image.efforts)
+        split = product_defaults.trigger_differs_model("codex", "openai")
+        self.assertIn(defaults.reasoning_effort, catalog[split].efforts)
+        self.assertNotEqual(product_defaults.compaction_trigger("codex", split), product_defaults.compaction_trigger("openai", split))
+        for listed, unlisted in ((("high", "xhigh"), ()), (("high", "none"), ()), (("high",), ("none",)), (("high",), ("max",))):
+            efforts = set(catalog[product_defaults.chat_model(listed=listed, unlisted=unlisted)].efforts)
+            self.assertTrue(set(listed) <= efforts and not set(unlisted) & efforts, (listed, unlisted, efforts))
+
     def test_readers_see_every_owner(self):
         defaults = product_defaults.DEFAULTS
         numbers = owned_numbers(ROOT)

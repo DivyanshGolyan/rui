@@ -484,13 +484,12 @@ import json
 import pathlib
 import subprocess
 import sys
-from product_defaults import compaction_trigger
+from product_defaults import compaction_trigger, trigger_differs_model
 
 binary, store, records, workspace = sys.argv[1:]
-model = "claude-opus-5-5"
+model = trigger_differs_model("codex", "openai")
 old = str(compaction_trigger("codex", model))
 new = str(compaction_trigger("openai", model))
-assert old != new
 
 def command(*args):
     result = subprocess.run([binary, *args], capture_output=True, text=True, check=True)

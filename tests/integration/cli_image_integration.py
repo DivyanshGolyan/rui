@@ -10,6 +10,7 @@ import time
 import host_process
 from host_process import canonical_fixture_root, dispose_all, retain_failure_state
 import model_fixture as fixture
+from product_defaults import text_only_model
 import terminal_process
 
 
@@ -242,7 +243,7 @@ def unsupported_model(root):
         processes.append(fixture.start_host(store, url))
         result = fixture.command("session", "start", "--store", store,
             "--record", state / "message.json", "--key", "message", "--workspace", state,
-            "--connection", "codex", "--model", "gpt-3.5-turbo-0125", "--tools", "none",
+            "--connection", "codex", "--model", text_only_model(), "--tools", "none",
             "--text", "image", "--image", image)
         assert result["answer"]["status"] == "accepted", result
         observed, _ = wait_message(store, "message")
