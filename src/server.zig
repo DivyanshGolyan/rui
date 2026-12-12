@@ -969,9 +969,7 @@ pub noinline fn serve(
     const mcp_servers = connections.servers;
     const descriptor_observation = if (connections.http_clients.len == 0) before else try descriptor_limit.observe(io);
     var needs = hostNeeds(descriptor_observation, line_capacity, served);
-    const reserve = (try needs.requirement(1)).total - try descriptor_capacity.callDescriptors(1);
-    var mcp_capacity = @import("McpCapacity.zig").init(io, descriptor_observation.soft_limit -| reserve, mcp_servers);
-    mcp_capacity.refresh = !needs.authentication_configured and tuning.mcp_sign_ins != null;
+    var mcp_capacity = try @import("McpCapacity.zig").forHost(io, needs, descriptor_observation.soft_limit, limits.test_call_ceiling, tuning.mcp_sign_ins != null, mcp_servers);
     needs.extra_execution = mcp_capacity.descriptors();
     const capacity = switch (try descriptor_capacity.plan(needs, descriptor_observation.soft_limit, limits.test_call_ceiling)) {
         .serving => |serving| serving,
@@ -1191,15 +1189,8 @@ fn serveOpened(
     defer if (comptime test_pause.enabled) {
         if (pause_adapter) |adapter| adapter.stop();
     };
-    const budget = mcp_relist.capacity.?;
-    const maximum = try descriptor_capacity.fitCalls(0, budget.room);
-    try execution_state.initGrowing(@min(maximum, limits.test_call_ceiling orelse maximum), mcp_relist, &lifecycle, &scratch_used, storage);
+    try execution_state.initGrowing(mcp_relist, &lifecycle, &scratch_used, storage);
     defer execution_state.deinit(storage);
-    if (!execution_state.custody.setAdmissionLimit(active_capacity)) unreachable;
-    budget.custody = &execution_state.custody;
-    defer budget.custody = null;
-    budget.lifecycle = &lifecycle;
-    defer budget.lifecycle = null;
     try probes.openObservation();
     defer probes.closeObservation();
     var retention = output_retention.Queue.initializeWithRemoval(

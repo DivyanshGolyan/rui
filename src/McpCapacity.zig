@@ -2,6 +2,7 @@ const std = @import("std");
 const descriptor = @import("descriptor_capacity.zig");
 const settings = @import("server_mcp_settings.zig");
 const Custody = @import("execution.zig").CustodyPool;
+const Lifecycle = @import("server_host.zig").Lifecycle;
 const os = @import("os");
 const Self = @This();
 
@@ -13,13 +14,38 @@ room: usize,
 counts: Counts = .initFill(0),
 mutex: std.Io.Mutex = .init,
 custody: ?*Custody = null,
-lifecycle: ?*@import("server_host.zig").Lifecycle = null,
+lifecycle: ?*Lifecycle = null,
+ceiling: ?usize = null,
 refresh: bool = false,
 
 pub fn init(io: std.Io, room: usize, servers: []const settings.Server) Self {
     var self = Self{ .io = io, .room = room };
     for (servers) |server| self.counts.getPtr(if (server.transport == .stdio) .child else .startup_http).* += 1;
     return self;
+}
+
+pub fn forHost(io: std.Io, needs: descriptor.Needs, limit: usize, ceiling: ?usize, sign_ins: bool, servers: []const settings.Server) !Self {
+    const reserve = (try needs.requirement(1)).total - try descriptor.callDescriptors(1);
+    var self = init(io, limit -| reserve, servers);
+    self.ceiling = ceiling;
+    self.refresh = !needs.authentication_configured and sign_ins;
+    return self;
+}
+
+pub fn maximumCalls(self: *const Self) !usize {
+    const fitted = try descriptor.fitCalls(0, self.room);
+    return @min(fitted, self.ceiling orelse fitted);
+}
+
+pub fn bind(self: *Self, custody: *Custody, lifecycle: *Lifecycle) void {
+    self.custody = custody;
+    self.lifecycle = lifecycle;
+    if (!self.resize()) unreachable;
+}
+
+pub fn unbind(self: *Self) void {
+    self.custody = null;
+    self.lifecycle = null;
 }
 
 pub fn descriptors(self: *const Self) usize {
@@ -85,4 +111,26 @@ test "live MCP capacity follows targets, draining children and authentication jo
     budget.room = try descriptor.callDescriptors(1);
     try std.testing.expectError(error.McpCapacityBusy, budget.acquire(.child));
     try std.testing.expectEqual(0, budget.descriptors());
+}
+
+test "live MCP admission agrees with startup and returns all capacity when a target closes" {
+    const io = std.testing.io;
+    const needs: descriptor.Needs = .{ .inherited = 3, .line_capacity = 32, .ordinary_exchanges = 100, .control_exchanges = 3, .transport = .{ .listings = 0 }, .authentication_configured = true, .os_tag = os.tag };
+    const limit = (try needs.requirement(27)).total;
+    const servers = [_]settings.Server{.{ .background_after_ms = null }};
+    for ([_]?usize{ null, 1, 0 }) |ceiling| {
+        var budget = try forHost(io, needs, limit, ceiling, true, &servers);
+        var current = needs;
+        current.extra_execution = budget.descriptors();
+        const plan = try descriptor.plan(current, limit, ceiling);
+        var custody = try Custody.growing(try budget.maximumCalls());
+        defer custody.deinit();
+        var lifecycle = Lifecycle.init(io, undefined, false, null, null);
+        budget.bind(&custody, &lifecycle);
+        defer budget.unbind();
+        try std.testing.expectEqual(plan.serving.calls, custody.admissionLimit());
+        budget.release(.startup_http);
+        try std.testing.expectEqual((try descriptor.plan(needs, limit, ceiling)).serving.calls, custody.admissionLimit());
+        try std.testing.expect(lifecycle.dispatchWakeIsSet());
+    }
 }

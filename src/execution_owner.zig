@@ -29,13 +29,14 @@ pub const Execution = struct {
 
     pub fn initGrowing(
         self: *Execution,
-        calls: usize,
-        relist: ?*server_mcp_relist.Relist,
+        relist: *server_mcp_relist.Relist,
         lifecycle: *Lifecycle,
         scratch_used: *const std.atomic.Value(u64),
-        store: ?*store_module.Store,
+        store: *store_module.Store,
     ) !void {
-        self.start(try .growing(calls), relist, lifecycle, scratch_used, store);
+        const budget = relist.capacity.?;
+        self.start(try .growing(try budget.maximumCalls()), relist, lifecycle, scratch_used, store);
+        budget.bind(&self.custody, lifecycle);
     }
 
     fn start(
@@ -52,6 +53,7 @@ pub const Execution = struct {
 
     pub fn deinit(self: *Execution, store: *store_module.Store) void {
         store.modelTimingSource().* = .{};
+        if (self.relist) |owner| if (owner.capacity) |budget| budget.unbind();
         self.custody.deinit();
     }
 
