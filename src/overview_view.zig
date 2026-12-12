@@ -1506,6 +1506,19 @@ pub const Row = struct {
     }
 };
 
+pub const Opening = union(enum) {
+    idle,
+    checking: Destination,
+    queued: Destination,
+
+    pub const Destination = struct { reference: Reference, recovering: bool = false };
+
+    pub fn take(self: *Opening) Opening {
+        defer self.* = .idle;
+        return self.*;
+    }
+};
+
 pub const State = struct {
     home: []const u8,
 
@@ -1529,6 +1542,7 @@ pub const State = struct {
     cursor: Cursor = .{},
 
     conversing: ?Reference = null,
+    opening: Opening = .idle,
     band: Slice = .head,
     older: bool = false,
     newer: bool = false,
@@ -3825,7 +3839,7 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
                 state.notice = null;
                 if (state.archive == .archived) try changeArchiveView(state, .active, effects);
             },
-            .stop => stopKey(state, null, effects),
+            .stop => if (state.opening == .idle) stopKey(state, null, effects),
             .next_question => try nextQuestion(state, effects),
             .select_previous => select(state, .previous),
             .select_next => select(state, .next),
@@ -4954,7 +4968,9 @@ pub fn footerRight(state: *const State) []const u8 {
 }
 
 pub fn footerNotice(state: *const State) ?state_marks.Say {
-    return if (state.notice) |*notice| notice.said() else null;
+    if (state.notice) |*notice| return notice.said();
+    if (state.opening != .idle) return .quiet(@import("session_notice.zig").opening_not_ready.words);
+    return null;
 }
 
 fn segmentsOf(arena: Allocator, spans: []const Span, width: u16, fill: Style) error{OutOfMemory}![]const Segment {
