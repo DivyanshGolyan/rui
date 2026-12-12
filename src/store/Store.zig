@@ -1208,7 +1208,7 @@ pub const Store = struct {
         if (!std.mem.eql(u8, &token.instance, &self.instance) or token.generation > generation) return null;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return if (changes.mayHaveChanged(&token.session, token.generation, generation)) null else token.at(generation);
+        return if (changes.mayHave(&token.session, token.generation, generation, .change, null)) null else token.at(generation);
     }
 
     fn sessionSince(session: []const u8, since: ?change_ring.SessionToken) ?change_ring.SessionToken {
@@ -1686,7 +1686,7 @@ pub const Store = struct {
         while (true) {
             const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
             const picks: ?action_domain.Picks = if (ready.trusted()) .{ .call = if (answers.call) |pick| pick.key else null, .declined = null } else null;
-            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out } };
+            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out, .generation = store.recordedGeneration() } };
             const outcome = transition.run(entry, action_domain.AdmitNextBash, &admission, faults);
             if (!admission.missed) return outcome;
             if (refreshed) {
@@ -1758,26 +1758,36 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null });
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null, null });
         defer self.queue().release();
         try handoff(context);
     }
 
-    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket });
+    pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, context: anytype, comptime handoff: anytype) !void {
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket, admission });
         defer self.queue().release();
         try handoff(context, watch);
     }
 
-    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket) !attempt.MessageCutoff {
+    fn mayHaveControl(self: *Store, session: *const change_ring.Id, since: u64) bool {
+        const changes = self.lockChanges();
+        defer self.unlockChanges();
+        return changes.mayHave(session, since, changes.newest, .control, &self.touched);
+    }
+
+    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
         const entry = try enter(self, .none);
         defer entry.release();
+        if (watch) |known| {
+            if (ticket == null or !self.durable(ticket.?)) try self.settle();
+            if (!self.mayHaveControl(&known.session, known.generation)) return known;
+        }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const generation = self.recordedGeneration();
-        const watch = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
+        const facts = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
         if (ticket == null or !self.durable(ticket.?)) try self.settle();
-        return watch;
+        return facts;
     }
 
     pub fn recordedGeneration(self: *Store) u64 {
@@ -1789,7 +1799,7 @@ pub const Store = struct {
     pub fn sessionMessaged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return changes.mayHaveMessage(session, since, through);
+        return changes.mayHave(session, since, through, .message, null);
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
@@ -2878,6 +2888,7 @@ pub const Entry = struct {
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             const generation = store.commit_generation.fetchAdd(1, .release) + 1;
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
+            store.identities().ready.recorded(generation, &store.touched);
             store.recordCommit(generation, &store.touched);
         }
         self.trace.mark(.complete);
@@ -2911,6 +2922,7 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
     self.touched = .{};
+    self.identities().ready.entering();
     if (@import("builtin").is_test) clearTouchOracleForTesting(self);
     if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
     const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
