@@ -266,45 +266,41 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         self.status.key.label = "";
         self.details.label = "";
     }
-    const keys = [_]*Chip{ primary, secondary, &self.details, &self.status.key, &self.status.stop };
     const lead_cells = 1;
     const prefix = if (self.list_visible) "─ " else "─ ‹ ";
     const edge_room: usize = @as(usize, ctx.max.width.?) -| ctx.stringWidth(prefix);
     const background_buffer = try ctx.arena.create([chrome.background_bytes]u8);
     const background: []const u8 = if (chrome.backgroundWords(background_buffer, self.facts.identity.current)) |words| if (ctx.stringWidth(words) + 2 <= edge_room) words else "" else "";
-    const background_cells: usize = if (background.len == 0) 0 else ctx.stringWidth(background) + ctx.stringWidth(glyphs.get(self.facts.script).separator);
-    const key_room: usize = edge_room -| background_cells;
     const repair_details = self.repair_details and self.keys.other_actions;
-    if (repair_details) {
-        self.status.key.label = "";
-        if (keysWidth(ctx, &keys, self.facts.script) > key_room) primary.label = "";
-        if (keysWidth(ctx, &keys, self.facts.script) > key_room) self.status.stop.label = "";
-    } else {
-        if (keysWidth(ctx, &keys, self.facts.script) > key_room) self.details.label = "";
-        if (keysWidth(ctx, &keys, self.facts.script) > key_room) self.status.stop.label = "";
-    }
     const notice = if (repair_details and self.notice_priority == .normal) null else self.status.bar.notice;
-    const notice_line: ?[]const u8 = if (notice) |text| try chrome.noticeLine(ctx.arena, text, self.facts.script) else null;
+    const lead = if (notice) |text| try chrome.noticeLine(ctx.arena, text, self.facts.script) else background;
+    const separator = glyphs.get(self.facts.script).separator;
+    const key_room = if (lead.len == 0) edge_room else edge_room -| (ctx.stringWidth(lead) + ctx.stringWidth(separator));
+    const regular = [_]*Chip{ primary, secondary, &self.details, &self.status.key, &self.status.stop };
+    const keys: []const *Chip = if (notice != null) &.{&self.details} else &regular;
+    if (repair_details and notice == null) {
+        self.status.key.label = "";
+        if (keysWidth(ctx, keys, self.facts.script) > key_room) primary.label = "";
+    } else {
+        if (keysWidth(ctx, keys, self.facts.script) > key_room) self.details.label = "";
+    }
+    if (keysWidth(ctx, keys, self.facts.script) > key_room) self.status.stop.label = "";
     var right: std.ArrayList(u8) = .empty;
-    if (notice_line == null and background.len != 0) try right.appendSlice(ctx.arena, background);
-    const lead_bytes = right.items.len;
-    if (notice_line == null) for (keys) |key| {
-        if (key.label.len != 0) {
-            if (right.items.len != 0) try right.appendSlice(ctx.arena, glyphs.get(self.facts.script).separator);
-            try right.appendSlice(ctx.arena, key.label);
-        }
-    };
-    const keys_shown = notice_line == null and right.items.len != lead_bytes;
+    try right.appendSlice(ctx.arena, lead);
+    for (keys) |key| {
+        if (key.label.len == 0) continue;
+        if (right.items.len != 0) try right.appendSlice(ctx.arena, separator);
+        try right.appendSlice(ctx.arena, key.label);
+    }
+    const keys_shown = right.items.len != lead.len;
     const buffer = try ctx.arena.create([chrome.facts_bytes]u8);
     const identity_cells = ctx.stringWidth(self.facts.identity.fit(buffer, key_room, self.facts.script, self.facts.method));
-    const right_text: []const u8 = if (notice_line) |line|
-        try std.fmt.allocPrint(ctx.arena, " {s} ", .{line})
-    else if (keys_shown)
+    const right_text: []const u8 = if (notice != null or keys_shown)
         try std.fmt.allocPrint(ctx.arena, " {s} ", .{right.items})
     else
         try rightFacts(ctx, self.facts.identity.current, background, key_room -| identity_cells -| 1, self.facts.script);
     const footer = try ctx.arena.create(Footer);
-    footer.* = .{ .left = "", .right = right_text, .notice = if (notice_line != null) right_text else null, .style = self.facts.style, .fill = self.facts.fill };
+    footer.* = .{ .left = "", .right = right_text, .notice = if (notice != null) right_text else null, .style = self.facts.style, .fill = self.facts.fill };
     if (notice) |text| {
         var tone = self.facts.style;
         if (text.tone == .attention) tone.fg = self.status.attention.fg;
@@ -352,9 +348,9 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         identity_col += width;
     }
     var col: usize = right_col + 1;
-    var first = background.len == 0;
+    var first = lead.len == 0;
     self.tools.label = "";
-    if (!first and notice_line == null) {
+    if (!first and notice == null) {
         const width = ctx.stringWidth(background);
         if (col + width <= surface.size.width) {
             self.tools.label = background;
@@ -362,9 +358,9 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
             count += 1;
         }
     }
-    if (!first) col += ctx.stringWidth(background);
+    if (!first) col += ctx.stringWidth(lead);
     for (keys) |key| if (keys_shown and key.label.len != 0) {
-        if (!first) col += ctx.stringWidth(glyphs.get(self.facts.script).separator);
+        if (!first) col += ctx.stringWidth(separator);
         first = false;
         if (col < surface.size.width) {
             const width: u16 = @intCast(@min(ctx.stringWidth(key.label), surface.size.width - col));
@@ -616,6 +612,34 @@ test "SessionChrome puts notices in Footer without a state row and preserves nee
     try std.testing.expectEqualStrings("Not confirmed · ctrl+r retries", self.status.bar.left.words);
     try std.testing.expectEqualStrings("! ", self.status.bar.left.sign());
     try std.testing.expectEqualStrings("ctrl+r retries", self.status.key.label);
+}
+
+test "SessionChrome queued recovery keeps the retry notice and a clickable details action when it fits" {
+    var recorder: Recorder = .{};
+    var actions = recorder.actions();
+    actions.details = Recorder.on(.pick);
+    var self: Self = .init(actions);
+    var bytes: [16]u8 = undefined;
+    var editor: @import("DraftEditor.zig") = .init(&bytes);
+    var input: @import("InputArea.zig") = .{ .composer = .{ .editor = &editor } };
+    var screen: AppScreen.Session = undefined;
+    screen.input = input.widget();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for ([_]bool{ true, false }) |unicode| for ([_]u16{ 46, 80 }) |width| for ([_]bool{ false, true }) |available| {
+        const caps: Caps = .{ .unicode = unicode, .width = .unicode };
+        self.place(&screen, &input, .{ .caps = caps, .width = width, .details = available, .notice = chrome.Say.quiet("Not confirmed · ctrl+r retries original"), .facts = .{ .current = .{ .model = "model", .background = 3 } } });
+        const footer = try input.facts.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
+        var text: std.Io.Writer.Allocating = .init(arena.allocator());
+        for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), "ctrl+r retries original") != null);
+        const show = available and width == 80;
+        try std.testing.expectEqual(show, std.mem.indexOf(u8, text.written(), "details") != null);
+        const before = recorder.clicked.get(.pick);
+        try clickAt(footer, arena.allocator(), &events, 0, width - 2);
+        try std.testing.expectEqual(before + @as(usize, @intFromBool(show)), recorder.clicked.get(.pick));
+    };
 }
 
 test "SUI-162 recovery notice priority follows the current view" {
