@@ -78,7 +78,7 @@ def benchmark(trees, results, name, socket, password):
         runs = {}
         for side, tree in trees.items():
             out = results / f'{engine}-{side}.json'
-            args = ['python3', '-B', 'tests/ci/loop_cost.py', 'measure', '--engine', engine,
+            args = [sys.executable, '-B', Path(loop_cost.__file__).resolve(), 'measure', '--engine', engine,
                     '--rui', 'zig-out/bin/rui', '--out', out]
             if engine == 'mysql':
                 server.sql('TRUNCATE performance_schema.events_statements_summary_by_digest')
@@ -101,7 +101,8 @@ def main(head, base, test, output):
     refs = revisions(head, base, test)
     results = Path(output).resolve()
     results.mkdir()
-    (results / 'revisions.json').write_text(json.dumps(refs | {'filter': test}) + '\n')
+    inputs = refs | {'filter': test, 'driver': git('rev-parse', 'HEAD')}
+    (results / 'revisions.json').write_text(json.dumps(inputs) + '\n')
     trees = {side: results.parent / f'store-{side}' for side in refs}
     for side, sha in refs.items():
         git('worktree', 'add', '--detach', trees[side], sha)

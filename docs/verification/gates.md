@@ -106,7 +106,7 @@ gh workflow run store-linux.yml --ref main -f head="$HEAD_SHA" -f filter='a pref
 gh workflow run store-linux.yml --ref main -f head="$HEAD_SHA" -f base="$BASE_SHA"
 ```
 
-The filtered check requires a passing live MySQL conformance case alongside SQLite. For a comparison, both ReleaseSafe builds finish before either runs. Each revision runs 8,000 calls on SQLite and again on durable MySQL with TLS. Download `store-results` for the revisions, raw measurements and comparisons. Compare only within a job. These diagnostics do not replace PR admission.
+The filtered check requires a passing live MySQL conformance case alongside SQLite. For a comparison, both ReleaseSafe builds finish before either runs. The workflow revision’s `loop_cost.py` measures both binaries with 8,000 calls on SQLite and again on durable MySQL with TLS. Download `store-results` for the revisions, raw measurements and comparisons. Compare only within a job. These diagnostics do not replace PR admission.
 
 ## Self-hosted Mac runner
 
