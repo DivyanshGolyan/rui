@@ -481,10 +481,10 @@ pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Er
                 self.button("Replace server", .save);
                 status = "Replaces the full configuration. Blank credentials are removed.";
             } else {
-                const local_process = draft.transport == .stdio;
-                self.button(if (local_process) "Save and run" else "Save and connect", .save);
+                const effect = draft.transport.?.review();
+                self.button(effect.action, .save);
                 if (!draft.advanced) self.button("Advanced", .advanced);
-                status = if (local_process) "The Host runs this command directly." else "You can sign in after saving.";
+                status = effect.hint;
             }
             self.button("Cancel", .cancel);
         },

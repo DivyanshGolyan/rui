@@ -7,6 +7,13 @@ pub const Transport = enum {
     http,
     stdio,
 
+    pub fn review(self: Transport) struct { action: []const u8, hint: []const u8 } {
+        return switch (self) {
+            .http => .{ .action = "Save and connect", .hint = "You can sign in after saving." },
+            .stdio => .{ .action = "Save and run", .hint = "The Host runs this command directly." },
+        };
+    }
+
     pub fn label(self: Transport) []const u8 {
         return if (self == .http) "HTTP" else "stdio";
     }
