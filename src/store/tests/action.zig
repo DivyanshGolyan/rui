@@ -2126,7 +2126,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 const running = (try storage.admitActionAttempt(.{ .action_id = running_id, .runner = .bash }, 30_000, .{})).?.permit.binding;
                 try std.testing.expectEqual(running_id, running.action_id);
                 var watch: MessageCutoff = undefined;
-                try storage.withActionLaunchHandoff(running, null, &watch, struct {
+                try storage.withActionLaunchHandoff(running, null, null, &watch, struct {
                     fn capture(out: *MessageCutoff, value: MessageCutoff) !void {
                         out.* = value;
                     }
@@ -2182,8 +2182,8 @@ test "interrupt regression: Message promotion watches running calls and ignores 
                         out.* = watch.cutoff;
                     }
                 }.handoff;
-                try storage.withActionLaunchHandoff(first, null, &cutoffs[0], capture);
-                try storage.withActionLaunchHandoff(second, null, &cutoffs[1], capture);
+                try storage.withActionLaunchHandoff(first, null, null, &cutoffs[0], capture);
+                try storage.withActionLaunchHandoff(second, null, null, &cutoffs[1], capture);
                 switch (scenario) {
                     0 => {
                         try submitTestMessage(&storage, &tmp, "watch-message", "watch-message", session.slice(), "interrupt both");

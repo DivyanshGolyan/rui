@@ -340,6 +340,7 @@ const BashReadyRow = struct {
     calling_connection: connection_name,
     calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
     workspace: *Bounded(workspace_path.max_bytes),
+    message_cutoff: u64,
     consistent: bool,
     field_metadata: activity_read.FieldCertificate.Bytes,
     length0: ?u64,
@@ -355,7 +356,7 @@ const BashReadyRow = struct {
 
 const LaunchColumns = struct { columns: []const u8, joins: []const u8 };
 const bash_launch: LaunchColumns = .{
-    .columns = ",(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=action.session_ref AND permission.revision=action.permission_revision) AS workspace," ++
+    .columns = ",(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=action.session_ref AND permission.revision=action.permission_revision) AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff," ++
         reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
     .joins = content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id"),
 };
@@ -701,7 +702,7 @@ pub const ActionExecutionInput = struct {
     arguments: ContentReference,
     timeout_ms: u64,
     runner: union(enum) {
-        bash: struct { workspace: Bounded(workspace_path.max_bytes) },
+        bash: struct { workspace: Bounded(workspace_path.max_bytes), watch: ?attempt.MessageCutoff = null },
         read_image: struct { workspace: Bounded(workspace_path.max_bytes) },
         github_pr_watch: struct { workspace: Bounded(workspace_path.max_bytes) },
         timer: struct { workspace: Bounded(workspace_path.max_bytes) },
@@ -766,7 +767,7 @@ pub const AdmitNextBash = struct {
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { io: std.Io, timeout_ms: u64, capacity: Capacity, picks: ?Picks, out: *ActionExecutionInput };
+    pub const Input = struct { io: std.Io, timeout_ms: u64, capacity: Capacity, picks: ?Picks, out: *ActionExecutionInput, generation: u64 };
     pub const Result = ?ActionAttemptAdmission;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -829,6 +830,7 @@ pub const AdmitNextBash = struct {
         out.sender_handle.set(&t.sender_handle) catch unreachable;
         out.arguments = t.arguments;
         out.timeout_ms = t.timeoutMs();
+        out.runner.bash.watch = .{ .cutoff = found.message_cutoff, .session = found.session.ref, .generation = t.input.generation };
         return .{ .permit = .{ .binding = binding } };
     }
 };
@@ -1006,9 +1008,11 @@ pub fn actionSupersededByStop(a: anytype, binding: ActionAttemptBinding) !?Super
     return .{ .command_key = row.command_key };
 }
 
+const message_cutoff_sql = "coalesce((SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=action.session_ref),0)";
+
 const dispatch_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT operation.turn_id,action.session_ref AS session,coalesce((SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=action.session_ref),0) AS message_cutoff," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped " ++
+    .sql = "SELECT operation.turn_id,action.session_ref AS session," ++ message_cutoff_sql ++ " AS message_cutoff," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
     .Args = struct { action_id: u64, parent_operation_id: u64 },

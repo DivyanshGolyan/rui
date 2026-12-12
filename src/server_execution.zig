@@ -494,6 +494,7 @@ const BashPreparedCleanupSlot = struct {
 const BashPreparingSlot = struct {
     attempt: action_attempt.Attempt,
     awaiting_sync: store_module.Ticket = 0,
+    admitted: ?store_module.MessageCutoff = null,
 };
 
 fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.PreparedCleanup {
@@ -2661,7 +2662,7 @@ fn admitBashAttempt(
     };
     const slot = run.slots.at(attempt.token.index);
     std.debug.assert(slot.* == .free);
-    moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt });
+    moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt, .admitted = input.runner.bash.watch });
     const action_binding = attempt.binding;
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, action_binding);
     const arguments = run.shared.store.openContent(input.arguments) catch |err| {
@@ -2818,7 +2819,7 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
     const action_binding = slot.bash_preparing.attempt.binding;
     const work = &run.bash_work.usable()[token.index];
     var refused: bash.ArgumentSizes = .{};
-    switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, .{
+    switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, slot.bash_preparing.admitted, .{
         .shared = run.shared,
         .bash_facts = run.settings.bash_facts,
         .prepared = prepared,
