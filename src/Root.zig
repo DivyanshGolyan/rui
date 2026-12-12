@@ -587,8 +587,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         self.sidebar.lhs = self.list;
         self.sidebar.rhs = pane;
         self.sidebar.draggable = app_input.sidebarResizeAllowed(self.input, self.facts(null));
-        self.sidebar.divider = if (self.settings_page.backend != null) " " else "│";
-        self.sidebar.style = if (self.settings_page.backend != null) @import("widget_style.zig").of(self.appCaps(), .{}) else .{};
+        const card = self.settings_page.backend != null;
+        self.sidebar.resize_lhs_edge = card;
+        self.sidebar.divider = if (card) " " else "│";
+        self.sidebar.style = if (card) @import("widget_style.zig").of(self.appCaps(), .{}) else .{};
         const surface = try self.sidebar.widget().draw(ctx);
         if (covering) self.sidebar.hide();
         break :split surface;
@@ -1645,15 +1647,21 @@ test "Root leaves a ground gap, not a rule, between the sidebar card and the cha
 
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
     root.input.area = .list;
-    const press: vaxis.Mouse = .{ .row = 10, .col = list_width, .button = .left, .type = .press, .mods = .{} };
+    var press: vaxis.Mouse = .{ .row = 10, .col = list_width, .button = .left, .type = .press, .mods = .{} };
     const mouse = @import("testing/app_events.zig").mouse;
-    root.input.pasting = true;
-    try mouse(&ctx, frame, press);
-    try std.testing.expect(ctx.consume_event);
-    root.input.pasting = false;
-    try mouse(&ctx, frame, press);
-    try std.testing.expect(!ctx.consume_event);
-    try std.testing.expect(root.input.listFocused());
+    for ([_]i16{ list_width - 1, list_width }) |col| {
+        press.col = col;
+        try std.testing.expectEqual(.divider, root.sidebar.geometry().regionAt(press));
+        root.input.pasting = true;
+        try mouse(&ctx, frame, press);
+        try std.testing.expect(ctx.consume_event);
+        root.input.pasting = false;
+        try mouse(&ctx, frame, press);
+        try std.testing.expect(!ctx.consume_event);
+        try std.testing.expect(root.input.listFocused());
+    }
+    press.col = list_width - 2;
+    try std.testing.expectEqual(.lhs, root.sidebar.geometry().regionAt(press));
     ctx.mouse_grabbed = true;
     try divider.surface.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 10, .col = 30, .button = .left, .type = .drag, .mods = .{} } });
     ctx.mouse_grabbed = false;
