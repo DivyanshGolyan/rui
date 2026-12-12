@@ -1178,7 +1178,7 @@ export interface components {
             connection: string;
             model: string;
             /** @enum {unknown} */
-            effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+            effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
         };
         ClaimedAppCall: {
             handle: string;
@@ -1275,7 +1275,7 @@ export interface components {
                     connection: string;
                     model: string;
                     /** @enum {unknown} */
-                    reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+                    reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
                     workspace: string;
                     /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
                     tools: string[];
@@ -2083,7 +2083,7 @@ export interface components {
                     connection: string;
                     model: string;
                     /** @enum {unknown} */
-                    reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+                    reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
                     workspace: string;
                     /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
                     tools: string[];
@@ -3271,7 +3271,7 @@ export interface components {
         };
         PreferencesShape: {
             /** @enum {string} */
-            reasoning_effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
+            reasoning_effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
             /** @enum {string} */
             permission_mode?: "ask" | "bypass";
         };
@@ -3988,9 +3988,9 @@ export interface components {
             compaction_trigger_override: components["schemas"]["Decimal"] | null;
             output_reservation_override: components["schemas"]["Decimal"] | null;
             /** @enum {unknown} */
-            reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+            reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
             /** @enum {unknown} */
-            reasoning_effort_override: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+            reasoning_effort_override: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
             revision: components["schemas"]["Decimal"];
             /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
             tools: string[];
@@ -4163,7 +4163,7 @@ export interface components {
             settings_revision: components["schemas"]["Decimal"];
             request_id: string | null;
             /** @enum {unknown} */
-            reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+            reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
             /** @description None repeated; the names' bytes total at most x-rui-max-bytes. The effective tool offer frozen at this Operation's admission. */
             offered_tools: string[];
         };
@@ -4192,7 +4192,7 @@ export interface components {
             compaction_trigger: components["schemas"]["Decimal"] | null;
             output_reservation: components["schemas"]["Decimal"] | null;
             /** @enum {unknown} */
-            reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+            reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
             label: string | null;
             /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
             tools: string[];

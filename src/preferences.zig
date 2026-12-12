@@ -315,7 +315,7 @@ test "acknowledged slash effort edits and chat-only choices share the original p
         try std.testing.expect(saved.lastChat("/store-b") == null and saved.model.eql("saved-model") and !saved.notifications);
         try std.testing.expectEqual(old.defaults_revision + @intFromBool(case.edit != .keep), saved.defaults_revision);
         if (case.edit == .clear) {
-            const next = model_capability.startEffort(facts, saved.reasoning_effort, "low-or-high") orelse defaults.startEffort(facts, "low-or-high");
+            const next = model_capability.startEffort(facts, null, saved.reasoning_effort, "low-or-high") orelse defaults.startEffort(facts, "low-or-high");
             try std.testing.expectEqual(@as(?Effort, .low), next);
         }
         const newer = try update(home, .{ .reasoning_effort = .{ .set = .xhigh } }, &ready);

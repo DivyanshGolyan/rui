@@ -23,6 +23,7 @@ pub const compacts = false;
 pub const summarizes = true;
 pub const text_before_calls = true;
 pub const tool_result_images = false;
+pub const reasons_persistently = false;
 
 pub fn declaresTools() bool {
     return false;

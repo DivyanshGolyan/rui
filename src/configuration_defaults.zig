@@ -50,7 +50,7 @@ pub fn compactionTrigger(facts: []const catalog.Entry, provider: connection.Name
 
 pub fn startEffort(facts: []const catalog.Entry, model: []const u8) ?catalog.ReasoningEffort {
     const preferred = comptime std.meta.stringToEnum(catalog.ReasoningEffort, product.reasoning_effort).?;
-    return capability.startEffort(facts, preferred, model) orelse blk: {
+    return capability.startEffort(facts, null, preferred, model) orelse blk: {
         const row = catalog.find(facts, model) orelse break :blk null;
         var efforts = row.efforts.iterator();
         break :blk efforts.next();
@@ -61,6 +61,7 @@ pub const Request = struct {
     creating: bool,
     parent: ?Parent = null,
     provider: connection.Name,
+    codec: ?@import("provider_name.zig").Codec = null,
     model: []const u8,
     tool_result_images: bool,
     can_read_images: bool,
@@ -123,7 +124,7 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
             if (request.preferences.reasoning_effort) |saved| std.meta.stringToEnum(catalog.ReasoningEffort, saved) else null
         else
             null;
-        const effort_or_default = capability.startEffort(facts, saved_effort, request.model) orelse startEffort(facts, request.model);
+        const effort_or_default = capability.startEffort(facts, request.codec, saved_effort, request.model) orelse startEffort(facts, request.model);
         if (effort_or_default) |effort| {
             out.reasoning_effort.state = .value;
             out.reasoning_effort.value.set(@tagName(effort)) catch unreachable;
@@ -468,7 +469,7 @@ fn preferenceCases() !void {
     const compact = tokenField(.omitted, "");
     const states = [_]input.FieldState{ .omitted, .value, .explicit_null };
     const saved_modes = [_]?[]const u8{ null, "ask", "bypass", "invalid", "" };
-    const saved_efforts = [_]?[]const u8{ null, "none", "low", "medium", "high", "xhigh", "max", "invalid", "" };
+    const saved_efforts = [_]?[]const u8{ null, "none", "low", "medium", "high", "xhigh", "max", "persistent", "invalid", "" };
     const parents = [_]?Parent{ null, .{ .tools = "", .permission_mode = .ask }, .{ .tools = "", .permission_mode = .bypass } };
     try std.testing.expectEqual(std.enums.values(catalog.ReasoningEffort).len + 3, saved_efforts.len);
     try std.testing.expectEqual(std.enums.values(@import("cli_value.zig").PermissionMode).len + 3, saved_modes.len);
@@ -500,7 +501,8 @@ fn preferenceCases() !void {
                 var expected_effort = fallback.reasoning_effort;
                 if (effort_state == .omitted) if (saved_effort) |saved| {
                     if (std.meta.stringToEnum(catalog.ReasoningEffort, saved)) |parsed| {
-                        if (row == null or row.?.efforts.contains(parsed)) expected_effort = choice(.value, saved);
+                        const kept = if (parsed == .persistent) catalog.offersPersistentReasoning(model) else row == null or row.?.efforts.contains(parsed);
+                        if (kept) expected_effort = choice(.value, saved);
                     }
                 };
                 try std.testing.expectEqual(expected_effort.state, actual.reasoning_effort.state);
@@ -589,6 +591,24 @@ fn toolProfileCases() !void {
             try std.testing.expect(update.parent_refusal == null);
         };
     };
+}
+
+test "a saved persistent effort starts a new Session only on a reviewed model over a codec that carries it" {
+    const tools = try input.ToolsField.of(&.{});
+    const omitted = choice(.omitted, "");
+    const compact = tokenField(.omitted, "");
+    const Case = struct { model: []const u8, codec: ?@import("provider_name.zig").Codec, kept: bool };
+    for ([_]Case{
+        .{ .model = "gpt-6.3-astra", .codec = .@"openai-responses/2", .kept = true },
+        .{ .model = "gpt-6.3-astra", .codec = .@"openai-responses/3", .kept = true },
+        .{ .model = "gpt-6.3-astra", .codec = null, .kept = true },
+        .{ .model = "gpt-6.3-astra", .codec = .@"openai-chat-completions/1", .kept = false },
+        .{ .model = "unlisted-model", .codec = .@"openai-responses/2", .kept = false },
+    }) |case| {
+        const request: Request = .{ .creating = true, .provider = testName("openai"), .model = case.model, .codec = case.codec, .tool_result_images = true, .can_read_images = false, .tools = &tools, .loaded_tools = &tools, .permission_mode = &omitted, .reasoning_effort = &omitted, .compaction_trigger = &compact, .preferences = .{ .reasoning_effort = "persistent" } };
+        const resolved = resolve(&.{}, request);
+        try std.testing.expectEqual(case.kept, resolved.reasoning_effort.state == .value and resolved.reasoning_effort.value.eql("persistent"));
+    }
 }
 
 test "ADM-28 configuration default resolution" {

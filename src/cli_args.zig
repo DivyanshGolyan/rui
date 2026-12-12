@@ -170,14 +170,22 @@ pub const label_help =
     \\
 ;
 
+const persistent_ids = blk: {
+    var joined: []const u8 = "";
+    for (@import("model_catalog.zig").persistent_reasoning_ids, 0..) |id, i| joined = joined ++ (if (i == 0) "" else ", ") ++ id;
+    break :blk joined;
+};
+
 pub const reasoning_help =
     \\--reasoning-effort VALUE selects an effort; default selects the client default.
     \\Omission preserves an existing choice. New Sessions and resets prefer low, else the lowest listed effort.
     \\
-++ "Efforts depend on the model: none, low, medium, high, xhigh and max" ++
+++ "Efforts depend on the model: none, low, medium, high, xhigh, max and persistent" ++
     (if (model_capability.ids_without_max_effort.len == 0) "" else ". max is not listed for: " ++ model_capability.ids_without_max_effort) ++
     ". Listed models accept only their catalog efforts.\n" ++
     \\Unlisted models pass any effort word through; the provider decides support.
+    \\
+++ "persistent reasons for up to 24 hours in one turn and is offered only for " ++ persistent_ids ++ " on OpenAI Responses connections.\n" ++
     \\The setting applies to new model requests, including compaction; retries keep their frozen effort.
     \\
 ;
@@ -484,7 +492,7 @@ test "live /configure and /setup share the one-shot grammar" {
         const shared = Command.session_configure.definition().optionNamed(option.name).?;
         try std.testing.expectEqual(option.argument == null, shared.argument == null);
     }
-    for ([_][]const u8{ "default", "none", "low", "medium", "high", "xhigh", "max" }) |effort| {
+    for ([_][]const u8{ "default", "none", "low", "medium", "high", "xhigh", "max", "persistent" }) |effort| {
         var argument_storage: [256]u8 = undefined;
         const parsed = try testParse(live_configure, &.{ "--reasoning-effort", effort }, &argument_storage);
         try std.testing.expectEqualStrings(effort, parsed.get("reasoning-effort").?);
@@ -635,7 +643,7 @@ test "typed choices share enum names with help and refuse unknown values" {
     const cases = [_]Case{
         .{ .command = .session_start, .name = "permission-mode", .choices = &.{ "ask", "bypass" } },
         .{ .command = .defaults_configure, .name = "permission-mode", .choices = &.{ "ask", "bypass" } },
-        .{ .command = .session_configure, .name = "reasoning-effort", .choices = &.{ "none", "low", "medium", "high", "xhigh", "max", "default" } },
+        .{ .command = .session_configure, .name = "reasoning-effort", .choices = &.{ "none", "low", "medium", "high", "xhigh", "max", "persistent", "default" } },
         .{ .command = .defaults_configure, .name = "notifications", .choices = &.{ "on", "off" } },
         .{ .command = .request_recover, .name = "kind", .choices = &.{ "configure", "message", "session-stop", "session-archive", "model-interruption", "permission-decision", "session-pin", "action-background", "action-stop", "session-retry" } },
         .{ .command = .session_inspect, .name = "profile", .choices = &.{ "current", "full" } },

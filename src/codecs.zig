@@ -42,6 +42,7 @@ const Messages = struct {
     pub const summarizes = messages.summarizes;
     pub const text_before_calls = messages.text_before_calls;
     pub const tool_result_images = messages.tool_result_images;
+    pub const reasons_persistently = messages.reasons_persistently;
     pub const initial = messages.initial;
     pub const declaresTools = messages.declaresTools;
     pub const effortChangeRefused = messages.effortChangeRefused;
@@ -70,6 +71,7 @@ const ChatCompletions = struct {
     pub const summarizes = chat_completions.summarizes;
     pub const text_before_calls = chat_completions.text_before_calls;
     pub const tool_result_images = chat_completions.tool_result_images;
+    pub const reasons_persistently = chat_completions.reasons_persistently;
     pub const initial = chat_completions.initial;
     pub const declaresTools = chat_completions.declaresTools;
     pub const effortChangeRefused = chat_completions.effortChangeRefused;
@@ -100,6 +102,7 @@ fn Responses(comptime version: responses.Version) type {
         pub const summarizes = !version.compacts();
         pub const text_before_calls = responses.text_before_calls;
         pub const tool_result_images = responses.tool_result_images;
+        pub const reasons_persistently = version.reasonsPersistently();
 
         pub fn initial(starting_effort: ?codec_abi.Effort) responses.Carry {
             return responses.initial(version, starting_effort);
@@ -148,6 +151,12 @@ pub fn textBeforeCalls(codec: Codec) bool {
 pub fn toolResultImages(codec: Codec) bool {
     return switch (codec) {
         inline else => |tag| module(tag).tool_result_images,
+    };
+}
+
+pub fn reasonsPersistently(codec: Codec) bool {
+    return switch (codec) {
+        inline else => |tag| module(tag).reasons_persistently,
     };
 }
 

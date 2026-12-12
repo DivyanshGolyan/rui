@@ -34,6 +34,13 @@ pub fn builtinInstructions(model: []const u8) BuiltinInstructions {
     return .generic;
 }
 
+pub const persistent_reasoning_ids = [_][]const u8{"gpt-6.3-astra"};
+
+pub fn offersPersistentReasoning(model: []const u8) bool {
+    for (persistent_reasoning_ids) |id| if (std.mem.eql(u8, model, id)) return true;
+    return false;
+}
+
 pub const ImageCapability = enum { supported, unsupported, unknown };
 
 pub fn imageCapability(model: []const u8) ImageCapability {
@@ -88,7 +95,7 @@ test "image capability uses exact sourced facts and preserves unknown" {
 
 pub const max_model_bytes = 256;
 
-pub const ReasoningEffort = enum { none, low, medium, high, xhigh, max };
+pub const ReasoningEffort = enum { none, low, medium, high, xhigh, max, persistent };
 
 pub fn validModelSyntax(model: []const u8) bool {
     if (model.len == 0 or model.len > max_model_bytes) return false;
@@ -208,8 +215,9 @@ test "model catalog effort bits are part of the Store format" {
         .{ .high, 8 },
         .{ .xhigh, 16 },
         .{ .max, 32 },
+        .{ .persistent, 64 },
     };
-    try std.testing.expectEqual(@as(usize, 6), std.enums.values(ReasoningEffort).len);
+    try std.testing.expectEqual(@as(usize, 7), std.enums.values(ReasoningEffort).len);
     inline for (cases) |case| {
         try std.testing.expectEqual(@as(u8, case[1]), @as(u8, @intCast(Efforts.initOne(case[0]).bits.mask)));
     }
@@ -233,6 +241,12 @@ test "model catalog chat facts cover exact types modalities and whole non-chat f
         }
         try std.testing.expect(represented);
     }
+}
+
+test "persistent reasoning is a reviewed fact of exact model identities" {
+    try std.testing.expect(offersPersistentReasoning("gpt-6.3-astra"));
+    for ([_][]const u8{ "", "gpt-6.2-astra", "gpt-6.3-sol", "GPT-6.3-ASTRA", "gpt-6.3-astra-extra", "openai/gpt-6.3-astra", "future-chat" }) |model|
+        try std.testing.expect(!offersPersistentReasoning(model));
 }
 
 test "built-in instructions select only seven exact requested model identities" {

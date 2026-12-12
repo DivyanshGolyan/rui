@@ -87,6 +87,7 @@ pub const compacts = false;
 pub const summarizes = true;
 pub const text_before_calls = false;
 pub const tool_result_images = true;
+pub const reasons_persistently = false;
 
 const no_calls_in_words = ",{\"type\":\"text\",\"text\":\"" ++ codec_abi.summary_without_calls ++ "\"}";
 
