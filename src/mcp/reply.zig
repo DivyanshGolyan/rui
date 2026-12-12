@@ -208,16 +208,35 @@ pub fn subscriptionEnded(result: []const u8, id: u64) bool {
     return isComplete(result) and (subscriptionIn(result) catch return false) == id;
 }
 
-pub fn stdioPrefixId(bytes: []const u8) ?u64 {
+fn prefixFields(bytes: []const u8) ?AnswerFields {
     var fields: AnswerFields = .{ .bytes = bytes };
     var reader: json.Reader = undefined;
     reader.read(bytes, &fields) catch |err| {
         if (err != error.UnexpectedJsonEnd) return null;
     };
+    return fields;
+}
+
+fn prefixId(fields: *const AnswerFields) ?u64 {
     if (fields.id_repeated) return null;
     const value = fields.envelope.get(.id) orelse return null;
-    if (!value.complete or value.bytes.ptr + value.bytes.len == bytes.ptr + bytes.len) return null;
-    const id = numericId(value.bytes) orelse return null;
+    if (!value.complete or value.bytes.ptr + value.bytes.len == fields.bytes.ptr + fields.bytes.len) return null;
+    return numericId(value.bytes);
+}
+
+pub const FrameOwner = union(enum) { unknown, other, request: u64 };
+
+pub fn frameOwner(bytes: []const u8) FrameOwner {
+    const fields = prefixFields(bytes) orelse return .other;
+    if (fields.id_repeated or fields.envelope.get(.method) != null) return .other;
+    if (prefixId(&fields)) |found| return .{ .request = found };
+    if (fields.envelope.get(.id)) |id| if (id.complete or id.kind() != .number) return .other;
+    return if (fields.envelope.closed) .other else .unknown;
+}
+
+pub fn stdioPrefixId(bytes: []const u8) ?u64 {
+    const fields = prefixFields(bytes) orelse return null;
+    const id = prefixId(&fields) orelse return null;
     const envelope = readEnvelope(fields.envelope, fields.failure, id) catch return null;
     return if (envelope == .notification) null else id;
 }
@@ -1048,4 +1067,17 @@ test "a tasks/get answer reads as the task's status, with its result or error on
         .{ head ++ "\"status\":\"paused\",\"ttlMs\":1}", error.InvalidResult },
     };
     for (refused) |case| try std.testing.expectError(case[1], readTask(case[0], "t-1"));
+}
+
+test "stdio frame ownership waits for a delimited top-level numeric ID" {
+    const Case = struct { bytes: []const u8, owner: FrameOwner };
+    for ([_]Case{
+        .{ .bytes = "{\"id\":2", .owner = .unknown },
+        .{ .bytes = "{\"id\":23,", .owner = .{ .request = 23 } },
+        .{ .bytes = "{\"result\":{\"id\":2},", .owner = .unknown },
+        .{ .bytes = "{\"result\":{},\"id\":2}", .owner = .{ .request = 2 } },
+        .{ .bytes = "{\"id\":\"2\",", .owner = .other },
+        .{ .bytes = "{\"id\":2,\"id\":3,", .owner = .other },
+        .{ .bytes = "{\"method\":\"notifications/progress\",", .owner = .other },
+    }) |case| try std.testing.expectEqualDeep(case.owner, frameOwner(case.bytes));
 }

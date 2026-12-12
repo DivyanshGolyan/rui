@@ -113,8 +113,15 @@ pub fn progress(self: *const Listing) Progress {
         .pages = self.cursors.count(),
         .received = switch (self.current) {
             .http => |*http| http.request.received,
-            .stdio => |stdio| stdio.connection.partialFrameBytes(),
+            .stdio => 0,
         },
+    };
+}
+
+pub fn partialReply(self: *const Listing) ?Connection.Activity {
+    return switch (self.current) {
+        .http => null,
+        .stdio => |stdio| stdio.connection.partialReply(stdio.ticket),
     };
 }
 
