@@ -2,7 +2,6 @@ const std = @import("std");
 const descriptor = @import("descriptor_capacity.zig");
 const settings = @import("server_mcp_settings.zig");
 const Custody = @import("execution.zig").CustodyPool;
-const Lifecycle = @import("server_host.zig").Lifecycle;
 const os = @import("os");
 const Self = @This();
 
@@ -18,7 +17,7 @@ pub const Use = enum {
     }
 };
 const wake: usize = if (os.tag == .macos) 2 else 1;
-const task_requests = @import("server_mcp_tasks.zig").max_running;
+const task_requests = @import("mcp_task_poll.zig").max_running;
 const Counts = std.EnumArray(Use, usize);
 
 io: std.Io,
@@ -27,7 +26,7 @@ startup_wakes: usize,
 counts: Counts = .initFill(0),
 mutex: std.Io.Mutex = .init,
 custody: ?*Custody = null,
-lifecycle: ?*Lifecycle = null,
+dispatch: ?*std.Io.Event = null,
 ceiling: ?usize = null,
 refresh: bool = false,
 
@@ -55,15 +54,15 @@ pub fn maximumRequests(self: *const Self) !usize {
     return (try self.maximumCalls()) + task_requests;
 }
 
-pub fn bind(self: *Self, custody: *Custody, lifecycle: *Lifecycle) void {
+pub fn bind(self: *Self, custody: *Custody, dispatch: *std.Io.Event) void {
     self.custody = custody;
-    self.lifecycle = lifecycle;
+    self.dispatch = dispatch;
     if (!self.resize()) unreachable;
 }
 
 pub fn unbind(self: *Self) void {
     self.custody = null;
-    self.lifecycle = null;
+    self.dispatch = null;
 }
 
 pub fn descriptors(self: *const Self) usize {
@@ -100,7 +99,7 @@ pub fn release(self: *Self, use: Use) void {
     defer self.mutex.unlock(self.io);
     self.counts.getPtr(use).* -= 1;
     if (!self.resize()) unreachable;
-    if (self.lifecycle) |lifecycle| lifecycle.wakeDispatch();
+    if (self.dispatch) |dispatch| dispatch.set(self.io);
 }
 
 test "live MCP capacity follows targets, draining children and authentication jobs" {
@@ -141,13 +140,13 @@ test "live MCP admission agrees with startup and keeps the shared transport char
         const plan = try descriptor.plan(current, limit, ceiling);
         var custody = try Custody.growing(try budget.maximumCalls());
         defer custody.deinit();
-        var lifecycle = Lifecycle.init(io, undefined, false, null, null);
-        budget.bind(&custody, &lifecycle);
+        var dispatch: std.Io.Event = .unset;
+        budget.bind(&custody, &dispatch);
         defer budget.unbind();
         try std.testing.expectEqual(plan.serving.calls, custody.admissionLimit());
         budget.release(.startup_http);
         try std.testing.expectEqual(wake, budget.descriptors());
         try std.testing.expectEqual(try budget.maximumCalls(), custody.admissionLimit());
-        try std.testing.expect(lifecycle.dispatchWakeIsSet());
+        try std.testing.expect(dispatch.isSet());
     }
 }

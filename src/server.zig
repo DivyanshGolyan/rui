@@ -1925,7 +1925,7 @@ const LineDispatchWait = struct {
         const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
         const self: *LineDispatchWait = @fieldParentPtr("threaded", threaded);
         const lifecycle = self.intake.lifecycle;
-        if (word != @as(*const u32, @ptrCast(lifecycle.childExitWake().event))) {
+        if (word != @as(*const u32, @ptrCast(lifecycle.dispatchWake().event))) {
             return threaded.io().vtable.futexWait(userdata, word, expected, timeout);
         }
         self.intake.store.settle() catch return;

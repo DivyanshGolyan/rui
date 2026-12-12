@@ -1030,7 +1030,7 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     defer run.shared.store.commitWake().store(null, .release);
     const deferral = run.shared.store.queue().deferOnThisThread();
     defer deferral.end();
-    const child_wake: child_exit_wake.Wake = run.shared.lifecycle.childExitWake();
+    const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
     withTransport(run, workspace, reactor, budget, &child_wake);
@@ -1058,7 +1058,7 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             .budget = budget,
             .credentials = &run.credentials,
             .listing_urls = listing_urls,
-            .wake = run.shared.lifecycle.childExitWake(),
+            .wake = run.shared.lifecycle.dispatchWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
                 listingFailed(run, .catalog, null, err);
