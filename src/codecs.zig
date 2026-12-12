@@ -309,3 +309,7 @@ pub fn finish(stream: *const Stream) ?codec_abi.Reason {
         inline else => |*state, tag| module(tag).finish(state),
     };
 }
+
+test "the codecs admission lets reason persistently are the codecs whose encoders carry it" {
+    for (std.enums.values(Codec)) |codec| try std.testing.expectEqual(reasonsPersistently(codec), codec.reasonsPersistently());
+}

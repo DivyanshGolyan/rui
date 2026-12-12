@@ -38,7 +38,21 @@ pub const Facts = struct {
     pub const ModelList = enum { catalog, live };
 };
 
-pub const Codec = enum { @"openai-responses/1", @"openai-responses/2", @"openai-responses/3", @"anthropic-messages/1", @"open-responses/1", @"openai-chat-completions/1" };
+pub const Codec = enum {
+    @"openai-responses/1",
+    @"openai-responses/2",
+    @"openai-responses/3",
+    @"anthropic-messages/1",
+    @"open-responses/1",
+    @"openai-chat-completions/1",
+
+    pub fn reasonsPersistently(self: Codec) bool {
+        return switch (self) {
+            .@"openai-responses/1", .@"openai-responses/2" => true,
+            .@"openai-responses/3", .@"anthropic-messages/1", .@"open-responses/1", .@"openai-chat-completions/1" => false,
+        };
+    }
+};
 
 test "every OpenAI provider runs web_search, and none runs bash" {
     for (std.enums.values(Provider)) |provider| {

@@ -5,7 +5,6 @@ const product_defaults = @import("product_defaults.zig");
 const provider_name = @import("provider_name.zig");
 const provider_selection = @import("provider_selection.zig");
 const connection = @import("connection.zig");
-const codecs = @import("codecs.zig");
 
 pub const max_model_bytes = catalog.max_model_bytes;
 pub const ReasoningEffort = catalog.ReasoningEffort;
@@ -73,7 +72,7 @@ pub fn supportsReasoningEffort(facts: []const catalog.Entry, model: []const u8, 
 }
 
 pub fn admitsReasoningEffort(facts: []const catalog.Entry, codec: ?provider_name.Codec, model: []const u8, effort: ?ReasoningEffort) bool {
-    if (effort == .persistent) if (codec) |wire| if (!codecs.reasonsPersistently(wire)) return false;
+    if (effort == .persistent) if (codec) |wire| if (!wire.reasonsPersistently()) return false;
     return supportsReasoningEffort(facts, model, effort);
 }
 

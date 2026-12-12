@@ -2235,8 +2235,8 @@ test "persistent reasoning is one configuration item where an Operation starts i
             items[count] = item;
             count += 1;
         }
-        var request: std.ArrayList(u8) = .empty;
-        defer request.deinit(std.testing.allocator);
+        var buffer: [1024]u8 = undefined;
+        var request: std.Io.Writer = .fixed(&buffer);
         var carry = initial(version, case.starting);
         var encoder: Encoder = .{ .carry = carry };
         const declined = for (items[0..count]) |item| {
@@ -2245,7 +2245,7 @@ test "persistent reasoning is one configuration item where an Operation starts i
             var pieces: Pieces = .{ .len = 0 };
             encoder.encodeItem(&.{ .item = item, .handles = if (kind == .settings) 0b1 else 0 }, &pieces) catch break true;
             if (kind.endsElement()) carry = encoder.carry;
-            for (pieces.slice()) |piece| try request.appendSlice(std.testing.allocator, switch (piece) {
+            for (pieces.slice()) |piece| try request.writeAll(switch (piece) {
                 .literal => |bytes| bytes,
                 .content => "m",
                 .base64 => unreachable,
@@ -2253,7 +2253,7 @@ test "persistent reasoning is one configuration item where an Operation starts i
         } else false;
         if (case.request) |expected| {
             try std.testing.expect(!declined);
-            try std.testing.expectEqualStrings(expected, request.items);
+            try std.testing.expectEqualStrings(expected, request.buffered());
         } else try std.testing.expect(declined);
     };
 }
