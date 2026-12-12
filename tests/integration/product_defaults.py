@@ -7,7 +7,7 @@ _SOURCE = _ROOT / "src" / "product_defaults.zig"
 _DECLARATION = re.compile(r'^pub const (\w+)(?:: \w+)? = (?:"([^"\\]*)"|(\d+));$', re.MULTILINE)
 _TRIGGER = re.compile(r'\.provider = "(\w+)", \.tokens = (\d+)')
 _STEP = re.compile(r'\.model = "([^"\\]+)", \.tokens = (\d+)')
-_ROW = re.compile(r'\.id = "((?:[^"\\]|\\.)*)", \.context_window = (null|\d+), '
+_ROW = re.compile(r'\.id = "((?:[^"\\]|\\.)*)", \.context_window = (null|\d+), (?:\.output_limit = \d+, )?'
                   r'\.efforts = \.init\(\.\{([^}]*)\}\), \.openai_listed = (true|false)')
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 

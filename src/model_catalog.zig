@@ -124,8 +124,8 @@ pub const openai_ids = blk: {
 };
 
 const chat_facts = @import("model_catalog_snapshot.zig");
-// OpenAI's model list serves gpt-realtime models, but models.dev stopped listing
-// them as of 2026-12-12, so the generated families no longer cover them.
+// OpenAI: its model list serves gpt-realtime models, which models.dev stopped listing
+// (2026-12-12), so the generated families no longer cover them.
 const listed_non_chat_families = [_][]const u8{"gpt-realtime"};
 
 pub fn canChat(id: []const u8) bool {
