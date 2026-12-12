@@ -1139,8 +1139,7 @@ fn agreedSelection(storage: *Store, kind: ModelAdmissionKind, session: *const ch
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();
     var probe: model_admission_domain.Probe = .{};
-    probe.queue(&a, kind, session);
-    try a.run();
+    try probe.run(&a, kind, session);
     const found = probe.answers(kind, .of(storage.servedSet(), storage.connectionPauses()));
     std.testing.expectEqualDeep(found.statement, found.plain) catch |err| {
         std.debug.print("Session {s}, {s}: plain {any}, statement {any}\n", .{ session, @tagName(kind), found.plain, found.statement });

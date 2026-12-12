@@ -39,8 +39,6 @@ pub const Handed = struct {
     task: reply.Task,
 };
 
-pub const max_running = 16;
-
 pub const Tasks = struct {
     held: std.ArrayList(*Held) = .empty,
     loaded: bool = false,
@@ -130,7 +128,7 @@ pub const Tasks = struct {
             const entry = self.held.items[index];
             const now = server_settings.nowMs(results.io);
             const next = if (entry.running) |running| step(entry, running, parts, results, now) else start: {
-                if (now < entry.due_ms or running_count == max_running) continue;
+                if (now < entry.due_ms or running_count == task_poll.max_running) continue;
                 const outcome = begin(entry, parts, results, now);
                 running_count += @intFromBool(entry.running != null);
                 break :start outcome;

@@ -2,6 +2,7 @@ const std = @import("std");
 const reply = @import("mcp/reply.zig");
 const result_text = @import("mcp/result_text.zig");
 
+pub const max_running = 16;
 pub const min_poll_ms = 1_000;
 pub const max_poll_ms = 60_000;
 pub const default_poll_ms = 5_000;

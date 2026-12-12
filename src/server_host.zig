@@ -482,7 +482,7 @@ pub const Lifecycle = struct {
         } }) catch {};
     }
 
-    pub fn childExitWake(self: *Lifecycle) child_exit_wake.Wake {
+    pub fn dispatchWake(self: *Lifecycle) child_exit_wake.Wake {
         return .{ .event = &self.dispatch_wake, .io = self.io };
     }
 

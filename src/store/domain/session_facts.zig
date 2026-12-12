@@ -465,32 +465,6 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
-pub const Picked = struct {
-    provider: connection.Name = undefined,
-    facts: ?admission_rule.Facts = null,
-    damaged: bool = false,
-
-    pub fn queue(picked: *Picked, reader: anytype, session: *const change_ring.Id) void {
-        picked.* = .{};
-        reader.readEach(session_heads, named(@as(*const [1]change_ring.Id, session)), 1, picked);
-    }
-
-    pub fn visit(picked: *Picked, row: *const HeadRow) bool {
-        picked.provider = row.provider;
-        const head = row.stored() orelse {
-            picked.damaged = true;
-            return false;
-        };
-        picked.facts = .{ .importing = row.importing, .turn = if (head.turn) |turn| .{
-            .id = turn.id,
-            .first_admission = turn.first_admission,
-            .input_cutoff = turn.input_cutoff,
-            .state = turn.facts,
-        } else null, .waiting_skills = if (head.queue) |waiting| waiting.skills else 0 };
-        return false;
-    }
-};
-
 const picked_queue = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry," ++
@@ -506,12 +480,10 @@ const picked_queue = rsql.Read(.{
 });
 
 pub const PickedReads = struct {
-    facts: Picked = .{},
     queue: admission_rule.Queue = .{},
 
     pub fn queueReads(reads: *PickedReads, reader: anytype, session: *const change_ring.Id) void {
         reads.queue = .{};
-        reads.facts.queue(reader, session);
         reader.readEach(picked_queue, .{ .session = session }, std.math.maxInt(u64), reads);
     }
 
@@ -520,11 +492,21 @@ pub const PickedReads = struct {
         return true;
     }
 
-    pub fn chosen(reads: *const PickedReads, kind: admission_rule.Kind, gate: connection_pause.Gate) error{CorruptStore}!?admission_rule.Selection {
-        if (reads.facts.damaged) return error.CorruptStore;
+    pub fn chosen(reads: *const PickedReads, kind: admission_rule.Kind, gate: connection_pause.Gate, head: rsql.HeadsRead.Head) error{CorruptStore}!?admission_rule.Selection {
+        const state = head.state orelse return error.CorruptStore;
+        const provider = head.provider orelse return error.CorruptStore;
         return admission_rule.select(kind, .{
-            .admitted = gate.admits(reads.facts.provider.slice()),
-            .facts = reads.facts.facts orelse return null,
+            .admitted = gate.admits(provider.slice()),
+            .facts = .{
+                .importing = head.importing,
+                .turn = if (state.turn) |turn| .{
+                    .id = turn.id,
+                    .first_admission = turn.first_admission,
+                    .input_cutoff = turn.input_cutoff,
+                    .state = turn.facts,
+                } else null,
+                .waiting_skills = if (state.queue) |waiting| waiting.skills else 0,
+            },
             .queue = reads.queue,
         });
     }

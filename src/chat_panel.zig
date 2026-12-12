@@ -5,6 +5,7 @@ const info_save = @import("chat_info_save.zig");
 pub const Panel = struct {
     open: bool = false,
     save: info_save.Effect = .idle,
+    footer: enum { ordinary, picker, sent } = .ordinary,
     status: chat_status.Status = .{},
 
     pub const Event = union(enum) {
@@ -22,6 +23,16 @@ pub const Panel = struct {
 
     pub fn update(self: *Panel, event: Event) Effect {
         const awaited = info_save.awaitingCurrent(self.save);
+        const transition: ?info_save.Event = switch (event) {
+            .save => |step| step,
+            .served => .status_refreshed,
+            else => null,
+        };
+        if (transition) |step| {
+            self.save = info_save.step(self.save, step);
+            if (step == .started) self.footer = if (step.started == .footer_edit) .picker else .ordinary;
+            if (!info_save.saving(self.save)) self.footer = .ordinary;
+        }
         return switch (event) {
             .open => {
                 self.open = true;
@@ -32,7 +43,6 @@ pub const Panel = struct {
                 return .none;
             },
             .save => |step| {
-                self.save = info_save.step(self.save, step);
                 return switch (step) {
                     .edit_done => if (info_save.awaitingCurrent(self.save)) self.status.update(.ask) else .none,
                     .receipt_observed => self.status.update(.ask),
@@ -41,11 +51,13 @@ pub const Panel = struct {
             },
             .ask => self.status.update(.ask),
             .served => {
-                self.save = info_save.step(self.save, .status_refreshed);
                 return self.status.update(.served);
             },
             .command_started => self.status.update(.{ .command_started = .{ .panel_open = self.open, .awaited = awaited } }),
-            .message_sent => self.status.update(.{ .message_sent = .{ .awaited = awaited } }),
+            .message_sent => {
+                if (self.footer == .picker) self.footer = .sent;
+                return self.status.update(.{ .message_sent = .{ .awaited = awaited } });
+            },
             .stored => self.status.update(.stored),
         };
     }
@@ -60,6 +72,14 @@ pub const Panel = struct {
 
     pub fn statusPage(self: *const Panel) ?*const @import("status_page.zig").Session {
         return self.status.page();
+    }
+
+    pub fn footerEdit(self: *const Panel) bool {
+        return self.footer != .ordinary;
+    }
+
+    pub fn currentUnknown(self: *const Panel) bool {
+        return info_save.currentUnknown(self.save, self.footer == .picker);
     }
 
     pub fn saveEffect(self: *const Panel) info_save.Effect {
@@ -175,4 +195,19 @@ test "chat info covers the chat while the panel is open or a footer choice shows
         if (case.open) _ = panel.update(.open);
         try std.testing.expectEqual(case.covers, panel.covers(case.choice_shown));
     }
+}
+
+test "chat footer save origin follows the edit through refresh and clears on settlement" {
+    for ([_]info_save.Kind{ .edit, .footer_edit }) |kind| for (std.enums.values(info_save.EditResult)) |result| {
+        var panel: Panel = .{};
+        _ = panel.update(.{ .save = .{ .started = kind } });
+        _ = panel.update(.close);
+        try std.testing.expectEqual(kind == .footer_edit, panel.footerEdit());
+        _ = panel.update(.{ .save = .{ .edit_done = result } });
+        try std.testing.expectEqual(kind == .footer_edit and result != .failed, panel.footerEdit());
+        _ = panel.update(.served);
+        try std.testing.expect(!panel.footerEdit());
+        _ = panel.update(.{ .save = .receipt_observed });
+        try std.testing.expect(!panel.footerEdit());
+    };
 }
