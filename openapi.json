@@ -7543,7 +7543,6 @@
                 "propertyNames": {
                   "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
                 },
-                "maxProperties": 8,
                 "description": "Named MCP servers whose tools Sessions may use."
               }
             },
@@ -17294,9 +17293,7 @@
                 "generation"
               ],
               "additionalProperties": false
-            },
-            "maxItems": 8,
-            "uniqueItems": false
+            }
           }
         },
         "required": [
@@ -17429,9 +17426,7 @@
                 "listen"
               ],
               "additionalProperties": false
-            },
-            "maxItems": 8,
-            "uniqueItems": false
+            }
           }
         },
         "required": [
