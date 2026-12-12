@@ -20,7 +20,8 @@ MCP results:
 
 A named MCP server uses either HTTP (HTTPS, or plain HTTP to a loopback host) or one local stdio child shared by the Host.
 Stdio requires `server/discover` for MCP `2026-07-28`; there is no legacy fallback.
-Before starting a replacement, the Host reaps the old child and settles its outstanding requests.
+On a child crash, the Host reaps the old child and settles its outstanding requests before restarting it.
+A live configuration edit can start a replacement while the previous connection finishes calls. The Host switches new calls after the replacement lists successfully. Disabling or removing the server withdraws its tools across Sessions.
 A complete final page received before exit can update the catalog; interrupted pagination leaves the saved catalog intact.
 Stopping a partially written call retires the connection. A definite reply already received takes precedence over stop, and Rui never replays an uncertain call.
 

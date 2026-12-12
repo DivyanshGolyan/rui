@@ -113,7 +113,7 @@ const AuthWorker = struct {
             };
         }
     };
-    const McpEnded = struct { server: usize, ended: auth_machine.Ended };
+    const McpEnded = struct { server: *server_mcp_settings.Server, ended: auth_machine.Ended };
 
     const Job = union(enum) { acquire: providers.Authentication, refresh: providers.Credential.Refresh };
     const State = union(enum) { idle, requested: Job, ready, in_use, refreshed: bool, failed: anyerror };
@@ -233,7 +233,10 @@ const BashWork = union {
     prepared_cleanup: bash.PreparedCleanup,
 };
 
+const McpToolCalls = @import("server_mcp_tools.zig").Calls;
+
 const Run = struct {
+    mcp_tools: McpToolCalls = .{},
     shared: Shared,
     settings: Settings,
     execution: *execution_owner.Execution,
@@ -293,6 +296,7 @@ pub const CatalogUrl = union(enum) {
 };
 
 pub const Settings = struct {
+    mcp_management: ?*@import("mcp_management.zig").Manager = null,
     bash_path: []const u8 = server_host.default_bash_path,
     bash_timeout_ms: u64 = server_host.default_bash_timeout_ms,
     background_after_ms: u64 = @import("host_settings.zig").default_background_after_ms,
@@ -1026,7 +1030,7 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     defer run.shared.store.commitWake().store(null, .release);
     const deferral = run.shared.store.queue().deferOnThisThread();
     defer deferral.end();
-    const child_wake: child_exit_wake.Wake = run.shared.lifecycle.childExitWake();
+    const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
     withTransport(run, workspace, reactor, budget, &child_wake);
@@ -1054,7 +1058,7 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             .budget = budget,
             .credentials = &run.credentials,
             .listing_urls = listing_urls,
-            .wake = run.shared.lifecycle.childExitWake(),
+            .wake = run.shared.lifecycle.dispatchWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
                 listingFailed(run, .catalog, null, err);
@@ -1099,6 +1103,7 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     defer github_pr_watches.shutdown(toolResults(run));
     var timers: server_timer.Calls = .{};
     defer timers.shutdown(run.shared.allocator);
+    defer _ = run.mcp_tools.service(true);
 
     serveTurns(run, workspace, reactor, &mcp_calls, &github_pr_watches, &timers, attempts);
 }
@@ -1302,12 +1307,13 @@ const NativeTurn = struct {
             }
         }
         const sign_in_progress = serviceSignIns(self.run);
-        const relist_progress = serviceRelist(self.run);
         const mcp_progress = self.mcp.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers);
+        const management_progress = self.run.mcp_tools.service(false);
+        const relist_progress = serviceRelist(self.run);
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
-        return advanceBash(self.run, self.workspace) or mcp_progress or relist_progress or image_progress or watch_progress or timer_progress or sign_in_progress;
+        return advanceBash(self.run, self.workspace) or mcp_progress or management_progress or relist_progress or image_progress or watch_progress or timer_progress or sign_in_progress;
     }
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
@@ -1358,7 +1364,7 @@ const NativeTurn = struct {
     }
 
     pub fn freeSlots(self: *const NativeTurn) usize {
-        return self.run.custody.capacity() - self.run.custody.occupied();
+        return self.run.custody.freeSlots();
     }
 
     pub fn bashPreparationOpen(self: *const NativeTurn) bool {
@@ -1370,7 +1376,7 @@ const NativeTurn = struct {
     }
 
     pub fn workInFlight(self: *const NativeTurn) bool {
-        if (self.run.slots.occupied != 0 or self.mcp.any()) return true;
+        if (self.run.slots.occupied != 0 or self.mcp.any() or self.run.mcp_tools.first != null) return true;
         if (self.watches) |watches| if (watches.any()) return true;
         if (self.timers) |timers| if (timers.any()) return true;
         return if (self.images) |images| images.any() else false;
@@ -1383,7 +1389,7 @@ const NativeTurn = struct {
     }
 
     pub fn hasBash(self: *const NativeTurn) bool {
-        return runsBash(&self.run.slots) or self.mcp.any() or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
+        return runsBash(&self.run.slots) or self.mcp.any() or self.run.mcp_tools.first != null or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
     }
 
     pub noinline fn applyOwedStops(self: *NativeTurn) error{Fence}!bool {
@@ -1403,7 +1409,7 @@ const NativeTurn = struct {
     }
 
     pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
-        const active_slots = ActiveSlots{ .slots = &self.run.slots, .mcp = self.mcp, .images = self.images, .watches = self.watches, .timers = self.timers };
+        const active_slots = ActiveSlots{ .slots = &self.run.slots, .mcp = self.mcp, .mcp_tools = self.run.mcp_tools, .images = self.images, .watches = self.watches, .timers = self.timers };
         const active_actions = store_module.ActiveOperationFilter{
             .context = &active_slots,
             .containsFn = activeActionContains,
@@ -2108,6 +2114,7 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
 }
 
 const ActiveSlots = struct {
+    mcp_tools: McpToolCalls = .{},
     slots: *SlotTable,
     mcp: ?*const server_mcp.Calls = null,
     images: ?*const server_read_image.Calls = null,
@@ -2126,6 +2133,7 @@ fn activeOperationContains(context: *const anyopaque, operation_id: u64) bool {
 
 fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
     const active: *const ActiveSlots = @ptrCast(@alignCast(context));
+    if (active.mcp_tools.contains(action_id)) return true;
     if (active.mcp) |mcp| if (mcp.contains(action_id)) return true;
     if (active.images) |images| if (images.contains(action_id)) return true;
     if (active.watches) |watches| if (watches.contains(action_id)) return true;
@@ -2297,6 +2305,7 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
             .stop_action => runStopAction(run, input),
             .read_transcript => runCoreRead(run, input, run.shared.store, read_transcript),
             .search_sessions => runCoreRead(run, input, run.shared.store, search_sessions),
+            .list_mcp_servers, .configure_mcp_server => run.mcp_tools.admit(attempts, run.shared.allocator, run.shared.io, run.settings.mcp_management, input),
             .list_models => runCoreRead(run, input, run, ListModels),
             .start_agent => runStartAgent(run, input),
             .skill => runSkill(run, input),
@@ -2443,10 +2452,10 @@ noinline fn runFindTools(run: *Run, input: *const store_module.CoreActionInput) 
 }
 
 fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
-    var asked: [@import("host_settings.zig").max_mcp_servers]server_mcp_relist.Relist.Asked = undefined;
-    const count = run.execution.askMcpLists(null, &asked);
+    const asked = try run.execution.askMcpLists(arena, null);
+    defer arena.free(asked);
     var out: std.Io.Writer.Allocating = .init(arena);
-    try find_tools.writeReload(&out.writer, asked[0..count]);
+    try find_tools.writeReload(&out.writer, asked);
     return out.written();
 }
 
@@ -7036,7 +7045,7 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta" })});
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7063,9 +7072,9 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
 
-    try std.testing.expectEqual(@as(u64, 1), owner.asks[0].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), owner.rows[0].ask_generation.load(.acquire));
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
-    try std.testing.expectEqual(@as(u64, 2), owner.asks[0].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 2), owner.rows[0].ask_generation.load(.acquire));
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings(reload_asked_one, try reloadText(&storage, session, input.binding.action_id, &text));
     try std.testing.expect(!storage.isFenced());
@@ -7108,7 +7117,7 @@ test "a reload while a list is in flight folds into the next list, one extra lis
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, same, &.{ same, same });
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7158,7 +7167,7 @@ test "a reload does not hold back a later core Action in another Session" {
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7246,7 +7255,7 @@ test "a find_tools reload with words reports the asks, then the loaded tools, an
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7279,7 +7288,7 @@ test "a find_tools reload with words reports the asks, then the loaded tools, an
     const revisions = try testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()});
 
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
-    try std.testing.expectEqual(@as(u64, 2), owner.asks[0].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 2), owner.rows[0].ask_generation.load(.acquire));
     var text: [512]u8 = undefined;
     const bytes = try reloadText(&storage, session, input.binding.action_id, &text);
     try std.testing.expect(std.mem.startsWith(u8, bytes, reload_asked_one ++ "\nLoaded these tools; they are available on your next request:\n"));
@@ -7299,7 +7308,7 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7327,7 +7336,7 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings("Rui could not find tools: words must be a string. Nothing was loaded.", try reloadText(&storage, session, input.binding.action_id, &text));
-    try std.testing.expectEqual(@as(u64, 1), owner.asks[0].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), owner.rows[0].ask_generation.load(.acquire));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -7343,7 +7352,7 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, same, &.{ same, same, same });
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7368,6 +7377,12 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
+    var failing_snapshot: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, findToolsReload(&run, failing_snapshot.allocator()));
+    try std.testing.expectEqual(@as(u64, 1), owner.rows[0].ask_generation.load(.acquire));
+    var failing_report: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
+    try std.testing.expectError(error.WriteFailed, findToolsReload(&run, failing_report.allocator()));
+    try std.testing.expectEqual(@as(u64, 2), owner.rows[0].ask_generation.load(.acquire));
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
@@ -7381,7 +7396,7 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
         }
         try std.testing.expectEqual(execution_turn.Admission.retry_later, admission);
     }
-    try std.testing.expect(owner.asks[0].load(.acquire) >= 3);
+    try std.testing.expect(owner.rows[0].ask_generation.load(.acquire) >= 3);
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings(reload_asked_one, try reloadText(&storage, session, input.binding.action_id, &text));
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
@@ -7765,7 +7780,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
     try server.attach(&mcp_client);
     var servers = [_]server_mcp_settings.Server{server};
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);

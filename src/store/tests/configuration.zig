@@ -28,6 +28,37 @@ const testingSessionReport = shared_fixtures.testingSessionReport;
 
 const served_builtins = @import("../../protocol.zig").servedBuiltIns(.endpoint);
 
+test "Store admits a wire configuration with schema and app tools between other content ranges" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, io);
+            defer storage.close() catch unreachable;
+            var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = root[0..try tmp.dir.realPath(io, &root)];
+            const body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"configure\",\"store\":\"s\",\"key\":\"ranges\",\"session\":\"\",\"configuration\":{\"model\":\"model-a\",\"instructions\":\"first\",\"outputSchema\":{},\"appTools\":[{\"name\":\"lookup\",\"description\":\"Find.\",\"input_schema\":{\"type\":\"object\"}}],\"compactionInstructions\":\"last\"}}";
+            var retained: ?@import("../../named_scratch.zig").Owner = null;
+            var ingress: wire_request.Ingress = undefined;
+            ingress.init(std.testing.allocator, .{ .io = io, .content_length = body.len, .scratch_path = path, .request_number = 1, .retained_scratch = &retained, .expected_kind = .configure });
+            defer ingress.deinit();
+            try ingress.feed(body);
+            const request = try ingress.finish();
+            defer request.removeTemporaryContent(io) catch unreachable;
+            const command = &request.configure;
+            const defaults = try completeConfiguration("ranges", "", path, "model-a");
+            command.configuration.workspace = defaults.configuration.workspace;
+            command.configuration.provider = defaults.configuration.provider;
+            const result = try storage.configure(command, .{});
+            try std.testing.expect(result == .accepted);
+            const saved = (try store_core.readSessionForTesting(&storage, result.accepted.session.slice())).?;
+            try std.testing.expect(saved.instructions_id.? != saved.output_schema_id.?);
+        }
+    }.run);
+}
+
 test "a configure whose instructions and output schema are the same new bytes imports one row and verifies both files" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -920,10 +951,11 @@ test "loaded tools select saved records even after the Host tool set changes or 
             const saved_record = try store_testing.queryU64(&storage, "SELECT t.tool_record_id FROM session s JOIN tool_set_member m ON m.tool_set_id=s.tool_set_id " ++
                 "JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name='fetch_page'", .{first.slice()});
 
+            const fetch_index = original.find("fetch_page").?;
             var changed_records = records;
-            changed_records[1] = .{ .name = "fetch_page", .owner = .mcp, .server = "replacement", .description = "New page", .input_schema = "{\"type\":\"object\",\"additionalProperties\":false}" };
+            changed_records[fetch_index] = .{ .name = "fetch_page", .owner = .mcp, .server = "replacement", .description = "New page", .input_schema = "{\"type\":\"object\",\"additionalProperties\":false}" };
             var changed_digests = digests;
-            changed_digests[1] = tool_defs.recordDigest(&changed_records[1]);
+            changed_digests[fetch_index] = tool_defs.recordDigest(&changed_records[fetch_index]);
             const changed: tool_defs.HostToolSet = .{ .records = &changed_records, .digests = &changed_digests };
             try opening.saveHostToolSet(&storage, &changed);
             var update: wire_request.ConfigureCommand = .{};
@@ -939,8 +971,8 @@ test "loaded tools select saved records even after the Host tool set changes or 
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session s JOIN tool_set saved ON saved.tool_set_id=s.loaded_tool_set_id WHERE s.session_ref=?1 AND saved.digest=?2", .{ first.slice(), store_testing.Blob{ .bytes = &expected_loaded.digest } }));
 
             var removed_records: [records.len - 1]tool_defs.Record = undefined;
-            removed_records[0] = records[0];
-            @memcpy(removed_records[1..], records[2..]);
+            @memcpy(removed_records[0..fetch_index], records[0..fetch_index]);
+            @memcpy(removed_records[fetch_index..], records[fetch_index + 1 ..]);
             var removed_digests: [removed_records.len][32]u8 = undefined;
             for (&removed_records, &removed_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             const removed: tool_defs.HostToolSet = .{ .records = &removed_records, .digests = &removed_digests };

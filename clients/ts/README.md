@@ -101,7 +101,7 @@ Shell commands the agent runs execute as your user; Rui is not a sandbox.
 
 With the default `interface.lifetime: "stdin"`, the Host stops when your process ends.
 An explicit `"detached"` lifetime does not stop on stdin closure; `rui.close()` still explicitly disposes its child and removes only the client-owned temporary directory, not a caller-supplied interface directory.
-If it exits on its own, the client restarts it, waiting 0.5 s and doubling up to 30 s, and sends calls in flight again once the new Host is ready.
+If it exits on its own, the client restarts it, waiting 0.5 s and doubling up to 30 s, and retries interrupted calls once the new Host is ready, except for MCP operations that change Host state.
 Automatic restarts retry `store_locked` and `mysql_unreachable`; calls waiting on a failed attempt receive `RuiUnavailableError`. A fenced Store is different: see `RuiStoreFailedError` below.
 Initial connect still rejects `mysql_unreachable` immediately.
 
@@ -118,6 +118,34 @@ The error's `message` names the unavailable server(s) that may provide the name;
 If every configured server has tools, an unknown name gets `unknown_tool` instead.
 Saved tool copies remain usable in specs even when their server is unreachable; calling such a tool can still fail with `mcp_server_unavailable` as a tool result.
 A creating Message uses the same request rule, and `start_agent` reports it as a tool error naming `spec.tools` rather than starting an agent.
+
+## Manage live MCP servers
+
+Use `rui.mcp` to change the running Host's servers across Sessions. The Host that `Rui.connect` starts keeps these changes in memory.
+After a restart, the Host starts with the original `tools.mcp` settings. Keep your app's settings up to date if edits should survive a restart.
+
+```ts
+const docs = await rui.mcp.add("docs", { url: "https://docs.example.org/mcp" });
+if (docs.status === "authentication_required") {
+	const { authorizationUrl } = await rui.mcp.signIn("docs");
+	if (authorizationUrl) await openInBrowser(authorizationUrl);
+}
+```
+
+Supply your app's `openInBrowser` function. Keep the authorization URL private.
+`signIn` starts OAuth and returns `{ server, authorizationUrl? }` before the user finishes.
+Check `await rui.mcp.get("docs")` for `auth` and `status`. While sign-in is in progress, `auth` is `"pending"`.
+Use `signOut(name)` to sign out.
+
+- `list()` returns `McpServer[]`, including disabled servers. `get(name)` returns one `McpServer` with redacted configuration.
+- `add(name, config)` and `update(name, config)` take a complete `McpServerConfig` and return the server. For stdio, pass `{ stdio: { command: "docs-server", args: ["--stdio"] } }`. Use explicit secret sources such as `bearerToken: { file: "/private/token" }`.
+- `update` replaces the configuration and keeps the enabled state. `disable(name)` keeps the configuration. `enable(name)` reconnects. Both return the server.
+- `reload(name?)` requests a refresh and returns an array of server snapshots. Omit the name for all servers. Use `rui.reloadTools(name?)` to wait for tool listing outcomes.
+- `remove(name)` removes the entry and resolves without a value.
+
+Check the returned server's `status` and optional `error` for connection problems. A configured server can be disconnected.
+If the Host refuses an operation, the promise rejects with `RuiMcpError`. Transport refusals still raise `RuiRequestError`.
+Only `list` and `get` retry after a Host restart. If an edit loses its reply, inspect the current state before trying again.
 
 ## Search Sessions
 

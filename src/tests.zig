@@ -20,12 +20,16 @@ test {
     _ = @import("private_file.zig");
     _ = @import("host_launch_transfer.zig");
     _ = @import("server_mcp_settings.zig");
+    _ = @import("McpCapacity.zig");
     _ = @import("testing/host_settings.zig");
     _ = @import("testing/connection_owners.zig");
     _ = @import("relaunch_handoff.zig");
     _ = @import("widgets/Panel.zig");
     _ = @import("app_settings.zig");
     _ = @import("ConnectionEditor.zig");
+    _ = @import("McpPanel.zig");
+    _ = @import("mcp_form.zig");
+    _ = @import("mcp_target.zig");
     _ = @import("connection_edit_job.zig");
     _ = @import("connection_settings_rows.zig");
     _ = @import("chat_info.zig");
@@ -105,6 +109,7 @@ test {
     _ = @import("BashLifecycle.zig");
     _ = @import("word_search.zig");
     _ = @import("server_mcp.zig");
+    _ = @import("server_mcp_tools.zig");
     _ = @import("server_mcp_tasks.zig");
     _ = @import("server_mcp_result.zig");
     _ = @import("server_mcp_relist.zig");
@@ -189,6 +194,8 @@ test {
     _ = @import("listing_slot.zig");
     _ = @import("server_mcp_tests.zig");
     _ = @import("SessionEnvironments.zig");
+    _ = @import("mcp_client.zig");
+    _ = @import("mcp_management.zig");
     _ = @import("client.zig");
     _ = @import("execution.zig");
     _ = @import("execution_owner.zig");

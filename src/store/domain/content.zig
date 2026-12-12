@@ -520,18 +520,8 @@ noinline fn importBorrowed(a: anytype, field: *const content_custody.ContentFiel
 pub fn importSealed(a: anytype, io: std.Io, field: *const content_custody.ContentField, value: *Import, faults: Faults) !u64 {
     std.debug.assert(field.state == .value);
     if (field.borrowedBytes()) |bytes| return importBorrowed(a, field, bytes, value);
-    if (field.file) |source| {
-        if (try source.length(io) != field.length) return error.ContentChanged;
-    } else if (field.length != 0 or !std.mem.eql(u8, &content_string.digest(""), &field.digest)) {
-        return error.MissingContentCustody;
-    }
-    if (field.file) |file| return importRangeSlot(a, io, .{
-        .file = file,
-        .offset = 0,
-        .length = field.length,
-        .digest = field.digest,
-        .sealed_length = field.length,
-    }, try importSlot(a, value), faults);
+    if (field.sealedRange()) |range| return importRangeSlot(a, io, range, try importSlot(a, value), faults);
+    if (field.length != 0 or !std.mem.eql(u8, &content_string.digest(""), &field.digest)) return error.MissingContentCustody;
     return @intCast((try importSlot(a, value)).id);
 }
 

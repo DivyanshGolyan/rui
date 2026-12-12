@@ -17,7 +17,6 @@ pub const max_document_bytes = 1024 * 1024;
 pub const max_base_url_bytes = endpoint_value.max_endpoint_bytes;
 pub const max_path_bytes = std.posix.PATH_MAX - 1;
 pub const max_ca_file_bytes = max_path_bytes;
-pub const max_mcp_servers = 8;
 pub const max_mcp_client_id_bytes = 1024;
 pub const max_mcp_name_bytes = 64;
 pub const max_secret_env_name_bytes = 128;
@@ -171,14 +170,44 @@ pub fn Secret(comptime initial: SecretDefault) type {
         }
     };
 }
-pub fn Named(comptime capacity: usize, comptime V: type) type {
+pub fn Named(comptime capacity: ?usize, comptime V: type) type {
     return struct {
         pub const kind: Kind = .named;
         pub const Child = V;
         pub const max = capacity;
-        names: [capacity]Text(max_mcp_name_bytes) = @splat(.{}),
-        values: [capacity]V = @splat(.{}),
+        const Name = Text(max_mcp_name_bytes);
+        names: if (capacity) |n| [n]Name else []Name = if (capacity != null) @splat(.{}) else &.{},
+        values: if (capacity) |n| [n]V else []V = if (capacity != null) @splat(.{}) else &.{},
+        allocator: if (capacity == null) ?std.mem.Allocator else void = if (capacity == null) null else {},
         len: usize = 0,
+
+        fn reserve(self: *@This(), gpa: std.mem.Allocator, required: usize) !void {
+            if (required <= self.values.len) return;
+            const size = @max(required, self.values.len + self.values.len / 2 + 1);
+            const names = try gpa.alloc(Name, size);
+            errdefer gpa.free(names);
+            const values = try gpa.alloc(V, size);
+            @memcpy(names[0..self.len], self.names[0..self.len]);
+            @memcpy(values[0..self.len], self.values[0..self.len]);
+            @memset(names[self.len..], .{});
+            @memset(values[self.len..], .{});
+            self.release();
+            self.* = .{ .names = names, .values = values, .allocator = gpa, .len = self.len };
+        }
+
+        fn release(self: *@This()) void {
+            if (self.allocator) |gpa| {
+                std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.values));
+                gpa.free(self.values);
+                gpa.free(self.names);
+            }
+        }
+        pub fn get(self: *@This(), name: []const u8) ?*V {
+            for (self.names[0..self.len], self.values[0..self.len]) |*key, *entry| {
+                if (std.mem.eql(u8, key.slice(), name)) return entry;
+            }
+            return null;
+        }
         pub fn slice(self: *const @This()) []const V {
             return self.values[0..self.len];
         }
@@ -276,10 +305,11 @@ pub const Tools = struct {
         timeout_ms: Count(u64, 1, std.math.maxInt(i64), default_bash_timeout_ms) = .{},
         pub const doc = .{ .path = "The Bash executable.", .timeout_ms = "The longest one Bash call may run." };
     } = .{},
-    mcp: Named(max_mcp_servers, McpServer) = .{},
+    mcp: Named(null, McpServer) = .{},
     pub const doc = .{ .bash = "The built-in Bash tool.", .mcp = "Named MCP servers whose tools Sessions may use." };
 };
 pub const McpServer = struct {
+    enabled: Flag = .{ .value = true },
     url: Url = .{},
     bearer_token: Secret(.required) = .{},
     oauth_client: ?*McpClient = null,
@@ -287,6 +317,7 @@ pub const McpServer = struct {
     call_timeout_ms: Count(u32, 1, std.math.maxInt(u32), default_mcp_call_timeout_ms) = .{},
     background_after_ms: ?Count(u64, 0, std.math.maxInt(i64), default_background_after_ms) = null,
     pub const doc = .{
+        .enabled = "Run this server and offer its tools. Disable to retain configuration and sign-in without connecting.",
         .url = "HTTPS, or plain HTTP to a loopback host.",
         .bearer_token = "HTTP bearer-token source. Leave it unset for a server that needs no token, or one you sign in to with rui mcp sign-in.",
         .oauth_client = "The OAuth client you registered with the server's sign-in service, for rui mcp sign-in. Leave it unset to let Rui register itself.",
@@ -413,7 +444,7 @@ fn composedBound(comptime T: type) usize {
             break :blk largest;
         },
         .secret => @max("{\"owner\":true}".len, @max("{\"env\":}".len + osBytesBound(max_secret_env_name_bytes), "{\"file\":}".len + osBytesBound(max_path_bytes))),
-        .named => 2 + T.max * (quotedBound(max_mcp_name_bytes) + 2 + composedBound(T.Child)),
+        .named => if (T.max) |n| 2 + n * (quotedBound(max_mcp_name_bytes) + 2 + composedBound(T.Child)) else quotedBound(max_document_bytes),
         .providers => composedBound(T.Table),
         .presets => 2 + preset_value.max_presets * (quotedBound(preset_value.max_preset_name_bytes) + 2 + 6 * max_document_bytes),
         .text_list => 2 + T.max * (1 + quotedBound(T.max_bytes)),
@@ -450,7 +481,7 @@ fn unresolvedValue(comptime T: type, value: *const T) bool {
                 return true;
             },
             .named => {
-                for (&value.values) |*entry| if (!unresolvedValue(T.Child, entry)) return false;
+                for (value.values[0..]) |*entry| if (!unresolvedValue(T.Child, entry)) return false;
                 return true;
             },
             .providers => return unresolvedValue(T.Table, &value.entries),
@@ -767,7 +798,7 @@ fn collect(comptime T: type, comptime value: T, comptime prefix: []const u8, com
                 var result: []const Leaf = &.{};
                 for (collect(T.Child, .{}, joined(prefix, "*"), doc, false)) |child| {
                     var row = child;
-                    row.json_schema.set_capacity = T.max;
+                    if (T.max) |n| row.json_schema.set_capacity = n;
                     row.json_schema.name_max_bytes = max_mcp_name_bytes;
                     result = result ++ .{row};
                 }
@@ -1240,8 +1271,9 @@ fn readKind(comptime T: type, dest: *T, value: std.json.Value, at: []const u8, r
         },
         .named => {
             const entries = try object(value, at, read);
-            if (entries.count() > T.max) return refuse(read.failure, at, "too many named entries");
+            if (T.max) |max| if (entries.count() > max) return refuse(read.failure, at, "too many named entries");
             vacate(T, dest, .{});
+            if (T.max == null) try dest.reserve(read.gpa, entries.count());
             var iterator = entries.iterator();
             while (iterator.next()) |entry| {
                 const here = try childPath(read.arena, at, entry.key_ptr.*);
@@ -1408,7 +1440,9 @@ fn assignAt(comptime T: type, dest: *T, remaining: []const u8, input: []const u8
                     return;
                 }
                 if (index == dest.len) {
-                    if (dest.len == T.max) return refuse(read.failure, full, "too many named entries");
+                    if (T.max) |max| {
+                        if (dest.len == max) return refuse(read.failure, full, "too many named entries");
+                    } else try dest.reserve(read.gpa, index + 1);
                     vacate(T.Child, &dest.values[index], .{});
                     try dest.names[index].set(head);
                     dest.len += 1;
@@ -1524,7 +1558,7 @@ fn wipeValue(comptime T: type, value: *T) void {
         switch (T.kind) {
             .secret => value.bytes.wipe(),
             .text_list => value.deinit(),
-            .named => for (&value.values) |*entry| wipeValue(T.Child, entry),
+            .named => for (value.values[0..]) |*entry| wipeValue(T.Child, entry),
             .providers => {
                 const info = @typeInfo(T.Table).@"struct";
                 inline for (info.field_names, info.field_types) |name, Field| wipeValue(Field, &@field(value.entries, name));
@@ -1552,7 +1586,10 @@ fn dispose(comptime T: type, value: *T) void {
         switch (T.kind) {
             .secret => value.bytes.wipe(),
             .presets, .text_list => value.deinit(),
-            .named => for (&value.values) |*entry| dispose(T.Child, entry),
+            .named => {
+                for (value.values[0..]) |*entry| dispose(T.Child, entry);
+                if (T.max == null) value.release();
+            },
             .providers => {
                 const info = @typeInfo(T.Table).@"struct";
                 inline for (info.field_names, info.field_types) |name, Field| dispose(Field, &@field(value.entries, name));
@@ -1588,7 +1625,7 @@ fn anchorValue(comptime T: type, value: *T, host_dir: []const u8) error{Settings
                 value.anchored = false;
             },
             .named => {
-                if (value.len > T.max) return error.SettingsInvalid;
+                if (value.len > value.values.len or value.len > value.names.len) return error.SettingsInvalid;
                 for (value.values[0..value.len]) |*entry| try anchorValue(T.Child, entry, host_dir);
             },
             .providers => {
@@ -1701,26 +1738,96 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
     }
     try checkServedConnections(settings, failure);
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice()) |*name, *server| {
-        var buffer: [max_leaf_path_bytes]u8 = undefined;
-        if (server.stdio) |stdio| {
-            if (server.url.slice().len != 0 or server.bearer_token.source != .default or server.bearer_token.value().len != 0 or server.oauth_client != null)
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
-            if (stdio.command.slice().len == 0)
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.command", .{name.slice()}) catch unreachable, "must name an executable");
-            for (stdio.env.names[0..stdio.env.len], stdio.env.slice()) |*key, *source| {
-                if (!secret_value.valid(source.value()))
-                    return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name.slice(), key.slice() }) catch unreachable, "credential source has not been resolved");
-            }
-        } else {
-            if (server.url.slice().len == 0)
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name.slice()}) catch unreachable, "select either HTTP or stdio");
-            if (server.bearer_token.source != .default and !secret_value.valid(server.bearer_token.value()))
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name.slice()}) catch unreachable, "credential source has not been resolved");
-            if (server.oauth_client) |client| if (client.id.len == 0)
-                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.oauthClient.id", .{name.slice()}) catch unreachable, "must name the registered client");
-        }
+        try checkMcp(name.slice(), server, failure);
     }
     return .{ .proof = @ptrCast(settings) };
+}
+
+pub fn checkMcp(name: []const u8, server: *const McpServer, failure: *start_report.Failure) error{SettingsInvalid}!void {
+    try checkMcpShape(name, server, failure);
+    if (!server.enabled.value) return;
+    var buffer: [max_leaf_path_bytes]u8 = undefined;
+    if (server.stdio) |stdio| {
+        for (stdio.env.names[0..stdio.env.len], stdio.env.slice()) |*key, *source| {
+            if (!secret_value.valid(source.value()))
+                return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.env.{s}", .{ name, key.slice() }) catch unreachable, "credential source has not been resolved");
+        }
+    } else {
+        if (server.bearer_token.source != .default and !secret_value.valid(server.bearer_token.value()))
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.bearerToken", .{name}) catch unreachable, "credential source has not been resolved");
+    }
+}
+
+pub fn checkMcpShape(name: []const u8, server: *const McpServer, failure: *start_report.Failure) error{SettingsInvalid}!void {
+    var buffer: [max_leaf_path_bytes]u8 = undefined;
+    if (server.stdio) |stdio| {
+        if (server.url.slice().len != 0 or server.bearer_token.source != .default or server.bearer_token.value().len != 0 or server.oauth_client != null)
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name}) catch unreachable, "select either HTTP or stdio");
+        if (stdio.command.slice().len == 0)
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.stdio.command", .{name}) catch unreachable, "must name an executable");
+    } else {
+        if (server.url.slice().len == 0)
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}", .{name}) catch unreachable, "select either HTTP or stdio");
+        if (server.oauth_client) |client| if (client.id.len == 0)
+            return refuse(failure, std.fmt.bufPrint(&buffer, "tools.mcp.{s}.oauthClient.id", .{name}) catch unreachable, "must name the registered client");
+    }
+}
+
+pub fn reserveMcp(settings: *Settings, gpa: std.mem.Allocator, total: usize) !void {
+    try settings.tools.mcp.reserve(gpa, total);
+}
+
+pub fn copyMcp(to: *Settings, from: *const Settings, allocator: std.mem.Allocator) !void {
+    const servers = &to.tools.mcp;
+    std.debug.assert(servers.len == 0);
+    try reserveMcp(to, allocator, from.tools.mcp.len);
+    for (from.tools.mcp.slice(), 0..) |*original, i| {
+        const dest = &servers.values[i];
+        servers.names[i] = from.tools.mcp.names[i];
+        servers.len += 1;
+        dest.* = original.*;
+        dest.stdio = null;
+        dest.oauth_client = null;
+        if (original.oauth_client) |client| {
+            try ensurePresent(?*McpClient, &dest.oauth_client, allocator);
+            dest.oauth_client.?.* = client.*;
+        }
+        if (original.stdio) |child| {
+            try ensurePresent(?*McpStdio, &dest.stdio, allocator);
+            const command = dest.stdio.?;
+            command.* = child.*;
+            command.args = .{};
+            command.args.entries = try allocator.alloc([]u8, child.args.entries.len);
+            command.args.allocator = allocator;
+            @memset(command.args.entries, &.{});
+            for (command.args.entries, child.args.entries) |*arg, source| arg.* = try allocator.dupe(u8, source);
+        }
+    }
+}
+
+pub fn takeMcp(settings: *Settings, name: []const u8, replacement: ?*McpServer) void {
+    const servers = &settings.tools.mcp;
+    const index = for (servers.names[0..servers.len], 0..) |*key, i| {
+        if (std.mem.eql(u8, name, key.slice())) break i;
+    } else servers.len;
+    if (replacement) |server| {
+        if (index == servers.len) {
+            servers.names[index].set(name) catch unreachable;
+            servers.len += 1;
+        }
+        moveSlot(McpServer, &servers.values[index], server);
+    } else if (index < servers.len) {
+        vacate(McpServer, &servers.values[index], .{});
+        for (index + 1..servers.len) |i| {
+            servers.names[i - 1] = servers.names[i];
+            moveSlot(McpServer, &servers.values[i - 1], &servers.values[i]);
+        }
+        servers.len -= 1;
+    }
+}
+
+pub fn writeMcp(server: *const McpServer, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writeValue(McpServer, server, out);
 }
 
 pub fn write(settings: *const Settings, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -2095,7 +2202,7 @@ fn validateShape(comptime T: type, value: *const T, at: []const u8, failure: *st
                 }
             },
             .named => {
-                if (value.len > T.max) return refuse(failure, at, "too many named entries");
+                if (value.len > value.values.len or value.len > value.names.len) return refuse(failure, at, "too many named entries");
                 for (value.names[0..value.len], value.slice(), 0..) |*name, *entry, i| {
                     var buffer: [max_leaf_path_bytes]u8 = undefined;
                     if (name.len > max_mcp_name_bytes or !validName(name.slice())) return refuse(failure, at, "invalid entry name");
@@ -2264,22 +2371,51 @@ test "Host settings named sets replace and removed credentials are wiped" {
     try std.testing.expectEqualStrings("WIPE_THIS_TOKEN", settings.tools.mcp.values[0].bearer_token.value());
     try apply(settings, gpa, "{\"tools\":{\"mcp\":{}}}", .pipe, checkSample, &failure);
     try std.testing.expectEqual(@as(usize, 0), settings.tools.mcp.len);
-    for (settings.tools.mcp.values[0].bearer_token.bytes.bytes) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+    try std.testing.expect(settings.tools.mcp.get("old") == null);
     try assign(settings, gpa, "tools.mcp.first.bearerToken", "env:FIRST", checkSample, &failure);
     try assign(settings, gpa, "tools.mcp.second.bearerToken", "env:SECOND", checkSample, &failure);
     try assign(settings, gpa, "tools.mcp.first", "null", checkSample, &failure);
     try std.testing.expectEqual(@as(usize, 1), settings.tools.mcp.len);
     try std.testing.expectEqualStrings("second", settings.tools.mcp.names[0].slice());
+}
+
+test "Host settings retain disabled MCP servers across growth, copy and round trip" {
+    const gpa = std.testing.allocator;
+    const settings = try gpa.create(Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var failure: start_report.Failure = undefined;
     var set: std.Io.Writer.Allocating = .init(gpa);
     defer set.deinit();
     try set.writer.writeAll("{\"tools\":{\"mcp\":{");
-    for (0..max_mcp_servers + 1) |i| {
+    for (0..37) |i| {
         if (i != 0) try set.writer.writeByte(',');
-        try set.writer.print("\"server{d}\":{{}}", .{i});
+        try set.writer.print("\"server{d}\":{{\"enabled\":false,\"url\":\"https://example.org\"}}", .{i});
     }
     try set.writer.writeAll("}}}");
-    try std.testing.expectError(error.SettingsInvalid, apply(settings, gpa, set.written(), .pipe, checkSample, &failure));
-    try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "tools.mcp") != null);
+    try apply(settings, gpa, set.written(), .pipe, checkSample, &failure);
+    try std.testing.expectEqual(37, settings.tools.mcp.len);
+    try std.testing.expect(!settings.tools.mcp.get("server36").?.enabled.value);
+    try assign(settings, gpa, "tools.mcp.child.stdio.command", "/bin/child", checkSample, &failure);
+    try assign(settings, gpa, "tools.mcp.child.stdio.args", "[\"--example\"]", checkSample, &failure);
+    const copy = try gpa.create(Settings);
+    defer gpa.destroy(copy);
+    copy.* = .{};
+    defer copy.deinit();
+    try copyMcp(copy, settings, gpa);
+    settings.deinit();
+    takeMcp(copy, "server17", null);
+    try std.testing.expectEqualStrings("server18", copy.tools.mcp.names[17].slice());
+    try std.testing.expectEqualStrings("--example", copy.tools.mcp.get("child").?.stdio.?.args.entries[0]);
+    var encoded: std.Io.Writer.Allocating = .init(gpa);
+    defer encoded.deinit();
+    try write(copy, &encoded.writer);
+    try applyComposed(settings, gpa, encoded.written(), checkSample, &failure);
+    try expectSame(Tools, &copy.tools, &settings.tools);
+    try apply(settings, gpa, "{\"providers\":{}}", .file, checkSample, &failure);
+    try anchor(settings, "/tmp/host-settings");
+    _ = try seal(settings, &failure);
 }
 
 test "Host settings anchor and seal require explicit MySQL interface and resolved sources" {
@@ -2309,7 +2445,7 @@ test "Host settings anchor and seal require explicit MySQL interface and resolve
     settings.tools.bash.timeout_ms.value = 0;
     try std.testing.expectError(error.SettingsInvalid, seal(settings, &failure));
     settings.tools.bash.timeout_ms.value = default_bash_timeout_ms;
-    settings.tools.mcp.len = max_mcp_servers + 1;
+    settings.tools.mcp.len = settings.tools.mcp.values.len + 1;
     try std.testing.expectError(error.SettingsInvalid, seal(settings, &failure));
     settings.tools.mcp.len = 0;
 }
@@ -2460,7 +2596,7 @@ test "Host settings schema derives container constraints and every leaf parent" 
                 .providers => try std.testing.expectEqual(std.enums.values(provider_name.Provider).len, row.max_entries.?),
                 .named => switch (row.name_format.?) {
                     .mcp => {
-                        try std.testing.expectEqual(max_mcp_servers, row.max_entries.?);
+                        try std.testing.expect(row.max_entries == null);
                         try std.testing.expectEqual(max_mcp_name_bytes, row.name_max_bytes.?);
                     },
                     .env => {
@@ -2634,8 +2770,8 @@ const VacancyWitness = struct {
             return switch (T.kind) {
                 .providers => boxedCopies(T.Table, &value.entries),
                 .named => blk: {
-                    var total: usize = 0;
-                    for (&value.values) |*entry| total += boxedCopies(T.Child, entry);
+                    var total: usize = if (T.max == null) copies(std.mem.sliceAsBytes(value.values)) else 0;
+                    for (value.values[0..]) |*entry| total += boxedCopies(T.Child, entry);
                     break :blk total;
                 },
                 else => 0,
@@ -2669,7 +2805,7 @@ const VacancyWitness = struct {
                     @memcpy(value.bytes.bytes[value.bytes.bytes.len - marker.len ..], marker);
                 },
                 .providers => markTails(T.Table, &value.entries),
-                .named => for (&value.values) |*entry| markTails(T.Child, entry),
+                .named => for (value.values[0..]) |*entry| markTails(T.Child, entry),
                 else => {},
             }
         } else switch (@typeInfo(T)) {
@@ -2775,7 +2911,7 @@ const VacancyWitness = struct {
         const Set = if (Child == McpServer) @FieldType(Tools, "mcp") else Named(3, Child);
         const Owner = if (Child == McpServer) Settings else Set;
         const gpa = releases.allocator();
-        for ([_]usize{ 1, 2, 3, Set.max }) |population| for (0..population) |removed| {
+        for ([_]usize{ 1, 2, 3, Set.max orelse 11 }) |population| for (0..population) |removed| {
             const owner = try gpa.create(Owner);
             defer gpa.destroy(owner);
             std.crypto.secureZero(u8, std.mem.asBytes(owner));
@@ -2788,6 +2924,7 @@ const VacancyWitness = struct {
             const read: Read = .{ .arena = memory.allocator(), .gpa = gpa, .origin = .pipe, .checks = checkSample, .failure = &failure };
             for (0..population) |i| {
                 var name: [32]u8 = undefined;
+                if (Child == McpServer) try reserveMcp(owner, gpa, i + 1);
                 try values.names[i].set(try std.fmt.bufPrint(&name, "entry{d}", .{i}));
                 values.len += 1;
                 const key = if (Child == McpServer) &values.values[i].bearer_token else &values.values[i].key;
@@ -2809,6 +2946,7 @@ const VacancyWitness = struct {
             } else try assignAt(Set, values, at, "null", at, &read);
             try std.testing.expectEqual(population - 1, values.len);
             var total = copies(std.mem.asBytes(owner));
+            if (Child == McpServer) total += copies(std.mem.sliceAsBytes(values.values));
             for (values.values[0..values.len], 0..) |*entry, i| {
                 try std.testing.expectEqualStrings(try std.fmt.bufPrint(&name, "entry{d}", .{if (i < removed) i else i + 1}), values.names[i].slice());
                 const key = if (Child == McpServer) &entry.bearer_token else &entry.key;
@@ -3091,7 +3229,7 @@ const UnresolvedWitness = struct {
                 },
                 .named => {
                     var count: usize = 0;
-                    for (&value.values) |*entry| count += try visit(T.Child, entry, root, gpa);
+                    for (value.values[0..]) |*entry| count += try visit(T.Child, entry, root, gpa);
                     return count;
                 },
                 .providers => return visit(T.Table, &value.entries, root, gpa),
@@ -3118,8 +3256,9 @@ test "Host settings unresolved proof checks every typed secret including vacant 
     defer gpa.destroy(settings);
     settings.* = .{ .store = .{ .mysql = .{} } };
     defer settings.deinit();
+    try reserveMcp(settings, gpa, 9);
     const count = try UnresolvedWitness.visit(Settings, settings, settings, gpa);
-    try std.testing.expect(count > max_mcp_servers);
+    try std.testing.expect(count > settings.tools.mcp.values.len);
     try std.testing.expectEqual(@as(usize, 0), settings.tools.mcp.len);
     try std.testing.expect(unresolved(settings));
     try settings.store.mysql.url.bytes.set(gpa, "mysql://user:credential@localhost/database");

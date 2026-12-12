@@ -1131,6 +1131,50 @@ def saved_settings(root, env):
           " refusals, ordered sources, unreachable refusal, relative paths, child start failures", flush=True)
 
 
+def live_mcp_settings(store, env, server):
+    def mcp(*args):
+        result = subprocess.run([RUI, "mcp", *args, "--store", store], env=env,
+                                capture_output=True, text=True, timeout=COMMAND_TIMEOUT)
+        assert result.returncode == 0, result
+        return json.loads(result.stdout)["servers"]
+
+    def observe(name, state):
+        return wait_for(lambda: mcp("get", name)[0], f"MCP {name} {state}", timeout=15,
+                        ready=lambda row: row["status"] == state)
+
+    initial = status(store, env)
+    before = instance(initial)
+    url = f"http://127.0.0.1:{server.server_port}/mcp"
+    mcp("add", "extra", url)
+    assert observe("extra", "connected")["tool_names"] == ["extra__search"]
+    added = [f"live{i}" for i in range(7)]
+    for name in added:
+        mcp("add", name, url)
+    assert observe(added[-1], "connected")["tool_names"] == [added[-1] + "__search"]
+    expected = {"docs", "clash", "extra", *added}
+    rows = mcp("reload")
+    assert len(rows) == len(expected) and {row["server"] for row in rows} == expected, rows
+    assert all(row["outcome"] == "listed" for row in rows), rows
+    assert int(status(store, env)["active_capacity"]) < int(initial["active_capacity"])
+    for name in added:
+        mcp("remove", name)
+    mcp("disable", "extra")
+    assert observe("extra", "disabled")["tool_names"] == []
+    mcp("update", "extra", "http://127.0.0.1:1/mcp")
+    assert not observe("extra", "disabled")["enabled"]
+    mcp("enable", "extra")
+    assert observe("extra", "disconnected")["url"] == "http://127.0.0.1:1/mcp"
+    mcp("update", "extra", url)
+    observe("extra", "connected")
+    mcp("remove", "extra")
+    assert {row["name"] for row in mcp("list")} == {"docs", "clash"}
+    wait_for(lambda: mcp("get", "docs")[0], "original tool name after removal", timeout=15,
+             ready=lambda row: row["tool_names"] == ["search"])
+    restored = wait_for(lambda: status(store, env), "capacity after MCP removal", timeout=15,
+                        ready=lambda row: row["active_capacity"] == initial["active_capacity"])
+    assert instance(restored) == before
+
+
 def saved_settings_served(root, env):
     import bash_fixture
     import h2_fixture
@@ -1157,6 +1201,7 @@ def saved_settings_served(root, env):
         started = run_start(mcp_store, token_env)
         assert started.returncode == 0, started.stderr
         assert "tool_name_collision" not in started.stderr, started.stderr
+        live_mcp_settings(mcp_store, token_env, docs)
         host_ok(env, "pause", "--store", mcp_store)
         wait_for_processes(mcp_store, 0)
         names = offered_tool_names(mcp_store)

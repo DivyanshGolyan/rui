@@ -325,29 +325,15 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
             try out.interface.flush();
         } else try checkStore(init, parsed.get("store")),
         .host_start, .host_pause, .host_status => try host(init, command, parsed),
-        .mcp_sign_in, .mcp_sign_out => try mcpSignIn(init, command, parsed),
-        .mcp_add, .mcp_remove => {
-            var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const selected = try selectedStore(init, parsed.get("store"), &fallback);
-            var failure: start_report.Failure = undefined;
-            mcp_commands.edit(init, if (command == .mcp_add) .add else .remove, selected, parsed.positional.?, parsed.positional_tail, parsed.all("arg"), &failure) catch |err| {
-                if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, .save, &failure, caller_exit.knownError(err));
-                return err;
-            };
-            switch (client.hostStatus(init.io, selected)) {
-                .ready => |ready| diagnoseRetainedHost(selected, savedRetention(ready.settings_digest != null)),
-                else => {},
-            }
-        },
-        .mcp_list => {
-            var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const selected = try selectedStore(init, parsed.get("store"), &fallback);
-            var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const directory = try mcpSignIns(init, "rui mcp list", &directory_buffer);
-            var output: JsonOutput = undefined;
-            try mcp_commands.list(init, selected, directory, output.init(init.io, .stdout));
-            try output.finish();
-        },
+        .mcp_list => try manageMcp(init, .list, parsed),
+        .mcp_get => try manageMcp(init, .get, parsed),
+        .mcp_add => try manageMcp(init, .add, parsed),
+        .mcp_update => try manageMcp(init, .update, parsed),
+        .mcp_enable => try manageMcp(init, .enable, parsed),
+        .mcp_disable => try manageMcp(init, .disable, parsed),
+        .mcp_remove => try manageMcp(init, .remove, parsed),
+        .mcp_sign_in => try manageMcp(init, .sign_in, parsed),
+        .mcp_sign_out => try manageMcp(init, .sign_out, parsed),
         .mcp_reload => {
             var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
             try reloadTools(init.io, init.gpa, try selectedStore(init, parsed.get("store"), &fallback), parsed.positional);
@@ -1213,14 +1199,55 @@ fn mcpSignIns(init: std.process.Init, words: []const u8, buffer: []u8) error{Rep
     };
 }
 
-fn mcpSignIn(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
+fn manageMcp(init: std.process.Init, command: mcp_commands.Command, parsed: *const cli_args.Parsed) !void {
     var fallback: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const selected = try selectedStore(init, parsed.get("store"), &fallback);
-    const name = parsed.positional.?;
-    const words = if (command == .mcp_sign_out) "rui mcp sign-out" else "rui mcp sign-in";
+    var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
+    var arena = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const config = try mcp_commands.configuration(init.io, gpa, command, parsed.positional_tail, parsed.all("arg"), parsed.get("config-file"));
+    var body: std.Io.Writer.Allocating = .init(gpa);
+    try mcp_commands.writeCommand(&body.writer, command, parsed.positional, config);
+    const reply = @import("mcp_client.zig").request(init.io, wiping.allocator(), selected, body.written()) catch |err| switch (err) {
+        error.HostAbsent => return offlineMcp(init, selected, command, parsed.positional, config),
+        else => return err,
+    };
+    defer wiping.allocator().free(reply);
+    const result = try std.json.parseFromSliceLeaky(struct { @"error": ?[]const u8 = null }, gpa, reply, .{ .ignore_unknown_fields = true });
+    var output: JsonOutput = undefined;
+    const writer = output.init(init.io, .stdout);
+    try writer.writeAll(std.mem.trimEnd(u8, reply, "\r\n"));
+    try writer.writeAll("\n");
+    try output.finish();
+    if (result.@"error") |detail| {
+        stderr.diagnostic("{s}: {s}\n", .{ command.words(), detail });
+        return error.Reported;
+    }
+}
+
+fn offlineMcp(init: std.process.Init, selected: []const u8, command: mcp_commands.Command, server: ?[]const u8, config: ?[]const u8) !void {
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const directory = try mcpSignIns(init, words, &directory_buffer);
-    if (command == .mcp_sign_out) return mcp_commands.signOut(init, selected, name, directory);
+    switch (command) {
+        .add, .update, .enable, .disable, .remove => {
+            var failure: start_report.Failure = undefined;
+            mcp_commands.edit(init, command, selected, server.?, config, &failure) catch |err| {
+                if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, .save, &failure, caller_exit.knownError(err));
+                return err;
+            };
+            return;
+        },
+        .list, .get => {
+            const directory = try mcpSignIns(init, command.words(), &directory_buffer);
+            var output: JsonOutput = undefined;
+            try mcp_commands.list(init, selected, directory, server, output.init(init.io, .stdout));
+            return output.finish();
+        },
+        .sign_in, .sign_out => {},
+    }
+    const name = server.?;
+    const directory = try mcpSignIns(init, command.words(), &directory_buffer);
+    if (command == .sign_out) return mcp_commands.signOut(init, selected, name, directory);
     var interrupt = LoginInterrupt.init();
     defer interrupt.deinit();
     mcp_commands.signIn(init, selected, name, directory, .{ .fd = std.Io.File.stdin().handle, .read = readStdin }, loginInterrupted) catch |err| {
@@ -1234,12 +1261,13 @@ fn mcpSignIn(init: std.process.Init, command: cli_args.Command, parsed: *const c
 fn reloadTools(io: std.Io, gpa: std.mem.Allocator, selected: []const u8, name: ?[]const u8) !void {
     const sender: client.Requests = .{ .io = io };
     const asked = try sender.reloadTools(gpa, selected, name);
-    var outcomes: client.ToolsOutcomes = .{};
-    try awaitToolLists(sender, gpa, selected, &asked, &outcomes);
+    defer asked.deinit(gpa);
+    const outcomes = try awaitToolLists(sender, gpa, selected, &asked);
+    defer gpa.free(outcomes);
     var output: JsonOutput = undefined;
     const writer = output.init(io, .stdout);
     try writer.print("{{\"version\":\"{s}\",\"type\":\"mcp_reload\",\"servers\":[", .{protocol.wire_version});
-    for (outcomes.slice(), 0..) |row, index| {
+    for (outcomes, 0..) |row, index| {
         if (index != 0) try writer.writeAll(",");
         try writer.writeAll("{\"server\":");
         try std.json.Stringify.value(row.server.slice(), .{}, writer);
@@ -1249,20 +1277,26 @@ fn reloadTools(io: std.Io, gpa: std.mem.Allocator, selected: []const u8, name: ?
     try output.finish();
 }
 
-fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []const u8, asked: *const client.ToolsAsked, outcomes: *client.ToolsOutcomes) !void {
+fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []const u8, asked: *const client.ToolsAsked) ![]client.ToolResult {
+    const outcomes = try gpa.alloc(client.ToolResult, asked.items.len);
+    errdefer gpa.free(outcomes);
     const io = sender.io;
     const deadline = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + 60 * std.time.ns_per_s;
     var status: ?client.ToolsStatus = null;
+    defer if (status) |read| read.deinit(gpa);
     while (true) {
-        if (asked.len != 0) {
-            if (sender.toolsStatus(gpa, selected)) |read| status = read else |err| switch (err) {
+        if (asked.items.len != 0) {
+            if (sender.toolsStatus(gpa, selected)) |read| {
+                if (status) |old| old.deinit(gpa);
+                status = read;
+            } else |err| switch (err) {
                 error.HostBusy => {},
                 else => |other| return other,
             }
         }
-        if (try client.toolsProgress(asked, if (status) |*read| read else null, outcomes) == .landed) return;
+        if (try client.toolsProgress(asked, if (status) |*read| read else null, outcomes) == .landed) return outcomes;
         if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= deadline) {
-            for (asked.slice()) |ask| {
+            for (asked.items) |ask| {
                 const landed = if (status) |*read| try client.serverLanded(asked, read, ask) else false;
                 if (!landed) stderr.diagnostic("rui: MCP server {s} is still listing its tools after 60 seconds; its tools are not yet reloaded\n", .{ask.server.slice()});
             }
@@ -1273,22 +1307,21 @@ fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []c
     }
 }
 
-const tools_notice_bytes = 64 + @import("host_settings.zig").max_mcp_servers * (@import("tool_record.zig").max_server_bytes + 24);
-
 fn reloadToolsNotice(init: std.process.Init, sender: client.Requests, store: []const u8) !void {
     const asked = try sender.reloadTools(init.gpa, store, null);
-    var outcomes: client.ToolsOutcomes = .{};
-    try awaitToolLists(sender, init.gpa, store, &asked, &outcomes);
-    var buffer: [tools_notice_bytes]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    try writeToolsNotice(&writer, &outcomes);
-    try std.Io.File.stdout().writeStreamingAll(init.io, writer.buffered());
+    defer asked.deinit(init.gpa);
+    const outcomes = try awaitToolLists(sender, init.gpa, store, &asked);
+    defer init.gpa.free(outcomes);
+    var buffer: [4096]u8 = undefined;
+    var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    try writeToolsNotice(&output.interface, outcomes);
+    try output.interface.flush();
 }
 
-fn writeToolsNotice(writer: *std.Io.Writer, outcomes: *const client.ToolsOutcomes) !void {
+fn writeToolsNotice(writer: *std.Io.Writer, outcomes: []const client.ToolResult) !void {
     if (outcomes.len == 0) return writer.writeAll("No MCP servers to reload\n");
     try writer.writeAll("Tools reloaded: ");
-    for (outcomes.slice(), 0..) |row, index| {
+    for (outcomes, 0..) |row, index| {
         if (index != 0) try writer.writeAll(", ");
         try writer.writeAll(row.server.slice());
         switch (row.outcome) {
@@ -3179,26 +3212,24 @@ fn liveUsage(name: slash_commands.Name) []const u8 {
 test "/reload-tools writes one notice line naming each server's count or failure, or that none is configured" {
     var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var none: client.ToolsOutcomes = .{};
-    try writeToolsNotice(&writer, &none);
+    try writeToolsNotice(&writer, &.{});
     try std.testing.expectEqualStrings("No MCP servers to reload\n", writer.buffered());
 
     writer = std.Io.Writer.fixed(&buffer);
-    var outcomes: client.ToolsOutcomes = .{ .len = 2 };
-    try outcomes.items[0].server.set("docs");
-    outcomes.items[0].outcome = .listed;
-    outcomes.items[0].tools = 12;
-    try outcomes.items[1].server.set("notes");
-    outcomes.items[1].outcome = .failed;
+    var outcomes: [2]client.ToolResult = @splat(.{});
+    try outcomes[0].server.set("docs");
+    outcomes[0].outcome = .listed;
+    outcomes[0].tools = 12;
+    try outcomes[1].server.set("notes");
+    outcomes[1].outcome = .failed;
     try writeToolsNotice(&writer, &outcomes);
     try std.testing.expectEqualStrings("Tools reloaded: docs 12, notes failed\n", writer.buffered());
 }
 
 test "/reload-tools with no asked server lands at once, with no status poll" {
-    var asked: client.ToolsAsked = .{};
-    var outcomes: client.ToolsOutcomes = .{ .len = 1 };
-    try awaitToolLists(.{ .io = std.testing.io }, std.testing.allocator, "/nonexistent/store", &asked, &outcomes);
-    try std.testing.expectEqual(@as(usize, 0), outcomes.slice().len);
+    const outcomes = try awaitToolLists(.{ .io = std.testing.io }, std.testing.allocator, "/nonexistent/store", &.{});
+    defer std.testing.allocator.free(outcomes);
+    try std.testing.expectEqual(@as(usize, 0), outcomes.len);
 }
 
 test "/effort and /rename decode to typed configuration arguments" {

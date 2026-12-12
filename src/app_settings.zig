@@ -28,6 +28,7 @@ const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const upgrade_status = @import("upgrade_status.zig");
 const Self = @This();
+const Mcp = @import("McpPanel.zig");
 
 pub const SaveState = enum { idle, pending, saved, failed };
 
@@ -46,6 +47,7 @@ pub const Backend = struct {
     pick_startup_model: ?*const fn (*anyopaque, *vxfw.EventContext, connection.Name, []const u8) anyerror!void = null,
     sign_in: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     connections: ?*const fn (*anyopaque) ?ConnectionsSnapshot = null,
+    mcp: ?Mcp.Backend = null,
     ask_connections: ?*const fn (*anyopaque) void = null,
     edit_connections: ?ConnectionBackend = null,
     check_connection: ?*const fn (*anyopaque, connection.Name) void = null,
@@ -81,6 +83,7 @@ fn signOutScope(target: SignOutTarget) []const u8 {
 }
 
 pub const ConnectionUpdate = union(enum) {
+    mcp: anyerror![]const u8,
     saved: ?host_settings.SavedConnections,
     detail: struct { request: DetailRequest, result: DetailRead },
     checked: struct { ticket: u64, result: anyerror!DraftCheckOutcome },
@@ -117,6 +120,7 @@ const row_count = std.enums.values(Row).len;
 
 backend: ?Backend = null,
 shown: settings_page.State = .{},
+mcp: Mcp = .{},
 connection_rows: connections_panel.Rows = .{},
 fetched: connections_cache.Fetched = .{},
 drawn: connections_cache.Drawn = .{},
@@ -149,15 +153,17 @@ fn startupModelOpen(self: *const Self) bool {
 }
 
 pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
+    if (self.shown.open == .mcp) return .{ .title = self.mcp.title(), .leave = "esc" };
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     if (self.connection_editor) |editor| return .{ .title = editor.title(), .leave = "esc" };
     if (self.connection_info) |*info| return .{ .title = if (info.confirm_sign_out != null) "Sign out?" else info.name.slice(), .leave = "esc" };
     return if (self.shown.connectionsOpen() and self.drawn.live != 0) .{ .title = edges.title, .leave = "tab · esc" } else edges;
 }
 
-pub const Page = enum { rows, choosing, keys, connections, editor, connection, sign_out };
+pub const Page = enum { rows, choosing, keys, connections, mcp, editor, connection, sign_out };
 
 pub fn shownPage(self: *const Self) Page {
+    if (self.shown.open == .mcp) return .mcp;
     if (self.connection_editor != null) return .editor;
     if (self.connection_info) |*info| return if (info.confirm_sign_out != null) .sign_out else .connection;
     if (self.shown.connectionsOpen()) return .connections;
@@ -170,6 +176,7 @@ pub fn back(self: *Self) void {
         .rows => {},
         .choosing => self.cancelChoice(),
         .keys, .connections => self.closeReference(),
+        .mcp => if (!self.mcp.back()) self.closeReference(),
         .connection => self.connection_info = null,
         .sign_out => self.connection_info.?.confirm_sign_out = null,
         .editor => {
@@ -182,6 +189,7 @@ pub fn back(self: *Self) void {
 pub fn retireFrame(self: *Self) void {
     self.panel.retireFrame();
     self.reference_list.retireFrame();
+    self.mcp.retireFrame();
     if (self.connection_info) |*info| {
         info.panel.retireFrame();
         if (info.confirm_sign_out) |*confirm| confirm.panel.retireFrame();
@@ -205,7 +213,7 @@ fn cancelEdit(self: *Self) void {
 }
 
 fn takesKey(self: *const Self, key: vaxis.Key) bool {
-    if (self.connection_editor != null or self.connection_info != null) return true;
+    if (self.shown.open == .mcp or self.connection_editor != null or self.connection_info != null) return true;
     if (@import("keypress.zig").named(key)) |name| {
         if (self.shown.referenceOpen() and (name == .page_up or name == .page_down)) return true;
         if (@import("tui_keys.zig").focus.get(name) != null) return true;
@@ -266,7 +274,7 @@ pub fn inputFacts(self: *const Self, key: ?vaxis.Key) @import("app_input.zig").F
 }
 
 fn takesPaste(self: *const Self) bool {
-    return self.model_choice.isActive() or self.connection_editor != null;
+    return self.shown.open == .mcp or self.model_choice.isActive() or self.connection_editor != null;
 }
 
 pub fn select(self: *Self, row: Row) void {
@@ -325,7 +333,7 @@ fn permissionMode(self: *const Self) protocol.PermissionMode {
 }
 
 fn value(self: *const Self, row: Row) []const u8 {
-    if (row == .keys or row == .memory or row == .connections) return "";
+    if (row == .keys or row == .memory or row == .connections or row == .mcp) return "";
     if (row == .version) return self.version;
     if (self.stored.failed) return "unavailable";
     return switch (row) {
@@ -334,7 +342,7 @@ fn value(self: *const Self, row: Row) []const u8 {
         .permissions => setting_words.permission(self.permissionMode()),
         .notifications => if (self.stored.values.notifications) "on" else "off",
         .sign_in => if (self.provider()) |saved| provider_route.signInOf(saved) orelse "unavailable" else "unavailable",
-        .version, .memory, .keys, .connections => unreachable,
+        .version, .memory, .keys, .connections, .mcp => unreachable,
     };
 }
 
@@ -359,6 +367,7 @@ fn bind(self: *Self) void {
             .notifications => "Notifications",
             .sign_in => "Sign-in",
             .connections => "Connections",
+            .mcp => Mcp.heading,
             .version => "Version",
             .memory => "Memory",
             .keys => "Keys",
@@ -403,6 +412,10 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const row: Row = @fromBackingInt(@intCast(index));
     if (row == .memory) return;
+    if (row == .mcp) {
+        self.openMcp();
+        return ctx.consumeAndRedraw();
+    }
     if (row == .keys or row == .connections) {
         self.fetched.facts = null;
         if (row == .connections) {
@@ -432,7 +445,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
             };
             return;
         },
-        .memory, .keys, .connections => unreachable,
+        .memory, .keys, .connections, .mcp => unreachable,
         .model, .effort, .permissions, .notifications => {
             try self.refresh();
             if (self.stored.failed) {
@@ -459,7 +472,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         },
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
         .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
-        .sign_in, .version, .memory, .keys, .connections => {},
+        .sign_in, .version, .memory, .keys, .connections, .mcp => {},
     }
     ctx.redraw = true;
 }
@@ -472,7 +485,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
             .reasoning_effort = if (self.effort_choices.effortAt(choice)) |effort| .{ .set = effort } else .clear,
         },
         .permissions => .{ .permission_mode = .{ .set = setting_words.permissionAt(choice) } },
-        .model, .notifications, .sign_in, .version, .memory, .keys, .connections => unreachable,
+        .model, .notifications, .sign_in, .version, .memory, .keys, .connections, .mcp => unreachable,
     });
 }
 
@@ -566,7 +579,14 @@ fn poll(self: *Self) !void {
     self.requests.saving = null;
 }
 
+pub fn openMcp(self: *Self) void {
+    self.select(.mcp);
+    self.shown.update(.{ .opened = .mcp });
+    self.mcp.open(if (self.backend) |backend| backend.mcp else null);
+}
+
 pub fn closeReference(self: *Self) void {
+    if (self.shown.open == .mcp) self.mcp.close();
     self.shown.update(.closed);
     self.connection_info = null;
     self.requests.detail = null;
@@ -584,6 +604,7 @@ fn sameSavedConnections(a: *const host_settings.SavedConnections, b: *const host
 
 pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
     const changed = switch (update) {
+        .mcp => |reply| return self.mcp.receive(reply),
         .saved => |saved| self.showSavedConnections(saved),
         .detail => |detail| changed: {
             if (self.requests.detail != detail.request.ticket) break :changed false;
@@ -995,11 +1016,13 @@ fn clickButton(raw: *anyopaque, id: usize) void {
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (input != .tick and self.shown.open == .mcp) return self.mcp.event(ctx, input);
     if (self.model_choice.isActive() and !self.model_choice.validate()) {
         ctx.consumeAndRedraw();
         return;
     }
     if (input == .tick) {
+        if (self.shown.open == .mcp) self.mcp.refreshDue(ctx, self.clock());
         if (self.fetched.changed) {
             self.fetched.changed = false;
             if (self.shown.connectionsOpen()) ctx.redraw = true;
@@ -1066,6 +1089,13 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (self.shownPage()) {
+        .mcp => {
+            self.retireFrame();
+            const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
+            var surface = try self.mcp.draw(ctx, caps);
+            surface.widget = self.widget();
+            return surface;
+        },
         .keys, .connections => {
             self.panel.retireFrame();
             return self.drawReference(ctx);
@@ -1924,9 +1954,10 @@ test "App settings: a second click on a row whose list is open closes it without
     try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
 }
 
-test "App settings Keys and Connections are last and Keys opens by Enter or click without a backend" {
-    try std.testing.expectEqual(row_count - 2, @as(usize, @backingInt(Row.keys)));
-    try std.testing.expectEqual(row_count - 1, @as(usize, @backingInt(Row.connections)));
+test "App settings Keys, Connections and MCP servers are last and Keys opens by Enter or click without a backend" {
+    try std.testing.expectEqual(row_count - 3, @as(usize, @backingInt(Row.keys)));
+    try std.testing.expectEqual(row_count - 2, @as(usize, @backingInt(Row.connections)));
+    try std.testing.expectEqual(row_count - 1, @as(usize, @backingInt(Row.mcp)));
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]u16{ 140, 46 }) |width| for ([_]bool{ false, true }) |click| {
@@ -2531,6 +2562,10 @@ test "Esc closes only Settings' top page and goes back exactly one level from ev
     page.select(.permissions);
     try press(&page, &events, vaxis.Key.enter);
     try std.testing.expectEqual(Page.choosing, page.shownPage());
+    try Walk.back(&page, &events, &left, .rows);
+    page.select(.mcp);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.mcp, page.shownPage());
     try Walk.back(&page, &events, &left, .rows);
     page.select(.keys);
     try press(&page, &events, vaxis.Key.enter);

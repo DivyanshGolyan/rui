@@ -345,18 +345,25 @@ pub const routes = [_]Route{
         .reply = jsonReply(.{ .{ protocol.model_list_reply.head, ListOf(ModelListEntry), protocol.model_list_reply.tail }, .{ protocol.model_refresh_reply.head, ListOf(ModelListEntry) } ++ protocol.model_refresh_reply.tail }),
     },
     .{
+        .path = protocol.mcp_manage.path,
+        .kind = .mcp_manage,
+        .summary = "Manage the Host's MCP servers. Add and update take a full server configuration. Reload without a name refreshes all servers.",
+        .variants = &.{variant(protocol.mcp_manage.head ++ .{ McpCommand, "}" }, .{})},
+        .reply = .{ .json = mcpManagementSchema },
+    },
+    .{
         .path = "/v1/control/tools-reload",
         .kind = .tools_reload,
         .summary = "Asks the Host to list one MCP server, or every configured server, again. Each reply names the generation asked; tools-status reports when it has landed.",
         .variants = &.{ variant(protocol.tools_reload_request.all, .{}), variant(protocol.tools_reload_request.named, .{}) },
-        .reply = jsonReply(.{protocol.tools_reload_reply.head ++ .{BoundedListOf(protocol.tools_reload_reply.entry, @import("host_settings.zig").max_mcp_servers, false)} ++ .{protocol.tools_reload_reply.tail}}),
+        .reply = jsonReply(.{protocol.tools_reload_reply.head ++ .{ListOf(protocol.tools_reload_reply.entry)} ++ .{protocol.tools_reload_reply.tail}}),
     },
     .{
         .path = "/v1/tools-status",
         .kind = .tools_status,
         .summary = "Each configured MCP server's list state, last outcome, finished generation and tool count.",
         .variants = &.{variant(protocol.tools_status_request, .{})},
-        .reply = jsonReply(.{protocol.tools_status_reply.head ++ .{BoundedListOf(protocol.tools_status_reply.entry, @import("host_settings.zig").max_mcp_servers, false)} ++ .{protocol.tools_status_reply.tail}}),
+        .reply = jsonReply(.{protocol.tools_status_reply.head ++ .{ListOf(protocol.tools_status_reply.entry)} ++ .{protocol.tools_status_reply.tail}}),
     },
 };
 
@@ -601,6 +608,48 @@ const AppToolList = struct {
         try out.writeAll("[]");
     }
 };
+
+const McpCommand = struct {
+    pub fn openapi_inline(d: *Document) !Value {
+        const name = try d.boundedString(host_settings.max_mcp_name_bytes);
+        return d.anyOf(&.{
+            try d.record(.{ .operation = try d.constant("list") }, &.{}),
+            try d.record(.{ .operation = try d.constant("reload"), .name = name }, &.{"name"}),
+            try d.record(.{ .operation = try d.enumeration(enum { get, enable, disable, remove, sign_in, sign_out }, false), .name = name }, &.{}),
+            try d.record(.{ .operation = try d.enumeration(enum { add, update }, false), .name = name, .config = try d.ref("McpServerConfig") }, &.{}),
+        });
+    }
+
+    pub fn openapi_example(out: *std.Io.Writer) !void {
+        try out.writeAll("{\"operation\":\"list\"}");
+    }
+};
+
+fn mcpManagementSchema(d: *Document) !Value {
+    const text = try d.wireSchema([]const u8);
+    const count = try d.object(.{ .type = Value{ .string = "integer" }, .minimum = Value{ .integer = 0 } });
+    const server = try d.record(.{
+        .name = try d.boundedString(host_settings.max_mcp_name_bytes),
+        .enabled = try d.wireSchema(bool),
+        .transport = try d.enumeration(enum { http, stdio }, false),
+        .url = text,
+        .command = text,
+        .status = try d.enumeration(enum { connected, connecting, disconnected, disabled, authentication_required }, false),
+        .auth = text,
+        .tools = count,
+        .left_out = count,
+        .tool_names = try d.arrayOf(text),
+        .config = try SchemaObject.openapi_inline(d),
+        .@"error" = text,
+    }, &.{ "url", "command", "tool_names", "config", "error" });
+    return d.record(.{
+        .version = try d.wireVersion(),
+        .type = try d.constant(protocol.mcp_manage.reply_type),
+        .servers = try d.arrayOf(server),
+        .authorization_url = text,
+        .@"error" = text,
+    }, &.{ "authorization_url", "error" });
+}
 
 const SchemaObject = struct {
     pub fn openapi_inline(d: *Document) !Value {
@@ -1099,6 +1148,7 @@ pub const Document = struct {
         var visitor: SettingsSchema = .{ .document = d };
         try host_settings.schema(&visitor);
         try d.schemas.put(d.arena, "HostSettings", try visitor.finish());
+        try d.schemas.put(d.arena, "McpServerConfig", try visitor.child("tools.mcp", "*"));
         try d.schemas.put(d.arena, "StartError", try d.wireSchema(struct {
             rui_start_error: struct { code: start_report.StartError, message: []const u8 },
         }));
@@ -1834,8 +1884,8 @@ test "HostSettings schema derives every leaf and closed container from settings"
                 try applySettingsSample(&document, group.pattern, .{ .object = entries }, false);
             }
             var entries: ObjectMap = .empty;
-            for (0..group.max_entries.? + 1) |index| try entries.put(document.arena, try std.fmt.allocPrint(document.arena, "entry{d}", .{index}), child);
-            try applySettingsSample(&document, group.pattern, .{ .object = entries }, false);
+            for (0..if (group.max_entries) |max| max + 1 else 17) |index| try entries.put(document.arena, try std.fmt.allocPrint(document.arena, "entry{d}", .{index}), child);
+            try applySettingsSample(&document, group.pattern, .{ .object = entries }, group.max_entries == null);
         } else {
             var unknown: ObjectMap = .empty;
             try unknown.put(document.arena, "unknown", .{ .bool = true });
@@ -2708,4 +2758,26 @@ test "model_call Activity schema requires nullable metrics and final attempt des
         }
     }
     try std.testing.expect(found);
+}
+
+test "MCP management schema requires the fields for each operation and allows redacted get replies" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var document: Document = .init(allocator);
+    _ = try document.build();
+    const schemas = document.schemas;
+    const command = schemas.get("McpManageRequest").?.object.get("properties").?.object.get("command").?;
+    for ([_]struct { []const u8, bool }{
+        .{ "{\"operation\":\"reload\"}", true },
+        .{ "{\"operation\":\"get\"}", false },
+        .{ "{\"operation\":\"sign_in\",\"name\":\"docs\"}", true },
+        .{ "{\"operation\":\"add\",\"name\":\"docs\"}", false },
+        .{ "{\"operation\":\"update\",\"name\":\"docs\",\"config\":{\"url\":\"https://example.org\"}}", true },
+        .{ "{\"operation\":\"remove\",\"name\":\"docs\",\"config\":{}}", false },
+    }) |case| try std.testing.expectEqual(case[1], conforms(schemas, command, try std.json.parseFromSliceLeaky(Value, allocator, case[0], .{})));
+    const reply = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"mcp_management\",\"servers\":[" ++
+        \\{"name":"docs","enabled":true,"transport":"http","status":"connected","auth":"none","tools":2,"left_out":0,"config":{"owner":true,"url":null}}]}
+    ;
+    try std.testing.expect(conforms(schemas, schemas.get("McpManageReply").?, try std.json.parseFromSliceLeaky(Value, allocator, reply, .{})));
 }

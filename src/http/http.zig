@@ -30,6 +30,7 @@ pub const openssl_version = "3.6.5";
 pub const max_url_bytes = url_value.max_url_bytes;
 pub const max_host_bytes = url_value.max_host_bytes;
 pub const max_endpoints = 33;
+pub const max_dial_attempts = @import("dial_policy.zig").max_attempts;
 pub const max_fields = 24;
 pub const owned_fields = [_][]const u8{ "content-length", "accept-encoding", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "host" };
 pub const max_field_block_bytes = 64 * 1024;

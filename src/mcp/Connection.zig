@@ -150,6 +150,10 @@ exchanges: [max_requests]?Exchange,
 cancels: Cancels,
 owned_bytes: usize,
 inbound: std.ArrayList(u8),
+partial: ?struct {
+    activity: Activity,
+    owner: ?reply.FrameOwner = null,
+},
 diagnostic: [4096]u8 = undefined,
 diagnostic_len: usize,
 
@@ -170,6 +174,7 @@ pub fn start(gpa: Allocator, options: Options, now_ms: u64) !*Connection {
     self.cancels = .{};
     self.owned_bytes = 0;
     self.inbound = .empty;
+    self.partial = null;
     self.diagnostic_len = 0;
     const probe: message.Discover = .{ .client = self.client, .id = self.next_id };
     const frame = try self.encode(probe);
@@ -199,6 +204,20 @@ pub fn deinit(self: *Connection) void {
 
 pub fn state(self: *const Connection) State {
     return self.status;
+}
+
+pub const Activity = struct { started_ms: u64, updated_ms: u64 };
+
+pub fn partialReply(self: *Connection, ticket: Ticket) ?Activity {
+    const frame = if (self.partial) |*partial| partial else return null;
+    const slot = self.fromTicket(ticket) orelse return null;
+    if (slot.*.?.wait != .awaiting) return null;
+    if (frame.owner == null) frame.owner = reply.frameOwner(self.inbound.items);
+    return switch (frame.owner.?) {
+        .request => |id| if (id == ticket.id) frame.activity else null,
+        .other => null,
+        .unknown => frame.activity,
+    };
 }
 
 pub fn stderr(self: *const Connection) []const u8 {
@@ -504,7 +523,16 @@ fn readLines(self: *Connection, bytes: []const u8, now_ms: u64) bool {
             self.endRead(.frame_too_large, now_ms);
             return false;
         }
-        const newline = lf orelse return true;
+        const newline = lf orelse {
+            if (self.partial) |*frame| {
+                frame.activity.updated_ms = now_ms;
+                if (frame.owner) |owner| if (owner == .unknown) {
+                    frame.owner = null;
+                };
+            } else self.partial = .{ .activity = .{ .started_ms = now_ms, .updated_ms = now_ms } };
+            return true;
+        };
+        self.partial = null;
         self.route(self.inbound.items, now_ms);
         if (self.status == .closed) return false;
         self.inbound.clearRetainingCapacity();

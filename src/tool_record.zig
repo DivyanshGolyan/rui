@@ -124,6 +124,14 @@ pub const max_app_wait_ms: u32 = 3_600_000;
 
 pub const max_server_bytes = tool_name.max_bytes;
 
+pub fn asksFirst(tool: *const Record) bool {
+    return switch (tool.runner()) {
+        .core => builtIn(tool.name) == .configure_mcp_server,
+        .imported => false,
+        .bash, .read_image, .github_pr_watch, .mcp, .provider, .app, .timer => true,
+    };
+}
+
 pub const Record = struct {
     name: []const u8,
     remote_name: []const u8 = "",
@@ -250,33 +258,43 @@ pub const HostToolSet = struct {
     pub const max_refusal_message_bytes = 768;
 
     pub const MissingTool = struct {
-        name: Bounded(tool_name.max_bytes) = .{},
-        empty: std.bit_set.IntegerBitSet(max_servers) = .empty,
-        servers: []const []const u8 = &.{},
+        const start_agent_suffix = " (mcp_server_unavailable). Nothing was started.";
+        text: Bounded(max_refusal_message_bytes - start_agent_suffix.len) = .{},
 
         pub fn write(self: *const MissingTool, out: *std.Io.Writer) !void {
-            try out.print("spec.tools: {s} is not a known tool", .{self.name.slice()});
-            var empty = self.empty.iterator(.{});
-            const first = empty.next() orelse return;
-            if (empty.next()) |second| {
-                try out.print("; MCP servers {s}, {s}", .{ self.servers[first], self.servers[second] });
-                while (empty.next()) |server| try out.print(", {s}", .{self.servers[server]});
-                try out.writeAll(" are unavailable and may provide it");
-            } else try out.print("; MCP server {s} is unavailable and may provide it", .{self.servers[first]});
+            try out.writeAll(self.text.slice());
         }
     };
 
-    pub const max_servers = 16;
-
     pub fn missingTool(self: *const HostToolSet, name: []const u8) MissingTool {
-        var detail: MissingTool = .{ .servers = self.configured_servers };
-        detail.name.set(name) catch unreachable;
-        for (self.configured_servers, 0..) |server, at| {
-            for (self.records) |entry| {
-                if (entry.owner == .mcp and std.mem.eql(u8, entry.server, server)) break;
-            } else detail.empty.set(at);
-        }
+        var detail: MissingTool = .{};
+        var writer = std.Io.Writer.fixed(&detail.text.bytes);
+        self.describeMissingTool(name, &writer) catch unreachable;
+        detail.text.len = writer.buffered().len;
         return detail;
+    }
+
+    fn describeMissingTool(self: *const HostToolSet, name: []const u8, out: *std.Io.Writer) !void {
+        try out.print("spec.tools: {s} is not a known tool", .{name});
+        var empty = self.emptyServers();
+        const first = empty.next() orelse return;
+        const second = empty.next() orelse return out.print("; MCP server {s} is unavailable and may provide it", .{first});
+        try out.print("; MCP servers {s}", .{first});
+        const after_first = out.end;
+        const suffix = " are unavailable and may provide it";
+        var others: usize = 0;
+        var next: ?[]const u8 = second;
+        while (next) |server| : (next = empty.next()) {
+            others += 1;
+            if (out.unusedCapacityLen() < ", ".len + server.len + suffix.len) {
+                while (empty.next() != null) others += 1;
+                out.end = after_first;
+                try out.print(" and {d} others", .{others});
+                break;
+            }
+            try out.print(", {s}", .{server});
+        }
+        try out.writeAll(suffix);
     }
 
     pub fn resolve(self: *const HostToolSet, name: []const u8) Resolution {
@@ -445,6 +463,24 @@ pub const read_transcript_record: Record = .{
 };
 
 const search = @import("session_search.zig");
+const list_mcp_servers_record: Record = .{
+    .name = "list_mcp_servers",
+    .owner = .rui,
+    .description = "List this Host's MCP servers and their connection, sign-in and tool status. Give a name to inspect one server or check sign-in progress.",
+    .input_schema =
+    \\{"type":"object","properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false}
+    ,
+};
+
+const configure_mcp_server_record: Record = .{
+    .name = "configure_mcp_server",
+    .owner = .rui,
+    .description = "Change an MCP server for all Sessions on this Host. Give a name unless reloading all servers. Only add and update take config, the complete tools.mcp entry, e.g. {\"url\":\"https://example.org/mcp\"} or {\"stdio\":{\"command\":\"my-server\"}}. Update replaces the entry and preserves enabled state. Use env or file references for secrets, never literal credentials. For sign_in, give the user the returned URL and check progress with list_mcp_servers.",
+    .input_schema =
+    \\{"type":"object","properties":{"operation":{"type":"string","enum":["add","update","enable","disable","remove","reload","sign_in","sign_out"]},"name":{"type":"string","minLength":1},"config":{"type":"object"}},"required":["operation"],"additionalProperties":false}
+    ,
+};
+
 const list_models_record: Record = .{
     .name = "list_models",
     .owner = .rui,
@@ -526,13 +562,6 @@ pub const Runner = enum {
         };
     }
 
-    pub fn asksFirst(self: Runner) bool {
-        return switch (self) {
-            .bash, .read_image, .github_pr_watch, .mcp, .provider, .app, .timer => true,
-            .core, .imported => false,
-        };
-    }
-
     pub fn resultProfile(self: Runner, bash_offered: bool) Profile {
         return switch (self) {
             .bash => .{ .excerpt_bytes = max_result_excerpt_bytes, .retain = true },
@@ -565,7 +594,8 @@ pub const Runner = enum {
             .timer => "Stopped the recurring timer.",
             .mcp => result,
             .app => "Stopped before the app returned a result.",
-            .core, .provider, .imported => unreachable,
+            .core => "Stopped during an MCP server operation. Check the server status before retrying.",
+            .provider, .imported => unreachable,
         };
     }
 
@@ -578,7 +608,8 @@ pub const Runner = enum {
             .mcp => @import("mcp_action_text.zig").indeterminate,
             .app => "The Host stopped while this app call was running. The app may have run it; it was not automatically repeated.",
             .imported => "The source of this imported history stopped before this call returned. Rui did not run it.",
-            .core, .provider => unreachable,
+            .core => "The Host stopped during an MCP server operation. It was not repeated. Check the server status before retrying.",
+            .provider => unreachable,
         };
     }
 
@@ -714,6 +745,8 @@ pub const built_in_rows = std.enums.EnumArray(Tool, BuiltInRow).init(.{
     .message_agent = .{ .record = &message_agent_record, .runner = .core },
     .read_image = .{ .record = &read_image_record, .runner = .read_image },
     .read_transcript = .{ .record = &read_transcript_record, .runner = .core },
+    .list_mcp_servers = .{ .record = &list_mcp_servers_record, .runner = .core },
+    .configure_mcp_server = .{ .record = &configure_mcp_server_record, .runner = .core },
     .list_models = .{ .record = &list_models_record, .runner = .core },
     .search_sessions = .{ .record = &search_sessions_record, .runner = .core },
     .skill = .{ .record = &skill_record, .runner = .core },
@@ -973,6 +1006,29 @@ test "SH-160 an app record resolves after the Host set, and a Host record of the
     try std.testing.expectEqualStrings("unknown_tool", @tagName(host_tool_set.resolve("lookup")));
 }
 
+test "MCP missing tools reports late servers and keeps long refusals within the start_agent buffer" {
+    var names: [20][max_server_bytes]u8 = undefined;
+    var servers: [names.len][]const u8 = undefined;
+    for (&names, &servers, 0..) |*name, *server, index| {
+        @memset(name, 'a' + @as(u8, @intCast(index)));
+        server.* = name[0..1];
+    }
+    const set: HostToolSet = .{ .records = &.{}, .digests = &.{}, .configured_servers = &servers };
+    var buffer: [HostToolSet.max_refusal_message_bytes]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try set.writeMissingTool("lookup", &writer);
+    try std.testing.expectEqualStrings("spec.tools: lookup is not a known tool; MCP servers a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t are unavailable and may provide it", writer.buffered());
+
+    for (&names, &servers) |*name, *server| server.* = name;
+    const tool: [tool_name.max_bytes]u8 = @splat('z');
+    const detail = set.missingTool(&tool);
+    @memset(&names[0], 'x');
+    writer = .fixed(&buffer);
+    try detail.write(&writer);
+    try writer.writeAll(" (mcp_server_unavailable). Nothing was started.");
+    try std.testing.expectEqualStrings("spec.tools: " ++ tool ++ " is not a known tool; MCP servers " ++ @as([max_server_bytes]u8, @splat('a')) ++ " and 19 others are unavailable and may provide it (mcp_server_unavailable). Nothing was started.", writer.buffered());
+}
+
 test "MCP missing tools tool set resolution covers every empty-server combination" {
     const servers = [_][]const u8{ "notes", "other" };
     for (0..4) |mask| {
@@ -1017,14 +1073,18 @@ test "result profiles follow runner and frozen Bash offer" {
     }
 }
 
-test "only core tools and imported calls run without asking first" {
-    const cases = [_]struct { Runner, bool }{
-        .{ .bash, true },  .{ .read_image, true }, .{ .github_pr_watch, true },
-        .{ .core, false }, .{ .mcp, true },        .{ .provider, true },
-        .{ .app, true },   .{ .timer, true },      .{ .imported, false },
-    };
-    comptime std.debug.assert(cases.len == @typeInfo(Runner).@"enum".field_names.len);
-    for (cases) |case| try std.testing.expectEqual(case[1], case[0].asksFirst());
+test "approval follows the offered record including MCP server changes" {
+    for (built_in_tool_set.records) |item| {
+        const asks = switch (builtIn(item.name).?) {
+            .bash, .configure_mcp_server, .read_image, .timer, .watch_github_pr, .web_search => true,
+            .find_tools, .list_mcp_servers, .list_models, .message_agent, .read_transcript, .search_sessions, .skill, .start_agent, .stop_action => false,
+        };
+        try std.testing.expectEqual(asks, asksFirst(&item));
+    }
+    for ([_]Owner{ .app, .mcp, .imported }) |owner| {
+        const item: Record = .{ .name = "list_mcp_servers", .owner = owner };
+        try std.testing.expectEqual(owner != .imported, asksFirst(&item));
+    }
 }
 
 test "all result profiles fit the shared excerpt maximum" {

@@ -582,6 +582,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/control/mcp-manage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Manage the Host's MCP servers. Add and update take a full server configuration. Reload without a name refreshes all servers. */
+        post: operations["mcpManage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/control/tools-reload": {
         parameters: {
             query?: never;
@@ -1677,6 +1694,8 @@ export interface components {
                 /** @description Named MCP servers whose tools Sessions may use. */
                 mcp?: {
                     [key: string]: {
+                        /** @description Run this server and offer its tools. Disable to retain configuration and sign-in without connecting. */
+                        enabled?: boolean;
                         url?: string | null;
                         bearerToken?: ({
                             env: string | {
@@ -1996,6 +2015,121 @@ export interface components {
             ceiling: components["schemas"]["Decimal"];
             window: string;
             limit: components["schemas"]["Decimal"];
+        };
+        McpManageReply: {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "mcp_management";
+            servers: {
+                name: string;
+                enabled: boolean;
+                /** @enum {string} */
+                transport: "http" | "stdio";
+                url?: string;
+                command?: string;
+                /** @enum {string} */
+                status: "connected" | "connecting" | "disconnected" | "disabled" | "authentication_required";
+                auth: string;
+                tools: number;
+                left_out: number;
+                tool_names?: string[];
+                config?: {
+                    [key: string]: unknown;
+                };
+                error?: string;
+            }[];
+            authorization_url?: string;
+            error?: string;
+        };
+        McpManageRequest: {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "mcp_manage";
+            store: string;
+            command: {
+                /** @constant */
+                operation: "list";
+            } | {
+                /** @constant */
+                operation: "reload";
+                name?: string;
+            } | {
+                /** @enum {string} */
+                operation: "get" | "enable" | "disable" | "remove" | "sign_in" | "sign_out";
+                name: string;
+            } | {
+                /** @enum {string} */
+                operation: "add" | "update";
+                name: string;
+                config: components["schemas"]["McpServerConfig"];
+            };
+        };
+        /** @description Named MCP servers whose tools Sessions may use. */
+        McpServerConfig: {
+            /** @description Run this server and offer its tools. Disable to retain configuration and sign-in without connecting. */
+            enabled?: boolean;
+            url?: string | null;
+            bearerToken?: ({
+                env: string | {
+                    hex: string;
+                };
+            } | {
+                file: string | {
+                    hex: string;
+                };
+            } | {
+                value: string;
+            } | {
+                /** @constant */
+                owner: true;
+            }) | null;
+            oauthClient?: {
+                /** @description The registered client id. */
+                id?: string;
+                secret?: ({
+                    env: string | {
+                        hex: string;
+                    };
+                } | {
+                    file: string | {
+                        hex: string;
+                    };
+                } | {
+                    value: string;
+                } | {
+                    /** @constant */
+                    owner: true;
+                }) | null;
+            } | null;
+            stdio?: {
+                /** @description Executable name or path, passed directly to the operating system. */
+                command?: string;
+                /** @description Arguments passed directly to the executable, in order. */
+                args?: string[];
+                cwd?: (string | {
+                    hex: string;
+                }) | null;
+                /** @description Named sources for child environment variables. */
+                env?: {
+                    [key: string]: ({
+                        env: string | {
+                            hex: string;
+                        };
+                    } | {
+                        file: string | {
+                            hex: string;
+                        };
+                    } | {
+                        value: string;
+                    } | {
+                        /** @constant */
+                        owner: true;
+                    }) | null;
+                };
+            } | null;
+            /** @description The longest one tool call may run. */
+            callTimeoutMs?: number;
+            backgroundAfterMs?: number | null;
         };
         MessageConflictReply: {
             version: components["schemas"]["WireVersion"];
@@ -3910,7 +4044,7 @@ export interface components {
         domainreportCurrentJsonBackground: {
             action: components["schemas"]["Decimal"];
             /** @enum {string} */
-            tool: "bash" | "find_tools" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
+            tool: "bash" | "configure_mcp_server" | "find_tools" | "list_mcp_servers" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
             presentation: components["schemas"]["ToolPresentation"];
             attempted_at: components["schemas"]["Decimal"] | null;
             background_at: components["schemas"]["Decimal"];
@@ -4012,7 +4146,7 @@ export interface components {
             parent_operation: components["schemas"]["Decimal"];
             call_ordinal: components["schemas"]["Decimal"];
             /** @enum {string} */
-            tool: "bash" | "find_tools" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
+            tool: "bash" | "configure_mcp_server" | "find_tools" | "list_mcp_servers" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
             permission_revision: components["schemas"]["Decimal"];
             /** @enum {string} */
             authorization: "core" | "pending" | "bypass" | "allow_once";
@@ -5646,6 +5780,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ModelListReply"];
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    mcpManage: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The Host's wire version. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpManageRequest"];
+            };
+        };
+        responses: {
+            /** @description The reply. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpManageReply"];
                 };
             };
             /** @description A refusal or failure. */
