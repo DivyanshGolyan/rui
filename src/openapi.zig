@@ -1884,8 +1884,8 @@ test "HostSettings schema derives every leaf and closed container from settings"
                 try applySettingsSample(&document, group.pattern, .{ .object = entries }, false);
             }
             var entries: ObjectMap = .empty;
-            for (0..group.max_entries.? + 1) |index| try entries.put(document.arena, try std.fmt.allocPrint(document.arena, "entry{d}", .{index}), child);
-            try applySettingsSample(&document, group.pattern, .{ .object = entries }, false);
+            for (0..if (group.max_entries) |max| max + 1 else 17) |index| try entries.put(document.arena, try std.fmt.allocPrint(document.arena, "entry{d}", .{index}), child);
+            try applySettingsSample(&document, group.pattern, .{ .object = entries }, group.max_entries == null);
         } else {
             var unknown: ObjectMap = .empty;
             try unknown.put(document.arena, "unknown", .{ .bool = true });

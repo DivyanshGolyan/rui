@@ -617,6 +617,7 @@ fn runTask(case: TaskCase) !void {
                     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
                     try std.testing.expect(host.mcp_servers.find("docs") == null);
                 }
+                try @import("host_settings.zig").reserveMcp(settings, allocator, 1);
                 settings.tools.mcp.len = 1;
                 try settings.tools.mcp.names[0].set("docs");
                 try settings.tools.mcp.values[0].url.text.set(target);
