@@ -2561,6 +2561,10 @@ test "Esc closes only Settings' top page and goes back exactly one level from ev
     try press(&page, &events, vaxis.Key.enter);
     try std.testing.expectEqual(Page.choosing, page.shownPage());
     try Walk.back(&page, &events, &left, .rows);
+    page.select(.mcp);
+    try press(&page, &events, vaxis.Key.enter);
+    try std.testing.expectEqual(Page.mcp, page.shownPage());
+    try Walk.back(&page, &events, &left, .rows);
     page.select(.keys);
     try press(&page, &events, vaxis.Key.enter);
     try Walk.back(&page, &events, &left, .rows);

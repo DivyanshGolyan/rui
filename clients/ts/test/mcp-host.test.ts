@@ -31,8 +31,10 @@ test("live MCP edits change the native Host's tool list and preserve disabled st
 			response.end(JSON.stringify({ jsonrpc: "2.0", id, ...answer }));
 		});
 	});
+	const previousHome = process.env.HOME;
 	let rui: Rui | undefined;
 	try {
+		process.env.HOME = root;
 		fixture.listen(0, "127.0.0.1");
 		await once(fixture, "listening");
 		const address = fixture.address();
@@ -66,6 +68,8 @@ test("live MCP edits change the native Host's tool list and preserve disabled st
 		await assert.rejects(mcp.get("docs"), RuiMcpError);
 		assert.equal(rui.pid, pid);
 	} finally {
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
 		await rui?.close();
 		fixture.close();
 		await rm(root, { recursive: true, force: true });

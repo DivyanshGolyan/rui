@@ -176,7 +176,7 @@ test "MCP server actions list without approval, require ask for changes and reco
         var root_buffer: [protocol.max_workspace_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var config = try testing.completeConfiguration("mcp-config", "", root, "model-a");
-        config.configuration.tools = try .of(&.{ "list_mcp_servers", "configure_mcp_server" });
+        config.configuration.tools = try .of(&.{ "configure_mcp_server", "list_mcp_servers" });
         config.configuration.permission_mode.state = .value;
         try config.configuration.permission_mode.value.set(mode);
         const session = (try storage.configure(&config, .{})).accepted.session;
