@@ -370,9 +370,9 @@ pub fn noteIdentityPass(self: *Mysql) void {
     if (is_test) self.state.testing_shape.identity_passes += 1;
 }
 
-pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, guarded: bool) Failure!bool {
+pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
     try self.check();
-    const n = (if (guarded) row_guard_bytes else 0) + try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
+    const n = try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
     if (self.state.long_query) return false;
     return self.state.connection.batchLen() == 0 or n + 1 <= self.state.connection.batchRoom();
 }
@@ -386,26 +386,13 @@ pub const fence_bytes = blk: {
 // MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
 // server runs nothing after it in the message.
 const fence_refused: u16 = 1048;
-// MySQL: a write that changes the wrong number of rows is no error, so COMMIT later in the same message would
-// still run. ROW_COUNT() is the previous statement's count, the same one its OK packet reports; outside the
-// bound it hands JSON_EXTRACT an empty document, error 3141, and the server runs nothing after it.
-fn rowGuard(comptime compare: []const u8) []const u8 {
-    return "DO JSON_EXTRACT(IF(ROW_COUNT()" ++ compare ++ "{d},'1',''),'$');";
-}
+// MySQL: an UPDATE that matches no row (the store row deleted) is no error, so the COMMIT after it would
+// still run. ROW_COUNT() is the previous statement's count; any count but 1 hands JSON_EXTRACT an empty
+// document, error 3141, and the server runs nothing after it.
+const fence_guard = "DO JSON_EXTRACT(IF(ROW_COUNT()=1,'1',''),'$');";
 const guard_refused: u16 = 3141;
-const fence_guard = std.fmt.comptimePrint(rowGuard("="), .{1});
-const row_guard_bytes = rowGuard("<=").len + 20;
 
-pub fn guardRows(self: *Mysql, expected: engine.RowCheck) bool {
-    const s = self.state;
-    if (s.long_query) return false;
-    if (row_guard_bytes > s.connection.batchRoom()) return false;
-    const w = s.connection.batch();
-    (if (expected.at_most) w.print(comptime rowGuard("<="), .{expected.rows}) else w.print(comptime rowGuard("="), .{expected.rows})) catch return false;
-    return true;
-}
-
-pub fn stepGuard(self: *Mysql) Failure!void {
+fn stepFenceGuard(self: *Mysql) Failure!void {
     switch (try self.next()) {
         .ok => {},
         .err => |err| {
@@ -435,7 +422,7 @@ fn fenceResult(stepped: Failure!u64, code: u16) Failure!u64 {
 fn stepFence(self: *Mysql) Failure!void {
     const updated = self.stepWrite();
     const changed = fenceResult(updated, self.state.last_error.code) catch |err| return self.keepFailure(err);
-    self.stepGuard() catch |err| return self.keepFailure(err);
+    self.stepFenceGuard() catch |err| return self.keepFailure(err);
     if (changed != 1) return self.keepFailure(error.OwnershipLost);
 }
 
