@@ -154,7 +154,34 @@ test "a session list page reports a further page only when a ninth Session follo
     }.run);
 }
 
-test "a Session whose state row a database team deleted leaves the other Sessions on its list page readable" {
+const EndRecorder = struct {
+    rows: usize = 0,
+    references: [session_list.session_list_page_size][64]u8 = undefined,
+    lengths: [session_list.session_list_page_size]usize = undefined,
+    ends: [session_list.session_list_page_size]u64 = undefined,
+
+    pub fn head(_: *EndRecorder) !void {}
+
+    pub fn row(self: *EndRecorder, values: *const session_list.Row) !void {
+        @memcpy(self.references[self.rows][0..values.reference.len], values.reference);
+        self.lengths[self.rows] = values.reference.len;
+        self.ends[self.rows] = values.end;
+        self.rows += 1;
+    }
+
+    pub fn archivedRow(_: *EndRecorder, _: *const session_list.ArchivedRow) !void {}
+
+    pub fn tail(_: *EndRecorder, _: session_list.Tail) !void {}
+
+    fn endOf(self: *const EndRecorder, reference: []const u8) !u64 {
+        for (0..self.rows) |index| {
+            if (std.mem.eql(u8, self.references[index][0..self.lengths[index]], reference)) return self.ends[index];
+        }
+        return error.SessionMissingFromPage;
+    }
+};
+
+test "a list page reports each Session's end from its state row, or from its surviving history when a database team deleted that row" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -162,13 +189,29 @@ test "a Session whose state row a database team deleted leaves the other Session
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const gone = try configureTestSession(&storage, "state-gone");
-            _ = try configureTestSession(&storage, "state-kept");
-            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{gone.slice()});
+            const kept_empty = try configureTestSession(&storage, "kept-empty");
+            const kept_history = try configureTestSession(&storage, "kept-history");
+            const gone_empty = try configureTestSession(&storage, "gone-empty");
+            const gone_history = try configureTestSession(&storage, "gone-history");
+            try store_testing.submitTestMessage(&storage, &tmp, "kept-history-input", "kept-history-message", kept_history.slice(), "kept words");
+            try store_testing.submitTestMessage(&storage, &tmp, "gone-history-input", "gone-history-message", gone_history.slice(), "gone words");
+            _ = (try storage.admitModelAttempt(.message, .{})).?;
+            _ = (try storage.admitModelAttempt(.message, .{})).?;
             var pages: session_list_read.Scratch = undefined;
-            var page: PageRecorder = .{};
-            try storage.readSessionList(&.{}, &page, &pages);
-            try std.testing.expectEqual(@as(usize, 2), page.rows);
+            var before: EndRecorder = .{};
+            try storage.readSessionList(&.{}, &before, &pages);
+            const surviving_end = try store_testing.queryU64(&storage, "SELECT max(session_position) FROM conversation_entry WHERE session_ref=?1", .{gone_history.slice()});
+            try std.testing.expect(surviving_end > 0);
+
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{gone_empty.slice()});
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{gone_history.slice()});
+            var after: EndRecorder = .{};
+            try storage.readSessionList(&.{}, &after, &pages);
+            try std.testing.expectEqual(@as(usize, 4), after.rows);
+            try std.testing.expectEqual(try before.endOf(kept_empty.slice()), try after.endOf(kept_empty.slice()));
+            try std.testing.expectEqual(try before.endOf(kept_history.slice()), try after.endOf(kept_history.slice()));
+            try std.testing.expectEqual(@as(u64, 0), try after.endOf(gone_empty.slice()));
+            try std.testing.expectEqual(surviving_end, try after.endOf(gone_history.slice()));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
