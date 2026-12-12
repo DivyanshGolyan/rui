@@ -12,7 +12,10 @@ const Emphasis = struct {
     width: u3 = 1,
     closer: u3 = 0,
     opening: bool = true,
-    pending_link: ?u8 = null,
+    links: union(enum) {
+        search_from: u8,
+        deferred: struct { start: u8, marker: u8 },
+    } = .{ .search_from = 0 },
 
     fn closes(self: Emphasis, following: u8) bool {
         if (self.closer != self.width) return false;
@@ -58,7 +61,7 @@ pub const Effect = union(enum) {
     mark_code: Code,
     replay_code: Replay,
     replay_links: u3,
-    retry_emphasis,
+    retry_emphasis: u8,
 };
 
 pub const Step = struct {
@@ -101,6 +104,7 @@ pub inline fn step(self: *Inline, input: Input, span: []const u8) Step {
 fn push(self: *Inline, input: Byte, span: []const u8) Step {
     const retained = span.len;
     const byte = input.value;
+    if (self.run == .emphasis and self.run.emphasis.links == .deferred) return .{ .effect = .append };
     if (byte != '`') {
         if (self.endTicks()) |effect| return .{ .effect = effect, .again = true };
     }
@@ -149,8 +153,8 @@ fn push(self: *Inline, input: Byte, span: []const u8) Step {
         emphasis.opening = false;
         const eligible = !escaped and !self.ticks.active();
         if (eligible and (byte == emphasis.marker or tick) and retained < limit) {
-            if (input.code_bytes) |bits| if (pendingLinkStart(span, bits)) |start| {
-                emphasis.pending_link = @intCast(start);
+            if (input.code_bytes) |bits| if (pendingLinkStart(span, bits, emphasis.links.search_from)) |start| {
+                emphasis.links = .{ .deferred = .{ .start = @intCast(start), .marker = @intCast(retained) } };
                 return .{ .effect = .append };
             };
         }
@@ -187,20 +191,34 @@ pub fn nextOpener(span: []const u8, code_bytes: *const Bits, from: usize) ?usize
     return null;
 }
 
-fn pendingLinkStart(span: []const u8, code_bytes: *const Bits) ?usize {
-    if (std.mem.indexOf(u8, span, "](") == null) return null;
-    var cursor: usize = 0;
+fn pendingLinkStart(span: []const u8, code_bytes: *const Bits, from: usize) ?usize {
+    var cursor = from;
     while (nextOpener(span, code_bytes, cursor)) |start| {
-        cursor = start + 1;
-        var parser = MarkdownLink.Parser.start(span[start], .top_level) orelse continue;
-        while (cursor < span.len) : (cursor += 1) {
-            switch (parser.step(@intCast(cursor - start), .{ .byte = span[cursor] })) {
-                .hold => {},
-                .match, .reject => break,
-            }
-        } else if (parser.pendingDestination()) return start;
+        switch (MarkdownLink.scan(span[start..], .top_level)) {
+            .pending_destination => return start,
+            .matched => |link| cursor = start + link.end,
+            .rejected => cursor = start + 1,
+        }
     }
     return null;
+}
+
+pub fn settleDestination(self: *Inline, span: []const u8, final: bool) ?u8 {
+    if (self.run != .emphasis or self.run.emphasis.links != .deferred) return null;
+    const emphasis = &self.run.emphasis;
+    const deferred = emphasis.links.deferred;
+    switch (MarkdownLink.scan(span[deferred.start..], .top_level)) {
+        .matched => {
+            emphasis.links = .{ .search_from = @intCast(span.len - 1) };
+            self.previous = span[span.len - 1];
+            return null;
+        },
+        .pending_destination => if (!final and span.len < limit) return null,
+        .rejected => {},
+    }
+    emphasis.links = .{ .search_from = deferred.marker };
+    self.previous = span[deferred.marker - 1];
+    return deferred.marker;
 }
 
 fn escapedBy(self: *Inline, byte: u8) bool {
@@ -231,14 +249,6 @@ fn closeEmphasisBefore(self: *Inline, following: u8) ?Effect {
 
 fn recoverLinks(self: *Inline, span: []const u8) ?Effect {
     if (self.run == .emphasis and self.retention == .candidate) {
-        if (self.run.emphasis.pending_link) |start| {
-            if (start < span.len and MarkdownLink.inlineAt(span[start..], .top_level) == null) {
-                const left = self.run.emphasis.left;
-                self.clearRun();
-                self.previous = left;
-                return .retry_emphasis;
-            }
-        }
         const width = self.run.emphasis.width;
         if (span.len > width and std.mem.indexOfAny(u8, span[width..], "[<") != null) {
             self.clearRun();
@@ -250,6 +260,7 @@ fn recoverLinks(self: *Inline, span: []const u8) ?Effect {
 }
 
 fn endSpan(self: *Inline, boundary: Boundary, span: []const u8) Step {
+    if (self.settleDestination(span, true)) |marker| return .{ .effect = .{ .retry_emphasis = marker }, .again = true };
     if (self.endTicks()) |effect| return .{ .effect = effect, .again = true };
     if (self.ticks.active() and self.retention == .candidate) {
         const replay: Replay = .{ .end_of_opener = self.code_start + self.ticks.width, .emit_prefix = self.run == .code };

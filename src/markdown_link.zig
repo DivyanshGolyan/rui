@@ -1,3 +1,4 @@
+const TerminalText = @import("TerminalText.zig");
 const std = @import("std");
 const Code = @import("MarkdownCode.zig");
 
@@ -89,7 +90,7 @@ pub const Parser = struct {
         return .{ .hold = .literal_at_limit };
     }
 
-    pub fn pendingDestination(self: *const Parser) bool {
+    fn pendingDestination(self: *const Parser) bool {
         return self.phase == .tail and self.phase.tail.destination.phase != .opener;
     }
 
@@ -268,23 +269,59 @@ const Destination = struct {
     }
 };
 
-const InlineLink = struct { label: []const u8, target: []const u8, end: usize };
+pub fn addressEnds(byte: u8) bool {
+    return byte <= ' ' or byte >= 0x7f or std.mem.indexOfScalar(u8, "<>\"`[", byte) != null;
+}
 
-pub fn inlineAt(bytes: []const u8, usage: Parser.Usage) ?InlineLink {
-    if (bytes.len == 0) return null;
-    var parser = Parser.start(bytes[0], usage) orelse return null;
+pub fn angleByte(address: []const u8, byte: u8) enum { hold, reject, match } {
+    if (byte == '>') return if (TerminalText.linkTarget(address)) .match else .reject;
+    if (addressEnds(byte) or address.len >= TerminalText.max_link_bytes) return .reject;
+    return .hold;
+}
+
+pub const InlineLink = struct {
+    kind: enum { link, image, angle },
+    label: []const u8,
+    target: []const u8,
+    end: usize,
+};
+
+pub const Scan = union(enum) { pending_destination, rejected, matched: InlineLink };
+
+pub fn scan(bytes: []const u8, usage: Parser.Usage) Scan {
+    if (bytes.len == 0) return .rejected;
+    if (bytes[0] == '<') {
+        for (bytes[1..], 1..) |byte, offset| {
+            const address = bytes[1..offset];
+            switch (angleByte(address, byte)) {
+                .hold => {},
+                .reject => return .rejected,
+                .match => return .{ .matched = .{ .kind = .angle, .label = address, .target = address, .end = offset + 1 } },
+            }
+        }
+        return .pending_destination;
+    }
+    var parser = Parser.start(bytes[0], usage) orelse return .rejected;
     for (bytes[1..], 1..) |byte, offset| {
         switch (parser.step(@intCast(offset), .{ .byte = byte, .suffix = bytes[offset..] })) {
             .hold => {},
-            .reject => return null,
-            .match => |matched| return .{
+            .reject => return .rejected,
+            .match => |matched| return .{ .matched = .{
+                .kind = if (matched.kind == .image) .image else .link,
                 .label = bytes[matched.label.start..matched.label.end],
                 .target = bytes[matched.target.start..matched.target.end],
                 .end = offset + 1,
-            },
+            } },
         }
     }
-    return null;
+    return if (parser.pendingDestination()) .pending_destination else .rejected;
+}
+
+pub fn inlineAt(bytes: []const u8, usage: Parser.Usage) ?InlineLink {
+    return switch (scan(bytes, usage)) {
+        .matched => |link| link,
+        else => null,
+    };
 }
 
 pub fn decode(raw: []const u8, scratch: []u8) ?[]const u8 {

@@ -58,7 +58,7 @@ const LinkNeighbor = enum(u8) {
         return std.ascii.isWhitespace(byte) or std.mem.indexOfScalar(u8, "(<'\"[", byte) != null;
     }
 };
-const LinkMode = enum { normal, replay, bare_web, literal_ticks, retry_emphasis };
+const LinkMode = enum { normal, replay, bare_web, literal_ticks };
 const LabelStyle = enum { none, link, image };
 
 pub const Destination = display_text.Target;
@@ -610,6 +610,31 @@ fn prose(self: *Renderer, byte: u8) (std.Io.Writer.Error || error{NoSpaceLeft})!
 }
 
 fn proseWithLinks(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
+    try self.proseByte(input, mode);
+    if (self.inline_state.settleDestination(self.span[0..self.span_len], false)) |marker| {
+        try self.retryEmphasis(marker, mode);
+    }
+}
+
+fn retryEmphasis(self: *Renderer, marker: u8, mode: LinkMode) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
+    var saved: [span_limit]u8 = undefined;
+    var cursor = saved.len;
+    var retry: ?u8 = marker;
+    while (retry != null or cursor < saved.len) {
+        if (retry) |start| {
+            const suffix = self.span[start..self.span_len];
+            cursor -= suffix.len;
+            @memcpy(saved[cursor..][0..suffix.len], suffix);
+            self.span_len = start;
+            self.link_neighbor = @fromBackingInt(@intCast(self.span[start - 1]));
+        }
+        try self.proseByte(.{ .byte = saved[cursor] }, mode);
+        cursor += 1;
+        retry = self.inline_state.settleDestination(self.span[0..self.span_len], false);
+    }
+}
+
+fn proseByte(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
     if (self.link != .none) return self.linkByte(input);
     const byte = input.byte;
     const before = self.link_neighbor;
@@ -618,7 +643,7 @@ fn proseWithLinks(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (s
         try self.applyInline(.{ .byte = .{
             .value = byte,
             .literal_ticks = mode == .literal_ticks,
-            .code_bytes = if (mode != .retry_emphasis and self.label_style == .none) &self.code_bytes else null,
+            .code_bytes = if (self.label_style == .none) &self.code_bytes else null,
         } }) != .prose) return;
     if (self.label_style != .none) return self.safe(byte);
     switch (byte) {
@@ -653,9 +678,14 @@ fn renderInlineEmphasis(self: *Renderer, width: u3) !void {
             cursor = pos + 1;
             const bytes = saved[pos..end];
             var scratch: [span_limit]u8 = undefined;
-            const link = self.emphasizedLink(bytes, &scratch) orelse continue;
+            const link = MarkdownLink.inlineAt(bytes, .top_level) orelse continue;
+            const target: ?Target = switch (link.kind) {
+                .link => self.markdownTarget(link.target, &scratch) orelse continue,
+                .image => null,
+                .angle => .{ .address = link.target },
+            };
             try self.renderRetained(outer, start, pos);
-            try self.renderEmphasizedLabel(outer, link);
+            try self.renderEmphasizedLabel(outer, link, target);
             self.span = saved;
             start = pos + link.end;
             cursor = start;
@@ -665,21 +695,7 @@ fn renderInlineEmphasis(self: *Renderer, width: u3) !void {
     try self.transition(parent);
 }
 
-const EmphasizedLink = struct { label: []const u8, target: ?Target, end: usize, auto: bool = false };
-
-fn emphasizedLink(self: *const Renderer, bytes: []const u8, scratch: []u8) ?EmphasizedLink {
-    if (bytes[0] == '<') {
-        const end = std.mem.indexOfScalar(u8, bytes, '>') orelse return null;
-        const address = bytes[1..end];
-        for (address) |byte| if (addressEnds(byte)) return null;
-        if (!TerminalText.linkTarget(address)) return null;
-        return .{ .label = address, .target = .{ .address = address }, .end = end + 1, .auto = true };
-    }
-    const link = MarkdownLink.inlineAt(bytes, .top_level) orelse return null;
-    return .{ .label = link.label, .target = if (bytes[0] == '!') null else self.markdownTarget(link.target, scratch) orelse return null, .end = link.end };
-}
-
-fn renderEmphasizedLabel(self: *Renderer, outer: Style, link: EmphasizedLink) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
+fn renderEmphasizedLabel(self: *Renderer, outer: Style, link: MarkdownLink.InlineLink, target: ?Target) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
     const len = self.span_len;
     const code = self.code_bytes;
     const syntax = self.syntax_bytes;
@@ -696,11 +712,11 @@ fn renderEmphasizedLabel(self: *Renderer, outer: Style, link: EmphasizedLink) (s
         self.inline_state = state;
         self.link_neighbor = neighbor;
     }
-    if (link.auto) {
-        try self.openTarget(link.target.?);
+    if (link.kind == .angle) {
+        try self.openTarget(target.?);
         try self.safeSlice(link.label);
         try self.finishLabel('>');
-    } else try self.showText(link.label, link.target);
+    } else try self.showText(link.label, target);
 }
 
 fn renderRetained(self: *Renderer, outer: Style, start: usize, end: usize) !void {
@@ -727,16 +743,18 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
     switch (self.link) {
         .none => unreachable,
         .autolink => {
-            if (byte == '>') {
-                const target = self.held[1..self.link_len];
-                if (!TerminalText.linkTarget(target)) return self.dropLink(byte);
-                self.releaseHeld(.end);
-                try self.openTarget(.{ .address = target });
-                try self.safeSlice(target);
-                try self.finishLabel('>');
-                return;
+            const target = self.held[1..self.link_len];
+            switch (MarkdownLink.angleByte(target, byte)) {
+                .hold => {},
+                .reject => return self.dropLink(byte),
+                .match => {
+                    self.releaseHeld(.end);
+                    try self.openTarget(.{ .address = target });
+                    try self.safeSlice(target);
+                    try self.finishLabel('>');
+                    return;
+                },
             }
-            if (addressEnds(byte) or self.link_len > TerminalText.max_link_bytes) return self.dropLink(byte);
         },
         .bare => {
             const scheme: []const u8 = if (self.link_len > 4 and self.held[4] == ':') "http://" else "https://";
@@ -744,9 +762,9 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
                 if (byte != ':' and std.ascii.toLower(byte) != 's') return self.dropLink(byte);
             } else if (self.link_len < scheme.len) {
                 if (std.ascii.toLower(byte) != scheme[self.link_len]) return self.dropLink(byte);
-            } else if (self.link_len == scheme.len and (byte == '/' or addressEnds(byte))) {
+            } else if (self.link_len == scheme.len and (byte == '/' or MarkdownLink.addressEnds(byte))) {
                 return self.dropLink(byte);
-            } else if (addressEnds(byte)) {
+            } else if (MarkdownLink.addressEnds(byte)) {
                 try self.showBare();
                 return self.prose(byte);
             } else if (self.link_len == TerminalText.max_link_bytes) return self.dropLink(byte);
@@ -1057,10 +1075,6 @@ fn finishLabel(self: *Renderer, last_byte: u8) !void {
     self.link_neighbor = .linked;
 }
 
-fn addressEnds(byte: u8) bool {
-    return byte <= ' ' or byte >= 0x7f or std.mem.indexOfScalar(u8, "<>\"`[", byte) != null;
-}
-
 fn transition(self: *Renderer, requested: Style) !void {
     if (std.meta.eql(self.active_style, requested)) return;
     try self.terminal_text.finish(self.out);
@@ -1124,11 +1138,8 @@ fn applyInline(self: *Renderer, input: Inline.Input) (std.Io.Writer.Error || err
             .mark_code => |code| self.markInlineCode(code.start, code.width),
             .replay_code => |replay| try self.replayUnmatchedCode(replay.end_of_opener, replay.emit_prefix),
             .replay_links => |width| try self.replaySpanLinks(width),
-            .retry_emphasis => {
-                const saved = self.span;
-                const len = self.span_len;
-                self.clearSpan();
-                for (saved[0..len]) |value| try self.proseWithLinks(.{ .byte = value }, .retry_emphasis);
+            .retry_emphasis => |marker| {
+                try self.retryEmphasis(marker, .normal);
                 try self.endLink();
             },
         }
@@ -1684,6 +1695,7 @@ test "content_link_render both destination forms own internal emphasis markers" 
 }
 
 test "content_link_render rejected destinations release emphasis before following spans" {
+    try expectRendered("**[x](bad** after **[y](https://x.y/a**b)**", "\x1b[1m[x](bad\x1b[0m after \x1b[1m" ++ TerminalText.link_open ++ "https://x.y/a**b" ++ TerminalText.link_end ++ "\x1b[0m\x1b[1m\x1b[4my\x1b[0m\x1b[1m" ++ TerminalText.link_close ++ "\x1b[0m");
     const reset = "\x1b[0m";
     inline for (.{ "*", "**", "***", "_", "__", "___" }) |marker| {
         const style = switch (marker.len) {
