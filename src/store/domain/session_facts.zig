@@ -497,6 +497,7 @@ pub const PickedReads = struct {
     }
 
     pub fn visit(reads: *PickedReads, row: *const picked_queue.Row) bool {
+        std.debug.print("PICKED-DEBUG {d} {d}/{d}/{d}\n", .{ row.admission_id.get(), row.message_bytes, row.message_parts, row.skill_bytes });
         reads.queue.add(.{ .admission = row.admission_id.get(), .retry = row.retry, .skills = row.skills, .weight = .{ .bytes = row.message_bytes, .parts = row.message_parts, .skill_bytes = row.skill_bytes } });
         return true;
     }

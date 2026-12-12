@@ -221,6 +221,7 @@ const PickedSession = struct { session: []const u8 };
 fn pickedSelection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
     const chosen = try reads.chosen(kind, gate) orelse return null;
+    std.debug.print("CHOSEN-DEBUG {any}\n", .{chosen.weight});
     return .{
         .session = context.session,
         .first_admission = .of(chosen.first_admission),
@@ -1732,6 +1733,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
 }
 
 fn queueSelection(reader: anytype, kind: ModelAdmissionKind, found: *runnable_selection.Result, row: *SelectedRow, facts_found: *store_access.Found) void {
+    std.debug.print("SQL-SELECTION-DEBUG\n", .{});
     switch (kind) {
         .message => {
             reader.read(runnable_selection, .{}, found);
