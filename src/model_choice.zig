@@ -371,7 +371,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const inset = RowInset.bounds(size.width);
         const mark_col: u16 = @min(3, inset.end);
         const text_col: u16 = mark_col + 2;
-        const line = try picker_view.modelLine(ctx.arena, entry, widest, inset.end -| text_col, self.props.unicode);
+        const note_bytes = try ctx.arena.alloc(u8, picker.max_limit_note);
+        const note = picker.limitNote(note_bytes[0..picker.max_limit_note], entry.providers, self.state.provider, limited, self.props.unicode) orelse picker.refusedNote(entry.refused, self.state.provider);
+        const gap = 2;
+        const room = inset.end -| text_col;
+        const short = "refused";
+        const refusal = std.mem.eql(u8, note orelse "", picker.refused_note);
+        const reserve: usize = if (refusal and room >= ctx.stringWidth(entry.id) + gap + short.len) gap + short.len else 0;
+        const line = try picker_view.modelLine(ctx.arena, entry, widest, room - reserve, self.props.unicode);
         paint(ctx, surface, lit.mark(facts, self.props.unicode), @intCast(y), mark_col, inset.end, Panel.quietOn(self.props.quiet, style));
         paint(ctx, surface, line.text, @intCast(y), text_col, inset.end, style);
         var marked = style;
@@ -383,14 +390,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const column = @as(usize, text_col) + ctx.stringWidth(entry.id[0..span.start]);
             if (column < inset.end) paint(ctx, surface, entry.id[span.start..stop], @intCast(y), @intCast(column), inset.end, marked);
         }
-        const note_bytes = try ctx.arena.alloc(u8, picker.max_limit_note);
-        const note = picker.limitNote(note_bytes[0..picker.max_limit_note], entry.providers, self.state.provider, limited, self.props.unicode) orelse picker.refusedNote(entry.refused, self.state.provider);
         if (note) |text| {
             var dim = style;
             dim.dim = true;
-            const gap = 2;
             const start: usize = @as(usize, text_col) + ctx.stringWidth(line.text) + gap;
-            if (start < inset.end) paint(ctx, surface, text, @intCast(y), @intCast(start), inset.end, dim);
+            const available = inset.end -| start;
+            if (refusal and available < short.len) continue;
+            const label = if (refusal and available < text.len) short else text;
+            if (start < inset.end) paint(ctx, surface, label, @intCast(y), @intCast(start), inset.end, dim);
         }
     }
     if (self.props.show_more and end < indices.items.len and size.height > 1) {
@@ -1403,7 +1410,7 @@ test "MRF-9 a model refused on this connection's last turn shows a quiet note an
     const home = connection.Name.parse("home").?;
     const entries = [_]picker.Entry{
         .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{ work, home }), .refused = connection_names.NameSet.of(&.{work}) },
-        .{ .id = "gpt-5.5", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{work}) },
+        .{ .id = "long-adjacent-model-id", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{work}) },
     };
     const menu: picker.Menu = .{ .entries = &entries };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1421,6 +1428,11 @@ test "MRF-9 a model refused on this connection's last turn shows a quiet note an
     try std.testing.expect(std.mem.indexOf(u8, rows[0], "refused earlier") != null);
     try std.testing.expect(std.mem.indexOf(u8, rows[1], "refused earlier") == null);
     try std.testing.expectEqual(@as(usize, 2), choice.hits.len);
+    const narrow = try choice.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 4 }, .cell_size = .{} });
+    var row_text: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (0..narrow.size.width) |x| try row_text.writer.writeAll(narrow.readCell(@intCast(x), 0).char.grapheme);
+    try std.testing.expect(std.mem.indexOf(u8, row_text.written(), "gpt-6.1-sol") != null);
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row_text.written(), " "), "refused"));
 }
 
 test "MRF-13 a same-chat refusal the Host later clears is gone on the next read, and the picker stays open on its entry" {
