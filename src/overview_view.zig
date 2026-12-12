@@ -2513,7 +2513,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.list_focused = frame.list_focused;
             if (!std.meta.eql(state.sidebar, frame.sidebar)) {
                 state.sidebar = frame.sidebar;
-                try arrange(state);
+                try arrangeFolds(state);
             }
         },
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
@@ -3508,7 +3508,7 @@ fn arrange(state: *State) error{OutOfMemory}!void {
             row.sibling_rank = state.next_rank;
             state.next_rank += 1;
         }
-        if (row.archive_state == .archived and state.sidebar == null) {
+        if (row.archive_state == .archived) {
             state.sort_keys.appendAssumeCapacity(.{ .pin_order = row.pin_order, .key = archived_sort_bit | (std.math.maxInt(i64) -| (row.archive_seq orelse 0)), .index = @intCast(i) });
             continue;
         }
@@ -3659,11 +3659,15 @@ fn foldRow(state: *State, request: Fold) error{OutOfMemory}!void {
         if (state.folded.items.len == max_rows and !forgetFold(state)) return;
         try state.folded.append(request);
     }
+    try arrangeFolds(state);
+}
+
+fn arrangeFolds(state: *State) error{OutOfMemory}!void {
     try arrange(state);
     if (state.cursor.selected != .session) return;
     const index = lookup(state.by_reference.items, state.cursor.selected.session) orelse return;
     const representative = state.nodes.items[index].representative orelse return;
-    if (std.mem.eql(u8, &state.rows.items[representative].reference, &reference)) selectCursor(state, .{ .row = reference });
+    selectCursor(state, .{ .row = state.rows.items[representative].reference });
 }
 
 fn forgetFold(state: *State) bool {
@@ -5813,6 +5817,33 @@ fn creatorEdgesCase() !void {
     });
     defer testRelease(&state);
     try expectOrder(&state, &.{ "A", "A child", "B", "B child" });
+}
+
+const test_sidebar_days = [4]u64{ test_now_s + 82800, test_now_s - 3600, test_now_s - 90000, test_now_s - 608400 };
+
+test "sidebar layout keeps creator tree actions on the visible ancestor" {
+    const refs = [_]Reference{ "a1b2c3".*, "b4n8wd".*, "c3d4e5".* };
+    for (refs, 0..) |selected, depth| for (0..3) |expanded| {
+        var state = try opened(&.{
+            session(&refs[0], .{ .working = ago(10) }, .{ .label = "Root", .descendant_count = 2 }),
+            session(&refs[1], .{ .working = ago(5) }, .{ .label = "Child", .creator = refs[0], .descendant_count = 1 }),
+            session(&refs[2], .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = refs[1] }),
+        });
+        defer testRelease(&state);
+        _ = try step(&state, .{ .conversation = refs[2] });
+        for (refs[0..expanded]) |ref| try foldRow(&state, .{ .reference = ref, .folded = false });
+        selectCursor(&state, .{ .row = selected });
+        var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days };
+        const visible = refs[@min(depth, expanded)];
+        _ = try step(&state, .{ .layout = frame });
+        try std.testing.expectEqual(visible, state.selectedRow().?.reference);
+        frame.sidebar = null;
+        _ = try step(&state, .{ .layout = frame });
+        try std.testing.expectEqual(visible, state.selectedRow().?.reference);
+        try foldRow(&state, .{ .reference = refs[0], .folded = true });
+        try std.testing.expectEqual(refs[0], state.selectedRow().?.reference);
+        try std.testing.expectEqual(refs[2], state.conversing.?);
+    };
 }
 
 fn creatorFoldCase() !void {
@@ -8844,34 +8875,45 @@ test "archive filter switch keeps the roster and reads the window once per entry
 }
 
 test "archived window stays bounded when scrolled far down and back up" {
+    try scrollArchiveWindow(false);
+    try scrollArchiveWindow(true);
+}
+
+fn scrollArchiveWindow(sidebar: bool) !void {
     var refs: [600][6]u8 = undefined;
     var host: [600]Listed = undefined;
-    for (&refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "b{d:0>5}", .{at}) catch unreachable;
+    for (&refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "b{d:0>5}", .{if (sidebar) refs.len - at else at}) catch unreachable;
     for (0..host.len) |index| {
         const key: u64 = host.len - index;
-        host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
+        host[index] = session(&refs[index], .{ .stopped = .{ .since = if (sidebar) test_now_s else test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
     defer testRelease(&state);
     const margin: usize = archived_page_rows;
     state.size = .{ .width = 80, .height = 2 };
+    if (sidebar) state.sidebar = test_sidebar_days;
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
     try serveWindow(&state, &host, effects);
+    state.pointer_over = sidebar;
     const bound = 6 * margin + 2 * window_test_page;
     var most: usize = 0;
-    for (0..host.len + 8) |_| {
+    for (0..host.len + 8) |i| {
         const at = selectedAt(&state);
         state.cursor.selected = .{ .session = state.rows.items[state.order.items[@min(at + 1, state.order.items.len - 1)]].reference };
         try serveWindow(&state, &host, try step(&state, .{ .tick = state.now_ms }));
+        try std.testing.expectEqualStrings(&host[@min(i + 1, host.len - 1)].reference, &state.cursor.selected.session);
         most = @max(most, heldArchived(&state));
     }
     try std.testing.expect(!state.archived.more_below);
+    state.pointer_over = false;
+    try releaseOrder(&state);
     try std.testing.expect(most <= bound);
-    for (0..host.len + 8) |_| {
+    for (0..host.len + 8) |i| {
         const at = selectedAt(&state);
         state.cursor.selected = .{ .session = state.rows.items[state.order.items[at -| 1]].reference };
         try serveWindow(&state, &host, try step(&state, .{ .tick = state.now_ms }));
+        try std.testing.expectEqualStrings(&host[(host.len - 1) -| (i + 1)].reference, &state.cursor.selected.session);
         most = @max(most, heldArchived(&state));
     }
     try std.testing.expect(state.archived.at_head);
@@ -13495,7 +13537,7 @@ test "sidebar dates keep family counts, headings, focus and visible positions to
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = .{ test_now_s + 82800, test_now_s - 3600, test_now_s - 90000, test_now_s - 608400 } };
+    var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days };
     _ = try step(&state, .{ .layout = frame });
     state.cursor.selected = .{ .session = "a1b2c3".* };
     try std.testing.expectEqual(@as(usize, 8), Lines.count(&state));
@@ -13548,7 +13590,7 @@ test "sidebar holds date boundaries with the cursor and leaves pins above them" 
         session("c3d4e5", .{ .finished = ago(86400) }, .{ .label = "Yesterday row" }),
     });
     defer testRelease(&state);
-    _ = try step(&state, .{ .layout = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = .{ test_now_s + 82800, test_now_s - 3600, test_now_s - 90000, test_now_s - 608400 } } });
+    _ = try step(&state, .{ .layout = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days } });
     try std.testing.expectEqual(@as(usize, 0), lineOfReference(&state, "a1b2c3".*).?);
     try std.testing.expectEqual(@as(usize, 4), lineOfReference(&state, "c3d4e5".*).?);
     state.pointer_over = true;
