@@ -1,0 +1,67 @@
+name: Local build comparison on Linux x86_64
+on:
+  push:
+    branches: [perf/linux-trial-982cfm]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["test", "test-logic-only"]'
+          cold: 'true'
+          publish-caches: 'false'
+      - run: |
+          test "$(uname -m)" = x86_64
+          uname -m
+          lscpu | grep -E '^Model name|^CPU\(s\)'
+          zig version
+      - name: Compare five pairs of edited builds
+        shell: python
+        run: |
+          import json, os, re, subprocess, sys, time
+          from pathlib import Path
+          sys.path.insert(0, 'tests/ci')
+          from unit_test_metadata import query
+
+          for group, source, standard, dev, phrases in [
+              ('logic', 'src/session_keys.zig', 'test-logic-only', 'test-logic-dev', ['only tui_keys binds keys to actions']),
+              ('native', 'src/InputCapture.zig', 'test', 'test-native-dev', ['input capture retains exact ordered ranges', 'Session archive idle replay restore']),
+          ]:
+              path = Path(source)
+              original = path.read_bytes()
+              baseline = None
+              try:
+                  for pair in range(6):
+                      if pair:
+                          path.write_bytes(original + f'\n// Build comparison {pair}\n'.encode())
+                      for target in ([standard, dev] if pair == 0 or pair % 2 else [dev, standard]):
+                          cmd = ['zig', 'build', '-j1', '--summary', 'all', '--verbose', target] + ['-Dtest-filter='+f for f in phrases]
+                          log = Path(os.environ['RUNNER_TEMP']) / 'trial.log'
+                          with log.open('w') as out:
+                              start = time.monotonic()
+                              p = subprocess.Popen(cmd, stdout=out, stderr=out)
+                              _, status, usage = os.wait4(p.pid, 0)
+                              p.returncode = os.waitstatus_to_exitcode(status)
+                              wall = time.monotonic() - start
+                          text = log.read_text()
+                          print('\n'.join(line[:180] for line in text.splitlines() if 'Build Summary:' in line or 'compile test ' in line or 'error:' in line), flush=True)
+                          assert p.returncode == 0 and 'tests passed' in text
+                          if pair:
+                              assert re.search(r'compile test (safe|debug) native success', text)
+                          exe, = re.findall(r'info\(verbose\): (?:RUI_TEST_EXACT_INACTIVITY=0 )?(\S+/test) --cache-dir', text)
+                          cases = sorted(query(Path(exe).resolve()))
+                          assert all(any(phrase in case for case in cases) for phrase in phrases)
+                          if baseline is None:
+                              baseline = cases
+                          assert cases == baseline
+                          print('TRIAL_DATA', json.dumps(dict(group=group, pair=pair, target=target, wall=wall, cpu=usage.ru_utime+usage.ru_stime, rss_kib=usage.ru_maxrss, cases=cases)), flush=True)
+              finally:
+                  path.write_bytes(original)
