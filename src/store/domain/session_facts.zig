@@ -314,12 +314,13 @@ const state_invariants_sql = "WITH summary AS (SELECT s.session_ref,state.sessio
     "(SELECT count(*) FROM turn t WHERE t.session_ref=s.session_ref AND t.outcome_at=0) AS open_turns," ++
     "COALESCE(state.open_call_id,0) AS stored_call,COALESCE((SELECT max(m.operation_id) FROM turn t JOIN model_call m ON m.operation_id=t.operation_id AND m.session_ref=t.session_ref " ++
     "WHERE t.session_ref=s.session_ref AND t.outcome_at=0 AND m.resolution_code IS NULL),0) AS open_call," ++
-    "COALESCE(state.open_action_count,0) AS stored_actions,(SELECT count(*) FROM action_operation a WHERE a.resolved_at=0 AND a.session_ref=s.session_ref) AS open_actions " ++
+    "COALESCE(state.open_action_count,0) AS stored_actions,(SELECT count(*) FROM action_operation a WHERE a.resolved_at=0 AND a.session_ref=s.session_ref) AS open_actions," ++
+    "(SELECT count(*) FROM admission m WHERE m.session_ref=s.session_ref AND m.skill_count<>(SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)) AS miscounted_skills " ++
     "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref WHERE s.session_ref" ++ in_batch ++ ") " ++
     "SELECT touched_oracle.session_ref,touched_oracle.has_state,touched_oracle.stored_next,touched_oracle.entry_end,touched_oracle.stored_turn,touched_oracle.open_turn,touched_oracle.open_turns," ++
-    "touched_oracle.stored_call,touched_oracle.open_call,touched_oracle.stored_actions,touched_oracle.open_actions FROM summary touched_oracle " ++
+    "touched_oracle.stored_call,touched_oracle.open_call,touched_oracle.stored_actions,touched_oracle.open_actions,touched_oracle.miscounted_skills FROM summary touched_oracle " ++
     "WHERE NOT touched_oracle.has_state OR touched_oracle.stored_next<=touched_oracle.entry_end OR touched_oracle.stored_turn<>touched_oracle.open_turn OR touched_oracle.open_turns>1 " ++
-    "OR touched_oracle.stored_call<>touched_oracle.open_call OR touched_oracle.stored_actions<>touched_oracle.open_actions";
+    "OR touched_oracle.stored_call<>touched_oracle.open_call OR touched_oracle.stored_actions<>touched_oracle.open_actions OR touched_oracle.miscounted_skills>0";
 
 const effort_derived = operation_effort.Derived("selected_revision", "touched_oracle.admission_position", "touched_oracle.history_floor", "touched_oracle.reasoning_effort");
 const effort_expected = struct {
@@ -359,7 +360,7 @@ const effort_oracle = rsql.Read(.{
 const state_invariants = rsql.Read(.{
     .sql = state_invariants_sql,
     .Args = Named,
-    .Row = struct { session_ref: Ref, has_state: bool, stored_next: u64, entry_end: u64, stored_turn: u64, open_turn: u64, open_turns: u64, stored_call: u64, open_call: u64, stored_actions: u64, open_actions: u64 },
+    .Row = struct { session_ref: Ref, has_state: bool, stored_next: u64, entry_end: u64, stored_turn: u64, open_turn: u64, open_turns: u64, stored_call: u64, open_call: u64, stored_actions: u64, open_actions: u64, miscounted_skills: u64 },
     .cardinality = .each,
 });
 
