@@ -18,6 +18,9 @@ const allocator = std.heap.page_allocator;
 const is_test = @import("builtin").is_test;
 
 pub const QueryShape = struct {
+    reads: u64 = 0,
+    writes: u64 = 0,
+    standalone_commits: u64 = 0,
     controls: u64 = 0,
     prefix_only: u64 = 0,
     identity_passes: u64 = 0,
@@ -433,6 +436,9 @@ fn keepFailure(self: *Mysql, err: Failure) Failure {
 
 pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!void {
     try self.check();
+    if (is_test) {
+        if (S.kind == .read) self.state.testing_shape.reads += 1 else self.state.testing_shape.writes += 1;
+    }
     if (comptime S.kind == .read) {
         const n = comptime row_decoder.columnCount(S.Row);
         if (n > self.state.kinds.len) {
@@ -740,7 +746,9 @@ pub fn appendCommit(self: *Mysql) bool {
     std.debug.assert(s.inline_commit == .none);
     if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0) return false;
     if (s.begin == .none or s.begin == .pending or fence_bytes + 8 > s.connection.batchRoom()) return false;
+    const standalone = is_test and s.connection.batchLen() == 0;
     writeSave(s) catch return false;
+    if (is_test and standalone) s.testing_shape.standalone_commits += 1;
     s.committing = true;
     s.inline_commit = .buffered;
     return true;

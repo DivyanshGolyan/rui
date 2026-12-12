@@ -37,11 +37,20 @@ test "model fact refresh reads existence once before batched writes" {
                 };
                 const rounds = TwinRounds.start(&storage);
                 const before = RoundMeter.QueryShape.snapshot(&storage);
+                const mysql_before = if (case.engine == .mysql) storage.engine.mysql.state.testing_shape else undefined;
                 try storage.saveModelFacts(entries, "\"batch\"");
                 const shape = RoundMeter.QueryShape.snapshot(&storage).since(before);
                 std.debug.print("model facts: {d} entries, {d} Access rounds\n", .{ count, rounds.taken() });
                 try std.testing.expectEqual(@as(u16, 2), rounds.taken());
                 if (case.engine == .mysql) {
+                    const mysql_after = storage.engine.mysql.state.testing_shape;
+                    const reads = mysql_after.reads - mysql_before.reads;
+                    const writes = mysql_after.writes - mysql_before.writes;
+                    const commits = mysql_after.standalone_commits - mysql_before.standalone_commits;
+                    std.debug.print("refresh proof: reads={d} writes={d} standalone_commits={d} access={d} queries={d} controls={d}\n", .{ reads, writes, commits, shape.access_passes, shape.queries, shape.controls });
+                    try std.testing.expectEqual(@as(u64, 2), reads);
+                    try std.testing.expectEqual(@as(u64, count + 1), writes);
+                    try std.testing.expectEqual(@as(u64, 1), commits);
                     const write_passes = (count + 2 + 11) / 12;
                     try std.testing.expectEqual(@as(u64, 1 + write_passes), shape.access_passes);
                     try std.testing.expectEqual(@as(u64, 0), shape.controls);
