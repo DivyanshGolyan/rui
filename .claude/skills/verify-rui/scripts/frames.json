@@ -7903,15 +7903,15 @@
     },
     {
       "name": "sidebar-resize-wide",
-      "note": "Drag the gap into the chat and release at 65 columns.",
+      "note": "Drag the visible right border into the chat and release at 65 columns.",
       "open": "Sidebar chat",
       "needs": ["chat-no-new-session"],
       "sizes": ["140x40"],
       "steps": [
         {"wait": "Check this sidebar."},
-        {"mouse": {"at": [40, 8], "do": "press"}, "repaint": false},
-        {"mouse": {"at": [65, 8], "do": "move"}},
-        {"mouse": {"at": [65, 8], "do": "release"}, "repaint": false}
+        {"mouse": {"at": [39, 8], "do": "press"}, "repaint": false},
+        {"mouse": {"at": [64, 8], "do": "move"}},
+        {"mouse": {"at": [64, 8], "do": "release"}, "repaint": false}
       ],
       "expect": ["Check this sidebar.", "Sidebar chat"],
       "expect_regex": ["^[╭+](?=.{0,17}Chats).{63}[╮+](?: |$)"],

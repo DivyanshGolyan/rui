@@ -1,4 +1,4 @@
-from terminal_screen import (ESCAPE, PLACEHOLDER, chat_footer_row,
+from terminal_screen import (ESCAPE, PLACEHOLDER, DIVIDER_GLYPHS, PANE_COLUMN, cell_width, chat_footer_row,
                              composer_box, composer_bounds, composer_line, footer_text, split_pane_row)
 import json
 import os
@@ -17,6 +17,7 @@ from human_cli_fixture import (
     keyed_frame,
     run,
     settled_frame,
+    terminal_capture,
     terminal_exit,
 )
 from terminal_process import close_pty, open_pty, spawn
@@ -285,6 +286,42 @@ def configure_receipt_case():
                 assert b.encode() not in errors, errors
     print("session chrome: distinct Configure keys survive a later edit, chat switch and original recovery", flush=True)
 
+def sidebar_resize_case():
+    with Chrome("rui-sidebar-resize.", []) as chrome:
+        verify_private_chrome(chrome)
+        session = chrome.session(model="gpt-6.1-terra")
+        master, caller, screen = chrome.open(session, lambda frame: "gpt-6.1-terra" in frame,
+                                             columns=140, height=36)
+        capture = terminal_capture(master)
+        row = next(i for i, line in enumerate(rows(screen)) if line.startswith(DIVIDER_GLYPHS)
+                   and split_pane_row(line)[1].endswith(" "))
+
+        def border(frame):
+            line = rows(frame)[row]
+            end = next(i for i, char in enumerate(line) if i and char in DIVIDER_GLYPHS)
+            assert line[end + 1] == " ", line
+            return cell_width(line[:end])
+
+        for offset, delta in ((0, 10), (1, -10)):
+            start = border(screen)
+            assert start == PANE_COLUMN - 1 + (10 if offset else 0), screen
+            col = start + offset
+            mouse = capture.mouse
+            chrome.settled(master, mouse("move", start - 1, row))
+            output = bytearray()
+            settled_frame(master, mouse("move", col, row), output=output)
+            assert b"\x1b]22;ew-resize\x1b\\" in output, (col, output)
+            chrome.settled(master, mouse("press", col, row))
+            for distance in (delta // 2, delta):
+                screen = chrome.settled(master, mouse("move", col + distance, row, pressed=True))
+                assert border(screen) == start + distance, (col, distance, screen)
+            screen = chrome.settled(master, mouse("release", col + delta, row))
+            assert border(screen) == start + delta, screen
+            print(f"sidebar resize: hover ew-resize at {col}, border {start} -> {border(screen)}", flush=True)
+        chrome.leave(master, caller)
+
+
 def main():
+    sidebar_resize_case()
     configure_refresh_case()
     configure_receipt_case()
