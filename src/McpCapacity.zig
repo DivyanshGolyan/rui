@@ -6,8 +6,19 @@ const Lifecycle = @import("server_host.zig").Lifecycle;
 const os = @import("os");
 const Self = @This();
 
-pub const Use = enum { child, http, startup_http, auth };
+pub const Use = enum {
+    child,
+    http,
+    startup_http,
+    auth,
+
+    pub fn of(server: *const settings.Server) Use {
+        if (server.transport != .http) return .child;
+        return if (server.dynamic) .http else .startup_http;
+    }
+};
 const wake: usize = if (os.tag == .macos) 2 else 1;
+const task_requests = @import("server_mcp_tasks.zig").max_running;
 const Counts = std.EnumArray(Use, usize);
 
 io: std.Io,
@@ -40,6 +51,10 @@ pub fn maximumCalls(self: *const Self) !usize {
     return @min(fitted, self.ceiling orelse fitted);
 }
 
+pub fn maximumRequests(self: *const Self) !usize {
+    return (try self.maximumCalls()) + task_requests;
+}
+
 pub fn bind(self: *Self, custody: *Custody, lifecycle: *Lifecycle) void {
     self.custody = custody;
     self.lifecycle = lifecycle;
@@ -59,7 +74,7 @@ pub fn descriptors(self: *const Self) usize {
     const live = self.counts.get(.http);
     const remote = live + self.counts.get(.startup_http);
     if (remote == 0) return base;
-    const streams = settings.Connections.backgroundStreams(remote);
+    const streams = task_requests + settings.Connections.backgroundStreams(remote);
     const refresh = if (self.refresh) auth else 0;
     return base + refresh + live * wake + streams * @import("http").max_dial_attempts;
 }

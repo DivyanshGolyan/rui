@@ -204,13 +204,6 @@ pub const Server = struct {
         return self.label.slice();
     }
 
-    pub fn capacityUse(self: *const Server) @import("McpCapacity.zig").Use {
-        return switch (self.transport) {
-            .stdio => .child,
-            .http => if (self.dynamic) .http else .startup_http,
-        };
-    }
-
     pub fn httpTarget(self: *const Server) ?HttpTarget {
         const connection = switch (self.transport) {
             .http => |*value| value,
@@ -565,7 +558,7 @@ pub const Connections = struct {
     }
 
     pub fn backgroundStreams(endpoints: usize) usize {
-        return @import("server_mcp_tasks.zig").max_running + 2 * endpoints;
+        return 2 * endpoints;
     }
 
     fn createClient(self: Connections, gpa: std.mem.Allocator, io: std.Io, endpoints: usize) !*Transport {
