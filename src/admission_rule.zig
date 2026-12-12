@@ -16,12 +16,6 @@ pub const Turn = struct {
     state: readiness_rule.Turn,
 };
 
-pub const Picked = struct {
-    admitted: bool,
-    facts: Facts,
-    queue: Queue,
-};
-
 pub const Queued = struct {
     admission: u64,
     retry: bool,
@@ -76,26 +70,41 @@ pub const Selection = struct {
     turn: ?u64,
 };
 
-pub fn select(kind: Kind, picked: Picked) ?Selection {
-    if (!picked.admitted) return null;
-    const oldest = picked.queue.oldest;
+pub const Input = union(Kind) {
+    message: *const Queue,
+    open_turn_message: *const Queue,
+    tool_continuation: ?u64,
+
+    pub fn of(kind: Kind, queue: *const Queue, waiting: ?u64) Input {
+        return switch (kind) {
+            .message => .{ .message = queue },
+            .open_turn_message => .{ .open_turn_message = queue },
+            .tool_continuation => .{ .tool_continuation = waiting },
+        };
+    }
+};
+
+pub fn choose(input: Input, admitted: bool, facts: Facts) ?Selection {
+    if (!admitted) return null;
     const ready = readiness_rule.readiness(.{
         .provider = null,
-        .importing = picked.facts.importing,
-        .queued = if (oldest) |input| input.admission else null,
-        .turn = if (picked.facts.turn) |turn| turn.state else null,
+        .importing = facts.importing,
+        .queued = switch (input) {
+            .message, .open_turn_message => |queue| if (queue.oldest) |oldest| oldest.admission else null,
+            .tool_continuation => |waiting| waiting,
+        },
+        .turn = if (facts.turn) |turn| turn.state else null,
     }, .{});
-    const taken = switch (kind) {
-        .message => ready.message,
-        .open_turn_message => ready.open_turn_message,
+    const batch_queue = switch (input) {
+        .message => |queue| if (ready.message != null) queue else return null,
+        .open_turn_message => |queue| if (ready.open_turn_message != null) queue else return null,
         .tool_continuation => {
             _ = ready.continuation orelse return null;
-            const turn = picked.facts.turn.?;
+            const turn = facts.turn.?;
             return .{ .first_admission = turn.first_admission, .cutoff = turn.input_cutoff, .next = null, .selected = 0, .session_retry = false, .skills = 0, .turn = turn.id };
         },
     };
-    _ = taken orelse return null;
-    return picked.queue.batch(oldest.?, if (picked.facts.turn) |turn| turn.id else null, picked.facts.waiting_skills);
+    return batch_queue.batch(batch_queue.oldest.?, if (facts.turn) |turn| turn.id else null, facts.waiting_skills);
 }
 
 pub const Preparation = struct { kind: ?Kind, pending: bool, ready: bool };
@@ -115,6 +124,17 @@ pub fn gate(requested: Kind, preparation: Preparation, turns_paused: bool) Gate 
     return .{ .admit = preparation.kind orelse requested };
 }
 
+const Fixture = struct {
+    admitted: bool,
+    facts: Facts,
+    queue: Queue,
+};
+
+fn select(kind: Kind, picked: Fixture) ?Selection {
+    const waiting = if (picked.queue.oldest) |oldest| oldest.admission else null;
+    return choose(.of(kind, &picked.queue, waiting), picked.admitted, picked.facts);
+}
+
 fn queued(admission: u64) Queued {
     return .{ .admission = admission, .retry = false };
 }
@@ -123,12 +143,12 @@ fn retried(admission: u64) Queued {
     return .{ .admission = admission, .retry = true };
 }
 
-fn picking(turn: ?Turn, inputs: []const Queued) Picked {
+fn picking(turn: ?Turn, inputs: []const Queued) Fixture {
     return pickingWithSkills(turn, inputs, 0);
 }
 
-fn pickingWithSkills(turn: ?Turn, inputs: []const Queued, skills: u64) Picked {
-    var picked: Picked = .{ .admitted = true, .facts = .{ .importing = false, .turn = turn, .waiting_skills = skills }, .queue = .{} };
+fn pickingWithSkills(turn: ?Turn, inputs: []const Queued, skills: u64) Fixture {
+    var picked: Fixture = .{ .admitted = true, .facts = .{ .importing = false, .turn = turn, .waiting_skills = skills }, .queue = .{} };
     for (inputs) |input| picked.queue.add(input);
     return picked;
 }
@@ -173,7 +193,7 @@ test "a Session whose connection is not admitted or that imports takes nothing" 
         unadmitted.admitted = false;
         var importing = picking(turn, &.{});
         importing.facts.importing = true;
-        for ([_]Picked{ unadmitted, importing }) |held| {
+        for ([_]Fixture{ unadmitted, importing }) |held| {
             var with_input = held;
             with_input.queue.add(queued(9));
             for (std.enums.values(Kind)) |kind| {
@@ -202,6 +222,19 @@ test "a continuation takes the open Turn's own input range, unless input waits f
     try std.testing.expectEqual(@as(?Selection, continued), select(.tool_continuation, picking(turn, &.{})));
     try std.testing.expectEqual(@as(?Selection, null), select(.message, picking(turn, &.{})));
     try std.testing.expectEqual(@as(?Selection, null), select(.tool_continuation, picking(turn, &.{queued(9)})));
+}
+
+test "a picked retry continuation defers waiting input until the Turn has responded" {
+    var turn = openTurn(.{ .resolved = .tool_proposals });
+    turn.state.continues = true;
+    turn.state.retry_start = true;
+    turn.state.responded = false;
+    const input: Input = .{ .tool_continuation = 9 };
+    const continued = choose(input, true, .{ .importing = false, .turn = turn }).?;
+    try std.testing.expectEqual(turn.input_cutoff, continued.cutoff);
+    try std.testing.expectEqual(@as(u64, 0), continued.selected);
+    turn.state.responded = true;
+    try std.testing.expect(choose(input, true, .{ .importing = false, .turn = turn }) == null);
 }
 
 test "a pending model preparation gates admission: another kind yields, a paused Host drops a plain message, an unready one waits, and a ready one admits its own kind" {

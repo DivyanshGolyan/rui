@@ -465,31 +465,11 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
-pub const Picked = struct {
-    provider: connection.Name = undefined,
-    facts: ?admission_rule.Facts = null,
-    damaged: bool = false,
+fn waitingSql(comptime state: []const u8) []const u8 {
+    return "m.turn_id IS NULL AND m.admission_id>=" ++ state ++ ".queue_first";
+}
 
-    pub fn queue(picked: *Picked, reader: anytype, session: *const change_ring.Id) void {
-        picked.* = .{};
-        reader.readEach(session_heads, named(@as(*const [1]change_ring.Id, session)), 1, picked);
-    }
-
-    pub fn visit(picked: *Picked, row: *const HeadRow) bool {
-        picked.provider = row.provider;
-        const head = row.stored() orelse {
-            picked.damaged = true;
-            return false;
-        };
-        picked.facts = .{ .importing = row.importing, .turn = if (head.turn) |turn| .{
-            .id = turn.id,
-            .first_admission = turn.first_admission,
-            .input_cutoff = turn.input_cutoff,
-            .state = turn.facts,
-        } else null, .waiting_skills = if (head.queue) |waiting| waiting.skills else 0 };
-        return false;
-    }
-};
+pub const first_waiting_sql = "(SELECT min(m.admission_id) FROM admission m @index(admission_session_order) WHERE m.session_ref=s_state.session_ref AND " ++ waitingSql("s_state") ++ ")";
 
 const picked_queue = rsql.Read(.{
     .loop_debt = true,
@@ -499,19 +479,17 @@ const picked_queue = rsql.Read(.{
         "FROM session_state waiting JOIN admission m @index(admission_session_order) ON m.session_ref=waiting.session_ref " ++
         content_domain.Field.join("message", "m.content_id") ++
         "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++ content_domain.Field.join("skill", "k.content_id") ++
-        "WHERE waiting.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>=waiting.queue_first GROUP BY m.admission_id,m.retry_turn_id",
+        "WHERE waiting.session_ref=?1 AND " ++ waitingSql("waiting") ++ " GROUP BY m.admission_id,m.retry_turn_id",
     .Args = struct { session: []const u8 },
     .Row = struct { admission_id: rsql.Positive, retry: bool, message_bytes: u64, message_parts: u64, skill_bytes: u64 },
     .cardinality = .each,
 });
 
 pub const PickedReads = struct {
-    facts: Picked = .{},
     queue: admission_rule.Queue = .{},
 
     pub fn queueReads(reads: *PickedReads, reader: anytype, session: *const change_ring.Id) void {
         reads.queue = .{};
-        reads.facts.queue(reader, session);
         reader.readEach(picked_queue, .{ .session = session }, std.math.maxInt(u64), reads);
     }
 
@@ -520,12 +498,18 @@ pub const PickedReads = struct {
         return true;
     }
 
-    pub fn chosen(reads: *const PickedReads, kind: admission_rule.Kind, gate: connection_pause.Gate) error{CorruptStore}!?admission_rule.Selection {
-        if (reads.facts.damaged) return error.CorruptStore;
-        return admission_rule.select(kind, .{
-            .admitted = gate.admits(reads.facts.provider.slice()),
-            .facts = reads.facts.facts orelse return null,
-            .queue = reads.queue,
+    pub fn chosen(reads: *const PickedReads, kind: admission_rule.Kind, waiting_id: ?rsql.Positive, gate: connection_pause.Gate, head: rsql.HeadsRead.Head) error{CorruptStore}!?admission_rule.Selection {
+        const state = head.state orelse return error.CorruptStore;
+        const provider = head.provider orelse return error.CorruptStore;
+        return admission_rule.choose(.of(kind, &reads.queue, key(waiting_id)), gate.admits(provider.slice()), .{
+            .importing = head.importing,
+            .turn = if (state.turn) |turn| .{
+                .id = turn.id,
+                .first_admission = turn.first_admission,
+                .input_cutoff = turn.input_cutoff,
+                .state = turn.facts,
+            } else null,
+            .waiting_skills = if (state.queue) |waiting| waiting.skills else 0,
         });
     }
 };

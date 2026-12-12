@@ -1139,14 +1139,43 @@ fn agreedSelection(storage: *Store, kind: ModelAdmissionKind, session: *const ch
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();
     var probe: model_admission_domain.Probe = .{};
-    probe.queue(&a, kind, session);
-    try a.run();
+    try probe.run(&a, kind, session);
     const found = probe.answers(kind, .of(storage.servedSet(), storage.connectionPauses()));
     std.testing.expectEqualDeep(found.statement, found.plain) catch |err| {
         std.debug.print("Session {s}, {s}: plain {any}, statement {any}\n", .{ session, @tagName(kind), found.plain, found.statement });
         return err;
     };
     return found.plain;
+}
+
+test "picked tool continuation waits only for surviving input after the stop cutoff" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "waiting-config");
+            const id: change_ring.Id = session.slice()[0..change_ring.id_bytes].*;
+            try submitTestMessage(&storage, &tmp, "waiting-old", "waiting-old", session.slice(), "dropped");
+            var stop = try completeSessionStop("waiting-stop", session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try submitTestMessage(&storage, &tmp, "waiting-start", "waiting-start", session.slice(), "start");
+            const turn = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+            try settleCallsForTesting(&storage, &tmp, turn, "waiting-calls", &calls);
+            try submitTestMessage(&storage, &tmp, "waiting-first", "waiting-first", session.slice(), "first");
+            try submitTestMessage(&storage, &tmp, "waiting-second", "waiting-second", session.slice(), "second");
+            for ([_][]const u8{ "waiting-first", "waiting-second" }) |key| {
+                try std.testing.expect((try agreedSelection(&storage, .tool_continuation, &id)) == null);
+                try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND command_key=?2", .{ session.slice(), key });
+            }
+            const continued = (try agreedSelection(&storage, .tool_continuation, &id)).?;
+            try std.testing.expectEqual(turn.turn_id, continued.turn_id.?.get());
+            try std.testing.expectEqual(@as(u64, 0), continued.selected);
+        }
+    }.run);
 }
 
 test "the plain reads and the admission rule select what the scoped selection statements derive, Session by Session, in every admission state" {
