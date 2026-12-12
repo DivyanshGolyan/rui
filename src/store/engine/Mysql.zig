@@ -794,10 +794,8 @@ fn settleLostCommit(self: *Mysql) Failure!void {
         .ownership_lost => error.OwnershipLost,
         .saved => {
             s.failure = null;
-            s.commit_stood = true;
             s.changes +|= 1;
-            s.commit_seq += 1;
-            s.armed = false;
+            self.committed();
             return self.sendAgain(reads);
         },
         .not_saved => blk: {
