@@ -433,7 +433,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn stopped(a: *Self, head: rsql.SessionHead) void {
             const touched = &a.store.touched;
-            if (touched.needsEntry(&head.ref)) touched.add(.{ .session = head.ref, .workspace = head.workspace_key.get() });
+            touched.touch(&head.ref, head.workspace_key.get());
             touched.mark(&head.ref, .{ .controlled = true });
         }
 
@@ -736,7 +736,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn touch(a: *Self, head: rsql.SessionHead, moved: bool) void {
             const touched = &a.store.touched;
-            if (touched.needsEntry(&head.ref)) touched.add(.{ .session = head.ref, .workspace = head.workspace_key.get() });
+            touched.touch(&head.ref, head.workspace_key.get());
             if (reads_only or mode == .single) return;
             if (a.reconciling) return;
             defer if (moved) a.movedObligations();
@@ -758,7 +758,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn obligationTouch(a: *Self, head: rsql.SessionHead) void {
             const touched = &a.store.touched;
-            if (touched.needsEntry(&head.ref)) touched.add(.{ .session = head.ref, .workspace = head.workspace_key.get() });
+            touched.touch(&head.ref, head.workspace_key.get());
         }
 
         pub fn stepQueued(a: *Self) Error!void {
