@@ -1313,8 +1313,8 @@ const history_batch_sql = "WITH entry_positions AS (SELECT e.session_position,NU
     "OR (e.entry_kind=7 AND owner.admission_position>?3)) ORDER BY e.session_position" ++ entry_limit ++ ")," ++
     "operation_positions AS (SELECT earlier.admission_position AS session_position,earlier.operation_id AS header_id,NULL AS source_operation_id,NULL AS source_item_ordinal " ++
     "FROM model_call current CROSS JOIN model_call earlier @index(model_call_admission) ON earlier.session_ref=current.session_ref " ++
-    "CROSS JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision " ++
     "WHERE current.operation_id=?1 AND earlier.admission_position>?2 AND earlier.admission_position<current.admission_position " ++
+    "AND (SELECT revision.revision FROM session_revision revision WHERE revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision) IS NOT NULL " ++
     "AND (earlier.admission_position>?3 OR earlier.operation_id=?5) ORDER BY earlier.admission_position" ++ entry_limit ++ ")," ++
     "batch AS (SELECT session_position,header_id,source_operation_id,source_item_ordinal FROM entry_positions UNION ALL " ++
     "SELECT session_position,header_id,source_operation_id,source_item_ordinal FROM operation_positions ORDER BY 1" ++ entry_limit ++ ") ";

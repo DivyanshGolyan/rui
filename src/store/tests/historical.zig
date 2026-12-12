@@ -1042,7 +1042,10 @@ test "historical operation pages read bounded work at the start and end of a lon
             const start = 100;
             const tail = try readPage(case, &storage, current, start + population - 16);
             const head = try readPage(case, &storage, current, start);
-            try std.testing.expect(tail > 0 and head > 0 and head <= 2 * tail and tail <= 2 * head);
+            std.testing.expect(tail > 0 and head > 0 and head <= 2 * tail and tail <= 2 * head) catch |err| {
+                std.debug.print("operation page visits: head {d}, tail {d}\n", .{ head, tail });
+                return err;
+            };
         }
 
         fn readPage(case: *store_testing.Case, storage: *Store, binding: AttemptBinding, after: u64) !u64 {
