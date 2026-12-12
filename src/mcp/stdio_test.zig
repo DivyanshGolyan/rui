@@ -678,6 +678,53 @@ test "MCP stdio preserves a split ID-last listing across call cancellation and b
     }
 }
 
+test "MCP stdio releases a cancelled recipient's spill and preserves sibling frames across donor cancellation" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.posix.PATH_MAX]u8 = undefined;
+    var used: std.atomic.Value(u64) = .init(0);
+    const storage: @import("AnswerCapture.zig").Storage = .{ .io = io, .directory = path[0..try tmp.dir.realPath(io, &path)], .action = 1, .budget = .{ .used = &used, .limit = 64 * 1024 } };
+    const Case = enum { recipient, before_spill, donor, unresolved };
+    inline for ([_]Case{ .recipient, .before_spill, .donor, .unresolved }) |case| {
+        const cancel_recipient = case == .recipient or case == .before_spill;
+        const connection = try begin(probe_script ++
+            \\IFS= read -r donor && IFS= read -r recipient && IFS= read -r sibling || exit 13
+            \\
+        ++ (if (case == .unresolved) "printf '%s' '{\"jsonrpc\":\"2.0\",\"result\":{},'\n" else "printf '%s' '{\"jsonrpc\":\"2.0\",\"id\":3,'\n") ++
+            (if (case == .before_spill) "" else "printf '%32768s' ''\n") ++
+            \\IFS= read -r cancel || exit 14
+            \\
+        ++ (if (cancel_recipient) "printf '%65536s' ''\n" else "") ++
+            (if (case == .unresolved) "printf '%s\\n' '\"id\":3}'\n" else "printf '%s\\n' '\"result\":{}}'\n") ++
+            \\printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"next":true}}'
+            \\printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'
+        , null, 1);
+        defer connection.deinit();
+        try ready(connection);
+        const request: Connection.Request = .{ .call = .{ .name = "hello", .arguments = "{}", .caller = caller } };
+        const donor = try connection.queueWithStorage(request, storage);
+        const recipient = try connection.queueWithStorage(request, storage);
+        const sibling = try connection.queueWithStorage(request, storage);
+        for ([_]Connection.Ticket{ donor, recipient, sibling }) |ticket| try dispatch(connection, ticket);
+        while (true) {
+            connection.step(0);
+            try testing.expect(connection.state() == .ready);
+            if (case == .before_spill) {
+                if (connection.partialReply(recipient) != null and connection.partialReply(sibling) == null) break;
+            } else if (used.load(.acquire) != 0) break;
+            try waitForPipe(connection);
+        }
+        const charged = used.load(.acquire);
+        connection.discard(if (cancel_recipient) recipient else donor, 0);
+        try testing.expectEqual(if (cancel_recipient) @as(u64, 0) else charged, used.load(.acquire));
+        try expectReply(connection, sibling, "{\"next\":true}");
+        try expectReply(connection, if (cancel_recipient) donor else recipient, "{}");
+        try testing.expectEqual(0, used.load(.acquire));
+        try testing.expect(!connection.hasTickets());
+    }
+}
+
 test "MCP stdio charges frames while held and transfers mapped answers without losing other tickets" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

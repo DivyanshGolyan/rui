@@ -230,14 +230,20 @@ pub fn state(self: *const Connection) State {
 
 pub const Activity = struct { started_ms: u64, updated_ms: u64 };
 
+fn partialOwner(self: *Connection) reply.FrameOwner {
+    const frame = &self.partial.?;
+    if (frame.owner == null) frame.owner = reply.frameOwner(self.inbound.items);
+    return frame.owner.?;
+}
+
 pub fn partialReply(self: *Connection, ticket: Ticket) ?Activity {
     const frame = if (self.partial) |*partial| partial else return null;
     const slot = self.fromTicket(ticket) orelse return null;
     if (slot.*.?.wait != .awaiting) return null;
     if (self.capture) |*capture| {
         if (slot.*.?.storage == null and capture.receivedBytes() > max_frame_bytes) return null;
-    } else if (frame.owner == null) frame.owner = reply.frameOwner(self.inbound.items);
-    return switch (frame.owner.?) {
+    }
+    return switch (self.partialOwner()) {
         .request => |id| if (id == ticket.id) frame.activity else null,
         .other => null,
         .unknown => frame.activity,
@@ -444,7 +450,7 @@ pub fn take(self: *Connection, ticket: Ticket) ?Completion {
     const completion = exchange.wait.completed;
     if (completion == .reply and completion.reply.capture == null and completion.reply.charge == null) self.owned_bytes -= completion.reply.bytes.len;
     slot.* = null;
-    if (self.capture != null and !self.hasAwaitingReply()) {
+    if (self.partial != null and self.discardPartialAfter(ticket.id)) {
         self.clearFrame();
         self.skipping = true;
     }
@@ -549,11 +555,14 @@ fn readOutput(self: *Connection, now_ms: u64) void {
     };
 }
 
-fn hasAwaitingReply(self: *const Connection) bool {
+fn discardPartialAfter(self: *Connection, removed_id: u64) bool {
+    const owner = self.partialOwner();
+    if (owner == .request and owner.request == removed_id) return true;
+    if (self.capture == null) return false;
     for (self.exchanges.items) |slot| if (slot) |exchange| {
-        if (exchange.wait == .awaiting) return true;
+        if (exchange.wait == .awaiting) return false;
     };
-    return false;
+    return true;
 }
 
 fn frameStorage(self: *const Connection) ?AnswerCapture.Storage {
@@ -577,7 +586,7 @@ fn appendFrame(self: *Connection, part: []const u8) !void {
         if (self.frameStorage()) |storage| {
             const capacity = @max(window, self.inbound.items.len);
             try self.inbound.ensureTotalCapacityPrecise(self.gpa, capacity);
-            if (self.partial) |*frame| frame.owner = reply.frameOwner(self.inbound.items);
+            if (self.partial != null) _ = self.partialOwner();
             self.capture = .resumeFrame(storage, self.inbound.allocatedSlice()[0..capacity], self.inbound.items.len);
         }
     }
