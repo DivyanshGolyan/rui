@@ -1094,7 +1094,7 @@ pub const RecordSeal = struct {
     pub const rounds = transition.rounds(.{ .attempt = .{ .always, error.OperationReadFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = .attempt;
+    pub const begin: ?rounds.At = null;
     pub const Input = struct { binding: AttemptBinding, seal: *const PrefixSeal };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.attempt_binding;
