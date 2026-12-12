@@ -427,12 +427,14 @@ pub fn damageOutputBagForTesting(self: *Sqlite, operation_id: u64) !void {
     if (c.sqlite3_changes(self.database) != 1) return error.InvalidTestingOutput;
 }
 
+const no_ring: change_ring.Ring = .{};
+
 pub fn untouchedForTesting(self: *Sqlite, touched: *const change_ring.Touched) ?change_ring.Id {
     const statement = fixtureStatement(self, "SELECT DISTINCT session_ref FROM temp.touched_oracle WHERE session_ref IS NOT NULL") catch return null;
     defer sqlite.resetCached(statement);
     while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
         const changed = c.sqlite3_column_text(statement, 0)[0..@intCast(c.sqlite3_column_bytes(statement, 0))];
-        if (changed.len == change_ring.id_bytes and touched.mayHave(changed[0..change_ring.id_bytes], .change)) continue;
+        if (changed.len == change_ring.id_bytes and no_ring.mayHave(changed[0..change_ring.id_bytes], 0, 0, .change, touched)) continue;
         var id: change_ring.Id = @splat('?');
         const length = @min(id.len, changed.len);
         @memcpy(id[0..length], changed[0..length]);
