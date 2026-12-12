@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "send-failed-night",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "send-failed-night",
+        "size": "140x40",
+        "files": {
+          "png": "send-failed-night@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "21d018b47d3b4db891fa1ec517691fa7241f90af",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+        "cells_sha256": "91ef62e6f023cc9c3c07e8ffe89bfdab7e2cc3c1369cbdf6e641ea2b355d726d"
+      }
+    },
+    {
+      "name": "send-failed-night",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "send-failed-night",
+        "size": "46x30",
+        "files": {
+          "png": "send-failed-night@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "21d018b47d3b4db891fa1ec517691fa7241f90af",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+        "cells_sha256": "b85c7c6ddbe58f2419ff8ccf325d26cde261ae6be231596cea836bd90b59d8cc"
+      }
+    },
+    {
+      "name": "send-failed-day",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "send-failed-day",
+        "size": "140x40",
+        "files": {
+          "png": "send-failed-day@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "21d018b47d3b4db891fa1ec517691fa7241f90af",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+        "cells_sha256": "8c30ba5ef568f17ec3e5efcad10c2c5c3d6d5a829cd183599c8ef152aa1f9cc7"
+      }
+    },
+    {
+      "name": "send-failed-day",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "send-failed-day",
+        "size": "46x30",
+        "files": {
+          "png": "send-failed-day@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "21d018b47d3b4db891fa1ec517691fa7241f90af",
+        "note": "A real client Message stays in the feed while its fixture-owned Host is suspended; admission timeout attaches retry to the original Message",
+        "cells_sha256": "9e263891bd208e2c3bb94cddf13f79128ef1f23daf8e42e1480e56580b960c9e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
