@@ -62,6 +62,36 @@ pub const Mark = struct {
 const Tm = extern struct { sec: c_int, min: c_int, hour: c_int, mday: c_int, mon: c_int, year: c_int, wday: c_int, yday: c_int, isdst: c_int, gmtoff: c_long, zone: ?[*:0]const u8 };
 extern "c" fn localtime_r(time: *const c_long, result: *Tm) ?*Tm;
 
+extern "c" fn mktime(time: *Tm) c_long;
+
+pub fn localMidnights(second: u64) [4]u64 {
+    const utc = second - second % 86400;
+    var result = [4]u64{ utc +| 86400, utc, utc -| 86400, utc -| 7 * 86400 };
+    const time = std.math.cast(c_long, second) orelse return result;
+    var local: Tm = undefined;
+    if (localtime_r(&time, &local) == null) return result;
+    for ([_]c_int{ 1, 0, -1, -7 }, &result) |offset, *start| {
+        var date = local;
+        date.hour = 0;
+        date.min = 0;
+        date.sec = 0;
+        date.mday += offset;
+        date.isdst = -1;
+        start.* = @intCast(@max(0, mktime(&date)));
+    }
+    return result;
+}
+
+test "sidebar local calendar rolls the group boundaries forward at midnight" {
+    const now = 1_800_000_000;
+    const days = localMidnights(now);
+    try std.testing.expect(days[1] <= now and now < days[0]);
+    try std.testing.expect(days[3] < days[2] and days[2] < days[1]);
+    const next = localMidnights(days[0]);
+    try std.testing.expectEqual(days[0], next[1]);
+    try std.testing.expectEqual(days[1], next[2]);
+}
+
 pub fn clock(second: u64, buffer: *[5]u8) ?[]const u8 {
     const time = std.math.cast(c_long, second) orelse return null;
     var local: Tm = undefined;
