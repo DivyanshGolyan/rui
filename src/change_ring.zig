@@ -546,6 +546,64 @@ test "Session control hints name marked Sessions, and a stop naming no Session r
     try std.testing.expect(ring.mayHave(&session, 3, 4, .control, null));
 }
 
+test "the open batch's marks answer may-have beside the ring, for its own Sessions, for every Session on an unnamed stop, and for all once it overflowed" {
+    const own: Id = "k7m2qx".*;
+    const sibling: Id = "a00000".*;
+    const absent: Id = "b00000".*;
+    var ring: Ring = .{};
+    var recorded = touchedOf(1, &.{&sibling});
+    recorded.mark(&sibling, .{ .messaged = true, .controlled = true });
+    ring.record(1, &recorded);
+    var pending = touchedOf(1, &.{ &own, &sibling });
+    pending.mark(&own, .{ .messaged = true, .controlled = true });
+    var unmarked = touchedOf(1, &.{&own});
+    var unnamed = touchedOf(1, &.{});
+    unnamed.mark(null, .{ .controlled = true });
+    var overflowed = touchedOf(1, &.{ "c00000", "c00001", "c00002", "c00003", "c00004" });
+    const Case = struct { session: *const Id, pending: ?*const Touched, hint: Hint, may: bool };
+    const cases = [_]Case{
+        .{ .session = &own, .pending = &pending, .hint = .change, .may = true },
+        .{ .session = &own, .pending = &pending, .hint = .message, .may = true },
+        .{ .session = &own, .pending = &pending, .hint = .control, .may = true },
+        .{ .session = &own, .pending = &unmarked, .hint = .change, .may = true },
+        .{ .session = &own, .pending = &unmarked, .hint = .message, .may = false },
+        .{ .session = &own, .pending = &unmarked, .hint = .control, .may = false },
+        .{ .session = &own, .pending = null, .hint = .control, .may = false },
+        .{ .session = &sibling, .pending = null, .hint = .control, .may = true },
+        .{ .session = &sibling, .pending = null, .hint = .message, .may = true },
+        .{ .session = &sibling, .pending = &unmarked, .hint = .control, .may = true },
+        .{ .session = &absent, .pending = &pending, .hint = .change, .may = false },
+        .{ .session = &absent, .pending = &pending, .hint = .control, .may = false },
+        .{ .session = &absent, .pending = &unnamed, .hint = .control, .may = true },
+        .{ .session = &absent, .pending = &unnamed, .hint = .change, .may = false },
+        .{ .session = &absent, .pending = &unnamed, .hint = .message, .may = false },
+        .{ .session = &absent, .pending = &overflowed, .hint = .change, .may = true },
+        .{ .session = &absent, .pending = &overflowed, .hint = .message, .may = true },
+        .{ .session = &absent, .pending = &overflowed, .hint = .control, .may = true },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.may, ring.mayHave(case.session, 0, 1, case.hint, case.pending));
+    try std.testing.expect(!ring.mayHave(&sibling, 1, 1, .control, &unmarked));
+}
+
+test "two batches are the same only when their control marks match, per Session and for every Session" {
+    const one: Id = "k7m2qx".*;
+    const two: Id = "a00000".*;
+    const base = touchedOf(1, &.{ &one, &two });
+    var controlled_one = base;
+    controlled_one.mark(&one, .{ .controlled = true });
+    var controlled_two = base;
+    controlled_two.mark(&two, .{ .controlled = true });
+    var controlled_all = base;
+    controlled_all.mark(null, .{ .controlled = true });
+    try std.testing.expect(base.same(&base));
+    try std.testing.expect(controlled_one.same(&controlled_one));
+    try std.testing.expect(controlled_all.same(&controlled_all));
+    try std.testing.expect(!base.same(&controlled_one));
+    try std.testing.expect(!controlled_one.same(&controlled_two));
+    try std.testing.expect(!controlled_all.same(&base));
+    try std.testing.expect(!controlled_one.same(&controlled_all));
+}
+
 test "a newer walk names every entry after a generation and the newest generation" {
     var ring: Ring = .{};
     const first: Id = "k7m2qx".*;
