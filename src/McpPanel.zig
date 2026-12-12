@@ -52,7 +52,8 @@ const Operation = enum { list, get, add, update, disable, enable, reload, remove
 const View = union(enum) { list, detail, tools: Panel.KeyList, edit: *form.Draft, confirm: Operation };
 const Action = union(enum) {
     server: usize,
-    add: form.Transport,
+    add,
+    review,
     edit,
     tools,
     run: Operation,
@@ -149,7 +150,7 @@ pub fn title(self: *const Self) []const u8 {
         .list => heading,
         .tools => "Server tools",
         .detail => self.name.slice(),
-        .edit => |draft| if (draft.replacing) "Edit MCP server" else if (draft.transport == .http) "Add HTTP server" else "Add stdio server",
+        .edit => |draft| if (draft.replacing) "Edit MCP server" else if (draft.transport == null) "Add MCP server" else "Review server",
         .confirm => |op| if (op == .remove) "Remove server?" else "Sign out?",
     };
 }
@@ -300,13 +301,14 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, at: usize) !void {
         },
         .add, .edit => {
             const server = if (action == .edit) self.selected() else null;
-            const draft = form.Draft.create(backend.allocator, if (server) |s| s.transport else action.add, if (server) |s| s.name else "", if (server) |s| s.config else null) catch {
+            const draft = form.Draft.create(backend.allocator, if (server) |s| s.transport else null, if (server) |s| s.name else "", if (server) |s| s.config else null) catch {
                 self.notice = "Cannot load this configuration. Edit it with the CLI.";
                 return;
             };
             self.show(.{ .edit = draft });
             if (draft.replacing) self.panel.place(1);
         },
+        .review => self.review(),
         .save => {
             const draft = self.view.edit;
             const bytes = draft.command(backend.allocator) catch |err| {
@@ -331,11 +333,19 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, at: usize) !void {
     }
 }
 
+fn review(self: *Self) void {
+    const draft = self.view.edit.review(self.backend.?.allocator) catch |err| {
+        self.notice = form.issue(err);
+        return;
+    };
+    self.show(.{ .edit = draft });
+}
+
 pub fn event(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (self.view == .tools) return self.view.tools.widget().handleEvent(ctx, input);
     if (self.count == 0 or (self.pending != null and self.pending != .list and self.pending != .get)) return ctx.consumeAndRedraw();
     const at = self.panel.selectedIndex();
-    const editor = if (self.view == .edit and at < self.view.edit.editors.len) &self.view.edit.editors[at] else null;
+    const editor = if (self.view == .edit and at < self.view.edit.fields().len) &self.view.edit.editors[at] else null;
     if (input == .paste_start) self.pasting = true;
     if (self.pasting) {
         if (input == .paste_end or input == .focus_out) self.pasting = false;
@@ -350,6 +360,10 @@ pub fn event(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         if (editor) |field| {
             if (!Panel.takesKey(key) or keypress.isEnter(key)) {
                 if (@import("panel_editor.zig").event(field, input, false, &self.notice) == .submit) {
+                    if (self.view.edit.transport == null) {
+                        self.review();
+                        return ctx.consumeAndRedraw();
+                    }
                     return self.panel.widget().handleEvent(ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
                 }
                 return ctx.consumeAndRedraw();
@@ -377,7 +391,7 @@ fn drawList(self: *Self, ctx: vxfw.DrawContext, separator: []const u8) !void {
         }
     }
     if (self.servers().len != 0) self.row("", "", null);
-    inline for (std.enums.values(form.Transport)) |transport| self.button(comptime "Add " ++ transport.label(), .{ .add = transport });
+    self.button("Add server", .add);
     self.button("Refresh", .{ .run = .list });
     if (self.servers().len != 0) self.button("Reload all", .{ .run = .reload });
 }
@@ -441,7 +455,8 @@ pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Er
             self.button(if (op == .remove) "Remove" else "Sign out", .{ .run = op });
         },
         .edit => |draft| {
-            for (draft.fields(), &draft.editors, 0..) |field, *editor, i| {
+            for (draft.fields(), 0..) |field, i| {
+                const editor = &draft.editors[i];
                 var value = editor.text();
                 if (at == i and width > 0) {
                     const shown = vxfw.cell_line.viewport(ctx, value, editor.cursor(), width, .codepoint);
@@ -452,9 +467,9 @@ pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Er
                 self.fields[i].selectable = i != 0 or !draft.replacing;
                 self.fields[i].quiet = value.len == 0;
             }
-            self.button(if (draft.replacing) "Replace server" else "Save server", .save);
+            if (draft.transport == null) self.button("Continue", .review) else self.button(if (draft.replacing) "Replace server" else "Save server", .save);
             self.button("Cancel", .cancel);
-            status = if (draft.replacing) "Replaces the full configuration. Blank credentials are removed." else if (draft.transport != .http) "The Host runs this command directly. Use JSON for arguments and environment." else "Leave credentials blank to sign in later.";
+            status = if (draft.transport == null) "Paste a server URL or startup command. Review it before saving." else if (draft.replacing) "Replaces the full configuration. Blank credentials are removed." else if (draft.transport != .http) "The Host runs this command directly. Use JSON for arguments and environment." else "Leave credentials blank to sign in later.";
         },
     }
     if (self.pending != null and self.pending != .get and self.pending != .list) status = glyphs.text(caps.unicode, "Waiting for the Host…");
@@ -586,10 +601,13 @@ test "MCP panel saves HTTP and stdio drafts and preserves fields after a refused
         drive.start();
         drive.page.receive("{\"servers\":[]}");
         try drive.expectText("No MCP servers");
-        if (transport == .stdio) try drive.keys("\t");
-        try drive.keys("\rtest\t");
+        try drive.keys("\r");
+        try drive.expectText("URL or command");
+        try drive.keys(if (transport == .stdio) "helper \"a b\"\r" else "https://x.test\r");
+        try std.testing.expectEqualStrings("{\"operation\":\"list\"}", drive.sent.?);
+        try drive.keys("\x15test\t\t");
         try drive.expectText("Save server");
-        try drive.keys(if (transport == .stdio) "helper\t[\"a b\"]\t/tmp\t{\"KEY\":{\"env\":\"KEY\"}}" else "https://x.test\tenv:TOKEN\t\t");
+        try drive.keys(if (transport == .stdio) "\t/tmp\t{\"KEY\":{\"env\":\"KEY\"}}" else "env:TOKEN\t\t");
         try drive.keys("\t\r");
         const parsed = try std.json.parseFromSlice(struct { operation: []const u8, name: []const u8, config: form.Config }, std.testing.allocator, drive.sent.?, .{});
         defer parsed.deinit();
@@ -667,7 +685,7 @@ test "MCP panel distinguishes reading status from reloading all servers" {
     drive.start();
     const reply = "{\"servers\":[" ++ local ++ "]}";
     drive.page.receive(reply);
-    try drive.keys("\t\t\t\r");
+    try drive.keys("\t\t\r");
     try std.testing.expectEqualStrings("{\"operation\":\"list\"}", drive.sent.?);
     drive.page.receive(reply);
     try drive.keys("\t\r");

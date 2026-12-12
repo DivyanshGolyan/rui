@@ -268,7 +268,7 @@ Searches that find nothing report how many tools remain unloaded.
 
 ### Managing MCP servers
 
-Open **Settings → MCP servers** or type `/mcp` in a Session. Choose **Add HTTP** for a URL or **Add stdio** for a local command. Select a server to inspect its tools, edit it, sign in, reload, disable or remove it. **Refresh** reads the current status. **Reload** asks the server for a fresh tool list.
+Open **Settings → MCP servers** or type `/mcp` in a Session. Choose **Add server** and paste a URL or startup command. Press Enter to review the suggested name and connection details. Rui only starts a local command when you save. Select a server to inspect its tools, edit it, sign in, reload, disable or remove it. **Refresh** reads the current status. **Reload** asks the server for a fresh tool list.
 
 These changes apply across the Host without restarting it. Disabling a server keeps its configuration and sign-in. A server that cannot connect stays in the list. When you replace a working server, Rui keeps the previous connection available until the replacement lists its tools. Calls already in progress can finish on their original connection.
 

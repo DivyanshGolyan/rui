@@ -81,7 +81,7 @@ const stdio = [_]Field{
 };
 
 pub const Draft = struct {
-    transport: Transport,
+    transport: ?Transport,
     replacing: bool,
     timeout: ?u32,
     background_after: ?u64,
@@ -89,15 +89,20 @@ pub const Draft = struct {
     editors: [http.len]Editor = undefined,
 
     pub fn fields(self: *const Draft) []const Field {
+        if (self.transport == null) return &.{.{ .label = "URL or command", .hint = "Paste here" }};
         return if (self.transport == .stdio) &stdio else &http;
     }
 
-    pub fn create(gpa: Allocator, transport: Transport, name: []const u8, existing: ?Config) !*Draft {
+    pub fn create(gpa: Allocator, transport: ?Transport, name: []const u8, existing: ?Config) !*Draft {
+        return init(gpa, transport, name, existing, existing != null);
+    }
+
+    fn init(gpa: Allocator, transport: ?Transport, name: []const u8, existing: ?Config, replacing: bool) !*Draft {
         const self = try gpa.create(Draft);
         errdefer self.destroy(gpa);
         self.* = .{
             .transport = transport,
-            .replacing = existing != null,
+            .replacing = replacing,
             .timeout = if (existing) |saved| saved.callTimeoutMs else null,
             .background_after = if (existing) |saved| saved.backgroundAfterMs else null,
         };
@@ -123,6 +128,19 @@ pub const Draft = struct {
         return self;
     }
 
+    pub fn review(self: *const Draft, gpa: Allocator) !*Draft {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const target = try @import("mcp_target.zig").Target.parse(a, self.editors[0].text());
+        const config: Config = switch (target) {
+            .url => |url| .{ .url = url },
+            .local => |local| .{ .stdio = .{ .command = local.command, .args = local.args } },
+        };
+        const name = target.suggestedName();
+        return init(gpa, if (config.stdio == null) .http else .stdio, if (@import("host_settings.zig").validName(name)) name else "", config, false);
+    }
+
     pub fn destroy(self: *Draft, gpa: Allocator) void {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
         gpa.destroy(self);
@@ -144,7 +162,7 @@ pub const Draft = struct {
         if (name.len == 0) return error.NameRequired;
         if (endpoint.len == 0) return error.EndpointRequired;
         var config: Config = .{ .callTimeoutMs = self.timeout, .backgroundAfterMs = self.background_after };
-        switch (self.transport) {
+        switch (self.transport orelse return error.EndpointRequired) {
             .http => {
                 if (second.len != 0 and third.len != 0) return error.MultipleCredentials;
                 if (last.len != 0 and third.len == 0) return error.ClientIdRequired;
@@ -189,6 +207,8 @@ fn source(a: Allocator, text: []const u8) !?Json {
 
 pub fn issue(err: anyerror) []const u8 {
     return switch (err) {
+        error.InvalidUrl => "Enter a complete http:// or https:// URL.",
+        error.ExpectedTarget => "Paste a URL or a startup command.",
         error.NameRequired => "Enter a server name.",
         error.EndpointRequired => "Enter the URL or executable.",
         error.MultipleCredentials => "Choose a bearer token or OAuth.",

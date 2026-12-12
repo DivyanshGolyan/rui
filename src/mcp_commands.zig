@@ -168,7 +168,7 @@ fn find(init: std.process.Init, command: Command, store: []const u8, name: []con
 }
 
 pub fn serverValue(writer: *std.Io.Writer, target: []const u8, args: []const []const u8) !void {
-    if (std.mem.startsWith(u8, target, "https://") or std.mem.startsWith(u8, target, "http://")) {
+    if (@import("mcp_target.zig").isUrl(target)) {
         if (args.len != 0) return error.ArgumentsNeedCommand;
         try writer.writeAll("{\"url\":");
         try std.json.Stringify.value(target, .{}, writer);
