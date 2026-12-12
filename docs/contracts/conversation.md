@@ -28,6 +28,8 @@ Configuration carries no sender, so any client that reaches the Store may relabe
 Catalog effort support is source metadata, not account entitlement or live backend qualification.
 The pinned `openai-responses/2` codec cannot encode a return to unspecified effort (D165).
 There is no per-Message effort override, automatic downgrade or model substitution.
+`persistent` is an effort, not a catalog fact: `model_catalog.persistent_reasoning_ids` names the models that accept it, and only codecs that carry it (the `openai-responses` versions) admit it.
+On the wire it is never a `reasoning.effort` value: the request's top level carries no effort, and a `configuration_update` input item at the Operation that starts it turns persistent reasoning on with the clock tool; the Operation that leaves it writes the next effort and removes the clock.
 
 There is no Turn-wide configuration copy, temporary override layer, cross-call lock or historical revision precondition.
 A later message failure does not roll back configuration.

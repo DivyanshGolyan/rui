@@ -38,6 +38,7 @@ Its start-only `configuration` member reports the resolved provider, model and e
 `configuration.effort_source` is `flag` when `--reasoning-effort` was given, `saved` when a compatible saved override was selected, or `model_default` otherwise.
 Without a compatible saved override, the client prefers its product effort, then the model's lowest catalog effort, or null when the listed model has no efforts.
 An unlisted model keeps a saved effort or the product effort; any explicit effort word is passed through for the provider to accept or refuse.
+`persistent` is the exception: it lets one turn reason for up to 24 hours, and Rui accepts it only for the models it has reviewed for persistent reasoning (gpt-6.3-astra) on an OpenAI Responses connection (`openai`, `chatgpt` or `codex`), refusing it elsewhere with `unsupported_reasoning_effort`.
 An ID is exactly six random lowercase Crockford base32 characters (`0123456789abcdefghjkmnpqrstvwxyz`), such as `k7m2qx`.
 For an ordinary new Session, omitted creation settings come from the current directory and your saved defaults.
 
