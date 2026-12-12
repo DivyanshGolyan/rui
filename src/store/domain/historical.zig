@@ -112,7 +112,7 @@ pub const HistoricalSettings = struct {
     }
 
     pub fn hostCompacts(settings: *const HistoricalSettings) bool {
-        return compaction_writer.hostCompacts(settings.codec, settings.compaction_instructions != null);
+        return compaction_writer.hostWrote(false, settings.codec, settings.compaction_instructions != null);
     }
 };
 

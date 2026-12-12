@@ -592,13 +592,13 @@ pub fn compactsWith(codec: provider_name.Codec, host_compacts: bool) bool {
 
 test "a Session compacts on every codec, with or without its instructions" {
     for (std.enums.values(provider_name.Codec)) |codec| {
-        try std.testing.expect(compactsWith(codec, compaction_writer.hostCompacts(codec, true)));
-        try std.testing.expect(compactsWith(codec, compaction_writer.hostCompacts(codec, false)));
+        try std.testing.expect(compactsWith(codec, compaction_writer.hostWrote(false, codec, true)));
+        try std.testing.expect(compactsWith(codec, compaction_writer.hostWrote(false, codec, false)));
     }
 }
 
 pub fn compacts(current: *const CurrentConfiguration) bool {
-    return compactsWith(current.codec, compaction_writer.hostCompacts(current.codec, current.compaction_instructions_id != null));
+    return compactsWith(current.codec, compaction_writer.hostWrote(false, current.codec, current.compaction_instructions_id != null));
 }
 
 const saved_session = rsql.Read(.{
