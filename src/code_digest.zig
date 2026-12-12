@@ -124,7 +124,7 @@ test "imports outside tests are the files, modules and embedded files the code n
 
 test "the statement checker key covers only the checker, its input boundary and schema lookups" {
     var hash = Sha.init(.{});
-    inline for (.{ "store/rsql.zig", "store/rsql_inputs.zig", "store/rsql_schema.zig" }) |path| {
+    inline for (.{ "store/rsql.zig", "store/rsql_inputs.zig" }) |path| {
         hashFile(&hash, "src/" ++ path, @embedFile(path), true);
     }
     const digest = hash.finalResult();

@@ -224,7 +224,6 @@ test "SH-8 MySQL schema export emits bootstrap and requested migrations" {
     try std.testing.expect(mysqlMigrationFrom(std.math.maxInt(u64)) == null);
 }
 
-const statement_schema = @import("rsql_schema.zig");
 const catalog = @import("catalog.zig");
 const rules = @import("rules/rule.zig");
 pub const retryAllowanceOpen = catalog.retryAllowanceOpen;
@@ -274,16 +273,16 @@ pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selec
 
 pub const content_chunk_bytes = catalog.content_chunk_bytes;
 
-pub const carriesSessions = statement_schema.carriesSessions;
+pub const carriesSessions = rsql.schema.carriesSessions;
 
 pub const issued_identities = catalog.issued_identities;
 
-pub const session_column_names = statement_schema.session_column_names;
-const tableCarriesSessions = statement_schema.tableCarriesSessions;
-pub const lacks = statement_schema.lacks;
-pub const hasColumn = statement_schema.hasColumn;
-pub const sessionColumns = statement_schema.sessionColumns;
-pub const readByBoth = statement_schema.readByBoth;
+pub const session_column_names = rsql.schema.session_column_names;
+const tableCarriesSessions = rsql.schema.tableCarriesSessions;
+pub const lacks = rsql.schema.lacks;
+pub const hasColumn = rsql.schema.hasColumn;
+pub const sessionColumns = rsql.schema.sessionColumns;
+pub const readByBoth = rsql.schema.readByBoth;
 
 pub fn tableRuleSql(comptime dialect: rsql.Dialect, comptime table: []const u8) []const []const u8 {
     comptime {
@@ -314,13 +313,13 @@ pub fn columnOf(comptime table: []const u8, comptime column: []const u8) Column 
     }
 }
 
-pub const isNullable = statement_schema.isNullable;
-pub const keys = statement_schema.keys;
-pub const objects_quota = statement_schema.objects_quota;
-pub const hasIndex = statement_schema.hasIndex;
-pub const partialIndex = statement_schema.partialIndex;
-pub const columnNullable = statement_schema.columnNullable;
-pub const leadingColumnName = statement_schema.leadingColumnName;
+pub const isNullable = rsql.schema.isNullable;
+pub const keys = rsql.schema.keys;
+pub const objects_quota = rsql.schema.objects_quota;
+pub const hasIndex = rsql.schema.hasIndex;
+pub const partialIndex = rsql.schema.partialIndex;
+pub const columnNullable = rsql.schema.columnNullable;
+pub const leadingColumnName = rsql.schema.leadingColumnName;
 
 const mysql_index_names: []const []const u8 = blk: {
     @setEvalBranchQuota(objects_quota);
@@ -767,9 +766,9 @@ fn mysqlKeyed(comptime all: []const Table, comptime all_indexes: []const Index, 
     }
 }
 
-pub const MysqlIndexForm = statement_schema.MysqlIndexForm;
-pub const mysqlIndexForm = statement_schema.mysqlIndexForm;
-const leadingColumn = statement_schema.leadingColumn;
+pub const MysqlIndexForm = rsql.schema.MysqlIndexForm;
+pub const mysqlIndexForm = rsql.schema.mysqlIndexForm;
+const leadingColumn = rsql.schema.leadingColumn;
 
 fn leadingValue(comptime all: []const Table, comptime index: Index) []const u8 {
     return "CASE WHEN " ++ expression(.mysql, all[tablePosition(all, index.table)], index.where.?) ++ " THEN " ++ indexColumn(index.columns[0]).name ++ " END";
@@ -813,7 +812,7 @@ fn columnNamed(comptime table: Table, comptime name: []const u8) Column {
     @compileError("schema: no column " ++ name ++ " in " ++ table.name);
 }
 
-const contains = statement_schema.contains;
+const contains = rsql.schema.contains;
 
 fn joinLines(comptime lines: []const []const u8) []const u8 {
     var body: []const u8 = "";
@@ -971,7 +970,7 @@ fn createIndex(comptime index: Index) []const u8 {
         (if (index.where) |where| " WHERE " ++ expression(.sqlite, tables[tablePosition(&tables, index.table)], where) else "");
 }
 
-const checkIdentifier = statement_schema.checkIdentifier;
+const checkIdentifier = rsql.schema.checkIdentifier;
 
 fn list(comptime names: []const []const u8) []const u8 {
     var text: []const u8 = "";
