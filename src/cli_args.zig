@@ -63,7 +63,11 @@ pub const Command = enum {
     host_restart,
     host_serve,
     mcp_list,
+    mcp_get,
     mcp_add,
+    mcp_update,
+    mcp_enable,
+    mcp_disable,
     mcp_remove,
     mcp_sign_in,
     mcp_sign_out,
@@ -139,11 +143,15 @@ pub const Command = enum {
             .host_status => .{ .resource = .host, .name = "status", .description = "Read protected Host readiness and capabilities without starting it.", .options = destination },
             .host_restart => .{ .resource = .host, .name = "restart", .description = "Restart every eligible running Host of this user on the selected installed build, one at a time. Saved work resumes; unsupported Hosts are left running with a reason. Requires --all.", .options = &.{flag("all")}, .requires = &.{&.{"all"}} },
             .host_serve => serve_grammar.definition,
-            .mcp_list => .{ .resource = .mcp, .name = "list", .description = "List the saved MCP servers of this Store's Host settings as one JSON line: each server's name, its url or local command, and for an HTTP server how it authenticates: bearer_token, signed_in (with expires_at when the server said), renewing, signed_out, none (never signed in) or unreadable. Reads local files only; no Host is started.", .options = destination },
-            .mcp_add => .{ .resource = .mcp, .name = "add", .description = "Save a new MCP server NAME in this Store's Host settings: TARGET is its URL (https://, or plain http:// to a loopback host), or else the local command to run, with one --arg for each of its arguments in order. Refused when NAME is already saved. Set a bearerToken, oauthClient, stdio env or cwd afterwards with rui host set tools.mcp.NAME....", .options = serve_grammar.host_destination ++ &[_]Option{.{ .name = "arg", .argument = "ARG", .repeated = true }}, .positional = "NAME", .positional_tail = "TARGET", .requires = &.{ &.{""}, &.{"#2"} } },
-            .mcp_remove => .{ .resource = .mcp, .name = "remove", .description = "Remove the saved MCP server NAME from this Store's Host settings. A sign-in to it stays in its private file until rui mcp sign-out NAME, which needs the server still saved, so sign out first.", .options = serve_grammar.host_destination, .positional = "NAME", .requires = &.{&.{""}} },
-            .mcp_sign_in => .{ .resource = .mcp, .name = "sign-in", .description = "Sign in to the saved HTTP MCP server NAME (tools.mcp.NAME with a url and no bearerToken) in your browser: Rui finds where the server signs in, registers itself there unless tools.mcp.NAME.oauthClient names your own client, prints a link to open, and on a machine whose browser cannot reach back, you paste the address the browser ends on. The sign-in is kept in a private file beside the Host (RUI_MCP_SIGN_IN_DIR, default HOME/.config/rui/mcp), and a running Host uses it from its next request to that server.", .options = destination, .positional = "NAME", .requires = &.{&.{""}} },
-            .mcp_sign_out => .{ .resource = .mcp, .name = "sign-out", .description = "End the sign-in to the saved HTTP MCP server NAME: Rui asks its sign-in server to revoke the token, then deletes the tokens and keeps the app registration for the next rui mcp sign-in. Says so if the revocation was not confirmed.", .options = destination, .positional = "NAME", .requires = &.{&.{""}} },
+            .mcp_list => .{ .resource = .mcp, .name = "list", .description = "List MCP servers as JSON. A running Host reports connection and tool status. Offline, show saved URLs or local commands and HTTP authentication state.", .options = destination },
+            .mcp_get => mcpNamed("get", "Show MCP server NAME as JSON, including live status when the Host is running."),
+            .mcp_add => mcpConfig("add", "Save a new MCP server NAME and connect it on a running Host. Refused if NAME already exists."),
+            .mcp_update => mcpConfig("update", "Replace the entire configuration of MCP server NAME, preserving its enabled state. A running Host applies the replacement immediately."),
+            .mcp_enable => mcpNamed("enable", "Enable saved MCP server NAME and connect it on a running Host."),
+            .mcp_disable => mcpNamed("disable", "Disable MCP server NAME and withdraw its tools on a running Host. Keep the configuration and sign-in."),
+            .mcp_remove => mcpNamed("remove", "Remove MCP server NAME from saved settings and the running Host. To end the sign-in too, run rui mcp sign-out NAME before removing it."),
+            .mcp_sign_in => mcpNamed("sign-in", "Sign in to HTTP MCP server NAME. With a running Host, open authorization_url from the JSON reply in your browser and check progress with rui mcp get NAME. Offline, follow the prompts to complete sign-in locally."),
+            .mcp_sign_out => mcpNamed("sign-out", "End the sign-in to HTTP MCP server NAME through the running Host or locally when offline. Rui requests revocation and keeps the app registration for the next sign-in."),
             .mcp_reload => .{ .resource = .mcp, .name = "reload", .description = "Ask the running Host to list the MCP server NAME, or every configured server with no NAME, again, and wait until each list lands. Prints one JSON line with each server's outcome (listed or failed), its tool count and how many of its tools were left out. Gives up after 60 seconds.", .options = destination, .positional = "NAME" },
             .defaults_inspect => .{ .resource = .defaults, .name = "inspect", .description = "Read future-Session defaults without writing preferences or changing Sessions." },
             .defaults_configure => .{ .resource = .defaults, .name = "configure", .description = "Save explicit future-Session defaults and the notification choice. Existing Sessions are unchanged. --store sets the global default Store for commands without --store (saved requests keep their recorded Store), and stderr names it. --clear-model removes only the saved model. --notifications on|off chooses whether an open overview or conversation sends a desktop notification, while its terminal is out of focus, when a Session finishes, fails or needs approval; on by default. --permission-mode ask|bypass saves how new Sessions approve Bash commands; an explicit Session flag wins. --reasoning-effort sets the effort new Sessions start at when their model offers it, as /effort LEVEL in a conversation does; default uses the client product choice.", .options = destination ++ binding ++ &[_]Option{ flag("clear-model"), notifications, settingOption("reasoning_effort"), settingOption("permission_mode") }, .conflicts = &.{.{ .code = .model_excludes_clear_model, .a = "model", .b = "clear-model" }}, .requires = &.{&.{ "store", "store-hex", session_settings.cliName("provider"), session_settings.cliName("model"), "clear-model", "notifications", session_settings.cliName("reasoning_effort"), session_settings.cliName("permission_mode") }} },
@@ -222,6 +230,23 @@ const message_operands = &[_]Option{
     .{ .name = "text", .argument = "TEXT", .repeated = true, .ordered = true },
     .{ .name = "text-file", .argument = "FILE", .repeated = true, .ordered = true },
 };
+fn mcpNamed(name: []const u8, description: []const u8) Definition {
+    return .{ .resource = .mcp, .name = name, .description = description, .options = destination, .positional = "NAME", .requires = &.{&.{""}} };
+}
+
+fn mcpConfig(name: []const u8, description: []const u8) Definition {
+    return .{
+        .resource = .mcp,
+        .name = name,
+        .description = description,
+        .details = "Give TARGET as an HTTPS URL, a loopback HTTP URL or a local command with one --arg per argument in order. Alternatively, use --config-file FILE for the complete tools.mcp.NAME JSON object, including any authentication settings or stdio environment.\n",
+        .options = serve_grammar.host_destination ++ &[_]Option{ .{ .name = "arg", .argument = "ARG", .repeated = true }, value("config-file", "FILE") },
+        .positional = "NAME",
+        .positional_tail = "TARGET",
+        .requires = &.{ &.{""}, &.{ "#2", "config-file" } },
+    };
+}
+
 const destination = serve_grammar.destination;
 const session = &[_]Option{value("session", "ID")};
 const parent = &[_]Option{value("parent", "ID")};
@@ -856,6 +881,22 @@ test "tool help lists every built-in including skill in name order" {
         defer help.deinit();
         try command.definition().help(&help.writer);
         try std.testing.expect(std.mem.indexOf(u8, help.written(), "--tools " ++ product_defaults.tools ++ "|none") != null);
+    }
+}
+
+test "mcp edits require names and accept a replacement target or complete configuration" {
+    for ([_]Command{ .mcp_get, .mcp_enable, .mcp_disable, .mcp_remove, .mcp_sign_in, .mcp_sign_out, .mcp_add, .mcp_update }) |command| {
+        try std.testing.expectEqualStrings("", (try expectMissing(command, &.{})).?);
+    }
+    for ([_]Command{ .mcp_add, .mcp_update }) |command| {
+        try std.testing.expectEqualStrings("#2", (try expectMissing(command, &.{"docs"})).?);
+        try std.testing.expect(try expectMissing(command, &.{ "docs", "--config-file", "server.json" }) == null);
+        var storage: [1024]u8 = undefined;
+        const parsed = try testParse(command.definition(), &.{ "docs", "node", "--arg", "one", "--arg", "two" }, &storage);
+        try std.testing.expect(parsed.missing() == null);
+        try std.testing.expectEqualStrings("node", parsed.positional_tail.?);
+        try std.testing.expectEqualStrings("one", parsed.all("arg")[0]);
+        try std.testing.expectEqualStrings("two", parsed.all("arg")[1]);
     }
 }
 

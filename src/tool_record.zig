@@ -124,6 +124,14 @@ pub const max_app_wait_ms: u32 = 3_600_000;
 
 pub const max_server_bytes = tool_name.max_bytes;
 
+pub fn asksFirst(tool: *const Record) bool {
+    return switch (tool.runner()) {
+        .core => builtIn(tool.name) == .configure_mcp_server,
+        .imported => false,
+        .bash, .read_image, .github_pr_watch, .mcp, .provider, .app, .timer => true,
+    };
+}
+
 pub const Record = struct {
     name: []const u8,
     remote_name: []const u8 = "",
@@ -445,6 +453,24 @@ pub const read_transcript_record: Record = .{
 };
 
 const search = @import("session_search.zig");
+const list_mcp_servers_record: Record = .{
+    .name = "list_mcp_servers",
+    .owner = .rui,
+    .description = "List this Host's MCP servers and their connection, sign-in and tool status. Give a name to inspect one server or check sign-in progress.",
+    .input_schema =
+    \\{"type":"object","properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false}
+    ,
+};
+
+const configure_mcp_server_record: Record = .{
+    .name = "configure_mcp_server",
+    .owner = .rui,
+    .description = "Change an MCP server for all Sessions on this Host. Give a name unless reloading all servers. Only add and update take config, the complete tools.mcp entry, e.g. {\"url\":\"https://example.org/mcp\"} or {\"stdio\":{\"command\":\"my-server\"}}. Update replaces the entry and preserves enabled state. Use env or file references for secrets, never literal credentials. For sign_in, give the user the returned URL and check progress with list_mcp_servers.",
+    .input_schema =
+    \\{"type":"object","properties":{"operation":{"type":"string","enum":["add","update","enable","disable","remove","reload","sign_in","sign_out"]},"name":{"type":"string","minLength":1},"config":{"type":"object"}},"required":["operation"],"additionalProperties":false}
+    ,
+};
+
 const list_models_record: Record = .{
     .name = "list_models",
     .owner = .rui,
@@ -526,13 +552,6 @@ pub const Runner = enum {
         };
     }
 
-    pub fn asksFirst(self: Runner) bool {
-        return switch (self) {
-            .bash, .read_image, .github_pr_watch, .mcp, .provider, .app, .timer => true,
-            .core, .imported => false,
-        };
-    }
-
     pub fn resultProfile(self: Runner, bash_offered: bool) Profile {
         return switch (self) {
             .bash => .{ .excerpt_bytes = max_result_excerpt_bytes, .retain = true },
@@ -565,7 +584,8 @@ pub const Runner = enum {
             .timer => "Stopped the recurring timer.",
             .mcp => result,
             .app => "Stopped before the app returned a result.",
-            .core, .provider, .imported => unreachable,
+            .core => "Stopped during an MCP server operation. Check the server status before retrying.",
+            .provider, .imported => unreachable,
         };
     }
 
@@ -578,7 +598,8 @@ pub const Runner = enum {
             .mcp => @import("mcp_action_text.zig").indeterminate,
             .app => "The Host stopped while this app call was running. The app may have run it; it was not automatically repeated.",
             .imported => "The source of this imported history stopped before this call returned. Rui did not run it.",
-            .core, .provider => unreachable,
+            .core => "The Host stopped during an MCP server operation. It was not repeated. Check the server status before retrying.",
+            .provider => unreachable,
         };
     }
 
@@ -714,6 +735,8 @@ pub const built_in_rows = std.enums.EnumArray(Tool, BuiltInRow).init(.{
     .message_agent = .{ .record = &message_agent_record, .runner = .core },
     .read_image = .{ .record = &read_image_record, .runner = .read_image },
     .read_transcript = .{ .record = &read_transcript_record, .runner = .core },
+    .list_mcp_servers = .{ .record = &list_mcp_servers_record, .runner = .core },
+    .configure_mcp_server = .{ .record = &configure_mcp_server_record, .runner = .core },
     .list_models = .{ .record = &list_models_record, .runner = .core },
     .search_sessions = .{ .record = &search_sessions_record, .runner = .core },
     .skill = .{ .record = &skill_record, .runner = .core },
@@ -1017,14 +1040,18 @@ test "result profiles follow runner and frozen Bash offer" {
     }
 }
 
-test "only core tools and imported calls run without asking first" {
-    const cases = [_]struct { Runner, bool }{
-        .{ .bash, true },  .{ .read_image, true }, .{ .github_pr_watch, true },
-        .{ .core, false }, .{ .mcp, true },        .{ .provider, true },
-        .{ .app, true },   .{ .timer, true },      .{ .imported, false },
-    };
-    comptime std.debug.assert(cases.len == @typeInfo(Runner).@"enum".field_names.len);
-    for (cases) |case| try std.testing.expectEqual(case[1], case[0].asksFirst());
+test "approval follows the offered record including MCP server changes" {
+    for (built_in_tool_set.records) |item| {
+        const asks = switch (builtIn(item.name).?) {
+            .bash, .configure_mcp_server, .read_image, .timer, .watch_github_pr, .web_search => true,
+            .find_tools, .list_mcp_servers, .list_models, .message_agent, .read_transcript, .search_sessions, .skill, .start_agent, .stop_action => false,
+        };
+        try std.testing.expectEqual(asks, asksFirst(&item));
+    }
+    for ([_]Owner{ .app, .mcp, .imported }) |owner| {
+        const item: Record = .{ .name = "list_mcp_servers", .owner = owner };
+        try std.testing.expectEqual(owner != .imported, asksFirst(&item));
+    }
 }
 
 test "all result profiles fit the shared excerpt maximum" {

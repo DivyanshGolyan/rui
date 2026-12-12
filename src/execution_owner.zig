@@ -30,13 +30,14 @@ pub const Execution = struct {
 
     pub fn initGrowing(
         self: *Execution,
-        calls: usize,
-        relist: ?*server_mcp_relist.Relist,
+        relist: *server_mcp_relist.Relist,
         lifecycle: *Lifecycle,
         scratch_used: *const std.atomic.Value(u64),
-        store: ?*store_module.Store,
+        store: *store_module.Store,
     ) !void {
-        self.start(try .growing(calls), relist, lifecycle, scratch_used, store);
+        const budget = relist.capacity.?;
+        self.start(try .growing(try budget.maximumCalls()), relist, lifecycle, scratch_used, store);
+        budget.bind(&self.custody, lifecycle.dispatchWake().event);
     }
 
     fn start(
@@ -53,6 +54,7 @@ pub const Execution = struct {
 
     pub fn deinit(self: *Execution, store: *store_module.Store) void {
         store.modelTimingSource().* = .{};
+        if (self.relist) |owner| if (owner.capacity) |budget| budget.unbind();
         self.custody.deinit();
     }
 
@@ -73,8 +75,10 @@ pub const Execution = struct {
     pub fn mcpStatuses(self: *const Execution, rows: *[host_settings.max_mcp_servers]host_reply.ToolServerStatus) usize {
         const owner = self.relist orelse return 0;
         var count: usize = 0;
-        for (owner.servers, 0..) |*server, index| {
-            rows[count] = .{ .server = server.name(), .status = owner.status(index), .listen = owner.streamState(index) };
+        owner.lock();
+        defer owner.unlock();
+        for (owner.servers.slice(), 0..) |server, index| {
+            rows[count] = .{ .server = server.label, .status = owner.status(index), .listen = owner.streamState(index) };
             count += 1;
         }
         return count;
@@ -85,7 +89,7 @@ pub const Execution = struct {
     }
 
     pub fn capacity(self: *const Execution) usize {
-        return self.custody.capacity();
+        return self.custody.admissionLimit();
     }
 };
 

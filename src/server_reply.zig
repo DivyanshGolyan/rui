@@ -15,7 +15,7 @@ const nowNs = server_host.nowNs;
 
 pub const Answer = union(enum) {
     none,
-    rendered: struct { status: u16, bytes: []u8 },
+    rendered: struct { status: u16, bytes: []const u8 },
     report: struct { status: u16, content_type: []const u8, value: store_module.SessionReport },
     content: struct { location: store_module.ContentLocation, start: u64, stream: bool, public: bool },
 
@@ -74,7 +74,7 @@ pub const Reply = struct {
     end: u64 = 0,
     body: union(enum) {
         none,
-        json: []u8,
+        json: []const u8,
         report: store_module.SessionReport,
         content: struct { reader: store_module.ContentReader = undefined },
     } = .none,

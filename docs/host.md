@@ -93,9 +93,8 @@ A background line (`X-Rui-Line-Use: background`) is refused with `line_capacity_
 
 `host status` reports the ceiling as `active_capacity`, the most executions the Host runs at once, the slots in use as `custody_occupied` (running work and cleanup that still holds a slot), and the Unix second the Host started as `started_at`.
 
-The Host raises its open-file soft limit as far as the hard limit allows.
-If that is still too low, the Host accepts fewer simultaneous client requests but keeps all 100 executions.
-If the hard limit is too low even for that, startup fails and names the limit to raise.
+The Host keeps room for clients even when all execution slots are busy. If the hard limit cannot also accommodate one execution, startup fails and names the limit to raise.
+Adding or replacing an MCP server can lower `active_capacity`. The Host only gives up free slots. A replacement keeps the old server's resources until its last call finishes and the old connection closes. If there is not enough room, the Host refuses the edit rather than interrupting a call.
 
 ### Recover a stalled update
 
