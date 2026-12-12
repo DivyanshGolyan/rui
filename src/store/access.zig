@@ -102,12 +102,10 @@ pub const Positions = struct {
         };
     }
 
-    /// Counts bytes this Access appends to the Session's request history.
     pub fn added(self: *Positions, piece: history_totals.Piece) void {
         self.history.add(piece);
     }
 
-    /// Counts selected inputs projected into history: Messages (some not plain text) and their skills.
     pub fn addedInput(self: *Positions, weight: admission_rule.Weight) void {
         self.history.entry += weight.bytes + weight.skill_bytes;
         self.history.entry_parts += weight.parts;

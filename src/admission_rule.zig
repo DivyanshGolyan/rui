@@ -28,8 +28,6 @@ pub const Queued = struct {
     weight: Weight = .{},
 };
 
-/// Bytes a selected input adds to the next request: its Message text and its skills.
-/// `parts` counts Messages that are not plain text.
 pub const Weight = struct {
     bytes: u64 = 0,
     parts: u64 = 0,

@@ -140,12 +140,12 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
             "coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skills," ++
             "coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) AS message_bytes," ++
             "count(CASE WHEN m.source_kind IS NOT NULL AND message.form<>0 THEN 1 END) AS message_parts," ++
-            "coalesce(sum((SELECT sum(skill.byte_length) FROM context_capture k JOIN content skill ON skill.content_id=k.content_id WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skill_bytes," ++
+            "coalesce(sum((SELECT sum(skill.byte_length) FROM context_capture k " ++ content_domain.Field.join("skill", "k.content_id") ++ "WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skill_bytes," ++
             "(SELECT active.turn_id FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
             "WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
             "FROM candidate chosen JOIN admission m @index(admission_session_order) " ++
-            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end LEFT JOIN content message ON message.content_id=m.content_id JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end " ++ content_domain.Field.join("message", "m.content_id") ++ "JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "WHERE " ++ runnable_eligibility_sql ++
             " GROUP BY m.session_ref,chosen.session_ref,chosen.batch_end",
         .Args = Args,
@@ -675,7 +675,6 @@ pub const StoredContext = struct {
         floor: u64,
         binding: Binding,
         base: ?Base,
-        /// History totals through `position`; null when the call wrote no item.
         totals: ?history_totals.Totals = null,
     };
 
@@ -1255,8 +1254,6 @@ const within_compound_pressure = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
 });
 
-/// Test builds check every pressure the history totals decide against the uncovered-bytes
-/// SQL, before the admission's writes move the history it reads.
 const pressure_oracle = rsql.Write(.{
     .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND EXISTS(SELECT 1 FROM session touched_oracle WHERE touched_oracle.session_ref=@session(?1)) AND @same(" ++
         uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, "?7", "plain") ++ ",?5)",
@@ -1264,8 +1261,6 @@ const pressure_oracle = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// `plain` keeps the uncovered-bytes SQL for what the history totals cannot answer;
-/// `decided` carries their answer (null: a non-text piece needs the parts-aware weighing).
 const PressureGuard = union(enum) {
     plain: within_pressure.Args,
     parts: within_compound_pressure.Args,
@@ -1434,12 +1429,12 @@ pub const imported_opening = rsql.Read(.{
         "(SELECT count(*) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
         "(SELECT max(m.admission_id) FROM admission m @index(admission_session_id) WHERE m.session_ref=s.session_ref) AS last_admission," ++
         "(SELECT count(*) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
-        "(SELECT coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) FROM admission m LEFT JOIN content message ON message.content_id=m.content_id " ++
+        "(SELECT coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) FROM admission m " ++ content_domain.Field.join("message", "m.content_id") ++
         "WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS message_bytes," ++
-        "(SELECT count(*) FROM admission m JOIN content message ON message.content_id=m.content_id " ++
+        "(SELECT count(*) FROM admission m " ++ content_domain.Field.join("message", "m.content_id") ++
         "WHERE m.session_ref=s.session_ref AND m.source_kind IS NOT NULL AND message.form<>0 AND " ++ queued_input_sql ++ ") AS message_parts," ++
         "(SELECT coalesce(sum(skill.byte_length),0) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
-        "JOIN content skill ON skill.content_id=k.content_id WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skill_bytes," ++
+        content_domain.Field.join("skill", "k.content_id") ++ "WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skill_bytes," ++
         instructionsBytesSql("r.session_ref=s.session_ref AND r.revision>" ++ appliedFrontierSql("s.session_ref") ++ " AND r.instructions_updated=1") ++ " AS instructions_bytes," ++
         agents_md_domain.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
@@ -1580,7 +1575,6 @@ pub const Opening = struct {
     skills: u64,
     agents_md: u64,
     instructions: u64,
-    /// Bytes of what the opening projects into history: the selected inputs, then AGENTS.md and instructions.
     weight: admission_rule.Weight,
     agents_md_bytes: u64,
     instructions_bytes: u64,

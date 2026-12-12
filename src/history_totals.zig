@@ -1,11 +1,5 @@
-//! Running byte totals of a Session's request history, and how many of those bytes the
-//! newest measured call did not see. Context pressure compares that uncovered count with
-//! the model's limit before a call is admitted.
 const std = @import("std");
 
-/// Bytes appended to the request history so far, by how pressure bounds them.
-/// Entries are user input, instructions, skills and AGENTS.md; items are model output;
-/// results are rejected-call text and Action results. `*_parts` count non-text pieces.
 pub const Totals = struct {
     entry: u64 = 0,
     entry_parts: u64 = 0,
@@ -43,26 +37,16 @@ pub const Sized = struct { bytes: u64, part: bool = false };
 
 pub const Piece = union(enum) { entry: Sized, item: u64, rejection: u64, result: Sized };
 
-/// Input not yet in history that the next call will carry.
 pub const Pending = struct { bytes: u64 = 0, parts: u64 = 0 };
 
-/// What the request replays from: `covered` is the measured call's last item position
-/// (0 when no call measured this request), `frontier` the compaction base's admission
-/// position (0 without a base), and `snapshot` the totals through `covered`.
 pub const Coverage = struct { covered: u64, frontier: u64, snapshot: ?Totals };
 
 pub const Uncovered = union(enum) {
-    /// The totals cannot answer: the base is newer than the measured call, or no
-    /// snapshot was kept at the measured call.
     unknown,
-    /// A non-text piece the measured call did not see needs the parts-aware weighing.
     parts,
     bytes: u64,
 };
 
-/// Bytes the next request carries beyond what the measured call saw. Output items older
-/// than the base's anchor are compacted away, but every anchor sits at or before
-/// `covered` once `covered >= frontier`, so the snapshot alone bounds every kind.
 pub fn uncovered(totals: Totals, coverage: Coverage, pending: Pending) Uncovered {
     if (coverage.frontier > coverage.covered) return .unknown;
     const seen: Totals = if (coverage.covered == 0) .{} else coverage.snapshot orelse return .unknown;

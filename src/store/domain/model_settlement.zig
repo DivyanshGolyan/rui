@@ -1550,9 +1550,6 @@ pub const SettleSuccess = struct {
     }
 };
 
-/// History totals through the call's last item. Every position this Access took before
-/// the rejections is one of the call's items, and every result older than this Access
-/// sits before its first item; this Access's rejection texts come after the last item.
 fn seenTotals(row: *const settle_facts.Row, added: history_totals.Totals) history_totals.Totals {
     return .{
         .entry = row.history_entry_bytes + added.entry,
@@ -1563,8 +1560,6 @@ fn seenTotals(row: *const settle_facts.Row, added: history_totals.Totals) histor
     };
 }
 
-/// `totals` is null when the call wrote no item: Action results that arrived while it ran
-/// sit after its admission position, so no snapshot can be kept at that position.
 fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, resolution: turn_policy.Resolution, usage: ?output_format.Usage, last_item: u64, totals: ?history_totals.Totals) error{CorruptStore}!StoredContext {
     var context = try StoredContext.decode(row.context.slice());
     const call: StoredContext.Binding = .{
