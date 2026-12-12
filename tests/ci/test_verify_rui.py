@@ -2827,8 +2827,11 @@ while True:
         self.assertEqual(states["chat-no-new-session"]["sizes"][0], (140, 40))
         self.assertIn({"wait": "Schema migration"}, states["chat-no-new-session"]["steps"])
         self.assertEqual(states["chat-sidebar-rows"]["sizes"], [(140, 40)])
+        required = self.helper["needed_states"](list(states.values()), {"chat-sidebar-rows"})
+        seeded = {entry["label"] for name in required for entry in states[name].get("cast", [])}
         for label in ("Schema migration", "Sidebar chat", "Batch job"):
             self.assertIn(label, states["chat-sidebar-rows"]["expect"])
+            self.assertTrue(any(label in title for title in seeded), label)
         failure = self.helper["frame_row_failure"]
         for name in ("chat-no-new-session", "chat-sidebar-rows", "chat-footer-below-half"):
             state = states[name]
