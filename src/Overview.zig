@@ -331,7 +331,6 @@ root: Root = undefined,
 sign_in: SignIn = .{},
 app_screen: AppScreen.Overview = undefined,
 app_sessions: GroupedList = .{},
-midnights: [4]u64 = @splat(0),
 app_new_session: OverviewLines.SessionControls = undefined,
 session_drafts: @import("session_drafts.zig").Drafts = .{},
 prospect: ?Prospect = null,
@@ -1511,13 +1510,9 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     const host = if (part == .list) null else hostNotice(self);
     const card: ?OverviewLines.Edge = if (size.width >= 2) .{ .lit = scene.keys_here } else null;
     const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
-    const second = self.state.now_ms / 1000;
-    if (part == .list and (second < self.midnights[1] or second >= self.midnights[0])) {
-        self.midnights = @import("session_view.zig").localMidnights(second);
-    }
     _ = try view.step(&self.state, .{ .layout = .{
         .size = .{ .width = inner.width, .height = inner.height },
-        .sidebar = if (part == .list) self.midnights else null,
+        .sidebar = if (part == .list) self.state.sidebarDays(@import("session_view.zig").localMidnights) else null,
         .list_focused = self.root.input.listFocused() and !self.root.input.onSettingsRow(),
         .card = card != null,
         .host_line = host != null,

@@ -1803,6 +1803,14 @@ pub const State = struct {
         return self.default;
     }
 
+    pub fn sidebarDays(self: *const State, comptime calendar: fn (u64) [4]u64) [4]u64 {
+        const second = self.now_ms / 1000;
+        if (self.sidebar) |days| {
+            if (days[1] <= second and second < days[0]) return days;
+        }
+        return calendar(second);
+    }
+
     pub fn pointerOver(self: *const State) bool {
         return self.pointer_over;
     }
@@ -5820,6 +5828,27 @@ fn creatorEdgesCase() !void {
 }
 
 const test_sidebar_days = [4]u64{ test_now_s + 82800, test_now_s - 3600, test_now_s - 90000, test_now_s - 608400 };
+
+test "sidebar calendar reuses today's boundaries and refreshes across either midnight" {
+    const Calendar = struct {
+        fn days(second: u64) [4]u64 {
+            return @splat(second);
+        }
+    };
+    var state = try opened(&.{});
+    defer testRelease(&state);
+    state.now_ms = test_now_s * 1000;
+    try std.testing.expectEqual(Calendar.days(test_now_s), state.sidebarDays(Calendar.days));
+    state.sidebar = test_sidebar_days;
+    for ([_]u64{ test_sidebar_days[1], test_sidebar_days[0] - 1 }) |second| {
+        state.now_ms = second * 1000;
+        try std.testing.expectEqual(test_sidebar_days, state.sidebarDays(Calendar.days));
+    }
+    for ([_]u64{ test_sidebar_days[1] - 1, test_sidebar_days[0] }) |second| {
+        state.now_ms = second * 1000;
+        try std.testing.expectEqual(Calendar.days(second), state.sidebarDays(Calendar.days));
+    }
+}
 
 test "sidebar layout keeps creator tree actions on the visible ancestor" {
     const refs = [_]Reference{ "a1b2c3".*, "b4n8wd".*, "c3d4e5".* };
