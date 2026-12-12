@@ -39,8 +39,10 @@ pub const Version = enum {
         return self == .two;
     }
 
+    // OpenAI: persistent reasoning starts only from a configuration_update input item, which the ChatGPT plan
+    // endpoint (version three's) refuses.
     pub fn reasonsPersistently(self: Version) bool {
-        return self != .open;
+        return self == .one or self == .two;
     }
 
     pub fn instructsAtTop(self: Version) bool {
@@ -2204,19 +2206,19 @@ test "persistent reasoning is one configuration item where an Operation starts i
     const top_low = ",\"reasoning\":{\"effort\":\"low\"}";
     const top_high = ",\"reasoning\":{\"effort\":\"high\"}";
     const Case = struct { versions: []const Version, starting: ?Effort, earlier: []const ?Effort, current: Effort, request: ?[]const u8 };
-    const top_set: []const Version = &.{ .one, .three };
+    const top_set: []const Version = &.{.one};
     const cases = [_]Case{
-        .{ .versions = &.{ .one, .two, .three }, .starting = .persistent, .earlier = &.{}, .current = .persistent, .request = head ++ input ++ on ++ tail },
+        .{ .versions = &.{ .one, .two }, .starting = .persistent, .earlier = &.{}, .current = .persistent, .request = head ++ input ++ on ++ tail },
         .{ .versions = &.{.two}, .starting = .low, .earlier = &.{.low}, .current = .persistent, .request = head ++ top_low ++ input ++ on ++ tail },
         .{ .versions = top_set, .starting = .low, .earlier = &.{.low}, .current = .persistent, .request = head ++ input ++ on ++ tail },
         .{ .versions = &.{.two}, .starting = .persistent, .earlier = &.{.persistent}, .current = .high, .request = head ++ input ++ on ++ "," ++ off_high ++ tail },
         .{ .versions = top_set, .starting = .persistent, .earlier = &.{.persistent}, .current = .high, .request = head ++ top_high ++ input ++ on ++ "," ++ off_high ++ tail },
-        .{ .versions = &.{ .one, .two, .three }, .starting = .persistent, .earlier = &.{.persistent}, .current = .persistent, .request = head ++ input ++ on ++ tail },
+        .{ .versions = &.{ .one, .two }, .starting = .persistent, .earlier = &.{.persistent}, .current = .persistent, .request = head ++ input ++ on ++ tail },
         .{ .versions = &.{.two}, .starting = .low, .earlier = &.{ .persistent, .high }, .current = .low, .request = head ++ top_low ++ input ++ on ++ "," ++ off_high ++ "," ++ low ++ tail },
         .{ .versions = top_set, .starting = .low, .earlier = &.{ .persistent, .high }, .current = .low, .request = head ++ top_low ++ input ++ on ++ "," ++ off_high ++ "," ++ low ++ tail },
         .{ .versions = top_set, .starting = .low, .earlier = &.{.high}, .current = .low, .request = head ++ top_low ++ input ++ tail },
-        .{ .versions = &.{.open}, .starting = .persistent, .earlier = &.{}, .current = .persistent, .request = null },
-        .{ .versions = &.{.open}, .starting = .low, .earlier = &.{.persistent}, .current = .low, .request = null },
+        .{ .versions = &.{ .three, .open }, .starting = .persistent, .earlier = &.{}, .current = .persistent, .request = null },
+        .{ .versions = &.{ .three, .open }, .starting = .low, .earlier = &.{.persistent}, .current = .low, .request = null },
     };
     for (cases) |case| for (case.versions) |version| {
         var items: [9]codec_abi.Item = undefined;
@@ -2265,7 +2267,7 @@ test "the item that starts persistent reasoning is the configuration item OpenAI
     } else return error.MissingSwitch;
     const expected = try std.json.Stringify.valueAlloc(std.testing.allocator, accepted, .{});
     defer std.testing.allocator.free(expected);
-    for ([_]Version{ .one, .two, .three }) |version| {
+    for ([_]Version{ .one, .two }) |version| {
         var encoder: Encoder = .{ .carry = .{ .version = version, .input = .first, .effort = .low } };
         var pieces: Pieces = .{ .len = 0 };
         try encoder.encodeItem(&.{ .item = .{ .operation = .persistent }, .handles = 0 }, &pieces);

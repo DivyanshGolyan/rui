@@ -185,7 +185,7 @@ pub const reasoning_help =
     ". Listed models accept only their catalog efforts.\n" ++
     \\Unlisted models pass any effort word through; the provider decides support.
     \\
-++ "persistent reasons for up to 24 hours in one turn and is offered only for " ++ persistent_ids ++ " on OpenAI Responses connections.\n" ++
+++ "persistent reasons for up to 24 hours in one turn and is offered only for " ++ persistent_ids ++ " on openai and codex connections.\n" ++
     \\The setting applies to new model requests, including compaction; retries keep their frozen effort.
     \\
 ;

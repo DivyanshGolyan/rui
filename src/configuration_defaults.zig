@@ -600,7 +600,7 @@ test "a saved persistent effort starts a new Session only on a reviewed model ov
     const Case = struct { model: []const u8, codec: ?@import("provider_name.zig").Codec, kept: bool };
     for ([_]Case{
         .{ .model = "gpt-6.3-astra", .codec = .@"openai-responses/2", .kept = true },
-        .{ .model = "gpt-6.3-astra", .codec = .@"openai-responses/3", .kept = true },
+        .{ .model = "gpt-6.3-astra", .codec = .@"openai-responses/3", .kept = false },
         .{ .model = "gpt-6.3-astra", .codec = null, .kept = true },
         .{ .model = "gpt-6.3-astra", .codec = .@"openai-chat-completions/1", .kept = false },
         .{ .model = "unlisted-model", .codec = .@"openai-responses/2", .kept = false },

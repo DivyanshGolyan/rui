@@ -195,8 +195,8 @@ test "persistent reasoning is admitted only for a reviewed model on OpenAI's Res
     };
     for (std.enums.values(provider_name.Codec)) |codec| {
         const responses = switch (codec) {
-            .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => true,
-            .@"open-responses/1", .@"anthropic-messages/1", .@"openai-chat-completions/1" => false,
+            .@"openai-responses/1", .@"openai-responses/2" => true,
+            .@"openai-responses/3", .@"open-responses/1", .@"anthropic-messages/1", .@"openai-chat-completions/1" => false,
         };
         try std.testing.expectEqual(responses, admitsReasoningEffort(facts, codec, "gpt-6.3-astra", .persistent));
         try std.testing.expect(admitsReasoningEffort(facts, null, "gpt-6.3-astra", .persistent));
@@ -231,7 +231,8 @@ test "model help lists only OpenAI catalog ids in catalog order" {
 }
 
 test "a new Session keeps saved persistent reasoning only for a reviewed model on a wire that carries it" {
-    try std.testing.expectEqual(@as(?ReasoningEffort, .persistent), startEffort(catalog.shipped, .@"openai-responses/3", .persistent, "gpt-6.3-astra"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, .persistent), startEffort(catalog.shipped, .@"openai-responses/2", .persistent, "gpt-6.3-astra"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, .@"openai-responses/3", .persistent, "gpt-6.3-astra"));
     try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, .@"openai-chat-completions/1", .persistent, "gpt-6.3-astra"));
     try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, .@"openai-responses/2", .persistent, "gpt-6.1-sol"));
 }
