@@ -2094,7 +2094,7 @@ fn openOverview(init: std.process.Init, options: Overview.Options) !void {
     defer init.gpa.destroy(directory_buffer);
     var with_directory = options;
     with_directory.directory = requestDirectory(init, directory_buffer) catch |err| return Overview.printFailure(err, options.store, options.open, null);
-    if (try Overview.run(init, with_directory, .{ .scratch = renderScratch, .command = sessionCommand, .configure = sessionConfigure, .requests = sessionRequests, .status = sessionStatus, .confirm = sessionConfirm, .activate = activateOverview, .ready = overviewProviderReady, .start_host = startOverviewHost })) |request| {
+    if (try Overview.run(init, with_directory, .{ .scratch = renderScratch, .command = sessionCommand, .configure = sessionConfigure, .requests = sessionRequests, .status = sessionStatus, .confirm = sessionConfirm, .transport_failure = readTransportFailure, .activate = activateOverview, .ready = overviewProviderReady, .start_host = startOverviewHost })) |request| {
         defer request.deinit(init.gpa);
         finishRelaunch(init, with_directory, request, .{});
     }
@@ -2875,7 +2875,9 @@ fn captureTarget(init: std.process.Init, parsed: *const cli_args.Parsed, directo
 }
 
 fn sessionConfirm(init: std.process.Init, read: client.ReadContext, store: []const u8, session: []const u8) !void {
-    return confirmSessionConfigured(init, read.requests(), store, session);
+    const file = try renderScratch(init);
+    defer file.close(init.io);
+    _ = try session_view.currentWith(.selected(read.requests(), store, session), file);
 }
 
 fn confirmSessionConfigured(init: std.process.Init, requester: client.Requests, store: []const u8, session_ref: []const u8) !void {

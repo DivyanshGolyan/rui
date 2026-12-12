@@ -1506,6 +1506,127 @@ pub const Row = struct {
     }
 };
 
+pub const Opening = union(enum) {
+    idle,
+    checking: Check,
+    draining,
+    queued: Reference,
+
+    const SearchTarget = @import("overview_search.zig").Destination;
+    const Check = struct { reference: Reference, notice: ?state_marks.Say = null };
+    const Failure = struct { reference: Reference, err: anyerror };
+    pub const missing_notice: state_marks.Say = .quiet("That Session no longer exists.");
+    pub const Destination = struct { reference: Reference, landing: ?SearchTarget = null };
+    pub const Result = union(enum) {
+        confirmed,
+        failed: anyerror,
+        transport: anyerror,
+
+        pub fn from(outcome: anyerror!void, transport: bool) Result {
+            outcome catch |err| return if (transport) .{ .transport = err } else .{ .failed = err };
+            return .confirmed;
+        }
+    };
+    pub const Facts = struct {
+        attached: bool = false,
+        follow: @import("session_follow.zig").Follow = .{},
+    };
+    pub const Change = union(enum) {
+        request: Destination,
+        peer_returned,
+        search_landed,
+        initial: Reference,
+        cancel,
+        completed: Result,
+        failed: Failure,
+    };
+    pub const Operation = union(enum) {
+        none,
+        open_peer: Reference,
+        start: Reference,
+        confirm_initial: Reference,
+        attach: Check,
+        recover: Reference,
+        diagnose_transport: Failure,
+        fail: Failure,
+    };
+    pub const Decision = struct {
+        cancel: bool = false,
+        clear_return: bool = false,
+        search: union(enum) { keep, abandon, land: SearchTarget } = .keep,
+        action: Operation = .none,
+    };
+
+    fn visible(self: Opening) bool {
+        return switch (self) {
+            .idle, .draining => false,
+            .checking, .queued => true,
+        };
+    }
+
+    pub fn step(self: *Opening, change: Change, facts: Facts) Decision {
+        switch (change) {
+            .peer_returned => return .{ .search = if (facts.attached and facts.follow.pending == null) .abandon else .keep },
+            .search_landed => return .{ .clear_return = true },
+            .initial => |reference| {
+                std.debug.assert(self.* == .idle);
+                self.* = .{ .checking = .{ .reference = reference } };
+                return .{ .action = .{ .confirm_initial = reference } };
+            },
+            .request, .cancel => {
+                const discard = self.visible();
+                var decision: Decision = .{
+                    .cancel = self.* == .checking,
+                    .clear_return = discard,
+                    .search = if (discard) .abandon else .keep,
+                };
+                if (discard) self.* = .draining;
+                if (change == .cancel) return decision;
+                const destination = change.request;
+                if (destination.landing) |target| decision.search = .{ .land = target };
+                if (facts.attached) {
+                    decision.action = .{ .open_peer = destination.reference };
+                } else if (self.* == .idle) {
+                    self.* = .{ .checking = .{ .reference = destination.reference } };
+                    decision.action = .{ .start = destination.reference };
+                } else self.* = .{ .queued = destination.reference };
+                return decision;
+            },
+            .completed => |result| switch (self.*) {
+                .idle, .draining => {
+                    self.* = .idle;
+                    return .{};
+                },
+                .queued => |reference| {
+                    self.* = .{ .checking = .{ .reference = reference } };
+                    return .{ .action = .{ .start = reference } };
+                },
+                .checking => |check| {
+                    self.* = .idle;
+                    switch (result) {
+                        .confirmed => return .{ .action = .{ .attach = check } },
+                        .failed, .transport => |err| {
+                            if (err == error.SessionNotConfigured) return self.failure(.{ .reference = check.reference, .err = error.SessionNotFound }, facts.follow.return_to);
+                            const failed: Failure = .{ .reference = check.reference, .err = err };
+                            if (result == .transport) return .{ .action = .{ .diagnose_transport = failed } };
+                            return self.failure(failed, facts.follow.return_to);
+                        },
+                    }
+                },
+            },
+            .failed => |failed| return self.failure(failed, facts.follow.return_to),
+        }
+    }
+
+    fn failure(self: *Opening, failed: Failure, return_to: ?Reference) Decision {
+        if (failed.err == error.SessionNotFound) if (return_to) |back| {
+            self.* = .{ .checking = .{ .reference = back, .notice = missing_notice } };
+            return .{ .clear_return = true, .search = .abandon, .action = .{ .recover = back } };
+        };
+        return .{ .search = .abandon, .action = .{ .fail = failed } };
+    }
+};
+
 pub const State = struct {
     home: []const u8,
 
@@ -1529,6 +1650,7 @@ pub const State = struct {
     cursor: Cursor = .{},
 
     conversing: ?Reference = null,
+    opening: Opening = .idle,
     band: Slice = .head,
     older: bool = false,
     newer: bool = false,
@@ -3825,7 +3947,7 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
                 state.notice = null;
                 if (state.archive == .archived) try changeArchiveView(state, .active, effects);
             },
-            .stop => stopKey(state, null, effects),
+            .stop => if (!state.opening.visible()) stopKey(state, null, effects),
             .next_question => try nextQuestion(state, effects),
             .select_previous => select(state, .previous),
             .select_next => select(state, .next),
@@ -4954,7 +5076,9 @@ pub fn footerRight(state: *const State) []const u8 {
 }
 
 pub fn footerNotice(state: *const State) ?state_marks.Say {
-    return if (state.notice) |*notice| notice.said() else null;
+    if (state.notice) |*notice| return notice.said();
+    if (state.opening.visible()) return .quiet(@import("session_notice.zig").opening_not_ready.words);
+    return null;
 }
 
 fn segmentsOf(arena: Allocator, spans: []const Span, width: u16, fill: Style) error{OutOfMemory}![]const Segment {
@@ -5504,6 +5628,119 @@ test "SUI-100 creator tree uses served subtree facts and disjoint nested pins" {
     try creatorRootOrderCase();
     try creatorSenderOrderCase();
     try creatorQueuedOrderCase();
+}
+
+const stale_confirmations = [_]Opening.Result{
+    .confirmed,
+    .{ .failed = error.SessionNotConfigured },
+    .{ .transport = error.ConnectionRefused },
+    .{ .failed = error.Cancelled },
+};
+
+test "Session confirmation cancellation discards checking and queued choices until the single worker drains" {
+    const first: Opening.Change = .{ .request = .{ .reference = "aaaaaa".* } };
+    const next: Opening.Change = .{ .request = .{ .reference = "bbbbbb".* } };
+    const link: Opening.Facts = .{ .follow = .{ .return_to = "cccccc".* } };
+    for (stale_confirmations) |result| for ([_]bool{ false, true }) |queued| {
+        var opening: Opening = .idle;
+        try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.cancel, link));
+        try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.{ .completed = result }, link));
+        try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .start = "aaaaaa".* } }, opening.step(first, link));
+        if (queued) try std.testing.expectEqualDeep(Opening.Decision{
+            .cancel = true,
+            .clear_return = true,
+            .search = .abandon,
+        }, opening.step(next, link));
+        try std.testing.expectEqualDeep(Opening.Decision{ .cancel = !queued, .clear_return = true, .search = .abandon }, opening.step(.cancel, link));
+        try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.cancel, .{}));
+        try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.{ .completed = result }, link));
+        try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .start = "bbbbbb".* } }, opening.step(next, .{}));
+    };
+}
+
+test "Session confirmation replaces checking, queued and cancelled choices without losing a new search match" {
+    const latest: Reference = "cccccc".*;
+    const match: Opening.SearchTarget = .{ .match = .{ .session = latest, .position = 7, .ordinal = 3 } };
+    const request: Opening.Change = .{ .request = .{ .reference = latest, .landing = match } };
+    const Case = struct { before: ?Opening.Change, cancel: bool, clear_return: bool };
+    for (stale_confirmations) |result| for ([_]Case{
+        .{ .before = null, .cancel = true, .clear_return = true },
+        .{ .before = .{ .request = .{ .reference = "bbbbbb".* } }, .cancel = false, .clear_return = true },
+        .{ .before = .cancel, .cancel = false, .clear_return = false },
+    }) |case| {
+        var opening: Opening = .idle;
+        _ = opening.step(.{ .request = .{ .reference = "aaaaaa".* } }, .{});
+        if (case.before) |before| _ = opening.step(before, .{});
+        try std.testing.expectEqualDeep(Opening.Decision{
+            .cancel = case.cancel,
+            .clear_return = case.clear_return,
+            .search = .{ .land = match },
+        }, opening.step(request, .{}));
+        try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .start = latest } }, opening.step(.{ .completed = result }, .{}));
+        try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .attach = .{ .reference = latest } } }, opening.step(.{ .completed = .confirmed }, .{}));
+    };
+}
+
+test "Session confirmation keeps the search landing only when the outgoing Session accepts the switch" {
+    const target: Opening.SearchTarget = .{ .session = "bbbbbb".* };
+    const request: Opening.Change = .{ .request = .{ .reference = target.chat(), .landing = target } };
+    const attached: Opening.Facts = .{ .attached = true };
+    var opening: Opening = .idle;
+    try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .open_peer = target.chat() }, .search = .{ .land = target } }, opening.step(request, attached));
+    try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon }, opening.step(.peer_returned, attached));
+    _ = opening.step(request, attached);
+    try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.peer_returned, .{ .attached = true, .follow = .{ .pending = target.chat() } }));
+    try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .start = target.chat() } }, opening.step(.{ .request = .{ .reference = target.chat() } }, .{}));
+    const link: Opening.Facts = .{ .follow = .{ .return_to = "aaaaaa".* } };
+    try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.peer_returned, link));
+    try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .attach = .{ .reference = target.chat() } } }, opening.step(.{ .completed = .confirmed }, link));
+    try std.testing.expectEqualDeep(Opening.Decision{ .clear_return = true }, opening.step(.search_landed, link));
+}
+
+test "Session confirmation recovers a missing link once and reports other failures for the current destination" {
+    const target = "bbbbbb".*;
+    const back = "aaaaaa".*;
+    const link: Opening.Facts = .{ .follow = .{ .return_to = back } };
+    const request: Opening.Change = .{ .request = .{ .reference = target } };
+    for ([_]Opening.Change{
+        .{ .completed = .{ .failed = error.SessionNotFound } },
+        .{ .completed = .{ .transport = error.SessionNotConfigured } },
+        .{ .failed = .{ .reference = target, .err = error.SessionNotFound } },
+    }) |missing| for ([_]bool{ false, true }) |reopened| {
+        var opening: Opening = .idle;
+        _ = opening.step(request, link);
+        if (missing == .failed) _ = opening.step(.{ .completed = .confirmed }, link);
+        try std.testing.expectEqualDeep(Opening.Decision{ .clear_return = true, .search = .abandon, .action = .{ .recover = back } }, opening.step(missing, link));
+        if (reopened) {
+            try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .attach = .{ .reference = back, .notice = Opening.missing_notice } } }, opening.step(.{ .completed = .confirmed }, .{}));
+        } else {
+            const failed: Opening.Change = .{ .completed = .{ .failed = error.SessionNotFound } };
+            try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon, .action = .{ .fail = .{ .reference = back, .err = error.SessionNotFound } } }, opening.step(failed, .{}));
+        }
+    };
+    var opening: Opening = .idle;
+    try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .confirm_initial = target } }, opening.step(.{ .initial = target }, .{}));
+    const unconfigured: Opening.Change = .{ .completed = .{ .failed = error.SessionNotConfigured } };
+    try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon, .action = .{ .fail = .{ .reference = target, .err = error.SessionNotFound } } }, opening.step(unconfigured, .{}));
+    _ = opening.step(request, link);
+    const refused: Opening.Change = .{ .completed = .{ .transport = error.ConnectionRefused } };
+    try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .diagnose_transport = .{ .reference = target, .err = error.ConnectionRefused } } }, opening.step(refused, link));
+    const diagnosed: Opening.Change = .{ .failed = .{ .reference = target, .err = error.HostStopping } };
+    try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon, .action = .{ .fail = diagnosed.failed } }, opening.step(diagnosed, link));
+}
+
+test "Session confirmation shows a notice and withholds stop only for a visible destination" {
+    const listed = session("k7m2qx", .{ .working = ago(1) }, .{ .label = "Work" });
+    var state = try opened(&.{listed});
+    defer testRelease(&state);
+    for ([_]Reference{ "aaaaaa".*, "bbbbbb".* }) |reference| {
+        _ = state.opening.step(.{ .request = .{ .reference = reference } }, .{});
+        try std.testing.expectEqualStrings(@import("session_notice.zig").opening_not_ready.words, footerNotice(&state).?.words);
+        try expectEffects(&.{}, try press(&state, .stop));
+    }
+    _ = state.opening.step(.cancel, .{});
+    try std.testing.expect(footerNotice(&state) == null);
+    try expectEffects(&.{.{ .stop = listed.reference }}, try press(&state, .stop));
 }
 
 test "SUI-21 opening a Session records its outcome as seen from the work state alone" {

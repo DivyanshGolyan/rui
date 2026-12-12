@@ -108,6 +108,7 @@ pub const Hooks = struct {
     requests: SessionFrontend.Requests,
     status: SessionFrontend.Status,
     confirm: *const fn (std.process.Init, client.ReadContext, []const u8, []const u8) anyerror!void,
+    transport_failure: *const fn (std.Io, []const u8, anyerror) anyerror,
     activate: ?SignIn.Activate = null,
     ready: ?SignIn.Ready = null,
     start_host: *const fn (std.process.Init, []const u8) HostLaunch,
@@ -139,7 +140,6 @@ pub const Operations = struct {
     archive: *const fn (*Self, client.Requests, client.SessionArchiveInput, *Reply) anyerror!void,
     pin: *const fn (*Self, client.Requests, client.SessionPinInput, *Reply) anyerror!void,
     models: *const fn (*Self, client.Requests, std.mem.Allocator, ModelWork) anyerror!ModelBody,
-    confirm: *const fn (*Self) anyerror!void,
     open: *const fn (*Self, *vxfw.EventContext) anyerror!void,
     dial: *const fn (*Self, client.Requests, ?*const [16]u8) anyerror!Dialed = refuseLine,
     restart: *const fn (*Self, client.Requests) anyerror!Restarted = unavailableRestart,
@@ -158,7 +158,7 @@ fn unavailableRestart(_: *Self, _: client.Requests) anyerror!Restarted {
 
 pub const Dialed = union(enum) { line: line_client.Line, refused: host_link.Refusal };
 
-pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .stop = stopSession, .stop_action = stopAction, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine, .restart = restartStore, .restore_settings = restoreSettings };
+pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .stop = stopSession, .stop_action = stopAction, .archive = archiveSession, .pin = pinSession, .models = listModels, .open = openSession, .dial = dialLine, .restart = restartStore, .restore_settings = restoreSettings };
 
 pub const Left = struct {
     session: view.Reference,
@@ -304,6 +304,35 @@ const background_wait_ms = 200;
 
 const Line = @import("first_line_answer.zig");
 
+const Confirmation = struct {
+    const Input = struct {
+        init: std.process.Init,
+        store: []const u8,
+        reference: view.Reference,
+        confirm: @FieldType(Hooks, "confirm"),
+
+        fn run(raw: *anyopaque, task: *ClientTask) !void {
+            const input: *const Input = @ptrCast(@alignCast(raw));
+            try input.confirm(input.init, task.readContext(), input.store, &input.reference);
+        }
+    };
+
+    task: ClientTask = .{},
+    input: Input = undefined,
+
+    fn start(self: *Confirmation, init: std.process.Init, store: []const u8, confirm: @FieldType(Hooks, "confirm"), reference: view.Reference) !void {
+        self.input = .{ .init = init, .store = try init.gpa.dupe(u8, store), .confirm = confirm, .reference = reference };
+        errdefer init.gpa.free(self.input.store);
+        try self.task.start(init.io, &self.input, Input.run);
+    }
+
+    fn join(self: *Confirmation) view.Opening.Result {
+        const joined = self.task.joinRead();
+        self.input.init.gpa.free(self.input.store);
+        return .from(joined.outcome, self.task.result.failure_origin == .host_transport);
+    }
+};
+
 const Signals = struct {
     var cancellation: client.Cancellation = .{};
 };
@@ -341,6 +370,7 @@ app_host_hover: Hover = .{},
 session_screen: *SessionScreen = undefined,
 app_session: ?Left = null,
 reader_wake: vxfw.App.Wake = .{},
+confirmation: Confirmation = .{},
 follow: Follow = .{},
 retired: std.ArrayList(struct { left: Left, frame: u64 }) = .empty,
 interrupted: *client.Cancellation,
@@ -438,14 +468,18 @@ fn reportSettled(raw: *anyopaque, fence: u16) !void {
 
 fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const current = self.app_session orelse return;
-    const frontend = current.frontend orelse return;
+    const current = self.app_session;
+    if (self.confirmation.task.thread != null and self.confirmation.task.completed()) {
+        try self.applyOpen(ctx, .{ .completed = self.confirmation.join() });
+    }
+    const frontend = (current orelse return).frontend orelse return;
     const first_command = ctx.cmds.items.len;
     try frontend.readerWake(ctx);
     self.root.keepBackgroundFocus(ctx, first_command);
 }
 
 fn stopApp(self: *Self) void {
+    self.cancelOpen();
     self.root.closePresentations();
     self.sign_in.cancel();
     if (self.app_session) |left| if (left.frontend) |frontend| frontend.stop();
@@ -496,7 +530,11 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return self.appNext(ctx, next);
             }
             if (!self.signInIsFirstRun()) _ = try self.event(.{ .presentation_start = self.animationMs() });
-            if (self.options.open) |reference| try self.appNext(ctx, try self.event(.{ .open = reference }));
+            if (self.options.open) |reference| {
+                const initial = (try self.event(.{ .open = reference })).?.open;
+                try self.root.showMain(ctx);
+                try self.applyOpen(ctx, .{ .initial = initial.reference });
+            }
         },
         .focus_in => try ctx.requestFocus(self.widget()),
         .color_report => |report| if (report.kind == .bg) {
@@ -586,6 +624,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         },
     }
     const semantic = listKey(input, delivery);
+    if (!delivery.pasted and semantic == .action and semantic.action == .clear) self.cancelOpen();
     const before = self.state.selection();
     try self.appNext(ctx, try self.event(.{ .input = .{
         .key = semantic,
@@ -626,6 +665,7 @@ pub fn failSearch(self: *Self, asked: overview_search.Work) bool {
 }
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
+    self.cancelOpen();
     const effect = self.search.step(.close);
     self.search_editor = .init(&.{});
     if (effect.focus_chat and self.root.session != null) try self.root.focusChat(ctx);
@@ -633,6 +673,7 @@ fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn openSearch(self: *Self) void {
     if (self.search.presentation() != null) return;
+    self.cancelOpen();
     self.search_editor = .initLocked(&self.search_bytes, .line_refusals_release);
     _ = self.search.step(.{ .open = view.Scene.chatInFront(self.root.session != null, self.root.input.listFocused()) });
 }
@@ -667,6 +708,7 @@ fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bo
         .none => if (taken == .edit_key) return false,
         .append, .redraw, .refused => {},
     }
+    if (follow or outcome == .submit or (outcome == .action and outcome.action == .enter)) self.cancelOpen();
     if (follow) self.app_sessions.followSelection();
     return true;
 }
@@ -705,9 +747,9 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
                 return self.landSearch(ctx, frontend, target);
             }
         };
-        _ = self.search.step(.{ .landing = target });
-        try self.appNext(ctx, try self.event(.{ .open = target.chat() }));
-        if (self.app_session != null and self.follow.pending == null) _ = self.search.step(.abandon_landing);
+        var next = (try self.event(.{ .open = target.chat() })).?;
+        next.open.landing = target;
+        try self.appNext(ctx, next);
     }
 }
 
@@ -811,7 +853,10 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerro
     }
     if (click == .search_result) {
         const effect = self.search.step(.{ .choose = click.search_result });
-        if (effect.follow) self.app_sessions.followSelection();
+        if (effect.follow) {
+            self.cancelOpen();
+            self.app_sessions.followSelection();
+        }
         ctx.redraw = true;
         return;
     }
@@ -841,7 +886,9 @@ fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void
 }
 
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
-    switch (next orelse return) {
+    const destination = next orelse return;
+    if (destination != .open) self.cancelOpen();
+    switch (destination) {
         .leave => {
             self.root.closePresentations();
             ctx.quit = true;
@@ -873,13 +920,8 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
         },
 
         .open => |opening| {
-            const reference = opening.reference;
             try self.root.showMain(ctx);
-            if (self.root.session != null) {
-                try self.app_session.?.frontend.?.openPeer(ctx, &reference);
-            } else {
-                try self.openOrReturn(ctx, reference);
-            }
+            try self.applyOpen(ctx, .{ .request = opening });
         },
     }
 }
@@ -895,22 +937,71 @@ fn appListEntered(raw: *anyopaque) !void {
     std.debug.assert(next == null);
 }
 
-fn openOrReturn(self: *Self, ctx: *vxfw.EventContext, reference: view.Reference) !void {
-    self.opened = reference;
-    self.ops.open(self, ctx) catch |err| {
-        const back = self.follow.return_to orelse return self.endFailedOpen(ctx, reference, err);
-        if (err != error.SessionNotFound) return self.endFailedOpen(ctx, reference, err);
-        self.follow.return_to = null;
-        try self.dropFailedOpen(ctx);
-        self.opened = back;
-        self.opening_notice = .quiet("That Session no longer exists.");
-        defer self.opening_notice = null;
-        self.ops.open(self, ctx) catch |reopen_err| return self.endFailedOpen(ctx, back, reopen_err);
-    };
+fn confirmInitial(self: *Self, reference: view.Reference) view.Opening.Result {
+    var origin: client.FailureOrigin = .local;
+    var failure: ?protocol_reply.ReadFailure = null;
+    const read: client.ReadContext = .{ .io = self.init.io, .origin = &origin, .cancellation = self.interrupted, .read_failure = &failure };
+    const outcome = self.hooks.confirm(self.init, read, self.options.store, &reference);
+    return .from(outcome, origin == .host_transport);
+}
+
+fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Operation {
+    const decision = self.state.opening.step(change, .{ .attached = self.root.session != null, .follow = self.follow });
+    if (decision.cancel) self.confirmation.task.cancel();
+    if (decision.clear_return) self.follow.return_to = null;
+    switch (decision.search) {
+        .keep => {},
+        .abandon => _ = self.search.step(.abandon_landing),
+        .land => |target| _ = self.search.step(.{ .landing = target }),
+    }
+    return decision.action;
+}
+
+fn cancelOpen(self: *Self) void {
+    const action = self.stepOpen(.cancel);
+    std.debug.assert(action == .none);
+}
+
+fn applyOpen(self: *Self, ctx: *vxfw.EventContext, first: view.Opening.Change) !void {
+    var change = first;
+    while (true) {
+        const action = self.stepOpen(change);
+        switch (action) {
+            .none => return,
+            .open_peer => |reference| {
+                try self.app_session.?.frontend.?.openPeer(ctx, &reference);
+                change = .peer_returned;
+            },
+            .confirm_initial => |reference| change = .{ .completed = self.confirmInitial(reference) },
+            .start, .recover => |reference| {
+                if (action == .recover) try self.dropFailedOpen(ctx);
+                self.confirmation.start(self.init, self.options.store, self.hooks.confirm, reference) catch |err| {
+                    change = .{ .completed = .{ .failed = err } };
+                    continue;
+                };
+                return;
+            },
+            .attach => |check| {
+                self.opened = check.reference;
+                self.opening_notice = check.notice;
+                defer self.opening_notice = null;
+                self.ops.open(self, ctx) catch |err| {
+                    change = .{ .failed = .{ .reference = check.reference, .err = err } };
+                    continue;
+                };
+                return;
+            },
+            .diagnose_transport => |failure| change = .{ .failed = .{
+                .reference = failure.reference,
+                .err = self.hooks.transport_failure(self.init.io, self.options.store, failure.err),
+            } },
+            .fail => |failure| return self.endFailedOpen(ctx, failure.reference, failure.err),
+        }
+    }
 }
 
 fn endFailedOpen(self: *Self, ctx: *vxfw.EventContext, reference: view.Reference, err: anyerror) void {
-    if (self.app_session == null) self.app_session = .{ .session = reference, .frontend = null, .files = null, .ended = err };
+    if (self.app_session) |*left| left.ended = err else self.app_session = .{ .session = reference, .frontend = null, .files = null, .ended = err };
     ctx.quit = true;
 }
 
@@ -922,15 +1013,7 @@ fn dropFailedOpen(self: *Self, ctx: *vxfw.EventContext) !void {
     }
 }
 
-fn confirmSession(self: *Self) !void {
-    var origin: client.FailureOrigin = .local;
-    var failure: ?protocol_reply.ReadFailure = null;
-    const read: client.ReadContext = .{ .io = self.init.io, .origin = &origin, .cancellation = self.interrupted, .read_failure = &failure };
-    self.hooks.confirm(self.init, read, self.options.store, &self.opened) catch |err| return if (err == error.SessionNotConfigured) error.SessionNotFound else err;
-}
-
 fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
-    try self.ops.confirm(self);
     try self.attachSession(ctx, self.opened, null);
 }
 
@@ -1101,7 +1184,8 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });
     try self.root.openSession(ctx, child, frontend.keyOwner());
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
-        self.follow.return_to = null;
+        const action = self.stepOpen(.search_landed);
+        std.debug.assert(action == .none);
         return self.landSearch(ctx, frontend, target);
     };
     if (self.search.presentation() != null and app_input.sideBySide(self.root.size.width)) try self.root.focusSearch(ctx);
@@ -1645,6 +1729,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.app_sessions.present(.{ .caps = self.caps, .on_press = .{ .userdata = self, .pressed = appClick }, .on_pointer = .{ .userdata = self, .moved = appPointer } });
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
     self.state.init(storage, .{ .home = options.home, .login_at = options.login_at, .default = .of(options.provider, options.model) });
+    self.confirmation.task.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
     self.state.search = &self.search;
     if (options.launch) |launch| self.host.apply(.{ .launched = launch });
     return self;
@@ -1828,6 +1913,11 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 }
 
 fn destroy(self: *Self) void {
+    self.cancelOpen();
+    if (self.confirmation.task.thread != null) {
+        const action = self.stepOpen(.{ .completed = self.confirmation.join() });
+        std.debug.assert(action == .none);
+    }
     if (self.search_worker) |*search_worker| search_worker.deinit();
     self.root.closeSettingsReference();
     self.connection_failures.deinit(self.init.gpa);
@@ -1851,7 +1941,7 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: struct { reference: view.Reference }, open_settings, open_search, choose_startup_model: view.Provider, compose: Composer, focus_chat, new_session };
+const Next = union(enum) { leave, open: view.Opening.Destination, open_settings, open_search, choose_startup_model: view.Provider, compose: Composer, focus_chat, new_session };
 
 const Composer = union(enum) { kept, fresh: ?view.Default };
 
@@ -1878,6 +1968,7 @@ const EventResult = struct { next: ?Next = null, intent_admission: view.IntentAd
 fn eventResult(self: *Self, value: view.Event) !EventResult {
     const held_host = self.state.holdsHost();
     const effects = try view.step(&self.state, value);
+    if (self.state.upgrading() or self.state.hasLeft()) self.cancelOpen();
     if (held_host and !self.state.holdsHost()) {
         self.host.apply(.released);
         self.queueHost(null);
@@ -2254,6 +2345,7 @@ fn service(raw: *anyopaque) !bool {
 }
 
 fn quiesceUpgrade(self: *Self) !bool {
+    if (self.confirmation.task.thread != null) return false;
     if (self.search_worker) |*worker| {
         worker.cancel();
         if (worker.task.thread != null) return false;
@@ -2880,9 +2972,6 @@ const fake_operations: Operations = .{
             return .{ .ready = .{ .menu = try model_picker.read(gpa, try protocol_reply.modelListProviders(bytes)) } };
         }
     }.models,
-    .confirm = struct {
-        fn confirm(_: *Self) !void {}
-    }.confirm,
     .open = struct {
         fn open(self: *Self, _: *vxfw.EventContext) !void {
             Seen.now.conversations += 1;
@@ -2961,7 +3050,7 @@ const Rig = struct {
         errdefer std.testing.allocator.destroy(rig.screen);
         try rig.screen.init(std.testing.io, &rig.environ, true);
         errdefer rig.screen.deinit();
-        rig.overview = try create(rig.init, options, .{ .scratch = scratch, .command = undefined, .requests = undefined, .status = undefined, .confirm = undefined, .start_host = undefined }, ops, interrupted);
+        rig.overview = try create(rig.init, options, .{ .scratch = scratch, .command = undefined, .requests = undefined, .status = undefined, .confirm = confirmed, .transport_failure = transportFailure, .start_host = undefined }, ops, interrupted);
         rig.overview.caps = .{ .depth = .none };
         rig.overview.session_screen = rig.screen;
         rig.out = .init(std.testing.allocator);
@@ -2970,6 +3059,21 @@ const Rig = struct {
         rig.overview.state.read_instance = @splat(1);
         _ = try view.step(&rig.overview.state, .{ .layout = .{ .size = .{ .width = 80, .height = 24 } } });
         return rig;
+    }
+
+    fn confirmed(_: std.process.Init, _: client.ReadContext, _: []const u8, _: []const u8) !void {}
+
+    fn transportFailure(_: std.Io, _: []const u8, err: anyerror) anyerror {
+        return err;
+    }
+
+    fn finishOpen(rig: *Rig, ctx: *vxfw.EventContext) !void {
+        const wake = &rig.overview.reader_wake;
+        while (rig.overview.confirmation.task.thread != null) {
+            try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &wake.pending, test_poll.isSet);
+            wake.pending.store(false, .release);
+            try appReaderWake(rig.overview, ctx);
+        }
     }
 
     fn scratch(_: std.process.Init) !std.Io.File {
@@ -3007,6 +3111,7 @@ const Rig = struct {
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try app_events.send(&ctx, bytes, rig.overview.root.widget(), rig.overview.widget());
+        try rig.finishOpen(&ctx);
         rig.noteFocus(&ctx);
         return if (ctx.quit) .overview else null;
     }
@@ -3019,6 +3124,7 @@ const Rig = struct {
         defer ctx.cmds.deinit(std.testing.allocator);
         try app_events.mouse(&ctx, frame, .{ .col = @intCast(column), .row = @intCast(row), .button = .left, .type = .press, .mods = .{} });
         try app_events.mouse(&ctx, frame, .{ .col = @intCast(column), .row = @intCast(row), .button = .left, .type = .release, .mods = .{} });
+        try rig.finishOpen(&ctx);
         rig.noteFocus(&ctx);
         return if (ctx.quit) .overview else null;
     }
@@ -3066,6 +3172,7 @@ const Rig = struct {
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try rig.overview.appNext(&ctx, value);
+        try rig.finishOpen(&ctx);
         rig.noteFocus(&ctx);
         return if (ctx.quit) .overview else null;
     }
@@ -5477,6 +5584,208 @@ test "SUI-30 clicking a scrolled Session opens the drawn row" {
     }
 }
 
+const HeldConfirmation = struct {
+    var entered: std.atomic.Value(bool) = .init(false);
+    var release: std.atomic.Value(bool) = .init(false);
+    var outcome: anyerror!void = {};
+    var observed_cancel: bool = false;
+    var store_selector: []const u8 = undefined;
+    var reported: bool = false;
+    var calls: [3]view.Reference = undefined;
+    var count: usize = 0;
+
+    fn begin(rig: *Rig, ctx: *vxfw.EventContext, result: anyerror!void) !void {
+        entered.store(false, .release);
+        release.store(false, .release);
+        outcome = result;
+        observed_cancel = false;
+        reported = false;
+        count = 0;
+        const overview = rig.overview;
+        store_selector = overview.options.store;
+        overview.hooks.confirm = confirm;
+        overview.hooks.transport_failure = report;
+        overview.follow.pending = "b4n8wd".*;
+        try overview.followNext(ctx, "k7m2qx".*);
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &entered, test_poll.isSet);
+    }
+
+    fn confirm(_: std.process.Init, read: client.ReadContext, store: []const u8, reference: []const u8) !void {
+        try std.testing.expectEqualStrings(store_selector, store);
+        calls[count] = reference[0..session_id.bytes].*;
+        count += 1;
+        if (count != 1) return read.requests().check();
+        entered.store(true, .release);
+        try test_poll.waitUntil(read.io, test_poll.after(read.io, .fromSeconds(10)), &release, test_poll.isSet);
+        observed_cancel = read.cancellation.?.stopped.load(.acquire);
+        try std.testing.expectEqualStrings("b4n8wd", reference);
+        read.origin.* = .host_transport;
+        return outcome;
+    }
+
+    fn report(_: std.Io, _: []const u8, err: anyerror) anyerror {
+        reported = true;
+        return if (err == error.ConnectionRefused) error.HostStopping else err;
+    }
+};
+
+test "Session confirmation on explicit resume attaches before the first keystroke" {
+    const rig = try openOverview();
+    defer rig.close();
+    const overview = rig.overview;
+    overview.ops.open = openSession;
+    overview.options.open = "b4n8wd".*;
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    try overview.root.widget().handleEvent(&ctx, .init);
+    const frontend = overview.app_session.?.frontend.?;
+    try std.testing.expectEqualStrings("b4n8wd", frontend.session);
+    try app_events.send(&ctx, "early", overview.root.widget(), frontend.widget());
+    try std.testing.expectEqualStrings("early", frontend.input.composition().bytes);
+}
+
+test "Session confirmation keeps a stop off the highlighted row until the user returns to the list" {
+    const Gate = HeldConfirmation;
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    defer Gate.release.store(true, .release);
+    try Gate.begin(rig, &ctx, {});
+    try app_events.send(&ctx, "\x1b[B", overview.root.widget(), overview.widget());
+    const highlighted = overview.state.selection().session;
+    try std.testing.expectEqual(shownRow(rig, 1), highlighted);
+    try std.testing.expect(!std.mem.eql(u8, "b4n8wd", &highlighted));
+    try app_events.send(&ctx, "\x18", overview.root.widget(), overview.widget());
+    try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
+    var frame = try rig.shown(80, 24);
+    defer frame.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, try frame.text(), @import("session_notice.zig").opening_not_ready.words) != null);
+    try app_events.send(&ctx, "\x1b", overview.root.widget(), overview.widget());
+    try std.testing.expect(view.footerNotice(&overview.state) == null);
+    try app_events.send(&ctx, "\x18", overview.root.widget(), overview.widget());
+    try std.testing.expectEqual(@as(usize, 1), overview.state.request_count);
+    Gate.release.store(true, .release);
+    try rig.finishOpen(&ctx);
+    try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
+    try std.testing.expect(try rig.settle() == null);
+    try std.testing.expectEqual(@as(usize, 1), Seen.now.stops);
+    try std.testing.expectEqualStrings(&highlighted, &Seen.now.stopped);
+}
+
+test "Session confirmation redraws the overview while the roster waits and only attaches the latest choice" {
+    const Gate = HeldConfirmation;
+    const Roster = struct {
+        var entered: std.atomic.Value(bool) = .init(false);
+        fn list(_: *Self, requests: client.Requests, _: protocol_reply.SessionListCursor, _: protocol.SessionArchiveFilter, _: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+            entered.store(true, .release);
+            try test_poll.waitUntil(requests.io, test_poll.after(requests.io, .fromSeconds(10)), &requests.cancellation.?.stopped, test_poll.isSet);
+            return error.Cancelled;
+        }
+    };
+    for ([_]anyerror!void{ {}, error.SessionNotConfigured, error.ConnectionRefused }) |outcome| {
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        const alias = @as([protocol.max_store_bytes]u8, @splat('/')) ++ "store".*;
+        overview.options.store = &alias;
+        overview.ops.open = openSession;
+        overview.ops.list = Roster.list;
+        Roster.entered.store(false, .release);
+        overview.queue(.list);
+        try overview.dispatch(.all);
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &Roster.entered, test_poll.isSet);
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        defer Gate.release.store(true, .release);
+        try Gate.begin(rig, &ctx, outcome);
+        for ([_]u16{ 140, 46 }) |width| {
+            var frame = try rig.shown(width, 24);
+            defer frame.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Archived") != null);
+            try std.testing.expect(overview.root.session == null);
+        }
+        try std.testing.expectEqual(shownRow(rig, 0), overview.state.selection().session);
+        const latest = shownRow(rig, 2);
+        try app_events.send(&ctx, "\x1b[1;3B\x1b[1;3B", overview.root.widget(), overview.widget());
+        Gate.release.store(true, .release);
+        try rig.finishOpen(&ctx);
+        try std.testing.expect(Gate.observed_cancel and !Gate.reported and !ctx.quit);
+        try std.testing.expectEqualSlices(view.Reference, &.{ "b4n8wd".*, latest }, Gate.calls[0..Gate.count]);
+        const frontend = overview.app_session.?.frontend.?;
+        try std.testing.expectEqualStrings(&latest, frontend.session);
+        try std.testing.expect(overview.root.session.?.eql(frontend.widget()));
+        try std.testing.expect(overview.follow.return_to == null);
+    }
+}
+
+test "Session confirmation lands the latest search match when it replaces a pending link" {
+    const Gate = HeldConfirmation;
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    overview.ops.open = openSession;
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    defer Gate.release.store(true, .release);
+    overview.openSearch();
+    _ = overview.search.step(.{ .typed = .{ .text = "needle", .cursor = 6 } });
+    const target: overview_search.Target = .{ .session = "a1b2c3".*, .position = 17, .ordinal = 2 };
+    const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+    try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{row}, .next = null, .catching_up = false }));
+    try Gate.begin(rig, &ctx, error.SessionNotConfigured);
+    _ = overview.search.step(.{ .key = .enter });
+    try overview.pumpSearch(&ctx);
+    Gate.release.store(true, .release);
+    try rig.finishOpen(&ctx);
+    try std.testing.expect(Gate.observed_cancel and !Gate.reported and !ctx.quit);
+    try std.testing.expectEqualSlices(view.Reference, &.{ "b4n8wd".*, target.session }, Gate.calls[0..Gate.count]);
+    const frontend = overview.app_session.?.frontend.?;
+    try std.testing.expectEqualStrings(&target.session, frontend.session);
+    try std.testing.expectEqualDeep(@as(?feed_window.Key, .{ .position = target.position, .ordinal = target.ordinal }), frontend.asks.reveal.queued);
+    try std.testing.expect(overview.follow.return_to == null);
+}
+
+test "Session confirmation discards late failures on departure and navigation and reports a current failure on wake" {
+    const Gate = HeldConfirmation;
+    const Action = enum { quit, leave, upgrade, escape, settings, search, current };
+    for (std.enums.values(Action)) |action| {
+        errdefer std.debug.print("action: {s}\n", .{@tagName(action)});
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        defer Gate.release.store(true, .release);
+        try Gate.begin(rig, &ctx, error.ConnectionRefused);
+        switch (action) {
+            .quit => try app_events.send(&ctx, "\x03", overview.root.widget(), overview.widget()),
+            .leave => _ = try overview.event(.leave),
+            .upgrade => {
+                try overview.startUpgrade();
+                try std.testing.expect(!try overview.quiesceUpgrade());
+            },
+            .escape => try app_events.send(&ctx, "\x1b", overview.root.widget(), overview.widget()),
+            .settings => try overview.appNext(&ctx, .open_settings),
+            .search => try overview.appNext(&ctx, .open_search),
+            .current => {},
+        }
+        try std.testing.expectEqual(action == .quit, ctx.quit);
+        try std.testing.expect(!Gate.reported);
+        Gate.release.store(true, .release);
+        try rig.finishOpen(&ctx);
+        try std.testing.expectEqual(action != .current, Gate.observed_cancel);
+        try std.testing.expectEqual(action == .current, Gate.reported);
+        try std.testing.expectEqual(action == .quit or action == .current, ctx.quit);
+        if (action == .current) {
+            const failed_open = overview.app_session.?;
+            try std.testing.expectEqualStrings("b4n8wd", &failed_open.session);
+            try std.testing.expectError(error.HostStopping, failed_open.ended);
+        } else try std.testing.expect(overview.app_session == null);
+    }
+}
+
 test "a Session link that no longer opens returns to the Session it left with a notice" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5494,11 +5803,6 @@ test "a Session link that no longer opens returns to the Session it left with a 
     Scratch.count = 0;
     var ops = fake_operations;
     ops.open = openSession;
-    ops.confirm = struct {
-        fn confirm(self: *Self) !void {
-            if (std.mem.eql(u8, &self.opened, "m3n4p5")) return error.SessionNotFound;
-        }
-    }.confirm;
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = home, .workspace = "/work", .home = home, .directory = home, .provider = "codex", .model = "gpt-6-luna" }, ops, &cancellation);
     defer rig.close();
@@ -5508,12 +5812,18 @@ test "a Session link that no longer opens returns to the Session it left with a 
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     overview.follow.pending = "m3n4p5".*;
+    overview.hooks.confirm = struct {
+        fn confirm(_: std.process.Init, _: client.ReadContext, _: []const u8, reference: []const u8) !void {
+            if (std.mem.eql(u8, reference, "m3n4p5")) return error.SessionNotConfigured;
+        }
+    }.confirm;
     try overview.followNext(&ctx, "k7m2qx".*);
+    try rig.finishOpen(&ctx);
     try std.testing.expect(!ctx.quit);
     const reopened = overview.app_session.?;
     try std.testing.expectEqualStrings("k7m2qx", &reopened.session);
     const now_ms: u64 = @intCast(@max(std.Io.Clock.real.now(overview.init.io).toMilliseconds(), 0));
-    try say_text.expect("That Session no longer exists.", reopened.frontend.?.notice.current(now_ms).?);
+    try say_text.expect(view.Opening.missing_notice.words, reopened.frontend.?.notice.current(now_ms).?);
     try std.testing.expectEqual(@as(?view.Reference, null), overview.follow.return_to);
     try std.testing.expectEqual(@as(?view.Reference, null), overview.follow.pending);
 }
@@ -5533,6 +5843,7 @@ test "a Session link that fails to open for another reason still ends the app, n
     defer ctx.cmds.deinit(std.testing.allocator);
     overview.follow.pending = "m3n4p5".*;
     try overview.followNext(&ctx, "k7m2qx".*);
+    try rig.finishOpen(&ctx);
     try std.testing.expect(ctx.quit);
     const unopened = overview.app_session.?;
     try std.testing.expectEqualStrings("m3n4p5", &unopened.session);
@@ -5812,6 +6123,7 @@ test "App overview list press follows only after the open child settles and open
     try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
     try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(origin.row + Find.row(overview, "b4n8wd")), .button = .left, .type = .press, .mods = .{} });
     try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(origin.row + Find.row(overview, "b4n8wd")), .button = .left, .type = .release, .mods = .{} });
+    try rig.finishOpen(&ctx);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
     try std.testing.expectEqualStrings("b4n8wd", &Seen.now.conversed);
     try std.testing.expect(overview.follow.pending == null);
@@ -6033,6 +6345,7 @@ test "App list click opens its chat and retires the open one" {
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(at.row + row), .button = .left, .type = .press, .mods = .{} });
         try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(at.row + row), .button = .left, .type = .release, .mods = .{} });
+        try rig.finishOpen(&ctx);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.conversations);
         try std.testing.expect(overview.follow.pending == null);
         try std.testing.expect(!ctx.quit);
@@ -6150,6 +6463,7 @@ test "App root navigation shows and focuses the main pane before every Session s
                         ctx.redraw = false;
                         try overview.appNext(&ctx, try overview.event(.{ .clicked = .{ .target = .{ .open = target } } }));
                         try overview.carryPointer(&ctx, .{ .over = .{ .open = target }, .phase = .released });
+                        try rig.finishOpen(&ctx);
                         try std.testing.expect(!ctx.quit);
                         try std.testing.expect(ctx.redraw);
                         try std.testing.expect(!overview.root.input.layer.settingsOpen());
@@ -8914,6 +9228,7 @@ test "Option session navigation switches immediately and restores each sessions 
             try app_events.send(&ctx, case.text, overview.root.widget(), frontend.widget());
             ctx.cmds.clearRetainingCapacity();
             try app_events.send(&ctx, case.chord, overview.root.widget(), frontend.widget());
+            try rig.finishOpen(&ctx);
             const destination = overview.app_session.?.frontend.?;
             try std.testing.expectEqualStrings(&case.destination, destination.session);
             try std.testing.expectEqualStrings(case.restored, destination.input.composition().bytes);
@@ -9734,6 +10049,7 @@ test "search opens a chat name or exact Activity and preserves a prospective com
             var ctx = rig.context();
             defer ctx.cmds.deinit(std.testing.allocator);
             try overview.pumpSearch(&ctx);
+            try rig.finishOpen(&ctx);
             try std.testing.expect(!ctx.quit);
         }
         const opened = fixture.frontend();
