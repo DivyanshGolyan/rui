@@ -231,30 +231,42 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     const full_test_step = b.step(root(.deadline).target, "Run the real 60-second client deadline witness");
     runs.set(.deadline, &run_full_tests.step);
 
-    const logic_tests = b.addTest(.{
-        .name = root(.logic).name,
-        .use_llvm = if (target.result.cpu.arch == .x86_64) false else null,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path(root(.logic).source),
-            .target = target,
-            .optimize = .ReleaseSafe,
-        }),
-        .filters = test_filters,
-        .test_runner = filtered_runner,
-    });
-    product.configurePauses(b, logic_tests, false);
-    product.configureTerminalEditor(b, logic_tests);
-    logic_tests.root_module.addImport("url", product.addUrl(b));
-    logic_tests.root_module.addImport("http1", product.addHttp1(b));
-    logic_tests.root_module.addImport("wire_identity", product.addWireIdentity(b));
-    logic_tests.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
-    const run_logic_tests = ci.run(logic_tests);
-    run_logic_tests.has_side_effects = true;
+    const dev_step = b.step("test-logic-dev", "Run filtered logic tests in Debug without HTTP or URL suites (requires -Dtest-filter)");
+    for ([_]std.builtin.OptimizeMode{ .ReleaseSafe, .Debug }) |mode| {
+        if (mode == .debug) {
+            const filtered = for (test_filters) |filter| {
+                if (filter.len == 0) break false;
+            } else test_filters.len > 0;
+            if (ci_mode or pr_ci or reach_dir != null or !filtered) {
+                dev_step.dependOn(&b.addFail("test-logic-dev requires a nonempty local -Dtest-filter without coverage").step);
+                continue;
+            }
+        }
+        const logic_tests = b.addTest(.{
+            .name = root(.logic).name,
+            .use_llvm = if (target.result.cpu.arch == .x86_64) false else null,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(root(.logic).source),
+                .target = target,
+                .optimize = mode,
+            }),
+            .filters = test_filters,
+            .test_runner = filtered_runner,
+        });
+        product.configurePauses(b, logic_tests, false);
+        product.configureTerminalEditor(b, logic_tests);
+        logic_tests.root_module.addImport("url", product.addUrl(b));
+        logic_tests.root_module.addImport("http1", product.addHttp1(b));
+        logic_tests.root_module.addImport("wire_identity", product.addWireIdentity(b));
+        logic_tests.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
+        const run_logic_tests = ci.run(logic_tests);
+        run_logic_tests.has_side_effects = true;
+        if (mode == .debug) dev_step.dependOn(&run_logic_tests.step) else runs.set(.logic, &run_logic_tests.step);
+    }
     const logic_test_step = b.step(
         "test-logic",
         "Run the shared execution turn and portable owner tests without Host, Bash, or transport fixtures",
     );
-    runs.set(.logic, &run_logic_tests.step);
     const logic_only_step = b.step(root(.logic).target, "Run the logic test binary without auxiliary executables");
 
     const parser_fuzz_step = b.step(
