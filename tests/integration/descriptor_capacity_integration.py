@@ -839,7 +839,7 @@ def main():
         )
         requirement = int(documented_fields["descriptor_requirement"])
         assert requirement <= 1024 < requirement + 6, documented_fields
-        assert int(documented_fields["active_capacity"]) >= 1, documented_fields
+        assert int(documented_fields["active_capacity"]) >= 44, documented_fields
         stop_process(documented)
         documented = None
         prove_bash_spawn_with_full_client_population(state, required)

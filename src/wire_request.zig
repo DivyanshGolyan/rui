@@ -65,7 +65,8 @@ pub const Ingress = struct {
 
     pub fn deinit(self: *Ingress) void {
         if (self.content_state == .capturing_schema) self.schema_encoder.deinit();
-        if (self.content_state == .capturing or self.content_state == .capturing_schema) self.capture.deinit();
+        if (self.content_count != 0 or self.content_state == .capturing or self.content_state == .capturing_schema) self.capture.deinit();
+        self.content_count = 0;
         if (self.parts_capture) |*capture| capture.close();
         self.content_state = .metadata;
         for (&self.contents) |*field| field.removeTemporaryContent(self.options.io) catch unreachable;
@@ -82,12 +83,12 @@ pub const Ingress = struct {
                 .skip => {},
                 .invalid => return error.InvalidJsonShape,
                 .open_string => {
-                    try self.capture.init(self.options, @intCast(self.content_count + 1));
+                    if (self.content_count == 0) try self.capture.init(self.options, 1);
                     self.content_state = .capturing;
                     self.decoder = .{};
                 },
                 .open_schema => {
-                    try self.capture.init(self.options, @intCast(self.content_count + 1));
+                    if (self.content_count == 0) try self.capture.init(self.options, 1);
                     self.content_state = .capturing_schema;
                     self.schema_encoder = SchemaEncoder.initRoot(self.allocator, self.schema_root);
                     _ = try self.schema_encoder.feed(byte, &self.capture.sink);
@@ -112,9 +113,8 @@ pub const Ingress = struct {
                         .schema => try self.schema_encoder.feed(byte, &self.capture.sink),
                     };
                     if (done) {
-                        self.contents[self.content_count] = try self.capture.seal();
+                        self.contents[self.content_count] = try self.capture.finishField();
                         self.content_count += 1;
-                        self.capture.deinit();
                         if (captured == .schema) self.schema_encoder.deinit();
                         self.content_state = .metadata;
                         for (ingress_scan.placeholder(captured)) |placed| try self.append(placed);
@@ -208,6 +208,7 @@ pub const Ingress = struct {
             if (self.options.content_faults.seal) return error.InjectedContentSealFailure;
             self.parts_loan = try capture.seal();
         }
+        if (self.content_count != 0) try self.capture.seal(self.allocator, self.contents[0..self.content_count]);
         const request = &self.request;
         var moved: usize = 0;
         switch (request.*) {
@@ -347,6 +348,7 @@ const ContentCapture = struct {
     path: [protocol.max_store_bytes + "/scratch/request-".len + 20 + 1 + 3 + ".tmp".len]u8 = undefined,
     path_len: usize,
     sink: ContentSink,
+    length: u64 = 0,
     sealed: ?std.Io.File = null,
     transferred: bool = false,
 
@@ -371,22 +373,34 @@ const ContentCapture = struct {
         };
     }
 
-    fn seal(self: *ContentCapture) !ContentField {
+    fn finishField(self: *ContentCapture) !ContentField {
         if (self.options.content_faults.write) return error.InjectedContentWriteFailure;
         try self.sink.finish();
+        const field = ContentField{
+            .state = .value,
+            .offset = self.length,
+            .length = self.sink.length,
+            .digest = self.sink.hash.finalResult(),
+        };
+        self.length += field.length;
+        self.sink = .{ .io = self.options.io, .file = self.sink.file, .scratch_budget = self.sink.scratch_budget, .charged = self.sink.charged, .limit = self.sink.limit };
+        return field;
+    }
+
+    fn seal(self: *ContentCapture, allocator: std.mem.Allocator, fields: []ContentField) !void {
         if (self.options.content_faults.seal) return error.InjectedContentSealFailure;
         self.sealed = try std.Io.Dir.openFileAbsolute(self.options.io, self.path[0..self.path_len], .{});
         self.sink.file.close(self.options.io);
         try std.Io.Dir.deleteFileAbsolute(self.options.io, self.path[0..self.path_len]);
+        const spool = if (fields.len > 1) try allocator.create(ContentField.Spool) else null;
+        if (spool) |shared| shared.* = .{ .allocator = allocator, .remaining = fields.len, .length = self.length };
+        for (fields) |*field| {
+            field.file = self.sealed;
+            field.spool = spool;
+            field.scratch_budget = self.sink.scratch_budget;
+            field.charged = self.sink.charged;
+        }
         self.transferred = true;
-        return .{
-            .state = .value,
-            .file = self.sealed.?,
-            .scratch_budget = self.sink.scratch_budget,
-            .charged = self.sink.charged,
-            .length = self.sink.length,
-            .digest = self.sink.hash.finalResult(),
-        };
     }
 
     fn deinit(self: *ContentCapture) void {
@@ -469,7 +483,8 @@ fn captureForTest(field: *ContentField, options: ParseOptions, ordinal: u8, json
     var decoder: protocol.StringDecoder = .{};
     for (json[1..]) |byte| {
         if (try decoder.feed(byte, &capture.sink)) {
-            field.* = try capture.seal();
+            field.* = try capture.finishField();
+            try capture.seal(std.testing.allocator, field[0..1]);
             return;
         }
     }
@@ -485,7 +500,7 @@ test "captured content cleanup closes sealed custody" {
     try std.testing.expect(!content.hasFile());
 }
 
-test "creating Message content sealing peaks at six descriptors with its socket" {
+test "creating Message content sealing has a fixed descriptor peak with plain text or ordered parts" {
     const Probe = struct {
         var live_files: usize = 0;
         var maximum_live_files: usize = 0;
@@ -546,41 +561,43 @@ test "creating Message content sealing peaks at six descriptors with its socket"
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root_len = try tmp.dir.realPath(std.testing.io, &root);
     var retained: ?named_scratch.Owner = null;
-    const options: ParseOptions = .{
-        .io = io,
-        .content_length = 22,
-        .scratch_path = root[0..root_len],
-        .request_number = 1,
-        .retained_scratch = &retained,
-    };
-    var instructions = ContentField{};
-    errdefer instructions.removeTemporaryContent(io) catch unreachable;
-    var output_schema = ContentField{};
-    errdefer output_schema.removeTemporaryContent(io) catch unreachable;
-    try captureForTest(&instructions, options, 1, "\"instructions\"");
-    try captureForTest(&output_schema, options, 2, "\"schema\"");
-    var text = ContentField{};
-    errdefer text.removeTemporaryContent(io) catch unreachable;
-    try captureForTest(&text, options, 3, "\"text\"");
-    var app_tools = ContentField{};
-    errdefer app_tools.removeTemporaryContent(io) catch unreachable;
-    try captureForTest(&app_tools, options, 4, "\"app_tools\"");
-    var compaction_instructions = ContentField{};
-    errdefer compaction_instructions.removeTemporaryContent(io) catch unreachable;
-    try captureForTest(&compaction_instructions, options, 5, "\"summary\"");
-    var metadata = ContentField{};
-    errdefer metadata.removeTemporaryContent(io) catch unreachable;
-    try captureForTest(&metadata, options, 6, "\"metadata\"");
-    try std.testing.expectEqual(@as(usize, 8), 1 + Probe.maximum_live_files);
+    const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"\",\"configuration\":{\"model\":\"custom\",\"instructions\":\"first\",\"outputSchema\":{},\"appTools\":[],\"compactionInstructions\":\"summary\",\"metadata\":{}},";
+    for ([_][]const u8{
+        prefix ++ "\"text\":{\"state\":\"value\",\"value\":\"task\"}}",
+        prefix ++ "\"parts\":[{\"type\":\"text\",\"text\":\"task\"}]}",
+    }, [_]usize{ 2, 4 }) |body, peak| {
+        Probe.maximum_live_files = 0;
+        var used = std.atomic.Value(u64).init(0);
+        var ingress: Ingress = undefined;
+        ingress.init(std.testing.allocator, .{
+            .io = io,
+            .content_length = body.len,
+            .scratch_path = root[0..root_len],
+            .request_number = 1,
+            .retained_scratch = &retained,
+            .scratch_budget = .{ .used = &used, .limit = 100000 },
+            .expected_kind = .message,
+        });
+        defer ingress.deinit();
+        try ingress.feed(body);
+        const request = try ingress.finish();
+        defer request.removeTemporaryContent(io) catch unreachable;
+        try std.testing.expectEqual(peak, Probe.maximum_live_files);
+        try std.testing.expectEqual(@as(usize, 0), Probe.directory_opens);
+        const configuration = &request.message.configuration.?;
+        const before = used.load(.acquire);
+        try configuration.instructions.removeTemporaryContent(io);
+        try std.testing.expectEqual(before, used.load(.acquire));
+        const schema = configuration.output_schema;
+        var bytes: [2]u8 = undefined;
+        try std.testing.expectEqual(bytes.len, try schema.file.?.readPositionalAll(io, &bytes, schema.offset));
+        try std.testing.expectEqualStrings("{}", &bytes);
+        try request.removeTemporaryContent(io);
+        ingress.deinit();
+        try std.testing.expectEqual(@as(usize, 0), Probe.live_files);
+        try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+    }
     try std.testing.expectEqual(@import("descriptor_capacity.zig").ordinary_exchange_descriptors, 1 + Probe.maximum_live_files);
-    try std.testing.expectEqual(@as(usize, 0), Probe.directory_opens);
-    try metadata.removeTemporaryContent(io);
-    try compaction_instructions.removeTemporaryContent(io);
-    try app_tools.removeTemporaryContent(io);
-    try text.removeTemporaryContent(io);
-    try output_schema.removeTemporaryContent(io);
-    try instructions.removeTemporaryContent(io);
-    try std.testing.expectEqual(@as(usize, 0), Probe.live_files);
 }
 
 test "content sink enforces the decoded consumer boundary before retention" {
@@ -983,7 +1000,7 @@ test "incremental ingress preserves grammar and releases both captures after lat
                 const expected = [_][]const u8{ "first\n", "{}" };
                 for (fields, expected) |field, bytes| {
                     var buffer: [8]u8 = undefined;
-                    const count = try field.file.?.readPositionalAll(io, &buffer, 0);
+                    const count = try field.file.?.readPositionalAll(io, buffer[0..@intCast(field.length)], field.offset);
                     try std.testing.expectEqualStrings(bytes, buffer[0..count]);
                 }
                 try request.removeTemporaryContent(io);
@@ -1030,7 +1047,7 @@ test "a request's members may come in any order, and its content lands in its ow
             const fields = [_]ContentField{ configuration.instructions, configuration.output_schema };
             for (fields, [_][]const u8{ "first\n", "{}" }) |field, expected| {
                 var buffer: [8]u8 = undefined;
-                const count = try field.file.?.readPositionalAll(io, &buffer, 0);
+                const count = try field.file.?.readPositionalAll(io, buffer[0..@intCast(field.length)], field.offset);
                 try std.testing.expectEqualStrings(expected, buffer[0..count]);
             }
             digests[index] = request.configure.semanticDigest();

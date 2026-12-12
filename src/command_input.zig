@@ -59,8 +59,16 @@ fn ContentFieldOf(comptime Custody: type) type {
     return struct {
         const ContentField = @This();
 
+        pub const Spool = struct {
+            allocator: std.mem.Allocator,
+            remaining: usize,
+            length: u64,
+        };
+
         state: FieldState = .omitted,
         file: ?Custody.File = null,
+        offset: u64 = 0,
+        spool: ?*Spool = null,
         borrowed: ?[*]const u8 = null,
         scratch_budget: ?Custody.Budget = null,
         charged: u64 = 0,
@@ -78,7 +86,14 @@ fn ContentFieldOf(comptime Custody: type) type {
         }
 
         pub fn removeTemporaryContent(self: *ContentField, io: Custody.Io) !void {
-            Custody.release(self.file, self.scratch_budget, self.charged, io);
+            if (self.spool) |spool| {
+                spool.remaining -= 1;
+                if (spool.remaining == 0) {
+                    Custody.release(self.file, self.scratch_budget, self.charged, io);
+                    spool.allocator.destroy(spool);
+                }
+                self.spool = null;
+            } else Custody.release(self.file, self.scratch_budget, self.charged, io);
             self.charged = 0;
             self.file = null;
             self.borrowed = null;
