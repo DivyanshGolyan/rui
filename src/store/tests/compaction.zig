@@ -181,7 +181,7 @@ test "compaction success retains host inputs and ordered anchor suffix across re
             try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, compact, &.{ .compaction, .compaction }));
             try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, compact, &.{ .compaction, .web_search_call }));
             try std.testing.expect(!storage.isFenced());
-            try settleCompactionForTesting(&storage, &tmp, compact, &.{ .reasoning, .compaction, .message });
+            try settleCompactionForTesting(&storage, &tmp, compact, &.{ .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .reasoning, .message });
             const rows: protocol.ActivityPage.Kinds = .initMany(&.{ .user, .assistant, .tool_result, .hosted_call });
             try std.testing.expectEqual(@as(usize, 1), (try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = rows })).count);
             try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(session.slice())).action_count);
@@ -213,7 +213,10 @@ test "compaction success retains host inputs and ordered anchor suffix across re
                     "original",
                     "reasoning{\"id\":\"reasoning-0\",\"summary\":[],\"encrypted_content\":\"opaque\"}",
                     "compaction{\"id\":\"compaction-1\",\"encrypted_content\":\"opaque\"}",
-                    "message{\"id\":\"message-2\"}|content.output_text=",
+                    "reasoning_deadline{\"id\":\"reasoning_deadline-2\",\"deadline\":\"2026-12-13T01:41:46Z\",\"reason\":\"activated\"}",
+                    "current_time_reminder{\"id\":\"current_time_reminder-3\",\"current_time\":\"2026-12-12T02:07:50Z\"}",
+                    "reasoning{\"id\":\"reasoning-4\",\"summary\":[],\"encrypted_content\":\"opaque\"}",
+                    "message{\"id\":\"message-5\"}|content.output_text=",
                     "later",
                 }, 0..) |expected, index| {
                     const entry = (try cursor.next(&view)).?;
@@ -233,7 +236,7 @@ test "compaction success retains host inputs and ordered anchor suffix across re
                 defer view.close();
                 var cursor: TestingHistoryCursor = .{};
                 const anchor = (try view.coverage()).anchor.?;
-                for ([_]HistoricalEntryKind{ .user, .provider_output, .provider_output, .provider_output, .user }) |kind|
+                for ([_]HistoricalEntryKind{ .user, .provider_output, .provider_output, .provider_output, .provider_output, .provider_output, .provider_output, .user }) |kind|
                     try std.testing.expectEqual(kind, (try cursor.next(&view)).?.kind);
                 try std.testing.expectEqual(anchor, (try cursor.next(&view)).?.position);
                 try std.testing.expect((try cursor.next(&view)) == null);

@@ -395,7 +395,9 @@ test "a first Message names its Session by its first physical line, and a leadin
 
 test "a draft's footer offers choices until its creation is under way, and shows an effort once it can go ahead" {
     const no_efforts = "@cf/aisingapore/gemma-sea-lion-v4-27b-it";
-    const efforts = "@cf/deepseek-ai/deepseek-v4-flash-0731";
+    const efforts = "gpt-6.1-sol";
+    try std.testing.expect(!model_catalog.find(model_catalog.shipped, efforts).?.efforts.eql(.{}));
+    try std.testing.expect(model_catalog.find(model_catalog.shipped, no_efforts).?.efforts.eql(.{}));
     const codex = connection.Name.parse("codex").?;
     const Case = struct { model: []const u8, names: bool, effort: ?ReasoningEffort, pending: bool, ready: bool, facts: Facts };
     const cases = [_]Case{

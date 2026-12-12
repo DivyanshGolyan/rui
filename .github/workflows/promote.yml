@@ -191,6 +191,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run fixture-reach.yml --repo "$GITHUB_REPOSITORY" --ref main
+      - name: Label every open PR, conflicting ones included
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pr-labels.yml --repo "$GITHUB_REPOSITORY" --ref main
+      - name: Sweep closed PRs' screenshots, conflicting ones included
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run screens-comment.yml --repo "$GITHUB_REPOSITORY" --ref main
   bisect:
     if: ${{ inputs.bisect-step != '' && github.ref == 'refs/heads/main' && !github.event.repository.private }}
     runs-on: ubuntu-24.04
