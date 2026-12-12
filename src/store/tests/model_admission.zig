@@ -7,6 +7,7 @@ const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
 const command_domain = @import("../domain/command.zig");
 const historical_domain = @import("../domain/historical.zig");
+const turn_domain = @import("../domain/turn.zig");
 const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
@@ -734,23 +735,27 @@ test "a tree stop owes every descendant below Sessions that already owe a stop, 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const Case = struct { name: []const u8, chain_already_owing: []const bool, sibling: bool };
+            const Case = struct { name: []const u8, chain_already_owing: []const bool, siblings: u8 = 0, fan_below_first: u8 = 0 };
+            const wide = 2 * turn_domain.descendant_page + 1;
             const cases = [_]Case{
-                .{ .name = "child", .chain_already_owing = &.{ true, false }, .sibling = false },
-                .{ .name = "beside", .chain_already_owing = &.{ true, false }, .sibling = true },
-                .{ .name = "alternating", .chain_already_owing = &.{ true, false, true, false }, .sibling = false },
-                .{ .name = "owing-run", .chain_already_owing = &.{ true, true, true, false }, .sibling = true },
-                .{ .name = "leaf-owes", .chain_already_owing = &.{ false, false, true }, .sibling = false },
+                .{ .name = "child", .chain_already_owing = &.{ true, false } },
+                .{ .name = "beside", .chain_already_owing = &.{ true, false }, .siblings = 1 },
+                .{ .name = "alternating", .chain_already_owing = &.{ true, false, true, false } },
+                .{ .name = "owing-run", .chain_already_owing = &.{ true, true, true, false }, .siblings = 1 },
+                .{ .name = "leaf-owes", .chain_already_owing = &.{ false, false, true } },
+                .{ .name = "wide", .chain_already_owing = &.{true}, .siblings = wide, .fan_below_first = wide },
             };
             var fixture_id: u64 = 900_000;
             for (cases) |c| {
-                var names: [6][40]u8 = undefined;
+                var names: [48][40]u8 = undefined;
+                var next_name: usize = 1;
                 const root = try configureTestSession(&storage, try std.fmt.bufPrint(&names[0], "tree-root-{s}", .{c.name}));
-                var below: [5]Session = undefined;
+                var below: [48]Session = undefined;
                 var count: usize = 0;
                 var parent = root;
                 for (c.chain_already_owing, 0..) |owing, depth| {
-                    const session = try configureTestSession(&storage, try std.fmt.bufPrint(&names[1 + depth], "tree-{s}-{d}", .{ c.name, depth }));
+                    const session = try configureTestSession(&storage, try std.fmt.bufPrint(&names[next_name], "tree-{s}-{d}", .{ c.name, depth }));
+                    next_name += 1;
                     try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), session.slice() });
                     if (owing) {
                         try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ session.slice(), parent.slice(), fixture_id });
@@ -760,14 +765,18 @@ test "a tree stop owes every descendant below Sessions that already owe a stop, 
                     count += 1;
                     parent = session;
                 }
-                if (c.sibling) {
-                    const sibling = try configureTestSession(&storage, try std.fmt.bufPrint(&names[5], "tree-sibling-{s}", .{c.name}));
-                    try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), sibling.slice() });
-                    below[count] = sibling;
-                    count += 1;
+                const first = below[0];
+                for ([_]struct { parent: Session, count: u8, label: []const u8 }{ .{ .parent = root, .count = c.siblings, .label = "sibling" }, .{ .parent = first, .count = c.fan_below_first, .label = "fan" } }) |group| {
+                    for (0..group.count) |n| {
+                        const session = try configureTestSession(&storage, try std.fmt.bufPrint(&names[next_name], "tree-{s}-{s}-{d}", .{ group.label, c.name, n }));
+                        next_name += 1;
+                        try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ group.parent.slice(), session.slice() });
+                        below[count] = session;
+                        count += 1;
+                    }
                 }
 
-                var stop_root = try completeSessionStop(try std.fmt.bufPrint(&names[5], "tree-stop-{s}", .{c.name}), root.slice());
+                var stop_root = try completeSessionStop(try std.fmt.bufPrint(&names[next_name], "tree-stop-{s}", .{c.name}), root.slice());
                 try std.testing.expect(storage.stopSession(&stop_root, .{}) == .accepted);
                 const open = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'";
                 const closed = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at<>0";

@@ -186,14 +186,16 @@ pub fn guardedChildSql(comptime parent: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ guardSql("child.session_ref", parent) ++ ")";
 }
 
-pub const next_unowed_descendant = rsql.Read(.{
+pub const descendant_page = 8;
+
+pub const unowed_descendants = rsql.Read(.{
     .sql = "WITH RECURSIVE tree(session_ref) AS (SELECT child.session_ref FROM session child @index(session_obligation_parent) WHERE child.parent_ref=?1 AND " ++ guardSql("child.session_ref", "?1") ++
         " UNION SELECT child.session_ref FROM session child @index(session_obligation_parent) JOIN tree ON child.parent_ref=tree.session_ref WHERE " ++ guardSql("child.session_ref", "?1") ++ ") " ++
-        "SELECT tree.session_ref AS session FROM tree WHERE NOT " ++ session_inbox.stopOwed("tree.session_ref") ++ " ORDER BY tree.session_ref LIMIT 1",
+        "SELECT tree.session_ref AS session FROM tree WHERE NOT " ++ session_inbox.stopOwed("tree.session_ref") ++ " ORDER BY tree.session_ref LIMIT " ++ std.fmt.comptimePrint("{d}", .{descendant_page}),
     .Args = struct { stopper: []const u8 },
     .Row = struct { session: Bounded(session_id.bytes) },
     .compound = true,
-    .cardinality = .optional,
+    .cardinality = .{ .at_most = descendant_page },
 });
 
 const owe_level_stops = rsql.Write(.{
