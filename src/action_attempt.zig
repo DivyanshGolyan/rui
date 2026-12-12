@@ -114,6 +114,10 @@ pub const Attempt = struct {
 
     const Stage = enum { admitted, opened, launched };
 
+    pub fn wakeDispatch(self: *const Attempt) void {
+        self.parts.lifecycle.wakeDispatch();
+    }
+
     pub fn stopped(self: *Attempt) Stop {
         const control = self.parts.store.actionSupersededByStop(self.binding) catch |err| {
             self.parts.lifecycle.fenceDispatch(self.labels.stop, err);

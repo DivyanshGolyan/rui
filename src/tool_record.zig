@@ -124,6 +124,14 @@ pub const max_app_wait_ms: u32 = 3_600_000;
 
 pub const max_server_bytes = tool_name.max_bytes;
 
+pub fn asksFirst(tool: *const Record) bool {
+    return switch (tool.runner()) {
+        .core => builtIn(tool.name) == .configure_mcp_server,
+        .imported => false,
+        .bash, .read_image, .github_pr_watch, .mcp, .provider, .app, .timer => true,
+    };
+}
+
 pub const Record = struct {
     name: []const u8,
     remote_name: []const u8 = "",
@@ -135,14 +143,6 @@ pub const Record = struct {
 
     pub fn runner(self: *const Record) Runner {
         return Runner.of(self);
-    }
-
-    pub fn asksFirst(self: *const Record) bool {
-        return switch (self.runner()) {
-            .core => coreTool(self.name) == .configure_mcp_server,
-            .imported => false,
-            .bash, .read_image, .github_pr_watch, .mcp, .provider, .app, .timer => true,
-        };
     }
 
     pub fn remoteName(self: *const Record) []const u8 {
@@ -1046,11 +1046,11 @@ test "approval follows the offered record including MCP server changes" {
             .bash, .configure_mcp_server, .read_image, .timer, .watch_github_pr, .web_search => true,
             .find_tools, .list_mcp_servers, .list_models, .message_agent, .read_transcript, .search_sessions, .skill, .start_agent, .stop_action => false,
         };
-        try std.testing.expectEqual(asks, item.asksFirst());
+        try std.testing.expectEqual(asks, asksFirst(&item));
     }
     for ([_]Owner{ .app, .mcp, .imported }) |owner| {
         const item: Record = .{ .name = "list_mcp_servers", .owner = owner };
-        try std.testing.expectEqual(owner != .imported, item.asksFirst());
+        try std.testing.expectEqual(owner != .imported, asksFirst(&item));
     }
 }
 

@@ -1133,7 +1133,7 @@ fn serveOpened(
     host_directory: []const u8,
     mcp_sign_ins: ?[]const u8,
     settings: *const host_settings.Settings,
-    mcp_relist: ?*server_mcp_relist.Relist,
+    mcp_relist: *server_mcp_relist.Relist,
     mcp_servers: server_mcp_settings.Connections,
     instance: protocol.InstanceId,
     intake_capacity: usize,
@@ -1146,7 +1146,7 @@ fn serveOpened(
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
 ) !void {
-    if (mcp_relist) |owner| try offerMcpTools(io, allocator, storage, owner, startup_lifetime.cancellation());
+    try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
     try storage.validateRetryWaits(limits.retry_waits_ms);
     try lease.prepareForServing(hooks.fails(.startup_cleanup));
     host_endpoint.sweepNeighbors(allocator, endpoint);
@@ -1217,7 +1217,11 @@ fn serveOpened(
     var usage_asks: @import("UsageAsks.zig") = .{};
     var open_lines: line_intake.OpenLines = try .init(allocator, settings.interface.line_capacity.value);
     defer open_lines.deinit(allocator);
+    const Manager = @import("mcp_management.zig").Manager;
+    const management = try Manager.start(mcp_process, host_directory, settings_digest != null, settings, mcp_relist, &lifecycle, storage, mcp_sign_ins);
+    defer Manager.stop(management);
     const replies_shared: server_replies.Shared = .{
+        .mcp_management = management,
         .io = io,
         .allocator = allocator,
         .lease = lease,
@@ -1242,10 +1246,7 @@ fn serveOpened(
         .presets = settings.presets.specs,
         .bash_home = bash_facts.home,
     };
-    var management: ?@import("mcp_management.zig").Manager = if (mcp_process) |process| try @import("mcp_management.zig").Manager.init(process, if (settings_digest != null) host_directory else null, settings, &execution_state, storage, mcp_sign_ins) else null;
-    defer if (management) |*manager| manager.deinit();
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
-    replies.mcp_management = if (management) |*manager| manager else null;
     var intake: Intake = undefined;
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
     intake_wake_owned = false;
@@ -1284,7 +1285,7 @@ fn serveOpened(
         .presets = settings.presets.specs,
         .bash_facts = bash_facts,
         .mcp_servers = mcp_servers,
-        .mcp_management = replies.mcp_management,
+        .mcp_management = management,
     };
     const execution_thread = try signal_stack.spawn(.{}, executionMain, .{ execution_shared, execution_settings, &execution_state });
     defer {

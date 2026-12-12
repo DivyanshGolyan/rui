@@ -93,7 +93,7 @@ pub fn list(init: std.process.Init, store: []const u8, directory: []const u8, fi
     try writer.writeAll("]}\n");
 }
 
-const Target = @import("mcp/AuthTarget.zig");
+const Target = @import("McpAuthTarget.zig");
 
 pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, directory: []const u8, paste: loopback.Paste, cancelled: *const fn () bool) !void {
     var target: Target = .{};
@@ -102,7 +102,7 @@ pub fn signIn(init: std.process.Init, store: []const u8, name: []const u8, direc
     const rooms = try init.gpa.create(flow.Rooms);
     defer init.gpa.destroy(rooms);
     std.debug.print("Sign in to MCP server {s}.\n", .{name});
-    flow.run(init.io, target.url[0..target.url_len], target.client(), target.recordPath(), target.net(), .{
+    flow.run(init.io, target.endpoint(), target.client(), target.recordPath(), target.net(), .{
         .paste = paste,
         .cancelled = cancelled,
         .wait_ns = wait_minutes * std.time.ns_per_min,

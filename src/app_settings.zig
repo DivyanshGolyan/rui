@@ -83,6 +83,7 @@ fn signOutScope(target: SignOutTarget) []const u8 {
 }
 
 pub const ConnectionUpdate = union(enum) {
+    mcp: anyerror![]const u8,
     saved: ?host_settings.SavedConnections,
     detail: struct { request: DetailRequest, result: DetailRead },
     checked: struct { ticket: u64, result: anyerror!DraftCheckOutcome },
@@ -188,7 +189,7 @@ pub fn back(self: *Self) void {
 pub fn retireFrame(self: *Self) void {
     self.panel.retireFrame();
     self.reference_list.retireFrame();
-    self.mcp.panel.retireFrame();
+    self.mcp.retireFrame();
     if (self.connection_info) |*info| {
         info.panel.retireFrame();
         if (info.confirm_sign_out) |*confirm| confirm.panel.retireFrame();
@@ -603,6 +604,7 @@ fn sameSavedConnections(a: *const host_settings.SavedConnections, b: *const host
 
 pub fn updateConnections(self: *Self, update: ConnectionUpdate) void {
     const changed = switch (update) {
+        .mcp => |reply| return self.mcp.receive(reply),
         .saved => |saved| self.showSavedConnections(saved),
         .detail => |detail| changed: {
             if (self.requests.detail != detail.request.ticket) break :changed false;

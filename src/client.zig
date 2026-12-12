@@ -358,12 +358,11 @@ pub const Requests = struct {
     pub fn manageMcp(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, command: []const u8) ![]u8 {
         try self.check();
         if (command.len > protocol.mcp_manage.max_command_bytes) return error.ValueTooLong;
-        const selected = platform.resolveClientPaths(self.io, store_path) catch |err| switch (err) {
-            error.FileNotFound => return error.HostAbsent,
+        const paths = resolveClientPaths(self.io, store_path) catch |err| switch (err) {
+            error.FileNotFound => return if (platform.mysqlRuntimeDirectory(store_path) == null) error.HostAbsent else err,
             else => return err,
         };
-        if (hostLockStateAt(self.io, &selected) == .free) return error.HostAbsent;
-        const paths = try resolveClientIdentity(self.io, selected);
+        if (hostLockStateAt(self.io, &paths) == .free) return error.HostAbsent;
         var body: std.Io.Writer.Allocating = .init(gpa);
         defer body.deinit();
         defer std.crypto.secureZero(u8, body.written());
@@ -876,11 +875,7 @@ pub fn hostStatus(io: std.Io, store_path: []const u8) protocol_reply.HostStatus 
 }
 
 pub fn resolveClientPaths(io: std.Io, supplied: []const u8) !platform.Paths {
-    return resolveClientIdentity(io, try platform.resolveClientPaths(io, supplied));
-}
-
-fn resolveClientIdentity(io: std.Io, selected: platform.Paths) !platform.Paths {
-    var paths = selected;
+    var paths = try platform.resolveClientPaths(io, supplied);
     if (paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice())) try resolveMysqlIdentity(io, &paths);
     return paths;
 }

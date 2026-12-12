@@ -272,13 +272,18 @@ pub fn receive(self: *Self, result: anyerror![]const u8) void {
     }
 }
 
+pub fn retireFrame(self: *Self) void {
+    self.panel.retireFrame();
+    if (self.view == .tools) self.view.tools.retireFrame();
+}
+
 fn refreshFrame(self: *Self) void {
     const at = self.panel.selectedIndex();
     if (at < self.count) if (self.actions[at]) |action| {
         if (action != .server) self.restore_action = action;
     };
     self.count = 0;
-    self.panel.retireFrame();
+    self.retireFrame();
 }
 
 fn invalidName(self: *Self) void {

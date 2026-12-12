@@ -1,12 +1,12 @@
 const std = @import("std");
 const http = @import("http");
-const hs = @import("../host_settings.zig");
-const host_start = @import("../host_start.zig");
-const start_report = @import("../start_report.zig");
-const secret_value = @import("../secret_value.zig");
-const grant = @import("../oauth/grant.zig");
-const auth_file = @import("auth_file.zig");
-const flow = @import("sign_in_flow.zig");
+const hs = @import("host_settings.zig");
+const host_start = @import("host_start.zig");
+const start_report = @import("start_report.zig");
+const secret_value = @import("secret_value.zig");
+const grant = @import("oauth/grant.zig");
+const auth_file = @import("mcp/auth_file.zig");
+const flow = @import("mcp/sign_in_flow.zig");
 const Target = @This();
 url: [hs.Url.max_bytes]u8 = undefined,
 url_len: usize = 0,
@@ -18,6 +18,10 @@ client_id: [hs.max_mcp_client_id_bytes]u8 = undefined,
 client_id_len: usize = 0,
 client_secret: [secret_value.max_key_bytes]u8 = undefined,
 client_secret_len: ?usize = null,
+
+pub fn endpoint(self: *const Target) []const u8 {
+    return self.url[0..self.url_len];
+}
 
 pub fn client(self: *const Target) ?grant.Client {
     if (self.client_id_len == 0) return null;

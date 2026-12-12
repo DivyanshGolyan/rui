@@ -642,7 +642,7 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
 fn unresolvedRow(row: *const unresolved_actions.Row) ValuesError!session_report.Row {
     if (row.permission_mode == 1 and !row.authorized) return error.CorruptStore;
     const tool = try reportedTool(row);
-    const core = if (tool.built_in) |built_in| !tool_defs.record(built_in).asksFirst() else false;
+    const core = if (tool.built_in) |built_in| !tool_defs.asksFirst(tool_defs.record(built_in)) else false;
     if (core and !row.authorized) return error.CorruptStore;
     return .{
         .unresolved_actions = .{

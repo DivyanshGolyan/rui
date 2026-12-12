@@ -145,7 +145,6 @@ recover_line: [slash_commands_shared.recover_line_bytes]u8 = undefined,
 reader: Task = .{},
 skills: skill_completion.Reads = .{},
 menu: slash_menu.Menu = .{},
-open_mcp: bool = false,
 skill_task: Task = .{},
 skill_job: SkillJob = .{},
 skill_read: SkillRead = clientSkills,
@@ -747,10 +746,10 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             if (admission == .admitted) frontend.toPanel(.{ .save = .{ .started = .archive } });
             return admission;
         }
-        fn copy(raw: *anyopaque, _: *vxfw.EventContext) !void {
+        fn copy(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
             const frontend = owner(raw);
             try frontend.infoMaySave();
-            try frontend.clickCommand("/copy");
+            try frontend.clickCommand(ctx, "/copy");
             frontend.toPanel(.{ .save = .{ .started = .copy } });
         }
         fn models(raw: *anyopaque) ModelChoice.Snapshot {
@@ -848,7 +847,7 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
                 },
                 .needs => if (self.heldOriginal()) |held| if (session_notice.key(held)) |key| switch (key) {
                     .retry => try self.perform(.recover),
-                    .discard => try self.clickCommand("/discard"),
+                    .discard => try self.clickCommand(ctx, "/discard"),
                     .status => {
                         try self.showSubmissionFailure();
                         try self.app_hooks.root.focusInput(ctx);
@@ -897,9 +896,9 @@ fn edgePress(self: *Self, ctx: *vxfw.EventContext, pressed: EdgeView) !void {
     if (pressed == .tools) try self.app_hooks.root.focusInput(ctx);
 }
 
-fn clickCommand(self: *Self, text: []const u8) !void {
+fn clickCommand(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
     if (!self.pending.admitsCommand()) return self.sayBusy(null, false);
-    try self.slashCommand(text);
+    try self.slashCommand(ctx, text);
 }
 
 fn admits(self: *const Self, message: bool) Input.Admits {
@@ -1264,7 +1263,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
         },
         .take_row => {
             self.notice.update(.withdraw);
-            try self.takeRow(self.menu.accept(row.source, row.accepted.?));
+            try self.takeRow(ctx, self.menu.accept(row.source, row.accepted.?));
         },
         .drop_image => {
             self.notice.update(.withdraw);
@@ -1274,7 +1273,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             self.notice.update(.withdraw);
             switch (self.input.appEvent(conversation_keys, event, delivery.pasted, self.admits(edit.send))) {
                 .message => |ticket| try self.beginMessage(.{ .message = ticket }),
-                .command => try self.runLine(),
+                .command => try self.runLine(ctx),
                 .busy => self.sayBusy(null, false),
                 .editor => |outcome| try self.editorOutcome(outcome, facts),
             }
@@ -1591,10 +1590,6 @@ fn presentState(self: *Self, ctx: *vxfw.EventContext) void {
 }
 
 fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (self.open_mcp) {
-        self.open_mcp = false;
-        try self.app_hooks.root.openMcp(ctx);
-    }
     self.presentState(ctx);
     if (self.presence == .here and try self.serviceSkills()) ctx.redraw = true;
     try self.screen.prepare();
@@ -2571,7 +2566,7 @@ test "frontend exit guidance names the held original, not an accepted one, from 
     try std.testing.expectEqualStrings("rui: Message was not sent: capture did not begin. You may submit it again; no recovery record was published for this attempt.\n", out.buffered());
 }
 
-fn slashCommand(self: *Self, text: []const u8) !void {
+fn slashCommand(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
     switch (slash_route.route(text, .{
         .upgrade = self.upgradePhase(),
         .first_pending = self.prospective != null,
@@ -2580,7 +2575,7 @@ fn slashCommand(self: *Self, text: []const u8) !void {
     })) {
         .say => |said| self.notice.update(.{ .post = said }),
         .new_session => try self.newChat(),
-        .mcp => self.open_mcp = true,
+        .mcp => try self.app_hooks.root.openMcp(ctx),
         .model => self.requestFooterChoice(.model),
         .archive => try self.perform(.archive),
         .unarchive => try self.converse(.unarchive),
@@ -2627,9 +2622,10 @@ test "frontend answers local and unknown commands in place and keeps Host comman
         .{ "/result", "! Usage: /result KEY" },
         .{ "/rename lane four", "" },
     };
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
     inline for (cases) |case| {
         self.notice.update(.withdraw);
-        try self.slashCommand(case[0]);
+        try self.slashCommand(&ctx, case[0]);
         if (case[1].len != 0) {
             try say_text.expect(case[1], self.notice.pending().?);
             try std.testing.expect(self.pending.command() == null);
@@ -3810,7 +3806,7 @@ fn heldOriginal(self: *const Self) ?session_notice.Held {
     return .{ .kind = submission.kind, .state = submission.state, .failure = if (self.heldFailure()) |failure| failure.bar else null };
 }
 
-fn runLine(self: *Self) !void {
+fn runLine(self: *Self, ctx: *vxfw.EventContext) !void {
     const text = self.input.composition().bytes;
     const line = switch (slash_route.lineRun(text, info_save.saving(self.panel.saveEffect()), self.upgradePhase())) {
         .awaiting_save => |said| return self.notice.update(.{ .post = said }),
@@ -3825,21 +3821,21 @@ fn runLine(self: *Self) !void {
         self.toPanel(.{ .save = .{ .started = .edit } });
     }
     defer if (line.clears) self.input.clearText();
-    self.slashCommand(text) catch |err| {
+    self.slashCommand(ctx, text) catch |err| {
         if (line.configureEnds(false)) try self.finishConfigure(.{});
         return err;
     };
     if (line.configureEnds(!self.pending.admitsCommand())) try self.finishConfigure(.{});
 }
 
-fn takeRow(self: *Self, shown: *const slash_commands_shared.Shown) !void {
+fn takeRow(self: *Self, ctx: *vxfw.EventContext, shown: *const slash_commands_shared.Shown) !void {
     const draft = self.input.composition();
     const refused = switch (skill_completion.enter(draft.bytes, draft.cursor, shown)) {
         .run => |change| {
             if (!self.pending.admitsCommand()) return self.sayBusy(null, false);
             switch (self.input.replace(.{ .start = change.start, .end = change.end, .text = change.text })) {
                 .refused => |why| self.notice.update(.{ .post = refusedNotice(why) }),
-                else => try self.runLine(),
+                else => try self.runLine(ctx),
             }
             return;
         },
@@ -10926,7 +10922,8 @@ test "SUI-136 a configuring slash line never overwrites a save that awaits Curre
     const self = &held.self;
     self.panel.save = .refreshing;
     try held.keys("/effort high");
-    try self.runLine();
+    var ctx = held.context();
+    try self.runLine(&ctx);
     try std.testing.expectEqual(info_save.Effect.refreshing, self.panel.saveEffect());
     try std.testing.expect(self.pending.command() == null);
     try say_text.expect("! Busy; try again shortly.", self.notice.pending().?);
@@ -10939,7 +10936,8 @@ test "a configuring slash line ends its save at once unless its command waits" {
         const self = &held.self;
         try held.keys("/effort high");
         if (!waits) held.upgrade = .{ .run = .checking };
-        try self.runLine();
+        var ctx = held.context();
+        try self.runLine(&ctx);
         try std.testing.expectEqual(waits, self.pending.command() != null);
         try std.testing.expectEqual(waits, self.panel.saveEffect() == .configure);
     }
@@ -11070,7 +11068,8 @@ test "confirmed model edits are remembered before any status frame with the effo
                     try backend.configure(backend.context, case.edit);
                 } else {
                     try held.keys(case.slash);
-                    try self.runLine();
+                    var ctx = held.context();
+                    try self.runLine(&ctx);
                 }
                 if (self.pending.edit() != null) try self.startQueuedEdit() else try self.startQueuedCommand();
                 try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), self, struct {

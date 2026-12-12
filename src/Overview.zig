@@ -2158,7 +2158,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 return self.menuAnswered(.{ .model_refresh = .{ .work = issued, .at_ns = now, .reply = reply } }, &menu);
             },
         },
-        .mcp => self.root.settings_page.mcp.receive(if (outcome) |_| answer.mcp else |err| err),
+        .mcp => self.root.updateConnections(.{ .mcp = if (outcome) |_| answer.mcp else |err| err }),
         .saved_connections => {
             self.root.updateConnections(.{ .saved = if (outcome) |_| answer.saved_connections else |_| null });
         },

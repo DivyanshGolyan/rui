@@ -2,10 +2,10 @@ const std = @import("std");
 const hs = @import("host_settings.zig");
 const host = @import("host_start.zig");
 const protocol = @import("protocol.zig");
-const Execution = @import("execution_owner.zig").Execution;
+const Lifecycle = @import("server_host.zig").Lifecycle;
 const Failure = @import("start_report.zig").Failure;
 const Store = @import("store.zig").Store;
-const Auth = @import("mcp/Auth.zig");
+const Auth = @import("McpAuth.zig");
 const auth_file = @import("mcp/auth_file.zig");
 const commands = @import("mcp_commands.zig");
 const Relist = @import("server_mcp_relist.zig").Relist;
@@ -33,12 +33,16 @@ pub const Manager = struct {
     process: std.process.Init,
     saved_directory: ?[]const u8,
     settings: *hs.Settings,
-    execution: *Execution,
+    relist: *Relist,
+    lifecycle: *Lifecycle,
     store: *Store,
     auth: Auth,
     mutex: std.Io.Mutex = .init,
 
-    pub fn init(process: std.process.Init, saved_directory: ?[]const u8, original: *const hs.Settings, execution: *Execution, store: *Store, sign_ins: ?[]const u8) !Manager {
+    pub fn start(source: ?std.process.Init, directory: []const u8, persistent: bool, original: *const hs.Settings, relist: *Relist, lifecycle: *Lifecycle, store: *Store, sign_ins: ?[]const u8) !?*Manager {
+        const process = source orelse return null;
+        const manager = try process.gpa.create(Manager);
+        errdefer process.gpa.destroy(manager);
         const copy = try process.gpa.create(hs.Settings);
         errdefer process.gpa.destroy(copy);
         copy.* = .{};
@@ -46,19 +50,22 @@ pub const Manager = struct {
         copy.network = original.network;
         copy.execution.background_after_ms = original.execution.background_after_ms;
         try hs.copyMcp(copy, original, process.gpa);
-        return .{ .process = process, .saved_directory = saved_directory, .settings = copy, .execution = execution, .store = store, .auth = .{ .init = process, .directory = sign_ins orelse "", .on_signed_in = .{ .context = execution, .notify = onSignedIn } } };
+        manager.* = .{ .process = process, .saved_directory = if (persistent) directory else null, .settings = copy, .relist = relist, .lifecycle = lifecycle, .store = store, .auth = .{ .init = process, .directory = sign_ins orelse "", .on_signed_in = .{ .context = manager, .notify = onSignedIn } } };
+        return manager;
     }
 
-    pub fn deinit(self: *Manager) void {
+    pub fn stop(active: ?*Manager) void {
+        const self = active orelse return;
+        defer self.process.gpa.destroy(self);
         self.auth.deinit();
         self.settings.deinit();
         self.process.gpa.destroy(self.settings);
     }
 
     fn onSignedIn(context: *anyopaque, url: []const u8) void {
-        const execution: *Execution = @ptrCast(@alignCast(context));
-        if (execution.relist) |owner| owner.signedIn(url);
-        execution.lifecycle.wakeDispatch();
+        const self: *Manager = @ptrCast(@alignCast(context));
+        self.relist.signedIn(url);
+        self.lifecycle.wakeDispatch();
     }
 
     pub fn execute(self: *Manager, allocator: Allocator, bytes: []const u8) ![]const u8 {
@@ -68,7 +75,7 @@ pub const Manager = struct {
         const request = Command.parse(arena, bytes) catch |err| return refusal(allocator, @errorName(err));
         self.mutex.lockUncancelable(self.process.io);
         defer self.mutex.unlock(self.process.io);
-        if (!self.execution.lifecycle.launchAllowed()) return refusal(allocator, "Host is stopping");
+        if (!self.lifecycle.launchAllowed()) return refusal(allocator, "Host is stopping");
         var failure: Failure = .init(.settings_invalid, "Invalid server configuration");
         const link = self.apply(arena, request, &failure) catch |err| return refusal(allocator, switch (err) {
             error.SettingsInvalid => failure.message.slice(),
@@ -122,7 +129,8 @@ pub const Manager = struct {
             .list, .get => {},
             .reload => {
                 var asks: [hs.max_mcp_servers]Relist.Asked = undefined;
-                if (self.execution.askMcpLists(request.name, &asks) == 0 and current != null) return error.ServerNotActive;
+                if (self.relist.askAll(request.name, &asks) == 0 and current != null) return error.ServerNotActive;
+                self.lifecycle.wakeDispatch();
             },
             .sign_in, .sign_out => {
                 const server = current.?;
@@ -141,9 +149,8 @@ pub const Manager = struct {
     }
 
     fn reconcile(self: *Manager, settings: *const hs.Settings, name: []const u8, force: bool) !void {
-        const owner = self.execution.relist orelse return error.McpUnavailable;
-        try owner.reconcile(settings, name, force);
-        self.execution.lifecycle.wakeDispatch();
+        try self.relist.reconcile(settings, name, force);
+        self.lifecycle.wakeDispatch();
     }
 
     fn edit(self: *Manager, arena: Allocator, request: Command, current: ?*hs.McpServer, failure: *Failure) !void {
@@ -197,7 +204,7 @@ pub const Manager = struct {
     }
 
     fn writeServer(self: *Manager, arena: Allocator, writer: *Writer, name: []const u8, server: *const hs.McpServer) !void {
-        const snapshot = if (self.execution.relist) |owner| owner.inspectServer(name) else null;
+        const snapshot = self.relist.inspectServer(name);
         const state = if (!server.enabled.value) "disabled" else if (snapshot) |s| @tagName(s.status) else "disconnected";
         try writer.writeAll("{\"name\":");
         try std.json.Stringify.value(name, .{}, writer);

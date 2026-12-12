@@ -609,7 +609,7 @@ test "a configured client signs in without registering, and its secret goes to t
     try std.testing.expectEqualStrings("own-secret", stored.client().secret.?);
 }
 
-fn browserAnswer(auth: *@import("Auth.zig"), url: []const u8, link: []const u8, issuer_port: u16, answer: []const u8, status: u16) !void {
+fn browserAnswer(auth: *@import("../McpAuth.zig"), url: []const u8, link: []const u8, issuer_port: u16, answer: []const u8, status: u16) !void {
     const io = std.testing.io;
     var buffer: [1024]u8 = undefined;
     const callback = try TestPerson.callback(&buffer, link, answer, issuer_port);
@@ -632,7 +632,7 @@ fn browserAnswer(auth: *@import("Auth.zig"), url: []const u8, link: []const u8, 
 }
 
 test "Host sign-in returns a browser link, stores the callback, revokes and cancels pending work" {
-    const Auth = @import("Auth.zig");
+    const Auth = @import("../McpAuth.zig");
     const hs = @import("../host_settings.zig");
     const gpa = std.testing.allocator;
     const io = std.testing.io;

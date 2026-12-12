@@ -1,11 +1,11 @@
 const std = @import("std");
-const hs = @import("../host_settings.zig");
-const Target = @import("AuthTarget.zig");
-const flow = @import("sign_in_flow.zig");
-const registration = @import("../oauth/registration.zig");
-const loopback = @import("../oauth/loopback.zig");
-const signal_stack = @import("../signal_stack.zig");
-const Failure = @import("../start_report.zig").Failure;
+const hs = @import("host_settings.zig");
+const Target = @import("McpAuthTarget.zig");
+const flow = @import("mcp/sign_in_flow.zig");
+const registration = @import("oauth/registration.zig");
+const loopback = @import("oauth/loopback.zig");
+const signal_stack = @import("signal_stack.zig");
+const Failure = @import("start_report.zig").Failure;
 const Auth = @This();
 
 init: std.process.Init,

@@ -65,6 +65,7 @@ pub const Prepared = struct {
 pub const DropMode = enum { none, before_admission, during_admission, after_commit };
 
 pub const Shared = struct {
+    mcp_management: ?*@import("mcp_management.zig").Manager = null,
     io: std.Io,
     allocator: std.mem.Allocator,
     lease: *platform.StoreLease,
@@ -137,6 +138,7 @@ pub const Replies = struct {
             .probes = shared.probes,
             .retention = shared.retention,
             .execution = execution_state,
+            .mcp_management = shared.mcp_management,
             .scratch_used = shared.scratch_used,
             .instance = facts.instance,
             .intake_capacity = facts.intake_capacity,

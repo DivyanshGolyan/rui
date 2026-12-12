@@ -51,7 +51,7 @@ fn CallsFor(comptime Manager: type) type {
             fn work(self: *Job) void {
                 self.result = execute(self.manager, self.arena.allocator(), self.list, self.arguments);
                 self.done.store(true, .release);
-                self.attempt.parts.lifecycle.wakeDispatch();
+                self.attempt.wakeDispatch();
             }
 
             fn finish(self: *Job) void {
