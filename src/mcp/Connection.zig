@@ -201,6 +201,10 @@ pub fn state(self: *const Connection) State {
     return self.status;
 }
 
+pub fn partialFrameBytes(self: *const Connection) usize {
+    return self.inbound.items.len;
+}
+
 pub fn stderr(self: *const Connection) []const u8 {
     return self.diagnostic[0..self.diagnostic_len];
 }
