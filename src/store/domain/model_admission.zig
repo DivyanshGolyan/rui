@@ -1988,6 +1988,7 @@ pub const AdmitModel = struct {
                         .cutoff = selection.cutoff.get(),
                         .first = first_admission,
                     };
+                    std.debug.print("FACTS-DEBUG totals={any} agents={d} instr={d} base={d} sel={d}/{d}/{d} turn={?d} retry={}\n", .{ historyTotals(facts), facts.agents_md_bytes, facts.instructions_bytes, facts.baseline_instructions_bytes, selection.message_bytes, selection.message_parts, selection.skill_bytes, selection.turn_id, selection.session_retry });
                     weighed = switch (history_totals.uncovered(historyTotals(facts), .{
                         .covered = coverage.covered,
                         .frontier = coverage.frontier,
@@ -1998,7 +1999,10 @@ pub const AdmitModel = struct {
                         .parts = selection.message_parts,
                     })) {
                         .unknown => .{ .plain = args },
-                        .parts => .{ .decided = .{ .args = args, .uncovered = null } },
+                        .parts => blk: {
+                            std.debug.print("DECIDE-DEBUG parts\n", .{});
+                            break :blk .{ .decided = .{ .args = args, .uncovered = null } };
+                        },
                         .bytes => |bytes| .{ .decided = .{ .args = args, .uncovered = bytes } },
                     };
                 },
