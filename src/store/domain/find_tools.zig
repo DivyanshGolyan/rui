@@ -66,12 +66,12 @@ const LoadedNames = struct {
     names: command_input.ToolsField = .{ .state = .value },
     invalid: bool = false,
 
-    fn queue(self: *LoadedNames, r: *transition.Round(FindTools), source: u64, host: u64) void {
+    fn queue(self: *LoadedNames, r: anytype, source: u64, host: u64) void {
         self.selection = .{ .saved = .of(&self.names) };
         self.selection.saved.queueWithMcp(r, source, host);
     }
 
-    fn select(self: *LoadedNames, r: *transition.Round(FindTools), arena: std.mem.Allocator) !void {
+    fn select(self: *LoadedNames, r: anytype, arena: std.mem.Allocator) !void {
         const selected = try self.selection.saved.selection(try arena.create(tool_set.SelectionDetail));
         self.selection = .{ .selected = selected };
         tool_set.lookupSelection(r, &self.selection.selected);
