@@ -119,14 +119,15 @@ pub const Listen = struct {
         return earliest;
     }
 
-    pub fn reprobe(self: *Listen, index: usize) void {
-        self.lines[index].reprobe();
-    }
-
-    pub fn reconnect(self: *Listen, index: usize, now_ms: u64) void {
-        self.observed_ms = now_ms;
-        _ = self.lines[index].step(.reconnect, now_ms, 0);
-        self.settleCell(index);
+    pub fn reset(self: *Listen, index: usize, reason: union(enum) { reprobe, reconnect: u64 }) void {
+        switch (reason) {
+            .reprobe => self.lines[index].reprobe(),
+            .reconnect => |now_ms| {
+                self.observed_ms = now_ms;
+                _ = self.lines[index].step(.reconnect, now_ms, 0);
+                self.settleCell(index);
+            },
+        }
     }
 
     pub fn state(self: *const Listen, index: usize) listen.State {

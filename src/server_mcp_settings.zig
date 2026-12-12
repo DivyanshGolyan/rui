@@ -32,6 +32,45 @@ pub const Registry = struct {
         for (self.slice(), 0..) |server, index| if (std.mem.eql(u8, server.name(), name)) return index;
         return null;
     }
+
+    pub fn service(self: *const Registry, gpa: std.mem.Allocator, now_ms: u64) std.StaticBitSet(hs.max_mcp_servers) {
+        var ready: std.StaticBitSet(hs.max_mcp_servers) = .empty;
+        for (self.slice(), 0..) |server, index| {
+            if (server.fallback) |old| _ = old.service(gpa, now_ms);
+            if (server.service(gpa, now_ms)) ready.set(index);
+        }
+        var retired = self.retired;
+        while (retired) |server| : (retired = server.next_retired) {
+            if (server.pins != 0) _ = server.service(gpa, now_ms);
+        }
+        return ready;
+    }
+
+    pub fn wakeAt(self: *const Registry) ?u64 {
+        var earliest: ?u64 = null;
+        for (self.slice()) |server| {
+            if (server.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
+            if (server.fallback) |old| {
+                if (old.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
+            }
+        }
+        var retired = self.retired;
+        while (retired) |server| : (retired = server.next_retired) {
+            if (server.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
+        }
+        return earliest;
+    }
+
+    pub fn pollfds(self: *const Registry, fds: *[hs.max_mcp_servers * pollfds_per_child]std.posix.pollfd) []std.posix.pollfd {
+        var polled: usize = 0;
+        for (self.slice()) |server| {
+            const child_fds = server.pollfds();
+            if (child_fds[0].fd < 0) continue;
+            @memcpy(fds[polled..][0..child_fds.len], &child_fds);
+            polled += child_fds.len;
+        }
+        return fds[0..polled];
+    }
 };
 
 pub const Server = struct {
@@ -39,7 +78,6 @@ pub const Server = struct {
     fallback: ?*Server = null,
     next_retired: ?*Server = null,
     dynamic: bool = false,
-    auth_required: bool = false,
     listing_generation: ?u64 = null,
 
     label: protocol.Bounded(hs.max_mcp_name_bytes) = .{},
@@ -195,21 +233,21 @@ pub const Server = struct {
         };
     }
 
-    pub fn service(self: *Server, gpa: std.mem.Allocator, now_ms: u64) bool {
+    fn service(self: *Server, gpa: std.mem.Allocator, now_ms: u64) bool {
         return switch (self.transport) {
             .http => false,
             .stdio => |*stdio| stdio.service(gpa, self.name(), now_ms),
         };
     }
 
-    pub fn wakeAt(self: *const Server) ?u64 {
+    fn wakeAt(self: *const Server) ?u64 {
         return switch (self.transport) {
             .http => null,
             .stdio => |*stdio| if (stdio.connection) |connection| connection.wakeAt() else stdio.lifecycle.wakeAt(),
         };
     }
 
-    pub fn pollfds(self: *const Server) [pollfds_per_child]std.posix.pollfd {
+    fn pollfds(self: *const Server) [pollfds_per_child]std.posix.pollfd {
         return switch (self.transport) {
             .http => @splat(.{ .fd = -1, .events = 0, .revents = 0 }),
             .stdio => |*stdio| if (stdio.connection) |connection| connection.pollfds() else @splat(.{ .fd = -1, .events = 0, .revents = 0 }),
@@ -316,6 +354,28 @@ const StdioLaunch = struct {
     }
 };
 
+pub const Live = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    connections: Connections,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, connections: *Connections, registry: *Registry) Live {
+        connections.live = registry;
+        return .{ .allocator = allocator, .io = io, .connections = connections.* };
+    }
+
+    pub fn prepare(self: *const Live, settings: *const hs.Settings, index: usize) !*Server {
+        const gpa = self.allocator;
+        const dest = try gpa.create(Server);
+        errdefer gpa.destroy(dest);
+        const transport = if (settings.tools.mcp.slice()[index].stdio == null) try Connections.createClient(gpa, self.io, self.connections.trust, self.connections.proxy) else null;
+        errdefer if (transport) |owned| Connections.destroyClient(gpa, owned);
+        try self.connections.configure(gpa, self.io, dest, settings, index, transport);
+        dest.dynamic = true;
+        return dest;
+    }
+};
+
 pub const Connections = struct {
     servers: []Server = &.{},
     http_client: ?*Transport = null,
@@ -375,16 +435,6 @@ pub const Connections = struct {
                 dest.transport.http.sign_in = signed;
             };
         }
-    }
-
-    pub fn createServer(self: Connections, gpa: std.mem.Allocator, io: std.Io, settings: *const hs.Settings, index: usize) !*Server {
-        const dest = try gpa.create(Server);
-        errdefer gpa.destroy(dest);
-        const transport = if (settings.tools.mcp.slice()[index].stdio == null) try createClient(gpa, io, self.trust, self.proxy) else null;
-        errdefer if (transport) |owned| destroyClient(gpa, owned);
-        try self.configure(gpa, io, dest, settings, index, transport);
-        dest.dynamic = true;
-        return dest;
     }
 
     pub fn dispose(gpa: std.mem.Allocator, server: *Server) void {

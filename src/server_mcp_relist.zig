@@ -43,7 +43,7 @@ pub const Relist = struct {
     listen: Listen,
 
     io: ?std.Io = null,
-    connections: Connections = .{},
+    live: server_mcp_settings.Live = undefined,
     mutex: std.Io.Mutex = .init,
     edits: [hs.max_mcp_servers * 2]?Edit = @splat(null),
     dynamic_count: std.atomic.Value(usize) = .init(0),
@@ -59,8 +59,7 @@ pub const Relist = struct {
 
     pub fn enableLive(self: *Relist, io: std.Io, connections: *Connections) void {
         self.io = io;
-        connections.live = &self.servers;
-        self.connections = connections.*;
+        self.live = .init(self.allocator, io, connections, &self.servers);
     }
 
     pub fn lock(self: *Relist) void {
@@ -93,7 +92,7 @@ pub const Relist = struct {
     }
 
     pub fn reconcile(self: *Relist, settings: *const hs.Settings, name: []const u8, force: bool) !void {
-        const io = self.io orelse return error.McpUnavailable;
+        if (self.io == null) return error.McpUnavailable;
         var edit: Edit = .{ .label = .{}, .target = null, .force = force };
         try edit.label.set(name);
         for (settings.tools.mcp.slice(), 0..) |*config, index| {
@@ -103,7 +102,7 @@ pub const Relist = struct {
                 return error.McpQueueFull;
             }
             errdefer _ = self.dynamic_count.fetchSub(1, .acq_rel);
-            edit.target = try self.connections.createServer(self.allocator, io, settings, index);
+            edit.target = try self.live.prepare(settings, index);
             break;
         }
         errdefer if (edit.target) |server| self.dispose(server);
@@ -153,7 +152,6 @@ pub const Relist = struct {
         var link = &self.servers.retired;
         while (link.*) |server| {
             if (mode == .serving and server.pins != 0) {
-                _ = server.service(self.allocator, now_ms);
                 link = &server.next_retired;
                 continue;
             }
@@ -345,7 +343,6 @@ pub const Relist = struct {
         const slot = &self.slots[index];
         const view = &self.views[index];
         const packed_status: Packed = .{ .state = @backingInt(slot.state), .last = @backingInt(slot.last), .listen = @backingInt(self.listen.state(index)), .tools = @intCast(self.tools[index]), .left_out = self.left_out[index] };
-        view.auth_required.store(self.servers.entries[index].auth_required, .release);
         view.status.store(@bitCast(packed_status), .release);
         view.finished.store(slot.finished, .release);
     }
@@ -357,8 +354,8 @@ pub const Relist = struct {
 
     pub fn wakeAt(self: *const Relist) ?u64 {
         var earliest: ?u64 = self.listen.wakeAt(self.servers.slice());
+        if (self.servers.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
         for (self.slots[0..self.servers.len], self.servers.slice()) |*slot, server| {
-            if (server.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
             if (server.link() != .probing) {
                 if (slot.wakeAt()) |at| earliest = if (earliest) |prior| @min(prior, at) else at;
             }
@@ -378,24 +375,18 @@ pub const Relist = struct {
             if (failure) |err| return err;
             if (self.firstAttemptsEnded()) break;
             var fds: [hs.max_mcp_servers * server_mcp_settings.pollfds_per_child]std.posix.pollfd = undefined;
-            var polled: usize = 0;
+            const polled = self.servers.pollfds(&fds);
             var http_client: ?*Transport = null;
             for (self.pending[0..self.servers.len], held[0..self.servers.len]) |slot_pending, waiting| if (slot_pending) |pending| if (!waiting) {
                 if (pending.httpClient()) |client| http_client = client;
             };
-            for (self.servers.slice()) |server| {
-                const child_fds = server.pollfds();
-                if (child_fds[0].fd < 0) continue;
-                @memcpy(fds[polled..][0..child_fds.len], &child_fds);
-                polled += child_fds.len;
-            }
-            if (polled == 0) {
-                if (http_client) |client| client.wait(100) else _ = std.posix.poll(fds[0..0], 100) catch {};
-            } else _ = std.posix.poll(fds[0..polled], if (http_client != null) 5 else 100) catch {};
+            if (polled.len == 0) {
+                if (http_client) |client| client.wait(100) else _ = std.posix.poll(polled, 100) catch {};
+            } else _ = std.posix.poll(polled, if (http_client != null) 5 else 100) catch {};
         }
         try self.publish(store, saved, held[0..self.servers.len]);
         const now_ms = server_mcp_settings.nowMs(io);
-        for (0..self.servers.len) |index| if (held[index]) self.settleListed(index, now_ms);
+        for (0..self.servers.len) |index| if (held[index]) self.settle(index, .listed, now_ms);
         for (0..self.servers.len) |index| self.publishView(index);
     }
 
@@ -431,19 +422,18 @@ pub const Relist = struct {
             failure.* = err;
             return false;
         };
-        for (self.servers.slice(), 0..) |server, index| {
-            if (server.fallback) |old| _ = old.service(self.allocator, now_ms);
-            if (server.service(self.allocator, now_ms)) {
-                if (self.held == null) _ = self.ask(index);
-                self.listen.reconnect(index, now_ms);
-                progress = true;
-            }
+        var ready = self.servers.service(self.allocator, now_ms);
+        while (ready.findFirstSet()) |index| {
+            ready.unset(index);
+            if (self.held == null) _ = self.ask(index);
+            self.listen.reset(index, .{ .reconnect = now_ms });
+            progress = true;
         }
         for (0..self.servers.len) |index| {
             const want = self.asks[index].load(.acquire);
             if (want != self.reprobed[index]) {
                 self.reprobed[index] = want;
-                self.listen.reprobe(index);
+                self.listen.reset(index, .reprobe);
             }
         }
         if (self.held == null) {
@@ -483,7 +473,7 @@ pub const Relist = struct {
                         self.settle(index, .failed, now_ms);
                         return progress;
                     };
-                    self.settleListed(index, now_ms);
+                    self.settle(index, .listed, now_ms);
                 },
                 .failed => {
                     self.diagnoseFailure(index);
@@ -495,20 +485,22 @@ pub const Relist = struct {
                 slot.begin();
                 self.publishView(index);
                 progress = true;
-                self.pending[index] = self.startList(index, now_ms);
+                self.pending[index] = self.startList(index, now_ms) catch {
+                    self.diagnoseFailure(index);
+                    self.settle(index, .authentication_required, now_ms);
+                    continue;
+                };
                 if (self.pending[index] == null) {
                     self.diagnoseFailure(index);
-                    slot.end(.failed, now_ms);
-                    self.publishView(index);
+                    self.settle(index, .failed, now_ms);
                 }
             }
         }
         return progress;
     }
 
-    fn startList(self: *Relist, index: usize, now_ms: u64) ?*offered.Pending {
+    fn startList(self: *Relist, index: usize, now_ms: u64) error{AuthenticationRequired}!?*offered.Pending {
         const server = self.servers.entries[index];
-        server.auth_required = false;
         server.listing_generation = null;
         const target: Listing.Target = switch (server.link()) {
             .http => switch (server.httpTarget() orelse return null) {
@@ -517,10 +509,7 @@ pub const Relist = struct {
                     break :ready .{ .http = ready.server };
                 },
                 .hold => return null,
-                .sign_in => {
-                    server.auth_required = true;
-                    return null;
-                },
+                .sign_in => return error.AuthenticationRequired,
             },
             .connected => |connection| .{ .stdio = connection },
             .probing, .unavailable => return null,
@@ -528,26 +517,27 @@ pub const Relist = struct {
         return offered.Pending.start(self.allocator, target, server.name(), server_mcp_settings.client, now_ms);
     }
 
-    fn settleListed(self: *Relist, index: usize, now_ms: u64) void {
-        if (self.slots[index].last == .failed) self.listen.reprobe(index);
-        const pending = self.pending[index].?;
-        const outcome: relist.Outcome = .{ .listed = .{
-            .ttl_ms = pending.ttlMs(),
-            .seed = relist.mix(self.seed, index, self.slots[index].started, now_ms),
-        } };
-        self.settle(index, outcome, now_ms);
-    }
-
-    fn settle(self: *Relist, index: usize, outcome: relist.Outcome, now_ms: u64) void {
+    fn settle(self: *Relist, index: usize, result: enum { listed, failed, authentication_required }, now_ms: u64) void {
         const server = self.servers.entries[index];
-        if (outcome == .listed) {
-            if (server.fallback) |old| self.retire(old);
-            server.fallback = null;
-        } else if (self.pending[index].?.listing.auth_refusal) |refusal| {
-            server.auth_required = true;
-            if (server.listing_generation) |generation| server.transport.http.sign_in.?.refused(generation, if (refusal == .unauthorized) .unauthorized else .insufficient_scope);
+        const pending = self.pending[index];
+        const refusal = if (pending) |list| list.listing.auth_refusal else null;
+        const outcome: relist.Outcome = switch (result) {
+            .listed => listed: {
+                if (self.slots[index].last == .failed) self.listen.reset(index, .reprobe);
+                if (server.fallback) |old| self.retire(old);
+                server.fallback = null;
+                break :listed .{ .listed = .{
+                    .ttl_ms = pending.?.ttlMs(),
+                    .seed = relist.mix(self.seed, index, self.slots[index].started, now_ms),
+                } };
+            },
+            .failed, .authentication_required => .failed,
+        };
+        if (refusal) |reason| {
+            if (server.listing_generation) |generation| server.transport.http.sign_in.?.refused(generation, if (reason == .unauthorized) .unauthorized else .insufficient_scope);
         }
-        self.pending[index].?.finish();
+        self.views[index].auth_required.store(result == .authentication_required or refusal != null, .release);
+        if (pending) |list| list.finish();
         self.pending[index] = null;
         self.slots[index].end(outcome, now_ms);
         self.publishView(index);
