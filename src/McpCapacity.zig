@@ -6,7 +6,17 @@ const Lifecycle = @import("server_host.zig").Lifecycle;
 const os = @import("os");
 const Self = @This();
 
-pub const Use = enum { child, http, startup_http, auth };
+pub const Use = enum {
+    child,
+    http,
+    startup_http,
+    auth,
+
+    pub fn of(server: *const settings.Server) Use {
+        if (server.transport != .http) return .child;
+        return if (server.dynamic) .http else .startup_http;
+    }
+};
 const Counts = std.EnumArray(Use, usize);
 
 io: std.Io,
@@ -20,7 +30,7 @@ refresh: bool = false,
 
 pub fn init(io: std.Io, room: usize, servers: []const settings.Server) Self {
     var self = Self{ .io = io, .room = room };
-    for (servers) |*server| self.counts.getPtr(server.capacityUse()).* += 1;
+    for (servers) |*server| self.counts.getPtr(Use.of(server)).* += 1;
     return self;
 }
 
