@@ -1264,12 +1264,13 @@ const Judge = struct {
 
 const EventType = enum { added, done, completed, error_event, failed, incomplete, unsupported, other };
 
-const Key = enum { type, output_index, item, response, code, @"error", message, detail, status, id, model, output, usage, incomplete_details, reason, input_tokens, output_tokens, input_tokens_details, cached_tokens, phase, name, call_id, arguments, element, other };
+const Key = enum { type, output_index, item, response, code, @"error", message, detail, status, id, model, output, usage, incomplete_details, reason, input_tokens, output_tokens, input_tokens_details, cached_tokens, cache_write_tokens, phase, name, call_id, arguments, element, other };
 
 const EventKey = enum { type, output_index, item, response, code, @"error", message, detail };
 const ReportKey = enum { code, type, message, detail };
 const ResponseKey = enum { status, id, model, output, usage, @"error", incomplete_details };
 const UsageKey = enum { input_tokens, output_tokens, input_tokens_details };
+const DetailKey = enum { cached_tokens, cache_write_tokens };
 const ItemKey = enum { type, id, phase, name, call_id, arguments };
 
 fn subset(comptime T: type, key: Key) ?T {
@@ -1395,7 +1396,7 @@ pub const InterpretScratch = struct {
     details_reason: Named,
     item: std.enums.EnumArray(ItemKey, Named),
     usage: std.enums.EnumArray(UsageKey, Named),
-    cached: Named,
+    details: std.enums.EnumArray(DetailKey, Named),
     judge: Judge,
     failed: codec_abi.Failed,
 
@@ -1403,11 +1404,10 @@ pub const InterpretScratch = struct {
         self.type = null;
         self.path = @splat(.other);
         self.in_item = false;
-        inline for (.{ &self.outer.values, &self.nested.values, &self.response.values, &self.response_error.values, &self.item.values, &self.usage.values }) |values| {
+        inline for (.{ &self.outer.values, &self.nested.values, &self.response.values, &self.response_error.values, &self.item.values, &self.usage.values, &self.details.values }) |values| {
             for (values) |*member| member.count = 0;
         }
         self.details_reason.count = 0;
-        self.cached.count = 0;
         self.judge.reset(operation);
         self.failed = .{ .reason = .reported_provider_failure, .refusal = null, .report = .{ .code = null, .message = null } };
     }
@@ -1448,8 +1448,8 @@ pub const InterpretScratch = struct {
                 .usage => if (subset(UsageKey, path[3])) |name| self.usage.getPtr(name).begin(reader),
                 else => {},
             },
-            4 => if (path[1] == .response and path[2] == .usage and path[3] == .input_tokens_details and path[4] == .cached_tokens) {
-                self.cached.begin(reader);
+            4 => if (path[1] == .response and path[2] == .usage and path[3] == .input_tokens_details) {
+                if (subset(DetailKey, path[4])) |name| self.details.getPtr(name).begin(reader);
             },
             else => {},
         }
@@ -1492,8 +1492,8 @@ pub const InterpretScratch = struct {
                 .usage => if (subset(UsageKey, path[3])) |name| self.usage.getPtr(name).end(reader, kind),
                 else => {},
             },
-            4 => if (path[1] == .response and path[2] == .usage and path[3] == .input_tokens_details and path[4] == .cached_tokens) {
-                self.cached.end(reader, kind);
+            4 => if (path[1] == .response and path[2] == .usage and path[3] == .input_tokens_details) {
+                if (subset(DetailKey, path[4])) |name| self.details.getPtr(name).end(reader, kind);
             },
             else => {},
         }
@@ -1672,13 +1672,17 @@ fn usageCounts(scratch: *const InterpretScratch) ?codec_abi.Usage {
     const members = &scratch.usage;
     const input = Named.tokens(members.getPtrConst(.input_tokens).get() catch return null) orelse return null;
     const output = Named.tokens(members.getPtrConst(.output_tokens).get() catch return null) orelse return null;
-    var cached: u64 = 0;
+    var counts: std.enums.EnumArray(DetailKey, u64) = .initFill(0);
     if (members.getPtrConst(.input_tokens_details).get() catch return null) |details| if (details.shape != .null_value) {
         if (details.shape != .object) return null;
-        if (scratch.cached.get() catch return null) |count| cached = Named.tokens(count) orelse return null;
+        for (std.enums.values(DetailKey)) |name| {
+            if (scratch.details.getPtrConst(name).get() catch return null) |count| counts.set(name, Named.tokens(count) orelse return null);
+        }
     };
-    if (cached > input) return null;
-    return .{ .uncached = input - cached, .cache_read = cached, .cache_write = 0, .output = output };
+    const cached = counts.get(.cached_tokens);
+    const written = counts.get(.cache_write_tokens);
+    if (cached > input or written > input - cached) return null;
+    return .{ .uncached = input - cached - written, .cache_read = cached, .cache_write = written, .output = output };
 }
 
 fn streamError(scratch: *InterpretScratch, data: []const u8, reported: ?*const Named, nested: ?*const std.enums.EnumArray(ReportKey, Named), typed: enum { typed, untyped }) Failure!noreturn {
@@ -2291,6 +2295,29 @@ test "a function call, a reasoning item and the output list walk as acceptance s
         \\finish null
         \\
     );
+}
+
+test "usage splits input tokens into uncached, cache reads and cache writes" {
+    const Row = struct { usage: []const u8, want: ?codec_abi.Usage };
+    const rows = [_]Row{
+        .{ .usage = "{\"input_tokens\":10,\"output_tokens\":2}", .want = .{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 2 } },
+        .{ .usage = "{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":null}", .want = .{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 2 } },
+        .{ .usage = "{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4}}", .want = .{ .uncached = 6, .cache_read = 4, .cache_write = 0, .output = 2 } },
+        .{ .usage = "{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cache_write_tokens\":3}}", .want = .{ .uncached = 7, .cache_read = 0, .cache_write = 3, .output = 2 } },
+        .{ .usage = "{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4,\"cache_write_tokens\":6}}", .want = .{ .uncached = 0, .cache_read = 4, .cache_write = 6, .output = 2 } },
+        .{ .usage = "{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":4,\"cache_write_tokens\":7}}", .want = null },
+        .{ .usage = "{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cached_tokens\":11}}", .want = null },
+        .{ .usage = "{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":{\"cache_write_tokens\":\"3\"}}", .want = null },
+        .{ .usage = "{\"input_tokens\":10,\"output_tokens\":2,\"input_tokens_details\":[]}", .want = null },
+    };
+    for (rows, 0..) |row, at| {
+        errdefer std.debug.print("usage row {d}\n", .{at});
+        var buffer: [256]u8 = undefined;
+        const document = try std.fmt.bufPrint(&buffer, "{{\"type\":\"response.completed\",\"response\":{{\"id\":\"r\",\"status\":\"completed\",\"output\":[],\"usage\":{s}}}}}", .{row.usage});
+        var stream = begin(.assistant_response);
+        const event = interpretEvent(&stream, &testing_scratch, document);
+        try std.testing.expectEqual(row.want, event.what.completed.usage.report.counts);
+    }
 }
 
 test "an event that is not JSON fails for the reason validation names" {

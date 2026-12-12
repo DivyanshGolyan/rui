@@ -39,11 +39,12 @@ def previous(api, repo, branch, run_id):
     runs = api(f"repos/{repo}/actions/workflows/check.yml/runs?event=pull_request&branch={branch}"
                f"&status=completed&per_page={LOOKBACK}")["workflow_runs"]
     for run in runs:
-        if run["id"] == run_id or (run.get("head_repository") or {}).get("full_name") != repo:
+        if run["id"] >= run_id or (run.get("head_repository") or {}).get("full_name") != repo:
             continue
         found = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name={ARTIFACT}")["artifacts"]
         if found and not found[0]["expired"]:
             return found[0]["archive_download_url"], run["id"]
+    print(f"No carry-over: no record among earlier runs {[run['id'] for run in runs]}", file=sys.stderr)
     return None, None
 
 

@@ -82,6 +82,11 @@ class CostTest(unittest.TestCase):
             "connection_ms_per_call": 100.0, "server_cpu_ms_per_call": 4.0, "server_wait_ms_per_call": 4.8, "statements_per_call": 12.0})
         self.assertNotIn("server_cpu_ms_per_call", loop_cost.per_call(run("sqlite")))
 
+    def test_per_call_splits_server_cpu_by_target_list_and_counts_commits(self):
+        row = loop_cost.per_call(run(off_list={"statements": 500, "cpu_ms": 300.0, "top": []}, commits=150))
+        self.assertEqual((row["off_list_cpu_ms_per_call"], row["on_list_cpu_ms_per_call"], row["commits_per_call"]),
+                         (3.0, 1.0, 1.5))
+
     def test_compare_gates_loop_server_cpu_and_connection_time(self):
         for head, regressed in (({}, []), ({"loop_s": 4.39}, []), ({"loop_s": 4.5}, ["loop_ms_per_call"]),
                                 ({"server_ms": 500.0}, ["server_cpu_ms_per_call"]), ({"elapsed_s": 10.9}, []),
@@ -148,6 +153,12 @@ class TargetListTest(unittest.TestCase):
         result = loop_cost.off_list(digests)
         self.assertEqual((result["statements"], result["cpu_ms"]), (35, 11.0))
         self.assertEqual([t["count"] for t in result["top"]], [30, 5])
+
+    def test_commits_count_only_commit_digests(self):
+        digests = [{"count": 10, "cpu_ms": 1.0, "statement": "COMMIT"},
+                   {"count": 7, "cpu_ms": 1.0, "statement": "START TRANSACTION"},
+                   {"count": 3, "cpu_ms": 1.0, "statement": "SELECT `commit_seq` FROM `store`"}]
+        self.assertEqual(loop_cost.commits(digests), 10)
 
     def test_digests_cover_only_the_workload_interval(self):
         before = [{"count": 3, "cpu_ms": 1.5, "statement": "SELECT GET_LOCK ( ? , ? )"},
