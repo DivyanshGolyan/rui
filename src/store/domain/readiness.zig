@@ -843,7 +843,7 @@ test "a catch-up reads heads only for Sessions its commit did not hand over, and
                 committed.record(&case.id, .{ .state = .idle, .provider = codex, .importing = true });
                 committed.wrote(&case.id, open, null);
             },
-            .created => committed.created(&case.id),
+            .created => committed.created(&case.id, .idle),
             .evicted, .unread => {},
         };
         committed.rows_moved = rows_moved;

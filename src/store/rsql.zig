@@ -284,8 +284,8 @@ pub const HeadsRead = struct {
         };
     }
 
-    pub fn created(heads: *HeadsRead, ref: *const change_ring.Id) void {
-        heads.record(ref, .{ .state = .idle, .provider = null, .importing = false });
+    pub fn created(heads: *HeadsRead, ref: *const change_ring.Id, state: session_state.State) void {
+        heads.record(ref, .{ .state = state, .provider = null, .importing = false });
     }
 
     pub fn find(heads: *const HeadsRead, ref: *const change_ring.Id) ?Found {
@@ -4541,7 +4541,7 @@ test "a commit's heads answer with the State it wrote, and with nothing once a w
     try std.testing.expectEqual(@as(?session_state.State, .{ .open_actions = 1 }), heads.committed(&"000001".*).?.state);
     try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000002".*));
     try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000003".*));
-    heads.created(&"000004".*);
+    heads.created(&"000004".*, .idle);
     try std.testing.expectEqual(@as(?HeadsRead.Found, .{ .state = .idle }), heads.find(&"000004".*));
     try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000004".*));
     heads.rows_moved = true;

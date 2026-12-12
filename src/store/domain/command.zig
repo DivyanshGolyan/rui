@@ -2207,7 +2207,7 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
                 .session_retry => {
                     const admission_id = try r.identity(.admission_id);
                     r.write(sourced_input.admit_retry, .{ .admission_id = admission_id, .session = session, .key = key, .retry_turn_id = request.retry_offer });
-                    (try r.positions(session)).event(.{ .input_admitted = .{ .admission = admission_id } });
+                    (try r.positions(session)).event(.{ .input_admitted = .{ .admission = admission_id, .at = try r.second() } });
                 },
                 else => unreachable,
             }

@@ -13,7 +13,7 @@ pub fn hostCompactsSql(comptime session: []const u8, comptime revision: []const 
         " AND (hc.compaction_instructions_content_id IS NOT NULL OR hc.codec IN (" ++ summarizingCodecsSql() ++ ")))";
 }
 
-pub fn hostCompacts(codec: provider_name.Codec, has_instructions: bool) bool {
+fn hostCompacts(codec: provider_name.Codec, has_instructions: bool) bool {
     return has_instructions or codecs.summarizes(codec);
 }
 
@@ -23,6 +23,11 @@ fn summarizingCodecsSql() []const u8 {
         if (comptime codecs.summarizes(tag)) out = out ++ (if (out.len == 0) "" else ",") ++ "'" ++ @tagName(tag) ++ "'";
     }
     return out;
+}
+
+pub fn hostWrote(imported: bool, codec: ?provider_name.Codec, has_instructions: bool) bool {
+    const revision_codec = codec orelse return imported;
+    return imported or hostCompacts(revision_codec, has_instructions);
 }
 
 pub fn hostWroteSql(comptime base: []const u8) []const u8 {
@@ -55,4 +60,10 @@ test "one rule says the Host writes a Session's compactions, and an import wrote
     const instructions = comptime hostCompactsSql("base.session_ref", "base.settings_revision");
     try std.testing.expectEqualStrings("(base.import_ordinal IS NOT NULL OR " ++ instructions ++ ")", comptime hostWroteSql("base"));
     try std.testing.expectEqualStrings("CASE WHEN (base.import_ordinal IS NOT NULL OR " ++ instructions ++ ") THEN 2 ELSE 4 END", comptime itemKindSql("base"));
+    for ([_]bool{ false, true }) |imported| for ([_]bool{ false, true }) |has_instructions| {
+        try std.testing.expectEqual(imported, hostWrote(imported, null, has_instructions));
+        for (std.enums.values(provider_name.Codec)) |codec| {
+            try std.testing.expectEqual(imported or hostCompacts(codec, has_instructions), hostWrote(imported, codec, has_instructions));
+        }
+    };
 }

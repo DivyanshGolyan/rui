@@ -95,7 +95,6 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
     const admission_id = try a.identity(.admission_id);
     const positions = try a.positions(target.*);
     const position = try positions.take(1);
-    positions.event(.{ .input_admitted = .{ .admission = admission_id } });
     const source_kind = @backingInt(source.kind());
     switch (source) {
         .action_final => |final| a.write(admit_action_final, .{
@@ -133,6 +132,7 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .sender = peer.session,
         }),
     }
+    positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second() } });
     switch (source) {
         .person, .peer => positions.messageAdmitted(),
         .action_final, .action_value => {},

@@ -172,6 +172,13 @@ pub const Engine = union(Kind) {
         }
     }
 
+    pub inline fn commitKeptOut(e: *const Engine) bool {
+        return switch (e.*) {
+            .sqlite => false,
+            .mysql => |*s| s.commitKeptOut(),
+        };
+    }
+
     pub inline fn appendCommit(e: *Engine) bool {
         return switch (e.*) {
             .sqlite => false,
