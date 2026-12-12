@@ -18,7 +18,8 @@ through. MySQL server cost comes from performance_schema (statement CPU, read be
 after the run, for this run's database only). Each MySQL statement is also matched to the target
 call's statement list (verb and first table in plain shape: no WITH, no subquery, no
 INSERT ... SELECT, at most one JOIN; schema setup is not counted): off_list_statements_per_call is the input every v3.1 PR must lower, and
-compare prints it beside its target of 0. --mysql-sql names a command that reads SQL
+compare prints it beside its target of 0. on_list_cpu_ms_per_call is the server CPU the listed statements
+still cost, and commits_per_call counts COMMITs (passes) per call, which batching must keep low. --mysql-sql names a command that reads SQL
 on stdin and prints tab-separated rows, for example `docker exec -i db mysql -uroot -pPW -N`.
 
 Run on an otherwise idle Linux machine with 4 or more CPUs: the Host gets the lower half of
@@ -182,6 +183,10 @@ def off_list(digests: list, count=15) -> dict:
                     for d in off[:count]]}
 
 
+def commits(digests: list) -> int:
+    return sum(d["count"] for d in digests if d["statement"].strip().upper() == "COMMIT")
+
+
 def due_events(sent_at, now, count):
     if now < sent_at + FIRST_TOKEN_S:
         return 0
@@ -208,6 +213,10 @@ def per_call(run: dict) -> dict:
     if run.get("off_list") is not None:
         row |= {"off_list_statements_per_call": round(run["off_list"]["statements"] / calls, 1),
                 "off_list_cpu_ms_per_call": round(run["off_list"]["cpu_ms"] / calls, 3)}
+        if run.get("server") is not None:
+            row["on_list_cpu_ms_per_call"] = round((run["server"]["cpu_ms"] - run["off_list"]["cpu_ms"]) / calls, 3)
+    if run.get("commits") is not None:
+        row["commits_per_call"] = round(run["commits"] / calls, 2)
     return row
 
 
@@ -505,7 +514,9 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         if mysql:
             run["server"] = server_delta(before_server, mysql.totals())
             run["top_statements"] = mysql.top()
-            run["off_list"] = off_list(digests_delta(before_digests, mysql.digests()))
+            workload = digests_delta(before_digests, mysql.digests())
+            run["off_list"] = off_list(workload)
+            run["commits"] = commits(workload)
         return run
 
 
