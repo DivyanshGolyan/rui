@@ -11,6 +11,22 @@ BASE = '2' * 40
 
 
 class StoreLinuxTest(unittest.TestCase):
+    def test_only_the_socket_directory_is_writable_by_mysql_even_when_a_run_fails(self):
+        with patch.object(linux.subprocess, 'run') as process, patch.object(linux.mysql_server, 'docker') as docker, \
+                patch.object(linux.mysql_server, 'wait_ready'), patch.object(linux.os, 'chmod'):
+            docker.return_value.stdout = '127.0.0.1:1234'
+            with self.assertRaisesRegex(RuntimeError, 'failed run'), linux.mysql_server.fixture_socket('db') as socket:
+                _, ca = linux.mysql_server.start_tls('db', socket, 'pw')
+                root = Path(socket).parent
+                self.assertEqual(Path(ca).parent.parent, root)
+                self.assertNotEqual(Path(ca).parent, Path(socket))
+                command = docker.call_args_list[0].args
+                self.assertIn(f'{socket}:/var/run/mysqld', command)
+                self.assertIn(f'{Path(ca).parent}:/certs:ro', command)
+                raise RuntimeError('failed run')
+            self.assertFalse(root.exists())
+            self.assertEqual(process.call_args.args[0], ['docker', 'rm', '--force', '--volumes', 'db'])
+
     def test_dispatch_accepts_one_kind_of_work_and_only_repository_commits(self):
         with patch.object(linux, 'git', side_effect=['origin/main', BASE, 'origin/topic', '', 'origin/topic', HEAD]):
             self.assertEqual(linux.revisions(HEAD, BASE, ''), {'base': BASE, 'head': HEAD})

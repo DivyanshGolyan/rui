@@ -6,7 +6,6 @@ import secrets
 import shlex
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import loop_cost
@@ -105,14 +104,11 @@ def main(head, base, test, output):
     password = secrets.token_hex(16)
     print(f'::add-mask::{password}', flush=True)
     name = f'rui-store-{os.getpid()}'
-    with tempfile.TemporaryDirectory() as socket:
-        try:
-            if base:
-                benchmark(trees, results, name, socket, password)
-            else:
-                store_test(trees['head'], test, results, name, socket, password)
-        finally:
-            subprocess.run(['docker', 'rm', '--force', '--volumes', name], check=False, capture_output=True)
+    with mysql_server.fixture_socket(name) as socket:
+        if base:
+            benchmark(trees, results, name, socket, password)
+        else:
+            store_test(trees['head'], test, results, name, socket, password)
 
 
 if __name__ == '__main__':

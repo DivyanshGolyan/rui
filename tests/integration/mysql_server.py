@@ -20,6 +20,8 @@ front of a server through that same directory (store_rounds_cases.py).
 import os
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 
 import host_process
 import live_engines
@@ -66,8 +68,19 @@ def start(name, socket_dir, root_password, *arguments, command=()):
            "--volume", f"{socket_dir}:/var/run/mysqld", *arguments, IMAGE, *command, capture_output=True)
 
 
+@contextmanager
+def fixture_socket(name):
+    with tempfile.TemporaryDirectory(prefix="rui-mysql-") as root:
+        socket_dir = os.path.join(root, "socket")
+        os.mkdir(socket_dir)
+        try:
+            yield socket_dir
+        finally:
+            subprocess.run(["docker", "rm", "--force", "--volumes", name], check=False, capture_output=True)
+
+
 def start_tls(name, socket_dir, root_password, *arguments, command=()):
-    certs = os.path.join(socket_dir, "certs")
+    certs = os.path.join(os.path.dirname(socket_dir), "certs")
     os.mkdir(certs)
     subprocess.run(["openssl", "req", "-new", "-x509", "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
                     "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", os.path.join(certs, "server.key"),

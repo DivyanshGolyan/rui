@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 import os
 import secrets
-import shutil
 import subprocess
 import sys
-import tempfile
 
 import host_process
 import mysql_server
@@ -15,8 +13,7 @@ def main():
     test = os.path.abspath(sys.argv[1])
     password, root_password = secrets.token_hex(16), secrets.token_hex(16)
     name = f"rui-mysql-wire-{os.getpid()}"
-    socket_dir = tempfile.mkdtemp(prefix="rui-mysql-")
-    try:
+    with mysql_server.fixture_socket(name) as socket_dir:
         port, ca = mysql_server.start_tls(name, socket_dir, root_password, "--env", "MYSQL_DATABASE=rui",
                                           "--env", "MYSQL_USER=rui", "--env", f"MYSQL_PASSWORD={password}")
         env = dict(os.environ, RUI_MYSQL_SOCKET=mysql_server.socket_path(socket_dir), RUI_MYSQL_PORT=port,
@@ -26,9 +23,6 @@ def main():
         if result.returncode != 0:
             print(docker("logs", name, capture_output=True).stderr[-4000:], file=sys.stderr)
         return result.returncode
-    finally:
-        subprocess.run(["docker", "rm", "--force", "--volumes", name], capture_output=True)
-        shutil.rmtree(socket_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
