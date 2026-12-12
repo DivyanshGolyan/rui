@@ -87,6 +87,7 @@ pub const HistoricalContent = struct {
 pub const ModelOperationKind = output_format.ModelOperationKind;
 
 pub const HistoricalSettings = struct {
+    saved_prefix: ?PrefixSeal = null,
     operation: ModelOperationKind = .assistant_response,
     compaction_trigger: ?u64 = null,
     output_reservation: u64 = 0,
@@ -773,11 +774,12 @@ const historical_settings = rsql.Read(.{
     .sql = "SELECT r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
         tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
         operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
-        "o.starting_effort," ++
+        "o.starting_effort,state.prefix_seal," ++
         content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
         content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
         content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++ " " ++
-        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
+        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state state ON state.session_ref=o.session_ref " ++
+        "JOIN session_revision r ON r.session_ref=o.session_ref " ++
         "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
         content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
         content_domain.Field.join("summary_instructions", "r.compaction_instructions_content_id") ++ "WHERE o.operation_id=?1",
@@ -800,6 +802,7 @@ const historical_settings = rsql.Read(.{
         plain_codec: bool,
         purpose: u8,
         starting_effort: ?model_capability.ReasoningEffort,
+        prefix_seal: ?[prefix_seal.encoded_bytes]u8,
         instructions_ref: rsql.Positive,
         instructions_length: ?u64,
         instructions_digest: ?[32]u8,
@@ -972,6 +975,7 @@ pub const SettingsRead = struct {
         out.reasoning_effort = row.reasoning_effort;
         out.effort_update = row.effort_update;
         out.starting_effort = row.starting_effort;
+        out.saved_prefix = try decodePrefixSeal(row.prefix_seal);
         out.provider = row.provider;
         out.codec = std.meta.stringToEnum(provider_name.Codec, row.codec.slice()) orelse return error.CorruptStore;
         if (!row.plain_codec) return error.CorruptStore;
@@ -1080,7 +1084,11 @@ pub fn prefixSealOf(a: *ReadAccess, binding: AttemptBinding) !?PrefixSeal {
     var row: session_prefix_seal.Row = undefined;
     a.read(session_prefix_seal, .{ .operation = binding.operation_id }, &row);
     try store_access.runAs(a, error.CorruptStore);
-    const bytes = row.prefix_seal orelse return null;
+    return decodePrefixSeal(row.prefix_seal);
+}
+
+fn decodePrefixSeal(encoded: ?[prefix_seal.encoded_bytes]u8) error{CorruptStore}!?PrefixSeal {
+    const bytes = encoded orelse return null;
     return try PrefixSeal.decode(&bytes);
 }
 
@@ -1117,10 +1125,18 @@ pub const RecordSeal = struct {
     pub fn committed(_: *const RecordSeal) Result {}
 };
 
-const selected_base_sql = compaction_writer.newestBaseSql("current.session_ref", "current.admission_position");
+const selected_base_sql = "CASE WHEN s_state.context_base_position=0 THEN NULL " ++
+    "ELSE coalesce(" ++
+    "(SELECT saved.operation_id FROM model_call saved @index(model_call_admission) " ++
+    "WHERE saved.session_ref=current.session_ref AND saved.admission_position=s_state.context_base_position " ++
+    "AND saved.admission_position<current.admission_position AND saved.purpose=1 AND " ++
+    store_schema.resolutionIs("saved.resolution_code", .compacted) ++ " LIMIT 1)," ++
+    compaction_writer.newestBaseSql("current.session_ref", "current.admission_position") ++ ") END";
 
-const base_anchors_from = "FROM model_output_item anchor @index(model_output_compaction_anchor) ";
-const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base");
+const anchor_sql = "(SELECT CASE WHEN count(*)=1 AND count(bag.content_id)=1 THEN min(anchor.session_position) END " ++
+    "FROM model_output_item anchor @index(model_output_compaction_anchor) " ++
+    content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)") ++
+    "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base") ++ ")";
 
 const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
 const first_message_sql = "CASE WHEN coalesce(current.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
@@ -1130,9 +1146,7 @@ const output_boundary = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT current.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
         "current.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
-        "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchors," ++
-        "(SELECT min(anchor.session_position) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchor_position," ++
-        "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ " AND " ++ content_domain.Field.stored("coalesce(anchor.extras_content_id,anchor.message_content_id)") ++ ") AS anchor_bags," ++
+        "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
         first_message_sql ++ " AS first_message," ++
         "EXISTS(SELECT 1 FROM conversation_entry message " ++
         "WHERE message.session_ref=current.session_ref AND message.entry_kind=1 AND message.session_position<current.admission_position " ++
@@ -1145,7 +1159,9 @@ const output_boundary = rsql.Read(.{
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.tool_set_id", "current.admission_position", "0") ++ ") AS declares_after_previous," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.tool_set_id", "0", "0") ++ ") AS declares_alone," ++
         "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=current.session_ref AND previous.admission_position<current.admission_position) AS previous_position " ++
-        "FROM model_call current LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++
+        "FROM model_call current " ++
+        "LEFT JOIN session_state s_state ON s_state.session_ref=current.session_ref " ++
+        "LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++
         "JOIN session_revision current_revision ON current_revision.session_ref=current.session_ref AND current_revision.revision=current.settings_revision " ++
         "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
         "WHERE current.operation_id=?1",
@@ -1163,9 +1179,7 @@ const output_boundary = rsql.Read(.{
         base_provider: ?connection.Name,
         base_codec: ?provider_name.Codec,
         base_model: ?Bounded(model_capability.max_model_bytes),
-        anchors: u64,
         anchor_position: ?rsql.Positive,
-        anchor_bags: u64,
         first_message: u64,
         compound_inputs: bool,
         declares_after_previous: bool,
@@ -1181,7 +1195,7 @@ fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error
     view.current_declares = .{ .after_previous = row.declares_after_previous, .alone = row.declares_alone, .previous_position = row.previous_position };
     view.selected_base = if (row.operation_id) |id| id.get() else 0;
     view.output_frontier = row.frontier;
-    view.anchor = if (row.anchors == 1 and row.anchor_bags == 1) (row.anchor_position orelse return error.CorruptStore).get() else null;
+    view.anchor = if (row.anchor_position) |position| position.get() else null;
     if (view.selected_base != 0 and view.anchor == null) return error.CorruptStore;
     const request = replay_wire.bindingOf(replay_wire.wireOf(row.current_provider, row.current_codec), row.current_model.slice());
     const recipe = replay_recipe.Recipe.select(request, if (row.operation_id != null) .{
