@@ -134,9 +134,9 @@ pub const ExpireOne = struct {
         const content_id = try content.importBytes(r, &t.content, t.text);
         if (waiting.claimed) {
             const held = &(t.held orelse return error.ActionSelectionChanged);
-            try action.endHeld(r, &t.final_input, action_id, held, t.completion, content_id, .indeterminate);
+            try action.endHeld(r, &t.final_input, action_id, held, t.completion, content_id, t.content.sized(), .indeterminate);
         } else {
-            try action.queueResolution(r, .{ .action_id = action_id, .parent_operation_id = waiting.parent_operation_id.get(), .turn_id = waiting.turn_id.get() }, waiting.session, .failed, content_id, .call_line, waiting.background);
+            try action.queueResolution(r, .{ .action_id = action_id, .parent_operation_id = waiting.parent_operation_id.get(), .turn_id = waiting.turn_id.get() }, waiting.session, .failed, content_id, t.content.sized(), .call_line, waiting.background);
             try t.final_input.admit(r, &waiting.session, action_id, content_id, .{ .background = waiting.background, .stopped = false });
         }
         app_call.endWait(r, action_id, waiting.session);

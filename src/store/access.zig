@@ -12,6 +12,8 @@ const write_batch = @import("write_batch.zig");
 const app_tools = @import("../tool_record.zig").app_tools;
 const tool_set = @import("domain/tool_set.zig");
 const effort_facts = @import("../effort_facts.zig");
+const admission_rule = @import("../admission_rule.zig");
+const history_totals = @import("../history_totals.zig");
 const session_state = @import("../session_state.zig");
 const session_facts = @import("domain/session_facts.zig");
 const readiness_rule = @import("../readiness_rule.zig");
@@ -32,6 +34,7 @@ pub const Positions = struct {
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
     context: ?struct { text: []const u8, base_position: u64 } = null,
+    history: history_totals.Totals = .{},
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
@@ -67,7 +70,7 @@ pub const Positions = struct {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
         if (write == .unknown) return error.CorruptStore;
-        if (self.taken == 0 and write == .keep and self.effort == .keep and self.context == null) return null;
+        if (self.taken == 0 and write == .keep and self.effort == .keep and self.context == null and std.meta.eql(self.history, history_totals.Totals{})) return null;
         const expected = self.head.next_position.get();
         const next = expected + self.taken;
         const open: session_state.Open = if (write == .set) session_state.openOf(write.set) else .none;
@@ -91,7 +94,21 @@ pub const Positions = struct {
             .writes_context = self.context != null,
             .context = if (self.context) |context| context.text else "",
             .context_base_position = if (self.context) |context| context.base_position else 0,
+            .entry_bytes = self.history.entry,
+            .entry_parts = self.history.entry_parts,
+            .item_bytes = self.history.item,
+            .result_bytes = self.history.result,
+            .result_parts = self.history.result_parts,
         };
+    }
+
+    pub fn added(self: *Positions, piece: history_totals.Piece) void {
+        self.history.add(piece);
+    }
+
+    pub fn addedInput(self: *Positions, weight: admission_rule.Weight) void {
+        self.history.entry += weight.bytes + weight.skill_bytes;
+        self.history.entry_parts += weight.parts;
     }
 
     pub fn writeContext(self: *Positions, text: []const u8, base_position: u64) void {
@@ -120,7 +137,9 @@ const record_state = rsql.Write(.{
         "open_call_id=CASE WHEN ?6 THEN ?4 ELSE open_call_id END,open_action_count=CASE WHEN ?6 THEN ?5 ELSE open_action_count END," ++
         "detail=CASE WHEN ?6 THEN ?7 ELSE detail END,turn_continues=CASE WHEN ?6 THEN ?9 ELSE turn_continues END,effort_binding=CASE WHEN ?10 THEN ?11 ELSE effort_binding END,effort_revision=CASE WHEN ?10 THEN ?12 ELSE effort_revision END," ++
         "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END," ++
-        "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END " ++
+        "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END," ++
+        "history_entry_bytes=history_entry_bytes+?19,history_entry_parts=history_entry_parts+?20,history_item_bytes=history_item_bytes+?21," ++
+        "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23 " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -141,6 +160,11 @@ const record_state = rsql.Write(.{
         writes_context: bool,
         context: []const u8,
         context_base_position: u64,
+        entry_bytes: u64,
+        entry_parts: u64,
+        item_bytes: u64,
+        result_bytes: u64,
+        result_parts: u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

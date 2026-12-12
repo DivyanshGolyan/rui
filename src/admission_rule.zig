@@ -25,6 +25,17 @@ pub const Queued = struct {
     admission: u64,
     retry: bool,
     skills: u64,
+    weight: Weight = .{},
+};
+
+pub const Weight = struct {
+    bytes: u64 = 0,
+    parts: u64 = 0,
+    skill_bytes: u64 = 0,
+
+    fn plus(self: Weight, more: Weight) Weight {
+        return .{ .bytes = self.bytes + more.bytes, .parts = self.parts + more.parts, .skill_bytes = self.skill_bytes + more.skill_bytes };
+    }
 };
 
 pub const Queue = struct {
@@ -34,6 +45,7 @@ pub const Queue = struct {
     newest: u64 = 0,
     retry: bool = false,
     skills: u64 = 0,
+    weight: Weight = .{},
 
     pub fn add(queue: *Queue, input: Queued) void {
         if (queue.oldest) |held| {
@@ -46,11 +58,12 @@ pub const Queue = struct {
         queue.newest = @max(queue.newest, input.admission);
         queue.retry = queue.retry or input.retry;
         queue.skills += input.skills;
+        queue.weight = queue.weight.plus(input.weight);
     }
 
     fn batch(queue: *const Queue, oldest: Queued, turn: ?u64) Selection {
-        if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .next = queue.second, .selected = 1, .session_retry = true, .skills = oldest.skills, .turn = turn };
-        return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .next = null, .selected = queue.count, .session_retry = queue.retry, .skills = queue.skills, .turn = turn };
+        if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .next = queue.second, .selected = 1, .session_retry = true, .skills = oldest.skills, .weight = oldest.weight, .turn = turn };
+        return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .next = null, .selected = queue.count, .session_retry = queue.retry, .skills = queue.skills, .weight = queue.weight, .turn = turn };
     }
 };
 
@@ -61,6 +74,7 @@ pub const Selection = struct {
     selected: u64,
     session_retry: bool,
     skills: u64,
+    weight: Weight = .{},
     turn: ?u64,
 };
 

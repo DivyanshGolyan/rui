@@ -10,6 +10,7 @@ const session_id = @import("../session_id.zig");
 const action_domain = @import("domain/action.zig");
 const change_ring = @import("../change_ring.zig");
 const session_state = @import("../session_state.zig");
+const migrations = @import("migrations.zig");
 const wire_request = @import("../wire_request.zig");
 const output_format = @import("../output_format.zig");
 const output_decode = @import("../output_decode.zig");
@@ -659,6 +660,12 @@ pub fn reloadIdentities(storage: *Store) !void {
     try rederiveHeads(storage);
 }
 
+const history_totals_backfill = blk: {
+    @setEvalBranchQuota(100_000);
+    for (migrations.steps) |step| for (step.sqlite) |sql| if (std.mem.startsWith(u8, sql, "UPDATE session_state SET history_entry_bytes=")) break :blk sql;
+    @compileError("no migration step rebuilds the history totals");
+};
+
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
     const edits = &storage.identities().hand_edits;
@@ -713,6 +720,7 @@ fn rederiveHeads(storage: *Store) !void {
         }
     }
     try syncStates(storage, arena);
+    try rawExec(storage, history_totals_backfill, .{});
 }
 
 fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
