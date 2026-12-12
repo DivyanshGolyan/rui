@@ -19,13 +19,13 @@ const projected = rsql.Read(.{
         "(SELECT hm.tool_record_id FROM tool_set_member hm JOIN tool_record ht ON ht.tool_record_id=hm.tool_record_id WHERE hm.tool_set_id=host.host_tool_set_id AND ht.name=intended.name) " ++
         "ELSE intended.tool_record_id END " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE member.tool_set_id=?1 AND intended.owner<>'app' AND " ++ tools.sql.offered("intended.owner") ++ " AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
+        "WHERE " ++ tool_set.withDiscoveredMcpSql("intended", "?4") ++ " AND intended.owner<>'app' AND " ++ tools.sql.offered("intended.owner") ++ " AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
         "UNION ALL SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,input_schema.digest AS input_schema," ++
         content.Field.textColumns("description", "tool.description_content_id") ++ ",member.tool_set_id AS source,1 AS loaded " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
         "WHERE member.tool_set_id=?3 AND tool.owner='app' AND (NOT EXISTS(" ++ appNamesSql("?1") ++ ") OR tool.name IN (" ++ appNamesSql("?1") ++ ")) AND NOT " ++ tool_set.hostShadowsSql("tool") ++ " ORDER BY name",
-    .Args = struct { allowed: u64, loaded: u64, app: u64 },
+    .Args = struct { allowed: u64, loaded: u64, app: u64, discover: u64 },
     .Row = struct {
         name: Bounded(tools.max_name_bytes),
         remote_name: Bounded(tools.max_name_bytes),
@@ -46,8 +46,8 @@ const projected = rsql.Read(.{
 });
 pub const OfferedRecord = projected.Row;
 
-pub fn project(a: anytype, allowed: u64, loaded: ?u64, app: u64, sink: anytype) void {
-    a.readEach(projected, .{ .allowed = allowed, .loaded = loaded orelse allowed, .app = app }, tool_name.max_offered_tools + 1, sink);
+pub fn project(a: anytype, allowed: u64, loaded: ?u64, app: u64, discover: u64, sink: anytype) void {
+    a.readEach(projected, .{ .allowed = allowed, .loaded = loaded orelse allowed, .app = app, .discover = discover }, if (discover == 0) tool_name.max_offered_tools + 1 else tool_set.max_discovery_records + 1, sink);
 }
 
 const Projection = struct {
@@ -131,7 +131,7 @@ pub const Freeze = struct {
 
     pub fn project(freeze: *Freeze, a: anytype, allowed: u64, loaded: ?u64, app: u64) void {
         freeze.* = .{};
-        tool_offer.project(a, allowed, loaded, app, &freeze.projection);
+        tool_offer.project(a, allowed, loaded, app, 0, &freeze.projection);
     }
 
     pub fn intern(freeze: *Freeze, a: anytype) !void {

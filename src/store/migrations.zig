@@ -2624,4 +2624,12 @@ pub const steps = [_]Step{
             "ALTER TABLE model_call MODIFY reasoning_effort VARCHAR(10), MODIFY previous_reasoning_effort VARCHAR(10), MODIFY previous_effort_override VARCHAR(10), MODIFY starting_effort VARCHAR(10)",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session ADD COLUMN discover_mcp INTEGER CHECK(discover_mcp IS NULL OR discover_mcp IN (0,1))",
+        },
+        .mysql = &.{
+            "ALTER TABLE session ADD COLUMN discover_mcp TINYINT",
+        },
+    },
 };

@@ -17,16 +17,23 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 
 const settings = rsql.Read(.{
-    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id FROM session WHERE session_ref=?1",
+    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id,discover_mcp FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive },
+    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive, discover_mcp: ?bool },
+    .cardinality = .one,
+});
+
+const host_catalog = rsql.Read(.{
+    .sql = "SELECT host_tool_set_id FROM store WHERE slot=1",
+    .Args = struct {},
+    .Row = struct { host_tool_set_id: ?rsql.Positive },
     .cardinality = .one,
 });
 
 const Candidate = struct { name: Bounded(tools.max_name_bytes), description: content.Field };
 
 const Candidates = struct {
-    rows: [tool_name.max_tools]Candidate = undefined,
+    rows: []Candidate,
     count: usize = 0,
     invalid: bool = false,
 
@@ -55,8 +62,20 @@ const loaded_names = rsql.Read(.{
 });
 
 const LoadedNames = struct {
+    selection: union { saved: tool_set.SavedSelection, selected: tool_set.Selection } = undefined,
     names: command_input.ToolsField = .{ .state = .value },
     invalid: bool = false,
+
+    fn queue(self: *LoadedNames, r: anytype, source: u64, host: u64) void {
+        self.selection = .{ .saved = .of(&self.names) };
+        self.selection.saved.queueWithMcp(r, source, host);
+    }
+
+    fn select(self: *LoadedNames, r: anytype, arena: std.mem.Allocator) !void {
+        const selected = try self.selection.saved.selection(try arena.create(tool_set.SelectionDetail));
+        self.selection = .{ .selected = selected };
+        tool_set.lookupSelection(r, &self.selection.selected);
+    }
 
     pub fn visit(self: *LoadedNames, row: *const loaded_names.Row) bool {
         self.names.append(row.name.slice()) catch {
@@ -68,7 +87,7 @@ const LoadedNames = struct {
 };
 
 const Matches = struct {
-    names: command_input.ToolsField = .{ .state = .value },
+    full: bool = false,
     rows: [8]Candidate = undefined,
     count: usize = 0,
     remaining: usize = 0,
@@ -80,8 +99,8 @@ const SearchScratch = struct {
 };
 
 const update_loaded = rsql.Write(.{
-    .sql = "UPDATE session SET loaded_tool_set_id=?2,revision=?3 WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, loaded: ?u64, revision: u64 },
+    .sql = "UPDATE session SET loaded_tool_set_id=?2,revision=?3,tool_set_id=?4 WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, loaded: ?u64, revision: u64, configured: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -131,10 +150,13 @@ pub const FindTools = struct {
     key: []const u8 = &.{},
     facts: action.core_facts.Result = undefined,
     current: settings.Result = undefined,
+    catalog: host_catalog.Result = undefined,
     matches: *Matches = undefined,
     pending: *Candidates = undefined,
     scratch: *SearchScratch = undefined,
     loaded: *LoadedNames = undefined,
+    allowed: ?*LoadedNames = null,
+    expansion: enum { unchanged, same_as_loaded, separate } = .unchanged,
     index: usize = 0,
     early: union {
         saved: command.saved_command.Result,
@@ -144,11 +166,6 @@ pub const FindTools = struct {
     outcome: content.Import = undefined,
     answer: command.StoredAnswer = undefined,
     digest: [32]u8 = undefined,
-    later: union {
-        saved: tool_set.SavedSelection,
-        selected: tool_set.Selection,
-        applied: configuration.Applied,
-    } = undefined,
     outcome_id: u64 = 0,
 
     pub fn step(t: *FindTools, r: *transition.Round(FindTools), ran: ?rounds.At) !transition.Next(FindTools) {
@@ -181,7 +198,13 @@ pub const FindTools = struct {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (found.stopped) return .{ .done = false };
         r.read(settings, .{ .session = &found.session.ref }, &t.current);
+        r.read(host_catalog, .{}, &t.catalog);
         return .{ .round = .settings };
+    }
+
+    fn discoverySet(t: *const FindTools) u64 {
+        if (!(t.current.discover_mcp orelse false)) return 0;
+        return if (t.catalog.host_tool_set_id) |id| id.get() else 0;
     }
 
     fn configured(t: *const FindTools) u64 {
@@ -198,8 +221,8 @@ pub const FindTools = struct {
         t.matches.* = .{};
         if (t.input.refusal != null or t.input.words.count == 0) return t.writeResult(r);
         t.pending = try arena.create(Candidates);
-        t.pending.* = .{};
-        tool_offer.project(r, t.configured(), t.loadedIntent(), 0, t.pending);
+        t.pending.* = .{ .rows = try arena.alloc(Candidate, if (t.discoverySet() == 0) tool_name.max_tools else tool_set.max_discovery_records) };
+        tool_offer.project(r, t.configured(), t.loadedIntent(), 0, t.discoverySet(), t.pending);
         return .{ .round = .offer };
     }
 
@@ -265,28 +288,35 @@ pub const FindTools = struct {
 
     fn includeLoadedFirst(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
         if (t.matches.count == 0) return t.writeResult(r);
-        t.loaded = try t.input.arena.create(LoadedNames);
-        t.loaded.* = .{};
-        r.readEach(loaded_names, .{ .set = t.loadedIntent() orelse t.configured() }, tool_name.max_tools + 1, t.loaded);
+        t.loaded = try t.readNames(r, t.loadedIntent() orelse t.configured());
+        if (t.discoverySet() != 0) t.allowed = try t.readNames(r, t.configured());
         return .{ .round = .loaded };
     }
 
+    fn readNames(t: *FindTools, r: *transition.Round(FindTools), set: u64) !*LoadedNames {
+        const result = try t.input.arena.create(LoadedNames);
+        result.* = .{};
+        r.readEach(loaded_names, .{ .set = set }, tool_name.max_tools + 1, result);
+        return result;
+    }
+
     noinline fn includeLoaded(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
-        const loaded = t.loaded;
         const matches = t.matches;
-        if (loaded.invalid) return error.CorruptStore;
-        var names = loaded.names.iterator();
-        var saved = names.next();
-        var index: usize = 0;
-        while (saved != null or index < matches.count) {
-            if (index < matches.count and (saved == null or std.mem.lessThan(u8, matches.rows[index].name.slice(), saved.?))) {
-                matches.names.append(matches.rows[index].name.slice()) catch return error.CorruptStore;
-                index += 1;
-            } else {
-                matches.names.append(saved.?) catch return error.CorruptStore;
-                saved = names.next();
+        if (t.loaded.invalid) return error.CorruptStore;
+        if (t.allowed) |allowed| {
+            if (allowed.invalid) return error.CorruptStore;
+            const original = allowed.names.count;
+            for (matches.rows[0..matches.count]) |*row| {
+                const name = row.name.slice();
+                if (!allowed.names.contains(name)) allowed.names.insert(name) catch {
+                    matches.full = true;
+                    matches.count = 0;
+                    return t.writeResult(r);
+                };
             }
+            if (original != allowed.names.count) t.expansion = if (allowed.names.count == t.loaded.names.count + matches.count) .same_as_loaded else .separate;
         }
+        for (matches.rows[0..matches.count]) |*row| t.loaded.names.insert(row.name.slice()) catch return error.CorruptStore;
         return t.writeResult(r);
     }
 
@@ -303,7 +333,9 @@ pub const FindTools = struct {
             if (t.input.words.count == 0) return t.lookupOutcome(r);
             try grown(out.writeAll("\n"));
         }
-        if (matches.count == 0) {
+        if (matches.full) {
+            try grown(out.writeAll("The Session tool list is full. Nothing was loaded."));
+        } else if (matches.count == 0) {
             try grown(out.print("No tools matched. {d} tools are still not loaded.", .{matches.remaining}));
         } else {
             try grown(out.writeAll("Loaded these tools; they are available on your next request:\n"));
@@ -360,8 +392,8 @@ pub const FindTools = struct {
         t.digest = content_string.digest(t.key);
         const found = &t.facts.?;
         if (t.matches.count > 0) {
-            t.later = .{ .saved = .{ .names = &t.matches.names } };
-            t.later.saved.queue(r, t.configured());
+            t.loaded.queue(r, t.configured(), t.discoverySet());
+            if (t.expansion == .separate) t.allowed.?.queue(r, t.configured(), t.discoverySet());
             t.outcome_id = outcome_id;
             return .{ .round = .selection };
         }
@@ -370,19 +402,23 @@ pub const FindTools = struct {
     }
 
     noinline fn select(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
-        const selected = try t.later.saved.selection(try t.input.arena.create(tool_set.SelectionDetail));
-        t.later = .{ .selected = selected };
-        tool_set.lookupSelection(r, &t.later.selected);
+        try t.loaded.select(r, t.input.arena);
+        if (t.expansion == .separate) try t.allowed.?.select(r, t.input.arena);
         return .{ .round = .selected };
     }
 
     noinline fn load(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
         const found = &t.facts.?;
-        const configured_set = t.configured();
         const revision = t.answer.revision;
-        const selected_set = try tool_set.finishSelection(r, &t.later.selected, configured_set, 0);
-        r.write(update_loaded, .{ .session = found.session, .loaded = if (selected_set == configured_set) null else selected_set, .revision = revision });
-        t.later = .{ .applied = .{
+        const selected_set = try tool_set.finishSelection(r, &t.loaded.selection.selected, t.configured(), t.discoverySet());
+        const configured_set = switch (t.expansion) {
+            .unchanged => t.configured(),
+            .same_as_loaded => selected_set,
+            .separate => try tool_set.finishSelection(r, &t.allowed.?.selection.selected, t.configured(), t.discoverySet()),
+        };
+        r.write(update_loaded, .{ .session = found.session, .configured = configured_set, .loaded = if (selected_set == configured_set) null else selected_set, .revision = revision });
+        const applied = try t.input.arena.create(configuration.Applied);
+        applied.* = .{
             .session = .{},
             .head = found.session,
             .revision = revision,
@@ -390,8 +426,8 @@ pub const FindTools = struct {
             .output_schema_id = null,
             .instructions_updated = false,
             .changes = .initOne(.loaded_tools),
-        } };
-        const applied = &t.later.applied;
+        };
+        if (t.expansion != .unchanged) applied.changes.insert(.tools);
         try applied.session.set(&found.session.ref);
         try configuration.queueConfiguredCommand(r, applied, t.key, .configure, &t.digest, null, null, &t.answer);
         return t.resolve(r, t.outcome_id);

@@ -109,6 +109,7 @@ pub const CurrentConfiguration = struct {
     compaction_instructions_id: ?i64 = null,
     metadata_id: ?i64 = null,
     previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
+    discover_mcp: ?bool = null,
 
     pub fn savedConnection(self: *const CurrentConfiguration) configuration_admission.SavedConnection {
         return .{ .provider = self.provider, .codec = self.codec };
@@ -309,6 +310,7 @@ const Settings = struct {
     model: Bounded(model_capability.max_model_bytes),
     instructions_id: ?i64,
     tool_set_id: u64,
+    discover_mcp: ?bool,
     loaded_tool_set_id: ?u64,
     permission_mode: u8,
     output_schema_id: ?i64,
@@ -326,6 +328,7 @@ const Settings = struct {
             .model = current.model,
             .instructions_id = current.instructions_id,
             .tool_set_id = current.tool_set_id,
+            .discover_mcp = current.discover_mcp,
             .loaded_tool_set_id = current.loaded_tool_set_id,
             .permission_mode = current.permission_mode,
             .output_schema_id = current.output_schema_id,
@@ -356,6 +359,7 @@ const Settings = struct {
                 fields.setPresent(@field(session_settings.SessionField, entry.field), !same);
             }
         }
+        if (before.discover_mcp != after.discover_mcp) fields.insert(.tools);
         return fields;
     }
 };
@@ -378,10 +382,10 @@ const parent_settings = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("parent") ++ ",parent.workspace,parent.provider,parent.permission_mode,parent.app_lane," ++
         "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=parent.session_ref AND m.revision=parent.revision) AS metadata_id," ++
-        history_import_domain.importingSql("parent.session_ref") ++ " AS importing FROM session parent JOIN session_state parent_state ON parent_state.session_ref=parent.session_ref WHERE parent.session_ref=?1 " ++
+        history_import_domain.importingSql("parent.session_ref") ++ " AS importing,parent.discover_mcp FROM session parent JOIN session_state parent_state ON parent_state.session_ref=parent.session_ref WHERE parent.session_ref=?1 " ++
         "AND parent.archive_seq IS NULL",
     .Args = struct { session: []const u8 },
-    .Row = struct { head: rsql.SessionHead, workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool },
+    .Row = struct { head: rsql.SessionHead, workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool, discover_mcp: ?bool },
     .cardinality = .optional,
 });
 
@@ -409,7 +413,7 @@ pub const ParentFailure = struct {
 
 fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads) void {
     reads.inherits_parent = true;
-    reads.inherited = .{ .head = undefined, .workspace = &reads.next.workspace, .provider = undefined, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined };
+    reads.inherited = .{ .head = undefined, .workspace = &reads.next.workspace, .provider = undefined, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined, .discover_mcp = undefined };
     a.readInto(parent_settings, .{ .session = reference }, &reads.inherited, &reads.parent_found);
     reads.parent_names = .{
         .tools = NameSelection.init(&reads.saved_tools, null),
@@ -606,7 +610,7 @@ const saved_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT workspace,provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=session.session_ref AND r.revision=session.revision) AS codec,model,instructions_content_id AS instructions_id,tool_set_id,loaded_tool_set_id,permission_mode," ++
         "output_schema_content_id AS output_schema_id,revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,compaction_trigger,output_reservation," ++
-        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id,(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort FROM session WHERE session_ref=?1",
+        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id,(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort,discover_mcp FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = CurrentConfiguration,
     .cardinality = .optional,
@@ -623,8 +627,8 @@ const creation_facts = rsql.Read(.{
 
 const insert_session = rsql.Write(.{
     .sql = "INSERT INTO session(session_ref,workspace,model,instructions_content_id,tool_set_id,permission_mode,output_schema_content_id,revision," ++
-        "provider,compaction_trigger,output_reservation,reasoning_effort,label,workspace_digest,created_seq,workspace_key,parent_ref,loaded_tool_set_id,creator_ref,app_lane,app_tool_set_id) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20)",
+        "provider,compaction_trigger,output_reservation,reasoning_effort,label,workspace_digest,created_seq,workspace_key,parent_ref,loaded_tool_set_id,creator_ref,app_lane,app_tool_set_id,discover_mcp) " ++
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20,?21)",
     .Args = struct {
         session: rsql.SessionHead,
         workspace: []const u8,
@@ -646,6 +650,7 @@ const insert_session = rsql.Write(.{
         creator: ?Bounded(session_id.bytes),
         lane: ?Bounded(session_id.bytes),
         app_tool_set_id: ?u64,
+        discover_mcp: ?bool,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -677,6 +682,7 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .creator = if (creator) |reference| Bounded(session_id.bytes).from(reference) catch unreachable else null,
         .lane = lane,
         .app_tool_set_id = next.app_tool_set_id,
+        .discover_mcp = next.discover_mcp,
     });
     const state: session_state.State = if (parent == null) .idle else .in_tree;
     a.write(insert_state, .{ .session = head, .detail = if (parent == null) session_state.detail.idle_text else session_state.detail.tree_text });
@@ -709,7 +715,7 @@ fn writeCompactionChoice(a: anytype, head: rsql.SessionHead, before: ?bool, afte
 
 const update_session = rsql.Write(.{
     .sql = "UPDATE session SET model=?2,instructions_content_id=?3,tool_set_id=?4,permission_mode=?5,output_schema_content_id=?6,revision=?7,provider=?8," ++
-        "compaction_trigger=?9,output_reservation=?10,reasoning_effort=?11,label=?12,loaded_tool_set_id=?13,app_tool_set_id=?14 WHERE session_ref=@session(?1)",
+        "compaction_trigger=?9,output_reservation=?10,reasoning_effort=?11,label=?12,loaded_tool_set_id=?13,app_tool_set_id=?14,discover_mcp=?15 WHERE session_ref=@session(?1)",
     .Args = struct {
         session: rsql.SessionHead,
         model: []const u8,
@@ -725,6 +731,7 @@ const update_session = rsql.Write(.{
         label: ?[]const u8,
         loaded_tool_set_id: ?u64,
         app_tool_set_id: ?u64,
+        discover_mcp: ?bool,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.SessionUpdateFailed } },
 });
@@ -1478,6 +1485,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .lane_set = reads.lane.set,
     }, reads.loaded_tools);
     if (writes.tools) {
+        next.discover_mcp = creating and request.configuration.tools.state == .omitted and (!reads.inherits_parent or reads.inherited.discover_mcp == true);
         const tools = &(reads.tools orelse return error.CorruptStore);
         next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id, writes.app_set);
     }
@@ -1508,6 +1516,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .reasoning_effort = next.reasoning_effort,
         .label = if (next.label) |*label| label.slice() else null,
         .app_tool_set_id = next.app_tool_set_id,
+        .discover_mcp = next.discover_mcp,
     });
     writeCompactionChoice(a, head, reads.compaction_choice_before, reads.compaction_choice_after);
     try accept(reads, head, session);

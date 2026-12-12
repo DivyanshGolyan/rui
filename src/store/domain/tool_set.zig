@@ -441,13 +441,20 @@ pub const Selection = struct {
     }
 };
 
+pub const max_discovery_records = tool_name.max_tools + tool_record.max_host_tool_records;
+
+pub fn withDiscoveredMcpSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
+    return "(member.tool_set_id=?1 OR (member.tool_set_id=" ++ host ++ " AND " ++ record ++ ".owner='mcp' AND NOT EXISTS(" ++
+        "SELECT 1 FROM tool_set_member sm JOIN tool_record st ON st.tool_record_id=sm.tool_record_id WHERE sm.tool_set_id=?1 AND st.name=" ++ record ++ ".name)))";
+}
+
 const selection_records = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.digest AS description,input_schema.digest AS input_schema " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE member.tool_set_id=?1 ORDER BY tool.name",
-    .Args = struct { set: u64 },
+        "WHERE " ++ withDiscoveredMcpSql("tool", "?2") ++ " ORDER BY tool.name",
+    .Args = struct { set: u64, host: u64 },
     .Row = struct {
         name: Bounded(tool_record.max_name_bytes),
         remote_name: Bounded(tool_record.max_name_bytes),
@@ -475,7 +482,11 @@ pub const SavedSelection = struct {
     }
 
     pub fn queue(self: *SavedSelection, a: anytype, source_set: u64) void {
-        a.readEach(selection_records, .{ .set = source_set }, tool_name.max_tools + 1, self);
+        self.queueWithMcp(a, source_set, 0);
+    }
+
+    pub fn queueWithMcp(self: *SavedSelection, a: anytype, source_set: u64, host: u64) void {
+        a.readEach(selection_records, .{ .set = source_set, .host = host }, if (host == 0) tool_name.max_tools + 1 else max_discovery_records + 1, self);
     }
 
     const owner_tag_bits = @bitSizeOf(@typeInfo(tool_record.Owner).@"enum".tag_type);
