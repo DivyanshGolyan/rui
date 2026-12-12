@@ -447,6 +447,7 @@ test "historical accepted output a database team deleted or edited reads without
     };
     for ([_]enum { no_base, base, suffix, tied_base, tied_suffix }{ .no_base, .base, .suffix, .tied_base, .tied_suffix }) |scenario| {
         for ([_]Mutation{
+            .{ .sql = "DELETE FROM content WHERE content_id IN (SELECT coalesce(extras_content_id,message_content_id) FROM model_output_item WHERE operation_id=?1 AND item_kind=4)", .breaks = .anchor },
             .{ .sql = "DELETE FROM model_output_item WHERE operation_id=?1", .breaks = .anchor },
             .{ .sql = "UPDATE model_call SET output_item_count=output_item_count+1 WHERE operation_id=?1" },
             .{ .sql = "UPDATE model_call SET output_item_count=output_item_count-1 WHERE operation_id=?1" },

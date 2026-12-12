@@ -39,7 +39,10 @@ def main_base(root):
 def exact_stack_base(root, base, *, recover_history=False):
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         raise AssertionError("The stacked base must be an exact commit SHA")
-    pr_head = git(root, "rev-parse", "--verify", "HEAD^2").strip()
+    parents = git(root, "show", "-s", "--format=%P", "HEAD").split()
+    if len(parents) != 2 or parents[0] != git(root, "rev-parse", "--verify", "refs/remotes/origin/main").strip():
+        raise AssertionError("Expected a candidate with exactly the pinned main and PR parents")
+    pr_head = parents[1]
 
     def reachable():
         return subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", base, pr_head],

@@ -737,6 +737,44 @@ test "valid and rejected call populations grow independently" {
     }.run);
 }
 
+test "settlement after reopen closes only the current call and leaves a later Turn untouched" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            const first = initial: {
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "settle-config");
+                try submitTestMessage(&storage, &tmp, "settle-first", "first-message", session.slice(), "first");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try expectOpenCall(&storage, binding);
+                break :initial .{ .session = session, .binding = binding };
+            };
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            try expectOpenCall(&storage, first.binding);
+            try settleMessagesForTesting(&storage, &tmp, first.binding, 1, false, null);
+            try submitTestMessage(&storage, &tmp, "settle-second", "second-message", first.session.slice(), "second");
+            const second = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expect(second.turn_id != first.binding.turn_id);
+            try std.testing.expectError(error.StaleAttemptBinding, settleMessagesForTesting(&storage, &tmp, first.binding, 1, false, null));
+            try expectOpenCall(&storage, second);
+            try storage.settleModelAttemptFailure(second, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_state WHERE open_call_id<>0 OR open_turn_id<>0", .{}));
+            try std.testing.expect(!storage.isFenced());
+        }
+
+        fn expectOpenCall(storage: *Store, binding: AttemptBinding) !void {
+            const matches = try store_testing.queryU64(storage, "SELECT count(*) FROM model_call o JOIN session_state s_state ON s_state.session_ref=o.session_ref " ++
+                "WHERE o.operation_id=?1 AND o.turn_id=?2 AND s_state.open_turn_id=o.turn_id AND s_state.open_call_id=o.operation_id " ++
+                "AND EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL AND t.operation_id=o.operation_id)", .{ binding.operation_id, binding.turn_id });
+            try std.testing.expectEqual(@as(u64, 1), matches);
+        }
+    }.run);
+}
+
 test "model rejection diagnostic is atomic Attempt-bound provenance not Turn output" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
