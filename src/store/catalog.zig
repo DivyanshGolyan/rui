@@ -313,8 +313,8 @@ const written_tables = blk: {
             .columns = &.{
                 .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
-                .{ .name = "member_count", .type = .int, .check = r.of("member_count BETWEEN 0 AND {max_host_tool_records}", .{ .max_host_tool_records = tool_defs.max_host_tool_records }) },
-                .{ .name = "detail", .type = .{ .text = .{ .min = 2, .max = tool_defs.max_set_detail_bytes } }, .nullable = true, .after_stamps = true },
+                .{ .name = "member_count", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "detail", .type = .{ .text = null }, .check = r.of("detail IS NULL OR @octets(detail)>=2", .{}), .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"tool_set_id"},
             .uniques = &.{&.{"digest"}},
@@ -949,7 +949,7 @@ const written_tables = blk: {
             },
             .checks = &.{
                 r.of("@distinct(resolution_code,'denied') OR (authorized=0 AND attempt_ordinal=0)", .{}),
-                r.of("(attempt_ordinal=0 AND attempt_timeout_ms IS NULL) OR (attempt_ordinal=1 AND attempt_timeout_ms IS NOT NULL)", .{}),
+                r.of("attempt_ordinal=1 OR attempt_timeout_ms IS NULL", .{}),
                 r.of("(resolution_code IS NULL AND resolution_content_id IS NULL AND acceptance_position IS NULL) OR (resolution_code IS NOT NULL AND resolution_content_id IS NOT NULL AND acceptance_position IS NOT NULL)", .{}),
                 r.of("(attempt_ordinal=1)=(attempt_at IS NOT NULL)", .{}),
                 r.of("(authorized=1)=(decided_at IS NOT NULL)", .{}),
