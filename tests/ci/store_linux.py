@@ -1,4 +1,3 @@
-"""Run a focused Store check or compare two committed builds on one disposable Linux VM."""
 import json
 import os
 import re
@@ -40,13 +39,19 @@ def store_test(head, test, results, name, socket, password):
            live_engines.MYSQL_ROOT_PASSWORD: password, live_engines.MYSQL_RECORD: str(record)}
     subprocess.run(['zig', 'build', 'test-store', '-j1', '--summary', 'all', f'-Dtest-filter={test}'],
                    cwd=head, env=env, check=True)
+    check_record(record)
+
+
+def check_record(record):
     counts = live_engines.parse_record(record.read_text())
     print(counts)
     if not counts.get('conformance'):
         raise ValueError('no MySQL conformance case passed')
 
 
-def validate(run, engine):
+def validate(run, engine, lost=0):
+    if lost:
+        raise ValueError('MySQL lost statement digests')
     if (run['engine'], run['profile'], run['agents'], run['turns'], run['calls']) != (engine, 'bench', 1000, 2, 8000):
         raise ValueError('expected the full 8,000-call bench workload')
     if run['loop_cpu_s'] <= 0:
@@ -79,10 +84,9 @@ def benchmark(trees, results, name, socket, password):
                 server.sql('TRUNCATE performance_schema.events_statements_summary_by_digest')
                 args.extend(['--mysql-url', url, '--mysql-sql', shlex.join(client)])
             subprocess.run(args, check=True, cwd=tree)
-            if engine == 'mysql' and int(server.sql("SHOW GLOBAL STATUS LIKE 'Performance_schema_digest_lost'").split()[1]):
-                raise ValueError('MySQL lost statement digests')
+            lost = int(server.sql("SHOW GLOBAL STATUS LIKE 'Performance_schema_digest_lost'").split()[1]) if engine == 'mysql' else 0
             runs[side] = json.loads(out.read_text())
-            validate(runs[side], engine)
+            validate(runs[side], engine, lost)
         comparison = loop_cost.compare([runs['base']], [runs['head']])
         report = '\n'.join(comparison.lines)
         print(report)
