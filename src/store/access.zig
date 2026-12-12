@@ -672,7 +672,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             for (a.claims[0..a.claimed]) |*claim| {
                 a.store.touched.mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
                 if (a.heads_read) |heads| switch (claim.claim.write()) {
-                    .set => |state| heads.wrote(&claim.head.ref, state, claim.bound.handed(state.unattempted, if (state.turn) |open| open.facts else null)),
+                    .set => |state| heads.wrote(&claim.head.ref, state, claim.bound.handed(state.unattempted, if (state.turn) |turn| turn.facts else null)),
                     .keep, .unknown => {},
                 };
             }
