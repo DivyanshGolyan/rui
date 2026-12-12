@@ -1,4 +1,5 @@
 const std = @import("std");
+const history_totals = @import("../../history_totals.zig");
 const parts = @import("../../input_parts.zig");
 const capture = @import("../../InputCapture.zig");
 const custody = @import("../../content_custody.zig");
@@ -38,7 +39,14 @@ pub const Source = union(enum) {
     }
 };
 
-pub const Saved = struct { content_id: u64, reference: parts.Reference };
+pub const Saved = struct {
+    content_id: u64,
+    reference: parts.Reference,
+
+    pub fn sized(self: Saved) history_totals.Sized {
+        return .{ .bytes = self.reference.identity().length, .part = self.reference == .parts };
+    }
+};
 pub const Step = union(enum) { round, saved: Saved };
 
 const insert_part = rsql.Write(.{

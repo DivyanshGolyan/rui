@@ -808,7 +808,7 @@ pub const DeliverAgentMessage = struct {
 
     fn resolve(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage)) !transition.Next(DeliverAgentMessage) {
         const outcome_id = try content_domain.importBytes(r, &t.outcome, t.result);
-        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.delivered) .succeeded else .failed, outcome_id, t.shown(), t.facts.?.background);
+        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.delivered) .succeeded else .failed, outcome_id, t.outcome.sized(), t.shown(), t.facts.?.background);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1202,7 +1202,7 @@ pub const StartAgent = struct {
 
     fn resolve(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         const outcome_id = try content_domain.importBytes(r, &t.outcome, t.result);
-        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.applied != null) .succeeded else .failed, outcome_id, t.shown(), t.facts.?.background);
+        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.applied != null) .succeeded else .failed, outcome_id, t.outcome.sized(), t.shown(), t.facts.?.background);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1562,7 +1562,7 @@ pub const ResolveCoreCall = struct {
         if (found.stopped) return .{ .done = false };
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const outcome_id = try content_domain.importBytes(r, &t.outcome, t.input.result);
-        try action_domain.queueResolution(r, binding, found.session, t.input.code, outcome_id, .call_line, found.background);
+        try action_domain.queueResolution(r, binding, found.session, t.input.code, outcome_id, t.outcome.sized(), .call_line, found.background);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1690,8 +1690,10 @@ const CancelChunk = struct {
         counts: [2]u8 = .{ 0, 0 },
         older: u8 = 0,
         last_foreground: u8 = 0,
+        foreground: u8 = 0,
 
         fn add(answered: *Answered, operation: u64, background: bool, offset: u8) void {
+            answered.foreground += @intFromBool(!background);
             if (operation > answered.newest) {
                 answered.older += answered.counts[0] + answered.counts[1];
                 answered.newest = operation;
@@ -1925,6 +1927,8 @@ pub const StopSession = struct {
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
                     const positions = try r.positions(t.target.?.session);
+                    const cancellation = t.cancellation.sized();
+                    for (0..chunk.answered.foreground) |_| positions.added(.{ .result = cancellation });
                     for (chunk.answered.events()) |answered| positions.event(answered);
                     if (chunk.answered.counts[0] > 0) tool_fulfillment.placeGroup(r, positions, chunk.answered.newest, args.first_position + chunk.answered.last_foreground);
                 },
@@ -2571,6 +2575,7 @@ pub const DecidePermission = struct {
                     const positions = try r.positions(head);
                     const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
                     const position = try positions.take(1);
+                    if (!found.background) positions.added(.{ .result = t.content.sized() });
                     r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
                     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = false } });
                     if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);

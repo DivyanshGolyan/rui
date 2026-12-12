@@ -219,6 +219,7 @@ const cores = .{
     .{ "helper_capture.zig", @import("helper_capture.zig") },
     .{ "hex_value.zig", @import("hex_value.zig") },
     .{ "history_import_limits.zig", @import("history_import_limits.zig") },
+    .{ "history_totals.zig", @import("history_totals.zig") },
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
     .{ "host_away.zig", @import("host_away.zig") },

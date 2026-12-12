@@ -1,4 +1,5 @@
 const std = @import("std");
+const content_domain = @import("content.zig");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
 const connection = @import("../../connection.zig");
@@ -475,11 +476,14 @@ pub const Picked = struct {
 
 const picked_queue = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH " ++ stoppedSql("=?1") ++ " SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills " ++
+    .sql = "WITH " ++ stoppedSql("=?1") ++ " SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills," ++
+        "coalesce(max(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) AS message_bytes," ++
+        "coalesce(max(CASE WHEN m.source_kind IS NOT NULL AND message.form<>0 THEN 1 END),0) AS message_parts,coalesce(sum(skill.byte_length),0) AS skill_bytes " ++
         "FROM admission m @index(admission_session_order) LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
-        "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE " ++ uncoveredInputSql("=?1") ++ " GROUP BY m.admission_id,m.retry_turn_id",
+        content_domain.Field.join("message", "m.content_id") ++
+        "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++ content_domain.Field.join("skill", "k.content_id") ++ "WHERE " ++ uncoveredInputSql("=?1") ++ " GROUP BY m.admission_id,m.retry_turn_id",
     .Args = struct { session: []const u8 },
-    .Row = struct { admission_id: rsql.Positive, retry: bool, skills: u64 },
+    .Row = struct { admission_id: rsql.Positive, retry: bool, skills: u64, message_bytes: u64, message_parts: u64, skill_bytes: u64 },
     .cardinality = .each,
 });
 
@@ -494,7 +498,7 @@ pub const PickedReads = struct {
     }
 
     pub fn visit(reads: *PickedReads, row: *const picked_queue.Row) bool {
-        reads.queue.add(.{ .admission = row.admission_id.get(), .retry = row.retry, .skills = row.skills });
+        reads.queue.add(.{ .admission = row.admission_id.get(), .retry = row.retry, .skills = row.skills, .weight = .{ .bytes = row.message_bytes, .parts = row.message_parts, .skill_bytes = row.skill_bytes } });
         return true;
     }
 

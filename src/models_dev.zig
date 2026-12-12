@@ -55,12 +55,26 @@ fn parseRecords(comptime generation: bool, scratch: std.mem.Allocator, body: []c
         var values = models.valueIterator();
         while (values.next()) |value| releaseMetadata(generation, scratch, value.*);
     }
+    var providers: std.StringHashMap(void) = .init(scratch);
+    defer {
+        var names = providers.keyIterator();
+        while (names.next()) |name| scratch.free(name.*);
+        providers.deinit();
+    }
+    var owners: std.StringHashMap([]const u8) = .init(scratch);
+    defer owners.deinit();
     try parser.expect(.object_begin);
     var openai_seen = false;
     while (try parser.key()) |provider| {
         defer parser.release(provider);
         const openai = std.mem.eql(u8, text(provider), "openai");
         openai_seen = openai_seen or openai;
+        const interned = try providers.getOrPut(text(provider));
+        if (!interned.found_existing) interned.key_ptr.* = scratch.dupe(u8, text(provider)) catch |err| {
+            providers.removeByPtr(interned.key_ptr);
+            return err;
+        };
+        const name = interned.key_ptr.*;
         try parser.expect(.object_begin);
         while (try parser.key()) |member| {
             defer parser.release(member);
@@ -78,7 +92,9 @@ fn parseRecords(comptime generation: bool, scratch: std.mem.Allocator, body: []c
                 }
                 const previous = models.getPtr(id);
                 if (previous) |kept| {
-                    if (!openai or entryOf(generation, kept).openai_listed) {
+                    const listed = entryOf(generation, kept).openai_listed;
+                    const wins = !listed and (openai or std.mem.order(u8, name, owners.get(id).?) == .lt);
+                    if (!wins) {
                         try parser.skip();
                         continue;
                     }
@@ -88,15 +104,18 @@ fn parseRecords(comptime generation: bool, scratch: std.mem.Allocator, body: []c
                 const entry = entryOf(generation, &record);
                 if (previous) |kept| {
                     entry.id = entryOf(generation, kept).id;
-                    entry.openai_listed = true;
+                    entry.openai_listed = openai;
                     releaseMetadata(generation, scratch, kept.*);
                     kept.* = record;
+                    owners.getPtr(id).?.* = name;
                 } else {
+                    try models.ensureUnusedCapacity(1);
+                    try owners.ensureUnusedCapacity(1);
                     const owned = try scratch.dupe(u8, id);
-                    errdefer scratch.free(owned);
                     entry.id = owned;
                     entry.openai_listed = openai;
-                    try models.put(owned, record);
+                    models.putAssumeCapacityNoClobber(owned, record);
+                    owners.putAssumeCapacityNoClobber(owned, name);
                 }
             }
         }
@@ -352,13 +371,13 @@ test "models dev output limit parses beside context, and a value that is not a u
     try std.testing.expectEqual(@as(?u32, null), entries[2].output_limit);
 }
 
-test "models dev openai wins otherwise first provider wins and output is sorted" {
+test "models dev openai wins otherwise the provider first by name wins, whatever the order, and output is sorted" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const entries = try parse(arena.allocator(),
-        \\{"earlier":{"models":{"z":{"limit":{"context":1}},"a":{"limit":{"context":2}}}},
+        \\{"later":{"models":{"z":{"limit":{"context":4}},"a":{"limit":{"context":5}}}},
         \\"openai":{"models":{"z":{"limit":{"context":3}}}},
-        \\"later":{"models":{"z":{"limit":{"context":4}},"a":{"limit":{"context":5}}}}}
+        \\"earlier":{"models":{"z":{"limit":{"context":1}},"a":{"limit":{"context":2}}}}}
     );
     try std.testing.expectEqual(@as(usize, 2), entries.len);
     try std.testing.expectEqualStrings("a", entries[0].id);

@@ -1608,17 +1608,17 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "context_capture", .step = 118 },
     .{ .name = "action_value", .step = 118 },
     .{ .name = "turn", .step = 141 },
-    .{ .name = "session", .step = 152 },
-    .{ .name = "session_revision", .step = 152 },
+    .{ .name = "session", .step = 153 },
+    .{ .name = "session_revision", .step = 153 },
     .{ .name = "conversation_entry", .step = 151 },
-    .{ .name = "model_call", .step = 152 },
+    .{ .name = "model_call", .step = 153 },
     .{ .name = "model_output_item", .step = 151 },
     .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 133 },
     .{ .name = "session_inbox", .step = 134 },
     .{ .name = "store", .step = 134 },
-    .{ .name = "model_fact", .step = 152 },
-    .{ .name = "session_state", .step = 152 },
+    .{ .name = "model_fact", .step = 153 },
+    .{ .name = "session_state", .step = 153 },
 };
 
 fn rebuiltAfter(statement: []const u8, step: u32) bool {
