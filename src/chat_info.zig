@@ -836,7 +836,7 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
         for (page.panel.cursor.choice.?.list.labels) |label| if (std.mem.eql(u8, label, @tagName(effort))) {
             offered = true;
         };
-        try std.testing.expectEqual(capability.supportsReasoningEffort(catalog.shipped, page.read.session.model.slice(), effort), offered);
+        try std.testing.expectEqual(capability.admitsReasoningEffort(catalog.shipped, null, page.read.session.model.slice(), effort), offered);
     }
     page.panel.cursor.point(0);
     try press(&page, &ctx, vaxis.Key.enter);

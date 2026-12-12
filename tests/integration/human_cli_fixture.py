@@ -231,7 +231,7 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None, caller=None):
 _fences = itertools.count(1)
 
 
-def settled_frame(master, keys=b"", timeout=15):
+def settled_frame(master, keys=b"", timeout=15, *, output=None):
     from terminal_screen import FENCES, fence_key
     assert not keys.endswith(b"\x1b"), "a bare Esc joins the fence as Alt; send terminal_screen.ESCAPE"
     capture = terminal_capture(master)
@@ -247,6 +247,8 @@ def settled_frame(master, keys=b"", timeout=15):
             raise AssertionError(("TUI never settled", keys, capture.completed))
         chunk = os.read(master, 65536)
         assert chunk, ("terminal closed before the TUI settled", keys)
+        if output is not None:
+            output.extend(chunk)
         capture.feed(chunk)
     return capture.settled_frame
 

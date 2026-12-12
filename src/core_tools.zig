@@ -350,8 +350,10 @@ fn parseAgentSpecFor(arena: std.mem.Allocator, spec: std.json.ObjectMap, configu
     if (configuration.workspace.state == .value and configuration.workspace.value.len == 0)
         return refused("spec.workspace must be a Workspace path");
     if (configuration.model.state == .value and configuration.model.value.len == 0) return refused("spec.model must be a model name");
-    if (configuration.reasoning_effort.state == .value and std.meta.stringToEnum(protocol.ReasoningEffort, configuration.reasoning_effort.value.slice()) == null)
-        return refused("spec.effort must be null, none, low, medium, high, xhigh or max");
+    if (configuration.reasoning_effort.state == .value) {
+        const effort = std.meta.stringToEnum(protocol.ReasoningEffort, configuration.reasoning_effort.value.slice());
+        if (effort == null or effort == .persistent) return refused("spec.effort must be null, none, low, medium, high, xhigh or max");
+    }
     if (configuration.compaction_trigger.state == .value) {
         const tokens = std.fmt.parseInt(u64, configuration.compaction_trigger.value.slice(), 10) catch return refused("spec.compactAt must be a positive number of tokens");
         if (tokens == 0) return refused("spec.compactAt must be a positive number of tokens");
@@ -485,6 +487,8 @@ test "a start_agent call's arguments carry a task and a whole spec without a pro
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[\"bash\",\"bash\"],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.tools must be a list of distinct tool names" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":0,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.compactAt must be a positive number of tokens" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[],\"permissionMode\":\"never\",\"label\":null}}", .refusal = "spec.permissionMode must be ask or bypass" },
+        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"ultra\",\"compactAt\":1,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.effort must be null, none, low, medium, high, xhigh or max" },
+        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"gpt-6.3-astra\",\"effort\":\"persistent\",\"compactAt\":1,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.effort must be null, none, low, medium, high, xhigh or max" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"workspace\":\"/\"}}", .refusal = "spec.workspace: an agent always works in your Workspace" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"provider\":\"codex\"}}", .refusal = "spec.provider: use spec.connection to select a connection" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"note\":1," ++ spec ++ "}", .refusal = "note is not a start_agent field" },

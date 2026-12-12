@@ -320,7 +320,7 @@ pub const Encoder = struct {
             },
             .web_search => return error.Declined,
             .text_format => {
-                if (!self.effort_seen) return error.Declined;
+                if (!self.effort_seen or self.effort == .persistent) return error.Declined;
                 if (self.carry.tools_open) {
                     out.literal("]");
                     self.carry.tools_open = false;
@@ -1361,6 +1361,11 @@ test "MSG-15 an empty message writes nothing, and what the wire cannot take is d
         try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .{ .output_open = .{ .kind = kind, .phase = .unphased, .omit_reasoning_text = false } }, .handles = 0 }, &pieces));
     }
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .text_format, .handles = 0b1 }, &pieces));
+    for ([_]codec_abi.Item{ .{ .operation = .persistent }, .{ .effort_update = .persistent } }) |effort| {
+        var persistent: Encoder = .{ .carry = initial(null) };
+        try persistent.encodeItem(&.{ .item = effort, .handles = 0 }, &pieces);
+        try std.testing.expectError(error.Declined, persistent.encodeItem(&.{ .item = .text_format, .handles = 0 }, &pieces));
+    }
 }
 
 test "MSG-16 an HTTP error body classifies by the table the stream's error event uses" {

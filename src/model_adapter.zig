@@ -2767,9 +2767,12 @@ test "request preparation frozen selection excludes later messages" {
 test "request preparation keeps the starting effort at the top and changes it at its Operation" {
     const Case = struct { model: []const u8, override: ?[]const u8 = null, expected: ?[]const u8, reset: bool = false };
     const unlisted = comptime blk: {
-        const efforts = std.enums.values(protocol.ReasoningEffort);
-        var cases: [efforts.len]Case = undefined;
-        for (efforts, &cases) |effort, *case| case.* = .{ .model = "unlisted-effort-model", .expected = @tagName(effort) };
+        var cases: [std.enums.values(protocol.ReasoningEffort).len - 1]Case = undefined;
+        var count: usize = 0;
+        for (std.enums.values(protocol.ReasoningEffort)) |effort| if (effort != .persistent) {
+            cases[count] = .{ .model = "unlisted-effort-model", .expected = @tagName(effort) };
+            count += 1;
+        };
         break :blk cases;
     };
     for ([_]Case{
@@ -4747,8 +4750,53 @@ test "Operation effort emission and refused restoration agree after a compaction
     }
 }
 
+test "a persistent Session asks the Codex backend for persistent reasoning with one configuration item, and leaving it names the next effort" {
+    const on = "{\"type\":\"configuration_update\",\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}}";
+    const off = "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"high\"},\"tools\":{\"remove\":[{\"type\":\"clock\"}]}}";
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try configureMemoSessionModelForTesting(&setup, "gpt-6.3-astra");
+    var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
+    var memos = history_memo.Table.of(&memo_entries, setup.root);
+    defer memos.deinit(std.testing.io);
+    var previous: ?[]u8 = null;
+    defer if (previous) |bytes| std.testing.allocator.free(bytes);
+    const turns = [_]struct { effort: []const u8, on: usize, off: usize }{
+        .{ .effort = "persistent", .on = 1, .off = 0 },
+        .{ .effort = "high", .on = 1, .off = 1 },
+        .{ .effort = "persistent", .on = 2, .off = 1 },
+    };
+    for (turns, 0..) |turn, index| {
+        var key: [32]u8 = undefined;
+        var change: wire_request.ConfigureCommand = .{};
+        change.session = session;
+        try change.key.set(try std.fmt.bufPrint(&key, "persistent-effort-{d}", .{index}));
+        change.configuration.reasoning_effort.state = .value;
+        try change.configuration.reasoning_effort.value.set(turn.effort);
+        try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
+        try setup.submit(try std.fmt.bufPrint(&key, "persistent-message-{d}", .{index}), try std.fmt.bufPrint(&key, "persistent-message-{d}", .{index}), session.slice(), "think as long as it takes");
+        const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        _ = try expectMemoRebuildEqual(&setup, binding, &memos, .{});
+        const request = try prepareMemoForTesting(&setup, binding, null, .{});
+        defer std.testing.allocator.free(request.bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.contains("reasoning"));
+        try std.testing.expectEqual(turn.on, std.mem.count(u8, request.bytes, on));
+        try std.testing.expectEqual(turn.off, std.mem.count(u8, request.bytes, off));
+        try std.testing.expectEqual(turn.on + turn.off, std.mem.count(u8, request.bytes, "configuration_update"));
+        for (parsed.value.object.get("tools").?.array.items) |tool| try std.testing.expect(!std.mem.eql(u8, "clock", tool.object.get("type").?.string));
+        if (previous) |bytes| try std.testing.expectStringStartsWith(request.bytes, bytes);
+        const input_end = std.mem.indexOf(u8, request.bytes, "],\"tools\":[").?;
+        if (previous) |bytes| std.testing.allocator.free(bytes);
+        previous = try std.testing.allocator.dupe(u8, request.bytes[0..input_end]);
+        try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, binding, &.{"{\"type\":\"message\",\"id\":\"persistent-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}"}, "ok");
+    }
+}
+
 test "a refused top-level effort remains an ordinary provider failure without a change retry" {
-    for (std.enums.values(protocol.ReasoningEffort)) |effort| {
+    for (std.enums.values(protocol.ReasoningEffort)) |effort| if (effort != .persistent) {
         var setup: PreparationTestSetup = undefined;
         try setup.init();
         defer setup.close();
@@ -4782,7 +4830,7 @@ test "a refused top-level effort remains an ordinary provider failure without a 
         try std.testing.expectEqualStrings("provider_http_400", ended.code.slice());
         try std.testing.expect(ended.content == null);
         try std.testing.expectEqualStrings("unsupported effort", ended.report.message.text.slice());
-    }
+    };
 }
 
 test "a refused effort change retries without the update and later Operations keep the effective effort" {

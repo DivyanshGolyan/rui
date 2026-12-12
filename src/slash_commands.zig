@@ -357,7 +357,7 @@ pub const List = struct {
 
     fn offerEfforts(self: *List, context: Context) void {
         const model = context.model orelse return;
-        for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.supportsReasoningEffort(model_catalog.shipped, model, effort)) {
+        for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.admitsReasoningEffort(model_catalog.shipped, null, model, effort)) {
             self.offer(@tagName(effort), @tagName(effort));
         };
         self.offer("default", "default");
@@ -725,7 +725,7 @@ test "/effort lists only the names of efforts the screen's model offers" {
     const model = "gpt-5.5";
     const list = conversation.suggest("/effort ", .{ .model = model, .effort = .high }).?;
     var expected: usize = 0;
-    for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.supportsReasoningEffort(model_catalog.shipped, model, effort)) {
+    for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.admitsReasoningEffort(model_catalog.shipped, null, model, effort)) {
         const entry = list.shown()[expected];
         try std.testing.expectEqualStrings(@tagName(effort), entry.word);
         try std.testing.expectEqualStrings("", entry.description);

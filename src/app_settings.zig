@@ -1385,7 +1385,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings("model default", page.effort_choices.slice()[0]);
-    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.supportsReasoningEffort(catalog.shipped, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
+    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.admitsReasoningEffort(catalog.shipped, null, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
     try std.testing.expect(page.effort_choices.slice().len > 1);
     const chosen_effort = page.effort_choices.effortAt(1).?;
     page.panel.cursor.point(1);

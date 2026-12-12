@@ -4611,6 +4611,7 @@
               "high",
               "xhigh",
               "max",
+              "persistent",
               null
             ]
           }
@@ -5019,6 +5020,7 @@
                           "high",
                           "xhigh",
                           "max",
+                          "persistent",
                           null
                         ]
                       },
@@ -8939,6 +8941,7 @@
                           "high",
                           "xhigh",
                           "max",
+                          "persistent",
                           null
                         ]
                       },
@@ -14234,7 +14237,8 @@
               "medium",
               "high",
               "xhigh",
-              "max"
+              "max",
+              "persistent"
             ]
           },
           "permission_mode": {
@@ -17588,6 +17592,7 @@
               "high",
               "xhigh",
               "max",
+              "persistent",
               null
             ]
           },
@@ -17599,6 +17604,7 @@
               "high",
               "xhigh",
               "max",
+              "persistent",
               null
             ]
           },
@@ -18577,6 +18583,7 @@
               "high",
               "xhigh",
               "max",
+              "persistent",
               null
             ]
           },
@@ -18741,6 +18748,7 @@
               "high",
               "xhigh",
               "max",
+              "persistent",
               null
             ]
           },

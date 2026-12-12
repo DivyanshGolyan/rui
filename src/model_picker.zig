@@ -129,7 +129,7 @@ pub const Query = struct {
     fn match(self: Query, entry: Entry, defaults: Defaults) ?Row {
         var efforts: catalog.Efforts = .empty;
         for (std.enums.values(ReasoningEffort)) |effort| {
-            if (model_capability.supportsReasoningEffort(catalog.shipped, entry.id, effort)) efforts.insert(effort);
+            if (model_capability.admitsReasoningEffort(catalog.shipped, null, entry.id, effort)) efforts.insert(effort);
         }
         var marked: fuzzy.Marked = .empty;
         var score: i32 = 0;

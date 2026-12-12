@@ -160,7 +160,7 @@ test "configuration pre-Workspace decisions allow model revisions" {
         const current: ?*const CurrentConfiguration = if (case.has_current) &existing else null;
         std.testing.expectEqual(
             case.expected,
-            configuration_domain.configurationBeforeWorkspace(@import("../../model_catalog.zig").shipped, current, &requested),
+            configuration_domain.configurationBeforeWorkspace(@import("../../model_catalog.zig").shipped, .@"openai-responses/2", current, &requested),
         ) catch |err| {
             std.debug.print("configuration pre-Workspace case failed: {s}\n", .{case.name});
             return err;

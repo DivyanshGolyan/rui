@@ -331,7 +331,7 @@ test "a start_agent call fails and starts nothing when its key is taken or its t
 test "a start_agent child works in its caller's Workspace with its provider" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            for (std.enums.values(protocol.ReasoningEffort)) |effort| {
+            for (std.enums.values(protocol.ReasoningEffort)) |effort| if (effort != .persistent) {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -360,7 +360,7 @@ test "a start_agent child works in its caller's Workspace with its provider" {
                 try std.testing.expect(try storage.startAgent(action.binding, parent.slice(), "work here", true, &spec, null, .{}) == .started);
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE parent_ref=?1 AND workspace=?2 AND provider='codex'", .{ parent.slice(), workspace }));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision r JOIN session s ON s.session_ref=r.session_ref WHERE s.parent_ref=?1 AND r.reasoning_effort=?2", .{ parent.slice(), @tagName(effort) }));
-            }
+            };
         }
     }.run);
 }
