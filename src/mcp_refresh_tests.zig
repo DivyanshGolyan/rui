@@ -25,7 +25,7 @@ fn done(storage: *store.Store, tmp: *std.testing.TmpDir, binding: store.AttemptB
     try testing.settleItemsForTesting(storage, tmp, binding, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
 }
 
-fn narrowedChild(storage: *store.Store, tmp: *std.testing.TmpDir, parent: protocol.Bounded(protocol.max_session_bytes)) !protocol.Bounded(protocol.max_session_bytes) {
+fn startChild(storage: *store.Store, tmp: *std.testing.TmpDir, parent: protocol.Bounded(protocol.max_session_bytes), selection: ?[]const []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     try testing.submitTestMessage(storage, tmp, "refresh-child-input", "refresh-child-input", parent.slice(), "start child");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store.settleCallsForTesting(storage, tmp, model, "refresh-child-call", &.{.{ .item_id = "child", .name = "start_agent", .encoded_call_id = "child", .decoded_call_id = "child", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
@@ -34,7 +34,7 @@ fn narrowedChild(storage: *store.Store, tmp: *std.testing.TmpDir, parent: protoc
     var spec = try testing.completeConfiguration("unused", "", try testing.canonicalCwd(std.testing.io, &cwd), "model-a");
     spec.configuration.workspace = .{};
     spec.configuration.provider = .{};
-    spec.configuration.tools = try .of(&.{"fetch_a"});
+    spec.configuration.tools = if (selection) |names| try .of(names) else .{};
     const Capture = struct {
         child: protocol.Bounded(protocol.max_session_bytes) = .{},
         fn call(context: *anyopaque, admission: store.Store.MessageAdmission) void {
@@ -69,7 +69,7 @@ test "MCP offer projection covers identity changes removals additions and name n
                 configure.configuration.tools = try .of(if (scenario == .builtins) &.{"bash"} else if (scenario == .narrowed) &.{ "fetch_a", "fetch_b", "start_agent" } else &.{ "fetch_a", "fetch_b", "find_tools" });
                 if (scenario == .unloaded) configure.configuration.loaded_tools = try .of(&.{"find_tools"});
                 var session = (try storage.configure(&configure, .{})).accepted.session;
-                if (scenario == .narrowed) session = try narrowedChild(&storage, &tmp, session);
+                if (scenario == .narrowed) session = try startChild(&storage, &tmp, session, &.{"fetch_a"});
                 try testing.submitTestMessage(&storage, &tmp, "refresh-first", "refresh-first", session.slice(), "start");
                 const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try done(&storage, &tmp, first);
@@ -427,6 +427,69 @@ test "MCP find_tools expands loaded intent without losing or inventing unavailab
                 try std.testing.expect(try member(&storage, session.slice(), "fetch_b"));
                 try std.testing.expectEqual(@as(u64, 2), try revisions(&storage, session.slice()));
                 try done(&storage, &tmp, returned);
+            }
+        }
+    }.run);
+}
+
+test "MCP find_tools discovers live additions only under inherited or root defaults" {
+    try testing.forEachEngine(struct {
+        fn run(engine: *testing.Case) !void {
+            const Scenario = enum { fresh, existing, partial, restricted, reconfigured, inherited, narrowed, restricted_parent };
+            for (std.enums.values(Scenario)) |scenario| {
+                errdefer std.debug.print("MCP discovery {s}\n", .{@tagName(scenario)});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer arena.deinit();
+                const alloc = arena.allocator();
+                const extra: usize = if (scenario == .existing) @import("tool_name.zig").max_tools else 0;
+                const base = records();
+                const rows = try alloc.alloc(tools.Record, base.len + extra);
+                @memcpy(rows[0..base.len], &base);
+                for (rows[base.len..], 0..) |*record, index| {
+                    record.* = .{ .name = try std.fmt.allocPrint(alloc, "docs_{d}", .{index}), .owner = .mcp, .server = "docs", .description = "other", .input_schema = "{}" };
+                }
+                testing.sortHostToolRecords(rows);
+                const full = hostToolSet(rows, try alloc.alloc([32]u8, rows.len));
+                var storage: store.Store = undefined;
+                try testing.testingStoreWith(engine, &storage, &tmp, std.testing.io, .{ .host_tool_set = if (scenario == .fresh) &full else &tools.built_in_tool_set });
+                defer storage.close() catch unreachable;
+                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+                var config = try testing.completeConfiguration("discover-create", "", try testing.canonicalCwd(std.testing.io, &cwd), "model-a");
+                config.configuration.tools = switch (scenario) {
+                    .restricted, .restricted_parent => try .of(&.{ "find_tools", "start_agent" }),
+                    else => .{},
+                };
+                if (scenario == .partial) config.configuration.loaded_tools = try .of(&.{"find_tools"});
+                var session = (try storage.configure(&config, .{})).accepted.session;
+                if (scenario == .reconfigured) {
+                    var patch: @import("wire_request.zig").ConfigureCommand = .{};
+                    try patch.key.set("discover-restrict");
+                    patch.session = session;
+                    patch.configuration.tools = try .of(&.{"find_tools"});
+                    try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+                }
+                switch (scenario) {
+                    .inherited, .restricted_parent, .narrowed => session = try startChild(&storage, &tmp, session, if (scenario == .narrowed) &.{"find_tools"} else null),
+                    else => try testing.submitTestMessage(&storage, &tmp, "discover-start", "discover-start", session.slice(), "find"),
+                }
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try std.testing.expect(!try member(&storage, session.slice(), "fetch_a"));
+                if (scenario != .fresh) try store.opening.saveHostToolSet(&storage, &full);
+                try store.settleCallsForTesting(&storage, &tmp, model, "discover-call", &.{.{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{\\\"words\\\":\\\"fetch_a\\\"}", .decoded_arguments = "{\"words\":\"fetch_a\"}" }});
+                const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+                const found = try @import("find_tools.zig").read(&storage, arena.allocator(), &input);
+                try @import("find_tools.zig").settle(&storage, &input, &found, null, arena.allocator(), .{});
+                const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const permitted = switch (scenario) {
+                    .fresh, .existing, .partial, .inherited => true,
+                    else => false,
+                };
+                try std.testing.expectEqual(permitted, try member(&storage, session.slice(), "fetch_a"));
+                try std.testing.expect(!try member(&storage, session.slice(), "fetch_b"));
+                if (scenario == .partial) try std.testing.expect(!try member(&storage, session.slice(), "bash"));
+                try done(&storage, &tmp, continuation);
             }
         }
     }.run);
