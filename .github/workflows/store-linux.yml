@@ -1,0 +1,50 @@
+name: Store Linux
+run-name: Store Linux ${{ inputs.head }} · ${{ inputs.filter || 'loop cost' }}
+on:
+  workflow_dispatch:
+    inputs:
+      head:
+        description: Full commit SHA on a trusted repository branch
+        type: string
+        required: true
+      base:
+        description: Full ancestor SHA for a matched SQLite and MySQL benchmark
+        type: string
+      filter:
+        description: Instead of a benchmark, run this Store test substring on both engines
+        type: string
+permissions:
+  contents: read
+cache-mode: read
+jobs:
+  store:
+    if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["test-store"]'
+          publish-caches: 'false'
+      - name: Run the selected Store check on this VM
+        env:
+          HEAD_SHA: ${{ inputs.head }}
+          BASE_SHA: ${{ inputs.base }}
+          STORE_FILTER: ${{ inputs.filter }}
+        run: |
+          set -euo pipefail
+          ulimit -n 65536
+          export ZIG_LOCAL_PKG_DIR="$GITHUB_WORKSPACE/zig-pkg"
+          python3 -B tests/ci/store_linux.py "$HEAD_SHA" "$BASE_SHA" "$STORE_FILTER" "$RUNNER_TEMP/store-results"
+      - name: Keep raw measurements and revision identities
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: store-results
+          path: ${{ runner.temp }}/store-results
+          retention-days: 7
+          if-no-files-found: error

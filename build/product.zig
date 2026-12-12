@@ -45,18 +45,15 @@ var rsql_keys: ?RsqlKeys = null;
 
 fn rsqlKeys(b: *std.Build) RsqlKeys {
     if (rsql_keys) |known| return known;
-    const roots = [_][]const u8{ "src/store/rsql.zig", "src/store/schema.zig" };
-    rsql_keys = .{
-        .checker = codeKey(b, &roots, &.{ "src/store/rsql_table.zig", "src/store/migrations.zig" }, &.{.{ "src/store/catalog.zig", &.{ "tables", "indexes" } }}),
-        .schema = codeKey(b, &roots, &.{"src/store/rsql_table.zig"}, &.{}),
-    };
+    rsql_keys = .{ .checker = codeKey(b, .checker), .schema = codeKey(b, .schema) };
     return rsql_keys.?;
 }
 
-fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8, data: []const Data) []const u8 {
+const KeyScope = enum { checker, schema };
+
+fn codeKey(b: *std.Build, scope: KeyScope) []const u8 {
     const Files = struct {
         b: *std.Build,
-        stops: []const []const u8,
         dir: []const u8 = "",
         paths: std.StringArrayHashMapUnmanaged(bool) = .empty,
 
@@ -68,11 +65,12 @@ fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8, 
                     if (std.mem.eql(u8, module[0], name)) break .{ module[1], module[2] };
                 } else std.debug.panic("{s} imports module \"{s}\", which build/product.zig rsql_key_modules does not name", .{ files.dir, name }),
             };
-            if (path.len != 0 and !isStop(path, files.stops)) try files.paths.put(files.b.allocator, path, code);
+            if (path.len != 0 and !std.mem.eql(u8, path, "src/store/rsql_table.zig")) try files.paths.put(files.b.allocator, path, code);
         }
     };
-    var files: Files = .{ .b = b, .stops = stops };
-    for (roots) |root| files.add(.{ .file = root }) catch @panic("OOM");
+    var files: Files = .{ .b = b };
+    files.add(.{ .file = "src/store/rsql.zig" }) catch @panic("OOM");
+    if (scope == .schema) files.add(.{ .file = "src/store/schema.zig" }) catch @panic("OOM");
     var sources: std.ArrayList([:0]const u8) = .empty;
     while (sources.items.len < files.paths.count()) {
         const path = files.paths.keys()[sources.items.len];
@@ -80,6 +78,7 @@ fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8, 
             std.debug.panic("cannot read statement table key input {s}", .{path});
         sources.append(b.allocator, source) catch @panic("OOM");
         if (!files.paths.values()[sources.items.len - 1]) continue;
+        if (scope == .checker and std.mem.eql(u8, path, "src/store/rsql_inputs.zig")) continue;
         files.dir = std.fs.path.dirnamePosix(path) orelse "";
         code_digest.eachImport(&files, source) catch @panic("OOM");
     }
@@ -88,10 +87,7 @@ fn codeKey(b: *std.Build, roots: []const []const u8, stops: []const []const u8, 
     std.mem.sort(usize, order, files.paths.keys(), pathBefore);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for (order) |at| {
-        hash.update(files.paths.keys()[at]);
-        hash.update(&.{0});
-        if (files.paths.values()[at]) code_digest.hashCode(&hash, sources.items[at], dataOf(files.paths.keys()[at], data)) else hash.update(sources.items[at]);
-        hash.update(&.{0});
+        code_digest.hashFile(&hash, files.paths.keys()[at], sources.items[at], files.paths.values()[at]);
     }
     const digest = hash.finalResult();
     return b.fmt("{x}", .{digest[0..16]});
@@ -104,18 +100,6 @@ const rsql_key_modules = [_]struct { []const u8, []const u8, bool }{
     .{ "url", "src/url.zig", true },
     .{ "sqlite", "build.zig.zon", false },
 };
-
-const Data = struct { []const u8, []const []const u8 };
-
-fn dataOf(path: []const u8, data: []const Data) []const []const u8 {
-    for (data) |each| if (std.mem.eql(u8, each[0], path)) return each[1];
-    return &.{};
-}
-
-fn isStop(path: []const u8, stops: []const []const u8) bool {
-    for (stops) |stop| if (std.mem.eql(u8, path, stop)) return true;
-    return false;
-}
 
 fn pathBefore(paths: []const []const u8, a: usize, b: usize) bool {
     return std.mem.lessThan(u8, paths[a], paths[b]);
