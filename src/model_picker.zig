@@ -561,7 +561,7 @@ test "model picker domain admits chat and unknown live IDs but not catalog-prove
     try expectRows(&menu, "", &.{ "gpt-4.1", "gpt-6.1-sol", "future-chat", "gpt-imagery-next" });
     try std.testing.expect(!entryOf(&menu, "future-chat").known);
 
-    const facts = @import("model_catalog_snapshot.zig");
+    const facts = catalog.facts;
     var body: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer body.deinit();
     for (catalog.shipped) |entry| try body.writer.print("{s}\n", .{entry.id});
