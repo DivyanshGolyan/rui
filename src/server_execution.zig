@@ -2453,6 +2453,7 @@ noinline fn runFindTools(run: *Run, input: *const store_module.CoreActionInput) 
 
 fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
     const asked = try run.execution.askMcpLists(arena, null);
+    defer arena.free(asked);
     var out: std.Io.Writer.Allocating = .init(arena);
     try find_tools.writeReload(&out.writer, asked);
     return out.written();
@@ -7376,7 +7377,10 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
-    var failing_report: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    var failing_snapshot: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, findToolsReload(&run, failing_snapshot.allocator()));
+    try std.testing.expectEqual(@as(u64, 1), owner.rows[0].ask_generation.load(.acquire));
+    var failing_report: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
     try std.testing.expectError(error.WriteFailed, findToolsReload(&run, failing_report.allocator()));
     try std.testing.expectEqual(@as(u64, 2), owner.rows[0].ask_generation.load(.acquire));
     var fail_index: usize = 0;

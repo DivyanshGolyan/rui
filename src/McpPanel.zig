@@ -719,8 +719,7 @@ test "MCP panel scrolls to and opens a server beyond the first screen" {
     try reply.writer.writeAll(docs ++ "]}");
     drive.page.receive(reply.written());
     try std.testing.expect(std.mem.indexOf(u8, try drive.frame(), "docs") == null);
-    const tabs: [32]u8 = @splat('\t');
-    try drive.keys(&tabs);
+    for (0..32) |_| try drive.keys("\x1b[B");
     try drive.expectText("docs");
     try drive.keys("\r");
     try std.testing.expectEqualStrings("{\"operation\":\"get\",\"name\":\"docs\"}", drive.sent.?);
