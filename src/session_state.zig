@@ -1,3 +1,4 @@
+const Weight = @import("admission_rule.zig").Weight;
 const std = @import("std");
 const obligation_rule = @import("obligation_rule.zig");
 const readiness_rule = @import("readiness_rule.zig");
@@ -14,7 +15,7 @@ pub const State = struct {
     pub const in_tree: State = .{ .tree = true };
 };
 
-pub const Queue = struct { first: u64, last: u64, at: ?Admitted = null, skills: u64 = 0 };
+pub const Queue = struct { first: u64, last: u64, at: ?Admitted = null, skills: u64 = 0, weight: Weight = .{} };
 
 pub const Admitted = struct { first: u64, earliest: u64 };
 
@@ -43,9 +44,9 @@ pub const Event = union(enum) {
     call_backgrounded: struct { operation: u64 },
     continuation_recorded: struct { turn: u64 },
     turn_selected: struct { turn: u64 },
-    input_admitted: struct { admission: u64, at: u64, skills: u64 = 0 },
+    input_admitted: struct { admission: u64, at: u64, skills: u64 = 0, weight: Weight = .{} },
     child_started,
-    inputs_taken: struct { through: u64, next: ?u64, skills: u64 = 0 },
+    inputs_taken: struct { through: u64, next: ?u64, skills: u64 = 0, weight: Weight = .{} },
 };
 
 pub fn proposed(operation: u64, call: bool) ?Event {
@@ -138,11 +139,13 @@ pub fn transition(state: State, event: Event) State {
                 .earliest = @min(at.earliest, admitted.at),
             } else null,
             .skills = queue.skills + admitted.skills,
-        } else .{ .first = admitted.admission, .last = admitted.admission, .at = .{ .first = admitted.at, .earliest = admitted.at }, .skills = admitted.skills },
+            .weight = queue.weight.plus(admitted.weight),
+        } else .{ .first = admitted.admission, .last = admitted.admission, .at = .{ .first = admitted.at, .earliest = admitted.at }, .skills = admitted.skills, .weight = admitted.weight },
         .inputs_taken => |taken| next.queue = if (taken.next) |first| .{
             .first = first,
             .last = if (next.queue) |queue| queue.last else first,
             .skills = if (next.queue) |queue| queue.skills -| taken.skills else 0,
+            .weight = if (next.queue) |queue| queue.weight.minus(taken.weight) else .{},
         } else null,
         .child_started => next.tree = true,
     }
@@ -324,10 +327,8 @@ pub const detail = struct {
         if (state.open_actions != 0) try w.print(",\"open_actions\":{d}", .{state.open_actions});
         if (state.unattempted != 0) try w.print(",\"unattempted\":{d}", .{state.unattempted});
         if (state.queue) |queue| {
-            try w.print(",\"queue\":{{\"first\":{d},\"last\":{d}", .{ queue.first, queue.last });
-            if (queue.at) |at| try w.print(",\"first_at\":{d},\"earliest_at\":{d}", .{ at.first, at.earliest });
-            if (queue.skills != 0) try w.print(",\"skills\":{d}", .{queue.skills});
-            try w.writeAll("}");
+            try w.print(",\"queue\":[{d},{d},{d},{d},{d},{d},", .{ queue.first, queue.last, queue.skills, queue.weight.bytes, queue.weight.parts, queue.weight.skill_bytes });
+            if (queue.at) |at| try w.print("{d},{d}]", .{ at.first, at.earliest }) else try w.writeAll("null,null]");
         }
         if (state.turn) |turn| {
             const facts = turn.facts;
@@ -352,7 +353,7 @@ pub const detail = struct {
         tree: bool = false,
         open_actions: u64 = 0,
         unattempted: u64 = 0,
-        queue: ?struct { first: u64, last: u64, first_at: ?u64 = null, earliest_at: ?u64 = null, skills: u64 = 0 } = null,
+        queue: ?[8]?u64 = null,
         turn: ?struct {
             id: u64,
             first_admission: u64,
@@ -383,9 +384,17 @@ pub const detail = struct {
         if (stored.v != version) return null;
         var state: State = .{ .open_actions = stored.open_actions, .unattempted = stored.unattempted, .tree = stored.tree };
         if (stored.queue) |queue| {
-            if (queue.first == 0 or queue.first > queue.last) return null;
-            if ((queue.first_at == null) != (queue.earliest_at == null)) return null;
-            state.queue = .{ .first = queue.first, .last = queue.last, .at = if (queue.first_at) |first| .{ .first = first, .earliest = queue.earliest_at.? } else null, .skills = queue.skills };
+            const first_id, const last_id, const skills, const bytes, const parts, const skill_bytes, const first_at, const earliest_at = queue;
+            const first = first_id orelse return null;
+            const last = last_id orelse return null;
+            if (first == 0 or first > last or (first_at == null) != (earliest_at == null)) return null;
+            state.queue = .{
+                .first = first,
+                .last = last,
+                .skills = skills orelse return null,
+                .weight = .{ .bytes = bytes orelse return null, .parts = parts orelse return null, .skill_bytes = skill_bytes orelse return null },
+                .at = if (first_at) |at| .{ .first = at, .earliest = earliest_at.? } else null,
+            };
         }
         if (stored.turn) |turn| state.turn = .{
             .id = turn.id,
@@ -871,7 +880,7 @@ test "every state survives its detail, and text of another version or shape is n
     }
     try std.testing.expectEqualStrings(detail.idle_text, detail.encode(.idle).slice());
     const most = std.math.maxInt(u64);
-    const widest: State = .{ .tree = true, .open_actions = most, .unattempted = most, .queue = .{ .first = most, .last = most, .at = .{ .first = most, .earliest = most } }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .admitted = most, .facts = .{
+    const widest: State = .{ .tree = true, .open_actions = most, .unattempted = most, .queue = .{ .first = most, .last = most, .skills = most, .weight = .{ .bytes = most, .parts = most, .skill_bytes = most }, .at = .{ .first = most, .earliest = most } }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .admitted = most, .facts = .{
         .operation = most,
         .continues = false,
         .selected = false,
@@ -885,10 +894,12 @@ test "every state survives its detail, and text of another version or shape is n
         "{}",
         "{\"v\":1}",
         "{\"v\":2}",
+        "{\"v\":3,\"queue\":[1,2,0,null,0,0,null,null]}",
+        "{\"v\":3,\"queue\":[1,2,0,0,0,0,1,null]}",
+        "{\"v\":3,\"queue\":[0,3,0,0,0,0,null,null]}",
+        "{\"v\":3,\"queue\":[4,3,0,0,0,0,null,null]}",
+        "{\"v\":3,\"queue\":{\"first\":1,\"last\":2}}",
         "{\"v\":3,\"extra\":1}",
-        "{\"v\":3,\"queue\":{\"first\":3,\"last\":3,\"first_at\":9}}",
-        "{\"v\":3,\"queue\":{\"first\":0,\"last\":3}}",
-        "{\"v\":3,\"queue\":{\"first\":4,\"last\":3}}",
         "{\"v\":3,\"open_actions\":-1}",
         "{\"v\":3,\"turn\":{\"id\":5}}",
         "{\"v\":3,\"turn\":{\"id\":5,\"first_admission\":3,\"input_cutoff\":4,\"operation\":40,\"continues\":false,\"selected\":false,\"retry_start\":false,\"responded\":false,\"current\":{\"resolution\":\"shrug\",\"attempt\":1,\"proposals\":0,\"calls\":0,\"unanswered\":0,\"unbound\":0}}}",
@@ -949,4 +960,16 @@ test "the waiting queue's skill total grows with each admitted input, keeps what
     try std.testing.expectEqual(@as(u64, 1), partial.queue.?.skills);
     try std.testing.expectEqual(@as(?Queue, null), transition(partial, .{ .inputs_taken = .{ .through = 7, .next = null, .skills = 1 } }).queue);
     try std.testing.expectEqual(@as(u64, 3), detail.decode(detail.encode(state).slice()).?.queue.?.skills);
+}
+
+test "waiting weights survive detail and partial consumption until the queue clears" {
+    const first: Weight = .{ .bytes = 13, .parts = 1, .skill_bytes = 11 };
+    const last: Weight = .{ .bytes = 7, .skill_bytes = 19 };
+    var state = transition(.idle, .{ .input_admitted = .{ .admission = 3, .at = 10, .weight = first } });
+    state = transition(state, .{ .input_admitted = .{ .admission = 4, .at = 11, .weight = last } });
+    state = detail.decode(detail.encode(state).slice()).?;
+    try std.testing.expectEqual(Weight{ .bytes = 20, .parts = 1, .skill_bytes = 30 }, state.queue.?.weight);
+    state = transition(state, .{ .inputs_taken = .{ .through = 3, .next = 4, .weight = first } });
+    try std.testing.expectEqual(last, detail.decode(detail.encode(state).slice()).?.queue.?.weight);
+    try std.testing.expect(transition(state, .{ .inputs_taken = .{ .through = 4, .next = null } }).queue == null);
 }

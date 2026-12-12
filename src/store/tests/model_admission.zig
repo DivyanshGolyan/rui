@@ -1148,6 +1148,56 @@ fn agreedSelection(storage: *Store, kind: ModelAdmissionKind, session: *const ch
     return found.plain;
 }
 
+test "reopening rebuilds waiting weights from current and legacy heads after admission and content deletion" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try check(case, false);
+            try check(case, true);
+        }
+
+        fn check(case: *store_testing.Case, legacy_head: bool) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            const session = before_reopen: {
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const target = try configureTestSession(&storage, "weights-config");
+                try submitTestMessage(&storage, &tmp, "weights-first", "weights-first", target.slice(), "removed admission");
+                try submitTestMessage(&storage, &tmp, "weights-middle", "weights-middle", target.slice(), "removed content");
+                try store_testing.submitTestMessageBound(&storage, &tmp, "weights-last", "weights-last", target.slice(), "survivor", .{ .skills = &.{
+                    .{ .name = "skill-a", .bytes = "removed skill" }, .{ .name = "skill-b", .bytes = "kept" },
+                } });
+                const target_id: change_ring.Id = target.slice()[0..change_ring.id_bytes].*;
+                const before = (try agreedSelection(&storage, .message, &target_id)).?;
+                try std.testing.expectEqual(@as(u64, "removed admission".len + "removed content".len + "survivor".len), before.message_bytes);
+                try std.testing.expectEqual(@as(u64, "removed skill".len + "kept".len), before.skill_bytes);
+                const first = try store_testing.queryU64(&storage, "SELECT min(admission_id) FROM admission WHERE session_ref=?1", .{target.slice()});
+                const last = try store_testing.queryU64(&storage, "SELECT max(admission_id) FROM admission WHERE session_ref=?1", .{target.slice()});
+                const missing = try store_testing.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1 AND command_key=?2", .{ target.slice(), "weights-middle" });
+                const missing_skill = try store_testing.queryU64(&storage, "SELECT content_id FROM context_capture WHERE admission_id=?1 AND position=1", .{last});
+                try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id=?1", .{missing_skill});
+                try store_testing.handDelete(&storage, "DELETE FROM admission WHERE admission_id=?1", .{first});
+                try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id=?1", .{missing});
+                if (legacy_head) {
+                    var buffer: [128]u8 = undefined;
+                    const legacy = try std.fmt.bufPrint(&buffer, "{{\"v\":3,\"queue\":{{\"first\":{d},\"last\":{d}}}}}", .{ first, last });
+                    try store_testing.writeHeadForTesting(&storage, target.slice(), legacy);
+                }
+                break :before_reopen target;
+            };
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const id: change_ring.Id = session.slice()[0..change_ring.id_bytes].*;
+            const chosen = (try agreedSelection(&storage, .message, &id)).?;
+            try std.testing.expectEqual(@as(u64, 2), chosen.selected);
+            try std.testing.expectEqual(@as(u64, "survivor".len), chosen.message_bytes);
+            try std.testing.expectEqual(@as(u64, 2), chosen.skills);
+            try std.testing.expectEqual(@as(u64, "kept".len), chosen.skill_bytes);
+        }
+    }.run);
+}
+
 test "picked tool continuation waits only for surviving input after the stop cutoff" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

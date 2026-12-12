@@ -92,7 +92,7 @@ pub const Publish = struct {
             const command_key = std.fmt.bufPrint(&t.key_buffer, "rui.core/action-value/{d}/{d}", .{ found.action_id.get(), ordinal }) catch unreachable;
             const digest = content_string.digest(command_key);
             try command.queueCommand(r, command_key, .message, &found.session.ref, &digest, content_id, null, &.{ .accepted = true }, .{});
-            admission_id = try sourced_input.queue(r, &found.session, .{ .action_value = .{ .key = command_key, .action_id = found.action_id.get(), .ordinal = ordinal } }, content_id);
+            admission_id = try sourced_input.queue(r, &found.session, .{ .action_value = .{ .key = command_key, .action_id = found.action_id.get(), .ordinal = ordinal } }, content_id, t.imported.sized());
         }
         r.write(insert, .{ .action_id = found.action_id.get(), .ordinal = ordinal, .handle = t.input.handle, .key = t.input.key, .content_id = content_id, .admission_id = admission_id });
         t.reply = .{ .accepted = .{ .action_id = found.action_id.get(), .ordinal = ordinal, .admission_id = admission_id, .replayed = false } };

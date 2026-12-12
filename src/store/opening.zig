@@ -25,16 +25,17 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
 }
 
 pub fn deriveHeads(self: *Store) !void {
+    var derived: head_derivation.CheckHeads.Scratch = undefined;
     var after: change_ring.Id = undefined;
     var checked: []const u8 = "";
-    while (try self.queue().write(deriveHeadsHeld, .{ self, checked })) |last| {
+    while (try self.queue().write(deriveHeadsHeld, .{ self, checked, &derived })) |last| {
         after = last;
         checked = &after;
     }
 }
 
-fn deriveHeadsHeld(self: *Store, after: []const u8) !?change_ring.Id {
-    return transition.apply(self, head_derivation.CheckHeads, .{ .after = after }, .{});
+fn deriveHeadsHeld(self: *Store, after: []const u8, derived: *head_derivation.CheckHeads.Scratch) !?change_ring.Id {
+    return transition.apply(self, head_derivation.CheckHeads, .{ .after = after, .derived = derived }, .{});
 }
 
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {

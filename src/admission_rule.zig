@@ -7,6 +7,7 @@ pub const Facts = struct {
     importing: bool,
     turn: ?Turn,
     waiting_skills: u64 = 0,
+    waiting_weight: Weight = .{},
 };
 
 pub const Turn = struct {
@@ -19,7 +20,6 @@ pub const Turn = struct {
 pub const Queued = struct {
     admission: u64,
     retry: bool,
-    weight: Weight = .{},
 };
 
 pub const Weight = struct {
@@ -27,7 +27,11 @@ pub const Weight = struct {
     parts: u64 = 0,
     skill_bytes: u64 = 0,
 
-    fn plus(self: Weight, more: Weight) Weight {
+    pub fn minus(self: Weight, taken: Weight) Weight {
+        return .{ .bytes = self.bytes -| taken.bytes, .parts = self.parts -| taken.parts, .skill_bytes = self.skill_bytes -| taken.skill_bytes };
+    }
+
+    pub fn plus(self: Weight, more: Weight) Weight {
         return .{ .bytes = self.bytes + more.bytes, .parts = self.parts + more.parts, .skill_bytes = self.skill_bytes + more.skill_bytes };
     }
 };
@@ -38,7 +42,6 @@ pub const Queue = struct {
     count: u64 = 0,
     newest: u64 = 0,
     retry: bool = false,
-    weight: Weight = .{},
 
     pub fn add(queue: *Queue, input: Queued) void {
         if (queue.oldest) |held| {
@@ -50,12 +53,12 @@ pub const Queue = struct {
         queue.count += 1;
         queue.newest = @max(queue.newest, input.admission);
         queue.retry = queue.retry or input.retry;
-        queue.weight = queue.weight.plus(input.weight);
     }
 
-    fn batch(queue: *const Queue, oldest: Queued, turn: ?u64, skills: u64) Selection {
-        if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .next = queue.second, .selected = 1, .session_retry = true, .skills = 0, .weight = oldest.weight, .turn = turn };
-        return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .next = null, .selected = queue.count, .session_retry = queue.retry, .skills = skills, .weight = queue.weight, .turn = turn };
+    fn batch(queue: *const Queue, oldest: Queued, facts: Facts) Selection {
+        const turn = if (facts.turn) |active| active.id else null;
+        if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .next = queue.second, .selected = 1, .session_retry = true, .skills = 0, .turn = turn };
+        return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .next = null, .selected = queue.count, .session_retry = queue.retry, .skills = facts.waiting_skills, .weight = facts.waiting_weight, .turn = turn };
     }
 };
 
@@ -104,7 +107,7 @@ pub fn choose(input: Input, admitted: bool, facts: Facts) ?Selection {
             return .{ .first_admission = turn.first_admission, .cutoff = turn.input_cutoff, .next = null, .selected = 0, .session_retry = false, .skills = 0, .turn = turn.id };
         },
     };
-    return batch_queue.batch(batch_queue.oldest.?, if (facts.turn) |turn| turn.id else null, facts.waiting_skills);
+    return batch_queue.batch(batch_queue.oldest.?, facts);
 }
 
 pub const Preparation = struct { kind: ?Kind, pending: bool, ready: bool };
@@ -274,4 +277,14 @@ test "a paused Host holds only a plain message preparation" {
         .{ .kind = null, .paused = false, .held = false },
     };
     for (rows) |row| try std.testing.expectEqual(row.held, heldByPause(row.kind, row.paused));
+}
+
+test "only a whole batch spends the waiting weight, even when it includes a later retry" {
+    const weight: Weight = .{ .bytes = 17, .parts = 1, .skill_bytes = 23 };
+    var first = picking(null, &.{ queued(10), retried(9) });
+    first.facts.waiting_weight = weight;
+    try std.testing.expectEqual(Weight{}, select(.message, first).?.weight);
+    var later = picking(null, &.{ retried(11), queued(10) });
+    later.facts.waiting_weight = weight;
+    try std.testing.expectEqual(weight, select(.message, later).?.weight);
 }

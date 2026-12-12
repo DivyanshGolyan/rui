@@ -138,10 +138,7 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
             "SELECT " ++ rsql.session_head_columns ++ ",min(m.admission_id) AS first_admission,max(m.admission_id) AS cutoff," ++
             firstQueuedAfterSql("chosen.session_ref", "chosen.batch_end") ++ " AS next_admission," ++
             "count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
-            "coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skills," ++
-            "coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) AS message_bytes," ++
-            "count(CASE WHEN m.source_kind IS NOT NULL AND message.form<>0 THEN 1 END) AS message_parts," ++
-            "coalesce(sum((SELECT sum(skill.byte_length) FROM context_capture k " ++ content_domain.Field.join("skill", "k.content_id") ++ "WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skill_bytes," ++
+            session_facts.waiting_totals_sql ++ "," ++
             "(SELECT active.turn_id FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
             "WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
@@ -1654,7 +1651,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     }
     if (opening.bound != 0) {
         r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = session, .cutoff = opening.cutoff }, opening.bound);
-        positions.event(.{ .inputs_taken = .{ .through = opening.cutoff, .next = opening.next, .skills = opening.skills } });
+        positions.event(.{ .inputs_taken = .{ .through = opening.cutoff, .next = opening.next, .skills = opening.skills, .weight = opening.weight } });
     }
     if (opening.bound != 0 and opening.project) {
         r.writeCount(project_messages, .{

@@ -24,7 +24,8 @@ pub const CheckHeads = struct {
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .unchecked;
-    pub const Input = struct { after: []const u8 };
+    pub const Scratch = session_facts.Derived(per_access);
+    pub const Input = struct { after: []const u8, derived: *Scratch };
     pub const Result = ?change_ring.Id;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};
@@ -33,7 +34,6 @@ pub const CheckHeads = struct {
     input: Input,
     sessions: [per_access]rsql.SessionHead = undefined,
     count: usize = 0,
-    derived: session_facts.Derived(per_access) = undefined,
 
     pub fn step(t: *CheckHeads, r: *transition.Round(CheckHeads), ran: ?rounds.At) !transition.Next(CheckHeads) {
         const at = ran orelse {
@@ -45,13 +45,12 @@ pub const CheckHeads = struct {
                 if (t.count == 0) return .{ .done = null };
                 var ids: [per_access]change_ring.Id = undefined;
                 for (t.sessions[0..t.count], ids[0..t.count]) |session, *id| id.* = session.ref;
-                t.derived.queue(r, ids[0..t.count]);
+                t.input.derived.queue(r, ids[0..t.count]);
                 return .{ .round = .derived };
             },
             .derived => {
-                var states: [per_access]session_state.State = undefined;
-                try t.derived.found(states[0..t.count]);
-                for (t.sessions[0..t.count], states[0..t.count]) |session, state| {
+                for (t.sessions[0..t.count], 0..) |session, index| {
+                    const state = t.input.derived.head(index) orelse return error.CorruptStore;
                     (try r.positions(session)).derived(state);
                     r.obligationsChanged(session);
                 }
