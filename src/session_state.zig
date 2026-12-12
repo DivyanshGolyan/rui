@@ -14,7 +14,7 @@ pub const State = struct {
     pub const in_tree: State = .{ .tree = true };
 };
 
-pub const Queue = struct { first: u64, last: u64, at: ?Admitted = null };
+pub const Queue = struct { first: u64, last: u64, at: ?Admitted = null, skills: u64 = 0 };
 
 pub const Admitted = struct { first: u64, earliest: u64 };
 
@@ -43,9 +43,9 @@ pub const Event = union(enum) {
     call_backgrounded: struct { operation: u64 },
     continuation_recorded: struct { turn: u64 },
     turn_selected: struct { turn: u64 },
-    input_admitted: struct { admission: u64, at: u64 },
+    input_admitted: struct { admission: u64, at: u64, skills: u64 = 0 },
     child_started,
-    inputs_taken: struct { through: u64, next: ?u64 },
+    inputs_taken: struct { through: u64, next: ?u64, skills: u64 = 0 },
 };
 
 pub fn proposed(operation: u64, call: bool) ?Event {
@@ -137,8 +137,13 @@ pub fn transition(state: State, event: Event) State {
                 .first = if (admitted.admission < queue.first) admitted.at else at.first,
                 .earliest = @min(at.earliest, admitted.at),
             } else null,
-        } else .{ .first = admitted.admission, .last = admitted.admission, .at = .{ .first = admitted.at, .earliest = admitted.at } },
-        .inputs_taken => |taken| next.queue = if (taken.next) |first| .{ .first = first, .last = if (next.queue) |queue| queue.last else first } else null,
+            .skills = queue.skills + admitted.skills,
+        } else .{ .first = admitted.admission, .last = admitted.admission, .at = .{ .first = admitted.at, .earliest = admitted.at }, .skills = admitted.skills },
+        .inputs_taken => |taken| next.queue = if (taken.next) |first| .{
+            .first = first,
+            .last = if (next.queue) |queue| queue.last else first,
+            .skills = if (next.queue) |queue| queue.skills -| taken.skills else 0,
+        } else null,
         .child_started => next.tree = true,
     }
     return next;
@@ -321,6 +326,7 @@ pub const detail = struct {
         if (state.queue) |queue| {
             try w.print(",\"queue\":{{\"first\":{d},\"last\":{d}", .{ queue.first, queue.last });
             if (queue.at) |at| try w.print(",\"first_at\":{d},\"earliest_at\":{d}", .{ at.first, at.earliest });
+            if (queue.skills != 0) try w.print(",\"skills\":{d}", .{queue.skills});
             try w.writeAll("}");
         }
         if (state.turn) |turn| {
@@ -346,7 +352,7 @@ pub const detail = struct {
         tree: bool = false,
         open_actions: u64 = 0,
         unattempted: u64 = 0,
-        queue: ?struct { first: u64, last: u64, first_at: ?u64 = null, earliest_at: ?u64 = null } = null,
+        queue: ?struct { first: u64, last: u64, first_at: ?u64 = null, earliest_at: ?u64 = null, skills: u64 = 0 } = null,
         turn: ?struct {
             id: u64,
             first_admission: u64,
@@ -379,7 +385,7 @@ pub const detail = struct {
         if (stored.queue) |queue| {
             if (queue.first == 0 or queue.first > queue.last) return null;
             if ((queue.first_at == null) != (queue.earliest_at == null)) return null;
-            state.queue = .{ .first = queue.first, .last = queue.last, .at = if (queue.first_at) |first| .{ .first = first, .earliest = queue.earliest_at.? } else null };
+            state.queue = .{ .first = queue.first, .last = queue.last, .at = if (queue.first_at) |first| .{ .first = first, .earliest = queue.earliest_at.? } else null, .skills = queue.skills };
         }
         if (stored.turn) |turn| state.turn = .{
             .id = turn.id,

@@ -2487,14 +2487,10 @@ pub const steps = [_]Step{
     .{
         .sqlite = &.{
             "ALTER TABLE session_state ADD COLUMN queue_first INTEGER CHECK(queue_first IS NULL OR queue_first>0)",
-            "ALTER TABLE admission ADD COLUMN skill_count INTEGER NOT NULL DEFAULT 0 CHECK(skill_count>=0)",
-            "UPDATE admission SET skill_count=(SELECT count(*) FROM context_capture k WHERE k.admission_id=admission.admission_id AND k.session_ref=admission.session_ref) WHERE EXISTS(SELECT 1 FROM context_capture k WHERE k.admission_id=admission.admission_id)",
             "UPDATE session_state SET queue_first=(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=session_state.session_ref AND m.turn_id IS NULL AND m.admission_id>coalesce((SELECT max(c.admission_cutoff) FROM command c WHERE c.session_ref=session_state.session_ref),0))",
         },
         .mysql = &.{
             "ALTER TABLE session_state ADD COLUMN queue_first BIGINT AFTER prefix_seal",
-            "ALTER TABLE admission ADD COLUMN skill_count BIGINT NOT NULL DEFAULT 0",
-            "UPDATE admission SET skill_count=(SELECT count(*) FROM context_capture k WHERE k.admission_id=admission.admission_id AND k.session_ref=admission.session_ref) WHERE EXISTS(SELECT 1 FROM context_capture k WHERE k.admission_id=admission.admission_id)",
             "UPDATE session_state SET queue_first=(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=session_state.session_ref AND m.turn_id IS NULL AND m.admission_id>coalesce((SELECT max(c.admission_cutoff) FROM command c WHERE c.session_ref=session_state.session_ref),0))",
         },
     },

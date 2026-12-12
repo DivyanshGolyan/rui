@@ -59,16 +59,16 @@ pub const admit_retry = rsql.Write(.{
 });
 
 const admit_message = rsql.Write(.{
-    .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind,skill_count) VALUES(?1,@session(?2),?3,?4,?5,@now,?6,?7)",
-    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, source_kind: u8, skills: u32 },
+    .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) VALUES(?1,@session(?2),?3,?4,?5,@now,?6)",
+    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, source_kind: u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 pub const person_sql = admit_message.sql;
 
 const admit_sent_message = rsql.Write(.{
-    .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind,skill_count) " ++
-        "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6),?7,?8)",
-    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, sender: rsql.SessionHead, source_kind: u8, skills: u32 },
+    .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind) " ++
+        "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6),?7)",
+    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, sender: rsql.SessionHead, source_kind: u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -113,7 +113,6 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .content_id = content_id,
             .position = position,
             .source_kind = source_kind,
-            .skills = 0,
         }),
         .person => |person_source| a.write(admit_message, .{
             .admission_id = admission_id,
@@ -122,7 +121,6 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .content_id = content_id,
             .position = position,
             .source_kind = source_kind,
-            .skills = person_source.skills,
         }),
         .peer => |peer| a.write(admit_sent_message, .{
             .admission_id = admission_id,
@@ -132,10 +130,14 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .position = position,
             .source_kind = source_kind,
             .sender = peer.session,
-            .skills = peer.skills,
         }),
     }
-    positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second() } });
+    const skills: u64 = switch (source) {
+        .person => |person_source| person_source.skills,
+        .peer => |peer| peer.skills,
+        .action_final, .action_value => 0,
+    };
+    positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second(), .skills = skills } });
     switch (source) {
         .person, .peer => positions.messageAdmitted(),
         .action_final, .action_value => {},

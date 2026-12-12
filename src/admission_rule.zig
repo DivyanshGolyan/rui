@@ -24,7 +24,6 @@ pub const Picked = struct {
 pub const Queued = struct {
     admission: u64,
     retry: bool,
-    skills: u64,
 };
 
 pub const Queue = struct {
@@ -45,11 +44,10 @@ pub const Queue = struct {
         queue.count += 1;
         queue.newest = @max(queue.newest, input.admission);
         queue.retry = queue.retry or input.retry;
-        queue.skills += input.skills;
     }
 
     fn batch(queue: *const Queue, oldest: Queued, turn: ?u64) Selection {
-        if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .next = queue.second, .selected = 1, .session_retry = true, .skills = oldest.skills, .turn = turn };
+        if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .next = queue.second, .selected = 1, .session_retry = true, .skills = 0, .turn = turn };
         return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .next = null, .selected = queue.count, .session_retry = queue.retry, .skills = queue.skills, .turn = turn };
     }
 };
@@ -103,16 +101,20 @@ pub fn gate(requested: Kind, preparation: Preparation, turns_paused: bool) Gate 
     return .{ .admit = preparation.kind orelse requested };
 }
 
-fn queued(admission: u64, skills: u64) Queued {
-    return .{ .admission = admission, .retry = false, .skills = skills };
+fn queued(admission: u64) Queued {
+    return .{ .admission = admission, .retry = false };
 }
 
-fn retried(admission: u64, skills: u64) Queued {
-    return .{ .admission = admission, .retry = true, .skills = skills };
+fn retried(admission: u64) Queued {
+    return .{ .admission = admission, .retry = true };
 }
 
 fn picking(turn: ?Turn, inputs: []const Queued) Picked {
-    var picked: Picked = .{ .admitted = true, .facts = .{ .importing = false, .turn = turn }, .queue = .{} };
+    return pickingWithSkills(turn, inputs, 0);
+}
+
+fn pickingWithSkills(turn: ?Turn, inputs: []const Queued, skills: u64) Picked {
+    var picked: Picked = .{ .admitted = true, .facts = .{ .importing = false, .turn = turn }, .queue = .{ .skills = skills } };
     for (inputs) |input| picked.queue.add(input);
     return picked;
 }
@@ -128,8 +130,8 @@ fn openTurn(resolution: readiness_rule.Resolution) Turn {
     } };
 }
 
-test "a message admission opens a Turn over every queued input, folded in any order, with each input's skills" {
-    const picked = picking(null, &.{ queued(12, 1), queued(10, 0), queued(9, 2) });
+test "a message admission opens a Turn over every queued input, folded in any order, with the skills of all of them" {
+    const picked = pickingWithSkills(null, &.{ queued(12), queued(10), queued(9) }, 3);
     const expected: Selection = .{ .first_admission = 9, .cutoff = 12, .next = null, .selected = 3, .session_retry = false, .skills = 3, .turn = null };
     try std.testing.expectEqual(@as(?Selection, expected), select(.message, picked));
     try std.testing.expectEqual(@as(?Selection, null), select(.open_turn_message, picked));
@@ -137,16 +139,16 @@ test "a message admission opens a Turn over every queued input, folded in any or
     try std.testing.expectEqual(@as(?Selection, null), select(.message, picking(null, &.{})));
 }
 
-test "an oldest retry admission is taken alone and leaves the next input waiting, and a later one joins the inputs before it" {
-    const alone: Selection = .{ .first_admission = 9, .cutoff = 9, .next = 10, .selected = 1, .session_retry = true, .skills = 4, .turn = null };
-    try std.testing.expectEqual(@as(?Selection, alone), select(.message, picking(null, &.{ queued(10, 1), retried(9, 4) })));
-    try std.testing.expectEqual(@as(?Selection, alone), select(.message, picking(null, &.{ queued(12, 0), retried(9, 4), queued(10, 1) })));
-    try std.testing.expectEqual(@as(?Selection, alone), select(.message, picking(null, &.{ queued(10, 1), queued(12, 0), retried(9, 4) })));
+test "an oldest retry admission is taken alone, without the skills of the input it leaves waiting, and a later one joins the inputs before it" {
+    const alone: Selection = .{ .first_admission = 9, .cutoff = 9, .next = 10, .selected = 1, .session_retry = true, .skills = 0, .turn = null };
+    try std.testing.expectEqual(@as(?Selection, alone), select(.message, pickingWithSkills(null, &.{ queued(10), retried(9) }, 1)));
+    try std.testing.expectEqual(@as(?Selection, alone), select(.message, pickingWithSkills(null, &.{ queued(12), retried(9), queued(10) }, 1)));
+    try std.testing.expectEqual(@as(?Selection, alone), select(.message, pickingWithSkills(null, &.{ queued(10), queued(12), retried(9) }, 1)));
     var only = alone;
     only.next = null;
-    try std.testing.expectEqual(@as(?Selection, only), select(.message, picking(null, &.{retried(9, 4)})));
-    const joined: Selection = .{ .first_admission = 10, .cutoff = 11, .next = null, .selected = 2, .session_retry = true, .skills = 5, .turn = null };
-    try std.testing.expectEqual(@as(?Selection, joined), select(.message, picking(null, &.{ retried(11, 4), queued(10, 1) })));
+    try std.testing.expectEqual(@as(?Selection, only), select(.message, picking(null, &.{retried(9)})));
+    const joined: Selection = .{ .first_admission = 10, .cutoff = 11, .next = null, .selected = 2, .session_retry = true, .skills = 1, .turn = null };
+    try std.testing.expectEqual(@as(?Selection, joined), select(.message, pickingWithSkills(null, &.{ retried(11), queued(10) }, 1)));
 }
 
 test "a Session whose connection is not admitted or that imports takes nothing" {
@@ -159,7 +161,7 @@ test "a Session whose connection is not admitted or that imports takes nothing" 
         importing.facts.importing = true;
         for ([_]Picked{ unadmitted, importing }) |held| {
             var with_input = held;
-            with_input.queue.add(queued(9, 0));
+            with_input.queue.add(queued(9));
             for (std.enums.values(Kind)) |kind| {
                 try std.testing.expectEqual(@as(?Selection, null), select(kind, held));
                 try std.testing.expectEqual(@as(?Selection, null), select(kind, with_input));
@@ -169,7 +171,7 @@ test "a Session whose connection is not admitted or that imports takes nothing" 
 }
 
 test "queued input joins the open Turn once its current Operation continues with input, and not before" {
-    const inputs = [_]Queued{ queued(9, 0), queued(10, 0) };
+    const inputs = [_]Queued{ queued(9), queued(10) };
     const joined: Selection = .{ .first_admission = 9, .cutoff = 10, .next = null, .selected = 2, .session_retry = false, .skills = 0, .turn = 30 };
     const answered = picking(openTurn(.{ .resolved = .answer }), &inputs);
     try std.testing.expectEqual(@as(?Selection, joined), select(.message, answered));
@@ -185,7 +187,7 @@ test "a continuation takes the open Turn's own input range, unless input waits f
     const continued: Selection = .{ .first_admission = 2, .cutoff = 3, .next = null, .selected = 0, .session_retry = false, .skills = 0, .turn = 30 };
     try std.testing.expectEqual(@as(?Selection, continued), select(.tool_continuation, picking(turn, &.{})));
     try std.testing.expectEqual(@as(?Selection, null), select(.message, picking(turn, &.{})));
-    try std.testing.expectEqual(@as(?Selection, null), select(.tool_continuation, picking(turn, &.{queued(9, 0)})));
+    try std.testing.expectEqual(@as(?Selection, null), select(.tool_continuation, picking(turn, &.{queued(9)})));
 }
 
 test "a pending model preparation gates admission: another kind yields, a paused Host drops a plain message, an unready one waits, and a ready one admits its own kind" {
