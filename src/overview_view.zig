@@ -2521,7 +2521,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.list_focused = frame.list_focused;
             if (!std.meta.eql(state.sidebar, frame.sidebar)) {
                 state.sidebar = frame.sidebar;
-                try arrangeFolds(state);
+                try arrange(state);
             }
         },
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
@@ -3632,6 +3632,10 @@ fn arrange(state: *State) error{OutOfMemory}!void {
     const tree = hash;
     if (state.tree_presentation == null or state.tree_presentation.? != tree) state.presentation_revision +%= 1;
     state.tree_presentation = tree;
+    if (state.cursor.selected != .session) return;
+    const index = lookup(state.by_reference.items, state.cursor.selected.session) orelse return;
+    const representative = state.nodes.items[index].representative orelse return;
+    selectCursor(state, .{ .row = state.rows.items[representative].reference });
 }
 
 fn holding(state: *const State) bool {
@@ -3673,15 +3677,7 @@ fn foldRow(state: *State, request: Fold) error{OutOfMemory}!void {
         if (state.folded.items.len == max_rows and !forgetFold(state)) return;
         try state.folded.append(request);
     }
-    try arrangeFolds(state);
-}
-
-fn arrangeFolds(state: *State) error{OutOfMemory}!void {
     try arrange(state);
-    if (state.cursor.selected != .session) return;
-    const index = lookup(state.by_reference.items, state.cursor.selected.session) orelse return;
-    const representative = state.nodes.items[index].representative orelse return;
-    selectCursor(state, .{ .row = state.rows.items[representative].reference });
 }
 
 fn forgetFold(state: *State) bool {
@@ -5872,6 +5868,30 @@ test "sidebar layout keeps creator tree actions on the visible ancestor" {
         try foldRow(&state, .{ .reference = refs[0], .folded = true });
         try std.testing.expectEqual(refs[0], state.selectedRow().?.reference);
         try std.testing.expectEqual(refs[2], state.conversing.?);
+    };
+}
+
+test "sidebar membership keeps actions on visible rows after unpinning and ancestor arrivals" {
+    const root = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "Root", .descendant_count = 2 });
+    const leaf = session("c3d4e5", .{ .working = ago(1) }, .{ .label = "Leaf", .creator = "b4n8wd".* });
+    for ([_]bool{ false, true }) |unpin| for ([_]bool{ false, true }) |explicit| for ([_]Reference{ "b4n8wd".*, leaf.reference }) |selected| {
+        var child = session("b4n8wd", .{ .working = ago(5) }, .{ .label = "Child", .creator = root.reference, .descendant_count = 1 });
+        if (unpin) child.pin_order = 1;
+        var state = try opened(&.{ root, child, leaf });
+        defer testRelease(&state);
+        _ = try step(&state, .{ .conversation = leaf.reference });
+        if (explicit) try foldRow(&state, .{ .reference = root.reference, .folded = true });
+        if (!unpin) _ = try refresh(&state, .full, testToken(2), &.{ child, leaf });
+        try foldRow(&state, .{ .reference = child.reference, .folded = false });
+        _ = try step(&state, .{ .layout = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days } });
+        selectCursor(&state, .{ .row = selected });
+        try std.testing.expectEqual(selected, state.selectedRow().?.reference);
+        child.pin_order = null;
+        _ = try refresh(&state, .changed, testToken(3), &.{ root, child });
+        try std.testing.expectEqual(root.reference, state.selectedRow().?.reference);
+        try std.testing.expectEqual(leaf.reference, state.conversing.?);
+        try foldSelected(&state, false);
+        try expectOrder(&state, &.{ "Root", "Child", "Leaf" });
     };
 }
 
