@@ -257,7 +257,11 @@ pub const Pending = struct {
     }
 
     pub fn expired(self: *const Pending, now_ms: u64) bool {
-        return now_ms -| self.last_progress_ms >= list_idle_ms;
+        if (now_ms -| self.last_progress_ms < list_idle_ms) return false;
+        const frame = self.listing.partialReply() orelse return true;
+        return frame.started_ms < self.last_progress_ms or
+            frame.started_ms -| self.last_progress_ms >= list_idle_ms or
+            now_ms -| frame.updated_ms >= list_idle_ms;
     }
 
     pub fn finish(self: *Pending) void {
