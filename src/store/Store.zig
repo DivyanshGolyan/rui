@@ -2724,7 +2724,7 @@ const admission_scratch_bytes = 28448;
 const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
-const accepted_settlement_growth = 19760;
+const accepted_settlement_growth = 20184;
 
 comptime {
     if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != admission_scratch_bytes)
@@ -2889,6 +2889,7 @@ pub const Entry = struct {
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             const generation = store.commit_generation.fetchAdd(1, .release) + 1;
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
+            store.identities().ready.recorded(generation, &store.touched);
             store.recordCommit(generation, &store.touched);
         }
         self.trace.mark(.complete);
@@ -2922,6 +2923,7 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
     self.touched = .{};
+    self.identities().ready.entering();
     if (@import("builtin").is_test) clearTouchOracleForTesting(self);
     if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
     const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
