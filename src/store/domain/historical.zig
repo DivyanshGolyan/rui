@@ -1310,7 +1310,7 @@ const historical_entries = rsql.Read(.{
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",CASE WHEN e.entry_kind=7 THEN e.source_operation_id END AS group_source," ++
         "e.source_operation_id AS operation_id,e.source_item_ordinal AS item_ordinal,e.item_phase AS phase,e.item_omits_reasoning_text AS replay_omits_reasoning_text,e.item_part_count AS part_count,e.item_parts," ++
         "(SELECT p.first_ordinal FROM model_output_page p WHERE p.operation_id=e.source_operation_id AND p.item_ordinal=e.source_item_ordinal ORDER BY p.first_ordinal DESC LIMIT 1) AS last_page," ++
-        "(SELECT empty_bag.content_id FROM content empty_bag WHERE empty_bag.digest=?7 AND empty_bag.byte_length=0 AND empty_bag.private=1 AND empty_bag.form=0) AS empty_bag_id" ++ itemFieldColumns() ++ " " ++
+        content_domain.emptyPrivateId("?7") ++ " AS empty_bag_id" ++ itemFieldColumns() ++ " " ++
         "FROM model_call current JOIN conversation_entry e ON e.session_ref=current.session_ref " ++
         "LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id " ++
         "LEFT JOIN turn owner_turn ON owner_turn.turn_id=owner.turn_id " ++
@@ -1562,18 +1562,8 @@ const overflow_page = rsql.Read(.{
 
 const part_ids = packed_parts.capacity * 2;
 const part_content = rsql.Read(.{
-    .sql = blk: {
-        @setEvalBranchQuota(100_000);
-        var list: []const u8 = "";
-        for (1..part_ids + 1) |n| list = list ++ (if (n == 1) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{n});
-        break :blk "SELECT " ++ content_domain.Field.columns("c", "c.content_id") ++ "," ++ pageBytesSql("c", "c_bytes") ++ " FROM content c WHERE c.content_id IN (" ++ list ++ ")";
-    },
-    .Args = blk: {
-        @setEvalBranchQuota(100_000);
-        var names: [part_ids][]const u8 = undefined;
-        for (&names, 1..) |*name, n| name.* = std.fmt.comptimePrint("id{d}", .{n});
-        break :blk @Struct(.auto, null, &names, &@as([part_ids]type, @splat(u64)), &@splat(.{}));
-    },
+    .sql = "SELECT " ++ content_domain.Field.columns("c", "c.content_id") ++ "," ++ pageBytesSql("c", "c_bytes") ++ content_domain.IdBatch(part_ids).from,
+    .Args = content_domain.IdBatch(part_ids).Args,
     .Row = struct {
         c_ref: rsql.Positive,
         c_length: ?u64,

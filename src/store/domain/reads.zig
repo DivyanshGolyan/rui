@@ -861,8 +861,8 @@ const hosted_call = rsql.Read(.{
 
 const hosted_targets = rsql.Read(.{
     .sql = "SELECT c.content_id,c.byte_length,c.digest,c.private=0 AND c.form=0 AS public_text," ++
-        "CASE WHEN c.content_id IN (?1,?9) THEN " ++ content_domain.Field.publicTextHead("c", 400) ++ " END AS prefix " ++
-        "FROM content c WHERE c.content_id IN (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "CASE WHEN c.content_id IN (?1,?9) THEN " ++ content_domain.Field.publicTextHead("c", 400) ++ " END AS prefix" ++
+        content_domain.IdBatch(9).from,
     .Args = struct { t0: ?u64, t1: ?u64, t2: ?u64, t3: ?u64, t4: ?u64, t5: ?u64, t6: ?u64, t7: ?u64, pattern: ?u64 },
     .Row = struct { content_id: rsql.Positive, byte_length: u64, digest: [32]u8, public_text: bool, prefix: ?HostedPrefix },
     .cardinality = .each,
@@ -1479,21 +1479,12 @@ fn PartPages(comptime forward: bool) type {
 const parts_forward = PartPages(true);
 const parts_backward = PartPages(false);
 
-const reasoning_metadata = blk: {
-    @setEvalBranchQuota(100000);
-    var names: [packed_parts.capacity][]const u8 = undefined;
-    var ids: []const u8 = "";
-    for (&names, 1..) |*name, i| {
-        name.* = std.fmt.comptimePrint("id{d}", .{i});
-        ids = ids ++ (if (i == 1) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{i});
-    }
-    break :blk rsql.Read(.{
-        .sql = "SELECT content_id,byte_length,digest,private,form FROM content WHERE content_id IN (" ++ ids ++ ")",
-        .Args = @Struct(.auto, null, &names, &@as([packed_parts.capacity]type, @splat(u64)), &@splat(.{})),
-        .Row = struct { content_id: rsql.Positive, byte_length: u64, digest: [32]u8, private: bool, form: u8 },
-        .cardinality = .each,
-    });
-};
+const reasoning_metadata = rsql.Read(.{
+    .sql = "SELECT content_id,byte_length,digest,private,form" ++ content_domain.IdBatch(packed_parts.capacity).from,
+    .Args = content_domain.IdBatch(packed_parts.capacity).Args,
+    .Row = struct { content_id: rsql.Positive, byte_length: u64, digest: [32]u8, private: bool, form: u8 },
+    .cardinality = .each,
+});
 
 const ReasoningScan = struct {
     items: []ItemAt,

@@ -32,6 +32,28 @@ const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
+test "format 159 packs sparse output pages and retains orphan targets" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            const history = @import("../history.zig");
+            try history.openAt(case, &storage, &tmp, std.testing.io, &.{
+                .format = 158,
+                .sql = history.FormatSql.neutral("INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_content_id,extras_content_id) VALUES" ++
+                    "(1,0,64,1,4,5,3),(1,0,63,2,3,5,2),(1,0,32,1,4,5,3),(2,0,0,3,0,NULL,2),(99,1,0,3,0,NULL,2)"),
+            });
+            defer storage.close() catch unreachable;
+            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE (source_operation_id=1 AND source_item_ordinal=0 AND item_parts='[[0,1,1,11,null,3]]' AND item_part_bytes=11+11+11+5+11) " ++
+                "OR (source_operation_id=2 AND source_item_ordinal=0 AND item_parts='[[0,3,0,null,null,2]]' AND item_part_bytes=0)", .{}));
+            try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_page", .{}));
+            try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_page WHERE (operation_id=1 AND first_ordinal=32 AND item_parts='[[32,1,4,null,5,3],[63,2,3,null,5,2]]') " ++
+                "OR (operation_id=1 AND first_ordinal=64 AND item_parts='[[64,1,4,null,5,3]]') OR (operation_id=99 AND first_ordinal=0 AND item_parts='[[0,3,0,null,null,2]]')", .{}));
+        }
+    }.run);
+}
+
 test "a missing action row reads its tool result as unavailable in history without fencing, missing call outcome rows and a private result read as a damaged Session in inspection, and a deleted result reads whole" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
