@@ -3618,8 +3618,8 @@ test "a WITH name must stay distinct from newly added tables" {
     const key = comptime keyOf(&.{"with recent AS (SELECT 1 AS n) SELECT n FROM recent"}, &.{});
     try std.testing.expectEqual(@as(usize, 1), key.tables.len);
     try std.testing.expect(comptime keyHolds(key));
-    const names = key.tables[0];
-    try std.testing.expect(!comptime keyHolds(.{ .checker = key.checker, .tables = &.{.{ .name = names.name, .digest = names.digest +% 1 }} }));
+    const table_names = key.tables[0];
+    try std.testing.expect(!comptime keyHolds(.{ .checker = key.checker, .tables = &.{.{ .name = table_names.name, .digest = table_names.digest +% 1 }} }));
 }
 
 test "the checker rejects entries rendered with different provider slots or stamp columns" {
