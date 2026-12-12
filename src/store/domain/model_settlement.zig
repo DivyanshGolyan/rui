@@ -11,6 +11,7 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const tool_defs = @import("../../call_classification.zig");
 const codec_abi = @import("../../codec_abi.zig");
 const tool_record = @import("../../tool_record.zig");
+const tool_name = @import("../../tool_name.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const saved_label = @import("../../saved_label.zig");
 const mcp_arguments = @import("../../mcp/arguments.zig");
@@ -601,19 +602,108 @@ pub const RecoverExhausted = struct {
     }
 };
 
-const builtin_names_sql = blk: {
-    var names: []const u8 = "";
-    for (std.enums.values(tool_record.Tool), 0..) |tool, index| {
-        names = names ++ (if (index == 0) "" else ",") ++ "'" ++ @tagName(tool) ++ "'";
-    }
-    break :blk names;
+const max_offered_detail_bytes = tool_record.namesDetailBytes(tool_name.max_offered_list_name_bytes, tool_name.max_offered_tools);
+
+const OfferedNames = struct {
+    rui: []const u8 = "",
+    mcp: []const u8 = "",
+    app: []const u8 = "",
+    imported: []const u8 = "",
+    invalid_owner: bool = false,
 };
 
-const max_rui_names_bytes = blk: {
-    var bytes: usize = 0;
-    for (std.enums.values(tool_record.Tool)) |tool| bytes += @tagName(tool).len + 1;
-    break :blk bytes;
-};
+fn offeredNames(detail: []u8) error{CorruptStore}!OfferedNames {
+    var stack: [256]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&stack);
+    var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), detail);
+    var seen: std.EnumSet(tool_record.Owner) = .empty;
+    var names: OfferedNames = .{};
+    var written: usize = 0;
+    if (try nextToken(&scanner) != .object_begin) return error.CorruptStore;
+    while (true) {
+        const owner = switch (try nextToken(&scanner)) {
+            .object_end => break,
+            .string => |key| std.meta.stringToEnum(tool_record.Owner, key) orelse return error.CorruptStore,
+            else => return error.CorruptStore,
+        };
+        if (seen.contains(owner)) return error.CorruptStore;
+        seen.insert(owner);
+        if (try nextToken(&scanner) != .array_begin) return error.CorruptStore;
+        const start = written;
+        while (true) {
+            const name = switch (try nextToken(&scanner)) {
+                .array_end => break,
+                .string => |value| value,
+                else => return error.CorruptStore,
+            };
+            switch (owner) {
+                .rui => if (isRetired(name)) continue,
+                .provider => {
+                    if (std.meta.stringToEnum(tool_record.Tool, name) == null) names.invalid_owner = true;
+                    continue;
+                },
+                .mcp, .app, .imported => {},
+            }
+            if (owner == .rui and std.meta.stringToEnum(tool_record.Tool, name) == null) names.invalid_owner = true;
+            if (written != start) {
+                detail[written] = ',';
+                written += 1;
+            }
+            std.mem.copyForwards(u8, detail[written..][0..name.len], name);
+            written += name.len;
+        }
+        const list = detail[start..written];
+        switch (owner) {
+            .rui => names.rui = list,
+            .provider => {},
+            .mcp => names.mcp = list,
+            .app => names.app = list,
+            .imported => names.imported = list,
+        }
+    }
+    if (try nextToken(&scanner) != .end_of_document) return error.CorruptStore;
+    return names;
+}
+
+fn nextToken(scanner: *std.json.Scanner) error{CorruptStore}!std.json.Token {
+    return scanner.next() catch error.CorruptStore;
+}
+
+fn isRetired(name: []const u8) bool {
+    for (tool_record.retired_names) |retired| if (std.mem.eql(u8, retired, name)) return true;
+    return false;
+}
+
+test "offered names come from a tool set's detail as the settle facts read them" {
+    const Case = struct { detail: []const u8, rui: []const u8 = "", mcp: []const u8 = "", app: []const u8 = "", imported: []const u8 = "", invalid: bool = false };
+    const cases = [_]Case{
+        .{ .detail = "{}" },
+        .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
+        .{ .detail = "{\"rui\":[\"no_such_tool\"]}", .rui = "no_such_tool", .invalid = true },
+        .{ .detail = "{\"provider\":[\"not_builtin\"]}", .invalid = true },
+        .{ .detail = "{\"provider\":[\"bash\"],\"app\":[\"x\"]}", .app = "x" },
+        .{ .detail = "{\"mcp\":[\"a\",\"b\"],\"imported\":[\"c\"]}", .mcp = "a,b", .imported = "c" },
+        .{ .detail = "{\"imported\":[\"c\",\"d\"],\"rui\":[\"bash\"]}", .rui = "bash", .imported = "c,d" },
+        .{ .detail = "{\"app\": [], \"mcp\": [\"a\", \"b\"], \"rui\": [\"bash\"]}", .rui = "bash", .mcp = "a,b" },
+    };
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        const detail = buffer[0..case.detail.len];
+        @memcpy(detail, case.detail);
+        const names = try offeredNames(detail);
+        try std.testing.expectEqualStrings(case.rui, names.rui);
+        try std.testing.expectEqualStrings(case.mcp, names.mcp);
+        try std.testing.expectEqualStrings(case.app, names.app);
+        try std.testing.expectEqualStrings(case.imported, names.imported);
+        try std.testing.expectEqual(case.invalid, names.invalid_owner);
+    }
+    for ([_][]const u8{ "", "[]", "{\"other\":[]}", "{\"rui\":[],\"rui\":[]}", "{\"rui\":[1]}", "{\"rui\":[\"a\\u0041\"]}", "{} x" }) |bad| {
+        var buffer: [64]u8 = undefined;
+        const detail = buffer[0..bad.len];
+        @memcpy(detail, bad);
+        try std.testing.expectError(error.CorruptStore, offeredNames(detail));
+    }
+}
 
 const settle_facts = rsql.Read(.{
     .loop_debt = true,
@@ -621,18 +711,14 @@ const settle_facts = rsql.Read(.{
         "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
         "EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL AND t.operation_id=o.operation_id) AS turn_open," ++
-        "r.revision AS frozen_revision,coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .rui) ++ ",'') AS rui_names," ++
-        "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .mcp) ++ "," ++ tool_set.ownerNamesSql("o.tool_set_id", .imported) ++ ",'') AS mcp_names," ++
-        "coalesce(" ++ tool_set.ownerNamesSql("o.tool_set_id", .app) ++ ",'') AS app_names," ++
-        "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=o.tool_set_id AND tool.owner='imported') AS imported_set," ++
+        "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
         history_import.importingSql("o.session_ref") ++ " AS importing," ++
-        "EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "WHERE member.tool_set_id=o.tool_set_id AND tool.name NOT IN (" ++ builtin_names_sql ++ ") AND tool.owner NOT IN ('mcp','app','imported') AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ") AS invalid_owner," ++
         "s.permission_mode,s.revision," ++
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         compaction_writer.hostWroteSql("o") ++ " AS host_wrote," ++
         "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context " ++
         "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
+        "LEFT JOIN tool_set offered ON offered.tool_set_id=o.tool_set_id " ++
         "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct {
@@ -647,12 +733,8 @@ const settle_facts = rsql.Read(.{
         session: rsql.SessionHead = undefined,
         turn_open: bool = undefined,
         frozen_revision: ?rsql.Positive = null,
-        rui_names: *Bounded(max_rui_names_bytes),
-        mcp_names: *Bounded(tool_set.max_names_bytes),
-        app_names: *Bounded(tool_set.max_app_names_bytes),
-        imported_set: bool = false,
+        tool_detail: *Bounded(max_offered_detail_bytes),
         importing: bool = false,
-        invalid_owner: bool = false,
         permission_mode: bool = false,
         revision: rsql.Positive = undefined,
         entry_base: u64 = 0,
@@ -966,9 +1048,8 @@ const HistoryVisitor = struct {
 };
 
 pub const Batch = struct {
-    rui_names: Bounded(max_rui_names_bytes),
-    mcp_names: Bounded(tool_set.max_names_bytes),
-    offered_app_names: Bounded(tool_set.max_app_names_bytes),
+    tool_detail: Bounded(max_offered_detail_bytes),
+    offered_names: OfferedNames,
     call_model: Bounded(model_capability.max_model_bytes),
     context: StoredContext.Text,
     withdrawn: [batch_identities]bool,
@@ -1044,12 +1125,14 @@ pub const Batch = struct {
         batch.last = true;
     }
 
-    fn offered(batch: *const Batch, imported: bool) tool_record.Offered {
-        const listed = batch.mcp_names.slice();
+    fn offered(batch: *const Batch) tool_record.Offered {
+        const names = batch.offered_names;
+        const imported = names.imported.len != 0;
+        const listed = if (names.mcp.len != 0) names.mcp else names.imported;
         return .{
-            .rui = batch.rui_names.slice(),
+            .rui = names.rui,
             .mcp = if (imported) "" else listed,
-            .apps = batch.offered_app_names.slice(),
+            .apps = names.app,
             .imported = if (imported) listed else "",
             .historical_digests = &batch.identity_digests,
             .withdrawn = &batch.withdrawn,
@@ -1057,7 +1140,7 @@ pub const Batch = struct {
     }
 
     fn settleFacts(batch: *Batch) settle_facts.Row {
-        return .{ .rui_names = &batch.rui_names, .mcp_names = &batch.mcp_names, .app_names = &batch.offered_app_names, .call_model = &batch.call_model, .context = &batch.context };
+        return .{ .tool_detail = &batch.tool_detail, .call_model = &batch.call_model, .context = &batch.context };
     }
 
     fn find(batch: *Batch, value: *const content_domain.Import) ?*Identity {
@@ -1386,17 +1469,19 @@ pub const SettleSuccess = struct {
         if (!t.found.get()) return error.StaleAttemptBinding;
         try attemptStanding(&t.facts, binding);
         const row = &t.facts;
+        const batch = t.input.batch;
+        batch.offered_names = try offeredNames(row.tool_detail.bytes[0..row.tool_detail.len]);
+        const offered = batch.offered_names;
         try settlement_rule.admits(.{
             .found = t.found.get(),
             .frozen = t.facts.frozen_revision != null,
-            .invalid_owner = t.facts.invalid_owner,
+            .invalid_owner = offered.invalid_owner,
             .importing = t.facts.importing,
         }, if (t.input.imported) |item| .{ .next = t.import_next.fits, .same_session = std.mem.eql(u8, &row.session.ref, item.session) } else null);
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
         try validateCandidate(io, output, .of(purpose, if (t.facts.host_wrote) .host else .provider));
         try t.input.batch.checkReads();
 
-        const batch = t.input.batch;
         const positions = try r.positions(row.session);
         t.input_waiting = positions.claim.inputWaiting() orelse return error.CorruptStore;
         const first_item_position = try positions.take(output.item_count);
@@ -1409,7 +1494,7 @@ pub const SettleSuccess = struct {
             .positions = positions,
             .first_item_position = first_item_position,
             .purpose = purpose,
-            .tools = batch.offered(t.facts.imported_set),
+            .tools = batch.offered(),
             .entry_base = t.facts.entry_base,
             .permission_mode = t.facts.permission_mode,
             .revision = t.facts.revision.get(),

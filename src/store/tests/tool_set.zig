@@ -14,6 +14,7 @@ const Store = store_core.Store;
 const command_domain = @import("../domain/command.zig");
 const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
+const rsql = @import("../rsql.zig");
 const TestingReader = store_testing.TestingReader;
 const TestingPage = store_testing.TestingPage;
 const canonicalCwd = store_testing.canonicalCwd;
@@ -103,18 +104,15 @@ test "loaded tools configure defaults equality membership and reachability, and 
     }.run);
 }
 
-const detail_mismatches = blk: {
-    var terms: []const u8 = "";
-    for (std.enums.values(tool_record.Owner)) |owner| {
-        terms = terms ++ " OR @json_length(t.detail,'$." ++ @tagName(owner) ++ "')<>(SELECT count(*) FROM tool_set_member m JOIN tool_record r ON r.tool_record_id=m.tool_record_id " ++
-            "WHERE m.tool_set_id=t.tool_set_id AND r.owner='" ++ @tagName(owner) ++ "')";
-    }
-    break :blk "SELECT count(*) FROM tool_set t WHERE t.detail IS NULL" ++ terms;
-};
+const detail_mismatches = "SELECT count(*) FROM tool_set t WHERE t.detail IS NULL OR @distinct(@json(t.detail),@json(" ++ tool_set_domain.detailSql("t.tool_set_id") ++ "))";
 
 fn expectDetailsMatchMembers(storage: *Store) !void {
     try std.testing.expect(try store_testing.queryU64(storage, "SELECT count(*) FROM tool_set", .{}) >= 3);
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, detail_mismatches, .{}));
+    const mismatches = switch (storage.engine) {
+        .sqlite => try store_testing.sqliteQueryU64(storage.sqliteDatabase(), comptime std.fmt.comptimePrint("{s}", .{rsql.render(.sqlite, detail_mismatches)}), .{}),
+        .mysql => try store_testing.queryU64(storage, detail_mismatches, .{}),
+    };
+    try std.testing.expectEqual(@as(u64, 0), mismatches);
 }
 
 test "loaded tools preserve and intersect a saved subset through the tool set" {
@@ -621,7 +619,8 @@ test "tool membership settlement fences an offered nonbuiltin with a corrupt own
                 const session = try configureMembership(&storage, &.{"fetch_page"}, null);
                 try store_testing.submitTestMessage(&storage, &tmp, "membership-input", "membership-message", session.slice(), "classify");
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try store_testing.exec(&storage, "UPDATE tool_record SET owner=?1,server='' WHERE name='fetch_page'", .{owner});
+                var detail: [64]u8 = undefined;
+                try store_testing.exec(&storage, "UPDATE tool_set SET detail=?1", .{try std.fmt.bufPrint(&detail, "{{\"{s}\":[\"fetch_page\"]}}", .{owner})});
                 const calls = [_]TestingCall{membershipCall("fetch_page")};
                 try std.testing.expectError(error.CorruptStore, settleCallsForTesting(&storage, &tmp, binding, "membership-corrupt", &calls));
                 try std.testing.expect(storage.isFenced());

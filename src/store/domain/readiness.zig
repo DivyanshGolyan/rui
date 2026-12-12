@@ -280,6 +280,7 @@ pub const Ready = struct {
     through: ?u64 = null,
     reading: Reading = .{},
     rebuilds: u64 = 0,
+    covered: ?change_ring.Touched = null,
 
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
@@ -329,7 +330,7 @@ pub const Ready = struct {
     };
 
     pub const Queued = union(enum) {
-        sessions: struct { len: usize, through: u64 },
+        sessions: struct { len: usize, through: u64, covers: ?change_ring.Touched = null },
         everything: u64,
     };
 
@@ -349,10 +350,25 @@ pub const Ready = struct {
 
     pub fn distrust(ready: *Ready) void {
         ready.through = null;
+        ready.covered = null;
+    }
+
+    pub fn entering(ready: *Ready) void {
+        ready.covered = null;
+    }
+
+    pub fn recorded(ready: *Ready, generation: u64, touched: *const change_ring.Touched) void {
+        const covered = ready.covered orelse return;
+        ready.covered = null;
+        if (ready.through == generation - 1 and covered.same(touched)) ready.through = generation;
     }
 
     pub fn catchUp(ready: *Ready, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead) ?Queued {
-        if (ready.scope(changes, touched)) |sessions| return ready.queue(reader, sessions, changes.newest, committed);
+        if (ready.scope(changes, touched)) |sessions| {
+            var queued = ready.queue(reader, sessions, changes.newest, committed);
+            queued.sessions.covers = if (touched) |commit| commit.* else null;
+            return queued;
+        }
         if (touched != null) {
             ready.distrust();
             return null;
@@ -479,8 +495,10 @@ pub const Ready = struct {
                     ready.set.apply(allocator, id, found.readiness(served)) catch return ready.distrust();
                 }
                 ready.through = read.through;
+                ready.covered = read.covers;
             },
             .everything => |through| {
+                ready.covered = null;
                 if (reading.filling.failed) return;
                 ready.through = through;
                 ready.rebuilds += 1;
@@ -853,5 +871,58 @@ test "a catch-up reads heads only for Sessions its commit did not hand over, and
         }
         try std.testing.expectEqual(cases.len - handed, probe.head_count);
         try std.testing.expect(probe.action_batches >= 1 and probe.action_batches <= 2);
+    }
+}
+
+test "a commit whose catch-up covered its own changes moves the ready set past them, and only then" {
+    var covered: change_ring.Touched = .{};
+    covered.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
+    var other = covered;
+    other.mark(&"s00001".*, .{ .actions = true });
+    var messaged = covered;
+    messaged.mark(&"s00001".*, .{ .messaged = true });
+    var grown = covered;
+    grown.add(.{ .session = "s00002".*, .workspace = 1, .moved = true });
+    const Case = struct { through: ?u64, covered: ?change_ring.Touched, generation: u64, recorded: *const change_ring.Touched, after: ?u64 };
+    const cases = [_]Case{
+        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &covered, .after = 8 },
+        .{ .through = 7, .covered = covered, .generation = 9, .recorded = &covered, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &other, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &grown, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &messaged, .after = 7 },
+        .{ .through = 7, .covered = null, .generation = 8, .recorded = &covered, .after = 7 },
+        .{ .through = null, .covered = covered, .generation = 8, .recorded = &covered, .after = null },
+    };
+    for (cases) |case| {
+        var ready: Ready = .{ .through = case.through, .covered = case.covered };
+        ready.recorded(case.generation, case.recorded);
+        try std.testing.expectEqual(case.after, ready.through);
+        try std.testing.expectEqual(@as(?change_ring.Touched, null), ready.covered);
+    }
+}
+
+test "only a settled catch-up covers its commit's changes" {
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
+    const served: provider_route.Served = .{};
+    const Shape = enum { settled, damaged, unsettled };
+    for (std.enums.values(Shape)) |shape| {
+        var ready: Ready = .{ .through = 7 };
+        defer ready.deinit();
+        ready.reading.sessions[0] = "s00001".*;
+        ready.reading.found[0] = .{ .damaged = shape == .damaged };
+        const queued: Ready.Queued = .{ .sessions = .{ .len = if (shape == .damaged) 1 else 0, .through = 7, .covers = touched } };
+        ready.entering();
+        switch (shape) {
+            .settled => try ready.settle(queued, &served),
+            .damaged => try std.testing.expectError(error.CorruptStore, ready.settle(queued, &served)),
+            .unsettled => {},
+        }
+        ready.recorded(8, &touched);
+        try std.testing.expectEqual(@as(?u64, switch (shape) {
+            .settled => 8,
+            .damaged => null,
+            .unsettled => 7,
+        }), ready.through);
     }
 }
