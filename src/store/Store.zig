@@ -1769,10 +1769,11 @@ pub const Store = struct {
         try handoff(context, watch);
     }
 
-    fn mayHaveControl(self: *Store, session: *const change_ring.Id, since: u64) bool {
+    fn admissionStillHolds(self: *Store, session: *const change_ring.Id, since: u64) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return changes.mayHave(session, since, changes.newest, .control, &self.touched);
+        for ([_]change_ring.Hint{ .control, .message }) |hint| if (changes.mayHave(session, since, changes.newest, hint, &self.touched)) return false;
+        return true;
     }
 
     fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
@@ -1780,7 +1781,7 @@ pub const Store = struct {
         defer entry.release();
         if (watch) |known| {
             if (ticket == null or !self.durable(ticket.?)) try self.settle();
-            if (!self.mayHaveControl(&known.session, known.generation)) return known;
+            if (self.admissionStillHolds(&known.session, known.generation)) return known;
         }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();

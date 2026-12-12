@@ -359,7 +359,7 @@ test "connection switch refreshes only default-derived compaction trigger" {
                 defer if (opened) storage.close() catch unreachable;
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var initial = try completeConfiguration("default-initial", "", workspace, "gpt-6.2-astra");
+                var initial = try completeConfiguration("default-initial", "", workspace, "claude-opus-5-5");
                 try initial.configuration.provider.value.set("chatgpt");
                 if (choice) |value| {
                     try initial.configuration.compaction_trigger.value.set(value);
@@ -386,7 +386,7 @@ test "connection switch refreshes only default-derived compaction trigger" {
                 try move.configuration.provider.value.set("work");
                 const moved = try storage.configure(&move, .{});
                 try std.testing.expect(moved == .accepted);
-                const expected: ?u64 = if (index == 0) 945000 else before;
+                const expected: ?u64 = if (index == 0) 900000 else before;
                 try std.testing.expectEqual(expected, (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
                 const replay = try storage.configure(&move, .{});
                 try std.testing.expect(replay == .accepted and replay.accepted.replayed);
@@ -395,7 +395,7 @@ test "connection switch refreshes only default-derived compaction trigger" {
                 try reset.session.set(session.slice());
                 reset.configuration.compaction_trigger.state = .explicit_null;
                 try std.testing.expect(try storage.configure(&reset, .{}) == .accepted);
-                try std.testing.expectEqual(@as(?u64, 945000), (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
+                try std.testing.expectEqual(@as(?u64, 900000), (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
                 const original_move = move;
                 try move.key.set("default-return");
                 try move.configuration.provider.value.set("chatgpt");
@@ -447,10 +447,10 @@ test "format 104 compaction values remain unchanged until reset" {
             @setEvalBranchQuota(100_000);
             const history = @import("../history.zig");
             const start: history.Start = .{ .format = 104, .sql = history.FormatSql.neutral(
-                "UPDATE session SET model='gpt-6.2-astra',reasoning_effort='low',compaction_trigger=244800 WHERE session_ref='d8mv7p';" ++
-                    "UPDATE session_revision SET model='gpt-6.2-astra',codec='openai-responses/2',compaction_trigger=244800 WHERE session_ref='d8mv7p';" ++
-                    "UPDATE session SET model='gpt-6.2-astra',reasoning_effort='low',compaction_trigger=12345 WHERE session_ref='brhkcj';" ++
-                    "UPDATE session_revision SET model='gpt-6.2-astra',codec='openai-responses/2',compaction_trigger=12345 WHERE session_ref='brhkcj'",
+                "UPDATE session SET model='claude-opus-5-5',reasoning_effort='low',compaction_trigger=244800 WHERE session_ref='d8mv7p';" ++
+                    "UPDATE session_revision SET model='claude-opus-5-5',codec='openai-responses/2',compaction_trigger=244800 WHERE session_ref='d8mv7p';" ++
+                    "UPDATE session SET model='claude-opus-5-5',reasoning_effort='low',compaction_trigger=12345 WHERE session_ref='brhkcj';" ++
+                    "UPDATE session_revision SET model='claude-opus-5-5',codec='openai-responses/2',compaction_trigger=12345 WHERE session_ref='brhkcj'",
             ) };
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -475,7 +475,7 @@ test "format 104 compaction values remain unchanged until reset" {
             try reset.session.set("d8mv7p");
             reset.configuration.compaction_trigger.state = .explicit_null;
             try std.testing.expect(try storage.configure(&reset, .{}) == .accepted);
-            try std.testing.expectEqual(@as(?u64, 945000), (try storage.inspectSessionForTesting("d8mv7p")).compaction_trigger);
+            try std.testing.expectEqual(@as(?u64, 900000), (try storage.inspectSessionForTesting("d8mv7p")).compaction_trigger);
             var move_back: wire_request.ConfigureCommand = .{};
             try move_back.key.set("legacy-reset-move");
             try move_back.session.set("d8mv7p");

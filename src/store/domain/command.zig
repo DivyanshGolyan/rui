@@ -1577,7 +1577,7 @@ const stop_target = rsql.Read(.{
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=1) AS in_flight," ++
-        turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++
+        turn_domain.guardedChildSql("?1") ++ " AS has_children," ++ turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++
         "(SELECT source_ref FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_cause,(SELECT cause_position FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_position " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -1585,9 +1585,10 @@ const stop_target = rsql.Read(.{
         session: rsql.SessionHead,
         admission_cutoff: u64,
         action_cutoff: u64,
-        cancellable: u64,
+        cancellable: u32,
         in_flight: bool,
-        unowed_children: u64,
+        has_children: bool,
+        unowed_children: u32,
         owed_cause: ?Bounded(session_id.bytes),
         owed_position: ?u64,
 
@@ -1784,8 +1785,7 @@ pub const StopSession = struct {
     interrupted: stop_interrupted.Result = undefined,
     answer: StoredAnswer = undefined,
     cancellation: content_domain.Import = unattempted_stop_content,
-    chunk: CancelChunk = .{},
-    level: turn_domain.next_level.Row = .{ .count = 0 },
+    walk: union(enum) { descendants: turn_domain.unowed_descendants.Result, cancel: CancelChunk } = .{ .cancel = .{} },
     reply: SessionStopReply = undefined,
     trace: ?store_core.ControlTrace = null,
 
@@ -1816,7 +1816,7 @@ pub const StopSession = struct {
                 _ = try content_domain.importBytes(r, &t.cancellation, unattempted_stop_text);
                 return t.cancelPage(r);
             },
-            .tree => return t.oweLevel(r, t.level.count),
+            .tree => return t.oweDescendants(r),
             .page => return t.cancelPage(r),
         }
     }
@@ -1876,21 +1876,36 @@ pub const StopSession = struct {
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
-        return t.oweLevel(r, found.unowed_children);
+        if (found.has_children) {
+            try turn_domain.queueOwedLevel(r, &head.ref, stop_position, found.unowed_children);
+            return t.readDescendants(r);
+        }
+        return t.afterTree(r);
     }
 
-    fn oweLevel(t: *StopSession, r: *transition.Round(StopSession), unowed: u64) !transition.Next(StopSession) {
+    fn readDescendants(t: *StopSession, r: *transition.Round(StopSession)) transition.Next(StopSession) {
+        t.walk = .{ .descendants = .{} };
+        r.read(turn_domain.unowed_descendants, .{ .stopper = t.input.session }, &t.walk.descendants);
+        return .{ .round = .tree };
+    }
+
+    fn oweDescendants(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
         const found = &t.target.?;
-        if (unowed != 0) {
-            const stop_position = (try r.positions(found.session)).firstTaken();
-            try turn_domain.queueOwedLevel(r, &found.session.ref, stop_position, unowed);
-            r.read(turn_domain.next_level, .{ .stopper = t.input.session, .position = stop_position }, &t.level);
-            return .{ .round = .tree };
-        }
+        const page = t.walk.descendants;
+        if (page.len == 0) return t.afterTree(r);
+        const stop_position = (try r.positions(found.session)).firstTaken();
+        for (page.slice()) |row| try turn_domain.queueOwedStop(r, &found.session.ref, stop_position, row.session);
+        if (page.len < turn_domain.descendant_page) return t.afterTree(r);
+        return t.readDescendants(r);
+    }
+
+    fn afterTree(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
+        const found = &t.target.?;
         if (found.owed_cause != null) r.write(settle_owed_stop, .{ .session = &found.session.ref });
         if (found.cancellable != 0) {
             content_domain.lookup(r, &t.cancellation);
-            r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.chunk);
+            t.walk = .{ .cancel = .{} };
+            r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.walk.cancel);
             return .{ .round = .cancel };
         }
         return t.finish(r);
@@ -1898,7 +1913,7 @@ pub const StopSession = struct {
 
     fn cancelPage(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
         const target = &t.target.?;
-        const chunk = &t.chunk;
+        const chunk = &t.walk.cancel;
         if (chunk.len != 0) {
             switch (chunk.len) {
                 inline 1...cancel_chunk => |n| {
@@ -1916,7 +1931,7 @@ pub const StopSession = struct {
                 else => unreachable,
             }
             if (chunk.len > target.cancellable) return error.StopSelectionChanged;
-            target.cancellable -= chunk.len;
+            target.cancellable -= @intCast(chunk.len);
             if (target.cancellable != 0 and chunk.len == cancel_chunk) {
                 chunk.len = 0;
                 r.readEach(cancellable_actions, .{ .session = t.input.session, .after = chunk.next, .cutoff = target.action_cutoff }, cancel_chunk, chunk);
@@ -1960,7 +1975,7 @@ const unattempted_stop_content: content_domain.Import = blk: {
 const archive_ending_count = rsql.Read(.{
     .sql = "SELECT count(*) AS count FROM session_inbox ending WHERE ending.applied_at=0 AND ending.kind='ending' AND ending.target_ref=?1 AND ending.message_delivered=0 AND ending.suppress_message=0",
     .Args = struct { parent: []const u8 },
-    .Row = struct { count: u64 },
+    .Row = struct { count: u32 },
     .cardinality = .one,
 });
 

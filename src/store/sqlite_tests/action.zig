@@ -368,6 +368,10 @@ test "revoking a sender runs main's statements, with no transaction, and a missi
 }
 
 fn admitOneBash(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecutionInput) !protocol.Bounded(protocol.max_session_bytes) {
+    return admitOneBashAfter(storage, tmp, input, false);
+}
+
+fn admitOneBashAfter(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecutionInput, message_first: bool) !protocol.Bounded(protocol.max_session_bytes) {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var configuration = try completeConfiguration("launch-facts", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
     configuration.configuration.tools = try .of(&.{"bash"});
@@ -386,6 +390,7 @@ fn admitOneBash(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecuti
         .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}",
         .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}",
     }});
+    if (message_first) try submitTestMessage(storage, tmp, "launch-facts-early-input", "launch-facts-early", session.slice(), "early");
     _ = (try storage.admitNextBash(.fromFree(1, false), 300_000, .{}, input)).?;
     return session;
 }
@@ -448,6 +453,37 @@ test "a Bash launch trusts its admission's facts until a stop may have reached i
                 try std.testing.expectError(error.StoreFenced, handed);
                 try std.testing.expect(launched == null);
             },
+        }
+    }
+}
+
+test "a Message counts as after a Bash launch only when it came after the launch, whether the change ring kept or forgot the time between" {
+    const When = enum { before_admission, during_preparation, after_launch };
+    inline for (.{ When.before_admission, When.during_preparation, When.after_launch }) |when| {
+        inline for (.{ false, true }) |forgotten| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testingStore(&storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var input: ActionExecutionInput = undefined;
+            const allocated = try admitOneBashAfter(&storage, &tmp, &input, when == .before_admission);
+            const session = allocated.slice();
+            if (when == .during_preparation) try submitTestMessage(&storage, &tmp, "launch-facts-late-input", "launch-facts-late", session, "late");
+            if (forgotten) {
+                const changes = storage.lockChanges();
+                changes.forget(changes.newest + 1);
+                storage.unlockChanges();
+            }
+            const Launch = struct {
+                fn run(launched: *?@import("../../attempt.zig").MessageCutoff, watch: @import("../../attempt.zig").MessageCutoff) !void {
+                    launched.* = watch;
+                }
+            };
+            var launched: ?@import("../../attempt.zig").MessageCutoff = null;
+            try storage.withActionLaunchHandoff(input.binding, try storage.durableTicket(), input.runner.bash.watch.?, &launched, Launch.run);
+            if (when == .after_launch) try submitTestMessage(&storage, &tmp, "launch-facts-after-input", "launch-facts-after", session, "after");
+            try std.testing.expectEqual(when == .after_launch, try storage.messageAfterActionLaunch(input.binding, launched.?.cutoff));
         }
     }
 }

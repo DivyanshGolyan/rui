@@ -54,7 +54,7 @@ test "a failed revision write rolls back the compaction choice" {
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var create = try completeConfiguration("choice-rollback-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "gpt-6.2-astra");
+        var create = try completeConfiguration("choice-rollback-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "claude-opus-5-5");
         create.configuration.compaction_trigger.state = .omitted;
         session = (try storage.configure(&create, .{})).accepted.session;
         revision = (try storage.inspectSessionForTesting(session.slice())).revision;
@@ -80,7 +80,7 @@ test "a failed revision write rolls back the compaction choice" {
         move.configuration.provider.state = .value;
         try move.configuration.provider.value.set("openai");
         try std.testing.expect(try storage.configure(&move, .{}) == .accepted);
-        try std.testing.expectEqual(@as(?u64, 945000), (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
+        try std.testing.expectEqual(@as(?u64, 900000), (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
     }
 }
 

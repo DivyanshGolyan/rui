@@ -289,7 +289,7 @@ test "compaction choice follows creation reset and real connection switches" {
             const result = resolve(catalog.shipped, .{
                 .creating = creating,
                 .provider = testName("openai"),
-                .model = "gpt-6.2-astra",
+                .model = "claude-opus-5-5",
                 .tool_result_images = true,
                 .can_read_images = false,
                 .tools = &tools,
@@ -308,7 +308,7 @@ test "compaction choice follows creation reset and real connection switches" {
             };
             try std.testing.expectEqual(expected_choice, result.compaction_default_derived);
             try std.testing.expectEqual(if (derived) input.FieldState.value else state, result.compaction_trigger.state);
-            try std.testing.expectEqualStrings(if (derived) "945000" else "12345", result.compaction_trigger.value.slice());
+            try std.testing.expectEqualStrings(if (derived) "900000" else "12345", result.compaction_trigger.value.slice());
         };
     };
 }
@@ -437,19 +437,19 @@ test "ADM-29 configuration field wire grammar" {
 
 test "parent creation uses inherited provider for omitted compaction regardless of saved provider binding" {
     const bindings = [_]struct { saved_provider: connection.Name, saved_compact_at: u64 }{
-        .{ .saved_provider = testName("openai"), .saved_compact_at = 945000 },
+        .{ .saved_provider = testName("openai"), .saved_compact_at = 900000 },
         .{ .saved_provider = testName("codex"), .saved_compact_at = 244800 },
     };
     const omitted_tools: input.ToolsField = .{};
     const omitted_choice = choice(.omitted, "");
     const omitted_tokens = tokenField(.omitted, "");
     for (bindings) |binding| {
-        try std.testing.expectEqual(binding.saved_compact_at, compactionTrigger(catalog.shipped, binding.saved_provider, "gpt-6.2-astra"));
+        try std.testing.expectEqual(binding.saved_compact_at, compactionTrigger(catalog.shipped, binding.saved_provider, "claude-opus-5-5"));
         const resolved = resolve(catalog.shipped, .{
             .creating = true,
             .parent = .{ .tools = "bash,find_tools,list_models,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github_pr,web_search", .permission_mode = .bypass },
             .provider = testName("codex"),
-            .model = "gpt-6.2-astra",
+            .model = "claude-opus-5-5",
             .tool_result_images = true,
             .can_read_images = false,
             .tools = &omitted_tools,

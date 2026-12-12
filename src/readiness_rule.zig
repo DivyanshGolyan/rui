@@ -103,6 +103,29 @@ pub const Work = struct {
     }
 };
 
+pub const Bound = struct {
+    work: Work = .{},
+    count: u64 = 0,
+    whole: bool = true,
+
+    pub fn add(bound: *Bound, action: u64, runner: tool_record.Runner, authorized: bool) void {
+        bound.count += 1;
+        if (!authorized) return;
+        if (laneOf(runner) == .core) {
+            bound.whole = false;
+            return;
+        }
+        bound.work.addCall(.{ .action = action, .arguments_gone = false, .runner = runner, .background = false, .turn_open = true, .stops = .{ .selected = false, .direct = false }, .waits = false });
+    }
+
+    pub fn handed(bound: Bound, unattempted: u64, turn: ?Turn) ?Work {
+        if (bound.count == 0 or !bound.whole or bound.count != unattempted) return null;
+        const open = turn orelse return null;
+        if (open.selected) return null;
+        return bound.work;
+    }
+};
+
 pub fn readiness(session: Session, work: Work) ready_set.Readiness {
     var out: ready_set.Readiness = .{ .provider = session.provider };
     const waiting = session.queued;
@@ -405,4 +428,33 @@ test "a later person or peer Message declines an approval of the current Operati
     work.addApproval(background);
     work.addApproval(pendingApproval(8));
     try std.testing.expectEqual(@as(?u64, 8), work.declined);
+}
+
+test "a commit hands over the Actions it bound only when they are every unattempted Action of an open, unselected Turn and none runs in the core lane" {
+    var bash_and_mcp: Work = .{};
+    bash_and_mcp.actions.set(.bash, .{ .key = 40, .gone = false });
+    bash_and_mcp.actions.set(.mcp, .{ .key = 42, .gone = false });
+    const Bind = struct { action: u64, runner: tool_record.Runner, authorized: bool };
+    const Case = struct { binds: []const Bind, unattempted: u64, turn: ?Turn, handed: ?Work };
+    const open = openTurn(.{ .resolved = .tool_proposals });
+    var selected = open;
+    selected.selected = true;
+    const both: []const Bind = &.{ .{ .action = 41, .runner = .bash, .authorized = true }, .{ .action = 40, .runner = .bash, .authorized = true }, .{ .action = 42, .runner = .mcp, .authorized = true } };
+    const cases = [_]Case{
+        .{ .binds = both, .unattempted = 3, .turn = open, .handed = bash_and_mcp },
+        .{ .binds = both ++ &[_]Bind{.{ .action = 43, .runner = .bash, .authorized = false }}, .unattempted = 4, .turn = open, .handed = bash_and_mcp },
+        .{ .binds = &.{.{ .action = 43, .runner = .bash, .authorized = false }}, .unattempted = 1, .turn = open, .handed = .{} },
+        .{ .binds = &.{.{ .action = 44, .runner = .app, .authorized = true }}, .unattempted = 1, .turn = open, .handed = .{} },
+        .{ .binds = both, .unattempted = 4, .turn = open, .handed = null },
+        .{ .binds = both, .unattempted = 3, .turn = selected, .handed = null },
+        .{ .binds = both, .unattempted = 3, .turn = null, .handed = null },
+        .{ .binds = &.{.{ .action = 45, .runner = .core, .authorized = true }}, .unattempted = 1, .turn = open, .handed = null },
+        .{ .binds = &.{.{ .action = 45, .runner = .core, .authorized = false }}, .unattempted = 1, .turn = open, .handed = .{} },
+        .{ .binds = &.{}, .unattempted = 0, .turn = open, .handed = null },
+    };
+    for (cases) |case| {
+        var bound: Bound = .{};
+        for (case.binds) |bind| bound.add(bind.action, bind.runner, bind.authorized);
+        try std.testing.expectEqual(case.handed, bound.handed(case.unattempted, case.turn));
+    }
 }
