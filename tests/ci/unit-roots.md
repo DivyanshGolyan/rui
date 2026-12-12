@@ -105,6 +105,13 @@ tracks file contents and directory additions. Discovery imports must be eager
 in the aggregate: a module imported only inside an excluded named test body is
 not discovered merely because its compiler filter exists.
 
+For local edits, `zig build test-logic-dev -Dtest-filter='only tui_keys binds keys to actions'`
+runs the matching tests in `src/logic_tests.zig` in Debug mode. Repeat
+`-Dtest-filter` to select several names in one build. The target requires
+nonempty filters and fails if none match a named test. It skips the separate
+`unit-http1` and `unit-url` suites. Use `test-logic-only` for ReleaseSafe
+verification with both suites.
+
 Explicit `-Dtest-filter` invocations retain the original single `test` binary,
 full debug info, filter behavior and globals. This also preserves
 renderer-mutation reproduction and cache-execution probes. Their `test`,
