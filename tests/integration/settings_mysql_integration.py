@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import quote
 
 import host_process
@@ -270,7 +271,17 @@ def main():
         assert ready(host) == store_id, "the Store id changed across a Host restart"
         assert frame_host.post(sock, "inspect-session", request)["session"]["reference"] == session
         private(host)
-        connection = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'")
+        start = time.monotonic()
+
+        def snapshot(stage):
+            before = host.poll()
+            ids = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}' ORDER BY ID")
+            owner = sql(f"SELECT COALESCE(IS_USED_LOCK('{database}'),0)")
+            print('reclaim', stage, round(time.monotonic()-start, 4), 'count', len(ids.splitlines()),
+                  'ids', ids.splitlines(), 'owner', owner, 'exit', before, host.poll(), flush=True)
+            return ids
+
+        connection = snapshot('initial')
         assert connection.isdecimal(), "expected one Host connection"
         sql(f"KILL CONNECTION {connection}")
         def served():
@@ -279,10 +290,24 @@ def main():
             return False
         host_process.wait_for(served, "the Host to serve again after its MySQL connection was killed", timeout=10)
         assert host.poll() is None, f"a lost connection ended the Host: {frame_host.output(host)!r}"
+        replacement = snapshot('recovered')
+        assert replacement.isdecimal() and replacement != connection
         sql(f"UPDATE {database}.store SET epoch=epoch+1 WHERE slot=1")
+        snapshot('epoch-changed')
+        with contextlib.suppress(OSError, AssertionError):
+            frame_host.post(sock, "configure", dict(create, key="mysql-epoch-probe"))
+        snapshot('after-write')
         code = None
         for _ in range(5):
-            connection = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'")
+            connection = snapshot('before-kill')
+            if not connection.isdecimal():
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    host.wait(timeout=5)
+                snapshot('observed-exit')
+                if host.poll() is not None:
+                    out, err = frame_host.output(host)
+                    print('reclaim', 'store_fenced', b'"store_fenced"' in out,
+                          'internal_unexpected', b'internal_unexpected' in err, flush=True)
             assert connection.isdecimal(), "expected one Host connection"
             sql(f"KILL CONNECTION {connection}")
             with contextlib.suppress(OSError, AssertionError):
