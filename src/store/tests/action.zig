@@ -2388,6 +2388,59 @@ test "an Action Resolution or value a database team deleted reads as unavailable
     }.run);
 }
 
+test "an Action whose row or whose Session's row a database team deleted reads as gone, and history still reads its admitted final" {
+    try store_testing.forEachEngine(struct {
+        const action_read = @import("../../action_read.zig");
+        const Deleted = enum { action_row, session_row };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Deleted)) |deleted| {
+                errdefer std.debug.print("deleted {s}\n", .{@tagName(deleted)});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, "gone-action-session", "bypass");
+                const action = try NativePromotion.promoted(&storage, &tmp, session.slice());
+                var input: action_domain.ActionExecutionInput = undefined;
+                const effect = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
+                const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try NativePromotion.finishModel(&storage, &tmp, current);
+                _ = try storage.settleActionAttempt(effect, .succeeded, "final words", .{});
+                const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                switch (deleted) {
+                    .action_row => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{action}),
+                    .session_row => try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{session.slice()}),
+                }
+                const result = try std.testing.allocator.create(action_read.Read);
+                defer std.testing.allocator.destroy(result);
+                try std.testing.expectError(error.ActionNotFound, storage.readAction(&.{ .session = session, .action_id = action }, result));
+                if (deleted == .action_row) try history(&storage, next, action);
+                try std.testing.expect(!storage.isFenced());
+            }
+        }
+
+        fn history(storage: *Store, binding: store_core.AttemptBinding, action: u64) !void {
+            var page: store_testing.TestingPage = undefined;
+            page.open(storage, binding);
+            defer page.close();
+            var position: u64 = 0;
+            var finals: usize = 0;
+            while (try page.nextEntry(position)) |entry| {
+                position = entry.position;
+                if (entry.kind == .tool_results) {
+                    while (try page.nextToolResult()) |_| {}
+                }
+                const source = entry.source_action orelse continue;
+                if (source.id != action or source.ordinal() != null) continue;
+                finals += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), finals);
+        }
+    }.run);
+}
+
 const ValueRowCounts = struct {
     content: u64,
     commands: u64,

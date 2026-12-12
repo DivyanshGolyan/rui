@@ -1234,7 +1234,7 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     }
     if (ordinary.source_action) |source| {
         if (source.ordinal() == null) {
-            const saved = try action_read_domain.readResolution(a, &source.session, source.id);
+            const saved = try action_read_domain.readResolution(a, &source.session, source.id) orelse return ordinary;
             const final = try saved.value() orelse {
                 const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
                 if (ordinary.input != null or reference.stand_in == null) return error.CorruptStore;
@@ -1730,6 +1730,7 @@ const Page = struct {
         output_digest: ?[32]u8,
         output_private: ?bool,
         output_form: ?u8,
+        action_gone: bool,
     };
 
     fn store(page: *Page, comptime side: Side, row: anytype, out: anytype) void {
@@ -2110,7 +2111,7 @@ const group_results = rsql.Read(.{
     .sql = "SELECT item.source_item_ordinal AS item_ordinal,item.item_kind=3 AS is_call,source.output_item_count AS items,tool_call.call_ordinal," ++
         "coalesce(item.call_name_content_id=tool_call.name_content_id AND item.call_id_content_id=tool_call.call_id_content_id " ++
         "AND item.call_arguments_content_id=tool_call.arguments_content_id,0) AS served_consistent," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
-        content_domain.Field.columns("output", output_reference) ++ "," ++ pageBytesSql("output", "output_bytes") ++ " " ++
+        content_domain.Field.columns("output", output_reference) ++ "," ++ pageBytesSql("output", "output_bytes") ++ ",action.action_id IS NULL AS action_gone " ++
         "FROM model_call current " ++
         "CROSS JOIN model_call source ON source.operation_id=?2 AND source.session_ref=current.session_ref " ++
         "CROSS JOIN conversation_entry item @index(conversation_entry_item) ON item.source_operation_id=source.operation_id AND item.source_item_ordinal>=?3 " ++
@@ -2138,6 +2139,7 @@ const group_results = rsql.Read(.{
         output_private: ?bool,
         output_form: ?u8,
         output_bytes: ?InlineBytes,
+        action_gone: bool,
     },
     .cardinality = .each,
 });
@@ -2171,7 +2173,8 @@ fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
     const call_id = try HistoricalContent.of(view, try content_domain.Field.maybe(row, "call_id") orelse return error.CorruptStore, false, "");
     var input: ?HistoricalInput = null;
     var output: ?HistoricalContent = null;
-    switch (try content_domain.Field.maybe(row, "output") orelse return error.CorruptStore) {
+    const stored = try content_domain.Field.maybe(row, "output") orelse if (row.action_gone) @as(content_domain.Field, .unavailable) else return error.CorruptStore;
+    switch (stored) {
         .present => |found| {
             if (found.metadata.private) return error.CorruptStore;
             const value = try found.value();
