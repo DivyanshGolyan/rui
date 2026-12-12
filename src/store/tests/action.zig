@@ -2388,14 +2388,16 @@ test "an Action Resolution or value a database team deleted reads as unavailable
     }.run);
 }
 
-test "an Action whose row or whose Session's row a database team deleted reads as gone, and history still reads its admitted final" {
+test "an Action whose owner rows a database team deleted reads as gone while history keeps its admitted final and value, and an owner that disagrees still reads as a damaged Session" {
     try store_testing.forEachEngine(struct {
         const action_read = @import("../../action_read.zig");
-        const Deleted = enum { action_row, session_row };
+        const Owner = enum { kept, action_deleted, session_deleted, resolution_disagrees };
+        const before_results = ";Run the tool.;function_call{\"id\":\"call-item\"}|bash|call-id|{\"description\":\"Held tool\",\"cmd\":\"true\"};results[call-id=";
+        const after_results = "];published words;message.final_answer{\"id\":\"answer-item\"}|content.output_text=Done.;final words";
 
         fn run(case: *store_testing.Case) !void {
-            for (std.enums.values(Deleted)) |deleted| {
-                errdefer std.debug.print("deleted {s}\n", .{@tagName(deleted)});
+            for (std.enums.values(Owner)) |owner| {
+                errdefer std.debug.print("owner {s}\n", .{@tagName(owner)});
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -2405,38 +2407,41 @@ test "an Action whose row or whose Session's row a database team deleted reads a
                 const action = try NativePromotion.promoted(&storage, &tmp, session.slice());
                 var input: action_domain.ActionExecutionInput = undefined;
                 const effect = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
+                try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "progress", "published words")) == .accepted);
                 const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try NativePromotion.finishModel(&storage, &tmp, current);
                 _ = try storage.settleActionAttempt(effect, .succeeded, "final words", .{});
                 const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                switch (deleted) {
-                    .action_row => try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{action}),
-                    .session_row => try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{session.slice()}),
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_kind=4", .{}));
+                switch (owner) {
+                    .kept => {},
+                    .action_deleted => try store_testing.handDelete(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{action}),
+                    .session_deleted => try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{session.slice()}),
+                    .resolution_disagrees => try store_testing.exec(&storage, "UPDATE action_operation SET resolution_content_id=(SELECT content_id FROM action_value WHERE action_id=?1) WHERE action_id=?1", .{action}),
                 }
                 const result = try std.testing.allocator.create(action_read.Read);
                 defer std.testing.allocator.destroy(result);
-                try std.testing.expectError(error.ActionNotFound, storage.readAction(&.{ .session = session, .action_id = action }, result));
-                if (deleted == .action_row) try history(&storage, next, action);
+                const read = storage.readAction(&.{ .session = session, .action_id = action }, result);
+                var rendered: [4096]u8 = undefined;
+                switch (owner) {
+                    .kept => {
+                        try read;
+                        const request = try shared_fixtures.renderTestingRequest(&storage, next, &rendered);
+                        try std.testing.expect(std.mem.startsWith(u8, request, before_results ++ "{\"action\":\"1\",\"execution\":\"background\""));
+                        try std.testing.expect(std.mem.endsWith(u8, request, after_results));
+                    },
+                    .action_deleted => {
+                        try std.testing.expectError(error.ActionNotFound, read);
+                        try std.testing.expectEqualStrings(before_results ++ after_results, try shared_fixtures.renderTestingRequest(&storage, next, &rendered));
+                    },
+                    .session_deleted => try std.testing.expectError(error.ActionNotFound, read),
+                    .resolution_disagrees => {
+                        try read;
+                        try std.testing.expectError(error.SessionDamaged, shared_fixtures.renderTestingRequest(&storage, next, &rendered));
+                    },
+                }
                 try std.testing.expect(!storage.isFenced());
             }
-        }
-
-        fn history(storage: *Store, binding: store_core.AttemptBinding, action: u64) !void {
-            var page: store_testing.TestingPage = undefined;
-            page.open(storage, binding);
-            defer page.close();
-            var position: u64 = 0;
-            var finals: usize = 0;
-            while (try page.nextEntry(position)) |entry| {
-                position = entry.position;
-                if (entry.kind == .tool_results) {
-                    while (try page.nextToolResult()) |_| {}
-                }
-                const source = entry.source_action orelse continue;
-                if (source.id != action or source.ordinal() != null) continue;
-                finals += 1;
-            }
-            try std.testing.expectEqual(@as(usize, 1), finals);
         }
     }.run);
 }
