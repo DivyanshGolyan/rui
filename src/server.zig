@@ -981,7 +981,7 @@ pub noinline fn serve(
             return error.DescriptorCapacityInsufficient;
         },
     };
-    var connections = try server_mcp_settings.Connections.initWithCapacity(allocator, io, settings, host_directory, tuning.mcp_sign_ins, hosts, try mcp_capacity.maximumRequests());
+    var connections = try server_mcp_settings.Connections.initWithCapacity(allocator, io, settings, host_directory, tuning.mcp_sign_ins, hosts, try mcp_capacity.maximumCalls());
     defer connections.deinit(allocator);
     const mcp_servers = connections.servers;
     const active_capacity = capacity.calls;

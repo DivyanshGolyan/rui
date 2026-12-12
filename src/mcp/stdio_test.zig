@@ -679,3 +679,24 @@ test "MCP stdio split call replies cannot keep a silent listing alive" {
     try testing.expect(pending.expired(12000));
     try expectReply(connection, second, "{\"id\":2}");
 }
+
+test "MCP stdio grows with live tickets and routes replies in reverse order" {
+    const connection = try begin(probe_script ++
+        \\i=2
+        \\while [ "$i" -le 66 ]; do IFS= read -r request || exit 13; i=$((i+1)); done
+        \\while [ "$i" -gt 2 ]; do
+        \\  i=$((i-1))
+        \\  printf '{"jsonrpc":"2.0","id":%d,"result":{"ticket":%d}}\n' "$i" "$i"
+        \\done
+    , null, 1);
+    defer connection.deinit();
+    try ready(connection);
+    var tickets: [65]Connection.Ticket = undefined;
+    for (&tickets) |*ticket| ticket.* = try queueCall(connection, "{}");
+    for (tickets) |ticket| try dispatch(connection, ticket);
+    for (tickets) |ticket| {
+        var buffer: [64]u8 = undefined;
+        try expectReply(connection, ticket, try std.fmt.bufPrint(&buffer, "{{\"ticket\":{d}}}", .{ticket.id}));
+    }
+    try testing.expect(!connection.hasTickets());
+}
