@@ -467,7 +467,6 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
 pub const Picked = struct {
     provider: connection.Name = undefined,
     facts: ?admission_rule.Facts = null,
-    skills: u64 = 0,
     damaged: bool = false,
 
     pub fn queue(picked: *Picked, reader: anytype, session: *const change_ring.Id) void {
@@ -486,8 +485,7 @@ pub const Picked = struct {
             .first_admission = turn.first_admission,
             .input_cutoff = turn.input_cutoff,
             .state = turn.facts,
-        } else null };
-        picked.skills = if (head.queue) |waiting| waiting.skills else 0;
+        } else null, .waiting_skills = if (head.queue) |waiting| waiting.skills else 0 };
         return false;
     }
 };
@@ -519,12 +517,10 @@ pub const PickedReads = struct {
 
     pub fn chosen(reads: *const PickedReads, kind: admission_rule.Kind, gate: connection_pause.Gate) error{CorruptStore}!?admission_rule.Selection {
         if (reads.facts.damaged) return error.CorruptStore;
-        var queue = reads.queue;
-        queue.skills = reads.facts.skills;
         return admission_rule.select(kind, .{
             .admitted = gate.admits(reads.facts.provider.slice()),
             .facts = reads.facts.facts orelse return null,
-            .queue = queue,
+            .queue = reads.queue,
         });
     }
 };

@@ -6,6 +6,7 @@ pub const Kind = enum { message, open_turn_message, tool_continuation };
 pub const Facts = struct {
     importing: bool,
     turn: ?Turn,
+    waiting_skills: u64 = 0,
 };
 
 pub const Turn = struct {
@@ -32,7 +33,6 @@ pub const Queue = struct {
     count: u64 = 0,
     newest: u64 = 0,
     retry: bool = false,
-    skills: u64 = 0,
 
     pub fn add(queue: *Queue, input: Queued) void {
         if (queue.oldest) |held| {
@@ -46,9 +46,9 @@ pub const Queue = struct {
         queue.retry = queue.retry or input.retry;
     }
 
-    fn batch(queue: *const Queue, oldest: Queued, turn: ?u64) Selection {
+    fn batch(queue: *const Queue, oldest: Queued, turn: ?u64, skills: u64) Selection {
         if (oldest.retry) return .{ .first_admission = oldest.admission, .cutoff = oldest.admission, .next = queue.second, .selected = 1, .session_retry = true, .skills = 0, .turn = turn };
-        return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .next = null, .selected = queue.count, .session_retry = queue.retry, .skills = queue.skills, .turn = turn };
+        return .{ .first_admission = oldest.admission, .cutoff = queue.newest, .next = null, .selected = queue.count, .session_retry = queue.retry, .skills = skills, .turn = turn };
     }
 };
 
@@ -81,7 +81,7 @@ pub fn select(kind: Kind, picked: Picked) ?Selection {
         },
     };
     _ = taken orelse return null;
-    return picked.queue.batch(oldest.?, if (picked.facts.turn) |turn| turn.id else null);
+    return picked.queue.batch(oldest.?, if (picked.facts.turn) |turn| turn.id else null, picked.facts.waiting_skills);
 }
 
 pub const Preparation = struct { kind: ?Kind, pending: bool, ready: bool };
@@ -114,7 +114,7 @@ fn picking(turn: ?Turn, inputs: []const Queued) Picked {
 }
 
 fn pickingWithSkills(turn: ?Turn, inputs: []const Queued, skills: u64) Picked {
-    var picked: Picked = .{ .admitted = true, .facts = .{ .importing = false, .turn = turn }, .queue = .{ .skills = skills } };
+    var picked: Picked = .{ .admitted = true, .facts = .{ .importing = false, .turn = turn, .waiting_skills = skills }, .queue = .{} };
     for (inputs) |input| picked.queue.add(input);
     return picked;
 }
