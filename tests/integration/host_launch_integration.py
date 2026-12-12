@@ -1142,10 +1142,12 @@ def live_mcp_settings(store, env, server):
         return wait_for(lambda: mcp("get", name)[0], f"MCP {name} {state}", timeout=15,
                         ready=lambda row: row["status"] == state)
 
-    before = instance(status(store, env))
+    initial = status(store, env)
+    before = instance(initial)
     url = f"http://127.0.0.1:{server.server_port}/mcp"
     mcp("add", "extra", url)
     assert observe("extra", "connected")["tool_names"] == ["extra__search"]
+    assert int(status(store, env)["active_capacity"]) <= int(initial["active_capacity"])
     mcp("disable", "extra")
     assert observe("extra", "disabled")["tool_names"] == []
     mcp("update", "extra", "http://127.0.0.1:1/mcp")
@@ -1158,7 +1160,9 @@ def live_mcp_settings(store, env, server):
     assert {row["name"] for row in mcp("list")} == {"docs", "clash"}
     wait_for(lambda: mcp("get", "docs")[0], "original tool name after removal", timeout=15,
              ready=lambda row: row["tool_names"] == ["search"])
-    assert instance(status(store, env)) == before
+    restored = wait_for(lambda: status(store, env), "capacity after MCP removal", timeout=15,
+                        ready=lambda row: row["active_capacity"] == initial["active_capacity"])
+    assert instance(restored) == before
 
 
 def saved_settings_served(root, env):

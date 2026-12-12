@@ -50,7 +50,7 @@ pub const Manager = struct {
         copy.network = original.network;
         copy.execution.background_after_ms = original.execution.background_after_ms;
         try hs.copyMcp(copy, original, process.gpa);
-        manager.* = .{ .process = process, .saved_directory = if (persistent) directory else null, .settings = copy, .relist = relist, .lifecycle = lifecycle, .store = store, .auth = .{ .init = process, .directory = sign_ins orelse "", .on_signed_in = .{ .context = manager, .notify = onSignedIn } } };
+        manager.* = .{ .process = process, .saved_directory = if (persistent) directory else null, .settings = copy, .relist = relist, .lifecycle = lifecycle, .store = store, .auth = .{ .init = process, .directory = sign_ins orelse "", .capacity = relist.capacity, .on_signed_in = .{ .context = manager, .notify = onSignedIn } } };
         return manager;
     }
 
@@ -79,6 +79,7 @@ pub const Manager = struct {
         var failure: Failure = .init(.settings_invalid, "Invalid server configuration");
         const link = self.apply(arena, request, &failure) catch |err| return refusal(allocator, switch (err) {
             error.SettingsInvalid => failure.message.slice(),
+            error.McpCapacityBusy => "Not enough open files available. Wait for running work to finish or raise the Host open-file limit.",
             error.UnknownMcpServer => "No MCP server has that name",
             error.ServerAlreadyExists => "An MCP server already has that name",
             error.SignInUnavailable => "Sign-in requires an HTTP server without a bearer token and a Host sign-in directory",

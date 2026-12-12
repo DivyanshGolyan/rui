@@ -7,11 +7,13 @@ const loopback = @import("oauth/loopback.zig");
 const signal_stack = @import("signal_stack.zig");
 const Failure = @import("start_report.zig").Failure;
 const Auth = @This();
+const Capacity = @import("McpCapacity.zig");
 
 init: std.process.Init,
 directory: []const u8,
 on_signed_in: ?Notification = null,
 jobs: std.ArrayList(*Job) = .empty,
+capacity: ?*Capacity = null,
 
 pub const Notification = struct {
     context: *anyopaque,
@@ -23,6 +25,7 @@ pub const Status = enum(u8) { idle, pending, succeeded, failed };
 const Job = struct {
     url: hs.Url,
     on_signed_in: ?Notification,
+    capacity: ?*Capacity,
     thread: std.Thread = undefined,
     stop: std.atomic.Value(bool) = .init(false),
     state: std.atomic.Value(Status) = .init(.pending),
@@ -47,6 +50,7 @@ const Job = struct {
             }, &work.rooms, noDisplay) catch break :result .failed;
             break :result .succeeded;
         };
+        if (self.capacity) |capacity| capacity.release(.auth);
         self.state.store(result, .release);
         if (result == .succeeded) {
             if (self.on_signed_in) |done| done.notify(done.context, self.url.slice());
@@ -75,6 +79,8 @@ const Work = struct {
 
 pub fn signIn(self: *Auth, allocator: std.mem.Allocator, name: []const u8, server: *hs.McpServer, ca_file: ?[]const u8) ![]const u8 {
     const gpa = self.init.gpa;
+    if (self.capacity) |capacity| try capacity.acquire(.auth);
+    errdefer if (self.capacity) |capacity| capacity.release(.auth);
     const work = try gpa.create(Work);
     errdefer work.destroy(gpa);
     const target = &work.target;
@@ -85,7 +91,7 @@ pub fn signIn(self: *Auth, allocator: std.mem.Allocator, name: []const u8, serve
     try self.jobs.ensureUnusedCapacity(gpa, 1);
     const job = try gpa.create(Job);
     errdefer gpa.destroy(job);
-    job.* = .{ .url = server.url, .on_signed_in = self.on_signed_in };
+    job.* = .{ .url = server.url, .on_signed_in = self.on_signed_in, .capacity = self.capacity };
     work.listener = loopback.listen(self.init.io, &registration.redirect_ports) orelse return error.NoAnswerSource;
     errdefer work.listener.deinit(self.init.io);
     const link = try flow.prepare(self.init.io, server.url.slice(), target.client(), work.listener.socket.address.getPort(), target.net(), &work.rooms);
@@ -121,6 +127,8 @@ pub fn deinit(self: *Auth) void {
 }
 
 pub fn signOut(self: *Auth, server: *const hs.McpServer, ca_file: ?[]const u8) !flow.SignedOut {
+    if (self.capacity) |capacity| try capacity.acquire(.auth);
+    defer if (self.capacity) |capacity| capacity.release(.auth);
     var target: Target = .{};
     var failure: Failure = undefined;
     var copy = server.*;

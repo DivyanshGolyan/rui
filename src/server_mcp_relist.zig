@@ -34,7 +34,7 @@ pub const Relist = struct {
     live: server_mcp_settings.Live = undefined,
     mutex: std.Io.Mutex = .init,
     edits: std.ArrayList(Edit) = .empty,
-    dynamic_count: std.atomic.Value(usize) = .init(0),
+    capacity: ?*@import("McpCapacity.zig") = null,
 
     const Row = struct {
         slot: relist.Slot = .{},
@@ -97,8 +97,9 @@ pub const Relist = struct {
         try edit.label.set(name);
         for (settings.tools.mcp.slice(), 0..) |*config, index| {
             if (!std.mem.eql(u8, settings.tools.mcp.names[index].slice(), name) or !config.enabled.value) continue;
-            _ = self.dynamic_count.fetchAdd(1, .acq_rel);
-            errdefer _ = self.dynamic_count.fetchSub(1, .acq_rel);
+            const use: @import("McpCapacity.zig").Use = if (config.stdio == null) .http else .child;
+            if (self.capacity) |budget| try budget.acquire(use);
+            errdefer if (self.capacity) |budget| budget.release(use);
             edit.target = try self.live.prepare(settings, index);
             break;
         }
@@ -117,9 +118,9 @@ pub const Relist = struct {
     }
 
     fn dispose(self: *Relist, server: *Server) void {
-        const dynamic = server.dynamic;
+        const use: @import("McpCapacity.zig").Use = if (server.transport == .stdio) .child else if (server.dynamic) .http else .startup_http;
         Connections.dispose(self.allocator, server);
-        if (dynamic) _ = self.dynamic_count.fetchSub(1, .acq_rel);
+        if (self.capacity) |budget| budget.release(use);
     }
 
     fn retire(self: *Relist, server: *Server) void {
@@ -1351,6 +1352,11 @@ test "live MCP from empty startup keeps a working target on failed replacement a
     try std.testing.expectEqual(0, connections.servers.len);
     var owner = try Relist.init(gpa, connections.servers, 1);
     owner.enableLive(io, &connections);
+    var budget = @import("McpCapacity.zig").init(io, 160, &.{});
+    var records: [26]@import("execution.zig").CustodyRecord = @splat(.{});
+    var custody = @import("execution.zig").CustodyPool.initialize(&records);
+    budget.custody = &custody;
+    owner.capacity = &budget;
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1365,7 +1371,15 @@ test "live MCP from empty startup keeps a working target on failed replacement a
     var original: *Server = undefined;
     for ([_]u16{ first.port, denied.port, next.port }, 0..) |port, i| {
         try config.url.text.set(try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}/mcp", .{port}));
+        if (i == 0) {
+            var tokens: [26]@import("execution.zig").CustodyToken = undefined;
+            for (&tokens) |*token| token.* = custody.reserve().?;
+            try std.testing.expectError(error.McpCapacityBusy, owner.reconcile(settings, "docs", false));
+            try std.testing.expect(owner.inspectServer("docs") == null);
+            for (tokens) |token| try custody.releaseUnused(token);
+        }
         try owner.reconcile(settings, "docs", false);
+        try std.testing.expect(custody.admissionLimit() < records.len);
         try std.testing.expectEqual(.connecting, owner.inspectServer("docs").?.status);
         try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
         const snapshot = owner.inspectServer("docs").?;
@@ -1388,6 +1402,7 @@ test "live MCP from empty startup keeps a working target on failed replacement a
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     try std.testing.expect(owner.inspectServer("docs") == null);
     try std.testing.expect(connections.find("docs") == null);
+    try std.testing.expectEqual(records.len, custody.admissionLimit());
     try std.testing.expect(storage.hostTools().host_tool_set.find("after") == null);
     try std.testing.expectEqualStrings("docs", asked[0].server.slice());
 }

@@ -1364,7 +1364,7 @@ const NativeTurn = struct {
     }
 
     pub fn freeSlots(self: *const NativeTurn) usize {
-        return self.run.custody.capacity() - self.run.custody.occupied();
+        return self.run.custody.freeSlots();
     }
 
     pub fn bashPreparationOpen(self: *const NativeTurn) bool {

@@ -20,6 +20,7 @@ test {
     _ = @import("private_file.zig");
     _ = @import("host_launch_transfer.zig");
     _ = @import("server_mcp_settings.zig");
+    _ = @import("McpCapacity.zig");
     _ = @import("testing/host_settings.zig");
     _ = @import("testing/connection_owners.zig");
     _ = @import("relaunch_handoff.zig");

@@ -17,7 +17,6 @@ pub const max_document_bytes = 1024 * 1024;
 pub const max_base_url_bytes = endpoint_value.max_endpoint_bytes;
 pub const max_path_bytes = std.posix.PATH_MAX - 1;
 pub const max_ca_file_bytes = max_path_bytes;
-pub const max_mcp_servers = 8;
 pub const max_mcp_client_id_bytes = 1024;
 pub const max_mcp_name_bytes = 64;
 pub const max_secret_env_name_bytes = 128;
