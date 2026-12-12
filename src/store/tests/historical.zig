@@ -742,6 +742,38 @@ test "a reader that borrows the page's bytes keeps them when the next batch is r
     }.run);
 }
 
+test "request settings snapshot a missing, saved or replaced prefix seal" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const attempt = try TestingAttempt.admit(&storage, &tmp);
+            var view: TestingPage = undefined;
+            view.open(&storage, attempt.binding);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            try std.testing.expect(settings.saved_prefix == null);
+            var seal = TestingAttempt.seal;
+            try view.recordPrefixSeal(&seal);
+            try view.settings(&settings);
+            try std.testing.expectEqualDeep(seal, settings.saved_prefix.?);
+            seal.digest[0] ^= 1;
+            try view.recordPrefixSeal(&seal);
+            try std.testing.expectEqualDeep(TestingAttempt.seal, settings.saved_prefix.?);
+            try std.testing.expectEqualDeep(seal, (try view.prefixSeal()).?);
+            try view.settings(&settings);
+            try std.testing.expectEqualDeep(seal, settings.saved_prefix.?);
+            try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{settings.session.slice()});
+            try std.testing.expectError(error.SessionDamaged, view.settings(&settings));
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "a prefix seal is recorded only while its Attempt is current" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

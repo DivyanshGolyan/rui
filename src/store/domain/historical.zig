@@ -87,6 +87,7 @@ pub const HistoricalContent = struct {
 pub const ModelOperationKind = output_format.ModelOperationKind;
 
 pub const HistoricalSettings = struct {
+    saved_prefix: ?PrefixSeal = null,
     operation: ModelOperationKind = .assistant_response,
     compaction_trigger: ?u64 = null,
     output_reservation: u64 = 0,
@@ -773,11 +774,12 @@ const historical_settings = rsql.Read(.{
     .sql = "SELECT r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
         tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
         operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
-        "o.starting_effort," ++
+        "o.starting_effort,state.prefix_seal," ++
         content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
         content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
         content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++ " " ++
-        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
+        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state state ON state.session_ref=o.session_ref " ++
+        "JOIN session_revision r ON r.session_ref=o.session_ref " ++
         "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
         content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
         content_domain.Field.join("summary_instructions", "r.compaction_instructions_content_id") ++ "WHERE o.operation_id=?1",
@@ -800,6 +802,7 @@ const historical_settings = rsql.Read(.{
         plain_codec: bool,
         purpose: u8,
         starting_effort: ?model_capability.ReasoningEffort,
+        prefix_seal: ?[prefix_seal.encoded_bytes]u8,
         instructions_ref: rsql.Positive,
         instructions_length: ?u64,
         instructions_digest: ?[32]u8,
@@ -972,6 +975,7 @@ pub const SettingsRead = struct {
         out.reasoning_effort = row.reasoning_effort;
         out.effort_update = row.effort_update;
         out.starting_effort = row.starting_effort;
+        out.saved_prefix = try decodePrefixSeal(row.prefix_seal);
         out.provider = row.provider;
         out.codec = std.meta.stringToEnum(provider_name.Codec, row.codec.slice()) orelse return error.CorruptStore;
         if (!row.plain_codec) return error.CorruptStore;
@@ -1080,7 +1084,11 @@ pub fn prefixSealOf(a: *ReadAccess, binding: AttemptBinding) !?PrefixSeal {
     var row: session_prefix_seal.Row = undefined;
     a.read(session_prefix_seal, .{ .operation = binding.operation_id }, &row);
     try store_access.runAs(a, error.CorruptStore);
-    const bytes = row.prefix_seal orelse return null;
+    return decodePrefixSeal(row.prefix_seal);
+}
+
+fn decodePrefixSeal(encoded: ?[prefix_seal.encoded_bytes]u8) error{CorruptStore}!?PrefixSeal {
+    const bytes = encoded orelse return null;
     return try PrefixSeal.decode(&bytes);
 }
 
