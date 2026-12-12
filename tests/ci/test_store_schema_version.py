@@ -57,6 +57,23 @@ def schema_bump_error(candidate, base):
     return None
 
 
+def stacked_schema_error(parent, head, main, candidate):
+    parent_version, head_version, main_version, candidate_version = map(schema_version, (parent, head, main, candidate))
+    if head_version < parent_version:
+        return schema_bump_error(head_version, parent_version)
+    if error := schema_bump_error(candidate_version, max(parent_version, main_version)):
+        return error
+    if candidate_version != max(main_version, head_version):
+        return f"merged format {candidate_version} does not match main {main_version} and PR head {head_version}"
+    merged = migration_steps(candidate)
+    first_unshared = min(parent_version, main_version)
+    for name, source in (("main", main), ("stack parent", parent), ("PR head", head)):
+        for start, step in migration_steps(source).items():
+            if start >= first_unshared and merged.get(start) != step:
+                return f"merged migration from {start} differs from {name}"
+    return None
+
+
 class StoreSchemaVersionTest(unittest.TestCase):
     def test_baseline_snapshot_rule(self):
         self.assertTrue(baseline_changed_without_bump(51, 51, b"changed", b"original"))
@@ -176,6 +193,26 @@ class StoreSchemaVersionTest(unittest.TestCase):
         self.assertEqual(edited_shipped_steps({53: "changed", 54: "new"}, {53: "original"}, 54), [53])
         self.assertEqual(edited_shipped_steps({53: "original", 54: "new"}, {53: "original"}, 54), [])
 
+    def test_stacked_format_counts_only_appends_beyond_identical_inherited_steps(self):
+        def history(steps):
+            return "pub const baseline: u32 = 156;\npub const steps = [_]Step{\n" + "".join(
+                '    .{ .sqlite = &.{"' + step + '"}, .mysql = &.{} },\n' for step in steps) + "};\n"
+
+        for parent, head, main, merged in (
+            ("", "", "AB", "AB"), ("", "A", "AB", "AB"), ("", "AB", "AB", "AB"),
+            ("", "ABC", "AB", "ABC"), ("AB", "ABC", "A", "ABC"),
+        ):
+            with self.subTest(parent=parent, head=head, main=main, merged=merged):
+                self.assertIsNone(stacked_schema_error(*map(history, (parent, head, main, merged))))
+        for parent, head, main, merged in (
+            ("", "X", "AB", "AB"), ("", "X", "AB", "XB"), ("", "", "AB", "AX"),
+            ("AB", "AX", "A", "AX"), ("AB", "AB", "A", "AX"),
+            ("A", "", "AB", "AB"), ("", "", "AB", "A"), ("", "ABC", "AB", "AB"),
+            ("", "ABCD", "AB", "ABCD"), ("A", "ABC", "", "ABC"), ("", "", "AB", "ABC"),
+        ):
+            with self.subTest(parent=parent, head=head, main=main, merged=merged):
+                self.assertIsNotNone(stacked_schema_error(*map(history, (parent, head, main, merged))))
+
     def test_a_stacked_pr_counts_from_the_branch_it_names_and_otherwise_from_main(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -252,17 +289,32 @@ class StoreSchemaVersionTest(unittest.TestCase):
                 exact_stack_base(checkout, advanced, recover_history=True)
             with self.assertRaisesRegex(AssertionError, 'exact commit SHA'):
                 exact_stack_base(checkout, 'HEAD', recover_history=True)
+            git(source, 'update-ref', 'refs/remotes/origin/main', main)
+            child = git(source, 'rev-parse', 'child')
+            for parents in ((child,), (child, main), (main, child, advanced)):
+                with self.subTest(parents=parents):
+                    args = [arg for parent in parents for arg in ('-p', parent)]
+                    merge = git(source, 'commit-tree', 'HEAD^{tree}', *args, '-m', 'invalid ancestry')
+                    git(source, 'update-ref', 'HEAD', merge)
+                    with self.assertRaisesRegex(AssertionError, 'pinned main and PR parents'):
+                        exact_stack_base(source, base)
 
     def test_schema_version_appends_without_rewriting_main_or_releases(self):
+        event_base = os.environ.get("RUI_STACK_BASE_SHA", "")
         base_commit = main_base(ROOT)
-        if base_commit is None:
+        if base_commit is None and not event_base:
             self.skipTest("no origin/main in this checkout to take the merge base from")
+        self.assertIsNotNone(base_commit, "stacked schema checks require a verified main parent")
         source = format_source(ROOT)
         base_source = format_source(ROOT, base_commit)
         base = schema_version(base_source)
-        stacked_on = stack_bases(ROOT, event_base=os.environ.get("RUI_STACK_BASE_SHA", ""))
-        error = schema_bump_error(schema_version(source),
-                                  max(schema_version(format_source(ROOT, commit)) for commit in stacked_on))
+        stacked_on = stack_bases(ROOT, event_base=event_base)
+        self.assertEqual(len(stacked_on), 1, f"expected one schema base, found {stacked_on}")
+        parent = format_source(ROOT, stacked_on[0])
+        if event_base:
+            error = stacked_schema_error(parent, format_source(ROOT, "HEAD^2"), base_source, source)
+        else:
+            error = schema_bump_error(schema_version(source), schema_version(parent))
         self.assertIsNone(error, f"{error} (base {', '.join(c[:12] for c in stacked_on)}); each format PR appends "
                           f"one step at the end of {STEPS_OWNER}, past the PR it stacks on")
         tag = released_tag(ROOT)
