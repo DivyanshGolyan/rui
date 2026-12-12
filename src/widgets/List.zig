@@ -85,7 +85,7 @@ pub fn List(comptime Target: type) type {
         };
 
         rows: Rows = .none,
-        inset_rows: bool = false,
+        padding: enum { none, inset, sidebar } = .none,
         selected: ?u32 = null,
         anchor: ?struct { index: u32, row: u16 } = null,
         on_presence: ?Presence = null,
@@ -220,7 +220,7 @@ pub fn List(comptime Target: type) type {
                 @memset(surface.buffer, .{ .style = self.base_style });
                 if (surface.size.width == 0) return surface;
                 for (row.lines, 0..) |line, y| {
-                    if (self.owner.inset_rows) {
+                    if (self.owner.padding != .none) {
                         try RowInset.draw(ctx, surface, @intCast(y), line, self.base_style);
                     } else {
                         var label: vxfw.RichText = .{ .text = line, .base_style = self.base_style, .width_basis = .parent, .softwrap = false };
@@ -230,6 +230,13 @@ pub fn List(comptime Target: type) type {
                 }
                 const pointed = self.look(true);
                 if (self.hovered) |range| if (pointed != self.look(false)) self.owner.tintCells(surface, range, pointed);
+                if (self.owner.padding == .sidebar and RowInset.contentWidth(surface.size.width) != 0) {
+                    for (0..surface.size.height) |y| {
+                        const start = y * surface.size.width;
+                        surface.buffer[start].style = self.owner.base_style;
+                        surface.buffer[start + surface.size.width - 1].style = self.owner.base_style;
+                    }
+                }
                 return surface;
             }
         };

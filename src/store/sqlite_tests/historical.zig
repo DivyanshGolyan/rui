@@ -712,7 +712,7 @@ test "a prefix seal on a full disk answers CanonicalStorageFull and fences" {
     try std.testing.expect(storage.isFenced());
 }
 
-test "a prefix seal reads its Attempt inside the transaction it writes in" {
+test "a prefix seal starts a transaction only for a current Attempt" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -722,16 +722,22 @@ test "a prefix seal reads its Attempt inside the transaction it writes in" {
     var view: TestingPage = undefined;
     view.open(&storage, attempt.binding);
     defer view.close();
-    try storage.settleModelAttemptFailure(attempt.binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});
     const database = storage.sqliteDatabase();
+    const before = runsOf(database, "BEGIN IMMEDIATE");
+    try view.recordPrefixSeal(&TestingAttempt.seal);
+    try std.testing.expectEqual(before + 1, runsOf(database, "BEGIN IMMEDIATE"));
+    try storage.settleModelAttemptFailure(attempt.binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});
+
+    var replacement = TestingAttempt.seal;
+    replacement.span_length += 1;
     const begins = runsOf(database, "BEGIN IMMEDIATE");
     const rollbacks = runsOf(database, "ROLLBACK");
-    try std.testing.expectError(error.StaleAttemptBinding, view.recordPrefixSeal(&TestingAttempt.seal));
-    try std.testing.expectEqual(begins + 1, runsOf(database, "BEGIN IMMEDIATE"));
-    try std.testing.expectEqual(rollbacks + 1, runsOf(database, "ROLLBACK"));
+    for (0..2) |_| {
+        try std.testing.expectError(error.StaleAttemptBinding, view.recordPrefixSeal(&replacement));
+        try std.testing.expectEqual(begins, runsOf(database, "BEGIN IMMEDIATE"));
+        try std.testing.expectEqual(rollbacks, runsOf(database, "ROLLBACK"));
+        try std.testing.expect(view.page.read.?.answer == null);
+    }
+    try std.testing.expectEqualDeep(TestingAttempt.seal, (try storage.prefixSealForTesting(attempt.binding)).?);
     try std.testing.expect(!storage.isFenced());
-    try std.testing.expect(view.page.read.?.answer == null);
-    try std.testing.expectError(error.StaleAttemptBinding, view.recordPrefixSeal(&TestingAttempt.seal));
-    try std.testing.expectEqual(begins + 2, runsOf(database, "BEGIN IMMEDIATE"));
-    try std.testing.expectEqual(rollbacks + 2, runsOf(database, "ROLLBACK"));
 }

@@ -240,6 +240,64 @@ test "Session work includes only attached descendants with unfinished work" {
     }.run);
 }
 
+test "reopening after a child Session is deleted drops only its obligations" {
+    try store_testing.forEachEngine(struct {
+        const Session = protocol.Bounded(protocol.max_session_bytes);
+        const Scenario = enum { queued, open_turn, ending, sibling };
+
+        fn attach(storage: *Store, parent: Session, key: []const u8) !Session {
+            var command: wire_request.ConfigureCommand = .{};
+            try command.key.set(key);
+            command.configuration = try testingAgentSpec(&.{}, "ask");
+            command.configuration.parent.state = .value;
+            try command.configuration.parent.value.set(parent.slice());
+            return (try storage.configure(&command, .{})).accepted.session;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Scenario)) |scenario| {
+                errdefer std.debug.print("deleted child scenario {s}\n", .{@tagName(scenario)});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                var opened = true;
+                defer if (opened) storage.close() catch unreachable;
+                const parent = try configureTestSession(&storage, "delete-parent");
+                const child = try attach(&storage, parent, "delete-child");
+                const answer = [_]TestingAnswerPart{.{ .encoded = "done", .decoded = "done" }};
+                if (scenario == .ending) {
+                    try answerTestTurn(&storage, &tmp, parent.slice(), "parent-answer", &answer);
+                    try answerTestTurn(&storage, &tmp, child.slice(), "child-answer", &answer);
+                } else {
+                    try submitTestMessage(&storage, &tmp, "child-input", "child-message", child.slice(), "work");
+                    if (scenario == .open_turn) try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
+                }
+                _ = try expectOneWork(&storage, &tmp, parent.slice(), "working");
+                const sibling = if (scenario == .sibling) other: {
+                    const live = try attach(&storage, parent, "keep-child");
+                    try submitTestMessage(&storage, &tmp, "other-input", "other-message", live.slice(), "keep working");
+                    break :other live;
+                } else null;
+                try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{child.slice()});
+                try storage.close();
+                opened = false;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                opened = true;
+
+                if (sibling) |live| {
+                    _ = try expectOneWork(&storage, &tmp, parent.slice(), "working");
+                    var stop = try completeSessionStop("other-stop", live.slice());
+                    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                }
+                _ = try expectOneWork(&storage, &tmp, parent.slice(), if (scenario == .ending) "finished" else "idle");
+                try std.testing.expectError(error.SessionNotFound, store_core.activityPageForTesting(&storage, .{ .session = child }));
+                try std.testing.expect(!storage.isFenced());
+            }
+        }
+    }.run);
+}
+
 test "descendant changes invalidate ancestor tokens without invalidating standalone starters" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -20,6 +20,8 @@ front of a server through that same directory (store_rounds_cases.py).
 import os
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 
 import host_process
 import live_engines
@@ -64,6 +66,33 @@ def start(name, socket_dir, root_password, *arguments, command=()):
     os.chmod(socket_dir, 0o777)
     docker("run", "--detach", "--name", name, "--env", f"MYSQL_ROOT_PASSWORD={root_password}",
            "--volume", f"{socket_dir}:/var/run/mysqld", *arguments, IMAGE, *command, capture_output=True)
+
+
+@contextmanager
+def fixture_socket(name):
+    with tempfile.TemporaryDirectory(prefix="rui-mysql-") as root:
+        socket_dir = os.path.join(root, "socket")
+        os.mkdir(socket_dir)
+        try:
+            yield socket_dir
+        finally:
+            subprocess.run(["docker", "rm", "--force", "--volumes", name], check=False, capture_output=True)
+
+
+def start_tls(name, socket_dir, root_password, *arguments, command=()):
+    certs = os.path.join(os.path.dirname(socket_dir), "certs")
+    os.mkdir(certs)
+    subprocess.run(["openssl", "req", "-new", "-x509", "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", os.path.join(certs, "server.key"),
+                    "-out", os.path.join(certs, "server.crt")], check=True, capture_output=True)
+    os.chmod(certs, 0o755)
+    os.chmod(os.path.join(certs, "server.key"), 0o644)
+    start(name, socket_dir, root_password, *arguments, "--publish", "127.0.0.1::3306",
+          "--volume", f"{certs}:/certs:ro",
+          command=("--ssl-ca=/certs/server.crt", "--ssl-cert=/certs/server.crt", "--ssl-key=/certs/server.key", *command))
+    wait_ready(name)
+    port = docker("port", name, "3306/tcp", capture_output=True).stdout.split()[0].rsplit(":", 1)[1]
+    return port, os.path.join(certs, "server.crt")
 
 
 def proxy_socket_path(socket, name):

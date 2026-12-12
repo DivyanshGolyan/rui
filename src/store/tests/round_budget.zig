@@ -109,6 +109,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../mysql_literal.zig"),
         @embedFile("../mysql_row.zig"),
         @embedFile("../rsql.zig"),
+        @embedFile("../rsql_inputs.zig"),
         @embedFile("../rsql_table.zig"),
         @embedFile("../schema.zig"),
         @embedFile("../migrations.zig"),
