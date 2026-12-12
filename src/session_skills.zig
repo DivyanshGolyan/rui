@@ -211,13 +211,13 @@ fn eachReference(allocator: std.mem.Allocator, io: std.Io, text: Text, visitor: 
         .field => |field| if (field.borrowedBytes()) |bytes| {
             for (bytes) |byte| if (scanner.feed(byte)) |name| if (!try visitor.visit(name)) return;
         } else if (field.length != 0) {
-            const file = field.file orelse return error.MissingContentCapture;
+            const range = field.sealedRange() orelse return error.MissingContentCapture;
             const buffer = try allocator.alloc(u8, protocol.content_window_bytes);
             defer allocator.free(buffer);
             var offset: u64 = 0;
-            while (offset < field.length) {
-                const size: usize = @intCast(@min(buffer.len, field.length - offset));
-                const count = try file.readPositionalAll(io, buffer[0..size], field.offset + offset);
+            while (offset < range.length) {
+                const size: usize = @intCast(@min(buffer.len, range.length - offset));
+                const count = try range.file.readPositionalAll(io, buffer[0..size], range.offset + offset);
                 if (count != size) return error.ContentLengthMismatch;
                 for (buffer[0..count]) |byte| if (scanner.feed(byte)) |name| if (!try visitor.visit(name)) return;
                 offset += count;
