@@ -12830,6 +12830,49 @@ test "overview search renders result lines and search control" {
     try std.testing.expect((try styleOf(empty_line.segments, "No matching chats")).colour == .quiet);
 }
 
+test "a search result centers its matches in the cells left for the name or excerpt" {
+    const search = @import("overview_search.zig");
+    const Case = struct {
+        kind: @FieldType(search.Row, "kind"),
+        width: u16,
+        shown: []const u8,
+        unicode: bool = true,
+        archived: bool = false,
+        bold: []const u8 = "ready",
+    };
+    for ([_]Case{
+        .{ .kind = .assistant, .width = 31, .shown = "Assistant · …def ready ghi…" },
+        .{ .kind = .label, .width = 28, .archived = true, .shown = "▪ …def ready ghi… Archived" },
+        .{ .kind = .label, .width = 17, .unicode = false, .shown = "* ... ready ..." },
+        .{ .kind = .label, .width = 9, .shown = "▪ ready" },
+        .{ .kind = .label, .width = 7, .shown = "▪ rea", .bold = "rea" },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const text = "a long prefix abcdef ready ghijkl";
+        const row: search.Row = .{
+            .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 },
+            .label = try search.Label.from(text),
+            .snippet = try search.Snippet.from(text),
+            .highlights = .of(&.{.{ .offset = 21, .length = 5 }}),
+            .kind = case.kind,
+            .archived = case.archived,
+        };
+        const line = (try searchLine(arena.allocator(), .{
+            .generation = 1,
+            .query = "ready",
+            .cursor = 5,
+            .rows = &.{row},
+            .selected = 0,
+            .status = .ready,
+            .catching_up = false,
+            .limited = false,
+        }, @intFromBool(case.kind != .label), case.width, .{ .unicode = case.unicode })).?;
+        try expectLine(line.segments, case.width, &.{case.shown});
+        try std.testing.expect((try styleOf(line.segments, case.bold)).bold);
+    }
+}
+
 test "a search result bolds every query word its excerpt shows, and only those, at any width" {
     const search_module = @import("overview_search.zig");
     const Case = struct { width: u16, kind: @FieldType(search_module.Row, "kind"), bold: []const []const u8 };
