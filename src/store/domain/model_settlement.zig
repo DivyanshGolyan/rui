@@ -350,8 +350,8 @@ const insert_effort_refusal = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
-const write_effort_refusal_report = rsql.Write(.{
-    .sql = "UPDATE model_call SET refusal_report_code=?3,refusal_report_message=?4,refusal_report_code_cut=?5,refusal_report_message_cut=?6 " ++
+const write_effort_refusal = rsql.Write(.{
+    .sql = "UPDATE model_call SET effort_refused=1,refusal_report_code=?3,refusal_report_message=?4,refusal_report_code_cut=?5,refusal_report_message_cut=?6 " ++
         "WHERE operation_id=?2 AND session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, operation: u64, report_code: ?[]const u8, report_message: ?[]const u8, report_code_cut: bool, report_message_cut: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
@@ -368,7 +368,7 @@ fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, oper
     const position = try positions.take(1);
     positions.effort = .forget;
     a.write(insert_effort_refusal, .{ .session = session, .position = position, .revision = revision, .operation = operation });
-    if (!report.isEmpty()) a.write(write_effort_refusal_report, .{
+    a.write(write_effort_refusal, .{
         .session = session,
         .operation = operation,
         .report_code = if (report.code.text.len == 0) null else report.code.text.slice(),

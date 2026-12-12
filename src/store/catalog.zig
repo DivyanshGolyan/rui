@@ -698,6 +698,7 @@ const written_tables = blk: {
                 .{ .name = "refusal_report_message_cut", .type = .flag, .default = "0" },
                 .{ .name = "import_ordinal", .type = .int, .nullable = true, .after_stamps = true },
                 .{ .name = "starting_effort", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
+                .{ .name = "effort_refused", .type = .flag, .default = "0", .after_stamps = true },
             },
             .primary_key = &.{"operation_id"},
             .uniques = &.{&.{ "operation_id", "session_ref" }},

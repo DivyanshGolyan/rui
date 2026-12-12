@@ -3,7 +3,7 @@ const compaction_writer = @import("compaction_writer.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
 
 fn refusedSql(comptime operation: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ operation ++ ".session_ref AND refusal.revision=" ++ operation ++ ".effort_source_revision AND refusal.refused_operation_id=" ++ operation ++ ".operation_id)";
+    return "(" ++ operation ++ ".effort_refused=1)";
 }
 
 pub fn effectiveSql(comptime operation: []const u8) []const u8 {

@@ -2466,4 +2466,14 @@ pub const steps = [_]Step{
             "UPDATE model_call m JOIN (SELECT c.operation_id,first_value(c.reasoning_effort) OVER (PARTITION BY c.session_ref,r.provider,CASE r.codec WHEN 'openai-responses/1' THEN 'openai_responses' WHEN 'openai-responses/2' THEN 'openai_responses' WHEN 'openai-responses/3' THEN 'openai_responses' WHEN 'anthropic-messages/1' THEN 'anthropic_messages' WHEN 'open-responses/1' THEN 'openai_responses' WHEN 'openai-chat-completions/1' THEN 'openai_chat_completions' END,r.model ORDER BY c.admission_position) AS effort FROM model_call c JOIN session_revision r ON r.session_ref=c.session_ref AND r.revision=c.settings_revision) firsts ON firsts.operation_id=m.operation_id SET m.starting_effort=firsts.effort",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE model_call ADD COLUMN effort_refused INTEGER NOT NULL DEFAULT 0 CHECK(effort_refused IN (0,1))",
+            "UPDATE model_call SET effort_refused=1 WHERE EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=model_call.session_ref AND refusal.revision=model_call.effort_source_revision AND refusal.refused_operation_id=model_call.operation_id)",
+        },
+        .mysql = &.{
+            "ALTER TABLE model_call ADD COLUMN effort_refused TINYINT NOT NULL DEFAULT 0 AFTER starting_effort",
+            "UPDATE model_call m JOIN session_revision refusal ON refusal.session_ref=m.session_ref AND refusal.revision=m.effort_source_revision AND refusal.refused_operation_id=m.operation_id SET m.effort_refused=1",
+        },
+    },
 };
