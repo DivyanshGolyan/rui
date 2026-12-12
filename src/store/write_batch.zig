@@ -215,19 +215,21 @@ pub const Group = struct {
     alone: bool = false,
 };
 pub const group_bytes_cap: u64 = 4 * 1024 * 1024;
-fn groups(g: Group) bool {
-    if (!g.batches or g.fenced or g.observed or g.foreign_waiting or g.alone) return false;
-    return g.announcements == 0 and g.bytes < group_bytes_cap;
+fn grouping(g: Group) enum { commit, drain, hold } {
+    if (g.bytes >= group_bytes_cap) return .commit;
+    if (g.foreign_waiting) return .drain;
+    if (!g.batches or g.fenced or g.observed or g.alone or g.announcements != 0) return .commit;
+    return .hold;
 }
 pub fn maybeCommitsWithWrites(s: State, engine_armed: bool) bool {
     return engine_armed and s == .first;
 }
 pub fn commitsWithWrites(s: State, engine_armed: bool, g: Group) bool {
-    return maybeCommitsWithWrites(s, engine_armed) and !g.foreign_waiting and !groups(g);
+    return maybeCommitsWithWrites(s, engine_armed) and grouping(g) == .commit;
 }
 pub fn holds(s: State, g: Group) bool {
     return switch (s) {
-        .open => |o| !o.savepoint and groups(g),
+        .open => |o| !o.savepoint and grouping(g) == .hold,
         else => false,
     };
 }
@@ -854,7 +856,7 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
                 const wants_open = batches and !observed and !foreign and !fenced and !alone and
                     announcements == 0 and bytes < group_bytes_cap;
                 const want_hold = s == .open and !savepointOf(s) and wants_open;
-                const want_inline = armed and s == .first and !foreign and !wants_open;
+                const want_inline = armed and s == .first and !wants_open and (!foreign or bytes >= group_bytes_cap);
                 std.testing.expectEqual(want_hold, holds(s, g)) catch |err| {
                     std.debug.print("SH-199 hold state={any} group={any}\n", .{ s, g });
                     return err;

@@ -1444,6 +1444,76 @@ fn insertRefused(storage: *Store, id: u64, other: u64) !void {
     return insert.run(&entry, error{LiveGuard});
 }
 
+test "store.mysql live a writer queued during row validation shares the commit in order, including after a disconnect" {
+    const Pair = struct {
+        pub const Guards = error{LiveGuard};
+        const observe = rsql.Read(.{ .sql = live_count.text, .Args = live_count.Args, .Row = live_count.Row, .cardinality = .each });
+
+        storage: *Store,
+        id: u64,
+        refuse: bool,
+        thread: ?std.Thread = null,
+        second_result: anyerror!void = error.MissingWriter,
+
+        fn first(self: *@This()) !void {
+            const entry = try store_core.enter(self.storage, .none);
+            defer entry.release();
+            return entry.finishTransaction(Guards, .{}, TestingScript(@This()).run(&entry, self));
+        }
+
+        pub fn step(self: *@This(), r: anytype, _: u32) !TestingAsk {
+            r.write(live_insert, .{ .id = self.id, .digest = protocol.contentDigest(std.mem.asBytes(&self.id)) });
+            r.readEach(observe, .{ .id = self.id }, 1, self);
+            if (self.refuse) r.write(live_refuse, .{ .id = self.id + 1 });
+            return .commit;
+        }
+
+        pub fn visit(self: *@This(), _: *const observe.Row) bool {
+            if (self.thread != null) return false;
+            self.thread = std.Thread.spawn(.{}, second, .{self}) catch |err| {
+                self.second_result = err;
+                return false;
+            };
+            @import("queue.zig").waitQueued(self.storage.queue(), 1);
+            return false;
+        }
+
+        fn second(self: *@This()) void {
+            const queue = self.storage.queue();
+            self.second_result = if (self.refuse)
+                queue.write(insertHeld, .{ self.storage, self.id + 1 })
+            else
+                queue.write(insertTouching, .{ self.storage, self.id + 1, self.id });
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const state = storage.engine.mysql.state;
+    const Case = enum { normal, refuse, before_commit, after_commit };
+    for (std.meta.tags(Case), 0..) |case, i| {
+        var pair: Pair = .{ .storage = &storage, .id = 9000700 + 2 * i, .refuse = case == .refuse };
+        const seq = try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{});
+        const reconnects = state.testing_shape.reconnects;
+        state.testing_drop = switch (case) {
+            .normal, .refuse => .none,
+            .before_commit => .before_commit,
+            .after_commit => .after_commit,
+        };
+        const result = storage.queue().write(Pair.first, .{&pair});
+        if (pair.thread) |thread| thread.join();
+        try pair.second_result;
+        if (pair.refuse) try std.testing.expectError(error.LiveGuard, result) else try result;
+        try std.testing.expectEqual(seq + 1, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+        try std.testing.expectEqual(@as(u64, @intFromBool(!pair.refuse)), try queryU64(&storage, live_count.text, .{pair.id}));
+        try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, live_count.text, .{pair.id + 1}));
+        try std.testing.expectEqual(reconnects + @intFromBool(case == .before_commit or case == .after_commit), state.testing_shape.reconnects);
+        try std.testing.expect(!storage.isFenced());
+    }
+}
+
 test "store.mysql live a write whose count is a refusal keeps COMMIT out of its message, and its refusal saves nothing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

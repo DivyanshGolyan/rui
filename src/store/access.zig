@@ -753,7 +753,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn bindCommit(a: *Self) bool {
             if (a.failure != null or !store_core.commitsWithWrites(a.store)) return false;
-            if (a.store.engine.commitKeptOut()) a.pass();
+            if (a.store.engine.commitKeptOut()) {
+                a.pass();
+                if (a.failure != null or !store_core.commitsWithWrites(a.store)) return false;
+            }
             const slot = a.reserve() orelse return false;
             if (!a.store.engine.appendCommit()) return false;
             slot.* = .{ .statement = null, .run = runCommit, .target = .{ .none = {} } };
