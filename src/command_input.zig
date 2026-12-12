@@ -59,8 +59,26 @@ fn ContentFieldOf(comptime Custody: type) type {
     return struct {
         const ContentField = @This();
 
+        const Spool = struct {
+            allocator: std.mem.Allocator,
+            remaining: usize,
+            length: u64,
+            file: Custody.File,
+            budget: ?Custody.Budget,
+            charged: u64,
+
+            fn release(self: *Spool, io: Custody.Io) void {
+                self.remaining -= 1;
+                if (self.remaining != 0) return;
+                Custody.release(self.file, self.budget, self.charged, io);
+                self.allocator.destroy(self);
+            }
+        };
+
         state: FieldState = .omitted,
         file: ?Custody.File = null,
+        offset: u64 = 0,
+        spool: ?*Spool = null,
         borrowed: ?[*]const u8 = null,
         scratch_budget: ?Custody.Budget = null,
         charged: u64 = 0,
@@ -74,11 +92,36 @@ fn ContentFieldOf(comptime Custody: type) type {
         }
 
         pub fn hasFile(self: *const ContentField) bool {
-            return self.file != null;
+            return self.file != null or self.spool != null;
+        }
+
+        pub fn adoptSealed(allocator: std.mem.Allocator, fields: []ContentField, file: Custody.File, budget: ?Custody.Budget, charged: u64, length: u64) !void {
+            if (fields.len == 1) {
+                fields[0].file = file;
+                fields[0].scratch_budget = budget;
+                fields[0].charged = charged;
+                return;
+            }
+            const spool = try allocator.create(Spool);
+            spool.* = .{ .allocator = allocator, .remaining = fields.len, .file = file, .budget = budget, .charged = charged, .length = length };
+            for (fields) |*field| field.spool = spool;
+        }
+
+        pub fn sealedRange(self: *const ContentField) ?Custody.Range {
+            return .{
+                .file = if (self.spool) |spool| spool.file else self.file orelse return null,
+                .offset = self.offset,
+                .length = self.length,
+                .digest = self.digest,
+                .sealed_length = if (self.spool) |spool| spool.length else self.length,
+            };
         }
 
         pub fn removeTemporaryContent(self: *ContentField, io: Custody.Io) !void {
-            Custody.release(self.file, self.scratch_budget, self.charged, io);
+            if (self.spool) |spool| {
+                spool.release(io);
+                self.spool = null;
+            } else Custody.release(self.file, self.scratch_budget, self.charged, io);
             self.charged = 0;
             self.file = null;
             self.borrowed = null;

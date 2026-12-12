@@ -211,13 +211,13 @@ fn eachReference(allocator: std.mem.Allocator, io: std.Io, text: Text, visitor: 
         .field => |field| if (field.borrowedBytes()) |bytes| {
             for (bytes) |byte| if (scanner.feed(byte)) |name| if (!try visitor.visit(name)) return;
         } else if (field.length != 0) {
-            const file = field.file orelse return error.MissingContentCapture;
+            const range = field.sealedRange() orelse return error.MissingContentCapture;
             const buffer = try allocator.alloc(u8, protocol.content_window_bytes);
             defer allocator.free(buffer);
             var offset: u64 = 0;
-            while (offset < field.length) {
-                const size: usize = @intCast(@min(buffer.len, field.length - offset));
-                const count = try file.readPositionalAll(io, buffer[0..size], offset);
+            while (offset < range.length) {
+                const size: usize = @intCast(@min(buffer.len, range.length - offset));
+                const count = try range.file.readPositionalAll(io, buffer[0..size], range.offset + offset);
                 if (count != size) return error.ContentLengthMismatch;
                 for (buffer[0..count]) |byte| if (scanner.feed(byte)) |name| if (!try visitor.visit(name)) return;
                 offset += count;
@@ -449,8 +449,11 @@ test "inline skills bind each catalog name a /name word names, once, in text ord
     var bytes: [padding + " /alpha".len]u8 = undefined;
     @memset(bytes[0..padding], 'x');
     @memcpy(bytes[padding..], " /alpha");
+    const prefix = "/beta ";
+    try file.writeStreamingAll(std.testing.io, prefix);
     try file.writeStreamingAll(std.testing.io, &bytes);
-    const sealed: wire_request.ContentField = .{ .state = .value, .file = file, .length = bytes.len };
+    try file.writeStreamingAll(std.testing.io, " /tmp");
+    const sealed: wire_request.ContentField = .{ .state = .value, .file = file, .offset = prefix.len, .length = bytes.len };
     try expectBound(&sealed, .{ .entries = &entries }, &.{"alpha"});
     const empty: wire_request.ContentField = .{ .state = .value };
     try expectBound(&empty, .{ .entries = &entries }, &.{});

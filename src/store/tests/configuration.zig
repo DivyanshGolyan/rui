@@ -28,6 +28,37 @@ const testingSessionReport = shared_fixtures.testingSessionReport;
 
 const served_builtins = @import("../../protocol.zig").servedBuiltIns(.endpoint);
 
+test "Store admits a wire configuration with schema and app tools between other content ranges" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, io);
+            defer storage.close() catch unreachable;
+            var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = root[0..try tmp.dir.realPath(io, &root)];
+            const body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"configure\",\"store\":\"s\",\"key\":\"ranges\",\"session\":\"\",\"configuration\":{\"model\":\"model-a\",\"instructions\":\"first\",\"outputSchema\":{},\"appTools\":[{\"name\":\"lookup\",\"description\":\"Find.\",\"input_schema\":{\"type\":\"object\"}}],\"compactionInstructions\":\"last\"}}";
+            var retained: ?@import("../../named_scratch.zig").Owner = null;
+            var ingress: wire_request.Ingress = undefined;
+            ingress.init(std.testing.allocator, .{ .io = io, .content_length = body.len, .scratch_path = path, .request_number = 1, .retained_scratch = &retained, .expected_kind = .configure });
+            defer ingress.deinit();
+            try ingress.feed(body);
+            const request = try ingress.finish();
+            defer request.removeTemporaryContent(io) catch unreachable;
+            const command = &request.configure;
+            const defaults = try completeConfiguration("ranges", "", path, "model-a");
+            command.configuration.workspace = defaults.configuration.workspace;
+            command.configuration.provider = defaults.configuration.provider;
+            const result = try storage.configure(command, .{});
+            try std.testing.expect(result == .accepted);
+            const saved = (try store_core.readSessionForTesting(&storage, result.accepted.session.slice())).?;
+            try std.testing.expect(saved.instructions_id.? != saved.output_schema_id.?);
+        }
+    }.run);
+}
+
 test "a configure whose instructions and output schema are the same new bytes imports one row and verifies both files" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

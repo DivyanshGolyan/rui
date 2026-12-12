@@ -3749,7 +3749,10 @@ test "exchange retirement retains failed ingress cleanup through retry" {
         };
         host.scratch_used.store(23, .release);
         try ingress.feed(prefix ++ payload);
-        if (seal) try std.testing.expectError(error.AccessDenied, ingress.feed(suffix));
+        if (seal) {
+            try ingress.feed(suffix);
+            try std.testing.expectError(error.AccessDenied, ingress.finish());
+        }
 
         var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
         defer intake.exchanges.deinit(std.testing.allocator);
