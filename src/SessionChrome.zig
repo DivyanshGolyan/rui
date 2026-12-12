@@ -277,7 +277,10 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const separator = glyphs.get(self.facts.script).separator;
     const key_room = if (lead.len == 0) edge_room else edge_room -| (ctx.stringWidth(lead) + ctx.stringWidth(separator));
     const regular = [_]*Chip{ primary, secondary, &self.details, &self.status.key, &self.status.stop };
-    const keys: []const *Chip = if (notice != null) &.{&self.details} else &regular;
+    const keys: []const *Chip = if (notice == null) &regular else switch (self.notice_priority) {
+        .normal => &.{&self.details},
+        .recovery => &.{},
+    };
     if (repair_details and notice == null) {
         self.status.key.label = "";
         if (keysWidth(ctx, keys, self.facts.script) > key_room) primary.label = "";
