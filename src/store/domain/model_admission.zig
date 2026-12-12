@@ -1325,21 +1325,12 @@ const insert_operation = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-const inserted_side: replay_wire.Side = .{
-    .provider = "(SELECT inserted_revision.provider" ++ inserted_from ++ ")",
-    .codec = "(SELECT inserted_revision.codec" ++ inserted_from ++ ")",
-    .model = "(SELECT inserted_revision.model" ++ inserted_from ++ ")",
-};
-const inserted_from = " FROM model_call inserted JOIN session_revision inserted_revision ON inserted_revision.session_ref=inserted.session_ref AND inserted_revision.revision=inserted.settings_revision WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)";
-
 const reseed_effort = rsql.Write(.{
     .loop_debt = true,
     .sql = "UPDATE session_state SET effort_binding=?3,effort_revision=coalesce((SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)),0)," ++
         "effort_last=(SELECT inserted.reasoning_effort FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1))," ++
         "effort_override=" ++ operation_effort.sourceOverrideSql("session_state.session_ref", "(SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1))") ++ "," ++
-        "effort_first=(SELECT first.reasoning_effort FROM model_call first @index(model_call_admission) WHERE first.session_ref=session_state.session_ref AND " ++
-        "(SELECT 1 FROM session_revision first_model WHERE first_model.session_ref=first.session_ref AND first_model.revision=first.settings_revision AND " ++
-        replay_wire.sameBindingSql(replay_wire.revisionSide("first_model"), inserted_side) ++ ") IS NOT NULL ORDER BY first.admission_position LIMIT 1) " ++
+        "effort_first=(SELECT inserted.starting_effort FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)) " ++
         "WHERE session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, operation_id: u64, binding: ?u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
