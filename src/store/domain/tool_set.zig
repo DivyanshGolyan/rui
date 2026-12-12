@@ -261,10 +261,11 @@ pub fn pointHostToolSet(a: anytype, set_id: u64) void {
     a.write(update_host_tool_set, .{ .set = set_id });
 }
 
-const ToolSetHead = struct { tool_set_id: rsql.Positive, member_count: u64 };
+const ToolSetHead = struct { tool_set_id: rsql.Positive, member_count: u64, actual_count: u64 };
+const tool_set_head = "SELECT tool_set.tool_set_id,tool_set.member_count,(SELECT count(*) FROM tool_set_member m WHERE m.tool_set_id=tool_set.tool_set_id) AS actual_count ";
 
 const saved_tool_set = rsql.Read(.{
-    .sql = "SELECT tool_set.tool_set_id,tool_set.member_count FROM store host JOIN tool_set ON tool_set.tool_set_id=host.host_tool_set_id WHERE host.slot=1",
+    .sql = tool_set_head ++ "FROM store host JOIN tool_set ON tool_set.tool_set_id=host.host_tool_set_id WHERE host.slot=1",
     .Args = struct {},
     .Row = ToolSetHead,
     .cardinality = .optional,
@@ -273,7 +274,7 @@ const saved_tool_set = rsql.Read(.{
 pub const SavedHostToolSet = saved_tool_set.Result;
 
 const tool_set_by_digest = rsql.Read(.{
-    .sql = "SELECT tool_set_id,member_count FROM tool_set WHERE digest=?1",
+    .sql = tool_set_head ++ "FROM tool_set WHERE digest=?1",
     .Args = struct { digest: [32]u8 },
     .Row = ToolSetHead,
     .cardinality = .optional,
@@ -288,6 +289,7 @@ pub fn savedToolSetOf(a: anytype, key: ToolSetKey) !SavedHostToolSet {
         .digest => |digest| a.read(tool_set_by_digest, .{ .digest = digest }, &set),
     }
     try a.run();
+    if (set) |head| if (head.member_count != head.actual_count) return error.CorruptStore;
     return set;
 }
 
@@ -441,8 +443,6 @@ pub const Selection = struct {
     }
 };
 
-pub const max_discovery_records = tool_name.max_tools + tool_record.max_host_tool_records;
-
 pub fn withDiscoveredMcpSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
     return "(member.tool_set_id=?1 OR (member.tool_set_id=" ++ host ++ " AND " ++ record ++ ".owner='mcp' AND NOT EXISTS(" ++
         "SELECT 1 FROM tool_set_member sm JOIN tool_record st ON st.tool_record_id=sm.tool_record_id WHERE sm.tool_set_id=?1 AND st.name=" ++ record ++ ".name)))";
@@ -486,7 +486,7 @@ pub const SavedSelection = struct {
     }
 
     pub fn queueWithMcp(self: *SavedSelection, a: anytype, source_set: u64, host: u64) void {
-        a.readEach(selection_records, .{ .set = source_set, .host = host }, if (host == 0) tool_name.max_tools + 1 else max_discovery_records + 1, self);
+        a.readEach(selection_records, .{ .set = source_set, .host = host }, if (host == 0) tool_name.max_tools + 1 else std.math.maxInt(u64), self);
     }
 
     const owner_tag_bits = @bitSizeOf(@typeInfo(tool_record.Owner).@"enum".tag_type);

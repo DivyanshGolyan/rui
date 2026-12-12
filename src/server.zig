@@ -4313,13 +4313,14 @@ test "SH-53 a dispatch fence records its reason in the Host diagnostics file" {
     try std.testing.expectEqual(null, lines.next());
 }
 
-test "Host startup offers a clashing MCP tool under its prefix and leaves excess tools out" {
+test "Host startup offers a clashing MCP tool under its prefix and keeps a large MCP catalog" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
     const Script = @import("mcp/test_server.zig");
+    const listed_count = 1300;
     const built_ins = tools.built_in_tool_set.records.len;
-    for ([_]bool{ false, true }) |too_many| {
+    for ([_]bool{ false, true }) |large| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: store_module.Store = undefined;
@@ -4328,8 +4329,8 @@ test "Host startup offers a clashing MCP tool under its prefix and leaves excess
         var json: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer json.deinit();
         try json.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[");
-        if (too_many) {
-            for (0..tools.max_host_tool_records) |i| {
+        if (large) {
+            for (0..listed_count) |i| {
                 if (i != 0) try json.writer.writeByte(',');
                 try json.writer.print("{{\"name\":\"tool_{d}\",\"inputSchema\":{{\"type\":\"object\"}}}}", .{i});
             }
@@ -4352,14 +4353,14 @@ test "Host startup offers a clashing MCP tool under its prefix and leaves excess
         defer owner.deinit();
         try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
         const offered = storage.hostTools().host_tool_set;
-        if (too_many) {
-            try std.testing.expectEqual(tools.max_host_tool_records, offered.records.len);
-            try std.testing.expectEqual(@as(u32, built_ins), owner.status(0).left_out);
-            try std.testing.expectEqual(@as(u32, tools.max_host_tool_records - built_ins), owner.status(0).tools);
+        if (large) {
+            try std.testing.expectEqual(built_ins + listed_count, offered.records.len);
+            try std.testing.expectEqual(@as(u64, 0), owner.status(0).left_out);
+            try std.testing.expectEqual(@as(u64, listed_count), owner.status(0).tools);
         } else {
             try std.testing.expectEqual(tools.Owner.rui, offered.records[offered.find("bash").?].owner);
             try std.testing.expectEqualStrings("bash", offered.records[offered.find("docs__bash").?].remote_name);
-            try std.testing.expectEqual(@as(u32, 0), owner.status(0).left_out);
+            try std.testing.expectEqual(@as(u64, 0), owner.status(0).left_out);
         }
     }
 }

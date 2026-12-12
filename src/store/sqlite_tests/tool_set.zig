@@ -81,17 +81,18 @@ test "loaded tools hide configured tools from frozen requests reports and call s
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
 }
 
-test "a tool set at its bound saves and opens again" {
+test "a large MCP catalog saves and opens again" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const count = tool_defs.max_host_tool_records - tool_defs.built_in_tool_set.records.len;
+    const total = 1300;
+    const count = total - tool_defs.built_in_tool_set.records.len;
     var names: [count][9]u8 = undefined;
-    var records: [tool_defs.max_host_tool_records]tool_defs.Record = undefined;
-    var digests: [tool_defs.max_host_tool_records][32]u8 = undefined;
+    var records: [total]tool_defs.Record = undefined;
+    var digests: [total][32]u8 = undefined;
     @memcpy(records[0..tool_defs.built_in_tool_set.records.len], tool_defs.built_in_tool_set.records);
     for (&names, records[tool_defs.built_in_tool_set.records.len..], 0..) |*name, *record, index| {
         _ = try std.fmt.bufPrint(name, "tool_{d:0>4}", .{index});
-        record.* = .{ .name = name, .owner = .rui, .description = "A tool among many.", .input_schema = "{\"type\":\"object\"}" };
+        record.* = .{ .name = name, .owner = .mcp, .server = "docs", .description = "A tool among many.", .input_schema = "{\"type\":\"object\"}" };
     }
     sortHostToolRecords(&records);
     for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
@@ -99,10 +100,13 @@ test "a tool set at its bound saves and opens again" {
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &host_tool_set);
     try storage.close();
-    try testingStoreToolSet(&storage, &tmp, std.testing.io, &host_tool_set);
+    try testingStoreToolSet(&storage, &tmp, std.testing.io, null);
     defer storage.close() catch unreachable;
-    try std.testing.expectEqual(@as(u64, tool_defs.max_host_tool_records), try store_testing.queryU64(&storage, "SELECT max(member_count) FROM tool_set", .{}));
-    const bound_detail = comptime std.fmt.comptimePrint("SELECT count(*) FROM tool_set t WHERE t.member_count={d} AND json(t.detail)=json({s})", .{ tool_defs.max_host_tool_records, rsql.render(.sqlite, tool_set_domain.detailSql("t.tool_set_id")) });
+    var saved = (try storage.readHostToolSet(std.testing.allocator)).?;
+    defer saved.deinit(std.testing.allocator);
+    try expectHostToolSet(&host_tool_set, &saved);
+    try std.testing.expectEqual(@as(u64, total), try store_testing.queryU64(&storage, "SELECT max(member_count) FROM tool_set", .{}));
+    const bound_detail = comptime std.fmt.comptimePrint("SELECT count(*) FROM tool_set t WHERE t.member_count={d} AND json(t.detail)=json({s})", .{ total, rsql.render(.sqlite, tool_set_domain.detailSql("t.tool_set_id")) });
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(storage.sqliteDatabase(), bound_detail, .{}));
 }
 
@@ -195,6 +199,17 @@ test "a Store opened without a tool set reads back the last one saved, an MCP se
     defer saved.deinit(std.testing.allocator);
     try expectHostToolSet(&mcp_tool_set, &saved);
     try storage.close();
+}
+
+test "a saved tool set with a false member count fences the Store before allocation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
+    defer storage.close() catch unreachable;
+    try sqlite.exec(storage.sqliteDatabase(), "UPDATE tool_set SET member_count=9223372036854775807");
+    try std.testing.expectError(error.CorruptStore, storage.readHostToolSet(std.testing.allocator));
+    try std.testing.expect(storage.isFenced());
 }
 
 test "a saved tool set whose text no longer matches its digest fences the Store" {

@@ -15,6 +15,7 @@ const createUnfilled = @import("heap_unfilled.zig").createUnfilled;
 
 const Step = store_module.HistoryImport.Step;
 
+const max_distinct_imported_calls = 1024;
 const parts_spool_ordinal = 250;
 const parts_index_ordinal = 251;
 
@@ -369,7 +370,7 @@ pub fn importedToolSet(arena: std.mem.Allocator, replies: []const import_transcr
         names[distinct] = name;
         distinct += 1;
     }
-    if (distinct > tool_record.max_host_tool_records) return .{ .refused = .too_many_calls };
+    if (distinct > max_distinct_imported_calls) return .{ .refused = .too_many_calls };
     const records = try arena.alloc(tool_record.Record, distinct);
     const digests = try arena.alloc([32]u8, distinct);
     for (names[0..distinct], records, digests) |name, *record, *digest| {

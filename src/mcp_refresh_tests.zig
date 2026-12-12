@@ -443,7 +443,7 @@ test "MCP find_tools discovers live additions only under inherited or root defau
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena.deinit();
                 const alloc = arena.allocator();
-                const extra: usize = if (scenario == .existing) @import("tool_name.zig").max_tools else 0;
+                const extra: usize = if (scenario == .existing) 1300 else 0;
                 const base = records();
                 const rows = try alloc.alloc(tools.Record, base.len + extra);
                 @memcpy(rows[0..base.len], &base);

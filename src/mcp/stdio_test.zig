@@ -558,7 +558,8 @@ test "MCP stdio Listing settles complete pages across EOF and rejects incomplete
         const connection = try begin(probe_script ++ read_first ++ case.tail, null, generation);
         defer connection.deinit();
         try ready(connection);
-        var entries: [2]Listing.Entry = undefined;
+        var entries: std.array_list.Managed(Listing.Entry) = .init(testing.allocator);
+        defer entries.deinit();
         var arena: [512]u8 = undefined;
         var listing: Listing = undefined;
         try listing.init(.{ .stdio = connection }, "fixture", test_client, .{

@@ -15,12 +15,10 @@ const Listen = @import("server_mcp_listen.zig").Listen;
 const listen_core = @import("mcp/listen.zig");
 
 pub const Relist = struct {
-    const Packed = packed struct(u64) { state: u2, last: u2, listen: u2, tools: u26, left_out: u32 };
-
     const View = struct {
-        finished: std.atomic.Value(u64) = .init(0),
-        status: std.atomic.Value(u64) = .init(0),
-        auth_required: std.atomic.Value(bool) = .init(false),
+        status: relist.Status = .{ .state = .idle, .last = .never, .finished = 0, .tools = 0, .left_out = 0 },
+        listen: listen_core.State = .off,
+        auth_required: bool = false,
     };
 
     allocator: std.mem.Allocator,
@@ -42,8 +40,6 @@ pub const Relist = struct {
         ask_generation: std.atomic.Value(u64) = .init(0),
         pending: ?*offered.Pending = null,
         view: View = .{},
-        tools: u28 = 0,
-        left_out: u32 = 0,
         held: bool = false,
         kept: Kept = .{},
         reprobed: u64 = 0,
@@ -64,8 +60,8 @@ pub const Relist = struct {
 
     pub const Snapshot = struct {
         status: enum { connected, connecting, disconnected, authentication_required },
-        tools: usize = 0,
-        left_out: usize = 0,
+        tools: u64 = 0,
+        left_out: u64 = 0,
         failure: ?[]const u8 = null,
     };
 
@@ -90,7 +86,7 @@ pub const Relist = struct {
         }
         const index = self.servers.indexOf(name) orelse return null;
         const view = self.status(index);
-        const auth = self.rows[index].view.auth_required.load(.acquire);
+        const auth = self.rows[index].view.auth_required;
         return .{
             .status = switch (view.last) {
                 .listed => .connected,
@@ -215,7 +211,7 @@ pub const Relist = struct {
                 self.servers.entries[index] = server;
                 const generation = self.ask(index);
                 self.rows[index].slot = .{ .asked = generation };
-                self.publishView(index);
+                self.publishViewLocked(index);
                 changed = true;
             }
             self.edits.clearRetainingCapacity();
@@ -281,9 +277,9 @@ pub const Relist = struct {
     const Kept = struct {
         arena: ?std.heap.ArenaAllocator = null,
         entries: []const Listing.Entry = &.{},
-        left_out: u32 = 0,
+        left_out: u64 = 0,
 
-        fn copy(allocator: std.mem.Allocator, listed: []const Listing.Entry, left_out: u32) !Kept {
+        fn copy(allocator: std.mem.Allocator, listed: []const Listing.Entry, left_out: u64) !Kept {
             var arena = std.heap.ArenaAllocator.init(allocator);
             errdefer arena.deinit();
             const memory = arena.allocator();
@@ -356,30 +352,26 @@ pub const Relist = struct {
     }
 
     pub fn status(self: *const Relist, index: usize) relist.Status {
-        const view = &self.rows[index].view;
-        const finished = view.finished.load(.acquire);
-        const packed_status: Packed = @bitCast(view.status.load(.acquire));
-        return .{ .state = @fromBackingInt(@intCast(packed_status.state)), .last = @fromBackingInt(@intCast(packed_status.last)), .finished = finished, .tools = packed_status.tools, .left_out = packed_status.left_out };
+        return self.rows[index].view.status;
     }
 
     pub fn streamState(self: *const Relist, index: usize) listen_core.State {
-        const packed_status: Packed = @bitCast(self.rows[index].view.status.load(.acquire));
-        return @fromBackingInt(@intCast(packed_status.listen));
+        return self.rows[index].view.listen;
     }
 
-    fn publishView(self: *Relist, index: usize) void {
-        const row = &self.rows[index];
-        const slot = &row.slot;
-        const view = &row.view;
-        const packed_status: Packed = .{
-            .state = @backingInt(slot.state),
-            .last = @backingInt(slot.last),
-            .listen = @backingInt(row.listen.line.state),
-            .tools = @intCast(row.tools),
-            .left_out = row.left_out,
-        };
-        view.status.store(@bitCast(packed_status), .release);
-        view.finished.store(slot.finished, .release);
+    fn publishViewLocked(self: *Relist, index: usize) void {
+        const slot = &self.rows[index].slot;
+        const view = &self.rows[index].view;
+        view.status.state = slot.state;
+        view.status.last = slot.last;
+        view.status.finished = slot.finished;
+        view.listen = self.rows[index].listen.line.state;
+    }
+
+    fn publishViews(self: *Relist) void {
+        self.lock();
+        defer self.unlock();
+        for (0..self.servers.len) |index| self.publishViewLocked(index);
     }
 
     pub fn listing(self: *const Relist) bool {
@@ -427,7 +419,7 @@ pub const Relist = struct {
         try self.publish(store, saved, null);
         const now_ms = server_mcp_settings.nowMs(io);
         for (0..self.servers.len) |index| if (self.rows[index].held) self.settle(index, .listed, now_ms);
-        for (0..self.servers.len) |index| self.publishView(index);
+        self.publishViews();
     }
 
     fn firstAttemptsEnded(self: *const Relist) bool {
@@ -479,8 +471,8 @@ pub const Relist = struct {
         if (!self.starting) {
             for (self.servers.slice(), self.rows[0..self.servers.len], 0..) |server, *row, index| {
                 if (row.listen.service(self.allocator, self.seed, index, server, now_ms)) _ = self.ask(index);
-                self.publishView(index);
             }
+            self.publishViews();
         }
         for (self.rows[0..self.servers.len]) |*row| {
             const want = row.ask_generation.load(.acquire);
@@ -519,7 +511,9 @@ pub const Relist = struct {
             };
             if (row.pending == null and self.servers.entries[index].link() != .probing and slot.due(now_ms)) {
                 slot.begin();
-                self.publishView(index);
+                self.lock();
+                self.publishViewLocked(index);
+                self.unlock();
                 progress = true;
                 row.pending = self.startList(index, now_ms) catch {
                     self.diagnoseFailure(index);
@@ -572,19 +566,13 @@ pub const Relist = struct {
         if (refusal) |reason| {
             if (server.listing_generation) |generation| server.transport.http.sign_in.?.refused(generation, if (reason == .unauthorized) .unauthorized else .insufficient_scope);
         }
-        self.rows[index].view.auth_required.store(result == .authentication_required or refusal != null, .release);
         if (pending) |list| list.finish();
         self.rows[index].pending = null;
         self.rows[index].slot.end(outcome, now_ms);
-        self.publishView(index);
-    }
-
-    fn countOwned(set: *const tools.HostToolSet, name: []const u8) u28 {
-        var count: usize = 0;
-        for (set.records) |record| {
-            if (record.owner == .mcp and std.mem.eql(u8, record.server, name)) count += 1;
-        }
-        return @intCast(count);
+        self.lock();
+        defer self.unlock();
+        self.rows[index].view.auth_required = result == .authentication_required or refusal != null;
+        self.publishViewLocked(index);
     }
 
     fn diagnoseFailure(self: *const Relist, index: usize) void {
@@ -625,11 +613,13 @@ pub const Relist = struct {
             kept.* = copy.*;
             copy.* = .{};
         };
-        for (self.servers.slice(), 0..) |server, index| {
-            self.rows[index].tools = countOwned(owned, server.name());
-            self.rows[index].left_out = sources[index].listed_left_out + report.droppedFrom(index);
-            self.publishView(index);
+        self.lock();
+        for (report.servers, 0..) |counts, index| {
+            self.rows[index].view.status.tools = counts.tools;
+            self.rows[index].view.status.left_out = counts.left_out;
+            self.publishViewLocked(index);
         }
+        self.unlock();
         if (self.current) |*previous| previous.deinit();
         self.current = arena;
     }
@@ -702,11 +692,13 @@ test "a re-list of one server decides every server's names from the lists now in
     try std.testing.expectEqual(1, owner.status(0).tools);
     try std.testing.expectEqual(0, owner.status(0).left_out);
 
+    owner.rows[0].kept.left_out = std.math.maxInt(u32);
     _ = owner.ask(1);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     set = storage.hostTools().host_tool_set;
     try std.testing.expectEqual(0, owner.status(0).tools);
-    try std.testing.expectEqual(1, owner.status(0).left_out);
+    try std.testing.expectEqual(4_294_967_296, owner.status(0).left_out);
+    try std.testing.expectEqual(4_294_967_296, owner.inspectServer("docs").?.left_out);
     try std.testing.expectEqualStrings("notes", set.records[set.find("docs__search").?].server);
 
     _ = owner.ask(1);
@@ -715,7 +707,7 @@ test "a re-list of one server decides every server's names from the lists now in
     try std.testing.expectEqualStrings("docs", set.records[set.find("search").?].server);
     try std.testing.expectEqual(@as(?usize, null), set.find("docs__search"));
     try std.testing.expectEqual(1, owner.status(0).tools);
-    try std.testing.expectEqual(0, owner.status(0).left_out);
+    try std.testing.expectEqual(4_294_967_295, owner.status(0).left_out);
     try std.testing.expectEqual(@as(usize, 1), docs_script.requests.load(.acquire));
 }
 

@@ -19,7 +19,7 @@ pub const Entry = struct {
 };
 
 pub const Storage = struct {
-    entries: []Entry,
+    entries: *std.array_list.Managed(Entry),
     arena: []u8,
     answer: []u8,
     request: []u8,
@@ -50,9 +50,8 @@ current: union(enum) {
 page_open: bool,
 auth_refusal: ?enum { unauthorized, insufficient_scope } = null,
 cursors: std.StringHashMapUnmanaged(void) = .empty,
-count: usize,
 arena: std.heap.FixedBufferAllocator,
-left_out: usize,
+left_out: u64,
 ttl_ms: ?u64,
 
 pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Client, storage: Storage) !void {
@@ -73,11 +72,11 @@ pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Clie
         .storage = storage,
         .current = current,
         .page_open = false,
-        .count = 0,
         .arena = .init(storage.arena),
         .left_out = 0,
         .ttl_ms = null,
     };
+    storage.entries.clearRetainingCapacity();
     try self.openPage(null);
 }
 
@@ -95,10 +94,10 @@ pub fn httpClient(self: *const Listing) ?*Transport {
 }
 
 pub fn entries(self: *const Listing) []const Entry {
-    return self.storage.entries[0..self.count];
+    return self.storage.entries.items;
 }
 
-pub fn leftOut(self: *const Listing) usize {
+pub fn leftOut(self: *const Listing) u64 {
     return self.left_out;
 }
 
@@ -197,11 +196,6 @@ fn leave(self: *Listing, name: ?[]const u8, reason: []const u8) void {
 }
 
 fn add(self: *Listing, tool: reply.Tool) Error!void {
-    if (self.count == self.storage.entries.len) {
-        var reason: [64]u8 = undefined;
-        self.leave(tool.name, std.fmt.bufPrint(&reason, "more than {d} tools from this server", .{self.storage.entries.len}) catch "too many tools from this server");
-        return;
-    }
     if (!functionName(tool.name)) {
         self.leave(tool.name, "bad definition");
         return;
@@ -221,8 +215,7 @@ fn add(self: *Listing, tool: reply.Tool) Error!void {
     };
     const schema = writer.buffered();
     self.arena.end_index += schema.len;
-    self.storage.entries[self.count] = .{ .name = name, .description = description, .input_schema = schema };
-    self.count += 1;
+    self.storage.entries.append(.{ .name = name, .description = description, .input_schema = schema }) catch return error.NoRoom;
 }
 
 fn copy(self: *Listing, bytes: []const u8) Error![]const u8 {
@@ -254,7 +247,7 @@ fn run(script: *Script, storage: Storage, listing: *Listing) !Outcome {
 }
 
 const TestRoom = struct {
-    entries: [8]Entry = undefined,
+    entries: std.array_list.Managed(Entry) = .init(std.testing.allocator),
     arena: [2048]u8 = undefined,
     answer: [1024]u8 = undefined,
     request: [1024]u8 = undefined,
@@ -283,6 +276,7 @@ test "a listing follows distinct cursors through empty pages until the last tool
     more[15] = numberedPage(17, write, null);
     var script: Script = .{ .reply = pageOf("", "p2"), .more = &more };
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqualStrings("write", listing.entries()[0].name);
@@ -291,6 +285,7 @@ test "a listing follows distinct cursors through empty pages until the last tool
 test "a listing rejects a cursor cycle and exhausts only the supplied arena" {
     var cycle: Script = .{ .reply = pageOf("", "a"), .more = &.{ numberedPage(2, "", "b"), numberedPage(3, "", "a") } };
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     try std.testing.expectError(error.RepeatedCursor, run(&cycle, room.storage(), &listing));
     var tiny = room.storage();
@@ -302,6 +297,7 @@ test "a listing rejects a cursor cycle and exhausts only the supplied arena" {
 test "a listing collects tools across pages and shapes their schemas" {
     var script: Script = .{ .reply = pageOf(search, "p2"), .more = &.{numberedPage(2, write, null)} };
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     const found = listing.entries();
@@ -315,50 +311,73 @@ test "a listing collects tools across pages and shapes their schemas" {
     try std.testing.expect(std.mem.indexOf(u8, script.seen[0..script.seen_len], "\"cursor\":\"p2\"") != null);
 }
 
+test "MCP malformed tools accumulate across pages beyond 32 bits" {
+    var room: TestRoom = .{};
+    defer room.entries.deinit();
+    var listing: Listing = .{
+        .client = .{ .name = "rui", .version = "test" },
+        .label = "docs",
+        .storage = room.storage(),
+        .current = undefined,
+        .page_open = false,
+        .arena = .init(&room.arena),
+        .left_out = std.math.maxInt(u32) - 1,
+        .ttl_ms = null,
+    };
+    try std.testing.expectEqualStrings("more", (try listing.take("{\"tools\":[null,{}],\"nextCursor\":\"more\"}")).?);
+    try std.testing.expect(try listing.take("{\"tools\":[false]}") == null);
+    try std.testing.expectEqual(@as(u64, 4_294_967_297), listing.leftOut());
+}
+
 test "a tool with a bad definition or name is left out and counted" {
     const bad = "{\"name\":\"has.dot\",\"inputSchema\":{\"type\":\"object\"}},{\"inputSchema\":{}},";
     var script: Script = .{ .reply = pageOf(bad ++ write, null) };
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(usize, 1), listing.entries().len);
-    try std.testing.expectEqual(@as(usize, 2), listing.leftOut());
+    try std.testing.expectEqual(@as(u64, 2), listing.leftOut());
 }
 
 test "a tool whose schema is malformed is left out and its siblings are kept" {
     const malformed = "{\"name\":\"bad\",\"description\":\"x\",\"inputSchema\":{\"properties\":[]}},{\"name\":\"worse\",\"inputSchema\":{\"required\":\"q\"}},";
     var script: Script = .{ .reply = pageOf(malformed ++ write, null) };
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(usize, 1), listing.entries().len);
     try std.testing.expectEqualStrings("write", listing.entries()[0].name);
-    try std.testing.expectEqual(@as(usize, 2), listing.leftOut());
+    try std.testing.expectEqual(@as(u64, 2), listing.leftOut());
     try std.testing.expectEqual(listing.entries()[0].name.ptr, @as([*]const u8, &room.arena));
 }
 
 test "two tools of one name are both listed; the merge leaves both out" {
     var script: Script = .{ .reply = pageOf(write ++ "," ++ write, null) };
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(usize, 2), listing.entries().len);
-    try std.testing.expectEqual(@as(usize, 0), listing.leftOut());
+    try std.testing.expectEqual(@as(u64, 0), listing.leftOut());
 }
 
 test "a schema that already names the description property leaves that tool out" {
     const taken = "{\"name\":\"t\",\"inputSchema\":{\"properties\":{\"rui_call_description\":{}}}}";
     var script: Script = .{ .reply = pageOf(taken ++ "," ++ write, null) };
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(usize, 1), listing.entries().len);
-    try std.testing.expectEqual(@as(usize, 1), listing.leftOut());
+    try std.testing.expectEqual(@as(u64, 1), listing.leftOut());
 }
 
 test "a JSON-RPC error or a bad status leaves the server unavailable" {
     const failure = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"down\"}}");
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     var rpc: Script = .{ .reply = failure };
     try std.testing.expectEqual(Outcome.unavailable, try run(&rpc, room.storage(), &listing));
@@ -366,15 +385,13 @@ test "a JSON-RPC error or a bad status leaves the server unavailable" {
     try std.testing.expectEqual(Outcome.unavailable, try run(&status, room.storage(), &listing));
 }
 
-test "more tools than the storage holds are left out, not a failed listing" {
-    var script: Script = .{ .reply = pageOf(search ++ "," ++ write, null) };
-    var room: TestRoom = .{};
+test "a listing fails if its entry allocation fails" {
+    var script: Script = .{ .reply = pageOf(write, null) };
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var room: TestRoom = .{ .entries = .init(failing.allocator()) };
+    defer room.entries.deinit();
     var listing: Listing = undefined;
-    var storage = room.storage();
-    storage.entries = storage.entries[0..1];
-    try std.testing.expectEqual(Outcome.listed, try run(&script, storage, &listing));
-    try std.testing.expectEqual(@as(usize, 1), listing.entries().len);
-    try std.testing.expectEqual(@as(usize, 1), listing.leftOut());
+    try std.testing.expectError(error.NoRoom, run(&script, room.storage(), &listing));
 }
 
 test "EXR-70 a listing keeps the smallest positive ttlMs over its pages" {
@@ -382,6 +399,7 @@ test "EXR-70 a listing keeps the smallest positive ttlMs over its pages" {
     const second = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ttlMs\":120000,\"tools\":[" ++ write ++ "]}}");
     var script: Script = .{ .reply = first, .more = &.{second} };
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(?u64, 120_000), listing.ttlMs());
@@ -395,6 +413,7 @@ test "every page carries the token the listing started with, whatever its source
     try transport.init(std.testing.allocator, std.testing.io, .{});
     defer transport.deinit();
     var room: TestRoom = .{};
+    defer room.entries.deinit();
     var listing: Listing = undefined;
     var source = "access.one".*;
     try listing.init(.{ .http = try transport.testingServer(script.port, &source) }, "test", .{ .name = "rui", .version = "test" }, room.storage());

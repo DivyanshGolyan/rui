@@ -14,8 +14,8 @@ pub const Status = struct {
     state: State,
     last: Last,
     finished: u64,
-    tools: u32,
-    left_out: u32,
+    tools: u64,
+    left_out: u64,
 };
 
 pub const Slot = struct {

@@ -47,7 +47,7 @@ const projected = rsql.Read(.{
 pub const OfferedRecord = projected.Row;
 
 pub fn project(a: anytype, allowed: u64, loaded: ?u64, app: u64, discover: u64, sink: anytype) void {
-    a.readEach(projected, .{ .allowed = allowed, .loaded = loaded orelse allowed, .app = app, .discover = discover }, if (discover == 0) tool_name.max_offered_tools + 1 else tool_set.max_discovery_records + 1, sink);
+    a.readEach(projected, .{ .allowed = allowed, .loaded = loaded orelse allowed, .app = app, .discover = discover }, if (discover == 0) tool_name.max_offered_tools + 1 else std.math.maxInt(u64), sink);
 }
 
 const Projection = struct {
