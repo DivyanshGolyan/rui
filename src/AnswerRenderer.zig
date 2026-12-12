@@ -1673,6 +1673,32 @@ test "content_link_render delimiter ownership keeps markers in targets" {
     try expectRendered("*[x](https://x.y/a*b)*", "\x1b[3m" ++ TerminalText.link_open ++ "https://x.y/a*b" ++ TerminalText.link_end ++ "\x1b[0m\x1b[3m\x1b[4mx\x1b[0m\x1b[3m" ++ TerminalText.link_close ++ "\x1b[0m");
 }
 
+test "content_link_render labels own matching emphasis, escaped markers and code" {
+    const reset = "\x1b[0m";
+    inline for (.{ "*", "**", "***", "_", "__", "___" }) |marker| {
+        const style = switch (marker.len) {
+            1 => "\x1b[3m",
+            2 => "\x1b[1m",
+            else => "\x1b[1m\x1b[3m",
+        };
+        inline for (.{ "[", "![" }) |opener| {
+            const linked_label = opener.len == 1;
+            const prefix = if (linked_label) style ++ TerminalText.link_open ++ "https://x.y" ++ TerminalText.link_end ++ reset ++ style ++ "\x1b[4m" else style;
+            const suffix = if (linked_label) reset ++ style ++ TerminalText.link_close else "";
+            const start = marker ++ opener ++ "a ";
+            const end = " c](https://x.y) tail" ++ marker;
+            try expectRendered(start ++ marker ++ "b" ++ marker ++ end, prefix ++ "a b c" ++ suffix ++ " tail" ++ reset);
+            const label_style = if (linked_label) style ++ "\x1b[4m" else style;
+            try expectRendered(start ++ "`" ++ marker ++ "]`" ++ end, prefix ++ "a " ++ reset ++ label_style ++ "\x1b[94m" ++ marker ++ "]" ++ reset ++ label_style ++ " c" ++ suffix ++ " tail" ++ reset);
+            try expectRendered(start ++ "\\" ++ marker[0..1] ++ end, prefix ++ "a \\" ++ marker[0..1] ++ " c" ++ suffix ++ " tail" ++ reset);
+            inline for (.{ "", "]" }) |closer| {
+                const label = opener ++ "bad" ++ closer;
+                try expectRendered(marker ++ label ++ marker ++ " after " ++ marker ++ "next" ++ marker, style ++ label ++ reset ++ " after " ++ style ++ "next" ++ reset);
+            }
+        }
+    }
+}
+
 test "content_link_render both destination forms own internal emphasis markers" {
     const reset = "\x1b[0m";
     inline for (.{ "*", "**", "***", "_", "__", "___" }) |marker| {
