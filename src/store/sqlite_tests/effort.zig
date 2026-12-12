@@ -107,14 +107,14 @@ test "reasoning effort overrides are model-checked and frozen on each admitted O
 
     const unknown = try configureTestSession(&storage, "effort-unknown");
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), (try storage.inspectSessionForTesting(unknown.slice())).reasoning_effort);
-    for (std.enums.values(protocol.ReasoningEffort)) |effort| {
+    for (std.enums.values(protocol.ReasoningEffort)) |effort| if (effort != .persistent) {
         var key: [64]u8 = undefined;
         const accepted = try configureTestEffort(&storage, try std.fmt.bufPrint(&key, "effort-unknown-{s}", .{@tagName(effort)}), unknown.slice(), .value, @tagName(effort));
         try std.testing.expect(accepted == .accepted);
         const settings = try storage.inspectSessionForTesting(unknown.slice());
         try std.testing.expectEqual(@as(?protocol.ReasoningEffort, effort), settings.reasoning_effort);
         try std.testing.expectEqual(@as(?protocol.ReasoningEffort, effort), settings.reasoning_effort_override);
-    }
+    };
     const unknown_revision = (try storage.inspectSessionForTesting(unknown.slice())).revision;
     for ([_][]const u8{ "ultra", "HIGH", "" }, 0..) |invalid, index| {
         var key: [64]u8 = undefined;

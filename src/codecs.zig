@@ -300,3 +300,7 @@ pub fn finish(stream: *const Stream) ?codec_abi.Reason {
         inline else => |*state, tag| module(tag).finish(state),
     };
 }
+
+test "each Responses version names the codec that selects it" {
+    inline for (comptime std.enums.values(responses.Version)) |version| try std.testing.expect(module(version.codec()) == Responses(version));
+}

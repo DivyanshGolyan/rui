@@ -91,7 +91,7 @@ test "closed value columns accept exactly their values" {
     };
     try settleCallsForTesting(&storage, &tmp, binding, "values-metadata", &calls);
 
-    const efforts = [_][]const u8{ "NULL", "'none'", "'low'", "'medium'", "'high'", "'xhigh'", "'max'" };
+    const efforts = [_][]const u8{ "NULL", "'none'", "'low'", "'medium'", "'high'", "'xhigh'", "'max'", "'persistent'" };
     const not_efforts = [_][]const u8{ "'minimal'", "'Medium'", "''" };
     const Column = struct { update: []const u8, accepted: []const []const u8, rejected: []const []const u8 };
     const columns = [_]Column{
@@ -124,6 +124,8 @@ test "closed value columns accept exactly their values" {
         .{ .update = "UPDATE session SET reasoning_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{ .update = "UPDATE session_revision SET reasoning_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{ .update = "UPDATE model_call SET reasoning_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
+        .{ .update = "UPDATE model_call SET starting_effort={s}", .accepted = &efforts, .rejected = &not_efforts },
+        .{ .update = "UPDATE session_state SET effort_last={s}", .accepted = &efforts, .rejected = &not_efforts },
         .{
             .update = "UPDATE action_operation SET resolution_code={s},resolution_content_id=(SELECT min(content_id) FROM content)," ++
                 "acceptance_position=1,resolved_at=1 WHERE call_ordinal=0",

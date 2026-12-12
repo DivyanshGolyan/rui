@@ -65,14 +65,18 @@ const rendered_effort_exceptions = blk: {
     break :blk bytes[0..out.buffered().len].*;
 };
 
-pub fn supportsReasoningEffort(facts: []const catalog.Entry, model: []const u8, effort: ?ReasoningEffort) bool {
+pub fn admitsReasoningEffort(facts: []const catalog.Entry, codec: ?provider_name.Codec, model: []const u8, effort: ?ReasoningEffort) bool {
+    if (effort == .persistent) {
+        if (!catalog.offersPersistentReasoning(model)) return false;
+        return if (codec) |wire| wire.reasonsPersistently() else true;
+    }
     const row = catalog.find(facts, model) orelse return true;
     return if (effort) |value| row.efforts.contains(value) else row.efforts.count() == 0;
 }
 
-pub fn startEffort(facts: []const catalog.Entry, saved: ?ReasoningEffort, model: []const u8) ?ReasoningEffort {
+pub fn startEffort(facts: []const catalog.Entry, codec: ?provider_name.Codec, saved: ?ReasoningEffort, model: []const u8) ?ReasoningEffort {
     const effort = saved orelse return null;
-    return if (supportsReasoningEffort(facts, model, effort)) effort else null;
+    return if (admitsReasoningEffort(facts, codec, model, effort)) effort else null;
 }
 
 pub fn contextWindow(facts: []const catalog.Entry, model: []const u8) u64 {
@@ -137,38 +141,67 @@ test "a codec that does not compact has no compaction trigger, whatever the over
     }
 }
 
+const catalog_efforts = blk: {
+    var listed: []const ReasoningEffort = &.{};
+    for (std.enums.values(ReasoningEffort)) |effort| if (effort != .persistent) {
+        listed = listed ++ .{effort};
+    };
+    break :blk listed;
+};
+
 test "CM-11 reasoning effort catalog admission" {
-    const efforts = std.enums.values(ReasoningEffort);
+    const efforts = catalog_efforts;
     for (0..(@as(usize, 1) << efforts.len)) |mask| {
         var row: catalog.Entry = .{ .id = "selected-model", .context_window = null, .efforts = .empty, .openai_listed = true };
         for (efforts, 0..) |effort, index| if (mask & (@as(usize, 1) << @intCast(index)) != 0) {
             row.efforts.insert(effort);
         };
         const facts = &[_]catalog.Entry{row};
-        try std.testing.expectEqual(mask == 0, supportsReasoningEffort(facts, row.id, null));
+        try std.testing.expectEqual(mask == 0, admitsReasoningEffort(facts, null, row.id, null));
         for (efforts, 0..) |effort, index| {
-            try std.testing.expectEqual(mask & (@as(usize, 1) << @intCast(index)) != 0, supportsReasoningEffort(facts, row.id, effort));
-            try std.testing.expect(supportsReasoningEffort(facts, "selected-model-suffix", effort));
+            try std.testing.expectEqual(mask & (@as(usize, 1) << @intCast(index)) != 0, admitsReasoningEffort(facts, null, row.id, effort));
+            try std.testing.expect(admitsReasoningEffort(facts, null, "selected-model-suffix", effort));
         }
-        try std.testing.expect(supportsReasoningEffort(facts, "selected-model-suffix", null));
+        try std.testing.expect(admitsReasoningEffort(facts, null, "selected-model-suffix", null));
     }
 
     for (catalog.shipped) |row| {
-        try std.testing.expectEqual(row.efforts.count() == 0, supportsReasoningEffort(catalog.shipped, row.id, null));
-        inline for (std.meta.tags(ReasoningEffort)) |effort|
-            try std.testing.expectEqual(row.efforts.contains(effort), supportsReasoningEffort(catalog.shipped, row.id, effort));
+        try std.testing.expectEqual(row.efforts.count() == 0, admitsReasoningEffort(catalog.shipped, null, row.id, null));
+        for (catalog_efforts) |effort|
+            try std.testing.expectEqual(row.efforts.contains(effort), admitsReasoningEffort(catalog.shipped, null, row.id, effort));
+        try std.testing.expectEqual(catalog.offersPersistentReasoning(row.id), admitsReasoningEffort(catalog.shipped, null, row.id, .persistent));
     }
     for ([_]ReasoningEffort{ .low, .medium, .high, .xhigh, .max }) |effort|
-        try std.testing.expect(supportsReasoningEffort(catalog.shipped, "gpt-6.1-sol", effort));
-    try std.testing.expect(!supportsReasoningEffort(catalog.shipped, "gpt-6.1-sol", .none));
-    try std.testing.expect(supportsReasoningEffort(catalog.shipped, "gpt-6.1-terra", .none));
-    try std.testing.expect(!supportsReasoningEffort(catalog.shipped, "gpt-5.5", .max));
+        try std.testing.expect(admitsReasoningEffort(catalog.shipped, null, "gpt-6.1-sol", effort));
+    try std.testing.expect(!admitsReasoningEffort(catalog.shipped, null, "gpt-6.1-sol", .none));
+    try std.testing.expect(admitsReasoningEffort(catalog.shipped, null, "gpt-6.1-terra", .none));
+    try std.testing.expect(!admitsReasoningEffort(catalog.shipped, null, "gpt-5.5", .max));
     for ([_][]const u8{ "model-a", "gpt-6-luna-alias", "GPT-6-LUNA", "gpt-6-lun" }) |unknown| {
-        try std.testing.expect(supportsReasoningEffort(catalog.shipped, unknown, null));
-        inline for (std.meta.tags(ReasoningEffort)) |effort|
-            try std.testing.expect(supportsReasoningEffort(catalog.shipped, unknown, effort));
+        try std.testing.expect(admitsReasoningEffort(catalog.shipped, null, unknown, null));
+        for (catalog_efforts) |effort|
+            try std.testing.expect(admitsReasoningEffort(catalog.shipped, null, unknown, effort));
+        try std.testing.expect(!admitsReasoningEffort(catalog.shipped, null, unknown, .persistent));
     }
     try std.testing.expect(std.meta.stringToEnum(ReasoningEffort, "ultra") == null);
+}
+
+test "persistent reasoning is admitted only for a reviewed model on OpenAI's Responses codecs, whatever the facts list" {
+    const facts: []const catalog.Entry = &.{
+        .{ .id = "gpt-6.3-astra", .context_window = null, .efforts = .init(.{ .low = true, .high = true }), .openai_listed = true },
+        .{ .id = "lists-persistent", .context_window = null, .efforts = .init(.{ .low = true, .persistent = true }), .openai_listed = true },
+    };
+    for (std.enums.values(provider_name.Codec)) |codec| {
+        const responses = switch (codec) {
+            .@"openai-responses/1", .@"openai-responses/2" => true,
+            .@"openai-responses/3", .@"open-responses/1", .@"anthropic-messages/1", .@"openai-chat-completions/1" => false,
+        };
+        try std.testing.expectEqual(responses, admitsReasoningEffort(facts, codec, "gpt-6.3-astra", .persistent));
+        try std.testing.expect(admitsReasoningEffort(facts, null, "gpt-6.3-astra", .persistent));
+        for ([_][]const u8{ "lists-persistent", "unlisted-model" }) |model|
+            try std.testing.expect(!admitsReasoningEffort(facts, codec, model, .persistent));
+        for ([_]?ReasoningEffort{ null, .low, .medium, .high }) |effort| for ([_][]const u8{ "gpt-6.3-astra", "lists-persistent", "unlisted-model" }) |model|
+            try std.testing.expectEqual(admitsReasoningEffort(facts, null, model, effort), admitsReasoningEffort(facts, codec, model, effort));
+    }
 }
 
 test "model help lists only OpenAI catalog ids in catalog order" {
@@ -194,11 +227,18 @@ test "model help lists only OpenAI catalog ids in catalog order" {
     try std.testing.expectEqualStrings(exceptions.written(), ids_without_max_effort);
 }
 
+test "a new Session keeps saved persistent reasoning only for a reviewed model on a wire that carries it" {
+    try std.testing.expectEqual(@as(?ReasoningEffort, .persistent), startEffort(catalog.shipped, .@"openai-responses/2", .persistent, "gpt-6.3-astra"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, .@"openai-responses/3", .persistent, "gpt-6.3-astra"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, .@"openai-chat-completions/1", .persistent, "gpt-6.3-astra"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, .@"openai-responses/2", .persistent, "gpt-6.1-sol"));
+}
+
 test "a new Session keeps saved effort unless its listed model excludes it" {
-    try std.testing.expectEqual(@as(?ReasoningEffort, .max), startEffort(catalog.shipped, .max, "gpt-6-luna"));
-    try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, .max, "gpt-5.5"));
-    try std.testing.expectEqual(@as(?ReasoningEffort, .max), startEffort(catalog.shipped, .max, "unlisted-model"));
-    try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, null, "gpt-6-luna"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, .max), startEffort(catalog.shipped, null, .max, "gpt-6-luna"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, null, .max, "gpt-5.5"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, .max), startEffort(catalog.shipped, null, .max, "unlisted-model"));
+    try std.testing.expectEqual(@as(?ReasoningEffort, null), startEffort(catalog.shipped, null, null, "gpt-6-luna"));
 }
 
 test "selection admits any ID with valid syntax, listed or not" {
@@ -230,20 +270,20 @@ test "selected facts alone own capability effort context and help" {
     };
     for (facts) |row| {
         try std.testing.expect(supportsModel(facts, row.id));
-        try std.testing.expectEqual(row.efforts.count() == 0, supportsReasoningEffort(facts, row.id, null));
+        try std.testing.expectEqual(row.efforts.count() == 0, admitsReasoningEffort(facts, null, row.id, null));
         try std.testing.expectEqual(@as(u64, row.context_window orelse product_defaults.unlisted_context_window), contextWindow(facts, row.id));
-        inline for (std.meta.tags(ReasoningEffort)) |effort| {
-            try std.testing.expectEqual(row.efforts.contains(effort), supportsReasoningEffort(facts, row.id, effort));
-            try std.testing.expectEqual(if (row.efforts.contains(effort)) @as(?ReasoningEffort, effort) else null, startEffort(facts, effort, row.id));
+        for (catalog_efforts) |effort| {
+            try std.testing.expectEqual(row.efforts.contains(effort), admitsReasoningEffort(facts, null, row.id, effort));
+            try std.testing.expectEqual(if (row.efforts.contains(effort)) @as(?ReasoningEffort, effort) else null, startEffort(facts, null, effort, row.id));
         }
     }
     for ([_][]const catalog.Entry{ facts, &.{} }) |selected| {
         try std.testing.expect(!supportsModel(selected, "gpt-5.5"));
-        try std.testing.expect(supportsReasoningEffort(selected, "gpt-5.5", null));
+        try std.testing.expect(admitsReasoningEffort(selected, null, "gpt-5.5", null));
         try std.testing.expectEqual(product_defaults.unlisted_context_window, contextWindow(selected, "gpt-5.5"));
-        inline for (std.meta.tags(ReasoningEffort)) |effort| {
-            try std.testing.expect(supportsReasoningEffort(selected, "gpt-5.5", effort));
-            try std.testing.expectEqual(@as(?ReasoningEffort, effort), startEffort(selected, effort, "gpt-5.5"));
+        for (catalog_efforts) |effort| {
+            try std.testing.expect(admitsReasoningEffort(selected, null, "gpt-5.5", effort));
+            try std.testing.expectEqual(@as(?ReasoningEffort, effort), startEffort(selected, null, effort, "gpt-5.5"));
         }
     }
     var help: std.Io.Writer.Allocating = .init(std.testing.allocator);

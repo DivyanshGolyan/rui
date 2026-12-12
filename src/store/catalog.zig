@@ -132,7 +132,7 @@ const codec_options_column: Column = .{ .name = "codec_options", .type = .{ .byt
 const tool_set_column: Column = .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } };
 const permission_mode_column: Column = .{ .name = "permission_mode", .type = .int, .range = .{ .min = 0, .max = 1 } };
 const compaction_trigger_column: Column = .{ .name = "compaction_trigger", .type = .int, .nullable = true, .range = .{ .min = 1 } };
-const reasoning_effort_column: Column = .{ .name = "reasoning_effort", .type = .{ .tag = &.{ "none", "low", "medium", "high", "xhigh", "max" } }, .nullable = true };
+const reasoning_effort_column: Column = .{ .name = "reasoning_effort", .type = .{ .tag = &.{ "none", "low", "medium", "high", "xhigh", "max", "persistent" } }, .nullable = true };
 const label_column: Column = .{ .name = "label", .type = .{ .text = .{ .min = 1, .max = 100 } }, .nullable = true };
 
 pub const content_chunk_bytes = 128 * 1024;
@@ -338,7 +338,7 @@ const written_tables = blk: {
             .columns = &.{
                 .{ .name = "model_id", .type = .{ .text = .{ .min = 1, .max = 256 } } },
                 .{ .name = "context_window", .type = .int, .nullable = true },
-                .{ .name = "efforts", .type = .int, .range = .{ .min = 0, .max = 63 } },
+                .{ .name = "efforts", .type = .int, .range = .{ .min = 0, .max = 127 } },
                 .{ .name = "openai_listed", .type = .flag },
                 .{ .name = "generation", .type = .int },
                 .{ .name = "output_limit", .type = .int, .nullable = true, .range = .{ .min = 0, .max = 4294967295 } },

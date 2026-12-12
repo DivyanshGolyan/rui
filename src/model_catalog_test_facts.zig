@@ -1,4 +1,5 @@
 pub fn entries(comptime Entry: type) []const Entry {
+    @setEvalBranchQuota(10000);
     return &.{
         .{ .id = "@cf/aisingapore/gemma-sea-lion-v4-27b-it", .context_window = 128000, .output_limit = 128000, .efforts = .init(.{}), .openai_listed = false },
         .{ .id = "alibaba/qwen-max", .context_window = 32768, .output_limit = 8192, .efforts = .init(.{}), .openai_listed = false },

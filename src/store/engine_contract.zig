@@ -648,7 +648,7 @@ fn sh104_model_fact_effort_masks_are_format_defined(case: *store_testing.Case) !
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const cases = .{ .{ .none, 1 }, .{ .low, 2 }, .{ .medium, 4 }, .{ .high, 8 }, .{ .xhigh, 16 }, .{ .max, 32 } };
+    const cases = .{ .{ .none, 1 }, .{ .low, 2 }, .{ .medium, 4 }, .{ .high, 8 }, .{ .xhigh, 16 }, .{ .max, 32 }, .{ .persistent, 64 } };
     inline for (cases) |effort| {
         try storage.saveModelFacts(&.{.{ .id = "effort", .context_window = null, .efforts = .initOne(effort[0]), .openai_listed = false }}, null);
         try std.testing.expectEqual(@as(u8, effort[1]), (try storage.modelFact("effort")).?.efforts);
@@ -656,9 +656,9 @@ fn sh104_model_fact_effort_masks_are_format_defined(case: *store_testing.Case) !
     const insert = "INSERT INTO model_fact(model_id,context_window,efforts,openai_listed,generation) VALUES(?1,NULL,?2,0,1)";
     const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.StatementFailed;
     try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "below", @as(i64, -1) }));
-    try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "above", @as(i64, 64) }));
+    try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "above", @as(i64, 128) }));
     try store_testing.exec(&storage, insert, .{ "empty", @as(i64, 0) });
-    try store_testing.exec(&storage, insert, .{ "full", @as(i64, 63) });
+    try store_testing.exec(&storage, insert, .{ "full", @as(i64, 127) });
 }
 
 fn sh104_every_args_type_round_trips_through_a() !void {

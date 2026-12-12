@@ -160,6 +160,7 @@ const tokenCount = configuration_admission.tokenCount;
 
 pub fn configurationBeforeWorkspace(
     selected_facts: []const model_catalog.Entry,
+    codec: ?provider_name.Codec,
     current: ?*const CurrentConfiguration,
     requested: anytype,
 ) ?configuration_admission.Rejection {
@@ -186,7 +187,7 @@ pub fn configurationBeforeWorkspace(
             return .unsupported_reasoning_effort,
     };
     if (requested.reasoning_effort.state == .explicit_null and retained_effort != null) return .unsupported_reasoning_effort;
-    if (!model_capability.supportsReasoningEffort(selected_facts, model, effort)) return .unsupported_reasoning_effort;
+    if (!model_capability.admitsReasoningEffort(selected_facts, codec, model, effort)) return .unsupported_reasoning_effort;
     return null;
 }
 
@@ -1160,10 +1161,12 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     };
     const model = if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice();
     reads.compaction_choice_before = if (reads.compaction_choice.found == .found) reads.compaction_choice.row.default_derived else null;
+    const codec = if (current_configuration) |saved| saved.codec else request.served.codecOf(provider.slice());
     reads.defaults = configuration_defaults.resolve(v.model.facts(), .{
         .creating = creating,
         .parent = if (reads.inherits_parent) .{ .tools = reads.saved_tools.names.slice(), .apps = reads.parent_apps.slice(), .permission_mode = try permissionMode(reads.inherited.permission_mode) } else null,
         .provider = provider,
+        .codec = codec,
         .model = model,
         .tool_result_images = toolResultImages(request.served, provider),
         .can_read_images = @import("../../os/read_image_file.zig").available,
@@ -1186,7 +1189,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     reads.configuration.reasoning_effort = &reads.defaults.reasoning_effort;
     reads.configuration.compaction_trigger = &reads.defaults.compaction_trigger;
     reads.compaction_choice_after = reads.defaults.compaction_default_derived;
-    if (configurationBeforeWorkspace(v.model.facts(), current_configuration, configuration)) |rejection| {
+    if (configurationBeforeWorkspace(v.model.facts(), codec, current_configuration, configuration)) |rejection| {
         return .{ .rejected = rejection };
     }
 

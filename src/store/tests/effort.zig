@@ -87,11 +87,46 @@ test "explicit null effort resets mixed updates while omitted legacy null remain
     }.run);
 }
 
+test "persistent reasoning is a Session's effort only on a reviewed model, and gives way to another effort" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var refused = try completeConfiguration("persistent-unlisted", "", workspace, "unlisted-effort-model");
+            refused.configuration.reasoning_effort.state = .value;
+            try refused.configuration.reasoning_effort.value.set("persistent");
+            const result = try storage.configure(&refused, .{});
+            try std.testing.expect(result == .rejected);
+            try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, result.rejected.code);
+
+            var create = try completeConfiguration("persistent-create", "", workspace, "gpt-6.3-astra");
+            create.configuration.reasoning_effort.state = .value;
+            try create.configuration.reasoning_effort.value.set("persistent");
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .persistent), (try storage.inspectSessionForTesting(session.slice())).reasoning_effort);
+            var update: wire_request.ConfigureCommand = .{ .session = session };
+            for ([_]protocol.ReasoningEffort{ .high, .persistent }) |effort| {
+                try update.key.set(@tagName(effort));
+                update.configuration.reasoning_effort.state = .value;
+                try update.configuration.reasoning_effort.value.set(@tagName(effort));
+                try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+                try std.testing.expectEqual(@as(?protocol.ReasoningEffort, effort), (try storage.inspectSessionForTesting(session.slice())).reasoning_effort);
+            }
+        }
+    }.run);
+}
+
 test "unlisted effort passes configure preset Message creation and update unchanged" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Surface = enum { configure, preset, message };
             for (std.enums.values(Surface)) |surface| for (std.enums.values(protocol.ReasoningEffort)) |effort| {
+                if (effort == .persistent) continue;
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -168,7 +203,7 @@ test "configuration validates effective effort across retained requested and tar
                             try requested.reasoning_effort.value.set(@tagName(efforts[request_index - 2]));
                         }
                         const selected = if (request_index == 0) retained else if (request_index == 1) null else efforts[request_index - 2];
-                        const supported = if (known) |row|
+                        const supported = selected != .persistent and if (known) |row|
                             (if (selected) |value| row.efforts.contains(value) else row.efforts.count() == 0)
                         else
                             true;
@@ -182,7 +217,7 @@ test "configuration validates effective effort across retained requested and tar
                             @tagName(requested.reasoning_effort.state),
                             if (selected) |value| @tagName(value) else null,
                         });
-                        try std.testing.expectEqual(expected, configuration_domain.configurationBeforeWorkspace(@import("../../model_catalog.zig").shipped, &current, &requested));
+                        try std.testing.expectEqual(expected, configuration_domain.configurationBeforeWorkspace(@import("../../model_catalog.zig").shipped, .@"openai-responses/2", &current, &requested));
                     }
                 }
             }
@@ -397,7 +432,7 @@ test "effective effort carries legacy history without inferring a fresh default"
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .high), configuration_domain.effectiveReasoningEffort(&current));
     var requested: wire_request.Configuration = .{};
     requested.reasoning_effort.state = .explicit_null;
-    try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, configuration_domain.configurationBeforeWorkspace(@import("../../model_catalog.zig").shipped, &current, &requested).?);
+    try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, configuration_domain.configurationBeforeWorkspace(@import("../../model_catalog.zig").shipped, .@"openai-responses/2", &current, &requested).?);
     current.reasoning_effort = .low;
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), configuration_domain.effectiveReasoningEffort(&current));
 }

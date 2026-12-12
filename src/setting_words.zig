@@ -35,7 +35,7 @@ pub const EffortChoices = struct {
     pub fn forModel(shown: ?catalog.ReasoningEffort, model: []const u8) EffortChoices {
         var supported: std.EnumSet(catalog.ReasoningEffort) = .empty;
         for (std.enums.values(catalog.ReasoningEffort)) |chosen| {
-            if (@import("model_capability.zig").supportsReasoningEffort(catalog.shipped, model, chosen)) supported.insert(chosen);
+            if (@import("model_capability.zig").admitsReasoningEffort(catalog.shipped, null, model, chosen)) supported.insert(chosen);
         }
         return .of(shown, supported);
     }
