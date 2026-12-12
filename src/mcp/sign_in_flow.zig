@@ -635,7 +635,25 @@ test "Host sign-in returns a browser link, stores the callback, revokes and canc
     const Auth = @import("../McpAuth.zig");
     const hs = @import("../host_settings.zig");
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const Callback = struct {
+        const Ip = std.Io.net.IpAddress;
+
+        fn occupied(userdata: ?*anyopaque, address: *const Ip, options: Ip.ListenOptions) Ip.ListenError!std.Io.net.Socket {
+            if (address.getPort() != 0) return error.AddressInUse;
+            return std.testing.io.vtable.netListenIp(userdata, address, options);
+        }
+
+        fn isolated(userdata: ?*anyopaque, address: *const Ip, options: Ip.ListenOptions) Ip.ListenError!std.Io.net.Socket {
+            std.debug.assert(std.mem.indexOfScalar(u16, &registration.redirect_ports, address.getPort()) != null);
+            var local = address.*;
+            local.setPort(0);
+            std.debug.assert(local.eql(&.{ .ip4 = .loopback(0) }));
+            return occupied(userdata, &local, options);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.netListenIp = Callback.occupied;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
     const fixture = try gpa.create(Fixture);
     defer gpa.destroy(fixture);
     const prepare_only = Fixture.sign_in[0..3].*;
@@ -665,6 +683,10 @@ test "Host sign-in returns a browser link, stores the callback, revokes and canc
         .on_signed_in = .{ .context = &notifications, .notify = Notifications.notify },
     };
     defer auth.deinit();
+    try std.testing.expectError(error.NoAnswerSource, auth.signIn(gpa, "local", &server, null));
+    try std.testing.expectEqual(Auth.Status.idle, auth.status(url));
+    try std.testing.expectEqual(0, notifications.calls);
+    vtable.netListenIp = Callback.isolated;
     const link = try auth.signIn(gpa, "local", &server, null);
     defer gpa.free(link);
     try std.testing.expectEqual(Auth.Status.pending, auth.status(url));
