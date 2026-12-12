@@ -1,4 +1,5 @@
 pub const Step = struct {
+    sqlite_strict_only: bool = false,
     sqlite: []const [:0]const u8,
     mysql: []const [:0]const u8,
 };
@@ -2631,5 +2632,17 @@ pub const steps = [_]Step{
         .mysql = &.{
             "ALTER TABLE session ADD COLUMN discover_mcp TINYINT",
         },
+    },
+    .{
+        .sqlite_strict_only = true,
+        .sqlite = &.{
+            "ALTER TABLE tool_set RENAME TO tool_set_before_157",
+            "CREATE TABLE tool_set(\n tool_set_id INTEGER PRIMARY KEY NOT NULL CHECK(tool_set_id>0),\n digest BLOB NOT NULL UNIQUE CHECK(length(digest)=32),\n member_count INTEGER NOT NULL CHECK(member_count>=0)\n, created_at INTEGER, updated_at INTEGER, detail TEXT CHECK(detail IS NULL OR length(CAST(detail AS BLOB))>=2)) STRICT",
+            "INSERT INTO tool_set(tool_set_id,digest,member_count,created_at,updated_at,detail) SELECT tool_set_id,digest,member_count,created_at,updated_at,detail FROM tool_set_before_157",
+            "DROP TABLE tool_set_before_157",
+            "CREATE INDEX tool_set_created_at ON tool_set(created_at)",
+            "CREATE INDEX tool_set_updated_at ON tool_set(updated_at)",
+        },
+        .mysql = &.{},
     },
 };
