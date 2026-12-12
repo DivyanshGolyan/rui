@@ -949,7 +949,7 @@ const written_tables = blk: {
             },
             .checks = &.{
                 r.of("@distinct(resolution_code,'denied') OR (authorized=0 AND attempt_ordinal=0)", .{}),
-                r.of("(attempt_ordinal=0 AND attempt_timeout_ms IS NULL) OR (attempt_ordinal=1 AND attempt_timeout_ms IS NOT NULL)", .{}),
+                r.of("attempt_ordinal=1 OR attempt_timeout_ms IS NULL", .{}),
                 r.of("(resolution_code IS NULL AND resolution_content_id IS NULL AND acceptance_position IS NULL) OR (resolution_code IS NOT NULL AND resolution_content_id IS NOT NULL AND acceptance_position IS NOT NULL)", .{}),
                 r.of("(attempt_ordinal=1)=(attempt_at IS NOT NULL)", .{}),
                 r.of("(authorized=1)=(decided_at IS NOT NULL)", .{}),
