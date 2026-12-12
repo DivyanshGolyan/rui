@@ -884,6 +884,33 @@ test "a MySQL Store at the migration baseline with its rows takes every migratio
     writeRecord();
 }
 
+test "schema 159 MySQL preserves sparse output pages, orphan targets and missing content references" {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return if (state == .absent) error.SkipZigTest else error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    try setupNamed("DROP DATABASE IF EXISTS " ++ migrated_database_sql ++ ";CREATE DATABASE " ++ migrated_database_sql);
+    try load(migrated_database_sql, store_testing.baseline_mysql_ddl, false);
+    try load(migrated_database_sql, store_testing.baseline_rows, true);
+    inline for (schema.migrations) |step| {
+        if (step.from < 158) try load(migrated_database_sql, schema.mysqlMigration(step.from), false);
+    }
+    try load(migrated_database_sql, "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_content_id,extras_content_id) VALUES" ++
+        "(1,0,64,1,4,5,999),(1,0,63,2,3,999,2),(1,0,32,1,4,5,3),(2,0,0,3,0,NULL,2),(99,1,0,3,0,NULL,999)", true);
+    try load(migrated_database_sql, schema.mysqlMigration(158), false);
+    var results: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer results.deinit();
+    try writeResult("SELECT count(*) FROM conversation_entry WHERE (source_operation_id=1 AND source_item_ordinal=0 AND item_parts='[[0,1,1,11,null,3]]' AND item_part_bytes=11+11+5+11) " ++
+        "OR (source_operation_id=2 AND source_item_ordinal=0 AND item_parts='[[0,3,0,null,null,2]]' AND item_part_bytes=0)", &results.writer);
+    try writeResult("SELECT count(*) FROM model_output_page", &results.writer);
+    try writeResult("SELECT count(*) FROM model_output_page WHERE (operation_id=1 AND first_ordinal=32 AND item_parts='[[32,1,4,null,5,3],[63,2,3,null,999,2]]') " ++
+        "OR (operation_id=1 AND first_ordinal=64 AND item_parts='[[64,1,4,null,5,999]]') OR (operation_id=99 AND first_ordinal=0 AND item_parts='[[0,3,0,null,null,999]]')", &results.writer);
+    try std.testing.expectEqualStrings("\n 1:2\n 1:3\n 1:3", results.written());
+    done.migrations += 1;
+    writeRecord();
+}
+
 test "schema 82 MySQL migration backfills input sources and preserves admissions" {
     const io = std.testing.io;
     mutex.lockUncancelable(io);

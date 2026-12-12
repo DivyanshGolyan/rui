@@ -406,7 +406,8 @@ test "an item with more content than a batch holds settles through its own looku
     try writer.writeAll("],\"encrypted_content\":\"opaque\"}");
     const items = [_][]const u8{ writer.buffered(), "{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}" };
     try settleItemsForTesting(&storage, &tmp, binding, &items, "done");
-    try std.testing.expectEqual(300, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(DISTINCT text_content_id) FROM model_output_part WHERE part_kind=3", .{}));
+    try std.testing.expectEqual(300, try store_testing.sqlite_only.queryU64(&storage, "WITH pages AS (SELECT item_parts FROM conversation_entry WHERE item_parts IS NOT NULL UNION ALL SELECT item_parts FROM model_output_page) " ++
+        "SELECT count(DISTINCT json_extract(p.value,'$[4]')) FROM pages,json_each(pages.item_parts) p WHERE json_extract(p.value,'$[2]')=3", .{}));
     try std.testing.expectEqual(2, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
     try expectDenseSessionPositions(&storage, session.slice());
 }

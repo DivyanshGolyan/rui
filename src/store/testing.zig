@@ -10,7 +10,6 @@ const session_id = @import("../session_id.zig");
 const action_domain = @import("domain/action.zig");
 const change_ring = @import("../change_ring.zig");
 const session_state = @import("../session_state.zig");
-const migrations = @import("migrations.zig");
 const wire_request = @import("../wire_request.zig");
 const output_format = @import("../output_format.zig");
 const output_decode = @import("../output_decode.zig");
@@ -660,11 +659,18 @@ pub fn reloadIdentities(storage: *Store) !void {
     try rederiveHeads(storage);
 }
 
-const history_totals_backfill = blk: {
-    @setEvalBranchQuota(100_000);
-    for (migrations.steps) |step| for (step.sqlite) |sql| if (std.mem.startsWith(u8, sql, "UPDATE session_state SET history_entry_bytes=")) break :blk sql;
-    @compileError("no migration step rebuilds the history totals");
-};
+const history_totals_backfill = "UPDATE session_state SET " ++
+    "history_entry_bytes=(SELECT coalesce(sum(c.byte_length),0) " ++ entry_totals_from ++ ")," ++
+    "history_entry_parts=(SELECT count(*) " ++ entry_totals_from ++ " AND c.form<>0)," ++
+    "history_item_bytes=(" ++ @import("domain/history_floor.zig").item_bytes_sql ++ " WHERE i.session_ref=session_state.session_ref)," ++
+    "history_result_bytes=(SELECT coalesce(sum(c.byte_length),0) FROM model_call o JOIN model_output_item i ON i.operation_id=o.operation_id AND i.session_ref=o.session_ref AND i.item_kind=3 " ++
+    "JOIN content c ON c.content_id=i.rejection_content_id WHERE o.session_ref=session_state.session_ref AND o.resolution_code IN ('answer','compacted','tool_proposals') AND i.acceptance_position IS NOT NULL)" ++
+    "+(SELECT coalesce(sum(c.byte_length),0) " ++ background_totals_from ++ ")+(SELECT coalesce(sum(c.byte_length),0) " ++ result_totals_from ++ ")," ++
+    "history_result_parts=(SELECT count(*) " ++ background_totals_from ++ " AND c.form<>0)+(SELECT count(*) " ++ result_totals_from ++ " AND c.form<>0)";
+
+const entry_totals_from = "FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=session_state.session_ref AND e.entry_kind IN (1,2,4,5)";
+const background_totals_from = "FROM action_operation a JOIN content c ON c.content_id=a.background_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NOT NULL";
+const result_totals_from = "FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NULL AND a.acceptance_position IS NOT NULL";
 
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
@@ -1704,7 +1710,7 @@ fn settleAnswerForTesting(
     imported: ?@import("domain/model_settlement.zig").ImportedItem,
 ) !void {
     var capacity: usize = 128;
-    for (parts) |part| capacity += part.encoded.len + 32;
+    for (parts) |part| capacity += part.encoded.len + ",{\"type\":\"output_text\",\"text\":\"\"}".len;
     const source_buffer = try std.testing.allocator.alloc(u8, capacity);
     defer std.testing.allocator.free(source_buffer);
     var writer = std.Io.Writer.fixed(source_buffer);

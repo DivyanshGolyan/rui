@@ -1,6 +1,7 @@
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
+const packed_parts = @import("../../packed_parts.zig");
 const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
@@ -118,18 +119,14 @@ test "a message's text is stored once and its parts replay as lengths of it" {
     try answerTestTurn(&storage, &tmp, session.slice(), "text-once", &answer);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM content WHERE payload=CAST('one tw\u{f6}' AS BLOB) AND private=0", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM content WHERE payload IN (CAST('one ' AS BLOB),CAST('tw\u{f6}' AS BLOB))", .{}));
-    try std.testing.expectEqual(@as(u64, 3), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_part WHERE text_content_id IS NULL", .{}));
-    try std.testing.expectEqual(@as(u64, 4 + 0 + 4), try store_testing.sqlite_only.queryU64(&storage, "SELECT sum(text_length) FROM model_output_part", .{}));
+    const bag = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM content WHERE byte_length=0 AND private=1", .{});
+    var expected: [answer.len]packed_parts.Part = undefined;
+    for (answer, 0..) |part, index| expected[index] = .{ .ordinal = index, .array = 1, .kind = 1, .text_length = part.decoded.len, .extras_content_id = bag };
+    var page: [packed_parts.max_bytes]u8 = undefined;
+    try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=3 AND item_parts=?1", .{try packed_parts.encode(0, &expected, &page)}));
+    try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_output_page", .{}));
     try std.testing.expectEqual(try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM conversation_entry WHERE entry_kind=3", .{}), try store_testing.sqlite_only.queryU64(&storage, "SELECT message_content_id FROM model_output_item WHERE item_kind=2", .{}));
     for ([_]struct { ConstraintProbe, [:0]const u8 }{
-        .{ .check_violation, "UPDATE model_output_part SET text_length=NULL WHERE part_ordinal=0" },
-        .{ .check_violation, "UPDATE model_output_part SET text_content_id=extras_content_id WHERE part_ordinal=0" },
-        .{ .check_violation, "UPDATE model_output_part SET text_length=-1 WHERE part_ordinal=0" },
-        .{ .check_violation, "UPDATE model_output_part SET part_kind=0 WHERE part_ordinal=0" },
-        .{ .accepted, "UPDATE model_output_part SET part_kind=0,text_length=NULL WHERE part_ordinal=0" },
-        .{ .check_violation, "UPDATE model_output_part SET part_kind=3,part_array=2,text_length=NULL WHERE part_ordinal=0" },
-        .{ .accepted, "UPDATE model_output_part SET part_kind=3,part_array=2,text_length=NULL,text_content_id=extras_content_id WHERE part_ordinal=0" },
-        .{ .check_violation, "UPDATE model_output_part SET part_kind=4,text_content_id=extras_content_id WHERE part_ordinal=0" },
         .{ .check_violation, "UPDATE model_output_item SET message_content_id=NULL WHERE item_kind=2" },
         .{ .check_violation, "UPDATE model_output_item SET item_kind=1,phase=0 WHERE item_kind=2" },
     }) |case| try std.testing.expectEqual(case[0], try probeConstraint(storage.sqliteDatabase(), case[1]));
@@ -146,6 +143,21 @@ test "a message's text is stored once and its parts replay as lengths of it" {
         break;
     } else return error.MissingMessage;
     try std.testing.expect(!storage.isFenced());
+}
+
+test "packed message parts require lengths and summary parts require content IDs" {
+    var buffer: [packed_parts.capacity]packed_parts.Part = undefined;
+    for ([_][]const u8{
+        "[[0,1,1,null,null,1]]",
+        "[[0,1,1,4,1,1]]",
+        "[[0,1,1,-1,null,1]]",
+        "[[0,1,0,4,null,1]]",
+        "[[0,2,3,null,null,1]]",
+        "[[0,1,4,4,1,1]]",
+        "[[0,2,4,null,1,1]]",
+    }) |invalid| try std.testing.expectError(error.CorruptStore, packed_parts.decode(0, invalid, &buffer));
+    _ = try packed_parts.decode(0, "[[0,1,0,null,null,1]]", &buffer);
+    _ = try packed_parts.decode(0, "[[0,2,3,null,1,1]]", &buffer);
 }
 
 test "a large message's parts read only their own ranges" {

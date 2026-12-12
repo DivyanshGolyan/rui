@@ -1149,8 +1149,8 @@ test "a web search that names many targets serves the first eight, keeps up to s
             var items: [counts.len][]const u8 = undefined;
             for (counts, &items) |count, *item| item.* = try manyQueries(arena, count);
             const session = try settleHostedItems(&storage, &tmp, &items);
-            try std.testing.expectEqual(@as(u64, 9 + 64 + 64), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part WHERE part_array=3", .{}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part WHERE part_array=3 AND part_ordinal>=64", .{}));
+            try store_testing.exec(&storage, "INSERT INTO model_output_page(operation_id,item_ordinal,first_ordinal,item_parts) SELECT source_operation_id,source_item_ordinal,0,item_parts FROM conversation_entry WHERE source_item_ordinal=1", .{});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM conversation_entry WHERE source_item_ordinal=1", .{});
             const activity = try store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward });
             var seen: usize = 0;
             for (activity.items[0..activity.count]) |item| switch (item.value) {
@@ -1190,29 +1190,34 @@ test "a web search that names many targets serves the first eight, keeps up to s
 test "a hosted search whose saved facts cannot have come from a settlement reads as a damaged Session, and the Store stays open" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const Corruption = struct { name: []const u8, sql: [:0]const u8, count: ?u64 = null };
+            const Corruption = struct { name: []const u8, sql: [:0]const u8, target: ?[]const u8 = null };
             const mutations = [_]Corruption{
                 .{ .name = "an action of none that holds targets", .sql = "UPDATE model_output_item SET hosted_action=0 WHERE item_ordinal=0 AND item_kind=5" },
                 .{ .name = "an action of none that holds a pattern", .sql = "UPDATE model_output_item SET hosted_action=0 WHERE item_ordinal=1 AND item_kind=5" },
-                .{ .name = "a gap before the first target", .sql = "UPDATE model_output_part SET part_ordinal=3 WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=0" },
-                .{ .name = "a gap between targets", .sql = "UPDATE model_output_part SET part_ordinal=5 WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=1" },
-                .{ .name = "a private first target", .sql = "UPDATE content SET private=1 WHERE content_id IN (SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=0)" },
-                .{ .name = "a private later target", .sql = "UPDATE content SET private=1 WHERE content_id IN (SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=1)" },
-                .{ .name = "a non-inline first target", .sql = "UPDATE content SET form=1 WHERE content_id IN (SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=0)" },
-                .{ .name = "a non-inline later target", .sql = "UPDATE content SET form=1 WHERE content_id IN (SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=1)" },
+                .{ .name = "a content part in the target list", .sql = "UPDATE conversation_entry SET item_parts='[[0,1,0,null,null,1]]' WHERE source_item_ordinal=0" },
+                .{ .name = "a gap before the first target", .sql = "UPDATE conversation_entry SET item_parts='[[1,3,0,null,null,1]]' WHERE source_item_ordinal=0" },
+                .{ .name = "a gap between targets", .sql = "UPDATE conversation_entry SET item_parts='[[0,3,0,null,null,1],[2,3,0,null,null,2]]' WHERE source_item_ordinal=0" },
+                .{ .name = "a gap past the served targets", .sql = "UPDATE model_output_page SET item_parts='[[33,3,0,null,null,1]]' WHERE first_ordinal=32" },
+                .{ .name = "a missing first page", .sql = "UPDATE conversation_entry SET item_parts=NULL WHERE source_item_ordinal=2" },
+                .{ .name = "a private first target", .sql = "UPDATE content SET private=1 WHERE digest=?1", .target = "first-target" },
+                .{ .name = "a private later target", .sql = "UPDATE content SET private=1 WHERE digest=?1", .target = "second-target" },
+                .{ .name = "a non-inline first target", .sql = "UPDATE content SET form=1 WHERE digest=?1", .target = "first-target" },
+                .{ .name = "a non-inline later target", .sql = "UPDATE content SET form=1 WHERE digest=?1", .target = "second-target" },
                 .{ .name = "a private pattern", .sql = "UPDATE content SET private=1 WHERE content_id IN (SELECT hosted_pattern_content_id FROM model_output_item WHERE item_ordinal=1 AND item_kind=5)" },
                 .{ .name = "a non-inline pattern", .sql = "UPDATE content SET form=1 WHERE content_id IN (SELECT hosted_pattern_content_id FROM model_output_item WHERE item_ordinal=1 AND item_kind=5)" },
-                .{ .name = "more targets than an item may hold", .sql = "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) " ++ sequence_to_first_argument ++
-                    "SELECT t.operation_id,t.item_ordinal,value,3,0,NULL,NULL,t.extras_content_id FROM model_output_part t CROSS JOIN sequence WHERE t.part_array=3 AND t.item_ordinal=0 AND t.part_ordinal=0 AND value>=2", .count = 65 },
+                .{ .name = "more targets than an item may hold", .sql = "INSERT INTO model_output_page(operation_id,item_ordinal,first_ordinal,item_parts) SELECT operation_id,item_ordinal,64,'[[64,3,0,null,null,1]]' FROM model_output_item WHERE item_ordinal=2 AND item_kind=5" },
             };
             var seed_tmp = std.testing.tmpDir(.{});
             defer seed_tmp.cleanup();
             var seed: Store = undefined;
             try store_testing.testingStore(case, &seed, &seed_tmp, std.testing.io);
             defer seed.close() catch unreachable;
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
             const session = try settleHostedItems(&seed, &seed_tmp, &.{
                 "{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"queries\":[\"first-target\",\"second-target\"]}}",
                 "{\"type\":\"web_search_call\",\"id\":\"ws2\",\"action\":{\"type\":\"find_in_page\",\"url\":\"site.example\",\"pattern\":\"the-pattern\"}}",
+                try manyQueries(memory.allocator(), 64),
             });
             inline for (mutations) |mutation| {
                 var tmp = std.testing.tmpDir(.{});
@@ -1222,8 +1227,8 @@ test "a hosted search whose saved facts cannot have come from a settlement reads
                 defer storage.close() catch unreachable;
                 const whole = try store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward });
                 try std.testing.expect(whole.count >= 3);
-                if (mutation.count) |count| {
-                    try store_testing.withoutForeignKeys(&storage, mutation.sql, .{count});
+                if (mutation.target) |target| {
+                    try store_testing.withoutForeignKeys(&storage, mutation.sql, .{store_testing.Blob{ .bytes = &protocol.contentDigest(target) }});
                 } else try store_testing.withoutForeignKeys(&storage, mutation.sql, .{});
                 std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward })) catch |err| {
                     std.debug.print("corruption not refused: {s}\n", .{mutation.name});
@@ -1244,10 +1249,10 @@ test "a hosted target or pattern a database team deleted reads as unavailable, a
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try settleHostedItems(&storage, &tmp, &.{
-                "{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"queries\":[\"first-target\",\"second-target\"]}}",
+                "{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"queries\":[\"first-target\",\"second-target\",\"second-target\"]}}",
                 "{\"type\":\"web_search_call\",\"id\":\"ws2\",\"action\":{\"type\":\"find_in_page\",\"url\":\"site.example\",\"pattern\":\"the-pattern\"}}",
             });
-            const first = try store_testing.queryU64(&storage, "SELECT extras_content_id FROM model_output_part WHERE part_array=3 AND item_ordinal=0 AND part_ordinal=0", .{});
+            const first = try store_testing.queryU64(&storage, "SELECT content_id FROM content WHERE digest=?1", .{store_testing.Blob{ .bytes = &protocol.contentDigest("first-target") }});
             const pattern = try store_testing.queryU64(&storage, "SELECT hosted_pattern_content_id FROM model_output_item WHERE item_ordinal=1 AND item_kind=5", .{});
             for ([_]u64{ first, pattern }) |content_id| {
                 if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
@@ -1259,10 +1264,11 @@ test "a hosted target or pattern a database team deleted reads as unavailable, a
                 .hosted_call => |hosted| switch (hosted.action.kind) {
                     .search => {
                         const served = hosted.action.targets.served();
-                        try std.testing.expectEqual(@as(usize, 2), served.len);
+                        try std.testing.expectEqual(@as(usize, 3), served.len);
                         try std.testing.expect(served[0] == .unavailable);
                         try std.testing.expectEqual(@as(u64, "second-target".len), served[1].text.length);
-                        try std.testing.expectEqual(@as(usize, 1), item.body().hosted.refs().len);
+                        try std.testing.expectEqualDeep(served[1], served[2]);
+                        try std.testing.expectEqual(@as(usize, 2), item.body().hosted.refs().len);
                         try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = session, .position = item.position, .field = 0 }));
                         var reader: content_domain.ContentReader = undefined;
                         reader.open(try storage.openActivityContent(&.{ .session = session, .position = item.position, .field = 1 }));
@@ -1324,7 +1330,6 @@ test "the step to format 96 reads a search saved as a sentence as a search with 
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT hosted_action FROM model_output_item WHERE item_kind=5", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE (hosted_action IS NOT NULL)<>(item_kind=5)", .{}));
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part WHERE part_array=3", .{}));
             var request: protocol.ActivityPage = .{};
             try request.session.set("d8mv7p");
             const page = try store_core.activityPageForTesting(&storage, .{ .session = request.session, .direction = .backward });
@@ -2262,15 +2267,107 @@ test "each readable reasoning part is its own row in operation order, encrypted 
             for (all.items[0..all.count]) |item| reasoning += @intFromBool(item.value == .reasoning);
             try std.testing.expectEqual(@as(usize, 3), reasoning);
 
-            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT text_content_id FROM model_output_part WHERE part_kind=4)", .{});
+            const deep_digest = protocol.contentDigest("deep");
+            const deep = store_testing.Blob{ .bytes = &deep_digest };
+            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE digest=?1", .{deep});
             try std.testing.expectEqual(@as(usize, 2), (try store_core.activityPageForTesting(&storage, request)).count);
-            try store_testing.exec(&storage, "UPDATE content SET private=0 WHERE content_id=(SELECT text_content_id FROM model_output_part WHERE part_kind=4)", .{});
+            try store_testing.exec(&storage, "UPDATE content SET private=0 WHERE digest=?1", .{deep});
 
-            try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT text_content_id FROM model_output_part WHERE text_content_id IS NOT NULL)", .{});
+            for (texts) |text| try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE digest=?1", .{store_testing.Blob{ .bytes = &protocol.contentDigest(text) }});
             const gone = try store_core.activityPageForTesting(&storage, request);
             try std.testing.expectEqual(@as(usize, 3), gone.count);
             for (gone.items[0..gone.count]) |item| try std.testing.expect(item.value.reasoning.content == .unavailable);
             try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "reasoning cursors cross sparse and private packed pages in both directions" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const parts = @import("../../packed_parts.zig");
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "packed-reasoning");
+            try submitTestMessage(&storage, &tmp, "packed-input", "packed-input", session.slice(), "question");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleItemsForTesting(&storage, &tmp, binding, &.{
+                \\{"type":"reasoning","id":"r1","summary":[{"type":"summary_text","text":"shown"},{"type":"summary_text","text":"hidden"}],"encrypted_content":"opaque"}
+                ,
+                \\{"type":"message","id":"m0","role":"assistant","content":[{"type":"output_text","text":"answer"}]}
+                ,
+            }, "answer");
+            const position = try store_testing.queryU64(&storage, "SELECT session_position FROM model_output_item WHERE item_kind=1", .{});
+            const shown = try store_testing.queryU64(&storage, "SELECT content_id FROM content WHERE digest=?1", .{store_testing.Blob{ .bytes = &protocol.contentDigest("shown") }});
+            const hidden = try store_testing.queryU64(&storage, "SELECT content_id FROM content WHERE digest=?1", .{store_testing.Blob{ .bytes = &protocol.contentDigest("hidden") }});
+            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{hidden});
+            const visible = [_]u64{ 0, 31, 32, 63, 64, 704 };
+            for (0..23) |index| {
+                var buffer: [parts.max_bytes]u8 = undefined;
+                var page: [parts.capacity]parts.Part = undefined;
+                var count: usize = 0;
+                for (0..parts.capacity) |offset| {
+                    const ordinal = index * parts.capacity + offset;
+                    if (ordinal == 1) continue;
+                    page[count] = .{ .ordinal = ordinal, .array = 2, .kind = 3, .text_content_id = if (std.mem.indexOfScalar(u64, &visible, ordinal) != null) shown else hidden, .extras_content_id = shown };
+                    if (ordinal == 2) page[count] = .{ .ordinal = ordinal, .array = 2, .kind = 0, .extras_content_id = shown };
+                    count += 1;
+                }
+                const bytes = try parts.encode(index, page[0..count], &buffer);
+                if (index == 0) {
+                    try store_testing.exec(&storage, "UPDATE conversation_entry SET item_parts=?1 WHERE source_operation_id=?2 AND source_item_ordinal=0", .{ bytes, binding.operation_id });
+                } else try store_testing.exec(&storage, "INSERT INTO model_output_page(operation_id,item_ordinal,first_ordinal,item_parts) VALUES(?1,0,?2,?3)", .{ binding.operation_id, index * parts.capacity, bytes });
+            }
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.reasoning), .limit = 2 };
+            try request.session.set(session.slice());
+            for ([_]bool{ true, false }) |forward| {
+                request.direction = if (forward) .forward else .backward;
+                request.position = 0;
+                request.ordinal = null;
+                var seen: usize = 0;
+                while (seen < visible.len) {
+                    const page = try store_core.activityPageForTesting(&storage, request);
+                    try std.testing.expectEqual(@as(usize, 2), page.count);
+                    for (page.items[0..page.count]) |item| {
+                        try std.testing.expectEqual(position, item.position);
+                        try std.testing.expectEqual(visible[if (forward) seen else visible.len - seen - 1], item.ordinal);
+                        seen += 1;
+                        request.position = item.position;
+                        request.ordinal = item.ordinal;
+                    }
+                    try std.testing.expectEqual(seen < visible.len, page.more);
+                }
+            }
+            try store_testing.exec(&storage, "INSERT INTO model_output_page(operation_id,item_ordinal,first_ordinal,item_parts) SELECT source_operation_id,source_item_ordinal,0,item_parts FROM conversation_entry WHERE source_operation_id=?1 AND source_item_ordinal=0", .{binding.operation_id});
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM conversation_entry WHERE source_operation_id=?1 AND source_item_ordinal=0", .{binding.operation_id});
+            request.ordinal = 32;
+            const orphan = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 2), orphan.count);
+            try std.testing.expectEqual(@as(u64, 31), orphan.items[0].ordinal);
+            try std.testing.expectEqual(@as(u64, 0), orphan.items[1].ordinal);
+            try std.testing.expect(!orphan.more);
+            request.direction = .forward;
+            request.kinds.insert(.assistant);
+            request.ordinal = 64;
+            const mixed = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(@as(usize, 2), mixed.count);
+            try std.testing.expectEqual(@as(u64, 704), mixed.items[0].ordinal);
+            try std.testing.expect(mixed.items[1].value == .assistant);
+            try std.testing.expect(!mixed.more);
+            request.kinds = .initOne(.assistant);
+            for ([_]u64{ 1, 2, 3, 100, 705, 999 }) |ordinal| {
+                request.ordinal = ordinal;
+                try std.testing.expectError(error.InvalidCursor, store_core.activityPageForTesting(&storage, request));
+                try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = session, .position = position, .ordinal = ordinal }));
+            }
+            var reader: content_domain.ContentReader = undefined;
+            reader.open(try storage.openActivityContent(&.{ .session = session, .position = position, .ordinal = 704 }));
+            defer reader.close();
+            var text: [8]u8 = undefined;
+            try std.testing.expectEqualStrings("shown", text[0..try reader.read(0, &text)]);
         }
     }.run);
 }

@@ -1476,10 +1476,20 @@ test "a Turn runs without the output text and bags a database team deleted, and 
                 if (private) {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT message_content_id FROM model_output_item WHERE message_content_id IS NOT NULL)", .{});
                 } else {
-                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT message_content_id FROM model_output_item WHERE message_content_id IS NOT NULL) " ++
-                        "OR content_id IN (SELECT extras_content_id FROM model_output_item WHERE message_content_id IS NOT NULL) " ++
-                        "OR content_id IN (SELECT text_content_id FROM model_output_part WHERE text_content_id IS NOT NULL) " ++
-                        "OR content_id IN (SELECT extras_content_id FROM model_output_part)", .{});
+                    const ids = ids: {
+                        var before: TestingPage = undefined;
+                        before.open(&storage, next);
+                        defer before.close();
+                        var history: TestingHistoryCursor = .{};
+                        _ = try history.next(&before);
+                        _ = try before.openOutput((try history.next(&before)).?.position);
+                        const summary = (try before.nextOutputPart()).?;
+                        try std.testing.expect(try before.nextOutputPart() == null);
+                        const message = try before.openOutput((try history.next(&before)).?.position);
+                        const part = (try before.nextOutputPart()).?;
+                        break :ids .{ summary.text.?.content_id, message.bag.?.content_id, part.text.?.content_id, part.bag.?.content_id };
+                    };
+                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (?1,?2,?3,?4)", ids);
                 }
                 var view: TestingPage = undefined;
                 view.open(&storage, next);

@@ -24,6 +24,7 @@ const action_read_domain = @import("action_read.zig");
 const content_domain = @import("content.zig");
 const configuration_domain = @import("configuration.zig");
 const content_parts = @import("content_parts.zig");
+const packed_parts = @import("../../packed_parts.zig");
 const input_parts = @import("../../input_parts.zig");
 const Mapped = @import("../../os/pages.zig").Mapped;
 const model_settlement_domain = @import("model_settlement.zig");
@@ -75,8 +76,8 @@ pub const HistoricalContent = struct {
         };
     }
 
-    fn bagOf(view: *RequestPage, row: anytype) error{CorruptStore}!?HistoricalContent {
-        const bag = switch (try content_domain.Field.of(row, "bag")) {
+    fn bagOf(view: *RequestPage, field: content_domain.Field) error{CorruptStore}!?HistoricalContent {
+        const bag = switch (field) {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, true),
             .unavailable => return null,
         };
@@ -557,7 +558,6 @@ pub const RequestPage = struct {
         page.items_end = 0;
         page.parts_next = 0;
         page.parts_end = 0;
-        page.parts_complete = true;
         page.tools_end = 0;
         page.tools_walk = .{};
         page.tools_from = 0;
@@ -1308,7 +1308,9 @@ const historical_entries = rsql.Read(.{
         "CASE WHEN e.entry_kind IN (3,6) THEN " ++ item_consistent_sql ++ " WHEN e.entry_kind=7 THEN owner.session_ref=e.session_ref AND " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ " ELSE " ++ entry_consistent_sql ++ " END AS consistent," ++
         "(SELECT m.sender_session_ref FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",CASE WHEN e.entry_kind=7 THEN e.source_operation_id END AS group_source," ++
-        "e.source_operation_id AS operation_id,e.source_item_ordinal AS item_ordinal,e.item_phase AS phase,e.item_omits_reasoning_text AS replay_omits_reasoning_text,e.item_part_count AS part_count" ++ itemFieldColumns() ++ " " ++
+        "e.source_operation_id AS operation_id,e.source_item_ordinal AS item_ordinal,e.item_phase AS phase,e.item_omits_reasoning_text AS replay_omits_reasoning_text,e.item_part_count AS part_count,e.item_parts," ++
+        "(SELECT p.first_ordinal FROM model_output_page p WHERE p.operation_id=e.source_operation_id AND p.item_ordinal=e.source_item_ordinal ORDER BY p.first_ordinal DESC LIMIT 1) AS last_page," ++
+        "(SELECT empty_bag.content_id FROM content empty_bag WHERE empty_bag.digest=?7 AND empty_bag.byte_length=0 AND empty_bag.private=1 AND empty_bag.form=0) AS empty_bag_id" ++ itemFieldColumns() ++ " " ++
         "FROM model_call current JOIN conversation_entry e ON e.session_ref=current.session_ref " ++
         "LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id " ++
         "LEFT JOIN turn owner_turn ON owner_turn.turn_id=owner.turn_id " ++
@@ -1320,13 +1322,13 @@ const historical_entries = rsql.Read(.{
         "OR (e.entry_kind=7 AND owner.admission_position>?3)) UNION ALL " ++
         "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("earlier.tool_set_id", "earlier.admission_position", "?6") ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
-        nullColumns(6 * item_fields.len) ++ " " ++
+        nullColumns(3 + 6 * item_fields.len) ++ " " ++
         "FROM model_call current JOIN model_call earlier ON earlier.session_ref=current.session_ref " ++
         "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision " ++
         "WHERE current.operation_id=?1 AND earlier.admission_position>?2 AND earlier.admission_position<current.admission_position " ++
         "AND (earlier.admission_position>?3 OR earlier.operation_id=?5) " ++
         std.fmt.comptimePrint("ORDER BY 1 LIMIT {d}", .{entry_batch}),
-    .Args = struct { operation: u64, after: u64, floor: u64, first_message: u64, base: u64, anchor: u64 },
+    .Args = struct { operation: u64, after: u64, floor: u64, first_message: u64, base: u64, anchor: u64, empty_digest: [32]u8 },
     .Row = struct {
         session_position: rsql.Positive,
         entry_kind: u8,
@@ -1354,6 +1356,9 @@ const historical_entries = rsql.Read(.{
         phase: ?u8,
         replay_omits_reasoning_text: ?bool,
         part_count: ?u64,
+        item_parts: ?PackedPage,
+        last_page: ?u64,
+        empty_bag_id: ?rsql.Positive,
         bag_ref: ?rsql.Positive,
         bag_length: ?u64,
         bag_digest: ?[32]u8,
@@ -1440,6 +1445,7 @@ const EntryBatch = struct {
         const page = view.page.?;
         page.keep(.batch, row.content_ref, &row.bytes);
         if (row.entry_kind == 3) {
+            page.empty_bag_id = rsql.Positive.optional(row.empty_bag_id);
             const item = &page.items[page.items_end];
             const fields = @typeInfo(Page.Item).@"struct";
             inline for (fields.field_names, fields.field_types) |name, Field| {
@@ -1469,18 +1475,12 @@ fn needsBatch(view: *RequestPage, after_position: u64) bool {
     return if (view.entries_done_after) |last| after_position < last else true;
 }
 
-fn batchLast(view: *const RequestPage) u64 {
-    return if (view.entries_end == entry_batch) view.entries[view.entries_end - 1].position else std.math.maxInt(u64);
-}
-
 const BatchRead = struct {
     entries: EntryBatch,
-    parts: Page.Parts,
     tools: Page.Tools,
     ahead: bool,
 
     const corrupt = .{
-        .{ page_parts, error.CorruptStore },
         .{ declared_tools, error.CorruptStore },
         .{ set_tools, error.CorruptStore },
     };
@@ -1492,6 +1492,8 @@ const BatchRead = struct {
         view.entries_done_after = null;
         if (view.inline_readers == 0) page.batch.count = 0;
         page.items_end = 0;
+        page.parts_next = 0;
+        page.parts_end = 0;
         const operation = view.binding.operation_id;
         read.entries = .{ .view = view, .decoded = page.decoded(historical_entries.Row) };
         a.readEach(historical_entries, .{
@@ -1501,8 +1503,8 @@ const BatchRead = struct {
             .first_message = keys.first_message,
             .base = keys.base,
             .anchor = declarationAnchor(keys),
+            .empty_digest = content_domain.empty_content.digest,
         }, entry_batch, &read.entries);
-        page.queueParts(a, view, keys, &read.parts, after_position + 1, 0);
         read.ahead = if (walk) |wanted| !page.toolsReach(wanted, 0) else false;
         if (read.ahead) page.queueTools(a, view, keys, &read.tools, walk.?, 0);
     }
@@ -1516,9 +1518,9 @@ const BatchRead = struct {
         errdefer read.discard(view);
         const page = view.page.?;
         if (read.entries.failure) |err| return err;
+        page.entry_bytes_count = page.batch.count;
         if (view.entries_end < entry_batch)
             view.entries_done_after = if (view.entries_end == 0) after_position else view.entries[view.entries_end - 1].position;
-        page.parts_complete = read.parts.past or page.parts_end < Page.part_batch;
         if (read.ahead) page.tools_complete = page.tools_end < tool_batch;
     }
 };
@@ -1550,38 +1552,35 @@ fn servedItemSql(comptime floor: []const u8, comptime base: []const u8) []const 
     return "(owner.admission_position IS NULL OR owner.admission_position>" ++ floor ++ " OR owner.operation_id=" ++ base ++ ")";
 }
 
-const page_parts = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "WITH batch AS (SELECT item.source_operation_id AS operation_id,item.source_item_ordinal AS item_ordinal,item.session_position " ++
-        "FROM model_call current JOIN conversation_entry item ON item.session_ref=current.session_ref " ++
-        "LEFT JOIN model_call owner ON owner.operation_id=item.source_operation_id " ++
-        "WHERE current.operation_id=?1 AND item.entry_kind IN (3,6) AND item.session_position>=?2 AND item.session_position<current.admission_position AND " ++
-        servedItemSql("?4", "?5") ++ " ORDER BY item.session_position " ++ std.fmt.comptimePrint("LIMIT {d}", .{entry_batch}) ++ ") " ++
-        "SELECT batch.session_position,part.part_ordinal,part.part_array,part.part_kind,part.text_length," ++
-        content_domain.Field.columns("own", "part.text_content_id") ++ "," ++ pageBytesSql("own", "own_bytes") ++ "," ++ content_domain.Field.columns("bag", "part.extras_content_id") ++ "," ++ pageBytesSql("bag", "bag_bytes") ++ " " ++
-        "FROM batch JOIN model_output_part part ON part.operation_id=batch.operation_id AND part.item_ordinal=batch.item_ordinal AND part.part_array<>3 " ++
-        content_domain.Field.join("own", "part.text_content_id") ++ content_domain.Field.join("bag", "part.extras_content_id") ++
-        "WHERE batch.session_position>?2 OR part.part_ordinal>=?3 ORDER BY batch.session_position,part.part_ordinal " ++
-        std.fmt.comptimePrint("LIMIT {d}", .{Page.part_batch}),
-    .Args = struct { operation: u64, first: u64, part: u64, floor: u64, base: u64 },
+const PackedPage = Bounded(packed_parts.max_bytes);
+const overflow_page = rsql.Read(.{
+    .sql = "SELECT p.first_ordinal,p.item_parts FROM model_output_page p WHERE p.operation_id=?1 AND p.item_ordinal=?2 AND p.first_ordinal>=?3 ORDER BY p.first_ordinal LIMIT 1",
+    .Args = struct { operation: u64, item: u64, first: u64 },
+    .Row = struct { first_ordinal: u64, item_parts: PackedPage },
+    .cardinality = .one,
+});
+
+const part_ids = packed_parts.capacity * 2;
+const part_content = rsql.Read(.{
+    .sql = blk: {
+        @setEvalBranchQuota(100_000);
+        var list: []const u8 = "";
+        for (1..part_ids + 1) |n| list = list ++ (if (n == 1) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{n});
+        break :blk "SELECT " ++ content_domain.Field.columns("c", "c.content_id") ++ "," ++ pageBytesSql("c", "c_bytes") ++ " FROM content c WHERE c.content_id IN (" ++ list ++ ")";
+    },
+    .Args = blk: {
+        @setEvalBranchQuota(100_000);
+        var names: [part_ids][]const u8 = undefined;
+        for (&names, 1..) |*name, n| name.* = std.fmt.comptimePrint("id{d}", .{n});
+        break :blk @Struct(.auto, null, &names, &@as([part_ids]type, @splat(u64)), &@splat(.{}));
+    },
     .Row = struct {
-        session_position: rsql.Positive,
-        part_ordinal: u64,
-        part_array: u8,
-        part_kind: u8,
-        text_length: ?u64,
-        own_ref: ?rsql.Positive,
-        own_length: ?u64,
-        own_digest: ?[32]u8,
-        own_private: ?bool,
-        own_form: ?u8,
-        own_bytes: ?InlineBytes,
-        bag_ref: rsql.Positive,
-        bag_length: ?u64,
-        bag_digest: ?[32]u8,
-        bag_private: ?bool,
-        bag_form: ?u8,
-        bag_bytes: ?InlineBytes,
+        c_ref: rsql.Positive,
+        c_length: ?u64,
+        c_digest: ?[32]u8,
+        c_private: ?bool,
+        c_form: ?u8,
+        c_bytes: ?InlineBytes,
     },
     .cardinality = .each,
 });
@@ -1590,10 +1589,10 @@ const Page = struct {
     row: [row_bytes]u8 align(row_align),
     items: [entry_batch]Item,
     items_end: usize,
+    empty_bag_id: ?u64,
     parts: [part_batch]Part,
     parts_next: usize,
     parts_end: usize,
-    parts_complete: bool,
     tools: [tool_batch]Tool,
     tools_end: usize,
     tools_walk: ToolWalk,
@@ -1603,17 +1602,18 @@ const Page = struct {
     results_end: usize,
     results_next: usize,
     results_complete: bool,
+    entry_bytes_count: usize,
     batch: Shelf(entry_batch * 6 + part_batch * 2 + 1),
     held: Shelf(tool_batch * 2),
     bytes: [arena_bytes]u8,
 
     const inline_bytes = page_inline_bytes;
     const Bytes = InlineBytes;
-    const part_batch = 32;
+    const part_batch = packed_parts.capacity;
 
     const arena_bytes = 128 * 1024;
 
-    const rows = .{ historical_settings.Row, historical_entries.Row, page_parts.Row, ToolRow, group_results.Row };
+    const rows = .{ historical_settings.Row, historical_entries.Row, part_content.Row, overflow_page.Row, ToolRow, group_results.Row };
     const row_align = 16;
     const row_bytes = bytes: {
         var most: usize = 0;
@@ -1667,6 +1667,8 @@ const Page = struct {
         phase: u8,
         replay_omits_reasoning_text: bool,
         part_count: u64,
+        item_parts: ?PackedPage,
+        last_page: ?u64,
         bag_ref: rsql.Positive,
         bag_length: ?u64,
         bag_digest: ?[32]u8,
@@ -1695,21 +1697,10 @@ const Page = struct {
     };
 
     const Part = struct {
-        session_position: rsql.Positive,
-        part_ordinal: u64,
-        part_array: u8,
-        part_kind: u8,
-        text_length: ?u64,
-        own_ref: ?rsql.Positive,
-        own_length: ?u64,
-        own_digest: ?[32]u8,
-        own_private: ?bool,
-        own_form: ?u8,
-        bag_ref: rsql.Positive,
-        bag_length: ?u64,
-        bag_digest: ?[32]u8,
-        bag_private: ?bool,
-        bag_form: ?u8,
+        position: u64,
+        record: packed_parts.Part,
+        own: content_domain.Field = .unavailable,
+        bag: content_domain.Field = .unavailable,
     };
 
     const Tool = struct {
@@ -1793,18 +1784,22 @@ const Page = struct {
         return if (whole.len == length) whole else null;
     }
 
-    pub const Parts = struct {
-        view: *RequestPage,
-        decoded: *page_parts.Row,
-        past: bool = false,
-        pub fn visit(parts: *Parts, row: *const page_parts.Row) bool {
-            const page = parts.view.page.?;
-            if (row.session_position.get() > batchLast(parts.view)) {
-                parts.past = true;
+    const PartContent = struct {
+        page: *Page,
+        decoded: *part_content.Row,
+        damaged: bool = false,
+
+        pub fn visit(visitor: *PartContent, row: *const part_content.Row) bool {
+            const page = visitor.page;
+            const field = content_domain.Field.of(row, "c") catch {
+                visitor.damaged = true;
                 return false;
+            };
+            page.keep(.batch, row.c_ref, &row.c_bytes);
+            for (page.parts[0..page.parts_end]) |*part| {
+                if (part.record.text_content_id == row.c_ref.get()) part.own = field;
+                if (part.record.extras_content_id == row.c_ref.get()) part.bag = field;
             }
-            page.store(.batch, row, &page.parts[page.parts_end]);
-            page.parts_end += 1;
             return true;
         }
     };
@@ -1840,14 +1835,6 @@ const Page = struct {
             .source = view.active_tool_group_source_id.?,
             .from = if (view.active_tool_group_item) |last| last + 1 else 0,
         }, result_batch, visitor);
-    }
-
-    fn queueParts(page: *Page, a: anytype, view: *RequestPage, keys: Keys, visitor: *Parts, first: u64, part: u64) void {
-        page.parts_next = 0;
-        page.parts_end = 0;
-        page.parts_complete = false;
-        visitor.* = .{ .view = view, .decoded = page.decoded(page_parts.Row) };
-        a.readEach(page_parts, .{ .operation = view.binding.operation_id, .first = first, .part = part, .floor = keys.floor, .base = keys.base }, part_batch, visitor);
     }
 
     fn queueTools(page: *Page, a: anytype, view: *RequestPage, keys: Keys, visitor: *Tools, walk: ToolWalk, ordinal: u64) void {
@@ -1964,6 +1951,11 @@ fn outputAt(view: *RequestPage, position: u64) error{CorruptStore}!HistoricalOut
     const kind = std.enums.fromInt(OutputItemKind, row.item_kind) orelse return error.CorruptStore;
     const phase = std.enums.fromInt(output_format.NeutralPhase, row.phase) orelse return error.CorruptStore;
     if (row.part_count != 0 and kind != .reasoning and kind != .message) return error.CorruptStore;
+    if (kind != .web_search_call) {
+        if ((row.part_count != 0) != (row.item_parts != null)) return error.CorruptStore;
+        const last: ?u64 = if (row.part_count > packed_parts.capacity) packed_parts.pageIndex(row.part_count - 1) * packed_parts.capacity else null;
+        if (row.last_page != last) return error.CorruptStore;
+    }
     const name = try content_domain.Field.maybe(row, "name");
     if ((name != null) != (kind == .function_call)) return error.CorruptStore;
     const message = try content_domain.Field.maybe(row, "message");
@@ -1983,7 +1975,7 @@ fn outputAt(view: *RequestPage, position: u64) error{CorruptStore}!HistoricalOut
         try HistoricalContent.of(view, try content_domain.Field.maybe(row, "call_id") orelse return error.CorruptStore, false, ""),
         try HistoricalContent.of(view, try content_domain.Field.maybe(row, "arguments") orelse return error.CorruptStore, false, "{}"),
     };
-    const bag = try HistoricalContent.bagOf(view, row);
+    const bag = try HistoricalContent.bagOf(view, try content_domain.Field.of(row, "bag"));
     view.output_parts = .{ .position = position, .operation_id = row.operation_id.get(), .item_ordinal = row.item_ordinal, .kind = kind, .count = row.part_count, .text = text };
     return .{
         .kind = kind,
@@ -1995,10 +1987,11 @@ fn outputAt(view: *RequestPage, position: u64) error{CorruptStore}!HistoricalOut
 }
 
 fn partsExhausted(view: *RequestPage) bool {
-    const position = view.output_parts.?.position;
+    const cursor = &view.output_parts.?;
+    if (cursor.next == cursor.count) return false;
     const page = view.page.?;
-    while (page.parts_next < page.parts_end and page.parts[page.parts_next].session_position.get() < position) page.parts_next += 1;
-    return page.parts_next == page.parts_end and !page.parts_complete;
+    while (page.parts_next < page.parts_end and page.parts[page.parts_next].position < cursor.position) page.parts_next += 1;
+    return page.parts_next == page.parts_end or page.parts[page.parts_next].position != cursor.position;
 }
 
 pub fn messagePartFrom(a: *ReadAccess, view: *RequestPage) !RequestPage.MessageProgress {
@@ -2032,52 +2025,86 @@ fn readHistoricalPartsHeld(self: *Store, view: *RequestPage) !void {
     return entry.finishSessionRead(Ordinary.none, partsFrom(&access, view));
 }
 
+fn appendParts(page: *Page, position: u64, first: u64, count: u64, bytes: []const u8) error{CorruptStore}!void {
+    var buffer: [packed_parts.capacity]packed_parts.Part = undefined;
+    const records = try packed_parts.decode(packed_parts.pageIndex(first), bytes, &buffer);
+    if (records.len != @min(count - first, packed_parts.capacity)) return error.CorruptStore;
+    for (records, 0..) |record, index| {
+        if (record.ordinal != first + index or record.array == 3) return error.CorruptStore;
+        page.parts[page.parts_end + index] = .{ .position = position, .record = record };
+    }
+    page.parts_end += records.len;
+}
+
 fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
     const cursor = &view.output_parts.?;
     const page = view.page.?;
-    var parts: Page.Parts = undefined;
-    page.queueParts(a, view, keysOf(view), &parts, cursor.position, cursor.next);
+    page.parts_next = 0;
+    page.parts_end = 0;
+    errdefer page.parts_end = 0;
+    if (cursor.next == 0) {
+        for (page.items[0..page.items_end]) |*item| {
+            const position = item.session_position.get();
+            if (position < cursor.position or item.part_count == 0) continue;
+            if (@min(item.part_count, packed_parts.capacity) > Page.part_batch - page.parts_end) break;
+            const bytes = if (item.item_parts) |*value| value.slice() else break;
+            appendParts(page, position, 0, item.part_count, bytes) catch break;
+            if (item.part_count > packed_parts.capacity) break;
+        }
+        if (page.parts_end == 0 or page.parts[0].position != cursor.position) return error.CorruptStore;
+    } else {
+        const row = page.decoded(overflow_page.Row);
+        const first = if (cursor.next == packed_parts.capacity) 0 else cursor.next - packed_parts.capacity + 1;
+        a.read(overflow_page, .{ .operation = cursor.operation_id, .item = cursor.item_ordinal, .first = first }, row);
+        try store_access.runAs(a, error.CorruptStore);
+        if (row.first_ordinal != cursor.next) return error.CorruptStore;
+        try appendParts(page, cursor.position, cursor.next, cursor.count, row.item_parts.slice());
+    }
+    if (view.inline_readers == 0) page.batch.count = page.entry_bytes_count;
+    for (page.parts[0..page.parts_end]) |*part| {
+        const record = &part.record;
+        if (record.text_length == null or record.extras_content_id != page.empty_bag_id) break;
+    } else return;
+    var args: part_content.Args = undefined;
+    inline for (@typeInfo(part_content.Args).@"struct".field_names, 0..) |name, index| {
+        const record = &page.parts[@min(index / 2, page.parts_end - 1)].record;
+        @field(args, name) = if (index % 2 == 0) record.extras_content_id else record.text_content_id orelse record.extras_content_id;
+    }
+    var visitor: Page.PartContent = .{ .page = page, .decoded = page.decoded(part_content.Row) };
+    a.readEachFrom(part_content, &args, part_ids, &visitor);
     try store_access.runAs(a, error.HistoricalEntryReadFailed);
-    page.parts_complete = parts.past or page.parts_end < Page.part_batch;
+    if (visitor.damaged) return error.CorruptStore;
 }
 
 fn nextPart(view: *RequestPage) error{CorruptStore}!?HistoricalPart {
     const cursor = &view.output_parts.?;
     const page = view.page.?;
-    const row = if (page.parts_next < page.parts_end and page.parts[page.parts_next].session_position.get() == cursor.position)
-        &page.parts[page.parts_next]
-    else {
-        if (cursor.next != cursor.count) return error.CorruptStore;
+    if (cursor.next == cursor.count) {
         if (cursor.text) |text| if (!text.unavailable and text.next != text.length) return error.CorruptStore;
         view.output_parts = null;
         return null;
-    };
-    if (cursor.next == cursor.count or row.part_ordinal != cursor.next) return error.CorruptStore;
-    const array = std.enums.fromInt(output_format.PartArray, row.part_array) orelse return error.CorruptStore;
-    const kind = std.enums.fromInt(output_format.PartKind, row.part_kind) orelse return error.CorruptStore;
+    }
+    const part = &page.parts[page.parts_next];
+    const row = &part.record;
+    if (row.ordinal != cursor.next) return error.CorruptStore;
+    const array = std.enums.fromInt(output_format.PartArray, row.array) orelse return error.CorruptStore;
+    const kind = std.enums.fromInt(output_format.PartKind, row.kind) orelse return error.CorruptStore;
     if (!partFits(cursor.kind, array, kind)) return error.CorruptStore;
     const text: ?HistoricalContent = switch (kind) {
-        .opaque_block => if (row.text_length != null or row.own_ref != null) return error.CorruptStore else null,
+        .opaque_block => null,
         .output_text, .refusal => ranged: {
             const length = row.text_length orelse return error.CorruptStore;
             const whole = &cursor.text.?;
-            if (row.own_ref != null) return error.CorruptStore;
             if (whole.unavailable) break :ranged HistoricalContent.unavailable(view, "");
             if (length > whole.length - whole.next) return error.CorruptStore;
             defer whole.next += length;
             break :ranged .{ .view = view, .content_id = whole.content_id, .length = length, .digest = whole.digest, .text_start = whole.next };
         },
-        .summary_text, .reasoning_text => if (row.text_length != null) return error.CorruptStore else try HistoricalContent.of(
-            view,
-            try content_domain.Field.maybe(row, "own") orelse return error.CorruptStore,
-            null,
-            "",
-        ),
+        .summary_text, .reasoning_text => try HistoricalContent.of(view, part.own, null, ""),
     };
     const neutral = cursor.replay == .neutral;
-    const bag_field = try content_domain.Field.of(row, "bag");
-    const bag = if (neutral) null else try HistoricalContent.bagOf(view, row);
-    if (kind == .opaque_block and bag == null and !neutral and bag_field == .present) return error.CorruptStore;
+    const bag = if (neutral) null else try HistoricalContent.bagOf(view, part.bag);
+    if (kind == .opaque_block and bag == null and !neutral and part.bag == .present) return error.CorruptStore;
     if (array != cursor.array) {
         if (cursor.closed[@backingInt(array) - 1]) return error.CorruptStore;
         if (cursor.array != .none) cursor.closed[@backingInt(cursor.array) - 1] = true;
