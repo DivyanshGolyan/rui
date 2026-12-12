@@ -66,7 +66,7 @@ pub const Touched = struct {
         }
     }
 
-    pub fn mayHave(self: *const Touched, id: *const Id, hint: Hint) bool {
+    fn mayHave(self: *const Touched, id: *const Id, hint: Hint) bool {
         if (self.everything) return true;
         for (self.entries[0..self.count], 0..) |*entry, index| if (std.mem.eql(u8, &entry.session, id)) return switch (hint) {
             .change => true,
