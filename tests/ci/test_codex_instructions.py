@@ -36,6 +36,14 @@ class ShippedInstructionsTest(unittest.TestCase):
                          "one\n2\nthree\n")
         self.assertEqual(codex.apply("terra-astra", upstream, codex.parse_edits("\n@ luna\n-two\n")), upstream)
 
+    def test_an_edit_matches_a_final_line_without_a_newline(self):
+        cases = (("@ luna\n-three\n+3\n", "one\nthree", "one\n3"),
+                 ("@ luna\n-\n-three\n", "one\n\nthree", "one"),
+                 ("@ luna\n-one\n+1\n", "one\nthree", "1\nthree"))
+        for edits, upstream, built in cases:
+            with self.subTest(edits=edits, upstream=upstream):
+                self.assertEqual(codex.apply("luna", upstream, codex.parse_edits("\n" + edits)), built)
+
 
 if __name__ == "__main__":
     unittest.main()
