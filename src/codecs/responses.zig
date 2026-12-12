@@ -2031,7 +2031,10 @@ test "an encoder resumed from a carry separates its next input item only after a
 
 test "every item at its longest fits max_pieces and names only handles it has" {
     const Case = struct { item: codec_abi.Item, handles: []const u8 };
-    var cases: [80]Case = undefined;
+    const efforts = std.enums.values(codec_abi.Effort).len;
+    const outputs = std.enums.values(codec_abi.OutputKind).len * std.enums.values(codec_abi.Phase).len * 2;
+    const parts = 2 * std.enums.values(codec_abi.PartKind).len;
+    var cases: [(efforts + 1) * 2 + efforts + std.enums.values(codec_abi.Author).len + outputs + parts + 13]Case = undefined;
     var count: usize = 0;
     for ([_]?codec_abi.Effort{null} ++ std.enums.values(codec_abi.Effort)) |effort| {
         cases[count] = .{ .item = .{ .settings = .{ .effort = effort, .session_affinity = @splat(0xff), .model_length = 0 } }, .handles = &.{0b1} };
@@ -2075,6 +2078,7 @@ test "every item at its longest fits max_pieces and names only handles it has" {
         cases[count] = case;
         count += 1;
     }
+    try std.testing.expectEqual(cases.len, count);
     var longest: u8 = 0;
     for (cases[0..count]) |case| for (case.handles) |handles| {
         for (std.enums.values(ToolList)) |tools| for ([_]@TypeOf(@as(Carry, undefined).input){ .unopened, .first, .comma, .owed }) |input| for ([_]bool{ false, true }) |omit| for (std.enums.values(codec_abi.PartArray)) |array| for (std.enums.values(Version)) |version| {
