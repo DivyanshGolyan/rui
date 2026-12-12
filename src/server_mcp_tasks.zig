@@ -238,6 +238,7 @@ fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results
     const request = results.allocator.create(Request) catch return unsent(entry, now);
     request.* = .{ .custody = parts.custody, .token = token, .running = undefined };
     request.running.start(results.allocator, .{
+        .storage = .{ .io = results.io, .directory = results.retention.scratch_path, .budget = results.retention.sharedBudget(), .action = entry.binding.action_id },
         .target = target,
         .client = server_settings.client,
         .request = .{ .task = .{ .method = if (entry.want == .poll) .get else .cancel, .task_id = entry.task_id.slice() } },

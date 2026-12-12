@@ -32,7 +32,6 @@ const labels: action_attempt.Labels = .{
 pub const Active = struct {
     attempt: action_attempt.Attempt = undefined,
     store: *store.Store = undefined,
-    arena: std.heap.ArenaAllocator,
     running: ?Running = null,
     profile: @import("tool_record.zig").Profile = undefined,
     sign_in_generation: ?u64 = null,
@@ -40,7 +39,6 @@ pub const Active = struct {
 
     fn freeLocal(self: *Active, allocator: std.mem.Allocator) void {
         if (self.target) |server| server.release();
-        self.arena.deinit();
         allocator.destroy(self);
     }
 
@@ -97,7 +95,7 @@ pub const Calls = struct {
     pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, servers: Servers, call: store.ReadyAction) @import("execution_turn.zig").Admission {
         self.entries.ensureUnusedCapacity(results.allocator, 1) catch return .retry_later;
         const active = results.allocator.create(Active) catch return .retry_later;
-        active.* = .{ .store = parts.store, .arena = .init(results.allocator) };
+        active.* = .{ .store = parts.store };
         const limits = callLimits(parts, servers, call.server.slice());
         active.attempt = switch (action_attempt.admit(limits.parts, call, limits.timeout_ms, labels)) {
             .attempt => |attempt| attempt,
@@ -239,7 +237,9 @@ fn preparationFailed(active: *Active, err: anyerror) void {
 }
 
 noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Active) !void {
-    const arena = active.arena.allocator();
+    var preparation = std.heap.ArenaAllocator.init(results.allocator);
+    defer preparation.deinit();
+    const arena = preparation.allocator();
     const input = try arena.create(store.ActionExecutionInput);
     try active.store.readActionExecutionInput(.mcp, active.attempt.binding, input);
     active.profile = @import("tool_record.zig").Runner.mcp.resultProfile(input.runner.mcp.bash_offered);
@@ -274,6 +274,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     };
     const now = std.Io.Clock.Timestamp.now(results.io, .awake);
     const launch_result = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
+        .storage = .{ .io = results.io, .directory = results.retention.scratch_path, .budget = results.retention.sharedBudget(), .action = active.attempt.binding.action_id },
         .target = target,
         .client = server_settings.client,
         .request = .{ .call = .{ .name = call.name, .input_schema = call.input_schema, .arguments = call.arguments, .caller = call.caller } },
@@ -368,7 +369,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
         var entries: [2]output_retention.Entry = @splat(.{});
-        var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes }, &entries);
+        var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.window_bytes }, &entries);
         defer retention.cleanupAll();
         var custody_records: [2]execution.CustodyRecord = @splat(.{});
         var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .servers = &configs }, .retention = &retention };
@@ -454,7 +455,7 @@ fn runDocsCall(reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn,
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
     var entries: [2]output_retention.Entry = @splat(.{});
-    var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes }, &entries);
+    var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.window_bytes }, &entries);
     defer retention.cleanupAll();
     var custody_records: [2]execution.CustodyRecord = @splat(.{});
     var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = &storage, .mcp_servers = .{ .servers = &configs }, .retention = &retention };
@@ -562,7 +563,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
         var retained: [2]output_retention.Entry = @splat(.{});
-        var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes }, &retained);
+        var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.window_bytes }, &retained);
         defer retention.cleanupAll();
         var custody_records: [2]execution.CustodyRecord = @splat(.{});
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = if (case == .allocation) 0 else 2 });
@@ -608,7 +609,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
                 else => return error.TestUnexpectedResult,
             };
             const active = try results.allocator.create(Active);
-            active.* = .{ .attempt = attempt, .store = &storage, .arena = .init(results.allocator) };
+            active.* = .{ .attempt = attempt, .store = &storage };
             var stop = try store.testingCompleteSessionStop("stop-preparation", session.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             if (prepare(results, host.mcp_servers, active)) |_| return error.TestUnexpectedResult else |err| {
@@ -722,7 +723,7 @@ test "MCP Result renders and retains text across outcomes and frozen offers" {
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
     var entries: [4]adapter_test_retention.Entry = @splat(.{});
-    var queue = adapter_test_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes }, &entries);
+    var queue = adapter_test_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.window_bytes }, &entries);
     defer queue.cleanupAll();
     var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = undefined, .retention = &queue };
     var host_parts: TestParts = undefined;
@@ -796,7 +797,7 @@ test "MCP Result renders and retains text across outcomes and frozen offers" {
                 if (bash_offered) try expected.writer.print("\nFull output: {s}/mcp-output-17-1.tmp\n", .{root});
                 try std.testing.expectEqualStrings(expected.written(), output);
                 if (bash_offered) {
-                    const saved = try tmp.dir.readFileAlloc(std.testing.io, "mcp-output-17-1.tmp", gpa, .limited(Running.max_answer_bytes));
+                    const saved = try tmp.dir.readFileAlloc(std.testing.io, "mcp-output-17-1.tmp", gpa, .limited(Running.window_bytes));
                     defer gpa.free(saved);
                     try std.testing.expectEqualStrings(full, saved);
                     try std.testing.expectEqual(@as(u64, full.len), used.load(.acquire));
@@ -832,7 +833,7 @@ test "MCP Result reports retention refusal without changing success" {
         var entries: [2]adapter_test_retention.Entry = @splat(.{});
         var missing_buffer: [@import("protocol.zig").max_store_bytes]u8 = undefined;
         const scratch_root = if (reason == .missing) try std.fmt.bufPrint(&missing_buffer, "{s}/missing", .{root}) else root;
-        var queue = adapter_test_retention.Queue.initialize(std.testing.io, scratch_root, .{ .used = &used, .limit = if (reason == .budget) 1 else Running.max_answer_bytes }, if (reason == .capacity) &.{} else &entries);
+        var queue = adapter_test_retention.Queue.initialize(std.testing.io, scratch_root, .{ .used = &used, .limit = if (reason == .budget) 1 else Running.window_bytes }, if (reason == .capacity) &.{} else &entries);
         defer queue.cleanupAll();
         var protected_out: ?adapter_test_retention.Spill = null;
         var protected_err: ?adapter_test_retention.Spill = null;
@@ -882,7 +883,7 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
     var entries: [1]adapter_test_retention.Entry = @splat(.{});
-    var queue = adapter_test_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.max_answer_bytes + 1024 }, &entries);
+    var queue = adapter_test_retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = Running.window_bytes + 1024 }, &entries);
     defer queue.cleanupAll();
     var host: Fixture = .{ .io = std.testing.io, .allocator = gpa, .lease = undefined, .store = undefined, .retention = &queue };
     var host_parts: TestParts = undefined;
@@ -891,7 +892,7 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
     execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
-    const response = try gpa.alloc(u8, Running.max_answer_bytes + 1024);
+    const response = try gpa.alloc(u8, Running.window_bytes + 1024);
     defer gpa.free(response);
     const Case = struct { prefix: []const u8, code: adapter_test_text.Code, status: u16 = 200 };
     for ([_]bool{ false, true }) |sse| {
@@ -907,7 +908,7 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
             .{ .prefix = "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32602,\"message\":\"bad\",\"data\":\"", .code = .failed },
         }) |case| {
             var wire: std.Io.Writer = .fixed(response);
-            const body_len = Running.max_answer_bytes + 1;
+            const body_len = Running.window_bytes + 1;
             try wire.print("HTTP/1.1 {d} Test\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n", .{ case.status, if (sse) "text/event-stream" else "application/json", body_len + @as(usize, if (sse) 6 else 0) });
             if (sse) try wire.writeAll("data: ");
             try wire.writeAll(case.prefix);
@@ -934,11 +935,11 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
             const finished = result.finish();
             try std.testing.expect(finished == .value and finished.value == .text);
             const text = finished.value.text;
-            try std.testing.expect(std.mem.indexOf(u8, text, "4194304-byte limit") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "could not keep the complete answer") != null);
             try std.testing.expect(std.mem.indexOf(u8, text, case.prefix) != null);
             try std.testing.expect(std.mem.indexOf(u8, text, "Full output: ") != null);
             result.keep();
-            const saved = try tmp.dir.readFileAlloc(std.testing.io, "mcp-output-17-1.tmp", gpa, .limited(Running.max_answer_bytes + 1024));
+            const saved = try tmp.dir.readFileAlloc(std.testing.io, "mcp-output-17-1.tmp", gpa, .limited(Running.window_bytes + 1024));
             defer gpa.free(saved);
             try std.testing.expect(std.mem.endsWith(u8, saved, answer.bytes));
             try std.testing.expectEqualStrings(text[0..adapter_test_text.excerpt_bytes], saved[0..adapter_test_text.excerpt_bytes]);
@@ -1078,8 +1079,7 @@ test "MCP retained response follows the actual delivery outcome" {
             execution_state.custody.detach(token) catch unreachable;
             execution_state.custody.cleanupComplete(token) catch unreachable;
         }
-        var active: Active = .{ .attempt = attempt, .arena = .init(allocator), .profile = @import("tool_record.zig").Runner.mcp.resultProfile(true) };
-        defer active.arena.deinit();
+        var active: Active = .{ .attempt = attempt, .profile = @import("tool_record.zig").Runner.mcp.resultProfile(true) };
         switch (case) {
             .direct_stop => {
                 const source = (try storage.nextCoreWork(.fromFree(2, true))).?.action;
@@ -1155,5 +1155,60 @@ test "an MCP call takes its server's background threshold, never included, and a
         const limits = Calls.callLimits(host, connections, case.name);
         try std.testing.expectEqual(case.after, limits.parts.background_after_ms);
         try std.testing.expectEqual(case.timeout, limits.timeout_ms);
+    }
+}
+
+test "MCP large JSON and event replies share scratch with retained output and release raw storage" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var transport: @import("mcp/Transport.zig") = undefined;
+    try transport.init(gpa, io, .{});
+    defer transport.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [protocol.max_store_bytes]u8 = undefined;
+    const root = path[0..try tmp.dir.realPath(io, &path)];
+    var used: std.atomic.Value(u64) = .init(0);
+    var entries: [1]adapter_test_retention.Entry = @splat(.{});
+    const size = 4 * 1024 * 1024 + 1;
+    var queue = adapter_test_retention.Queue.initialize(io, root, .{ .used = &used, .limit = 3 * size }, &entries);
+    defer queue.cleanupAll();
+    const results: tool_result.Results = .{ .io = io, .allocator = gpa, .retention = &queue };
+    const payload = try gpa.alloc(u8, size);
+    defer gpa.free(payload);
+    @memset(payload, 'x');
+    @memcpy(payload[size - 4 ..], "tail");
+    const json = try std.fmt.allocPrint(gpa, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{{\"resultType\":\"complete\",\"isError\":false,\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}}}", .{payload});
+    defer gpa.free(json);
+    for ([_]bool{ false, true }) |sse| {
+        const prefix = if (sse) "data: " else "";
+        const suffix = if (sse) "\n\n" else "";
+        const response = try std.fmt.allocPrint(gpa, "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n{s}{s}{s}", .{ if (sse) "text/event-stream" else "application/json", prefix.len + json.len + suffix.len, prefix, json, suffix });
+        defer gpa.free(response);
+        var script: adapter_test_script = .{ .reply = response };
+        try script.start();
+        defer script.stop();
+        var running: Running = undefined;
+        var input = adapterTestInput(&transport, script.port);
+        input.storage = .{ .io = io, .directory = root, .budget = queue.sharedBudget(), .action = 17 };
+        try running.start(gpa, input, 0);
+        {
+            defer running.deinit();
+            const ended = try adapterTestDrive(&running);
+            try std.testing.expectEqual(json.len, used.load(.acquire));
+            const result = try results.create(17, .{ .excerpt_bytes = adapter_test_text.excerpt_bytes, .retain = true });
+            defer result.destroy();
+            try std.testing.expectEqual(adapter_test_text.Code.succeeded, renderResult(result, ended).code);
+            const finished = result.finish();
+            try std.testing.expect(std.mem.indexOf(u8, finished.value.text, "Full output: ") != null);
+            result.keep();
+            try std.testing.expectEqual(json.len + payload.len, used.load(.acquire));
+        }
+        try std.testing.expectEqual(payload.len, used.load(.acquire));
+        const saved = try tmp.dir.readFileAlloc(io, "mcp-output-17-1.tmp", gpa, .limited(size + 1));
+        defer gpa.free(saved);
+        try std.testing.expectEqualSlices(u8, payload, saved);
+        queue.cleanupAll();
+        try std.testing.expectEqual(0, used.load(.acquire));
     }
 }

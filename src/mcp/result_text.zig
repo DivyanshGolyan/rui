@@ -5,7 +5,6 @@ const result_parts = @import("result_parts.zig");
 const auth_machine = @import("auth_machine.zig");
 
 pub const excerpt_bytes = 10_000;
-pub const max_answer_bytes = 4 * 1024 * 1024;
 pub const Code = enum { succeeded, failed, spawn_failed, indeterminate, cancelled };
 pub const Ending = union(enum) {
     outcome: reply.CallOutcome,
@@ -124,7 +123,7 @@ pub fn render(sink: anytype, ended: Ended) !Code {
         .oversized, .truncated => |answer| {
             if (code == .indeterminate) try out.writeAll("Outcome unknown: ");
             if (ended.ended == .oversized) {
-                try out.print("The MCP server's answer was larger than the {d}-byte limit; the retained prefix follows.", .{max_answer_bytes});
+                try out.writeAll("Rui could not keep the complete answer from the MCP server. The retained prefix follows.");
             } else {
                 try out.writeAll("The MCP connection closed before the answer was complete; the retained prefix follows.");
             }
@@ -269,7 +268,7 @@ test "result_text classification covers every ending and certainty boundary" {
         var out: std.Io.Writer = .fixed(&buffer);
         try std.testing.expectEqual(case.code, classify(ending));
         try std.testing.expectEqual(case.code, try renderText(&out, .{ .server_name = "test", .ended = ending }));
-        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "larger than") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "could not keep the complete answer") != null);
         try std.testing.expect(std.mem.endsWith(u8, out.buffered(), case.prefix));
         if (case.code == .indeterminate) try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "not retried") != null);
     }

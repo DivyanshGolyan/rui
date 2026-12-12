@@ -7414,8 +7414,7 @@ test "aggregate custody reconciles MCP and slots and rejects tokens shared acros
     const action_token = custody.reserve().?;
     var action_permit: store_module.ActionDispatchPermit = .{ .binding = .{ .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } };
     const action_binding = try custody.attach(action_token, &action_permit);
-    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding }, .arena = .init(std.testing.allocator) };
-    defer active.arena.deinit();
+    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding } };
     var mcp: server_mcp.Calls = .{};
     defer mcp.entries.deinit(std.testing.allocator);
     try mcp.entries.append(std.testing.allocator, &active);

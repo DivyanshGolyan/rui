@@ -599,6 +599,124 @@ test "MCP stdio Listing settles complete pages across EOF and rejects incomplete
     }
 }
 
+test "MCP stdio grows with live tickets and routes replies in reverse order" {
+    const connection = try begin(probe_script ++
+        \\i=2
+        \\while [ "$i" -le 66 ]; do IFS= read -r request || exit 13; i=$((i+1)); done
+        \\while [ "$i" -gt 2 ]; do
+        \\  i=$((i-1))
+        \\  printf '{"jsonrpc":"2.0","id":%d,"result":{"ticket":%d}}\n' "$i" "$i"
+        \\done
+    , null, 1);
+    defer connection.deinit();
+    try ready(connection);
+    var tickets: [65]Connection.Ticket = undefined;
+    for (&tickets) |*ticket| ticket.* = try queueCall(connection, "{}");
+    for (tickets) |ticket| try dispatch(connection, ticket);
+    for (tickets) |ticket| {
+        var buffer: [64]u8 = undefined;
+        try expectReply(connection, ticket, try std.fmt.bufPrint(&buffer, "{{\"ticket\":{d}}}", .{ticket.id}));
+    }
+    try testing.expect(!connection.hasTickets());
+}
+
+test "MCP stdio preserves a split ID-last listing across call cancellation and bounds discovery" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.posix.PATH_MAX]u8 = undefined;
+    var used: std.atomic.Value(u64) = .init(0);
+    const storage: @import("AnswerCapture.zig").Storage = .{ .io = io, .directory = path[0..try tmp.dir.realPath(io, &path)], .action = 1, .budget = .{ .used = &used, .limit = 6 * 1024 * 1024 } };
+    const Case = enum { complete, oversized, abandoned, sibling };
+    inline for ([_]Case{ .complete, .oversized, .abandoned, .sibling }) |case| {
+        const connection = try begin(probe_script ++
+            \\IFS= read -r call && IFS= read -r list || exit 13
+            \\
+        ++ (if (case == .sibling) "printf '%s' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{'\n" else "printf '%s' '{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[]},'\n") ++
+            \\printf '%32768s' ''
+            \\IFS= read -r cancel || exit 14
+            \\
+        ++ (if (case == .oversized) std.fmt.comptimePrint("awk 'BEGIN {{ for (i=0; i<{d}; i++) printf \" \" }}'\nIFS= read -r gate || exit 15\n", .{Connection.max_frame_bytes}) else "") ++
+            \\printf '%s\n' '"id":3}'
+        , null, 1);
+        defer connection.deinit();
+        try ready(connection);
+        const call = try connection.queueWithStorage(.{ .call = .{ .name = "hello", .arguments = "{}", .caller = caller } }, storage);
+        try dispatch(connection, call);
+        const list = try connection.queue(.{ .list = null });
+        while (used.load(.acquire) == 0) {
+            connection.step(0);
+            try testing.expect(connection.state() == .ready);
+            if (used.load(.acquire) == 0) try waitForPipe(connection);
+        }
+        if (comptime case == .sibling) {
+            try testing.expect(connection.partialReply(call) != null);
+            try testing.expect(connection.partialReply(list) == null);
+            continue;
+        }
+        try testing.expect(connection.partialReply(list) != null);
+        connection.discard(call, 0);
+        try testing.expect(used.load(.acquire) > 0);
+        switch (case) {
+            .complete => try expectReply(connection, list, "{\"tools\":[]}"),
+            .oversized => {
+                while (used.load(.acquire) <= Connection.max_frame_bytes) {
+                    connection.step(0);
+                    try testing.expect(connection.state() == .ready);
+                    if (used.load(.acquire) <= Connection.max_frame_bytes) try waitForPipe(connection);
+                }
+                try testing.expect(connection.partialReply(list) == null);
+                const gate = try connection.queue(.{ .list = null });
+                try expectLoss(connection, list, .possibly_sent, .frame_too_large);
+                connection.discard(gate, 0);
+            },
+            .sibling => unreachable,
+            .abandoned => connection.discard(list, 0),
+        }
+        try testing.expectEqual(0, used.load(.acquire));
+        try testing.expect(!connection.hasTickets());
+    }
+}
+
+test "MCP stdio charges frames while held and transfers mapped answers without losing other tickets" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.posix.PATH_MAX]u8 = undefined;
+    var used: std.atomic.Value(u64) = .init(0);
+    const storage: @import("AnswerCapture.zig").Storage = .{ .io = io, .directory = path[0..try tmp.dir.realPath(io, &path)], .action = 1, .budget = .{ .used = &used, .limit = 6 * 1024 * 1024 } };
+    const connection = try begin(probe_script ++
+        \\IFS= read -r first && IFS= read -r second || exit 13
+        \\printf '%s' '{"jsonrpc":"2.0","result":{"content":[],"padding":"'
+        \\awk 'BEGIN { for (i = 0; i < 4194400; i++) printf "x" }'
+        \\printf '%s\n' '"},"id":3}'
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"done":true}}'
+    , null, 1);
+    defer connection.deinit();
+    try ready(connection);
+    const request: Connection.Request = .{ .call = .{ .name = "hello", .arguments = "{}", .caller = caller } };
+    var empty = storage;
+    empty.budget.limit = 0;
+    try testing.expectError(error.QueueFull, connection.queueWithStorage(request, empty));
+    const first = try connection.queueWithStorage(request, storage);
+    const second = try connection.queueWithStorage(request, storage);
+    try testing.expect(used.load(.acquire) > 0);
+    try dispatch(connection, first);
+    try dispatch(connection, second);
+    try testing.expectEqual(0, used.load(.acquire));
+    try expectReply(connection, first, "{\"done\":true}");
+    var complete = try take(connection, second);
+    try testing.expect(complete == .reply);
+    {
+        defer complete.reply.deinit();
+        try testing.expectEqual(Connection.FrameExtent.complete, complete.reply.extent);
+        try testing.expect(complete.reply.bytes.len > Connection.max_frame_bytes);
+        try testing.expectEqual(complete.reply.bytes.len, used.load(.acquire));
+        try testing.expect(std.mem.endsWith(u8, complete.reply.bytes, "\"id\":3}"));
+    }
+    try testing.expectEqual(0, used.load(.acquire));
+}
+
 test "MCP stdio listing renews inactivity for a partial frame and for the next page" {
     try partialListing("{\"jsonrpc\":\"2.0\",\"id\":2,", "\"result\":{\"tools\":[],\"nextCursor\":\"next\"}}");
     try partialListing("{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[]", ",\"nextCursor\":\"next\"},\"id\":2}");
@@ -678,25 +796,4 @@ test "MCP stdio split call replies cannot keep a silent listing alive" {
     try testing.expect(pending.advance(12000) == .waiting);
     try testing.expect(pending.expired(12000));
     try expectReply(connection, second, "{\"id\":2}");
-}
-
-test "MCP stdio grows with live tickets and routes replies in reverse order" {
-    const connection = try begin(probe_script ++
-        \\i=2
-        \\while [ "$i" -le 66 ]; do IFS= read -r request || exit 13; i=$((i+1)); done
-        \\while [ "$i" -gt 2 ]; do
-        \\  i=$((i-1))
-        \\  printf '{"jsonrpc":"2.0","id":%d,"result":{"ticket":%d}}\n' "$i" "$i"
-        \\done
-    , null, 1);
-    defer connection.deinit();
-    try ready(connection);
-    var tickets: [65]Connection.Ticket = undefined;
-    for (&tickets) |*ticket| ticket.* = try queueCall(connection, "{}");
-    for (tickets) |ticket| try dispatch(connection, ticket);
-    for (tickets) |ticket| {
-        var buffer: [64]u8 = undefined;
-        try expectReply(connection, ticket, try std.fmt.bufPrint(&buffer, "{{\"ticket\":{d}}}", .{ticket.id}));
-    }
-    try testing.expect(!connection.hasTickets());
 }
