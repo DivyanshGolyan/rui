@@ -1,4 +1,5 @@
 const std = @import("std");
+const obligation_rule = @import("obligation_rule.zig");
 const readiness_rule = @import("readiness_rule.zig");
 const turn_policy = @import("turn_policy.zig");
 
@@ -155,9 +156,7 @@ pub fn owed(state: State) ?Owed {
     if (state.tree) return null;
     const turn: ?u64 = if (state.turn) |turn| turn.admitted orelse return null else null;
     const queued: ?u64 = if (state.queue) |queue| (queue.at orelse return null).earliest else null;
-    if (turn == null) return .{ .since = queued };
-    if (queued == null) return .{ .since = turn };
-    return .{ .since = @min(turn.?, queued.?) };
+    return .{ .since = obligation_rule.since(.{ .open_turn = turn, .queued_input = queued }) };
 }
 
 pub fn agrees(stored: State, derived: State) bool {
