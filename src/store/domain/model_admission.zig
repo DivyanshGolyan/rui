@@ -2063,8 +2063,8 @@ pub const AdmitModel = struct {
                 const fits = if (decided.uncovered) |bytes| bytes < decided.args.limit else false;
                 if (comptime @import("builtin").is_test) {
                     const args = decided.args;
-                    r.write(pressure_oracle, .{ .session = args.session, .covered = args.covered, .frontier = args.frontier, .results = args.results, .uncovered = decided.uncovered, .cutoff = args.cutoff, .first = args.first });
                     if (!fits) r.write(within_pressure, args);
+                    r.write(pressure_oracle, .{ .session = args.session, .covered = args.covered, .frontier = args.frontier, .results = args.results, .uncovered = decided.uncovered, .cutoff = args.cutoff, .first = args.first });
                 } else if (!fits) return error.CompactionDue;
             },
         };
