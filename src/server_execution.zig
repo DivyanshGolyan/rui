@@ -2452,10 +2452,9 @@ noinline fn runFindTools(run: *Run, input: *const store_module.CoreActionInput) 
 }
 
 fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
-    var asked: [@import("host_settings.zig").max_mcp_servers]server_mcp_relist.Relist.Asked = undefined;
-    const count = run.execution.askMcpLists(null, &asked);
+    const asked = try run.execution.askMcpLists(arena, null);
     var out: std.Io.Writer.Allocating = .init(arena);
-    try find_tools.writeReload(&out.writer, asked[0..count]);
+    try find_tools.writeReload(&out.writer, asked);
     return out.written();
 }
 
@@ -7045,7 +7044,7 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta" })});
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7072,9 +7071,9 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
 
-    try std.testing.expectEqual(@as(u64, 1), owner.asks[0].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), owner.rows[0].ask_generation.load(.acquire));
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
-    try std.testing.expectEqual(@as(u64, 2), owner.asks[0].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 2), owner.rows[0].ask_generation.load(.acquire));
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings(reload_asked_one, try reloadText(&storage, session, input.binding.action_id, &text));
     try std.testing.expect(!storage.isFenced());
@@ -7117,7 +7116,7 @@ test "a reload while a list is in flight folds into the next list, one extra lis
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, same, &.{ same, same });
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7167,7 +7166,7 @@ test "a reload does not hold back a later core Action in another Session" {
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7255,7 +7254,7 @@ test "a find_tools reload with words reports the asks, then the loaded tools, an
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7288,7 +7287,7 @@ test "a find_tools reload with words reports the asks, then the loaded tools, an
     const revisions = try testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()});
 
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
-    try std.testing.expectEqual(@as(u64, 2), owner.asks[0].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 2), owner.rows[0].ask_generation.load(.acquire));
     var text: [512]u8 = undefined;
     const bytes = try reloadText(&storage, session, input.binding.action_id, &text);
     try std.testing.expect(std.mem.startsWith(u8, bytes, reload_asked_one ++ "\nLoaded these tools; they are available on your next request:\n"));
@@ -7308,7 +7307,7 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, listOf(&.{"alpha"}), &.{});
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7336,7 +7335,7 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings("Rui could not find tools: words must be a string. Nothing was loaded.", try reloadText(&storage, session, input.binding.action_id, &text));
-    try std.testing.expectEqual(@as(u64, 1), owner.asks[0].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), owner.rows[0].ask_generation.load(.acquire));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -7352,7 +7351,7 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     defer mcp_client.deinit();
     try fixture.start(&mcp_client, same, &.{ same, same, same });
     defer fixture.script.stop();
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);
@@ -7379,7 +7378,7 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
     var failing_report: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.WriteFailed, findToolsReload(&run, failing_report.allocator()));
-    try std.testing.expectEqual(@as(u64, 2), owner.asks[0].load(.acquire));
+    try std.testing.expectEqual(@as(u64, 2), owner.rows[0].ask_generation.load(.acquire));
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
@@ -7393,7 +7392,7 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
         }
         try std.testing.expectEqual(execution_turn.Admission.retry_later, admission);
     }
-    try std.testing.expect(owner.asks[0].load(.acquire) >= 3);
+    try std.testing.expect(owner.rows[0].ask_generation.load(.acquire) >= 3);
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings(reload_asked_one, try reloadText(&storage, session, input.binding.action_id, &text));
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
@@ -7777,7 +7776,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
     try server.attach(&mcp_client);
     var servers = [_]server_mcp_settings.Server{server};
-    var owner = server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     var storage: store_module.Store = undefined;
     try testing.testingStoreToolSet(&storage, &tmp, io, null);

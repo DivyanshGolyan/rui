@@ -556,7 +556,7 @@ fn runTask(case: TaskCase) !void {
     var replacement: Script = .{ .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}"), .more = &.{task_done} };
     if (changed) try replacement.start();
     defer if (changed) replacement.stop();
-    var owner = @import("server_mcp_relist.zig").Relist.init(allocator, &servers, 1);
+    var owner = try @import("server_mcp_relist.zig").Relist.init(allocator, &servers, 1);
     defer owner.deinit();
     if (case == .live_remove or changed) owner.enableLive(std.testing.io, &host.mcp_servers);
     var active: mcp.Calls = .{};
