@@ -175,7 +175,8 @@ test "a draft is ready once a model is chosen and its connection is served, and 
 test "a draft's settings and footer show one effort once creation can go ahead" {
     const codex = Connection.parse("codex").?;
     const claude = Connection.parse("claude").?;
-    const efforts = "@cf/deepseek-ai/deepseek-v4-flash-0731";
+    const efforts = "gpt-6.1-sol";
+    try std.testing.expect(!model_catalog.find(model_catalog.shipped, efforts).?.efforts.eql(.{}));
     const Case = struct { model: []const u8, effort: ?session_line.ReasoningEffort, saved: ?session_line.ReasoningEffort, served: Connection, pending: bool, shown: ?session_line.ReasoningEffort };
     const cases = [_]Case{
         .{ .model = "", .effort = .high, .saved = null, .served = codex, .pending = false, .shown = null },
