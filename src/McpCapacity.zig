@@ -20,7 +20,7 @@ refresh: bool = false,
 
 pub fn init(io: std.Io, room: usize, servers: []const settings.Server) Self {
     var self = Self{ .io = io, .room = room };
-    for (servers) |server| self.counts.getPtr(if (server.transport == .stdio) .child else .startup_http).* += 1;
+    for (servers) |*server| self.counts.getPtr(server.capacityUse()).* += 1;
     return self;
 }
 
