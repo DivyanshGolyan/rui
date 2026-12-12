@@ -375,18 +375,25 @@ pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
 }
 
 pub const fence_bytes = blk: {
-    var n = "UPDATE store SET commit_seq=IF(epoch= AND commit_seq=,commit_seq+1,NULL) WHERE slot=1;".len + 2 * 20;
+    var n = "UPDATE store SET commit_seq=IF(epoch= AND commit_seq=,commit_seq+1,NULL) WHERE slot=1;".len + 2 * 20 + fence_guard.len;
     for (engine.issued_identities) |issued| n += ",=".len + issued.mark().len + 20;
     break :blk n;
 };
 
 // MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
 // server runs nothing after it in the message.
+const fence_refused: u16 = 1048;
+// MySQL: an UPDATE that matches no row is not an error, so a deleted store row would let COMMIT run. ROW_COUNT()
+// is the UPDATE's changed rows; anything but 1 hands JSON_EXTRACT an empty document, error 3141, which stops the
+// message before COMMIT.
+const fence_guard = "DO JSON_EXTRACT(IF(ROW_COUNT()=1,'1',''),'$');";
+const guard_refused: u16 = 3141;
+
 fn writeSave(s: *State) !void {
     const w = s.connection.batch();
     try w.print("UPDATE store SET commit_seq=IF(epoch={d} AND commit_seq={d},commit_seq+1,NULL)", .{ s.epoch, s.commit_seq });
     if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, value| try w.print("," ++ issued.mark() ++ "={d}", .{value - 1});
-    try w.writeAll(" WHERE slot=1;");
+    try w.writeAll(" WHERE slot=1;" ++ fence_guard);
     try s.connection.writeCommit();
 }
 
@@ -394,14 +401,16 @@ pub fn trackIssued(self: *Mysql, counters: *const engine.Marks) void {
     self.state.issued = counters;
 }
 
-fn fenceResult(stepped: Failure!u64, code: u16) Failure!void {
-    const changed = stepped catch |err| return if (err == error.StatementFailed and code == 1048) error.OwnershipLost else err;
-    if (changed != 1) return error.OwnershipLost;
+fn fenceResult(stepped: Failure!u64, code: u16) Failure!u64 {
+    return stepped catch |err| if (err == error.StatementFailed and (code == fence_refused or code == guard_refused)) error.OwnershipLost else err;
 }
 
 fn stepFence(self: *Mysql) Failure!void {
-    const stepped = self.stepWrite();
-    fenceResult(stepped, self.state.last_error.code) catch |err| return self.keepFailure(err);
+    const updated = self.stepWrite();
+    const changed = fenceResult(updated, self.state.last_error.code) catch |err| return self.keepFailure(err);
+    const guarded = self.stepWrite();
+    _ = fenceResult(guarded, self.state.last_error.code) catch |err| return self.keepFailure(err);
+    if (changed != 1) return self.keepFailure(error.OwnershipLost);
 }
 
 fn keepFailure(self: *Mysql, err: Failure) Failure {
