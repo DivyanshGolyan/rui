@@ -13,7 +13,7 @@ pub fn hostCompactsSql(comptime session: []const u8, comptime revision: []const 
         " AND (hc.compaction_instructions_content_id IS NOT NULL OR hc.codec IN (" ++ summarizingCodecsSql() ++ ")))";
 }
 
-pub fn hostCompacts(codec: provider_name.Codec, has_instructions: bool) bool {
+fn hostCompacts(codec: provider_name.Codec, has_instructions: bool) bool {
     return has_instructions or codecs.summarizes(codec);
 }
 
