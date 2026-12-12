@@ -6,6 +6,7 @@ const schema = @import("schema.zig");
 const rsql = @import("rsql.zig");
 const isBounded = @import("../bounded.zig").isBounded;
 pub const Mysql = @import("engine/Mysql.zig");
+pub const RowCheck = struct { rows: u64, at_most: bool };
 
 pub const Kind = @import("../store_target.zig").Kind;
 
@@ -116,19 +117,18 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn fits(e: *Engine, comptime S: type, args: *const S.Args, now: i64, extra: usize) Failure!bool {
+    pub inline fn fits(e: *Engine, comptime S: type, args: *const S.Args, now: i64, check: ?RowCheck) Failure!bool {
         return switch (e.*) {
             .sqlite => true,
-            .mysql => |*s| s.fits(S, args, now, extra),
+            .mysql => |*s| s.fits(S, args, now, check != null),
         };
     }
 
-    pub const row_guard_bytes = Mysql.row_guard_bytes;
-
-    pub inline fn guardRows(e: *Engine, rows: u64, at_most: bool) bool {
+    pub inline fn bindWrite(e: *Engine, statement: ?Statement, comptime S: type, args: *const S.Args, now: i64, check: ?RowCheck) Failure!bool {
+        try e.bind(statement, S, args, now);
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.guardRows(rows, at_most),
+            .mysql => |*s| if (check) |c| s.guardRows(c) else false,
         };
     }
 

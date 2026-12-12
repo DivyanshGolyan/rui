@@ -258,9 +258,7 @@ fn refuses(comptime expect: rsql.Expect) bool {
     };
 }
 
-const RowGuard = struct { rows: u64, at_most: bool };
-
-fn rowGuard(comptime expect: rsql.Expect, target: anytype) ?RowGuard {
+fn rowCheck(comptime expect: rsql.Expect, target: anytype) ?engine.RowCheck {
     if (comptime refuses(expect)) return null;
     return switch (expect) {
         .exact => |exact| .{ .rows = exact.rows, .at_most = false },
@@ -853,21 +851,20 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .sqlite => .sqlite,
                 .mysql => |*mysql| mysql.loopPlanner(now),
             }, args);
-            const guard = if (comptime S.kind == .write and !reads_only) rowGuard(S.expect, target) else null;
-            const fits = a.store.engine.fits(S, args, now, if (guard != null) engine.Engine.row_guard_bytes else 0) catch |err| {
+            const check = if (comptime S.kind == .write and !reads_only) rowCheck(S.expect, target) else null;
+            const fits = a.store.engine.fits(S, args, now, check) catch |err| {
                 a.failure = err;
                 return false;
             };
             if (pass_plan.flushBefore(0, max_queued, false, fits)) a.pass();
             const slot = a.reserve() orelse return false;
             slot.* = .{ .statement = statement, .run = runner, .target = target };
-            a.store.engine.bind(statement, S, args, now) catch |err| {
+            slot.guarded = a.store.engine.bindWrite(statement, S, args, now, check) catch |err| {
                 a.store.engine.discard(statement);
                 a.failure = err;
                 return false;
             };
             slot.borrowed = .of(S.Args, args);
-            if (guard) |g| slot.guarded = a.store.engine.guardRows(g.rows, g.at_most);
             if (comptime S.kind == .write and !reads_only) if (refuses(S.expect) or !slot.guarded) a.store.engine.keepCommitOut();
             a.queued += 1;
             return true;

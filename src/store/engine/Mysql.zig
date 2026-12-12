@@ -367,9 +367,9 @@ pub fn noteIdentityPass(self: *Mysql) void {
     if (is_test) self.state.testing_shape.identity_passes += 1;
 }
 
-pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, extra: usize) Failure!bool {
+pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, guarded: bool) Failure!bool {
     try self.check();
-    const n = extra + try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
+    const n = (if (guarded) row_guard_bytes else 0) + try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
     if (self.state.long_query) return false;
     return self.state.connection.batchLen() == 0 or n + 1 <= self.state.connection.batchRoom();
 }
@@ -391,14 +391,14 @@ fn rowGuard(comptime compare: []const u8) []const u8 {
 }
 const guard_refused: u16 = 3141;
 const fence_guard = std.fmt.comptimePrint(rowGuard("="), .{1});
-pub const row_guard_bytes = rowGuard("<=").len + 20;
+const row_guard_bytes = rowGuard("<=").len + 20;
 
-pub fn guardRows(self: *Mysql, rows: u64, at_most: bool) bool {
+pub fn guardRows(self: *Mysql, expected: engine.RowCheck) bool {
     const s = self.state;
     if (s.long_query) return false;
     if (row_guard_bytes > s.connection.batchRoom()) return false;
     const w = s.connection.batch();
-    (if (at_most) w.print(comptime rowGuard("<="), .{rows}) else w.print(comptime rowGuard("="), .{rows})) catch return false;
+    (if (expected.at_most) w.print(comptime rowGuard("<="), .{expected.rows}) else w.print(comptime rowGuard("="), .{expected.rows})) catch return false;
     return true;
 }
 
