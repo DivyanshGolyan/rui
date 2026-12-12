@@ -3868,7 +3868,7 @@ fn expectReplayedForTesting(request: []const u8, history: []const std.json.Value
 }
 
 test "a persistent reasoning turn replays every item OpenAI sent, in order" {
-    const sse = @embedFile("codecs/fixtures/persistent-reasoning/turn.sse");
+    const sse = @embedFile("codecs/fixtures/persistent-reasoning/turn.sse") ++ "\n";
     var items: [8][]const u8 = undefined;
     const sent = sentItemsForTesting(sse, &items);
     try std.testing.expectEqual(@as(usize, 6), sent.len);
@@ -3892,7 +3892,7 @@ test "a persistent reasoning turn replays every item OpenAI sent, in order" {
 }
 
 test "a persistent reasoning compaction replays the items after its last anchor, in order" {
-    const sse = @embedFile("codecs/fixtures/persistent-reasoning/compaction.sse");
+    const sse = @embedFile("codecs/fixtures/persistent-reasoning/compaction.sse") ++ "\n";
     var items: [16][]const u8 = undefined;
     const sent = sentItemsForTesting(sse, &items);
     try std.testing.expectEqual(@as(usize, 9), sent.len);
