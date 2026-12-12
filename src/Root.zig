@@ -1436,6 +1436,44 @@ test "Root resumes the open chat from the list by key or click without closing i
     try std.testing.expectEqual(@as(usize, 0), owner.closes);
 }
 
+test "Root delivers sidebar typing once to the visible chat draft unless search owns it" {
+    const Receiver = struct {
+        text: std.ArrayList(u8) = .empty,
+        fn take(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, _: app_input.Effects.Delivery) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.text.appendSlice(ctx.alloc, input.key_press.text.?);
+        }
+    };
+    const list: vxfw.Text = .{ .text = "List" };
+    const chat: vxfw.Text = .{ .text = "Chat" };
+    for ([_]u16{ split_at - 1, split_at }) |width| for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |searching| for ([_][]const u8{ "abc z", " z", "界!", "/" }) |text| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        var search: @import("overview_search.zig").Search = .{};
+        if (searching) _ = search.step(.{ .open = open });
+        var overview: Receiver = .{};
+        var session: Receiver = .{};
+        var root: Self = .{
+            .overview = list.widget(),
+            .list = list.widget(),
+            .session = if (open) chat.widget() else null,
+            .size = .{ .width = width, .height = 40 },
+            .input = .{ .area = .list, .field = .feed },
+            .search = &search,
+            .overview_keys = .{ .context = &overview, .take = Receiver.take },
+            .session_keys = .{ .context = &session, .take = Receiver.take },
+        };
+        try @import("testing/app_events.zig").send(&ctx, text, root.widget(), root.widget());
+        const typing = width >= split_at and open and !searching;
+        try std.testing.expectEqualStrings(if (typing) text else "", session.text.items);
+        try std.testing.expectEqualStrings(if (typing) "" else text, overview.text.items);
+        try std.testing.expectEqual(typing, root.input.draftFocused());
+        try std.testing.expectEqual(!typing, root.input.listFocused());
+        if (typing) try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(chat.widget()));
+    };
+}
+
 test "App root hands list activation unchanged to its one core" {
     const Selection = struct {
         calls: usize = 0,

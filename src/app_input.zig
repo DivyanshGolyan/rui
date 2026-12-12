@@ -771,8 +771,9 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
         .{ .layers = &.{.sign_in_over_settings}, .events = &.{.close_sign_in}, .layer = .settings },
         .{ .layers = &.{.settings}, .events = &.{.printable}, .layer = .main, .area = .main },
         .{ .layers = &.{.settings}, .events = &.{.escape}, .layer = .main },
-        .{ .layers = &.{.main}, .areas = &.{ .settings_row, .button }, .events = &.{ .printable, .escape, .tab, .paste_start }, .area = .main },
-        .{ .layers = &.{.main}, .areas = &.{ .main, .list }, .events = &.{ .printable, .escape, .tab, .paste_start } },
+        .{ .layers = &.{.main}, .events = &.{.printable}, .area = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .settings_row, .button }, .events = &.{ .escape, .tab, .paste_start }, .area = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .main, .list }, .events = &.{ .escape, .tab, .paste_start } },
         .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .printable, .escape } },
         .{ .layers = &.{ .settings, .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .enter, .tab, .paste_start, .paste_end, .wheel, .key_release, .back_to_list, .list_click, .click_list, .chat_click, .focus_input, .focus_feed } },
         .{ .layers = &.{.main}, .events = &.{ .enter, .paste_end, .wheel, .key_release } },
@@ -1082,7 +1083,7 @@ pub fn sui4PasteOwnership() !void {
         try std.testing.expectEqual(!overview, start.route == .session);
         try std.testing.expect(state.pasting);
         for (paste) |_| {
-            const text = step(&state, facts, .{ .key = .{ .intent = null } });
+            const text = step(&state, facts, .{ .key = .{ .printable = true } });
             try std.testing.expectEqual(start.route, text.route);
         }
         const end = step(&state, facts, .paste_end);
