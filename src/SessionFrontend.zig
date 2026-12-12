@@ -672,7 +672,7 @@ fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
         const known = self.knownServed();
         return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending()) });
     }
-    return self.line.footer(.{ .home = self.home, .served = &served, .updating = info_save.currentUnknown(self.panel.saveEffect(), self.panel.footerEdit()) });
+    return self.line.footer(.{ .home = self.home, .served = &served, .updating = self.panel.currentUnknown() });
 }
 
 fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
@@ -11856,6 +11856,10 @@ test "chat footer accepted effort preserves the meter during refresh" {
         try std.testing.expectEqualStrings("gpt-5.5", self.footerFacts().?.model);
         try std.testing.expectEqual(model_capability.ReasoningEffort.high, self.footerFacts().?.effort.?);
         try std.testing.expect((try rowWith(held, "Configured.")) == null);
+        self.toPanel(.message_sent);
+        try std.testing.expectEqualStrings("Updating…", self.footerFacts().?.model);
+        try std.testing.expect(self.footerFacts().?.effort == null);
+        try std.testing.expect(self.panel.footerEdit());
     }
 }
 

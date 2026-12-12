@@ -5,7 +5,7 @@ const info_save = @import("chat_info_save.zig");
 pub const Panel = struct {
     open: bool = false,
     save: info_save.Effect = .idle,
-    footer_edit: bool = false,
+    footer: enum { ordinary, picker, sent } = .ordinary,
     status: chat_status.Status = .{},
 
     pub const Event = union(enum) {
@@ -23,6 +23,16 @@ pub const Panel = struct {
 
     pub fn update(self: *Panel, event: Event) Effect {
         const awaited = info_save.awaitingCurrent(self.save);
+        const transition: ?info_save.Event = switch (event) {
+            .save => |step| step,
+            .served => .status_refreshed,
+            else => null,
+        };
+        if (transition) |step| {
+            self.save = info_save.step(self.save, step);
+            if (step == .started) self.footer = if (step.started == .footer_edit) .picker else .ordinary;
+            if (!info_save.saving(self.save)) self.footer = .ordinary;
+        }
         return switch (event) {
             .open => {
                 self.open = true;
@@ -33,7 +43,6 @@ pub const Panel = struct {
                 return .none;
             },
             .save => |step| {
-                self.advanceSave(step);
                 return switch (step) {
                     .edit_done => if (info_save.awaitingCurrent(self.save)) self.status.update(.ask) else .none,
                     .receipt_observed => self.status.update(.ask),
@@ -42,11 +51,13 @@ pub const Panel = struct {
             },
             .ask => self.status.update(.ask),
             .served => {
-                self.advanceSave(.status_refreshed);
                 return self.status.update(.served);
             },
             .command_started => self.status.update(.{ .command_started = .{ .panel_open = self.open, .awaited = awaited } }),
-            .message_sent => self.status.update(.{ .message_sent = .{ .awaited = awaited } }),
+            .message_sent => {
+                if (self.footer == .picker) self.footer = .sent;
+                return self.status.update(.{ .message_sent = .{ .awaited = awaited } });
+            },
             .stored => self.status.update(.stored),
         };
     }
@@ -63,14 +74,12 @@ pub const Panel = struct {
         return self.status.page();
     }
 
-    fn advanceSave(self: *Panel, event: info_save.Event) void {
-        self.save = info_save.step(self.save, event);
-        if (event == .started) self.footer_edit = event.started == .footer_edit;
-        if (!info_save.saving(self.save)) self.footer_edit = false;
+    pub fn footerEdit(self: *const Panel) bool {
+        return self.footer != .ordinary;
     }
 
-    pub fn footerEdit(self: *const Panel) bool {
-        return self.footer_edit;
+    pub fn currentUnknown(self: *const Panel) bool {
+        return info_save.currentUnknown(self.save, self.footer == .picker);
     }
 
     pub fn saveEffect(self: *const Panel) info_save.Effect {
