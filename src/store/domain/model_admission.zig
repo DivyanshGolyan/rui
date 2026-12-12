@@ -2069,7 +2069,7 @@ pub const AdmitModel = struct {
                 const fits = if (decided.uncovered) |bytes| bytes < decided.args.limit else false;
                 if (comptime @import("builtin").is_test) {
                     const args = decided.args;
-                    std.debug.print("PRESSURE-DEBUG covered={d} frontier={d} results={d} uncovered={?d}\n", .{ args.covered, args.frontier, args.results, decided.uncovered });
+                    std.debug.print("PRESSURE-DEBUG covered={d} frontier={d} results={d} uncovered={?d} sel={d}/{d}/{d} cut={d} first={d}\n", .{ args.covered, args.frontier, args.results, decided.uncovered, selection.message_bytes, selection.message_parts, selection.skill_bytes, args.cutoff, args.first });
                     r.write(pressure_oracle, .{ .session = args.session, .covered = args.covered, .frontier = args.frontier, .results = args.results, .uncovered = decided.uncovered, .cutoff = args.cutoff, .first = args.first });
                     if (!fits) r.write(within_pressure, args);
                 } else if (!fits) return error.CompactionDue;
