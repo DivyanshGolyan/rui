@@ -10,6 +10,7 @@ const session_id = @import("../session_id.zig");
 const action_domain = @import("domain/action.zig");
 const change_ring = @import("../change_ring.zig");
 const session_state = @import("../session_state.zig");
+const migrations = @import("migrations.zig");
 const wire_request = @import("../wire_request.zig");
 const output_format = @import("../output_format.zig");
 const output_decode = @import("../output_decode.zig");
@@ -713,6 +714,7 @@ fn rederiveHeads(storage: *Store) !void {
         }
     }
     try syncStates(storage, arena);
+    try rawExec(storage, migrations.history_totals_backfill, .{});
 }
 
 fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {

@@ -221,7 +221,6 @@ const PickedSession = struct { session: []const u8 };
 fn pickedSelection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
     const chosen = try reads.chosen(kind, gate) orelse return null;
-    std.debug.print("CHOSEN-DEBUG {any}\n", .{chosen.weight});
     return .{
         .session = context.session,
         .first_admission = .of(chosen.first_admission),
@@ -1660,7 +1659,6 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         }, opening.bound);
         if (opening.skills != 0) r.writeCount(project_skills, .{ .session = session, .turn_id = turn_id, .first_admission = opening.first_admission }, opening.skills);
         positions.addedInput(opening.weight);
-        std.debug.print("OPEN-DEBUG weight={any} bound={d} skills={d}\n", .{ opening.weight, opening.bound, opening.skills });
     }
     if (opening.instructions != 0) {
         r.writeCount(project_instructions, .{
@@ -1734,7 +1732,6 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
 }
 
 fn queueSelection(reader: anytype, kind: ModelAdmissionKind, found: *runnable_selection.Result, row: *SelectedRow, facts_found: *store_access.Found) void {
-    std.debug.print("SQL-SELECTION-DEBUG\n", .{});
     switch (kind) {
         .message => {
             reader.read(runnable_selection, .{}, found);
@@ -1989,7 +1986,6 @@ pub const AdmitModel = struct {
                         .cutoff = selection.cutoff.get(),
                         .first = first_admission,
                     };
-                    std.debug.print("FACTS-DEBUG totals={any} agents={d} instr={d} base={d} sel={d}/{d}/{d} turn={?d} retry={}\n", .{ historyTotals(facts), facts.agents_md_bytes, facts.instructions_bytes, facts.baseline_instructions_bytes, selection.message_bytes, selection.message_parts, selection.skill_bytes, selection.turn_id, selection.session_retry });
                     weighed = switch (history_totals.uncovered(historyTotals(facts), .{
                         .covered = coverage.covered,
                         .frontier = coverage.frontier,
@@ -2000,10 +1996,7 @@ pub const AdmitModel = struct {
                         .parts = selection.message_parts,
                     })) {
                         .unknown => .{ .plain = args },
-                        .parts => blk: {
-                            std.debug.print("DECIDE-DEBUG parts\n", .{});
-                            break :blk .{ .decided = .{ .args = args, .uncovered = null } };
-                        },
+                        .parts => .{ .decided = .{ .args = args, .uncovered = null } },
                         .bytes => |bytes| .{ .decided = .{ .args = args, .uncovered = bytes } },
                     };
                 },
@@ -2076,7 +2069,6 @@ pub const AdmitModel = struct {
                 const fits = if (decided.uncovered) |bytes| bytes < decided.args.limit else false;
                 if (comptime @import("builtin").is_test) {
                     const args = decided.args;
-                    std.debug.print("PRESSURE-DEBUG covered={d} frontier={d} results={d} uncovered={?d} sel={d}/{d}/{d} cut={d} first={d}\n", .{ args.covered, args.frontier, args.results, decided.uncovered, selection.message_bytes, selection.message_parts, selection.skill_bytes, args.cutoff, args.first });
                     r.write(pressure_oracle, .{ .session = args.session, .covered = args.covered, .frontier = args.frontier, .results = args.results, .uncovered = decided.uncovered, .cutoff = args.cutoff, .first = args.first });
                     if (!fits) r.write(within_pressure, args);
                 } else if (!fits) return error.CompactionDue;
