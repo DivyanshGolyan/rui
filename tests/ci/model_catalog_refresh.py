@@ -1,10 +1,3 @@
-"""Regenerate the shipped model catalog, src/model_catalog_snapshot.zig, from models.dev.
-
-    python3 tests/ci/model_catalog_refresh.py [--source API_JSON] [--zig PATH]
-
-Downloads https://models.dev/api.json (or reads API_JSON), runs `zig build model-catalog`, and exits 3 when
-the model facts changed. When only the source name and digest changed, it restores the old file and exits 0.
-"""
 import argparse
 import datetime
 import re
@@ -38,7 +31,7 @@ def summary(old, new):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description="Regenerate src/model_catalog_snapshot.zig from models.dev; exit 3 when its model facts changed.")
     parser.add_argument("--source", type=Path)
     parser.add_argument("--zig", default="zig")
     args = parser.parse_args(argv)
