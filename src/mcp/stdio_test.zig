@@ -598,3 +598,37 @@ test "MCP stdio Listing settles complete pages across EOF and rejects incomplete
         try testing.expect(!connection.hasTickets());
     }
 }
+
+test "MCP stdio listing renews inactivity for a partial frame and for the next page" {
+    const Pending = @import("offered.zig").Pending;
+    const connection = try begin(probe_script ++
+        \\IFS= read -r first || exit 1
+        \\printf '%s' '{"jsonrpc":"2.0","id":2,'
+        \\IFS= read -r gate || exit 2
+        \\printf '%s\n' '"result":{"tools":[],"nextCursor":"next"}}'
+        \\IFS= read -r second || exit 3
+        \\printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"tools":[]}}'
+    , null, 29);
+    defer connection.deinit();
+    try ready(connection);
+    const pending = Pending.start(testing.allocator, .{ .stdio = connection }, "fixture", test_client, 0) orelse return error.OutOfMemory;
+    defer pending.finish();
+    for ([_]u64{ 9000, 18000 }) |now| {
+        while (true) {
+            connection.step(now);
+            try testing.expect(pending.advance(now) == .waiting);
+            if (!pending.expired(now + 9000)) break;
+            try waitForPipe(connection);
+        }
+        try testing.expect(pending.expired(now + 10000));
+        if (now == 9000) _ = try connection.queue(.{ .list = null });
+    }
+    while (true) {
+        connection.step(27000);
+        switch (pending.advance(27000)) {
+            .listed => return,
+            .failed => return error.ConnectionLost,
+            .waiting => try waitForPipe(connection),
+        }
+    }
+}
