@@ -582,17 +582,17 @@ fn instructionsBytesSql(comptime where: []const u8) []const u8 {
 }
 
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
-    return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
+    return "s.revision,s.provider,settings.codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
         compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
         "s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id," ++ tool_offer.stale_sql ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
         compaction_writer.hostWroteSql("current") ++ " AS latest_host," ++
-        "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") AS instructions," ++
+        "CASE WHEN s.revision=1 THEN 0 ELSE (SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") END AS instructions," ++
         agents_md_domain.pendingCountSql(session) ++ " AS agents_md," ++ operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
-        instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision>" ++ appliedFrontierSql(session) ++ " AND r.instructions_updated=1") ++ " AS instructions_bytes," ++
-        instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
+        "CASE WHEN s.revision=1 THEN 0 ELSE " ++ instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision>" ++ appliedFrontierSql(session) ++ " AND r.instructions_updated=1") ++ " END AS instructions_bytes," ++
+        "coalesce(baseline.byte_length,0) AS baseline_instructions_bytes," ++
         agents_md_domain.pendingBytesSql(session) ++ " AS agents_md_bytes," ++
         "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts," ++
         "s_state.effort_binding,s_state.effort_revision,s_state.effort_first,s_state.effort_last,s_state.effort_override," ++
@@ -600,7 +600,9 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
 }
 
 fn factsJoinsSql(comptime session: []const u8) []const u8 {
-    return tool_offer.lane_join_sql ++ "LEFT JOIN turn latest ON latest.turn_id=(SELECT t.turn_id FROM turn t @index(turn_session_latest) " ++
+    return " LEFT JOIN session_revision settings ON settings.session_ref=s.session_ref AND settings.revision=s.revision " ++
+        content_domain.Field.join("baseline", "CASE WHEN s.revision=1 THEN settings.instructions_content_id ELSE (SELECT r.instructions_content_id FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=1) END") ++
+        tool_offer.lane_join_sql ++ "LEFT JOIN turn latest ON latest.turn_id=(SELECT t.turn_id FROM turn t @index(turn_session_latest) " ++
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1) " ++
         "LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision " ++

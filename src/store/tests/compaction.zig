@@ -1116,6 +1116,49 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
     }.run);
 }
 
+test "admission counts baseline instruction bytes once until deleted, even after replacement" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const Baseline = enum { below, above, deleted };
+            for ([_]bool{ false, true }) |replace| for (std.enums.values(Baseline)) |scenario| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+                var initial = try completeConfiguration("config", "", workspace, "model-a");
+                try initial.configuration.compaction_trigger.value.set("1000");
+                initial.configuration.output_reservation.state = .value;
+                try initial.configuration.output_reservation.value.set("1");
+                const baseline: [4000]u8 = @splat('x');
+                initial.configuration.instructions = try testingBytesContent(&tmp, "baseline", if (scenario == .below) baseline[0..2400] else &baseline);
+                defer initial.removeTemporaryContent(std.testing.io) catch unreachable;
+                const session = (try storage.configure(&initial, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "seed");
+                const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});
+                if (replace) {
+                    var patch: wire_request.ConfigureCommand = .{};
+                    try patch.key.set("replace");
+                    try patch.session.set(session.slice());
+                    patch.configuration.instructions = try testingBytesContent(&tmp, "replacement", "");
+                    defer patch.removeTemporaryContent(std.testing.io) catch unreachable;
+                    try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+                }
+                try submitTestMessage(&storage, &tmp, "two", "two", session.slice(), "pending");
+                if (scenario == .deleted) {
+                    const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session_revision WHERE session_ref=?1 AND revision=1", .{session.slice()});
+                    try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id=?1", .{content});
+                }
+                const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try std.testing.expectEqual(if (scenario == .above) ModelOperationKind.compaction else ModelOperationKind.assistant_response, try storage.modelOperationKind(next));
+            };
+        }
+    }.run);
+}
+
 test "built-in instructions contribute to unanchored pressure but not eligible usage" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
