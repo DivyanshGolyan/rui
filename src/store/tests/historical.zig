@@ -257,16 +257,25 @@ test "a view's page holds the outputs its entries name under no floor, a deeper 
             const deeper = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(deeper));
             try store_testing.setHistoryFloorForTesting(&storage, deeper.operation_id, "second", 1);
-            const floored = try walk(&storage, deeper, &buffer);
+            var frozen: [4096]u8 = undefined;
+            const floored = try walk(&storage, deeper, &frozen);
             try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, floored, "dropped"));
             try std.testing.expect(std.mem.startsWith(u8, floored, "first;compaction{"));
             try std.testing.expect(std.mem.endsWith(u8, floored, kept_output ++ "third;"));
 
             try settleCompactionForTesting(&storage, &tmp, deeper, &.{.compaction});
             const successor = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqualStrings(floored, try walk(&storage, deeper, &buffer));
             const inherited = try walk(&storage, successor, &buffer);
             try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, inherited, "dropped"));
             try std.testing.expect(std.mem.indexOf(u8, inherited, kept_output ++ "third;compaction{") != null);
+
+            const surviving = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_call WHERE operation_id=?1", .{base.operation_id});
+            try store_testing.handDelete(&storage, "DELETE FROM model_call WHERE operation_id=?1", .{deeper.operation_id});
+            var view: TestingPage = undefined;
+            view.open(&storage, successor);
+            defer view.close();
+            try std.testing.expectEqual(surviving, (try view.coverage()).frontier);
         }
     }.run);
 }
@@ -1112,6 +1121,51 @@ fn expectSelectedCompound(storage: *Store, binding: AttemptBinding, expected: us
     try std.testing.expectEqual(expected, found);
 }
 
+fn compoundAt(storage: *Store, binding: AttemptBinding) !bool {
+    var view: TestingPage = undefined;
+    view.open(storage, binding);
+    defer view.close();
+    _ = try view.coverage();
+    return view.page.compound_inputs;
+}
+
+test "historical compound detection matches the full scan after Session state deletion" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const parts = [_]store_testing.MessagePart{ .{ .bytes = "one" }, .{ .bytes = "two" } };
+            for (1..3) |message_parts| for (1..3) |result_parts| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, "compound-config", "bypass");
+                try store_testing.submitTestMessageParts(&storage, &tmp, "compound-message", session.slice(), parts[0..message_parts]);
+                const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try settleCallsForTesting(&storage, &tmp, source, "compound-output", &.{.{
+                    .item_id = "compound-item",
+                    .name = "bash",
+                    .encoded_call_id = "compound-call",
+                    .decoded_call_id = "compound-call",
+                    .encoded_arguments = "{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run command\\\"}",
+                    .decoded_arguments = "{\"cmd\":\"true\",\"description\":\"Run command\"}",
+                }});
+                const action = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
+                try store_testing.settleTestActionParts(&storage, &tmp, action, parts[0..result_parts]);
+                const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const before = try compoundAt(&storage, source);
+                const after = try compoundAt(&storage, continuation);
+                try std.testing.expectEqual(message_parts > 1, before);
+                try std.testing.expectEqual(message_parts > 1 or result_parts > 1, after);
+                try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{session.slice()});
+                try std.testing.expectEqual(before, try compoundAt(&storage, source));
+                try std.testing.expectEqual(after, try compoundAt(&storage, continuation));
+                try std.testing.expect(!storage.isFenced());
+            };
+        }
+    }.run);
+}
+
 test "historical compound detection follows compatible base floors own floors and retained first Messages" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1167,6 +1221,10 @@ test "historical compound detection ignores Messages beyond the frozen cutoff" {
             const frozen = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try store_testing.submitTestMessageParts(&storage, &tmp, "compound-frozen-late", session.slice(), &.{ .{ .bytes = "late a" }, .{ .bytes = "late b" } });
             try expectSelectedCompound(&storage, frozen, 0);
+            try settleItemsForTesting(&storage, &tmp, frozen, &.{"{\"type\":\"message\",\"id\":\"frozen-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
+            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try expectSelectedCompound(&storage, next, 1);
+            try std.testing.expect(!try compoundAt(&storage, frozen));
         }
     }.run);
 }

@@ -1117,10 +1117,18 @@ pub const RecordSeal = struct {
     pub fn committed(_: *const RecordSeal) Result {}
 };
 
-const selected_base_sql = compaction_writer.newestBaseSql("current.session_ref", "current.admission_position");
+const selected_base_sql = "CASE WHEN s_state.context_base_position=0 THEN NULL " ++
+    "ELSE coalesce(" ++
+    "(SELECT saved.operation_id FROM model_call saved @index(model_call_admission) " ++
+    "WHERE saved.session_ref=current.session_ref AND saved.admission_position=s_state.context_base_position " ++
+    "AND saved.admission_position<current.admission_position AND saved.purpose=1 AND " ++
+    store_schema.resolutionIs("saved.resolution_code", .compacted) ++ " LIMIT 1)," ++
+    compaction_writer.newestBaseSql("current.session_ref", "current.admission_position") ++ ") END";
 
-const base_anchors_from = "FROM model_output_item anchor @index(model_output_compaction_anchor) ";
-const base_anchors_where = "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base");
+const anchor_sql = "(SELECT CASE WHEN count(*)=1 AND count(bag.content_id)=1 THEN min(anchor.session_position) END " ++
+    "FROM model_output_item anchor @index(model_output_compaction_anchor) " ++
+    "LEFT JOIN content bag ON bag.content_id=coalesce(anchor.extras_content_id,anchor.message_content_id) " ++
+    "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base") ++ ")";
 
 const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
 const first_message_sql = "CASE WHEN coalesce(current.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
@@ -1130,10 +1138,9 @@ const output_boundary = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT current.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
         "current.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
-        "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchors," ++
-        "(SELECT min(anchor.session_position) " ++ base_anchors_from ++ base_anchors_where ++ ") AS anchor_position," ++
-        "(SELECT count(*) " ++ base_anchors_from ++ base_anchors_where ++ " AND " ++ content_domain.Field.stored("coalesce(anchor.extras_content_id,anchor.message_content_id)") ++ ") AS anchor_bags," ++
+        "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
         first_message_sql ++ " AS first_message," ++
+        "CASE WHEN s_state.history_entry_parts=0 AND s_state.history_result_parts=0 THEN 0 ELSE " ++
         "EXISTS(SELECT 1 FROM conversation_entry message " ++
         "WHERE message.session_ref=current.session_ref AND message.entry_kind=1 AND message.session_position<current.admission_position " ++
         "AND " ++ content_domain.Field.isParts("message.content_id") ++ " AND (message.session_position>" ++ selected_floor_sql ++ " OR message.session_position=(" ++ first_message_sql ++ "))) OR " ++
@@ -1141,11 +1148,13 @@ const output_boundary = rsql.Read(.{
         "LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
         "WHERE source.session_ref=current.session_ref AND source.admission_position>" ++ selected_floor_sql ++ " " ++
         "AND source.admission_position<current.admission_position AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
-        "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<current.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ ") AS compound_inputs," ++
+        "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<current.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ ") END AS compound_inputs," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.tool_set_id", "current.admission_position", "0") ++ ") AS declares_after_previous," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.tool_set_id", "0", "0") ++ ") AS declares_alone," ++
         "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=current.session_ref AND previous.admission_position<current.admission_position) AS previous_position " ++
-        "FROM model_call current LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++
+        "FROM model_call current " ++
+        "LEFT JOIN session_state s_state ON s_state.session_ref=current.session_ref " ++
+        "LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++
         "JOIN session_revision current_revision ON current_revision.session_ref=current.session_ref AND current_revision.revision=current.settings_revision " ++
         "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
         "WHERE current.operation_id=?1",
@@ -1163,9 +1172,7 @@ const output_boundary = rsql.Read(.{
         base_provider: ?connection.Name,
         base_codec: ?provider_name.Codec,
         base_model: ?Bounded(model_capability.max_model_bytes),
-        anchors: u64,
         anchor_position: ?rsql.Positive,
-        anchor_bags: u64,
         first_message: u64,
         compound_inputs: bool,
         declares_after_previous: bool,
@@ -1181,7 +1188,7 @@ fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error
     view.current_declares = .{ .after_previous = row.declares_after_previous, .alone = row.declares_alone, .previous_position = row.previous_position };
     view.selected_base = if (row.operation_id) |id| id.get() else 0;
     view.output_frontier = row.frontier;
-    view.anchor = if (row.anchors == 1 and row.anchor_bags == 1) (row.anchor_position orelse return error.CorruptStore).get() else null;
+    view.anchor = if (row.anchor_position) |position| position.get() else null;
     if (view.selected_base != 0 and view.anchor == null) return error.CorruptStore;
     const request = replay_wire.bindingOf(replay_wire.wireOf(row.current_provider, row.current_codec), row.current_model.slice());
     const recipe = replay_recipe.Recipe.select(request, if (row.operation_id != null) .{
