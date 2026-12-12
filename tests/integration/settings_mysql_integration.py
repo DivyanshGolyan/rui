@@ -270,8 +270,14 @@ def main():
         assert ready(host) == store_id, "the Store id changed across a Host restart"
         assert frame_host.post(sock, "inspect-session", request)["session"]["reference"] == session
         private(host)
-        connection = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'")
-        assert connection.isdecimal(), "expected one Host connection"
+        def sole_owner():
+            connection = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'")
+            assert connection.isdecimal(), f"expected one Host connection, got {connection.splitlines()}"
+            owner = sql(f"SELECT IS_USED_LOCK('{database}')")
+            assert owner == connection, f"Host connection {connection} does not own the Store lock: {owner!r}"
+            return connection
+
+        connection = sole_owner()
         sql(f"KILL CONNECTION {connection}")
         def served():
             with contextlib.suppress(OSError, AssertionError):
@@ -279,28 +285,35 @@ def main():
             return False
         host_process.wait_for(served, "the Host to serve again after its MySQL connection was killed", timeout=10)
         assert host.poll() is None, f"a lost connection ended the Host: {frame_host.output(host)!r}"
-        sql(f"UPDATE {database}.store SET epoch=epoch+1 WHERE slot=1")
-        code = None
-        for _ in range(5):
-            connection = sql(f"SELECT ID FROM information_schema.PROCESSLIST WHERE DB='{database}'")
-            assert connection.isdecimal(), "expected one Host connection"
-            sql(f"KILL CONNECTION {connection}")
-            with contextlib.suppress(OSError, AssertionError):
-                frame_host.post(sock, "inspect-session", request)
-            try:
-                code = host.wait(timeout=5)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        assert code == 1, f"a fenced MySQL Store exited {code}, not 1: {frame_host.output(host)!r}"
-        out, err = frame_host.output(host)
-        assert b"internal_unexpected" not in err, f"a fenced Host was reported as an internal fault: {err!r}"
-        lines = out.decode().splitlines()
-        assert len(lines) == 2 and lines[0].startswith("ready ") and json.loads(lines[1])["rui_start_error"]["code"] == "store_fenced", \
-            f"missing named store_fenced exit: stdout={out!r} stderr={err[-4000:]!r}"
+        replacement = sole_owner()
+        assert replacement != connection, "the Host did not replace its killed MySQL connection"
+
+        def expect_fenced(child):
+            code = child.wait(timeout=20)
+            assert code == 1, f"a fenced MySQL Store exited {code}, not 1: {frame_host.output(child)!r}"
+            out, err = frame_host.output(child)
+            assert b"internal_unexpected" not in err, f"a fenced Host was reported as an internal fault: {err!r}"
+            lines = out.decode().splitlines()
+            assert len(lines) == 2 and lines[0].startswith("ready ") and json.loads(lines[1])["rui_start_error"]["code"] == "store_fenced", \
+                f"missing named store_fenced exit: stdout={out!r} stderr={err[-4000:]!r}"
+            released()
+
+        advance = f"UPDATE {database}.store SET epoch=epoch+1 WHERE slot=1"
+        sql(f"LOCK TABLES {database}.store WRITE;{advance};KILL CONNECTION {replacement};UNLOCK TABLES")
+        with contextlib.suppress(OSError, AssertionError):
+            frame_host.post(sock, "inspect-session", request)
+        expect_fenced(host)
+
+        host = launch(good)
+        assert ready(host) == store_id
+        sole_owner()
+        sql(advance)
+        with contextlib.suppress(OSError, AssertionError):
+            frame_host.post(sock, "configure", dict(create, key="mysql-epoch-probe"))
+        expect_fenced(host)
         preferences_bridge(rui, root / "preferences-bridge", good["store"], os.environ)
         released()
-        print("MySQL settings document: readiness, Session round trip, stable id, selector repair and refusal, private credentials, mysql_login, mysql_unreachable, store_locked, stdin close, lost connection redone, store_fenced")
+        print("MySQL settings document: readiness, Session round trip, stable id, selector repair and refusal, private credentials, mysql_login, mysql_unreachable, store_locked, stdin close, lost connection redone, store_fenced on reconnect and write")
     finally:
         primary = sys.exception()
         cleanup_errors = []
