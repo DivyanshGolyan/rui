@@ -739,7 +739,7 @@ test "a claim knows a model call's tool group closed once its state holds every 
     }
 }
 
-test "a Session's open Turn, model call, Action count and continuation come from its state" {
+test "a Session's open Turn, model call, Action count, continuation and first waiting input come from its state" {
     const unresolved: readiness_rule.Current = .{ .own = true, .resolution = .unresolved, .retry_due_at_ms = 0, .attempt_ordinal = 1, .proposals = 0, .calls = 0, .unanswered = 0, .unbound = 0 };
     var resolved = unresolved;
     resolved.resolution = .{ .resolved = .answer };
@@ -755,7 +755,8 @@ test "a Session's open Turn, model call, Action count and continuation come from
         .{ .state = .{ .open_actions = 2 }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 2 } },
         .{ .state = .{ .turn = turn(null) }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
         .{ .state = .{ .turn = turn(unresolved), .open_actions = 1 }, .open = .{ .turn_id = 7, .call_id = 11, .action_count = 1 } },
-        .{ .state = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0 } },
+        .{ .state = .{ .turn = turn(resolved), .queue = .{ .first = 5, .last = 6 } }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0, .queue_first = 5 } },
+        .{ .state = .{ .queue = .{ .first = 8, .last = 9, .skills = 2 } }, .open = .{ .turn_id = 0, .call_id = 0, .action_count = 0, .queue_first = 8 } },
         .{ .state = .{ .turn = continuing }, .open = .{ .turn_id = 7, .call_id = 0, .action_count = 0, .continues = true } },
     };
     for (cases) |case| try std.testing.expectEqual(case.open, openOf(case.state));
@@ -937,4 +938,15 @@ test "a stored state agrees with a derived one except where it lost an admitted_
     try std.testing.expect(!agrees(queued, other));
     try std.testing.expect(!agrees(.idle, .in_tree));
     try std.testing.expect(agrees(.in_tree, .idle));
+}
+
+test "the waiting queue's skill total grows with each admitted input, keeps what a partial take leaves and empties with the queue" {
+    var state = transition(State.idle, .{ .input_admitted = .{ .admission = 5, .at = 105 } });
+    state = transition(state, .{ .input_admitted = .{ .admission = 6, .at = 106, .skills = 2 } });
+    state = transition(state, .{ .input_admitted = .{ .admission = 7, .at = 107, .skills = 1 } });
+    try std.testing.expectEqual(@as(u64, 3), state.queue.?.skills);
+    const partial = transition(state, .{ .inputs_taken = .{ .through = 6, .next = 7, .skills = 2 } });
+    try std.testing.expectEqual(@as(u64, 1), partial.queue.?.skills);
+    try std.testing.expectEqual(@as(?Queue, null), transition(partial, .{ .inputs_taken = .{ .through = 7, .next = null, .skills = 1 } }).queue);
+    try std.testing.expectEqual(@as(u64, 3), detail.decode(detail.encode(state).slice()).?.queue.?.skills);
 }
