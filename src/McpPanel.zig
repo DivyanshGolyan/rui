@@ -78,8 +78,8 @@ problem: Bounded(1024) = .{},
 changed: bool = false,
 last_read: ?u64 = null,
 pasting: bool = false,
-fields: [settings.max_mcp_servers + 14]Panel.Field = undefined,
-actions: [settings.max_mcp_servers + 14]?Action = undefined,
+fields: []Panel.Field = &.{},
+actions: []?Action = &.{},
 count: usize = 0,
 restore_action: ?Action = null,
 
@@ -222,10 +222,6 @@ pub fn receive(self: *Self, result: anyerror![]const u8) void {
     switch (op) {
         .list, .reload => {
             if (self.view == .detail) return self.ask(.get);
-            if (reply.servers.len > settings.max_mcp_servers) {
-                self.notice = "Too many servers in Host reply.";
-                return;
-            }
             const index = self.panel.selectedIndex();
             const prior = self.servers();
             if (self.count != 0 and index < prior.len) self.name.set(prior[index].name) catch return self.invalidName();
@@ -272,6 +268,9 @@ pub fn receive(self: *Self, result: anyerror![]const u8) void {
 }
 
 pub fn retireFrame(self: *Self) void {
+    self.count = 0;
+    self.fields = &.{};
+    self.actions = &.{};
     self.panel.retireFrame();
     if (self.view == .tools) self.view.tools.retireFrame();
 }
@@ -281,7 +280,6 @@ fn refreshFrame(self: *Self) void {
     if (at < self.count) if (self.actions[at]) |action| {
         if (action != .server) self.restore_action = action;
     };
-    self.count = 0;
     self.retireFrame();
 }
 
@@ -429,6 +427,15 @@ fn drawDetail(self: *Self, ctx: vxfw.DrawContext, s: Server, separator: []const 
 pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Error!vxfw.Surface {
     const look = @import("Dialog.zig").Look.of(caps);
     self.count = 0;
+    const capacity = switch (self.view) {
+        .list => self.servers().len + 4,
+        .detail => 14,
+        .edit => |draft| draft.fields().len + 3,
+        .confirm => 3,
+        .tools => 0,
+    };
+    self.fields = try ctx.arena.alloc(Panel.Field, capacity);
+    self.actions = try ctx.arena.alloc(?Action, capacity);
     var status: ?[]const u8 = null;
     var caret: ?u16 = null;
     const at = self.panel.selectedIndex();
@@ -695,6 +702,27 @@ test "MCP panel sends server actions once and makes removal cancelable" {
     drive.start();
     drive.page.receive(error.HostAbsent);
     try drive.expectText("Start the Host");
+}
+
+test "MCP panel scrolls to and opens a server beyond the first screen" {
+    var drive: Driver = .{};
+    defer drive.deinit();
+    drive.start();
+    const arena = drive.arena.allocator();
+    var reply: std.Io.Writer.Allocating = .init(arena);
+    try reply.writer.writeAll("{\"servers\":[");
+    for (0..32) |i| {
+        try reply.writer.print("{{\"name\":\"server{d}\",", .{i});
+        try reply.writer.writeAll(local["{\"name\":\"local\",".len..]);
+        try reply.writer.writeByte(',');
+    }
+    try reply.writer.writeAll(docs ++ "]}");
+    drive.page.receive(reply.written());
+    try std.testing.expect(std.mem.indexOf(u8, try drive.frame(), "docs") == null);
+    try drive.keys("\t" ** 32);
+    try drive.expectText("docs");
+    try drive.keys("\r");
+    try std.testing.expectEqualStrings("{\"operation\":\"get\",\"name\":\"docs\"}", drive.sent.?);
 }
 
 test "MCP panel distinguishes reading status from reloading all servers" {

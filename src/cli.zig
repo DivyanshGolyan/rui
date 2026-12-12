@@ -1261,12 +1261,13 @@ fn offlineMcp(init: std.process.Init, selected: []const u8, command: mcp_command
 fn reloadTools(io: std.Io, gpa: std.mem.Allocator, selected: []const u8, name: ?[]const u8) !void {
     const sender: client.Requests = .{ .io = io };
     const asked = try sender.reloadTools(gpa, selected, name);
-    var outcomes: client.ToolsOutcomes = .{};
-    try awaitToolLists(sender, gpa, selected, &asked, &outcomes);
+    defer asked.deinit(gpa);
+    const outcomes = try awaitToolLists(sender, gpa, selected, &asked);
+    defer gpa.free(outcomes);
     var output: JsonOutput = undefined;
     const writer = output.init(io, .stdout);
     try writer.print("{{\"version\":\"{s}\",\"type\":\"mcp_reload\",\"servers\":[", .{protocol.wire_version});
-    for (outcomes.slice(), 0..) |row, index| {
+    for (outcomes, 0..) |row, index| {
         if (index != 0) try writer.writeAll(",");
         try writer.writeAll("{\"server\":");
         try std.json.Stringify.value(row.server.slice(), .{}, writer);
@@ -1276,20 +1277,26 @@ fn reloadTools(io: std.Io, gpa: std.mem.Allocator, selected: []const u8, name: ?
     try output.finish();
 }
 
-fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []const u8, asked: *const client.ToolsAsked, outcomes: *client.ToolsOutcomes) !void {
+fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []const u8, asked: *const client.ToolsAsked) ![]client.ToolResult {
+    const outcomes = try gpa.alloc(client.ToolResult, asked.items.len);
+    errdefer gpa.free(outcomes);
     const io = sender.io;
     const deadline = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + 60 * std.time.ns_per_s;
     var status: ?client.ToolsStatus = null;
+    defer if (status) |read| read.deinit(gpa);
     while (true) {
-        if (asked.len != 0) {
-            if (sender.toolsStatus(gpa, selected)) |read| status = read else |err| switch (err) {
+        if (asked.items.len != 0) {
+            if (sender.toolsStatus(gpa, selected)) |read| {
+                if (status) |old| old.deinit(gpa);
+                status = read;
+            } else |err| switch (err) {
                 error.HostBusy => {},
                 else => |other| return other,
             }
         }
-        if (try client.toolsProgress(asked, if (status) |*read| read else null, outcomes) == .landed) return;
+        if (try client.toolsProgress(asked, if (status) |*read| read else null, outcomes) == .landed) return outcomes;
         if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= deadline) {
-            for (asked.slice()) |ask| {
+            for (asked.items) |ask| {
                 const landed = if (status) |*read| try client.serverLanded(asked, read, ask) else false;
                 if (!landed) stderr.diagnostic("rui: MCP server {s} is still listing its tools after 60 seconds; its tools are not yet reloaded\n", .{ask.server.slice()});
             }
@@ -1300,22 +1307,21 @@ fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []c
     }
 }
 
-const tools_notice_bytes = 64 + @import("host_settings.zig").max_mcp_servers * (@import("tool_record.zig").max_server_bytes + 24);
-
 fn reloadToolsNotice(init: std.process.Init, sender: client.Requests, store: []const u8) !void {
     const asked = try sender.reloadTools(init.gpa, store, null);
-    var outcomes: client.ToolsOutcomes = .{};
-    try awaitToolLists(sender, init.gpa, store, &asked, &outcomes);
-    var buffer: [tools_notice_bytes]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    try writeToolsNotice(&writer, &outcomes);
-    try std.Io.File.stdout().writeStreamingAll(init.io, writer.buffered());
+    defer asked.deinit(init.gpa);
+    const outcomes = try awaitToolLists(sender, init.gpa, store, &asked);
+    defer init.gpa.free(outcomes);
+    var buffer: [4096]u8 = undefined;
+    var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    try writeToolsNotice(&output.interface, outcomes);
+    try output.interface.flush();
 }
 
-fn writeToolsNotice(writer: *std.Io.Writer, outcomes: *const client.ToolsOutcomes) !void {
+fn writeToolsNotice(writer: *std.Io.Writer, outcomes: []const client.ToolResult) !void {
     if (outcomes.len == 0) return writer.writeAll("No MCP servers to reload\n");
     try writer.writeAll("Tools reloaded: ");
-    for (outcomes.slice(), 0..) |row, index| {
+    for (outcomes, 0..) |row, index| {
         if (index != 0) try writer.writeAll(", ");
         try writer.writeAll(row.server.slice());
         switch (row.outcome) {
@@ -3204,26 +3210,24 @@ fn liveUsage(name: slash_commands.Name) []const u8 {
 test "/reload-tools writes one notice line naming each server's count or failure, or that none is configured" {
     var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    var none: client.ToolsOutcomes = .{};
-    try writeToolsNotice(&writer, &none);
+    try writeToolsNotice(&writer, &.{});
     try std.testing.expectEqualStrings("No MCP servers to reload\n", writer.buffered());
 
     writer = std.Io.Writer.fixed(&buffer);
-    var outcomes: client.ToolsOutcomes = .{ .len = 2 };
-    try outcomes.items[0].server.set("docs");
-    outcomes.items[0].outcome = .listed;
-    outcomes.items[0].tools = 12;
-    try outcomes.items[1].server.set("notes");
-    outcomes.items[1].outcome = .failed;
+    var outcomes: [2]client.ToolResult = @splat(.{});
+    try outcomes[0].server.set("docs");
+    outcomes[0].outcome = .listed;
+    outcomes[0].tools = 12;
+    try outcomes[1].server.set("notes");
+    outcomes[1].outcome = .failed;
     try writeToolsNotice(&writer, &outcomes);
     try std.testing.expectEqualStrings("Tools reloaded: docs 12, notes failed\n", writer.buffered());
 }
 
 test "/reload-tools with no asked server lands at once, with no status poll" {
-    var asked: client.ToolsAsked = .{};
-    var outcomes: client.ToolsOutcomes = .{ .len = 1 };
-    try awaitToolLists(.{ .io = std.testing.io }, std.testing.allocator, "/nonexistent/store", &asked, &outcomes);
-    try std.testing.expectEqual(@as(usize, 0), outcomes.slice().len);
+    const outcomes = try awaitToolLists(.{ .io = std.testing.io }, std.testing.allocator, "/nonexistent/store", &.{});
+    defer std.testing.allocator.free(outcomes);
+    try std.testing.expectEqual(@as(usize, 0), outcomes.len);
 }
 
 test "/effort and /rename decode to typed configuration arguments" {
