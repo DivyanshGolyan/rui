@@ -1380,7 +1380,7 @@ pub const Preparation = struct {
         const memo = memos.held(self.settings.session.slice()) orelse return .pending;
         const key = try self.memoKey();
         if (!memo.serves(&key, self.page.admissionPosition())) return .pending;
-        if (try self.page.prefixSeal() == null) return .pending;
+        if (self.settings.saved_prefix == null) return .pending;
         try self.writer.flush();
         const file = memos.open(self.writer.io, &memo) orelse return .pending;
         self.state.span.?.source = .{ .copying = .{ .memo = memo, .file = file, .charged = self.writer.charged } };
@@ -1634,7 +1634,7 @@ pub const Preparation = struct {
         std.debug.assert(span.source != .copying);
         const next = span.next orelse return;
         if (span.source == .rebuild) {
-            const stored = try self.page.prefixSeal();
+            const stored = self.settings.saved_prefix;
             if (prefix_seal.Check.plan(span.start, stored, .{ .anchor = next.key.anchor, .admission_position = next.admission_position, .length = next.length, .binding = store.historicalRequestBinding(&self.settings).digest() })) |planned| {
                 if (planned.drift) reportDrift();
                 self.state.prefix_check = planned.check;

@@ -34,6 +34,7 @@ pub fn run(init: std.process.Init, request: entry.Request, comptime settle: anyt
 
     var tuning = request.tuning;
     var sign_ins: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    tuning.mcp_process = init;
     tuning.mcp_sign_ins = host_start.mcpSignIns(init.environ_map, &sign_ins);
     var failure: ?start_report.Failure = null;
     const result = server.serve(io, std.heap.c_allocator, request.directory, request.prepared, &connected, tuning, &failure, &startup);

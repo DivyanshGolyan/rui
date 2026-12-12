@@ -307,7 +307,7 @@ fn mapped(err: anyerror) ?Code {
         error.ApiKeyMissing => .sign_in_required,
         error.ConnectionUnserved => .connection_unserved,
         error.ConnectionModelRequired => .connection_model_required,
-        error.HostStopped => .host_stopped,
+        error.HostStopped, error.HostAbsent => .host_stopped,
         error.StoreAlreadyOwned => .store_locked,
         error.UnknownMcpServer => .unknown_mcp_server,
         error.StoreIdentityMismatch => .store_identity_mismatch,

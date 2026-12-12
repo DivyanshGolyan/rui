@@ -38,8 +38,10 @@ pub const Active = struct {
     running: ?Running = null,
     profile: @import("tool_record.zig").Profile = undefined,
     sign_in_generation: ?u64 = null,
+    target: ?*Server = null,
 
     fn freeLocal(self: *Active, allocator: std.mem.Allocator) void {
+        if (self.target) |server| server.release();
         self.arena.deinit();
         allocator.destroy(self);
     }
@@ -164,7 +166,7 @@ pub const Calls = struct {
                 .ended => |ended| {
                     const handed: ?action_attempt.Closing = switch (ended) {
                         .answer => |answer| handed: {
-                            reportRefusal(servers, active, answer);
+                            reportRefusal(active, answer);
                             break :handed finishAnswer(self, results, active, answer);
                         },
                         .stopped => |sent| handed: {
@@ -190,12 +192,12 @@ pub const Calls = struct {
     }
 };
 
-fn reportRefusal(servers: Servers, active: *const Active, answer: @import("mcp/result_text.zig").Ended) void {
+fn reportRefusal(active: *const Active, answer: @import("mcp/result_text.zig").Ended) void {
     const generation = active.sign_in_generation orelse return;
     const outcome = if (answer.ended == .outcome) answer.ended.outcome else return;
     const refused = if (outcome == .refused) outcome.refused else return;
     if (refused.status != 401) return;
-    const server = servers.find(answer.server_name) orelse return;
+    const server = active.target.?;
     const signed = if (server.transport == .http) server.transport.http.sign_in orelse return else return;
     signed.refused(generation, .unauthorized);
 }
@@ -205,13 +207,14 @@ fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, an
         complete(results, &active.attempt, active.profile, answer);
         return null;
     };
-    const handed: server_mcp_tasks.Handed = .{ .binding = active.attempt.binding, .server = answer.server_name, .task = task };
+    const handed: server_mcp_tasks.Handed = .{ .binding = active.attempt.binding, .target = active.target, .task = task };
     if (task.status == .input_required) {
         settle(active, .indeterminate, @import("mcp_action_text.zig").task_question);
         calls.tasks.cancel(results, handed);
         return null;
     }
-    const closing = active.attempt.handToServer(.{ .server = answer.server_name, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms }) catch |err| {
+    const task_key = active.target.?.taskKey();
+    const closing = active.attempt.handToServer(.{ .server = &task_key, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms }) catch |err| {
         switch (err) {
             error.SupersededByControl => {
                 settleStop(active, true);
@@ -254,6 +257,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     try active.store.readActionExecutionInput(.mcp, active.attempt.binding, input);
     active.profile = @import("tool_record.zig").Runner.mcp.resultProfile(input.runner.mcp.bash_offered);
     const config = servers.find(input.runner.mcp.server.slice()) orelse return settle(active, .spawn_failed, try NotRun.text(.unavailable, arena, input.runner.mcp.server.slice()));
+    active.target = config.pin();
     const arguments = try readContent(active.store, arena, input.arguments);
     var turn: std.Io.Writer.Allocating = .init(arena);
     try protocol.writeShape(&turn.writer, .{protocol.Hole.decimal}, .{active.attempt.binding.turn_id});

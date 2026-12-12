@@ -921,7 +921,8 @@ test "Chat info Allowed tools marks checked tools in the column Effort uses and 
     const find_row = labelRow(drawn.children[0].surface, tools.shown(.find_tools)) orelse return error.TestUnexpectedResult;
     try @import("testing/app_events.zig").mouse(&ctx, drawn, .{ .col = 7, .row = @intCast(find_row), .button = .left, .type = .press, .mods = .{} });
     try std.testing.expect(page.editing.chosen().?.contains(.find_tools));
-    try std.testing.expectEqual(@as(usize, 1), page.panel.cursor.choice.?.selected);
+    const choice = page.panel.cursor.choice.?;
+    try std.testing.expectEqualStrings(tools.shown(.find_tools), choice.list.labels[choice.selected]);
     const picked = try page.widget().draw(draw_ctx);
     for (std.enums.values(tools.BuiltInTool)) |tool| {
         const row = labelRow(picked.children[0].surface, tools.shown(tool)) orelse return error.TestUnexpectedResult;

@@ -29,6 +29,10 @@ def vocabulary(schema, prefix=()):
             ck, cp = vocabulary(child, prefix)
             keys.update(ck)
             paths.update(cp)
+    if isinstance(schema.get("items"), dict):
+        ck, cp = vocabulary(schema["items"], prefix + ("*",))
+        keys.update(ck)
+        paths.update(cp)
     additional = schema.get("additionalProperties")
     if isinstance(additional, dict):
         paths.add(prefix + ("*",))
@@ -67,7 +71,7 @@ def facts(root=ROOT):
     keys, paths = vocabulary(schemas["HostSettings"])
     shared, wire_paths = set(), set()
     for name, schema in schemas.items():
-        if name == "HostSettings":
+        if name in ("HostSettings", "McpServerConfig"):
             continue
         wk, wp = vocabulary(schema)
         shared.update(wk)

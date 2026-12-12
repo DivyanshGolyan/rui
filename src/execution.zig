@@ -454,6 +454,7 @@ pub const CustodyPool = struct {
     records: Reserved(CustodyRecord),
     counts: std.EnumArray(State, std.atomic.Value(usize)),
     reserver_only: ReserverOnly = .{},
+    withheld: std.atomic.Value(usize) = .init(0),
 
     pub const ReserverOnly = struct {
         started: index_list.Ends = .{},
@@ -507,8 +508,7 @@ pub const CustodyPool = struct {
 
     pub fn growWhenFull(self: *CustodyPool) error{OutOfMemory}!void {
         const existing = self.grown();
-        const never_made = self.capacity() - existing;
-        if (existing == self.capacity() or self.count(.free) > never_made) return;
+        if (existing == self.capacity() or self.occupied() < existing) return;
         try self.records.grow(@min(existing + growth_step, self.capacity()));
     }
 
@@ -521,16 +521,44 @@ pub const CustodyPool = struct {
         return self.counts.getPtrConst(state).load(.acquire);
     }
 
+    pub fn admissionLimit(self: *const CustodyPool) usize {
+        return self.capacity() - self.withheld.load(.acquire);
+    }
+
+    pub fn freeSlots(self: *const CustodyPool) usize {
+        return self.count(.free);
+    }
+
+    fn claimFree(self: *CustodyPool, amount: usize) bool {
+        const free = self.counts.getPtr(.free);
+        var available = free.load(.acquire);
+        while (available >= amount) {
+            available = free.cmpxchgWeak(available, available - amount, .acq_rel, .acquire) orelse return true;
+        }
+        return false;
+    }
+
+    pub fn setAdmissionLimit(self: *CustodyPool, limit: usize) bool {
+        const before = self.admissionLimit();
+        std.debug.assert(limit <= self.capacity());
+        if (limit < before and !self.claimFree(before - limit)) return false;
+        self.withheld.store(self.capacity() - limit, .release);
+        if (limit > before) _ = self.counts.getPtr(.free).fetchAdd(limit - before, .release);
+        return true;
+    }
+
     pub fn reserve(self: *CustodyPool) ?CustodyToken {
-        if (self.count(.free) == 0) return null;
-        return self.takeExisting();
+        if (!self.claimFree(1)) return null;
+        if (self.takeExisting()) |token| return token;
+        _ = self.counts.getPtr(.free).fetchAdd(1, .release);
+        return null;
     }
 
     fn takeExisting(self: *CustodyPool) ?CustodyToken {
         const reserver = self.reserverOnly();
         for (self.used(), 0..) |*record, index| {
             if (record.state.cmpxchgStrong(.free, .reserved, .acq_rel, .acquire) != null) continue;
-            self.moved(.free, .reserved);
+            _ = self.counts.getPtr(.reserved).fetchAdd(1, .release);
             const generation = record.generation.fetchAdd(1, .acq_rel) + 1;
             record.timing_operation.store(0, .release);
             record.timing.reset();
@@ -1521,4 +1549,22 @@ test "interrupt regression: Message watches cover every running Action once per 
     const newest = pool.nextMessageWatch(&cursor, 12).?;
     try std.testing.expectEqual(@as(u64, 3), newest.binding.action_id);
     try std.testing.expectEqual(@as(u64, 11), newest.checked);
+}
+
+test "live MCP admission can only borrow free calls and does not hide existing custody" {
+    var records: [3]CustodyRecord = @splat(.{});
+    var pool = CustodyPool.initialize(&records);
+    const a = pool.reserve().?;
+    const b = pool.reserve().?;
+    try std.testing.expect(!pool.setAdmissionLimit(1));
+    try std.testing.expectEqual(1, pool.freeSlots());
+    try std.testing.expect(pool.setAdmissionLimit(2));
+    try std.testing.expect(!pool.dispatchCapacity(true).hasCredit());
+    try std.testing.expect(pool.reserve() == null);
+    try pool.releaseUnused(b);
+    try std.testing.expectEqual(1, pool.freeSlots());
+    try std.testing.expect(pool.setAdmissionLimit(3));
+    try std.testing.expectEqual(2, pool.freeSlots());
+    try pool.releaseUnused(a);
+    try std.testing.expectEqual(3, pool.freeSlots());
 }

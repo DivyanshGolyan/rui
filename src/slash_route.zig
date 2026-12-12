@@ -11,6 +11,7 @@ pub const Inspection = union(enum) { requests, command, copy: slash_commands.Cop
 
 pub const Command = union(enum) {
     new_session,
+    mcp,
     model,
     archive,
     unarchive,
@@ -30,6 +31,7 @@ pub fn parse(text: []const u8) Command {
     };
     return switch (command.name) {
         .new, .clear => .new_session,
+        .mcp => .mcp,
         .model => .model,
         .archive => .archive,
         .unarchive => .unarchive,
@@ -53,6 +55,7 @@ pub const Facts = struct {
 pub const Do = union(enum) {
     say: Say,
     new_session,
+    mcp,
     model,
     archive,
     unarchive,
@@ -105,6 +108,7 @@ pub fn route(text: []const u8, facts: Facts) Do {
     }
     return switch (command) {
         .new_session => .new_session,
+        .mcp => .mcp,
         .model => .model,
         .archive => if (slash_commands.conversationArchiveEligible(.archive, facts.archive_state)) .archive else .{ .say = archiveRefusal(facts.archive_state, true) },
         .unarchive => if (slash_commands.conversationArchiveEligible(.unarchive, facts.archive_state)) .unarchive else .{ .say = archiveRefusal(facts.archive_state, false) },
@@ -175,6 +179,7 @@ test "a typed command runs here, queues for the Host, or names its usage" {
         .{ "/copy all", .{ .usage = .copy } },
         .{ "/new", .new_session },
         .{ "/clear", .new_session },
+        .{ "/mcp", .mcp },
         .{ "/model", .model },
         .{ "/archive", .archive },
         .{ "/pin", .{ .pin = true } },
@@ -190,7 +195,7 @@ test "a typed command runs here, queues for the Host, or names its usage" {
 }
 
 test "an update holds every command but archive and pin, and an unsent chat has nothing to inspect" {
-    const lines = [_][]const u8{ "/new", "/model", "/archive", "/unarchive", "/pin", "/unpin", "/requests", "/copy", "/effort high", "/discard", "/foo" };
+    const lines = [_][]const u8{ "/new", "/mcp", "/model", "/archive", "/unarchive", "/pin", "/unpin", "/requests", "/copy", "/effort high", "/discard", "/foo" };
     for (std.enums.values(session_upgrade.Phase)) |phase| for ([_]bool{ false, true }) |first_pending| for (lines) |line| {
         errdefer std.debug.print("phase={s} first={} line={s}\n", .{ @tagName(phase), first_pending, line });
         const facts: Facts = .{ .upgrade = phase, .first_pending = first_pending, .archive_state = .archived };

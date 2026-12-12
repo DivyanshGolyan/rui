@@ -1487,7 +1487,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "model_call", .step = 154 },
     .{ .name = "model_output_item", .step = 151 },
     .{ .name = "model_output_part", .step = 120 },
-    .{ .name = "action_operation", .step = 133 },
+    .{ .name = "action_operation", .step = 157 },
     .{ .name = "session_inbox", .step = 134 },
     .{ .name = "store", .step = 134 },
     .{ .name = "model_fact", .step = 154 },
@@ -2631,10 +2631,29 @@ test "the item-entry step gives every saved output item one history row with its
     try std.testing.expectEqual(published, try sqlite.pragmaInt(database, "SELECT count(*) FROM conversation_entry WHERE entry_kind=3 AND entry_ordinal IS NOT NULL"));
 }
 
+test "schema 158 preserves finite Action deadlines and permits no deadline" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, "CREATE TABLE tool_set(id INTEGER CHECK(id>0))");
+    for (migrations[133 - migration_baseline].sqlite) |statement| {
+        if (std.mem.startsWith(u8, statement, "CREATE TABLE action_operation(") or std.mem.startsWith(u8, statement, "ALTER TABLE action_operation ADD COLUMN")) try sqlite.exec(database, statement);
+    }
+    try sqlite.exec(database, "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,decided_at,attempt_ordinal,attempt_at,attempt_timeout_ms) VALUES(1,1,0,'abc123',1,1,1,2,1,3,17)");
+    try applySqliteStep(database, migrations[157 - migration_baseline]);
+    try std.testing.expectEqual(@as(u32, 17), try sqlite.pragmaInt(database, "SELECT attempt_timeout_ms FROM action_operation WHERE action_id=1"));
+    try sqlite.exec(database, "UPDATE action_operation SET attempt_timeout_ms=NULL");
+    try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE action_operation SET attempt_timeout_ms=0"));
+}
+
 test "schema migrations rebuild canonical admission, conversation, Session, model call, Action and link tables" {
     const canonical = comptime objectsAsCreated(.sqlite, .strict);
     for (rebuilt_tables) |table| {
-        const object = for (canonical) |object| {
+        const step = migration_steps.steps[table.step - migration_baseline];
+        const expected = if (step.sqlite_strict_only) comptime objects(.sqlite) else canonical;
+        const object = for (expected) |object| {
             if (std.mem.eql(u8, object.name, table.name)) break object;
         } else return error.MissingTable;
         var found = false;

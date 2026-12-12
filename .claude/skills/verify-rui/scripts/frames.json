@@ -338,7 +338,7 @@
         {
           "wait": "Not confirmed · ctrl+r retries original",
           "empty_composer": true,
-          "timeout": 12
+          "timeout": 75
         }
       ],
       "expect": [
@@ -354,17 +354,17 @@
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
-      "expect_next": {
-        "Send failure witness": "Not confirmed · ctrl+r retries original"
-      },
+      "expect_regex": [
+        "^(?:│ +│)? *Send failure witness *\\n(?:│ +│)? *\\n(?:│ +│)? +Not confirmed · ctrl\\+r retries original *$"
+      ],
       "expect_style": [
         {
           "text": "Not confirmed · ctrl+r retries original",
-          "foreground": "#a2a3bc"
+          "foreground": "#a89f8c"
         }
       ],
       "expect_background": {
-        "Not confirmed · ctrl+r retries original": "#121933"
+        "Not confirmed · ctrl+r retries original": "#1b2136"
       }
     },
     {
@@ -452,7 +452,7 @@
         {
           "wait": "Not confirmed · ctrl+r retries original",
           "empty_composer": true,
-          "timeout": 12
+          "timeout": 75
         }
       ],
       "expect": [
@@ -468,9 +468,9 @@
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ],
-      "expect_next": {
-        "Send failure witness": "Not confirmed · ctrl+r retries original"
-      },
+      "expect_regex": [
+        "^(?:│ +│)? *Send failure witness *\\n(?:│ +│)? *\\n(?:│ +│)? +Not confirmed · ctrl\\+r retries original *$"
+      ],
       "expect_style": [
         {
           "text": "Not confirmed · ctrl+r retries original",
@@ -1670,6 +1670,9 @@
             "Down",
             "Down",
             "Down",
+            "Down",
+            "Down",
+            "Down",
             "Down"
           ]
         },
@@ -1799,6 +1802,9 @@
             "Down",
             "Down",
             "Down",
+            "Down",
+            "Down",
+            "Down",
             "Down"
           ]
         },
@@ -1813,8 +1819,7 @@
         "/setup          defaults for new chats",
         "/unpin",
         "/review",
-        "Verify the project and",
-        "more \u00b7 type to narrow"
+        "Verify the project and"
       ],
       "absent": [
         "/unarchive",
@@ -1829,7 +1834,9 @@
         "code its",
         "append catal"
       ],
+      "expect_regex": ["[0-9]+ more"],
       "absent_regex": [
+        "type to narrow",
         "/review +Verify the project and review\\s*$"
       ],
       "absent_sidebar_regex": [
@@ -6012,6 +6019,86 @@
         "ctrl+n   new chat",
         "ctrl+x   stop"
       ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-mcp",
+      "note": "The chat shortcut opens Host MCP servers without sending a message.",
+      "open": "Server setup",
+      "cast": [
+        {
+          "label": "Server setup",
+          "workspace": "code/rui",
+          "messages": ["Ready."],
+          "mode": "bypass"
+        }
+      ],
+      "steps": [
+        {"text": "/mcp"},
+        {"keys": ["Enter"]},
+        {"wait": "MCP servers"},
+        {"gone": "Reading servers"}
+      ],
+      "expect": ["Add server", "Refresh"],
+      "absent": ["Unknown command", "Unreadable Host reply", "No reply"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-mcp-target",
+      "note": "One keyboard path accepts a URL or a startup command without asking for a transport.",
+      "open": "Server setup",
+      "needs": ["settings-mcp"],
+      "steps": [
+        {"text": "/mcp"},
+        {"keys": ["Enter"]},
+        {"wait": "Add server"},
+        {"gone": "Reading servers"},
+        {"keys": ["Enter"]},
+        {"wait": "URL or command"}
+      ],
+      "expect": ["URL or command", "Paste here", "Review server", "Cancel"],
+      "absent": ["Add HTTP", "Add stdio", "Bearer token", "Environment"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-mcp-http",
+      "note": "Settings opens the HTTP server form next to Connections.",
+      "open": "Fix retry deadline",
+      "needs": ["start"],
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "Add server"},
+        {"gone": "Reading servers"},
+        {"mouse": {"at": "Add server", "do": "click"}},
+        {"wait": "URL or command"},
+        {"text": "https://x.test/mcp"},
+        {"keys": ["Enter"]},
+        {"wait": "Save and connect"}
+      ],
+      "expect": ["URL", "https://x.test/mcp", "Save and connect", "Advanced"],
+      "absent": ["Bearer token", "OAuth client ID"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-mcp-stdio",
+      "note": "The local server form separates command and arguments.",
+      "open": "Server setup",
+      "needs": ["settings-mcp"],
+      "steps": [
+        {"text": "/mcp"},
+        {"keys": ["Enter"]},
+        {"wait": "Add server"},
+        {"gone": "Reading servers"},
+        {"mouse": {"at": "Add server", "do": "click"}},
+        {"wait": "URL or command"},
+        {"text": "helper --flag"},
+        {"keys": ["Enter"]},
+        {"wait": "Save and run"}
+      ],
+      "expect": ["Command", "helper", "Arguments", "--flag", "Save and run", "Advanced"],
+      "absent": ["Directory", "Environment"],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {

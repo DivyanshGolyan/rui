@@ -156,6 +156,7 @@ pub const Tuning = struct {
     settings_digest: ?settings_handoff.Digest = null,
     home: ?[]const u8 = null,
     mcp_sign_ins: ?[]const u8 = null,
+    mcp_process: ?std.process.Init = null,
     github_environment: ?*const std.process.Environ.Map = null,
     limits: Limits = .{},
     hooks: Hooks = .{},
@@ -481,7 +482,7 @@ pub const Lifecycle = struct {
         } }) catch {};
     }
 
-    pub fn childExitWake(self: *Lifecycle) child_exit_wake.Wake {
+    pub fn dispatchWake(self: *Lifecycle) child_exit_wake.Wake {
         return .{ .event = &self.dispatch_wake, .io = self.io };
     }
 
