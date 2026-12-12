@@ -946,7 +946,11 @@ fn confirmInitial(self: *Self, reference: view.Reference) view.Opening.Result {
 }
 
 fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Operation {
-    const decision = self.state.opening.step(change, .{ .attached = self.root.session != null, .follow = self.follow });
+    const decision = self.state.opening.step(change, .{
+        .attached = self.root.session != null,
+        .peer_pending = self.follow.pending != null,
+        .return_to = self.follow.return_to,
+    });
     if (decision.cancel) self.confirmation.task.cancel();
     if (decision.clear_return) self.follow.return_to = null;
     switch (decision.search) {

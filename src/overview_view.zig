@@ -1529,7 +1529,8 @@ pub const Opening = union(enum) {
     };
     pub const Facts = struct {
         attached: bool = false,
-        follow: @import("session_follow.zig").Follow = .{},
+        peer_pending: bool = false,
+        return_to: ?Reference = null,
     };
     pub const Change = union(enum) {
         request: Destination,
@@ -1566,7 +1567,7 @@ pub const Opening = union(enum) {
 
     pub fn step(self: *Opening, change: Change, facts: Facts) Decision {
         switch (change) {
-            .peer_returned => return .{ .search = if (facts.attached and facts.follow.pending == null) .abandon else .keep },
+            .peer_returned => return .{ .search = if (facts.attached and !facts.peer_pending) .abandon else .keep },
             .search_landed => return .{ .clear_return = true },
             .initial => |reference| {
                 std.debug.assert(self.* == .idle);
@@ -1606,15 +1607,15 @@ pub const Opening = union(enum) {
                     switch (result) {
                         .confirmed => return .{ .action = .{ .attach = check } },
                         .failed, .transport => |err| {
-                            if (err == error.SessionNotConfigured) return self.failure(.{ .reference = check.reference, .err = error.SessionNotFound }, facts.follow.return_to);
+                            if (err == error.SessionNotConfigured) return self.failure(.{ .reference = check.reference, .err = error.SessionNotFound }, facts.return_to);
                             const failed: Failure = .{ .reference = check.reference, .err = err };
                             if (result == .transport) return .{ .action = .{ .diagnose_transport = failed } };
-                            return self.failure(failed, facts.follow.return_to);
+                            return self.failure(failed, facts.return_to);
                         },
                     }
                 },
             },
-            .failed => |failed| return self.failure(failed, facts.follow.return_to),
+            .failed => |failed| return self.failure(failed, facts.return_to),
         }
     }
 
@@ -5640,7 +5641,7 @@ const stale_confirmations = [_]Opening.Result{
 test "Session confirmation cancellation discards checking and queued choices until the single worker drains" {
     const first: Opening.Change = .{ .request = .{ .reference = "aaaaaa".* } };
     const next: Opening.Change = .{ .request = .{ .reference = "bbbbbb".* } };
-    const link: Opening.Facts = .{ .follow = .{ .return_to = "cccccc".* } };
+    const link: Opening.Facts = .{ .return_to = "cccccc".* };
     for (stale_confirmations) |result| for ([_]bool{ false, true }) |queued| {
         var opening: Opening = .idle;
         try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.cancel, link));
@@ -5689,9 +5690,9 @@ test "Session confirmation keeps the search landing only when the outgoing Sessi
     try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .open_peer = target.chat() }, .search = .{ .land = target } }, opening.step(request, attached));
     try std.testing.expectEqualDeep(Opening.Decision{ .search = .abandon }, opening.step(.peer_returned, attached));
     _ = opening.step(request, attached);
-    try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.peer_returned, .{ .attached = true, .follow = .{ .pending = target.chat() } }));
+    try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.peer_returned, .{ .attached = true, .peer_pending = true }));
     try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .start = target.chat() } }, opening.step(.{ .request = .{ .reference = target.chat() } }, .{}));
-    const link: Opening.Facts = .{ .follow = .{ .return_to = "aaaaaa".* } };
+    const link: Opening.Facts = .{ .return_to = "aaaaaa".* };
     try std.testing.expectEqualDeep(Opening.Decision{}, opening.step(.peer_returned, link));
     try std.testing.expectEqualDeep(Opening.Decision{ .action = .{ .attach = .{ .reference = target.chat() } } }, opening.step(.{ .completed = .confirmed }, link));
     try std.testing.expectEqualDeep(Opening.Decision{ .clear_return = true }, opening.step(.search_landed, link));
@@ -5700,7 +5701,7 @@ test "Session confirmation keeps the search landing only when the outgoing Sessi
 test "Session confirmation recovers a missing link once and reports other failures for the current destination" {
     const target = "bbbbbb".*;
     const back = "aaaaaa".*;
-    const link: Opening.Facts = .{ .follow = .{ .return_to = back } };
+    const link: Opening.Facts = .{ .return_to = back };
     const request: Opening.Change = .{ .request = .{ .reference = target } };
     for ([_]Opening.Change{
         .{ .completed = .{ .failed = error.SessionNotFound } },
