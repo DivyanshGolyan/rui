@@ -35,6 +35,7 @@ pub const Touched = struct {
 
     pub fn same(self: *const Touched, other: *const Touched) bool {
         if (self.everything != other.everything or self.count != other.count or !self.messaged.eql(other.messaged)) return false;
+        if (self.controlled_all != other.controlled_all or !self.controlled.eql(other.controlled)) return false;
         for (self.listed(), other.listed()) |a, b| if (!std.meta.eql(a, b)) return false;
         return true;
     }
@@ -61,7 +62,7 @@ pub const Touched = struct {
         }
     }
 
-    pub fn mayHave(self: *const Touched, id: *const Id, hint: Hint) bool {
+    fn mayHave(self: *const Touched, id: *const Id, hint: Hint) bool {
         if (self.everything) return true;
         for (self.entries[0..self.count], 0..) |*entry, index| if (std.mem.eql(u8, &entry.session, id)) return switch (hint) {
             .change => true,
@@ -188,7 +189,8 @@ pub const Ring = struct {
         self.forgotten_through = @max(self.forgotten_through, generation);
     }
 
-    pub fn mayHave(self: *const Ring, session: *const Id, since: u64, through: u64, hint: Hint) bool {
+    pub fn mayHave(self: *const Ring, session: *const Id, since: u64, through: u64, hint: Hint, pending: ?*const Touched) bool {
+        if (pending) |touched| if (touched.mayHave(session, hint)) return true;
         if (hint == .control and since < self.controls_forgotten_through) return true;
         var entries = switch (self.walk(since)) {
             .forgotten => return true,
@@ -476,17 +478,17 @@ test "a Session token reuses canonical instance and generation and validates its
 test "Session change hints distinguish sibling changes and covered interval boundaries" {
     var ring: Ring = .{};
     const session: Id = "k7m2qx".*;
-    try std.testing.expect(!ring.mayHave(&session, 0, 0, .change));
+    try std.testing.expect(!ring.mayHave(&session, 0, 0, .change, null));
     recordAll(&ring, 1, 1, &.{&session});
     recordAll(&ring, 2, 2, &.{"a00000"});
     recordAll(&ring, 3, 1, &.{ "a00000", &session });
-    try std.testing.expect(ring.mayHave(&session, 0, 1, .change));
-    try std.testing.expect(!ring.mayHave(&session, 1, 2, .change));
-    try std.testing.expect(ring.mayHave(&session, 2, 3, .change));
-    try std.testing.expect(!ring.mayHave(&session, 3, 3, .change));
+    try std.testing.expect(ring.mayHave(&session, 0, 1, .change, null));
+    try std.testing.expect(!ring.mayHave(&session, 1, 2, .change, null));
+    try std.testing.expect(ring.mayHave(&session, 2, 3, .change, null));
+    try std.testing.expect(!ring.mayHave(&session, 3, 3, .change, null));
     ring.forget(4);
-    try std.testing.expect(ring.mayHave(&session, 3, 4, .change));
-    try std.testing.expect(!ring.mayHave(&session, 4, 4, .change));
+    try std.testing.expect(ring.mayHave(&session, 3, 4, .change, null));
+    try std.testing.expect(!ring.mayHave(&session, 4, 4, .change, null));
 }
 
 test "Session change hints walk wrapped entries and conservatively report uncovered history" {
@@ -494,29 +496,29 @@ test "Session change hints walk wrapped entries and conservatively report uncove
     const session: Id = "k7m2qx".*;
     recordAll(&ring, 1, 1, &.{&session});
     for (2..capacity + 2) |generation| recordAll(&ring, generation, 2, &.{"a00000"});
-    try std.testing.expect(ring.mayHave(&session, 0, capacity + 1, .change));
-    try std.testing.expect(!ring.mayHave(&session, 1, capacity + 1, .change));
+    try std.testing.expect(ring.mayHave(&session, 0, capacity + 1, .change, null));
+    try std.testing.expect(!ring.mayHave(&session, 1, capacity + 1, .change, null));
     recordAll(&ring, capacity + 2, 1, &.{&session});
-    try std.testing.expect(ring.mayHave(&session, capacity, capacity + 2, .change));
-    try std.testing.expect(!ring.mayHave(&session, capacity, capacity + 1, .change));
-    try std.testing.expect(!ring.mayHave(&session, capacity + 2, capacity + 2, .change));
+    try std.testing.expect(ring.mayHave(&session, capacity, capacity + 2, .change, null));
+    try std.testing.expect(!ring.mayHave(&session, capacity, capacity + 1, .change, null));
+    try std.testing.expect(!ring.mayHave(&session, capacity + 2, capacity + 2, .change, null));
 }
 
 test "Session message hints distinguish sibling messages, other changes and covered interval boundaries" {
     var ring: Ring = .{};
     const session: Id = "k7m2qx".*;
-    try std.testing.expect(!ring.mayHave(&session, 0, 0, .message));
+    try std.testing.expect(!ring.mayHave(&session, 0, 0, .message, null));
     recordMessages(&ring, 1, 1, &.{&session});
     recordMessages(&ring, 2, 2, &.{"a00000"});
     recordAll(&ring, 3, 1, &.{&session});
     recordMessages(&ring, 4, 1, &.{ "a00000", &session });
-    try std.testing.expect(ring.mayHave(&session, 0, 1, .message));
-    try std.testing.expect(!ring.mayHave(&session, 1, 3, .message));
-    try std.testing.expect(ring.mayHave(&session, 3, 4, .message));
-    try std.testing.expect(!ring.mayHave(&session, 4, 4, .message));
+    try std.testing.expect(ring.mayHave(&session, 0, 1, .message, null));
+    try std.testing.expect(!ring.mayHave(&session, 1, 3, .message, null));
+    try std.testing.expect(ring.mayHave(&session, 3, 4, .message, null));
+    try std.testing.expect(!ring.mayHave(&session, 4, 4, .message, null));
     ring.forget(5);
-    try std.testing.expect(ring.mayHave(&session, 4, 5, .message));
-    try std.testing.expect(!ring.mayHave(&session, 5, 5, .message));
+    try std.testing.expect(ring.mayHave(&session, 4, 5, .message, null));
+    try std.testing.expect(!ring.mayHave(&session, 5, 5, .message, null));
 }
 
 test "Session control hints name marked Sessions, and a stop naming no Session reaches every Session" {
@@ -527,17 +529,17 @@ test "Session control hints name marked Sessions, and a stop naming no Session r
     try std.testing.expect(marked.mayHave("a00000", .control) and !marked.mayHave(&session, .control));
     ring.record(1, &marked);
     recordMessages(&ring, 2, 1, &.{&session});
-    try std.testing.expect(ring.mayHave("a00000", 0, 2, .control));
-    try std.testing.expect(!ring.mayHave(&session, 0, 2, .control));
+    try std.testing.expect(ring.mayHave("a00000", 0, 2, .control, null));
+    try std.testing.expect(!ring.mayHave(&session, 0, 2, .control, null));
     var unnamed = touchedOf(1, &.{});
     unnamed.mark(null, .{ .controlled = true });
     try std.testing.expect(unnamed.mayHave(&session, .control) and !unnamed.mayHave(&session, .change));
     ring.record(3, &unnamed);
-    try std.testing.expect(ring.mayHave(&session, 2, 3, .control));
-    try std.testing.expect(!ring.mayHave(&session, 2, 3, .change));
-    try std.testing.expect(!ring.mayHave(&session, 3, 3, .control));
+    try std.testing.expect(ring.mayHave(&session, 2, 3, .control, null));
+    try std.testing.expect(!ring.mayHave(&session, 2, 3, .change, null));
+    try std.testing.expect(!ring.mayHave(&session, 3, 3, .control, null));
     ring.forget(4);
-    try std.testing.expect(ring.mayHave(&session, 3, 4, .control));
+    try std.testing.expect(ring.mayHave(&session, 3, 4, .control, null));
 }
 
 test "a newer walk names every entry after a generation and the newest generation" {
