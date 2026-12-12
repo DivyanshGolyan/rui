@@ -7866,7 +7866,16 @@
       "name": "chat-sidebar-rows",
       "note": "51e-chat-sidebar-populated",
       "open": "Sidebar chat",
-      "needs": ["start", "chat-no-new-session"],
+      "needs": ["chat-no-new-session"],
+      "cast": [
+        {
+          "label": "Batch job for sidebar",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": ["Complete this batch job."]
+        }
+      ],
       "steps": [
         {
           "wait": "Schema migration"
