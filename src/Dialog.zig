@@ -6,7 +6,7 @@ const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const Rule = @import("widgets/Rule.zig");
 const card_box = @import("card_box.zig");
-const cell_line = @import("widgets/cell_line.zig");
+const cell_line = vxfw.cell_line;
 
 pub const max_width: u16 = 72;
 pub const min_framed: vxfw.Size = .{ .width = 40, .height = 10 };

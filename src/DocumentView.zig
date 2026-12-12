@@ -1,4 +1,3 @@
-const releasesLeft = @import("mouse_button.zig").releasesLeft;
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
@@ -198,7 +197,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
             ctx.consumeAndRedraw();
         },
         .release => {
-            if (!releasesLeft(value)) return;
+            if (!value.releases(.left)) return;
             const selection = self.selection orelse return;
             self.selection = null;
             ctx.consumeAndRedraw();
@@ -270,21 +269,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const shape: viewport.Layout = .{ .width = @max(1, self.size.width), .method = self.look.method };
     self.first = self.props.document.first(shape, self.size.height);
     @memset(surface.buffer, .{ .style = self.look.style });
-    var screen: vaxis.Screen = .{
-        .width = surface.size.width,
-        .height = surface.size.height,
-        .width_method = self.look.method,
-        .buf = surface.buffer,
-    };
-    const window: vaxis.Window = .{
-        .x_off = 0,
-        .y_off = 0,
-        .parent_x_off = 0,
-        .parent_y_off = 0,
-        .width = screen.width,
-        .height = screen.height,
-        .screen = &screen,
-    };
+    var screen: vaxis.Screen = undefined;
+    const window = surface.window(&screen, self.look.method);
     const below = if (!self.more or self.size.height < 2) 0 else self.props.document.measure(shape, self.first, std.math.maxInt(u16)).rows;
     var text = window;
     if (below > self.size.height) text.height -= 1;

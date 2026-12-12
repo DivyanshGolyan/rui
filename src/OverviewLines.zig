@@ -76,7 +76,7 @@ pub const SessionControls = struct {
             const Panel = @import("widgets/Panel.zig");
             const text = try Panel.displayText(ctx.arena, typed.query, self.caps.unicode);
             const before = (try Panel.displayText(ctx.arena, typed.query[0..typed.cursor], self.caps.unicode)).len;
-            const shown = @import("widgets/cell_line.zig").viewport(ctx, text, before, width -| 2, .grapheme);
+            const shown = vxfw.cell_line.viewport(ctx, text, before, width -| 2, .grapheme);
             caret = shown.caret;
             const query = try overview_view.searchFieldSegments(ctx.arena, shown.text, typed.query.len == 0, width, self.caps);
             rows.* = try ctx.arena.dupe(GroupedList.Row, &.{ .{ .segments = line.segments, .regions = line.regions }, .{ .segments = query } });
