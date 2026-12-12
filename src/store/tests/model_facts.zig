@@ -42,10 +42,14 @@ test "model fact refresh reads existence once before batched writes" {
                 std.debug.print("model facts: {d} entries, {d} Access rounds\n", .{ count, rounds.taken() });
                 try std.testing.expectEqual(@as(u16, 2), rounds.taken());
                 if (case.engine == .mysql) {
-                    const write_passes = (count + 2 + 11) / 12;
-                    try std.testing.expectEqual(@as(u64, 1 + write_passes), shape.access_passes);
+                    const fact_and_source_writes = count + 1;
+                    const write_passes = (fact_and_source_writes + 11) / 12;
+                    const read_passes = 1;
+                    const fence_and_commit_passes = 1;
+                    const expected_passes: u64 = read_passes + write_passes + fence_and_commit_passes;
+                    try std.testing.expectEqual(expected_passes, shape.access_passes);
                     try std.testing.expectEqual(@as(u64, 0), shape.controls);
-                    try std.testing.expectEqual(@as(u64, 1 + write_passes), shape.queries);
+                    try std.testing.expectEqual(expected_passes, shape.queries);
                     try std.testing.expectEqual(shape.expected(), shape.queries);
                 }
                 try std.testing.expectEqual(@as(u64, refresh + 1), (try storage.readModelCatalogSource()).?.generation);
