@@ -732,7 +732,7 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
             if (stored != value) break false;
         } else true;
         if (same) continue;
-        try rawExec(storage, "UPDATE session_state SET state_version=state_version+1,open_turn_id=?1,open_call_id=?2,open_action_count=?3,turn_continues=?4,queue_first=?5 WHERE session_ref=?6", .{ want[0].?, want[1].?, want[2].?, want[3].?, want[4], ref });
+        try rawExec(storage, "UPDATE session_state SET state_version=state_version+1,open_turn_id=?1,open_call_id=?2,open_action_count=?3,turn_continues=?4,queue_first=NULLIF(?5,0) WHERE session_ref=?6", .{ want[0].?, want[1].?, want[2].?, want[3].?, want[4] orelse 0, ref });
     }
 }
 
