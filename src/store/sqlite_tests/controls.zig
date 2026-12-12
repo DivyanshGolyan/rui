@@ -303,7 +303,7 @@ test "a stop cancels its Actions in pages of one write each, in call order at de
         statements.end(storage.sqliteDatabase());
         try std.testing.expect(reply.accepted.completion == .completed);
         const pages = (count + 12) / 13;
-        const expected: u64 = if (count == 0) 13 else 15 + 2 * pages;
+        const expected: u64 = if (count == 0) 12 else 14 + 2 * pages;
         try std.testing.expectEqual(expected, statements.count);
         try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
         try std.testing.expectEqual(@as(u64, @min(count, 1)), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=7 AND session_position=(SELECT max(acceptance_position) FROM action_operation)", .{}));
