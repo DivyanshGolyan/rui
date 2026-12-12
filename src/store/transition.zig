@@ -157,9 +157,14 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.stopped(head);
         }
 
-        pub fn created(r: *Self, head: rsql.SessionHead) void {
+        pub fn created(r: *Self, head: rsql.SessionHead, state: @import("../session_state.zig").State) void {
             transacts("creates a Session");
-            r.get().writer.created(head);
+            r.get().writer.created(head, state);
+        }
+
+        pub fn second(r: *Self) !u64 {
+            transacts("reads the transaction second");
+            return r.get().writer.second();
         }
 
         pub fn identity(r: *Self, comptime column: store_core.Identity) !u64 {

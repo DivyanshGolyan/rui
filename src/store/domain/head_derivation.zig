@@ -51,7 +51,10 @@ pub const CheckHeads = struct {
             .derived => {
                 var states: [per_access]session_state.State = undefined;
                 try t.derived.found(states[0..t.count]);
-                for (t.sessions[0..t.count], states[0..t.count]) |session, state| (try r.positions(session)).derived(state);
+                for (t.sessions[0..t.count], states[0..t.count]) |session, state| {
+                    (try r.positions(session)).derived(state);
+                    r.obligationsChanged(session);
+                }
                 return .commit;
             },
         }
