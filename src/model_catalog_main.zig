@@ -178,3 +178,33 @@ test "model catalog generator preserves tri-state image modalities" {
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "pub const image_supported_ids = [_][]const u8{\n    \"yes\",\n};") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "pub const image_unsupported_ids = [_][]const u8{\n    \"no\",\n};") != null);
 }
+
+test "models dev parse releases everything when any allocation fails, with shared ids across providers" {
+    const body =
+        \\{"later":{"models":{"z":{"limit":{"context":4}},"a":{"limit":{"context":5}}}},
+        \\"openai":{"models":{"z":{"limit":{"context":3}}}},
+        \\"earlier":{"models":{"z":{"limit":{"context":1}},"a":{"limit":{"context":2}}}}}
+    ;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const entries = try models_dev.parse(allocator, body);
+            defer {
+                for (entries) |entry| allocator.free(entry.id);
+                allocator.free(entries);
+            }
+        }
+    }.run, .{});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const records = try models_dev.parseForGeneration(allocator, body);
+            defer {
+                for (records) |record| {
+                    allocator.free(record.model.id);
+                    if (record.kind) |kind| allocator.free(kind);
+                    if (record.family) |family| allocator.free(family);
+                }
+                allocator.free(records);
+            }
+        }
+    }.run, .{});
+}
