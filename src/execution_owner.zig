@@ -87,7 +87,7 @@ pub const Execution = struct {
     }
 
     pub fn capacity(self: *const Execution) usize {
-        return self.custody.capacity();
+        return self.custody.admissionLimit();
     }
 };
 

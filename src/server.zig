@@ -926,19 +926,9 @@ fn hostNeeds(observation: descriptor_limit.Observation, line_capacity: usize, se
         .ordinary_exchanges = product_defaults.intake_capacity,
         .control_exchanges = 3,
         .transport = descriptorTransport(served),
-        .authentication_configured = true,
+        .authentication_configured = served.anySignIn(),
         .os_tag = os.tag,
-        .extra_execution = liveMcpDescriptors(),
     };
-}
-
-fn liveMcpDescriptors() usize {
-    const max_targets = host_settings.max_mcp_servers + server_mcp_relist.Relist.max_dynamic;
-    const waker_fds = if (os.tag == .macos) 2 else 1;
-    const per_target = @max(waker_fds, server_mcp_settings.pollfds_per_child);
-    const listings_and_subscriptions = 2 * host_settings.max_mcp_servers;
-    const streams = @import("server_mcp.zig").capacity + @import("server_mcp_tasks.zig").max_running + listings_and_subscriptions;
-    return max_targets * per_target + server_mcp_settings.spawn_transient_fds + @import("http").max_dial_attempts * streams;
 }
 
 noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?*const std.atomic.Value(bool)) !void {
@@ -973,7 +963,12 @@ pub noinline fn serve(
     const mcp_servers = connections.servers;
     descriptor_limit.raise(std.math.maxInt(usize));
     const descriptor_observation = try descriptor_limit.observe(io);
-    const capacity = switch (try descriptor_capacity.plan(hostNeeds(descriptor_observation, line_capacity, served), descriptor_observation.soft_limit, limits.test_call_ceiling)) {
+    var needs = hostNeeds(descriptor_observation, line_capacity, served);
+    const reserve = (try needs.requirement(1)).total - try descriptor_capacity.callDescriptors(1);
+    var mcp_capacity = @import("McpCapacity.zig").init(io, descriptor_observation.soft_limit -| reserve, mcp_servers);
+    mcp_capacity.refresh = !needs.authentication_configured and tuning.mcp_sign_ins != null;
+    needs.extra_execution = mcp_capacity.descriptors();
+    const capacity = switch (try descriptor_capacity.plan(needs, descriptor_observation.soft_limit, limits.test_call_ceiling)) {
         .serving => |serving| serving,
         .short => |one_call| {
             stderr.print(
@@ -1029,6 +1024,7 @@ pub noinline fn serve(
     try std.Io.randomSecure(io, &instance);
     mcp_relist.* = server_mcp_relist.Relist.init(allocator, mcp_servers, std.mem.readInt(u64, instance[0..8], .little));
     mcp_relist.enableLive(io, &connections);
+    mcp_relist.capacity = &mcp_capacity;
     defer mcp_relist.deinit();
     const storage = &serving.storage;
     openStore(io, storage, lease, endpoint, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
@@ -1190,8 +1186,15 @@ fn serveOpened(
     defer if (comptime test_pause.enabled) {
         if (pause_adapter) |adapter| adapter.stop();
     };
-    try execution_state.initGrowing(active_capacity, mcp_relist, &lifecycle, &scratch_used, storage);
+    const budget = mcp_relist.capacity.?;
+    const maximum = try descriptor_capacity.fitCalls(0, budget.room);
+    try execution_state.initGrowing(@min(maximum, limits.test_call_ceiling orelse maximum), mcp_relist, &lifecycle, &scratch_used, storage);
     defer execution_state.deinit(storage);
+    if (!execution_state.custody.setAdmissionLimit(active_capacity)) unreachable;
+    budget.custody = &execution_state.custody;
+    defer budget.custody = null;
+    budget.lifecycle = &lifecycle;
+    defer budget.lifecycle = null;
     try probes.openObservation();
     defer probes.closeObservation();
     var retention = output_retention.Queue.initializeWithRemoval(
@@ -3806,14 +3809,6 @@ test "MySQL Host readiness reports doublewrite OFF while SQLite stays unchanged"
     const optional_bytes = protocol.shapeBytes(shape.doublewrite) + protocol.shapeBytes(shape.settings_digest);
     try std.testing.expect(response.slice().len <= protocol.max_host_info_response_bytes);
     try std.testing.expect(protocol.shapeBytes(shape.head) + optional_bytes <= protocol.max_host_info_response_bytes);
-}
-
-test "live MCP reserves descriptors before any server is configured" {
-    const targets = host_settings.max_mcp_servers + server_mcp_relist.Relist.max_dynamic;
-    const children = targets * server_mcp_settings.pollfds_per_child + server_mcp_settings.spawn_transient_fds;
-    const connections = @import("server_mcp.zig").capacity + @import("server_mcp_tasks.zig").max_running + 2 * host_settings.max_mcp_servers;
-    try std.testing.expect(liveMcpDescriptors() >= children);
-    try std.testing.expect(liveMcpDescriptors() >= 2 * targets + connections * @import("http").max_dial_attempts);
 }
 
 fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_request.Request, offer: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {

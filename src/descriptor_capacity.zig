@@ -52,6 +52,14 @@ pub const Transport = union(enum) {
     listings: usize,
 };
 
+pub fn authenticationDescriptors(os_tag: std.Target.Os.Tag) !usize {
+    return switch (os_tag) {
+        .linux => 6,
+        .macos => 7,
+        else => error.UnsupportedDescriptorPlatform,
+    };
+}
+
 pub fn calculate(
     inherited: usize,
     calls: usize,
@@ -90,13 +98,7 @@ pub fn calculate(
 
     const execution = (try executionPopulation(calls)).maximum;
 
-    const authentication: usize = if (!authentication_configured)
-        0
-    else switch (os_tag) {
-        .linux => 6,
-        .macos => 7,
-        else => return error.UnsupportedDescriptorPlatform,
-    };
+    const authentication = if (authentication_configured) try authenticationDescriptors(os_tag) else 0;
 
     const self_wake: usize = 2;
     const lines: usize = line_capacity;
