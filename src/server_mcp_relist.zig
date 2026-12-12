@@ -34,6 +34,7 @@ pub const Relist = struct {
     live: server_mcp_settings.Live = undefined,
     mutex: std.Io.Mutex = .init,
     edits: std.ArrayList(Edit) = .empty,
+    growth: Growth = .{},
     capacity: ?*@import("McpCapacity.zig") = null,
 
     const Row = struct {
@@ -50,6 +51,17 @@ pub const Relist = struct {
     };
 
     const Edit = struct { label: Name, target: ?*Server, force: bool };
+    const Growth = struct {
+        entries: []*Server = &.{},
+        rows: []Row = &.{},
+
+        fn deinit(self: *Growth, allocator: std.mem.Allocator) void {
+            allocator.free(self.entries);
+            allocator.free(self.rows);
+            self.* = .{};
+        }
+    };
+
     pub const Snapshot = struct {
         status: enum { connected, connecting, disconnected, authentication_required },
         tools: usize = 0,
@@ -107,14 +119,21 @@ pub const Relist = struct {
         self.lock();
         defer self.unlock();
         const exists = self.servers.indexOf(name) != null;
-        for (self.edits.items, 0..) |*prior, i| {
-            if (!prior.label.eql(name)) continue;
-            if (prior.target) |server| self.dispose(server);
-            edit.force = edit.force or prior.force or prior.target == null;
-            if (exists or edit.target != null) prior.* = edit else _ = self.edits.swapRemove(i);
+        const pending = for (self.edits.items, 0..) |*prior, i| {
+            if (prior.label.eql(name)) break i;
+        } else null;
+        if (!exists and edit.target == null) {
+            if (pending) |i| self.dispose(self.edits.swapRemove(i).target.?);
             return;
         }
-        if (exists or edit.target != null) try self.edits.append(self.allocator, edit);
+        if (pending == null) try self.edits.ensureUnusedCapacity(self.allocator, 1);
+        if (edit.target != null) try self.reserveTarget(name, exists);
+        if (pending) |i| {
+            const prior = &self.edits.items[i];
+            if (prior.target) |server| self.dispose(server);
+            edit.force = edit.force or prior.force or prior.target == null;
+            prior.* = edit;
+        } else self.edits.appendAssumeCapacity(edit);
     }
 
     fn dispose(self: *Relist, server: *Server) void {
@@ -169,13 +188,7 @@ pub const Relist = struct {
         {
             self.lock();
             defer self.unlock();
-            if (self.edits.items.len != 0) {
-                var needed = self.servers.len;
-                for (self.edits.items) |edit| {
-                    if (edit.target == null) needed -= 1 else if (self.servers.indexOf(edit.label.slice()) == null) needed += 1;
-                }
-                try self.reserve(needed);
-            }
+            self.installGrowth();
             for (self.edits.items) |edit| {
                 if (edit.target != null) continue;
                 const index = self.servers.indexOf(edit.label.slice()).?;
@@ -212,18 +225,37 @@ pub const Relist = struct {
         return changed;
     }
 
+    fn reserveTarget(self: *Relist, name: []const u8, exists: bool) !void {
+        var needed = self.servers.len + @as(usize, @intFromBool(!exists));
+        if (needed + self.edits.items.len <= @max(self.rows.len, self.growth.rows.len)) return;
+        for (self.edits.items) |edit| {
+            if (edit.label.eql(name)) continue;
+            if (edit.target == null) needed -= 1 else if (self.servers.indexOf(edit.label.slice()) == null) needed += 1;
+        }
+        try self.reserve(needed);
+    }
+
     fn reserve(self: *Relist, needed: usize) !void {
-        if (needed <= self.rows.len) return;
-        const capacity = @max(needed, self.rows.len + self.rows.len / 2);
+        const available = @max(self.rows.len, self.growth.rows.len);
+        if (needed <= available) return;
+        const capacity = @max(needed, available + available / 2);
         const entries = try self.allocator.alloc(*Server, capacity);
         errdefer self.allocator.free(entries);
         const rows = try self.allocator.alloc(Row, capacity);
-        @memcpy(entries[0..self.servers.len], self.servers.slice());
-        @memcpy(rows[0..self.servers.len], self.rows[0..self.servers.len]);
+        self.growth.deinit(self.allocator);
+        self.growth = .{ .entries = entries, .rows = rows };
+    }
+
+    fn installGrowth(self: *Relist) void {
+        if (self.growth.rows.len == 0) return;
+        const len = self.servers.len;
+        @memcpy(self.growth.entries[0..len], self.servers.slice());
+        @memcpy(self.growth.rows[0..len], self.rows[0..len]);
         self.allocator.free(self.servers.entries);
         self.allocator.free(self.rows);
-        self.servers.entries = entries;
-        self.rows = rows;
+        self.servers.entries = self.growth.entries;
+        self.rows = self.growth.rows;
+        self.growth = .{};
     }
 
     fn cancelListing(self: *Relist, index: usize) void {
@@ -273,6 +305,7 @@ pub const Relist = struct {
     pub fn init(allocator: std.mem.Allocator, servers: []server_mcp_settings.Server, seed: u64) !Relist {
         var owner: Relist = .{ .allocator = allocator, .seed = seed };
         try owner.reserve(servers.len);
+        owner.installGrowth();
         for (servers, 0..) |*server, index| {
             owner.servers.entries[index] = server;
             owner.rows[index] = .{};
@@ -290,6 +323,7 @@ pub const Relist = struct {
         self.current = null;
         self.closeLive();
         self.edits.deinit(self.allocator);
+        self.growth.deinit(self.allocator);
         self.allocator.free(self.rows);
         self.allocator.free(self.servers.entries);
     }
@@ -1477,7 +1511,7 @@ test "live MCP stdio removal retires the child and preserves a second server's l
     }.reaped);
 }
 
-test "live MCP growth preserves a pinned target and retries the entire edit batch after allocation failure" {
+test "live MCP growth refuses an unreservable edit without losing a queued addition or a pinned target" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var servers = [_]Server{.{ .background_after_ms = null }};
@@ -1500,19 +1534,40 @@ test "live MCP growth preserves a pinned target and retries the entire edit batc
     var failure: @import("start_report.zig").Failure = undefined;
     const checks: hs.Checks = .{ .preset = @import("host_settings_file.zig").checkPreset, .host_field = @import("host_headers.zig").reservedForConnection };
     try hs.assign(settings, gpa, "tools.mcp.local.stdio.command", "/bin/sh", checks, &failure);
-    for (0..20) |i| {
-        var buffer: [32]u8 = undefined;
-        const name = try std.fmt.bufPrint(&buffer, "local{d}", .{i});
-        try settings.tools.mcp.names[0].set(name);
-        try owner.reconcile(settings, name, false);
-    }
+    try settings.tools.mcp.names[0].set("local0");
+    try owner.reconcile(settings, "local0", false);
+    try settings.tools.mcp.names[0].set("local1");
     for (0..2) |fail_index| {
         var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
         owner.allocator = failing.allocator();
         defer owner.allocator = gpa;
-        try std.testing.expectError(error.OutOfMemory, owner.applyEdits(&storage, 0));
-        try std.testing.expect(connections.find("local0") == null);
+        try std.testing.expectError(error.OutOfMemory, owner.reconcile(settings, "local1", false));
+        try std.testing.expect(owner.inspectServer("local1") == null);
+        try std.testing.expectEqual(.connecting, owner.inspectServer("local0").?.status);
         try std.testing.expect(pinned == connections.find("original").?);
+    }
+    try std.testing.expect(try owner.applyEdits(&storage, 0));
+    try std.testing.expect(connections.find("local0") != null);
+    try std.testing.expect(connections.find("local1") == null);
+    try owner.reconcile(settings, "local0", false);
+    try owner.reconcile(settings, "local1", false);
+    try settings.tools.mcp.names[0].set("local0");
+    {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+        owner.allocator = failing.allocator();
+        defer owner.allocator = gpa;
+        try std.testing.expectError(error.OutOfMemory, owner.reconcile(settings, "local0", false));
+        try std.testing.expect(owner.inspectServer("local0") == null);
+        try std.testing.expectEqual(.connecting, owner.inspectServer("local1").?.status);
+    }
+    try owner.reconcile(settings, "local1", false);
+    try std.testing.expect(owner.inspectServer("local1") == null);
+    try owner.reconcile(settings, "local0", false);
+    for (1..20) |i| {
+        var buffer: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buffer, "local{d}", .{i});
+        try settings.tools.mcp.names[0].set(name);
+        try owner.reconcile(settings, name, false);
     }
     try std.testing.expect(try owner.applyEdits(&storage, 0));
     try std.testing.expect(pinned == connections.find("original").?);
