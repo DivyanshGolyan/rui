@@ -92,7 +92,7 @@ class PrLabelsTest(unittest.TestCase):
 class PrLabelsTriggerTest(unittest.TestCase):
     def test_pushes_do_not_relabel_a_pull_request(self):
         text = (Path(__file__).resolve().parents[2] / ".github/workflows/pr-labels.yml").read_text()
-        types = re.search(r"pull_request_target:\n    types: \[(.*?)\]", text)[1].split(", ")
+        types = re.search(r"pull_request:\n    types: \[(.*?)\]", text)[1].split(", ")
         self.assertEqual(types, ["opened", "edited", "reopened"])
 
 

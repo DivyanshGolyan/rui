@@ -47,7 +47,7 @@ pub fn decide(kind: Kind, producer: Binding, request: Binding, use: Use) Replay 
     const same_wire = producer.wire.eql(request.wire);
     const same_binding = same_wire and std.mem.eql(u8, producer.model, request.model);
     return switch (kind) {
-        .reasoning => if (same_binding) .exact else .omit,
+        .reasoning, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => if (same_binding) .exact else .omit,
         .compaction => if (use == .selected_base and same_binding) .exact else .omit,
         .message, .function_call => if (same_wire) .exact else .neutral,
         .web_search_call => if (same_wire) .exact else .omit,
@@ -104,6 +104,38 @@ test "decide over kind x producing relation x use" {
         .{ .kind = .compaction, .use = .selected_base, .relation = 1, .replay = .omit },
         .{ .kind = .compaction, .use = .selected_base, .relation = 2, .replay = .omit },
         .{ .kind = .compaction, .use = .selected_base, .relation = 3, .replay = .omit },
+        .{ .kind = .reasoning_deadline, .use = .history, .relation = 0, .replay = .exact },
+        .{ .kind = .reasoning_deadline, .use = .history, .relation = 1, .replay = .omit },
+        .{ .kind = .reasoning_deadline, .use = .history, .relation = 2, .replay = .omit },
+        .{ .kind = .reasoning_deadline, .use = .history, .relation = 3, .replay = .omit },
+        .{ .kind = .reasoning_deadline, .use = .selected_base, .relation = 0, .replay = .exact },
+        .{ .kind = .reasoning_deadline, .use = .selected_base, .relation = 1, .replay = .omit },
+        .{ .kind = .reasoning_deadline, .use = .selected_base, .relation = 2, .replay = .omit },
+        .{ .kind = .reasoning_deadline, .use = .selected_base, .relation = 3, .replay = .omit },
+        .{ .kind = .current_time_reminder, .use = .history, .relation = 0, .replay = .exact },
+        .{ .kind = .current_time_reminder, .use = .history, .relation = 1, .replay = .omit },
+        .{ .kind = .current_time_reminder, .use = .history, .relation = 2, .replay = .omit },
+        .{ .kind = .current_time_reminder, .use = .history, .relation = 3, .replay = .omit },
+        .{ .kind = .current_time_reminder, .use = .selected_base, .relation = 0, .replay = .exact },
+        .{ .kind = .current_time_reminder, .use = .selected_base, .relation = 1, .replay = .omit },
+        .{ .kind = .current_time_reminder, .use = .selected_base, .relation = 2, .replay = .omit },
+        .{ .kind = .current_time_reminder, .use = .selected_base, .relation = 3, .replay = .omit },
+        .{ .kind = .clock_call, .use = .history, .relation = 0, .replay = .exact },
+        .{ .kind = .clock_call, .use = .history, .relation = 1, .replay = .omit },
+        .{ .kind = .clock_call, .use = .history, .relation = 2, .replay = .omit },
+        .{ .kind = .clock_call, .use = .history, .relation = 3, .replay = .omit },
+        .{ .kind = .clock_call, .use = .selected_base, .relation = 0, .replay = .exact },
+        .{ .kind = .clock_call, .use = .selected_base, .relation = 1, .replay = .omit },
+        .{ .kind = .clock_call, .use = .selected_base, .relation = 2, .replay = .omit },
+        .{ .kind = .clock_call, .use = .selected_base, .relation = 3, .replay = .omit },
+        .{ .kind = .clock_call_output, .use = .history, .relation = 0, .replay = .exact },
+        .{ .kind = .clock_call_output, .use = .history, .relation = 1, .replay = .omit },
+        .{ .kind = .clock_call_output, .use = .history, .relation = 2, .replay = .omit },
+        .{ .kind = .clock_call_output, .use = .history, .relation = 3, .replay = .omit },
+        .{ .kind = .clock_call_output, .use = .selected_base, .relation = 0, .replay = .exact },
+        .{ .kind = .clock_call_output, .use = .selected_base, .relation = 1, .replay = .omit },
+        .{ .kind = .clock_call_output, .use = .selected_base, .relation = 2, .replay = .omit },
+        .{ .kind = .clock_call_output, .use = .selected_base, .relation = 3, .replay = .omit },
     };
     try std.testing.expectEqual(std.meta.tags(Kind).len * 2 * relations.len, expected.len);
     for (expected) |cell| {
@@ -113,7 +145,7 @@ test "decide over kind x producing relation x use" {
     inline for (std.meta.tags(Kind)) |kind| for (std.meta.tags(Use)) |use| for (relations) |relation| {
         const replay = decide(kind, producer, relation.request, use);
         if (replay == .exact) try std.testing.expect(producer.wire.eql(relation.request.wire));
-        if (kind == .reasoning or kind == .compaction) try std.testing.expect(replay != .neutral);
+        if (kind != .message and kind != .function_call) try std.testing.expect(replay != .neutral);
     };
 }
 

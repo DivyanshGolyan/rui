@@ -119,7 +119,7 @@ pub const Encoder = struct {
                     out.literal("\"}}");
                     self.item = .call;
                 },
-                .compaction, .web_search_call => return error.Declined,
+                .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => return error.Declined,
             },
             .output_part => |output| switch (self.item) {
                 .reasoning => {},
@@ -1263,7 +1263,7 @@ test "CC-5 the widest items fit the piece budget, and what the wire cannot take 
     try encoder.encodeItem(&.{ .item = .output_close, .handles = 0 }, &pieces);
     try encoder.encodeItem(&.{ .item = openedOutput(.message), .handles = 0 }, &pieces);
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .{ .output_part = .{ .array = .content, .kind = .output_text } }, .handles = 0b1 }, &pieces));
-    for ([_]codec_abi.Item{ .compaction_trigger, .web_search, .declare_open, openedOutput(.compaction), openedOutput(.web_search_call) }) |item| {
+    for ([_]codec_abi.Item{ .compaction_trigger, .web_search, .declare_open, openedOutput(.compaction), openedOutput(.web_search_call), openedOutput(.reasoning_deadline), openedOutput(.current_time_reminder), openedOutput(.clock_call), openedOutput(.clock_call_output) }) |item| {
         try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = item, .handles = 0 }, &pieces));
     }
 }

@@ -3,7 +3,7 @@ on:
   workflow_run:
     workflows: [Selected checks]
     types: [completed]
-  pull_request_target:
+  pull_request:
     types: [edited]
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: python3 -B tests/ci/admission_notice.py comment
   rerun:
-    if: ${{ github.event_name == 'pull_request_target' && !github.event.pull_request.draft && github.event.changes.body != null }}
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.changes.body != null }}
     concurrency:
       group: admission-rerun-${{ github.event.pull_request.number }}
       cancel-in-progress: true
