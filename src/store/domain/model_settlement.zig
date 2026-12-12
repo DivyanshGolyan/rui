@@ -32,7 +32,6 @@ const rsql = @import("../rsql.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_schema = @import("../schema.zig");
 const rules = @import("../rules/rule.zig");
-const session_inbox = @import("session_inbox.zig");
 const action_domain = @import("action.zig");
 const app_call_domain = @import("app_call.zig");
 const command_domain = @import("command.zig");
@@ -174,9 +173,9 @@ pub noinline fn readAttemptKind(entry: *const store_core.Entry, binding: Attempt
 const standing_columns = "o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved,o.interrupted_by_command_key IS NOT NULL AS interrupted";
 
 pub const attempt_standing = rsql.Read(.{
-    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction," ++ session_inbox.stopOwed("o.session_ref") ++ " AS stop_owed FROM model_call o WHERE o.operation_id=?1",
+    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction FROM model_call o WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
-    .Row = struct { turn_id: i64, attempt_ordinal: i64, resolved: bool, interrupted: bool, compaction: bool, stop_owed: bool },
+    .Row = struct { turn_id: i64, attempt_ordinal: i64, resolved: bool, interrupted: bool, compaction: bool },
     .cardinality = .optional,
 });
 
@@ -194,7 +193,6 @@ pub fn queueAttemptKind(a: anytype, binding: AttemptBinding, found: *attempt_sta
 pub fn attemptKindOf(found: attempt_standing.Result, binding: AttemptBinding) error{ StaleAttemptBinding, SupersededByControl }!ModelOperationKind {
     const row = found orelse return error.StaleAttemptBinding;
     try attemptStanding(row, binding);
-    if (row.stop_owed) return error.SupersededByControl;
     return if (row.compaction) .compaction else .assistant_response;
 }
 
