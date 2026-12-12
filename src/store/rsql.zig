@@ -3,6 +3,7 @@ const std = @import("std");
 const change_ring = @import("../change_ring.zig");
 const row_value = @import("row_value.zig");
 const session_state = @import("../session_state.zig");
+const readiness_rule = @import("../readiness_rule.zig");
 const schema = @import("schema.zig");
 const provider_name = @import("../provider_name.zig");
 const provider_route = @import("../provider_route.zig");
@@ -259,7 +260,7 @@ pub const HeadsRead = struct {
     oldest: u8 = 0,
     rows_moved: bool = false,
 
-    pub const Head = struct { state: ?session_state.State, provider: ?connection.Name, importing: bool };
+    pub const Head = struct { state: ?session_state.State, provider: ?connection.Name, importing: bool, handed: ?readiness_rule.Work = null };
 
     pub fn recordInto(heads: ?*HeadsRead, ref: *const change_ring.Id, head: Head) void {
         (heads orelse return).record(ref, head);
@@ -276,9 +277,10 @@ pub const HeadsRead = struct {
         if (heads.count < capacity) heads.count += 1 else heads.oldest = (heads.oldest + 1) % capacity;
     }
 
-    pub fn wrote(heads: *HeadsRead, ref: *const change_ring.Id, state: session_state.State) void {
+    pub fn wrote(heads: *HeadsRead, ref: *const change_ring.Id, state: session_state.State, handed: ?readiness_rule.Work) void {
         for (heads.refs[0..heads.count], heads.heads[0..heads.count]) |*kept, *place| if (std.mem.eql(u8, kept, ref)) {
             place.state = state;
+            place.handed = handed;
         };
     }
 
@@ -4534,8 +4536,8 @@ test "a commit's heads answer with the State it wrote, and with nothing once a w
     var heads: HeadsRead = .{};
     heads.record(&"000001".*, testingHead(.idle));
     heads.record(&"000002".*, testingHead(null));
-    heads.wrote(&"000001".*, .{ .open_actions = 1 });
-    heads.wrote(&"000003".*, .idle);
+    heads.wrote(&"000001".*, .{ .open_actions = 1 }, null);
+    heads.wrote(&"000003".*, .idle, null);
     try std.testing.expectEqual(@as(?session_state.State, .{ .open_actions = 1 }), heads.committed(&"000001".*).?.state);
     try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000002".*));
     try std.testing.expectEqual(@as(?HeadsRead.Head, null), heads.committed(&"000003".*));

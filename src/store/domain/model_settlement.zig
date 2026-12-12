@@ -1895,7 +1895,7 @@ const Settlement = struct {
             .timeout_ms = action.timeout_ms,
             .approval_position = action.approval_position,
         });
-        s.positions.event(.{ .call_bound = .{ .operation = s.binding.operation_id } });
+        s.positions.actionBound(s.binding.operation_id, action_id, call.facts.tool.?.runner(), action.authorized);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
         if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
     }

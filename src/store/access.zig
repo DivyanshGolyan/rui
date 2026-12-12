@@ -14,6 +14,8 @@ const tool_set = @import("domain/tool_set.zig");
 const effort_facts = @import("../effort_facts.zig");
 const session_state = @import("../session_state.zig");
 const session_facts = @import("domain/session_facts.zig");
+const readiness_rule = @import("../readiness_rule.zig");
+const tool_record = @import("../tool_record.zig");
 
 pub const Mode = pass_plan.Mode;
 
@@ -27,6 +29,7 @@ pub const Positions = struct {
     effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
     opened_call: u64 = 0,
     messaged: bool = false,
+    bound: readiness_rule.Bound = .{},
     context: ?struct { text: []const u8, base_position: u64 } = null,
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
@@ -35,6 +38,11 @@ pub const Positions = struct {
 
     pub fn event(self: *Positions, stated: ?session_state.Event) void {
         self.claim = self.claim.after(.{ .stated = stated orelse return });
+    }
+
+    pub fn actionBound(self: *Positions, operation: u64, action: u64, runner: tool_record.Runner, authorized: bool) void {
+        self.event(.{ .call_bound = .{ .operation = operation } });
+        self.bound.add(action, runner, authorized);
     }
 
     pub fn messageAdmitted(self: *Positions) void {
@@ -664,7 +672,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             for (a.claims[0..a.claimed]) |*claim| {
                 a.store.touched.mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
                 if (a.heads_read) |heads| switch (claim.claim.write()) {
-                    .set => |state| heads.wrote(&claim.head.ref, state),
+                    .set => |state| heads.wrote(&claim.head.ref, state, claim.bound.handed(state.unattempted, if (state.turn) |open| open.facts else null)),
                     .keep, .unknown => {},
                 };
             }

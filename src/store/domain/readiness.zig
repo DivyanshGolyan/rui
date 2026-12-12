@@ -304,15 +304,15 @@ pub const Ready = struct {
             const len = @min(known, batch);
             check.into = .{ .sessions = reading.sessions[0..len], .found = check.found[0..len] };
             for (check.into.found) |*found| found.* = .{};
-            if (len != 0) reader.readEach(session_heads, named(check.into.sessions), batch, &check.into);
+            if (len != 0) queueBatch(reader, &check.into, true, true);
         }
 
         fn expectCommitted(reading: *const Reading) void {
             const check = &reading.committed_check;
             for (check.into.sessions, check.into.found, reading.found[0..check.into.found.len]) |*id, *read, *given| {
-                if (read.session != null and std.meta.eql(read.session, given.session) and std.mem.eql(u8, read.provider.slice(), given.provider.slice())) continue;
-                std.debug.print("Session {s}: read {any}, committed {any} from {s}\n", .{ id, read.session, given.session, given.provider.slice() });
-                @panic("the State a commit handed the ready set differs from the row it wrote");
+                if (read.session != null and std.meta.eql(read.session, given.session) and std.mem.eql(u8, read.provider.slice(), given.provider.slice()) and std.meta.eql(read.work, given.work)) continue;
+                std.debug.print("Session {s}: read {any} {any}, committed {any} {any} from {s}\n", .{ id, read.session, read.work, given.session, given.work, given.provider.slice() });
+                @panic("the State or Work a commit handed the ready set differs from what the Store holds");
             }
         }
 
@@ -322,7 +322,8 @@ pub const Ready = struct {
                 const head = committed.committed(&reading.sessions[at]) orelse continue;
                 std.mem.swap(change_ring.Id, &reading.sessions[known], &reading.sessions[at]);
                 std.mem.swap(change_ring.Actions, &reading.actions[known], &reading.actions[at]);
-                reading.found[known] = .{ .provider = head.provider.?, .session = plain.readinessOf(head.importing, head.state.?) };
+                reading.found[known] = .{ .provider = head.provider.?, .session = plain.readinessOf(head.importing, head.state.?), .work = head.handed orelse .{} };
+                if (head.handed != null) reading.actions[known] = .none;
                 known += 1;
             }
             return known;
@@ -787,7 +788,7 @@ const QueueProbe = struct {
         if (into == &probe.reading.committed_check.into) {
             for (into.sessions, into.found) |*id, *found| {
                 const head = probe.committed.committed(id).?;
-                found.* = .{ .provider = head.provider.?, .session = plain.readinessOf(head.importing, head.state.?) };
+                found.* = .{ .provider = head.provider.?, .session = plain.readinessOf(head.importing, head.state.?), .work = head.handed orelse .{} };
             }
             return;
         }
@@ -840,7 +841,7 @@ test "a catch-up reads heads only for Sessions its commit did not hand over, and
         for (cases) |case| switch (case.given) {
             .written => {
                 committed.record(&case.id, .{ .state = .idle, .provider = codex, .importing = true });
-                committed.wrote(&case.id, open);
+                committed.wrote(&case.id, open, null);
             },
             .created => committed.created(&case.id),
             .evicted, .unread => {},
@@ -871,6 +872,39 @@ test "a catch-up reads heads only for Sessions its commit did not hand over, and
         }
         try std.testing.expectEqual(cases.len - handed, probe.head_count);
         try std.testing.expect(probe.action_batches >= 1 and probe.action_batches <= 2);
+    }
+}
+
+test "a catch-up takes the Actions a commit bound from the commit and reads Actions only for Sessions it did not hand over" {
+    const codex = connection.Name.parse("codex").?;
+    const open: session_state.State = .{ .open_actions = 1, .unattempted = 1 };
+    var work: readiness_rule.Work = .{};
+    work.actions.set(.bash, .{ .key = 40, .gone = false });
+    const Case = struct { handed: []const bool, unhanded: change_ring.Actions, rows_moved: bool, action_batches: usize };
+    const cases = [_]Case{
+        .{ .handed = &.{ true, true }, .unhanded = .some, .rows_moved = false, .action_batches = 0 },
+        .{ .handed = &.{ true, false }, .unhanded = .some, .rows_moved = false, .action_batches = 1 },
+        .{ .handed = &.{ true, false }, .unhanded = .none, .rows_moved = false, .action_batches = 0 },
+        .{ .handed = &.{ true, true }, .unhanded = .some, .rows_moved = true, .action_batches = 1 },
+    };
+    for (cases) |case| {
+        var committed: rsql.HeadsRead = .{};
+        var ready: Ready = .{ .through = 0 };
+        for (case.handed, 0..) |handed, at| {
+            const id = &ready.reading.sessions[at];
+            _ = std.fmt.bufPrint(id, "h{d:0>5}", .{at}) catch unreachable;
+            committed.record(id, .{ .state = .idle, .provider = codex, .importing = false });
+            committed.wrote(id, open, if (handed) work else null);
+            ready.reading.actions[at] = if (handed) .some else case.unhanded;
+        }
+        committed.rows_moved = case.rows_moved;
+        var probe: QueueProbe = .{ .reading = &ready.reading, .committed = &committed };
+        _ = ready.queue(&probe, ready.reading.sessions[0..case.handed.len], 7, &committed);
+        try std.testing.expectEqual(case.action_batches, probe.action_batches);
+        for (ready.reading.sessions[0..case.handed.len], ready.reading.found[0..case.handed.len], ready.reading.actions[0..case.handed.len]) |*id, found, actions| {
+            const handed = !case.rows_moved and case.handed[std.fmt.parseInt(usize, id[1..], 10) catch unreachable];
+            try std.testing.expectEqual(handed, actions == .none and std.meta.eql(found.work, work));
+        }
     }
 }
 
