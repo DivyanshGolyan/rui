@@ -1511,7 +1511,7 @@ test "store.mysql live a write whose check fails after its COMMIT ran fences the
     try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(insertTouching, .{ &storage, 9000401, 9000499 }));
     try std.testing.expectEqual(before + 1, queries.*);
     try std.testing.expect(storage.isFenced());
-    try std.testing.expectEqual(error.CheckFailedAfterCommit, storage.engine.mysql.state.failure.?);
+    try std.testing.expectEqual(error.FailedAfterCommit, storage.engine.mysql.state.failure.?);
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
 }
 

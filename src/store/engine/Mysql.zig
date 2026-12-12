@@ -47,6 +47,7 @@ pub const State = struct {
     joined: Joined = .none,
     prefix_results: u8 = 0,
     committing: bool = false,
+    commit_stood: bool = false,
     commit_result: u8 = 0,
     inline_commit: enum { none, buffered, sent } = .none,
     commit_out: bool = false,
@@ -65,7 +66,7 @@ pub const State = struct {
     // MySQL: a group holds the undo and row locks of everything it wrote until COMMIT, so its bytes are bounded.
     group_bytes: u64 = 0,
     testing_drop_armed: if (is_test) bool else void = if (is_test) false else {},
-    testing_drop: if (is_test) enum { none, before_commit, after_commit, next_pass } else void = if (is_test) .none else {},
+    testing_drop: if (is_test) enum { none, before_commit, after_commit, after_commit_answer, next_pass } else void = if (is_test) .none else {},
 
     fn endTransaction(s: *State) void {
         s.begin = .none;
@@ -271,10 +272,12 @@ pub fn check(self: *Mysql) Failure!void {
 }
 
 fn lost(self: *Mysql) Failure {
-    const decided = mysql_commit.lost(self.state.committing, self.state.armed);
+    const s = self.state;
+    const decided = mysql_commit.lost(if (s.commit_stood) .stood else if (s.committing) .sent else .open, s.armed);
     const err: Failure = switch (decided.failure) {
         .connection_lost => error.StoreConnectionLost,
         .commit_outcome_unknown => error.CommitOutcomeUnknown,
+        .after_commit => error.FailedAfterCommit,
     };
     self.state.failure = err;
     self.state.rerunnable = decided.rerunnable;
@@ -474,6 +477,7 @@ pub fn startPass(self: *Mysql) Failure!void {
 
 fn sendPass(self: *Mysql) Failure!void {
     try self.check();
+    self.state.commit_stood = false;
     if (is_test and (self.state.testing_drop == .next_pass or ((self.state.commit_result != 0 or self.state.inline_commit != .none) and
         (self.state.testing_drop == .before_commit or (self.state.testing_drop_armed and self.state.armed)))))
     {
@@ -521,9 +525,14 @@ pub fn drain(self: *Mysql) Failure!void {
 fn committed(self: *Mysql) void {
     const s = self.state;
     s.committing = false;
+    s.commit_stood = true;
     s.endTransaction();
     s.commit_seq += 1;
     s.armed = false;
+    if (is_test and s.testing_drop == .after_commit_answer) {
+        s.testing_drop = .none;
+        s.connection.disconnect();
+    }
 }
 
 pub fn finishPass(self: *Mysql) Failure!void {
@@ -534,6 +543,7 @@ pub fn finishPass(self: *Mysql) Failure!void {
         self.state.fence_result = 0;
         self.state.commit_result = 0;
         self.state.committing = false;
+        self.state.commit_stood = false;
     }
     const prior = self.state.pass_failure;
     self.state.pass_failure = null;
@@ -557,6 +567,7 @@ pub fn discardBatch(self: *Mysql) Failure!void {
     self.state.fence_result = 0;
     self.state.commit_result = 0;
     self.state.committing = false;
+    self.state.commit_stood = false;
 }
 pub fn discard(_: *Mysql, _: ?engine.Statement) void {}
 
@@ -587,6 +598,7 @@ pub fn decodeRow(self: *Mysql, comptime Row: type, row: *Row, heads: ?*rsql.Head
     @memcpy(&columns.kinds, self.state.kinds[0..columns.kinds.len]);
     row_decoder.decodeRowSeeing(Row, &columns, self, row, heads) catch |err| switch (err) {
         error.StoreConnectionLost => return error.StoreConnectionLost,
+        error.FailedAfterCommit => return error.FailedAfterCommit,
         else => return error.CorruptStore,
     };
 }
@@ -730,8 +742,8 @@ pub fn commitSent(self: *const Mysql) bool {
 }
 
 pub fn fenceAfterCommit(self: *Mysql) Failure {
-    self.state.failure = error.CheckFailedAfterCommit;
-    return error.CheckFailedAfterCommit;
+    self.state.failure = error.FailedAfterCommit;
+    return error.FailedAfterCommit;
 }
 
 pub fn commitKeptOut(self: *const Mysql) bool {
@@ -782,6 +794,7 @@ fn settleLostCommit(self: *Mysql) Failure!void {
         .ownership_lost => error.OwnershipLost,
         .saved => {
             s.failure = null;
+            s.commit_stood = true;
             s.changes +|= 1;
             s.commit_seq += 1;
             s.armed = false;
@@ -860,6 +873,7 @@ fn forgetLostTransaction(self: *Mysql) void {
     s.pass_failure = null;
     s.statement_done = false;
     s.committing = false;
+    s.commit_stood = false;
     s.commit_result = 0;
     s.inline_commit = .none;
     s.commit_out = false;
@@ -1012,7 +1026,7 @@ test "MySQL unsent transaction rollbacks and an Access leaving its group with no
     try mysql.control(.release);
 }
 
-test "MySQL connection loss distinguishes ambiguous commit and latches first fault" {
+test "MySQL connection loss distinguishes ambiguous commit, a loss after the commit stood, and latches first fault" {
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined };
@@ -1023,6 +1037,14 @@ test "MySQL connection loss distinguishes ambiguous commit and latches first fau
     state.committing = true;
     try std.testing.expectEqual(error.CommitOutcomeUnknown, mysql.lost());
     try std.testing.expectError(error.CommitOutcomeUnknown, mysql.check());
+    state.failure = null;
+    state.committing = false;
+    state.commit_stood = true;
+    state.armed = true;
+    try std.testing.expectEqual(error.FailedAfterCommit, mysql.lost());
+    try std.testing.expectError(error.FailedAfterCommit, mysql.check());
+    try std.testing.expect(!state.rerunnable);
+    try std.testing.expect(!mysql_commit.rewinds(.{ .armed = true, .rerunnable = false, .login = true, .failure = commitFailure(error.FailedAfterCommit) }));
 }
 
 test "MySQL ordinary deferred failures report once and never block rollback" {
