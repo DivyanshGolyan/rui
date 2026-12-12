@@ -51,6 +51,7 @@ pub const Props = struct {
     rows: Rows = .none,
     selected: ?u32 = null,
     kept: bool = false,
+    sidebar: bool = false,
     edges: ?List.Edges = null,
     caps: Caps = .{},
     tail: ?Tail = null,
@@ -106,6 +107,10 @@ const Frame = struct {
         const shown = tint(lit.row(.{ .live = .{ .cursor = cursor } }));
         const segments = try widget_style.segments(arena, owner.props.caps, built.segments, shown);
         if (shown != null) for (built.segments, segments) |segment, *dest| {
+            if (owner.props.sidebar and segment.style.session_title and cursor == .enter) {
+                dest.style.fg = widget_style.of(owner.props.caps, .{ .colour = .strong }).fg;
+                dest.style.bold = true;
+            }
             if (segment.style.background == .hover) dest.style.bold = true;
         };
         const regions = try arena.alloc(List.Region, built.regions.len);
@@ -202,7 +207,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     };
     self.inner.on_presence = self.on_presence;
     self.inner.edges = self.props.edges;
-    self.inner.inset_rows = true;
+    self.inner.padding = if (self.props.sidebar) .sidebar else .inset;
     self.inner.rows = .{ .userdata = self, .count = self.props.rows.count, .rowFn = Frame.row, .countFromFn = if (self.props.rows.countFromFn != null) Frame.count else null };
     self.inner.aboveFn = self.aboveFn;
     self.inner.belowFn = self.belowFn;
@@ -219,6 +224,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .kept = widget_style.of(self.props.caps, .{ .background = tint(.kept).? }),
     };
     const size = ctx.max.size();
+    if (self.props.sidebar and self.props.caps.depth == .direct) {
+        const colors = @import("theme.zig").sidebar(if (self.props.caps.skin() == .day) .light else .dark);
+        self.inner.looks.cursor.bg = .{ .rgb = colors.cursor };
+        self.inner.looks.kept.bg = .{ .rgb = colors.kept };
+    }
     const tail_rows = if (self.props.tail) |tail| @min(tail.rows, size.height) else 0;
     const room = size.height - tail_rows;
     const tail = if (self.props.tail) |pinned| try pinned.widget.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = tail_rows })) else null;
@@ -248,6 +258,25 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
 
     return surface;
+}
+
+test "GroupedList sidebar keeps its gutters clear and emphasizes only the focused title" {
+    const rows: []const Row = &.{.{ .segments = &.{
+        .{ .text = "Chat", .style = .{ .session_title = true } },
+        .{ .text = " 3m", .style = .{ .colour = .quiet } },
+    } }};
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 16, .height = 1 }, .cell_size = .{} };
+    for ([_]Caps{ .{}, .{ .background = .{ 255, 255, 255 } }, .{ .depth = .indexed }, .{ .depth = .none } }) |caps| for ([_]bool{ false, true }) |kept| {
+        var list: Self = .{ .props = .{ .rows = .of(&rows), .selected = 0, .sidebar = true, .caps = caps, .kept = kept } };
+        const line = (try list.widget().draw(ctx)).children[0].surface;
+        for ([_]u16{ 0, 15 }) |x| try std.testing.expectEqual(widget_style.of(caps, .{}), line.readCell(x, 0).style);
+        try std.testing.expectEqual(!kept, line.readCell(2, 0).style.bold);
+        try std.testing.expect(!line.readCell(7, 0).style.bold);
+        for ([_]u16{ 1, 14 }) |x| try std.testing.expectEqual(line.readCell(2, 0).style.bg, line.readCell(x, 0).style.bg);
+        if (caps.depth == .none) try std.testing.expectEqual(!kept, line.readCell(2, 0).style.reverse);
+    };
 }
 
 test "GroupedList selection preserves each segment foreground" {
@@ -331,6 +360,10 @@ test "GroupedList quiet rows normalize whole lines before selection and hover in
             if (depth == .none) try std.testing.expectEqual(vaxis.Color.default, cell.style.fg);
         }
         try std.testing.expect(!surface.children[0].surface.readCell(5, 0).style.bold);
+        list.props.sidebar = true;
+        const sidebar = (try list.widget().draw(ctx)).children[0].surface;
+        try std.testing.expectEqual(selected, sidebar.readCell(5, 0).style.bold);
+        try std.testing.expectEqual(widget_style.of(caps, .{}), sidebar.readCell(0, 0).style);
     };
 }
 

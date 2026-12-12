@@ -672,7 +672,7 @@ fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
         const known = self.knownServed();
         return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending()) });
     }
-    return self.line.footer(.{ .home = self.home, .served = &served, .updating = info_save.currentUnknown(self.panel.saveEffect()) });
+    return self.line.footer(.{ .home = self.home, .served = &served, .updating = info_save.currentUnknown(self.panel.saveEffect(), self.panel.footerEdit()) });
 }
 
 fn configureIntent(buffer: []u8, edit: ChatInfo.Edit) []const u8 {
@@ -723,7 +723,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             const held = frontend.pending.edit().?;
             var intent_buffer: [1024]u8 = undefined;
             if (try frontend.reserveConfigure(configureIntent(&intent_buffer, held), held == .model or held == .effort) != .admitted) return error.Busy;
-            frontend.toPanel(.{ .save = .{ .started = .edit } });
+            frontend.toPanel(.{ .save = .{ .started = if (frontend.app_info.standaloneField() != null) .footer_edit else .edit } });
         }
         fn chooseDraft(raw: *anyopaque, edit: ChatInfo.DraftEdit) !void {
             const frontend = owner(raw);
@@ -4659,6 +4659,7 @@ fn showInspection(self: *Self) !void {
         }
         var bytes: [slash_commands_shared.short_result_bytes + 1]u8 = undefined;
         const read = try self.files.inspection.readPositionalAll(self.init.io, bytes[0..@intCast(@min(size, bytes.len))], 0);
+        if (self.panel.footerEdit() and self.job.result.configure.accepted() and std.mem.eql(u8, bytes[0..read], "Rui: Configured.\n")) return;
         if (slash_commands_shared.resultNotice(self.notice.scratch(slash_commands_shared.short_result_bytes), bytes[0..read])) |said| {
             self.notice.update(.{ .post = said });
             return;
@@ -11810,8 +11811,8 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         }
         try std.testing.expectEqual(.configure, self.panel.saveEffect());
         try std.testing.expect(!self.app_info.standaloneOpen());
-        try std.testing.expectEqualStrings("Updating…", self.footerFacts().?.model);
-        try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, null), self.footerFacts().?.effort);
+        try std.testing.expectEqualStrings("gpt-5.5", self.footerFacts().?.model);
+        try std.testing.expectEqual(model_capability.ReasoningEffort.high, self.footerFacts().?.effort.?);
         self.panel.save = .failed;
         self.app_info.present(self.infoProps(self.nowMs()));
         try self.app_info.widget().handleEvent(&ctx, .tick);
@@ -11821,6 +11822,40 @@ test "chat footer drawn model and effort clicks configure only this Session afte
         try std.testing.expect(!self.app_info.standaloneOpen());
         try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
         try std.testing.expectEqual(cursor, self.input.composition().cursor);
+    }
+}
+
+test "chat footer accepted effort preserves the meter during refresh" {
+    for ([_]bool{ false, true }) |dismiss| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        try captureInfo(held, "Chat");
+        self.line.read = .{ .revision = 1, .end = 1 };
+        try self.line.model.set("gpt-5.5");
+        self.line.effort = .high;
+        self.panel.status.pages[self.panel.status.shown.?].effort_override = true;
+        var ctx = held.context();
+        try chromeClick(.{ .footer = .effort })(self, &ctx);
+        try held.keys("\x1b[A\r");
+        if (dismiss) {
+            try held.keys("\x1b");
+            try std.testing.expect(self.app_info.standaloneField() == null);
+        }
+        try std.testing.expectEqualStrings("gpt-5.5", self.footerFacts().?.model);
+        try std.testing.expectEqual(model_capability.ReasoningEffort.high, self.footerFacts().?.effort.?);
+        self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "inspection", .{ .read = true });
+        defer self.files.inspection.close(std.testing.io);
+        try self.files.inspection.writePositionalAll(std.testing.io, "Rui: Configured.\n", 0);
+        self.inspection.update(.{ .chose = .command });
+        self.job.request.phase = .inspection;
+        self.job.result.configure = .{ .outcome = .{ .accepted = null } };
+        try self.finishConfigure(self.job.result.configure);
+        try self.showInspection();
+        try std.testing.expectEqual(.refreshing, self.panel.saveEffect());
+        try std.testing.expectEqualStrings("gpt-5.5", self.footerFacts().?.model);
+        try std.testing.expectEqual(model_capability.ReasoningEffort.high, self.footerFacts().?.effort.?);
+        try std.testing.expect((try rowWith(held, "Configured.")) == null);
     }
 }
 

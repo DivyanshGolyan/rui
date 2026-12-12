@@ -689,10 +689,10 @@ const Shown = struct {
     rows: []const Row,
     order: []const u32,
     archive: ArchiveFilter,
-    selected_at: ?usize,
-    selected_included: bool,
-    selected_held: bool,
-    viewport_top: ?usize,
+    selected_at: ?usize = null,
+    selected_included: bool = false,
+    selected_held: bool = false,
+    viewport_top: ?usize = null,
 
     fn ref(self: Shown, at: usize) Reference {
         return self.rows[self.order[at]].reference;
@@ -1289,7 +1289,7 @@ pub const Binding = struct {
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
 
-pub const Laid = struct { size: Size, card: bool = false, host_line: bool = false };
+pub const Laid = struct { size: Size, sidebar: ?[4]u64 = null, list_focused: bool = false, card: bool = false, host_line: bool = false };
 
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
 
@@ -1438,6 +1438,7 @@ pub const Row = struct {
     list_needs_you: bool = false,
     clock_version: ?Token = null,
     sibling_rank: u64 = std.math.maxInt(u64),
+    ranked_at: u64 = 0,
     born_held: bool = false,
     flash_until_ms: u64 = 0,
 
@@ -1481,6 +1482,10 @@ pub const Row = struct {
         self.archive_state = incoming.archive_state;
         self.archive_seq = incoming.archive_seq;
         self.archived_since = incoming.archived_since;
+    }
+
+    fn updatedAt(self: *const Row, now_ms: u64) u64 {
+        return if (self.archive_state == .archived) self.sinceAsOf(now_ms) else self.subtree_state_change_at;
     }
 
     fn sinceAsOf(self: *const Row, now_ms: u64) u64 {
@@ -1554,6 +1559,8 @@ pub const State = struct {
 
     size: Size = .{},
     card: bool = false,
+    sidebar: ?[4]u64 = null,
+    list_focused: bool = false,
     startup: Startup = .{},
 
     host_line: bool = false,
@@ -1580,7 +1587,7 @@ pub const State = struct {
     sort_keys: Vec(SortKey) = .{},
     nodes: Vec(Node) = .{},
     scratch: Vec(u32) = .{},
-    folded: Vec(Reference) = .{},
+    folded: Vec(Fold) = .{},
     pin_end: usize = 0,
     ordered_refs: Vec(Reference) = .{},
     full_order: Vec(u32) = .{},
@@ -1793,6 +1800,14 @@ pub const State = struct {
 
     pub fn defaultChoice(self: *const State) ?Default {
         return self.default;
+    }
+
+    pub fn sidebarDays(self: *const State, comptime calendar: fn (u64) [4]u64) [4]u64 {
+        const second = self.now_ms / 1000;
+        if (self.sidebar) |days| {
+            if (days[1] <= second and second < days[0]) return days;
+        }
+        return calendar(second);
     }
 
     pub fn pointerOver(self: *const State) bool {
@@ -2169,6 +2184,7 @@ const Node = struct {
     attention: u64 = 0,
     depth: u32 = 0,
     hidden: bool = false,
+    heading: ?u8 = null,
     old_position: ?usize = null,
     line: ?usize = null,
     representative: ?u32 = null,
@@ -2191,7 +2207,7 @@ pub const Storage = struct {
     full_order: [row_capacity]u32,
     seen: [max_seen + row_capacity]Seen,
     arrivals: [row_capacity]Seen,
-    folded: [max_rows]Reference,
+    folded: [max_rows]Fold,
 
     pub fn create(gpa: Allocator) error{OutOfMemory}!*Storage {
         const bytes = gpa.rawAlloc(@sizeOf(Storage), .of(Storage), @returnAddress()) orelse return error.OutOfMemory;
@@ -2502,6 +2518,11 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.size = frame.size;
             state.card = frame.card;
             state.host_line = frame.host_line;
+            state.list_focused = frame.list_focused;
+            if (!std.meta.eql(state.sidebar, frame.sidebar)) {
+                state.sidebar = frame.sidebar;
+                try arrange(state);
+            }
         },
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
         .presentation_presented => state.started(.presented),
@@ -3490,6 +3511,7 @@ fn arrange(state: *State) error{OutOfMemory}!void {
     for (rows, 0..) |*row, i| {
         if (!nodes[i].included) continue;
         nodes[i].parent = if (row.pin_order == null) nodes[i].logical_parent else null;
+        if (!holding(state) or row.sibling_rank == std.math.maxInt(u64)) row.ranked_at = row.updatedAt(state.now_ms);
         if (row.sibling_rank == std.math.maxInt(u64)) {
             row.sibling_rank = state.next_rank;
             state.next_rank += 1;
@@ -3498,7 +3520,7 @@ fn arrange(state: *State) error{OutOfMemory}!void {
             state.sort_keys.appendAssumeCapacity(.{ .pin_order = row.pin_order, .key = archived_sort_bit | (std.math.maxInt(i64) -| (row.archive_seq orelse 0)), .index = @intCast(i) });
             continue;
         }
-        const rank: u128 = if (holding(state)) row.sibling_rank else latest - @min(row.subtree_state_change_at, latest);
+        const rank: u128 = if (holding(state)) row.sibling_rank else latest - @min(row.ranked_at, latest);
         state.sort_keys.appendAssumeCapacity(.{ .pin_order = row.pin_order, .key = rank << 48 | referenceKey(row.reference), .index = @intCast(i) });
     }
     std.mem.sortUnstable(SortKey, state.sort_keys.items, {}, struct {
@@ -3570,9 +3592,22 @@ fn arrange(state: *State) error{OutOfMemory}!void {
     }
     state.order.items.len = kept;
     state.pin_end = pin_kept;
+    var previous_group: ?u8 = null;
+    var next_line: usize = 0;
     state.ordered_refs.items.len = 0;
     for (state.order.items, 0..) |index, position_| {
-        nodes[index].line = position_ + @intFromBool(state.pin_end != 0 and state.pin_end < state.order.items.len and position_ >= state.pin_end);
+        if (state.sidebar) |days| {
+            if (position_ >= state.pin_end and nodes[index].depth == 0) {
+                const group = Headings.group(days, rows[index].ranked_at);
+                if (previous_group != group) {
+                    nodes[index].heading = group;
+                    next_line += 1;
+                }
+                previous_group = group;
+            }
+        } else if (state.pin_end != 0 and position_ == state.pin_end) next_line += 1;
+        nodes[index].line = next_line;
+        next_line += 1;
         if (state.releasing and !rows[index].born_held) if (nodes[index].old_position) |old| {
             if (old != position_) rows[index].flash_until_ms = state.now_ms +| 700;
         };
@@ -3588,6 +3623,7 @@ fn arrange(state: *State) error{OutOfMemory}!void {
         const node = nodes[index];
         hash = std.hash.Wyhash.hash(hash, &rows[index].reference);
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.depth));
+        if (node.heading) |group| hash = std.hash.Wyhash.hash(hash, &.{group});
         const folded = isFolded(state, rows[index].reference) and node.descendants != 0;
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&folded));
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.descendants));
@@ -3596,6 +3632,10 @@ fn arrange(state: *State) error{OutOfMemory}!void {
     const tree = hash;
     if (state.tree_presentation == null or state.tree_presentation.? != tree) state.presentation_revision +%= 1;
     state.tree_presentation = tree;
+    if (state.cursor.selected != .session) return;
+    const index = lookup(state.by_reference.items, state.cursor.selected.session) orelse return;
+    const representative = state.nodes.items[index].representative orelse return;
+    state.cursor.apply(.{ .row = rows[representative].reference }, .{ .rows = rows, .order = state.order.items, .archive = state.archive });
 }
 
 fn holding(state: *const State) bool {
@@ -3609,8 +3649,8 @@ fn releaseOrder(state: *State) error{OutOfMemory}!void {
 }
 
 fn isFolded(state: *const State, reference: Reference) bool {
-    for (state.folded.items) |folded| if (std.mem.eql(u8, &folded, &reference)) return true;
-    return false;
+    for (state.folded.items) |choice| if (std.mem.eql(u8, &choice.reference, &reference)) return choice.folded;
+    return state.sidebar != null;
 }
 
 fn foldable(state: *const State, reference: Reference) bool {
@@ -3628,28 +3668,22 @@ fn foldRow(state: *State, request: Fold) error{OutOfMemory}!void {
     const reference = request.reference;
     const folded = request.folded;
     if (!foldable(state, reference)) return;
-    for (state.folded.items, 0..) |known, at| {
-        if (!std.mem.eql(u8, &known, &reference)) continue;
-        if (folded) return;
-        std.mem.copyForwards(Reference, state.folded.items[at .. state.folded.items.len - 1], state.folded.items[at + 1 ..]);
-        state.folded.items.len -= 1;
-        try arrange(state);
-        return;
+    for (state.folded.items) |*known| {
+        if (!std.mem.eql(u8, &known.reference, &reference)) continue;
+        if (known.folded == folded) return;
+        known.* = request;
+        break;
+    } else {
+        if (state.folded.items.len == max_rows and !forgetFold(state)) return;
+        try state.folded.append(request);
     }
-    if (!folded) return;
-    if (state.folded.items.len == max_rows and !forgetFold(state)) return;
-    try state.folded.append(reference);
     try arrange(state);
-    if (state.cursor.selected != .session) return;
-    const index = lookup(state.by_reference.items, state.cursor.selected.session) orelse return;
-    const representative = state.nodes.items[index].representative orelse return;
-    if (std.mem.eql(u8, &state.rows.items[representative].reference, &reference)) selectCursor(state, .{ .row = reference });
 }
 
 fn forgetFold(state: *State) bool {
     const folds = state.folded.items;
-    for (folds, 0..) |reference, at| if (lookup(state.by_reference.items, reference) == null) {
-        std.mem.copyForwards(Reference, folds[at .. folds.len - 1], folds[at + 1 ..]);
+    for (folds, 0..) |choice, at| if (lookup(state.by_reference.items, choice.reference) == null) {
+        std.mem.copyForwards(Fold, folds[at .. folds.len - 1], folds[at + 1 ..]);
         state.folded.items.len -= 1;
         return true;
     };
@@ -4421,6 +4455,10 @@ pub fn nextRedrawAt(state: *const State, drawn: Drawn, caps: Caps, awake_ms: u64
     if (!state.pointer_over and state.key_until_ms > state.now_ms) {
         next = awake_ms +| (state.key_until_ms - state.now_ms);
     }
+    if (state.sidebar) |days| {
+        const midnight = awake_ms +| (days[0] *| 1000 -| state.now_ms);
+        next = @min(next orelse midnight, midnight);
+    }
     if (!searchOpen(state)) for (drawn.first..drawn.end) |at| {
         const kind = Lines.kind(state, at) orelse break;
         if (kind != .row) continue;
@@ -4429,18 +4467,16 @@ pub fn nextRedrawAt(state: *const State, drawn: Drawn, caps: Caps, awake_ms: u64
             const deadline = awake_ms +| (row.flash_until_ms - state.now_ms);
             next = @min(next orelse deadline, deadline);
         }
-        switch (rowActivity(state, kind.row, caps)) {
-            .spin => {
-                const deadline = awake_ms +| (spin_interval_ms - awake_ms % spin_interval_ms);
+        const activity = rowActivity(state, kind.row, caps);
+        if (activity == .spin) {
+            const deadline = awake_ms +| (spin_interval_ms - awake_ms % spin_interval_ms);
+            next = @min(next orelse deadline, deadline);
+        }
+        if (rowAge(state, row, activity)) |elapsed| {
+            if (elapsed.nextAt(state.now_ms)) |epoch_ms| {
+                const deadline = awake_ms +| (epoch_ms -| state.now_ms);
                 next = @min(next orelse deadline, deadline);
-            },
-            .held => {},
-            .none => {
-                if ((Age{ .elapsed = shownSince(state, row) }).nextAt(state.now_ms)) |epoch_ms| {
-                    const deadline = awake_ms +| (epoch_ms -| state.now_ms);
-                    next = @min(next orelse deadline, deadline);
-                }
-            },
+            }
         }
     };
     if (drawn.header) if (band(state)) |trouble| if (trouble.trouble == .quota) {
@@ -4485,24 +4521,47 @@ fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize 
     return @intFromBool(search.rows.len != 0 and searchNotice(search) != null);
 }
 
+const Headings = struct {
+    const labels = [_][]const u8{ "Today", "Yesterday", "Previous 7 days", "Earlier" };
+
+    fn group(days: [4]u64, updated: u64) u8 {
+        for (days[1..], 0..) |start, i| {
+            if (updated >= start) return @intCast(i);
+        }
+        return labels.len - 1;
+    }
+};
+
 pub const Lines = struct {
-    const Entry = union(enum) { gap, row: usize, empty, loading_older };
+    const Entry = union(enum) { gap, heading: usize, row: usize, empty, loading_older };
 
     fn loadingOlder(state: *const State) bool {
         return state.band == .below and state.walk.phase == .walking and state.walk.token == null;
     }
 
     fn gapAt(state: *const State) ?usize {
-        return if (state.pin_end != 0 and state.pin_end < state.order.items.len) state.pin_end else null;
+        return if (state.sidebar == null and state.pin_end != 0 and state.pin_end < state.order.items.len) state.pin_end else null;
     }
 
     pub fn count(state: *const State) usize {
         if (searchPresentation(state)) |search| return @max(1, search.rows.len * 2 + searchNoticeLines(search));
-        return @max(1, state.order.items.len + @intFromBool(gapAt(state) != null) + @intFromBool(loadingOlder(state)));
+        const rows = state.order.items.len;
+        const lines = if (rows == 0) 0 else lineOf(state, rows - 1) + 1;
+        return @max(1, lines + @intFromBool(loadingOlder(state)));
     }
 
     fn lineOf(state: *const State, row: usize) usize {
-        return row + @intFromBool(if (gapAt(state)) |gap| row >= gap else false);
+        return state.nodes.items[state.order.items[row]].line.?;
+    }
+
+    fn rowsBefore(state: *const State, line: usize) usize {
+        var first: usize = 0;
+        var end = state.order.items.len;
+        while (first < end) {
+            const mid = first + (end - first) / 2;
+            if (lineOf(state, mid) < line) first = mid + 1 else end = mid;
+        }
+        return first;
     }
 
     pub fn searchTarget(state: *const State, choice: @import("overview_search.zig").Choice) ?usize {
@@ -4516,8 +4575,7 @@ pub const Lines = struct {
 
     pub fn sessionsFrom(state: *const State, line: usize) usize {
         if (searchPresentation(state)) |search| return (search.rows.len * 2 -| (line -| searchNoticeLines(search)) + 1) / 2;
-        const before = line -| @intFromBool(if (gapAt(state)) |gap| line > gap else false);
-        return state.order.items.len -| before;
+        return state.order.items.len -| rowsBefore(state, line);
     }
 
     pub fn named(state: *const State) ?usize {
@@ -4545,10 +4603,10 @@ pub const Lines = struct {
         if (line >= count(state)) return null;
         if (loadingOlder(state) and line + 1 == count(state)) return .loading_older;
         if (state.order.items.len == 0) return .empty;
-        const row = if (gapAt(state)) |gap| blk: {
-            if (line == gap) return .gap;
-            break :blk line - @intFromBool(line > gap);
-        } else line;
+        if (gapAt(state) == line) return .gap;
+        const row = rowsBefore(state, line);
+        const node = state.nodes.items[state.order.items[row]];
+        if (node.line.? != line) return .{ .heading = node.heading.? };
         return .{ .row = row };
     }
 
@@ -4564,6 +4622,10 @@ pub const Lines = struct {
         if (entry == .row) return try rowLine(arena, state, entry.row, width, caps, frame);
         var built: Spans = .of(arena, caps, width);
         built.begin();
+        if (entry == .heading) {
+            _ = try built.put(3, Headings.labels[entry.heading], width -| 4, .{ .colour = .quiet });
+            return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
+        }
         if (entry == .loading_older) {
             _ = try built.put(1, "Loading older chats…", width -| 2, .{ .colour = .quiet });
             return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
@@ -4748,6 +4810,37 @@ fn rowActivity(state: *const State, at: usize, caps: Caps) Activity {
     return .{ .held = rule.held.? };
 }
 
+fn rowAge(state: *const State, row: *const Row, activity: Activity) ?Age {
+    if (state.sidebar == null) return if (activity == .none) .{ .elapsed = shownSince(state, row) } else null;
+    if (!state.list_focused or state.cursor.selected != .session or activity == .held) return null;
+    if (!std.mem.eql(u8, &state.cursor.selected.session, &row.reference)) return null;
+    return .{ .elapsed = row.updatedAt(state.now_ms) };
+}
+
+fn sidebarName(built: *Spans, column: usize, name: []const u8, room: usize, style: Style) !usize {
+    const plan = text_cut.plan(built.measure(name), room, .of(built.caps.unicode), .unicode);
+    if (plan.whole or plan.budget < 6) return built.put(column, name, room, style);
+    if (std.mem.lastIndexOf(u8, name, " · ")) |sep| {
+        const suffix = name[sep + " · ".len ..];
+        if (suffix.len != 0 and built.measure(suffix) <= 10) {
+            var start = name.len;
+            var budget = room;
+            while (std.mem.lastIndexOfScalar(u8, name[0..start], ' ')) |space| {
+                const cells = built.measure(name[space + 1 ..]);
+                if (cells > plan.budget) break;
+                budget = cells + (room - plan.budget);
+                start = space;
+            }
+            return built.putTail(column, name, budget, style);
+        }
+    }
+    if (wrapAt(built.caps, built.glyphs, name, plan.budget)) |space| {
+        const cells = built.measure(name[0..space]);
+        if (plan.budget - cells <= 5) return built.put(column, name, cells + (room - plan.budget), style);
+    }
+    return built.put(column, name, room, style);
+}
+
 fn rowLine(arena: Allocator, state: *const State, at: usize, width: u16, caps: Caps, frame: u64) error{OutOfMemory}!Line {
     var built: Spans = .of(arena, caps, width);
     const index = state.order.items[at];
@@ -4760,9 +4853,8 @@ fn rowLine(arena: Allocator, state: *const State, at: usize, width: u16, caps: C
     built.begin();
     const activity = rowActivity(state, at, caps);
     var age_buffer: [8]u8 = undefined;
-    const age: []const u8 = switch (activity) {
-        .none => (Age{ .elapsed = shownSince(state, row) }).text(&age_buffer, state.now_ms),
-        .spin => "",
+    const age: []const u8 = if (rowAge(state, row, activity)) |elapsed| elapsed.text(&age_buffer, state.now_ms) else switch (activity) {
+        .none, .spin => "",
         .held => |word| word,
     };
     const title_floor: usize = 24;
@@ -4820,11 +4912,15 @@ fn rowLine(arena: Allocator, state: *const State, at: usize, width: u16, caps: C
     const title_room = remaining - if (keep_attention) attention_cells else 0;
     const named = title(state, row).text;
     const name = if (row.archive_state == .archiving) try std.fmt.allocPrint(arena, "[Archiving] {s}", .{named}) else named;
-    const required_title = @min(title_room, title_floor, built.measure(name));
+    const required_title = @min(title_room, if (state.sidebar != null) min_title_with_suffix else title_floor, built.measure(name));
     const age_cells = built.measure(age);
     const show_age = age_cells != 0 and title_room >= required_title + age_cells + 1;
     const name_room = if (show_age) title_room - age_cells - 1 else title_room;
-    const used = try built.put(start_name, name, name_room, .{ .colour = if (rowOpen(state, row)) .strong else .normal, .background = background, .dim = quiet });
+    const name_style: Style = .{ .session_title = true, .colour = if (rowOpen(state, row)) .strong else .normal, .background = background, .dim = quiet };
+    const used = if (state.sidebar != null and row.archive_state != .archiving)
+        try sidebarName(&built, start_name, name, name_room, name_style)
+    else
+        try built.put(start_name, name, name_room, name_style);
     var suffix_at = start_name + used;
     const suffix_style: Style = .{ .colour = .quiet, .background = background, .dim = quiet };
     if (keep_archived and archived_cells != 0) suffix_at += try built.put(suffix_at, archived, archived_cells, suffix_style);
@@ -5638,26 +5734,26 @@ test "the person folds at most as many chats as the overview holds, forgetting t
     const leaf = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = "a1b2c3".* });
     var state = try opened(&.{ root, leaf });
     defer testRelease(&state);
-    try state.folded.append(leaf.reference);
+    try state.folded.append(.{ .reference = leaf.reference, .folded = true });
     var gone: Reference = undefined;
     for (1..max_rows) |i| {
         _ = std.fmt.bufPrint(&gone, "g{d:0>5}", .{i}) catch unreachable;
-        try state.folded.append(gone);
+        try state.folded.append(.{ .reference = gone, .folded = true });
     }
     state.cursor.selected = .{ .session = root.reference };
     try foldSelected(&state, true);
     try std.testing.expectEqual(@as(usize, max_rows), state.folded.items.len);
-    try std.testing.expect(std.mem.eql(u8, &state.folded.items[0], &leaf.reference));
-    try std.testing.expect(std.mem.eql(u8, &state.folded.items[1], "g00002"));
-    try std.testing.expect(std.mem.eql(u8, &state.folded.items[max_rows - 1], &root.reference));
+    try std.testing.expect(std.mem.eql(u8, &state.folded.items[0].reference, &leaf.reference));
+    try std.testing.expect(std.mem.eql(u8, &state.folded.items[1].reference, "g00002"));
+    try std.testing.expect(std.mem.eql(u8, &state.folded.items[max_rows - 1].reference, &root.reference));
 
     var held = try opened(&.{ root, leaf });
     defer testRelease(&held);
-    for (0..max_rows) |_| try held.folded.append(leaf.reference);
+    for (0..max_rows) |_| try held.folded.append(.{ .reference = leaf.reference, .folded = true });
     held.cursor.selected = .{ .session = root.reference };
     try foldSelected(&held, true);
     try std.testing.expectEqual(@as(usize, max_rows), held.folded.items.len);
-    for (held.folded.items) |reference| try std.testing.expect(std.mem.eql(u8, &reference, &leaf.reference));
+    for (held.folded.items) |choice| try std.testing.expect(std.mem.eql(u8, &choice.reference, &leaf.reference));
 }
 
 test "SUI-102 creator tree order hold and release" {
@@ -5725,6 +5821,78 @@ fn creatorEdgesCase() !void {
     });
     defer testRelease(&state);
     try expectOrder(&state, &.{ "A", "A child", "B", "B child" });
+}
+
+const test_sidebar_days = [4]u64{ test_now_s + 82800, test_now_s - 3600, test_now_s - 90000, test_now_s - 608400 };
+
+test "sidebar calendar reuses today's boundaries and refreshes across either midnight" {
+    const Calendar = struct {
+        fn days(second: u64) [4]u64 {
+            return @splat(second);
+        }
+    };
+    var state = try opened(&.{});
+    defer testRelease(&state);
+    state.now_ms = test_now_s * 1000;
+    try std.testing.expectEqual(Calendar.days(test_now_s), state.sidebarDays(Calendar.days));
+    state.sidebar = test_sidebar_days;
+    for ([_]u64{ test_sidebar_days[1], test_sidebar_days[0] - 1 }) |second| {
+        state.now_ms = second * 1000;
+        try std.testing.expectEqual(test_sidebar_days, state.sidebarDays(Calendar.days));
+    }
+    for ([_]u64{ test_sidebar_days[1] - 1, test_sidebar_days[0] }) |second| {
+        state.now_ms = second * 1000;
+        try std.testing.expectEqual(Calendar.days(second), state.sidebarDays(Calendar.days));
+    }
+}
+
+test "sidebar layout keeps creator tree actions on the visible ancestor" {
+    const refs = [_]Reference{ "a1b2c3".*, "b4n8wd".*, "c3d4e5".* };
+    for (refs, 0..) |selected, depth| for (0..3) |expanded| {
+        var state = try opened(&.{
+            session(&refs[0], .{ .working = ago(10) }, .{ .label = "Root", .descendant_count = 2 }),
+            session(&refs[1], .{ .working = ago(5) }, .{ .label = "Child", .creator = refs[0], .descendant_count = 1 }),
+            session(&refs[2], .{ .finished = ago(1) }, .{ .label = "Leaf", .creator = refs[1] }),
+        });
+        defer testRelease(&state);
+        _ = try step(&state, .{ .conversation = refs[2] });
+        for (refs[0..expanded]) |ref| try foldRow(&state, .{ .reference = ref, .folded = false });
+        selectCursor(&state, .{ .row = selected });
+        var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days };
+        const visible = refs[@min(depth, expanded)];
+        _ = try step(&state, .{ .layout = frame });
+        try std.testing.expectEqual(visible, state.selectedRow().?.reference);
+        frame.sidebar = null;
+        _ = try step(&state, .{ .layout = frame });
+        try std.testing.expectEqual(visible, state.selectedRow().?.reference);
+        try foldRow(&state, .{ .reference = refs[0], .folded = true });
+        try std.testing.expectEqual(refs[0], state.selectedRow().?.reference);
+        try std.testing.expectEqual(refs[2], state.conversing.?);
+    };
+}
+
+test "sidebar membership keeps actions on visible rows after unpinning and ancestor arrivals" {
+    const root = session("a1b2c3", .{ .working = ago(10) }, .{ .label = "Root", .descendant_count = 2 });
+    const leaf = session("c3d4e5", .{ .working = ago(1) }, .{ .label = "Leaf", .creator = "b4n8wd".* });
+    for ([_]bool{ false, true }) |unpin| for ([_]bool{ false, true }) |explicit| for ([_]Reference{ "b4n8wd".*, leaf.reference }) |selected| {
+        var child = session("b4n8wd", .{ .working = ago(5) }, .{ .label = "Child", .creator = root.reference, .descendant_count = 1 });
+        if (unpin) child.pin_order = 1;
+        var state = try opened(&.{ root, child, leaf });
+        defer testRelease(&state);
+        _ = try step(&state, .{ .conversation = leaf.reference });
+        if (explicit) try foldRow(&state, .{ .reference = root.reference, .folded = true });
+        if (!unpin) _ = try refresh(&state, .full, testToken(2), &.{ child, leaf });
+        try foldRow(&state, .{ .reference = child.reference, .folded = false });
+        _ = try step(&state, .{ .layout = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days } });
+        selectCursor(&state, .{ .row = selected });
+        try std.testing.expectEqual(selected, state.selectedRow().?.reference);
+        child.pin_order = null;
+        _ = try refresh(&state, .changed, testToken(3), &.{ root, child });
+        try std.testing.expectEqual(root.reference, state.selectedRow().?.reference);
+        try std.testing.expectEqual(leaf.reference, state.conversing.?);
+        try foldSelected(&state, false);
+        try expectOrder(&state, &.{ "Root", "Child", "Leaf" });
+    };
 }
 
 fn creatorFoldCase() !void {
@@ -8756,34 +8924,45 @@ test "archive filter switch keeps the roster and reads the window once per entry
 }
 
 test "archived window stays bounded when scrolled far down and back up" {
+    try scrollArchiveWindow(false);
+    try scrollArchiveWindow(true);
+}
+
+fn scrollArchiveWindow(sidebar: bool) !void {
     var refs: [600][6]u8 = undefined;
     var host: [600]Listed = undefined;
-    for (&refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "b{d:0>5}", .{at}) catch unreachable;
+    for (&refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "b{d:0>5}", .{if (sidebar) refs.len - at else at}) catch unreachable;
     for (0..host.len) |index| {
         const key: u64 = host.len - index;
-        host[index] = session(&refs[index], .{ .stopped = .{ .since = test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
+        host[index] = session(&refs[index], .{ .stopped = .{ .since = if (sidebar) test_now_s else test_now_s - key, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = key });
     }
     var state = try opened(&.{});
     defer testRelease(&state);
     const margin: usize = archived_page_rows;
     state.size = .{ .width = 80, .height = 2 };
+    if (sidebar) state.sidebar = test_sidebar_days;
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
     try serveWindow(&state, &host, effects);
+    state.pointer_over = sidebar;
     const bound = 6 * margin + 2 * window_test_page;
     var most: usize = 0;
-    for (0..host.len + 8) |_| {
+    for (0..host.len + 8) |i| {
         const at = selectedAt(&state);
         state.cursor.selected = .{ .session = state.rows.items[state.order.items[@min(at + 1, state.order.items.len - 1)]].reference };
         try serveWindow(&state, &host, try step(&state, .{ .tick = state.now_ms }));
+        try std.testing.expectEqualStrings(&host[@min(i + 1, host.len - 1)].reference, &state.cursor.selected.session);
         most = @max(most, heldArchived(&state));
     }
     try std.testing.expect(!state.archived.more_below);
+    state.pointer_over = false;
+    try releaseOrder(&state);
     try std.testing.expect(most <= bound);
-    for (0..host.len + 8) |_| {
+    for (0..host.len + 8) |i| {
         const at = selectedAt(&state);
         state.cursor.selected = .{ .session = state.rows.items[state.order.items[at -| 1]].reference };
         try serveWindow(&state, &host, try step(&state, .{ .tick = state.now_ms }));
+        try std.testing.expectEqualStrings(&host[(host.len - 1) -| (i + 1)].reference, &state.cursor.selected.session);
         most = @max(most, heldArchived(&state));
     }
     try std.testing.expect(state.archived.at_head);
@@ -9346,7 +9525,9 @@ test "archived window: a viewport's lines map to rows past a pinned gap" {
     var host: [1200]Listed = undefined;
     var state = try archivedWheelFixture(&refs, &host);
     defer testRelease(&state);
-    state.pin_end = 3;
+    for (state.order.items[0..3], 0..) |index, i| state.rows.items[index].pin_order = 3 - i;
+    try arrange(&state);
+    try std.testing.expectEqual(@as(?usize, 3), Lines.gapAt(&state));
     _ = try step(&state, .{ .viewport = .{ .first = 2, .end = 6 } });
     try std.testing.expectEqual(Focus{ .first = 2, .end = 5 }, archivedFocus(&state));
 }
@@ -13393,4 +13574,109 @@ test "a kept new-chat prospect wins over the saved defaults until a composer tak
         };
         try expectEffects(if (case.kept) &.{.compose_kept} else &.{fresh}, effects);
     };
+}
+
+test "sidebar dates keep family counts, headings, focus and visible positions together" {
+    var state = try opened(&.{
+        session("a1b2c3", .{ .finished = ago(90000) }, .{ .label = "Root", .subtree_state_change_at = test_now_s - 120, .descendant_count = 1 }),
+        session("b4n8wd", .{ .finished = ago(120) }, .{ .label = "Child", .creator = "a1b2c3".* }),
+        session("c3d4e5", .{ .finished = ago(86400) }, .{ .label = "Second" }),
+        session("d4e5f6", .{ .finished = ago(604800) }, .{ .label = "Third" }),
+        session("e5f6g7", .{ .finished = ago(864000) }, .{ .label = "Fourth" }),
+    });
+    defer testRelease(&state);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days };
+    _ = try step(&state, .{ .layout = frame });
+    state.cursor.selected = .{ .session = "a1b2c3".* };
+    try std.testing.expectEqual(@as(usize, 8), Lines.count(&state));
+    for ([_][]const u8{ "Today", "Yesterday", "Previous 7 days", "Earlier" }, 0..) |name, i| {
+        const header = (try Lines.at(alloc, &state, 2 * i, 34, .{}, 0)).?;
+        try std.testing.expect(header.heading and header.target == null);
+        try std.testing.expectEqualStrings(name, std.mem.trim(u8, try segmentText(alloc, header.segments), " "));
+        const chat = (try Lines.at(alloc, &state, 2 * i + 1, 34, .{}, 0)).?;
+        try std.testing.expectEqual(2 * i + 1, lineOfReference(&state, chat.target.?.open).?);
+        try std.testing.expectEqual(4 - i, Lines.sessionsFrom(&state, 2 * i));
+        try std.testing.expectEqual(4 - i, Lines.sessionsFrom(&state, 2 * i + 1));
+    }
+    const unfocused = (try Lines.at(alloc, &state, 1, 34, .{}, 0)).?;
+    try std.testing.expectEqualStrings("Root ▸ 1", std.mem.trim(u8, try segmentText(alloc, unfocused.segments), " "));
+    frame.list_focused = true;
+    _ = try step(&state, .{ .layout = frame });
+    const focused = (try Lines.at(alloc, &state, 1, 34, .{}, 0)).?;
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trim(u8, try segmentText(alloc, focused.segments), " "), "2m"));
+    try foldSelected(&state, false);
+    try arrange(&state);
+    try std.testing.expectEqual(@as(usize, 2), lineOfReference(&state, "b4n8wd".*).?);
+    try std.testing.expectEqual(@as(usize, 4), lineOfReference(&state, "c3d4e5".*).?);
+    try foldSelected(&state, true);
+    _ = try step(&state, .{ .input = .{ .key = .{ .action = .select_next } } });
+    try std.testing.expectEqual(@as(usize, 3), selectedLine(&state).?);
+    _ = try step(&state, .{ .layout = .{ .size = frame.size } });
+    try std.testing.expectEqual(@as(usize, 4), Lines.count(&state));
+}
+
+test "sidebar name fitting preserves short qualifiers and whole words" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_][]const u8{ "Review Terminal input · Standards", "Review Terminal display · Standards", "Rui TUI responsiveness next steps", "Résumé 👩‍💻 é" }, [_][]const u8{ "…Terminal input · Standards", "…Terminal display · Standards", "Rui TUI responsiveness next…", "Résumé 👩‍💻 é" }) |name, expected| {
+        var built: Spans = .of(alloc, .{}, 30);
+        built.begin();
+        _ = try sidebarName(&built, 0, name, 30, .{});
+        try std.testing.expectEqualStrings(expected, try segmentText(alloc, try segmentsOf(alloc, try built.finish(), 0, .{})));
+        for (0..30) |width| {
+            built.begin();
+            try std.testing.expect(try sidebarName(&built, 0, name, width, .{}) <= width);
+        }
+    }
+}
+
+test "sidebar held arrivals start new date runs without moving existing rows" {
+    var state = try opened(&.{
+        session("a1b2c3", .{ .finished = ago(700000) }, .{ .label = "Pin", .pin_order = 1 }),
+        session("b4n8wd", .{ .finished = ago(800000) }, .{ .label = "Old", .descendant_count = 1 }),
+    });
+    defer testRelease(&state);
+    _ = try step(&state, .{ .layout = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days } });
+    try foldRow(&state, .{ .reference = "b4n8wd".*, .folded = false });
+    _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = true } });
+    const child = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Child", .creator = "b4n8wd".* });
+    _ = try refresh(&state, .changed, testToken(2), &.{child});
+    for ([_]*const Reference{ "d4e5f6", "e5f6g7", "f6g7h8", "g7h8j9" }, [_]u64{ 60, 86400, 180000, 700000 }, 0..) |ref, age, i| {
+        const root = session(ref, .{ .finished = ago(age) }, .{ .label = Headings.labels[i] });
+        _ = try refresh(&state, .changed, testToken(3 + i), &.{root});
+        try std.testing.expectEqual(i, Lines.kind(&state, 4 + 2 * i).?.heading);
+        try std.testing.expectEqual(5 + 2 * i, lineOfReference(&state, ref.*).?);
+        try std.testing.expectEqual(@as(usize, 2), lineOfReference(&state, "b4n8wd".*).?);
+    }
+    try std.testing.expectEqual(@as(usize, 0), Lines.kind(&state, 0).?.row);
+    try std.testing.expectEqual(@as(usize, 3), Lines.kind(&state, 1).?.heading);
+    try std.testing.expectEqual(@as(usize, 3), lineOfReference(&state, child.reference).?);
+    _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = false } });
+    try expectOrder(&state, &.{ "Pin", "Today", "Yesterday", "Previous 7 days", "Earlier", "Old", "Child" });
+    try std.testing.expectEqual(@as(usize, 11), Lines.count(&state));
+    for (0..4) |i| try std.testing.expectEqual(i, Lines.kind(&state, 1 + 2 * i).?.heading);
+}
+
+test "sidebar holds date boundaries with the cursor and leaves pins above them" {
+    var state = try opened(&.{
+        session("a1b2c3", .{ .finished = ago(700000) }, .{ .label = "Pinned", .pin_order = 3 }),
+        session("b4n8wd", .{ .finished = ago(120) }, .{ .label = "Today row" }),
+        session("c3d4e5", .{ .finished = ago(86400) }, .{ .label = "Yesterday row" }),
+    });
+    defer testRelease(&state);
+    _ = try step(&state, .{ .layout = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days } });
+    try std.testing.expectEqual(@as(usize, 0), lineOfReference(&state, "a1b2c3".*).?);
+    try std.testing.expectEqual(@as(usize, 4), lineOfReference(&state, "c3d4e5".*).?);
+    state.pointer_over = true;
+    state.rows.items[state.order.items[2]].subtree_state_change_at = test_now_s;
+    try arrange(&state);
+    try std.testing.expectEqual(@as(usize, 4), lineOfReference(&state, "c3d4e5".*).?);
+    state.pointer_over = false;
+    try releaseOrder(&state);
+    try std.testing.expectEqual(@as(usize, 2), lineOfReference(&state, "c3d4e5".*).?);
+    try std.testing.expectEqual(@as(usize, 4), Lines.count(&state));
 }

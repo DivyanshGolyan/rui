@@ -1527,13 +1527,33 @@
     },
     {
       "name": "quiet-sidebar",
-      "note": "The shared row owner dims the open-chat sidebar; narrow view naturally shows only the conversation",
+      "note": "The collapsed family keeps its child and attention counts. Narrow terminals show only the conversation.",
+      "open": "You wrote",
+      "needs": ["quiet-person", "quiet-overview"],
+      "steps": [
+        {"wait": "Peer message delivered."},
+        {"wait": "You wrote ▸ 3 · 1 ?", "min_columns": 140}
+      ],
+      "expect": ["Peer message delivered."],
+      "expect_viewport": {
+        "140x40": {"expect": ["Peer message delivered.", "You wrote ▸ 3 · 1 ?"], "absent": ["Host stopped", "● Agent approval"]}
+      },
+      "absent": ["Host stopped"],
+      "expect_dim": [{"text": "You wrote", "dim": false, "min_columns": 140}],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "quiet-sidebar-expanded",
+      "sizes": ["140x40"],
+      "note": "Expand the family and check that only quiet children dim",
       "open": "You wrote",
       "needs": ["quiet-person", "quiet-overview"],
       "steps": [
         {
           "wait": "Peer message delivered."
         },
+        {"wait": "You wrote ▸ 3 · 1 ?"},
+        {"mouse": {"at": "▸ 3", "do": "click"}},
         {
           "wait": "Agent done",
           "min_columns": 140
@@ -7867,6 +7887,15 @@
       "note": "51e-chat-sidebar-populated",
       "open": "Sidebar chat",
       "needs": ["start", "chat-no-new-session"],
+      "cast": [
+        {
+          "label": "Batch job summary",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": ["Complete this batch job."]
+        }
+      ],
       "steps": [
         {
           "wait": "Schema migration"
