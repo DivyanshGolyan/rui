@@ -482,6 +482,7 @@ test "provider interpretation retries clean close but not incomplete framing or 
     try expectStreamFailure("data: {\"type\":\"response.created\"}\n\n", .temporary, "provider_transport_failure");
     try expectStreamFailure("data: {\"type\":\"response.created\"}\n", .permanent, "malformed_provider_output");
     try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n", .permanent, "malformed_provider_output");
+    try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}\n\n", .permanent, "provider_reasoning_deadline_exceeded");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":123}\n\n", .permanent, "malformed_provider_output");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":\"slow_down\",\"code\":\"future\"}\n\n", .permanent, "malformed_provider_output");
 }
@@ -3802,6 +3803,122 @@ test "every replayed output item parses equal to the item the provider sent" {
         }
     }
     try std.testing.expectEqualStrings("function_call_output", input[cases.len + 2].object.get("type").?.string);
+}
+
+fn settleStreamForTesting(setup: *PreparationTestSetup, binding: store.AttemptBinding, name: []const u8, sse: []const u8, operation: output_format.ModelOperationKind) !void {
+    const source = try setup.tmp.dir.createFile(std.testing.io, name, .{ .read = true });
+    defer source.close(std.testing.io);
+    try source.writeStreamingAll(std.testing.io, sse);
+    try source.sync(std.testing.io);
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained: ?named_scratch.Owner = null;
+    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, setup.root, "stream-metadata", .{ .used = &used, .limit = 1 << 20 }, .{}, &retained);
+    defer metadata.deinit();
+    var event_data: output_decode.EventData = undefined;
+    try event_data.init(std.testing.io, setup.root, "stream-event-data", .{ .used = &used, .limit = 1 << 20 }, false, &retained);
+    defer event_data.deinit();
+    var interpreted: output_decode.Interpretation = undefined;
+    output_decode.interpret(output_decode.testingInterpret(), .@"openai-responses/1", std.testing.io, source, sse.len, &metadata, &event_data, operation, .{}, output_decode.testingProviderFailure(), &interpreted);
+    const accepted = switch (interpreted) {
+        .accepted => |*value| value,
+        .rejected => |*rejected| return rejected.reason,
+    };
+    const result = accepted.output;
+    try setup.storage.settleModelSuccess(binding, &.{
+        .source = result.source,
+        .source_length = result.source_length,
+        .metadata = metadata.file,
+        .item_count = result.item_count,
+        .call_count = result.call_count,
+        .answer_item_ordinal = result.answer_item_ordinal,
+        .answer_length = result.answer_length,
+        .answer_digest = result.answer_digest,
+        .response_id = result.evidence.response_id,
+        .model_evidence = accepted.model_evidence,
+        .request_id = .{},
+    }, .{});
+}
+
+fn sentItemsForTesting(sse: []const u8, out: [][]const u8) []const []const u8 {
+    const head = "data: {\"type\":\"response.output_item.done\",";
+    const item_key = "\"item\":";
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, sse, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, head)) continue;
+        const start = std.mem.indexOf(u8, line, item_key).? + item_key.len;
+        out[count] = line[start .. line.len - 1];
+        count += 1;
+    }
+    return out[0..count];
+}
+
+fn expectReplayedForTesting(request: []const u8, history: []const std.json.Value, first: usize, sent: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (sent, history[first..][0..sent.len]) |item, actual| {
+        const expected = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), item, .{});
+        if (!jsonEqualForTesting(expected, actual)) {
+            std.debug.print("sent: {s}\nrequest: {s}\n", .{ item, request });
+            return error.TestExpectedEqual;
+        }
+        const kind = expected.object.get("type").?.string;
+        if (!std.mem.eql(u8, kind, "function_call") and !std.mem.eql(u8, kind, "message")) try std.testing.expect(std.mem.indexOf(u8, request, item) != null);
+    }
+}
+
+test "a persistent reasoning turn replays every item OpenAI sent, in order" {
+    const sse = @embedFile("codecs/fixtures/persistent-reasoning/turn.sse") ++ "\n";
+    var items: [8][]const u8 = undefined;
+    const sent = sentItemsForTesting(sse, &items);
+    try std.testing.expectEqual(@as(usize, 6), sent.len);
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("persistent-turn-config");
+    try setup.submit("persistent-turn-input", "persistent-turn-input", session.slice(), "What time is it, and what is the current directory?");
+    const source = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleStreamForTesting(&setup, source, "persistent-turn-sse", sse, .assistant_response);
+    const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const request = try prepareMemoForTesting(&setup, binding, null, .{});
+    defer std.testing.allocator.free(request.bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+    defer parsed.deinit();
+    const history = requestHistory(parsed.value);
+    try std.testing.expectEqual(sent.len + 3, history.len);
+    try std.testing.expectEqualStrings("additional_tools", history[1].object.get("type").?.string);
+    try expectReplayedForTesting(request.bytes, history, 2, sent);
+    try std.testing.expectEqualStrings("function_call_output", history[sent.len + 2].object.get("type").?.string);
+}
+
+test "a persistent reasoning compaction replays the items after its last anchor, in order" {
+    const sse = @embedFile("codecs/fixtures/persistent-reasoning/compaction.sse") ++ "\n";
+    var items: [16][]const u8 = undefined;
+    const sent = sentItemsForTesting(sse, &items);
+    try std.testing.expectEqual(@as(usize, 9), sent.len);
+    const kept = sent[4..];
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("persistent-compact-config");
+    try setup.submit("persistent-compact-input", "persistent-compact-input", session.slice(), "first host input");
+    var first = (try setup.storage.admitNextModelAttempt(.{})).?;
+    try setup.storage.settleModelAttemptFailure(try first.permit.consume(), .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+    var compact = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const binding = try compact.permit.consume();
+    try std.testing.expectEqual(output_format.ModelOperationKind.compaction, try setup.storage.modelOperationKind(binding));
+    try settleStreamForTesting(&setup, binding, "persistent-compact-sse", sse, .compaction);
+    try setup.submit("persistent-compact-later", "persistent-compact-later", session.slice(), "later host input");
+    var successor = (try setup.storage.admitNextModelAttempt(.{})).?;
+    const next = try successor.permit.consume();
+    const request = try prepareMemoForTesting(&setup, next, null, .{});
+    defer std.testing.allocator.free(request.bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+    defer parsed.deinit();
+    const history = requestHistory(parsed.value);
+    try std.testing.expectEqual(kept.len + 3, history.len);
+    try expectReplayedForTesting(request.bytes, history, 1, kept);
+    for (sent[0..4]) |discarded| try std.testing.expect(std.mem.indexOf(u8, request.bytes, discarded) == null);
 }
 
 test "request preparation replays reasoning continuation without its private reasoning text" {
