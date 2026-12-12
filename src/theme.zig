@@ -61,6 +61,13 @@ fn midpoint(a: Rgb, b: Rgb) Rgb {
     return result;
 }
 
+pub fn sidebar(mode: Mode) struct { cursor: Rgb, kept: Rgb } {
+    return switch (mode) {
+        .light => .{ .cursor = .{ 0xe6, 0xdb, 0xc3 }, .kept = .{ 0xed, 0xe6, 0xd6 } },
+        .dark => .{ .cursor = .{ 0x2e, 0x36, 0x50 }, .kept = .{ 0x22, 0x29, 0x40 } },
+    };
+}
+
 pub fn background(mode: Mode, depth: Depth, role: Background) Color {
     const p = palette(mode);
     const rgb = switch (role) {

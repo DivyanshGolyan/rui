@@ -1512,6 +1512,8 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
     _ = try view.step(&self.state, .{ .layout = .{
         .size = .{ .width = inner.width, .height = inner.height },
+        .sidebar = if (part == .list) self.state.sidebarDays(@import("session_view.zig").localMidnights) else null,
+        .list_focused = self.root.input.listFocused() and !self.root.input.onSettingsRow(),
         .card = card != null,
         .host_line = host != null,
     } });
@@ -1520,6 +1522,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     const rows = try ctx.arena.create(SessionRows);
     rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(inner.width), .caps = self.caps, .frame = frame };
     self.app_sessions.present(.{
+        .sidebar = part == .list,
         .selected = if (view.Lines.highlighted(&self.state, !scene.chat_in_front)) |line| @intCast(line) else null,
         .kept = scene.chat_in_front,
         .rows = .{ .userdata = rows, .count = @intCast(view.listLength(&self.state)), .rowFn = SessionRows.row, .countFromFn = SessionRows.count, .findFn = SessionRows.find },
@@ -5632,7 +5635,9 @@ fn keyboardSelectionCase() !void {
         overview.state.cursor.selected = .{ .session = shownRow(rig, 0) };
         var initial = try rig.shown(if (sidebar) 140 else 46, 7);
         defer initial.deinit();
-        const span = overview.app_sessions.shown_at[0];
+        const span = for (overview.app_sessions.shown_at) |item| {
+            if (item.target != null) break item;
+        } else return error.TestExpectedEqual;
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try overview.app_sessions.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 1, .row = @intCast(span.row), .button = .none, .type = .motion, .mods = .{} } });
@@ -6788,10 +6793,13 @@ fn sidebarLateListing() !void {
             try std.testing.expectEqual(size.width == 140, std.mem.indexOf(u8, try shown.text(), "Chats  Archived") != null);
             try std.testing.expect(std.mem.indexOf(u8, try shown.line(size.height - 1), "alt+i info") == null);
             if (size.width == 140) {
-                try std.testing.expectEqual(if (listed) listed_references.len else 1, overview.app_sessions.shown_at.len);
+                const spans = overview.app_sessions.shown_at;
+                try std.testing.expectEqual(if (listed) listed_references.len + 1 else 1, spans.len);
+                try std.testing.expect(spans[0].target == null);
                 if (listed) {
                     try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Fix the flaky test") != null);
-                    for (overview.app_sessions.shown_at, 0..) |span, index| {
+                    for (spans, 0..) |span, index| {
+                        if (index > 0) try std.testing.expect(span.target.? == .open);
                         try std.testing.expectEqual(@as(i17, @intCast(index)), span.row);
                         try std.testing.expectEqual(@as(u16, 1), span.height);
                     }
@@ -8219,7 +8227,7 @@ const EmptySessionOwner = struct {
         const overview = self.rig.overview;
         try self.expectVisible(&.{reference});
         try std.testing.expectEqual(reference, overview.state.conversing.?);
-        try std.testing.expectEqual(@as(?usize, 0), view.Lines.named(&overview.state));
+        try std.testing.expectEqual(view.lineOfReference(&overview.state, reference), view.Lines.named(&overview.state));
         for ([_]u16{ 46, 140 }) |width| {
             var shown = try self.rig.shown(width, 24);
             defer shown.deinit();
@@ -8236,9 +8244,11 @@ const EmptySessionOwner = struct {
             }
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text.written(), name));
             try std.testing.expect(std.mem.indexOf(u8, text.written(), &reference) == null);
-            try std.testing.expectEqual(@as(?u32, 0), overview.app_sessions.props.selected);
+            const selected = overview.app_sessions.props.selected orelse return error.TestExpectedEqual;
+            const line = (try view.Lines.at(shown.arena.allocator(), &overview.state, selected, columns, overview.caps, 0)).?;
+            try std.testing.expectEqual(reference, line.target.?.open);
             var named = false;
-            for ((try view.Lines.at(shown.arena.allocator(), &overview.state, 0, columns, overview.caps, 0)).?.segments) |segment| {
+            for (line.segments) |segment| {
                 if (std.mem.indexOf(u8, segment.text, name) == null) continue;
                 named = true;
                 try std.testing.expect(!segment.style.bold);
