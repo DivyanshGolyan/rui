@@ -99,8 +99,10 @@ pub const Appending = struct {
         if (faults.content_import) return error.InjectedContentImportFailure;
         if (appending.instruction) |bytes| {
             const metadata_id = try content.importBytes(a, &appending.metadata, appending.encoded);
-            const position = try (try a.positions(session)).take(1);
+            const positions = try a.positions(session);
+            const position = try positions.take(1);
             const text_id = try content.importBytes(a, &appending.text, bytes);
+            positions.added(.{ .entry = appending.text.sized() });
             a.write(insert_instruction, .{ .session = session, .ordinal = appending.last.ordinal + 1, .position = position, .catalog_content_id = metadata_id, .content_id = text_id });
         }
     }
@@ -410,7 +412,7 @@ pub const SettleTool = struct {
             .outcome => {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
                 const outcome_id = try content.importBytes(r, &t.outcome, t.bytes);
-                try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.succeeded) .succeeded else .failed, outcome_id, .call_line, t.facts.?.background);
+                try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.succeeded) .succeeded else .failed, outcome_id, t.outcome.sized(), .call_line, t.facts.?.background);
                 if (r.faults().before_commit) return error.InjectedCommitFailure;
                 return .commit;
             },

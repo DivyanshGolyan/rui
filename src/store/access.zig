@@ -12,6 +12,7 @@ const write_batch = @import("write_batch.zig");
 const app_tools = @import("../tool_record.zig").app_tools;
 const tool_set = @import("domain/tool_set.zig");
 const effort_facts = @import("../effort_facts.zig");
+const admission_rule = @import("../admission_rule.zig");
 const history_totals = @import("../history_totals.zig");
 const session_state = @import("../session_state.zig");
 const session_facts = @import("domain/session_facts.zig");
@@ -96,6 +97,12 @@ pub const Positions = struct {
     /// Counts bytes this Access appends to the Session's request history.
     pub fn added(self: *Positions, piece: history_totals.Piece) void {
         self.history.add(piece);
+    }
+
+    /// Counts selected inputs projected into history: Messages (some not plain text) and their skills.
+    pub fn addedInput(self: *Positions, weight: admission_rule.Weight) void {
+        self.history.entry += weight.bytes + weight.skill_bytes;
+        self.history.entry_parts += weight.parts;
     }
 
     pub fn writeContext(self: *Positions, text: []const u8, base_position: u64) void {

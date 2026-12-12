@@ -110,6 +110,9 @@ const Selection = struct {
     selected: u64,
     session_retry: bool,
     skills: u64,
+    message_bytes: u64,
+    message_parts: u64,
+    skill_bytes: u64,
     turn_id: ?rsql.Positive,
 };
 
@@ -134,11 +137,14 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
             firstQueuedAfterSql("chosen.session_ref", "chosen.batch_end") ++ " AS next_admission," ++
             "count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
             "coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skills," ++
+            "coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) AS message_bytes," ++
+            "count(CASE WHEN m.source_kind IS NOT NULL AND message.form<>0 THEN 1 END) AS message_parts," ++
+            "coalesce(sum((SELECT sum(skill.byte_length) FROM context_capture k JOIN content skill ON skill.content_id=k.content_id WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skill_bytes," ++
             "(SELECT active.turn_id FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
             "WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
             "FROM candidate chosen JOIN admission m @index(admission_session_order) " ++
-            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end LEFT JOIN content message ON message.content_id=m.content_id JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "WHERE " ++ runnable_eligibility_sql ++
             " GROUP BY m.session_ref,chosen.session_ref,chosen.batch_end",
         .Args = Args,
@@ -189,7 +195,7 @@ pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
 }
 
 fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []const u8 {
-    return "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,active.turn_id " ++
+    return "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,0 AS message_bytes,0 AS message_parts,0 AS skill_bytes,active.turn_id " ++
         "FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE " ++ where ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1";
 }
@@ -222,6 +228,9 @@ fn pickedSelection(reads: *const PickedReads, kind: ModelAdmissionKind, gate: co
         .selected = chosen.selected,
         .session_retry = chosen.session_retry,
         .skills = chosen.skills,
+        .message_bytes = chosen.weight.bytes,
+        .message_parts = chosen.weight.parts,
+        .skill_bytes = chosen.weight.skill_bytes,
         .turn_id = if (chosen.turn) |turn| .of(turn) else null,
     };
 }
@@ -1504,6 +1513,10 @@ pub const Opening = struct {
     skills: u64,
     agents_md: u64,
     instructions: u64,
+    /// Bytes of what the opening projects into history: the selected inputs, then AGENTS.md and instructions.
+    weight: admission_rule.Weight,
+    agents_md_bytes: u64,
+    instructions_bytes: u64,
     operation: OperationValues,
 };
 
@@ -1558,11 +1571,14 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         r.write(continue_turn, .{ .turn_id = turn_id, .cutoff = opening.cutoff, .operation_id = operation_id, .session = session });
         positions.event(.{ .turn_continued = .{ .input_cutoff = opening.cutoff, .operation = operation_id } });
     }
-    if (opening.agents_md != 0) r.writeCount(project_agents_md, .{
-        .session = session,
-        .turn_id = turn_id,
-        .position_base = try positions.take(opening.agents_md),
-    }, opening.agents_md);
+    if (opening.agents_md != 0) {
+        r.writeCount(project_agents_md, .{
+            .session = session,
+            .turn_id = turn_id,
+            .position_base = try positions.take(opening.agents_md),
+        }, opening.agents_md);
+        positions.added(.{ .entry = .{ .bytes = opening.agents_md_bytes } });
+    }
     if (opening.bound != 0) {
         r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = session, .cutoff = opening.cutoff }, opening.bound);
         positions.event(.{ .inputs_taken = .{ .through = opening.cutoff, .next = opening.next } });
@@ -1575,6 +1591,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
             .first_admission = opening.first_admission,
         }, opening.bound);
         if (opening.skills != 0) r.writeCount(project_skills, .{ .session = session, .turn_id = turn_id, .first_admission = opening.first_admission }, opening.skills);
+        positions.addedInput(opening.weight);
     }
     if (opening.instructions != 0) {
         r.writeCount(project_instructions, .{
@@ -1583,6 +1600,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
             .position_base = try positions.take(opening.instructions),
             .revision = opening.operation.revision,
         }, opening.instructions);
+        positions.added(.{ .entry = .{ .bytes = opening.instructions_bytes } });
     }
     const position = try positions.take(1);
     positions.opened_call = operation_id;

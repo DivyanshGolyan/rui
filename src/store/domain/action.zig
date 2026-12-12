@@ -1,4 +1,5 @@
 const std = @import("std");
+const history_totals = @import("../../history_totals.zig");
 const connection_name = @import("../../connection.zig").Name;
 pub const Capacity = @import("../../execution.zig").DispatchCapacity;
 const attempt = @import("../../attempt.zig");
@@ -923,7 +924,7 @@ pub const ShownOutcome = struct {
     }
 };
 
-pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, code: ActionResolutionCode, content_id: u64, shown: Shown, background: bool) !void {
+pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, code: ActionResolutionCode, content_id: u64, sized: history_totals.Sized, shown: Shown, background: bool) !void {
     const outcome: ?ShownOutcome = switch (shown) {
         .call_line => null,
         .outcome => |value| value,
@@ -942,6 +943,7 @@ pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.
         .outcome_completion = if (outcome) |value| @backingInt(value.completion) else null,
     });
     const positions = try a.positions(session);
+    if (!background) positions.added(.{ .result = sized });
     positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background, .attempted = false } });
     if (!background) tool_fulfillment.placeGroup(a, positions, binding.parent_operation_id, position);
     try turn_domain.queueContinuation(a, binding.turn_id, session);
@@ -1116,12 +1118,14 @@ pub const SettleAttempt = struct {
             },
             .content, .parts => {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
-                const content_id = switch (try t.input.saving.step(r, t.input.io, r.faults())) {
+                const saved = switch (try t.input.saving.step(r, t.input.io, r.faults())) {
                     .round => return .{ .round = .parts },
-                    .saved => |saved| saved.content_id,
+                    .saved => |saved| saved,
                 };
+                const content_id = saved.content_id;
                 const positions = try r.positions(found.session);
                 const position = try positions.take(1);
+                if (!found.background) positions.added(.{ .result = saved.sized() });
                 r.write(resolve_action, .{
                     .action_id = binding.action_id,
                     .code = t.code,
@@ -1229,10 +1233,11 @@ fn attemptRunnerSql() []const u8 {
 
 pub const stopped_text = "Action was stopped.";
 
-pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, otherwise: ActionResolutionCode) !void {
+pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, found: *const held_facts.Row, completion: turn_domain.stopped_turn.Result, content_id: u64, sized: history_totals.Sized, otherwise: ActionResolutionCode) !void {
     const turn_id = found.turn_id.get();
     const positions = try r.positions(found.session);
     const position = try positions.take(1);
+    if (!found.background) positions.added(.{ .result = sized });
     r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = position, .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = true } });
     if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
@@ -1326,7 +1331,7 @@ pub const RecoverUncertain = struct {
                     .closed => app_call.cut_off_text,
                 };
                 const content_id = try content_domain.importBytes(r, &t.content, text);
-                try endHeld(r, &t.final_input, action_id, found, t.completion, content_id, if (t.cut == .restart_limit) .failed else .indeterminate);
+                try endHeld(r, &t.final_input, action_id, found, t.completion, content_id, t.content.sized(), if (t.cut == .restart_limit) .failed else .indeterminate);
                 return .commit;
             },
         }
@@ -1407,7 +1412,7 @@ pub const ResolveSelected = struct {
         const found = if (t.facts) |*row| row else return .commit;
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const content_id = try content_domain.importBytes(r, &t.content, t.input.text);
-        try queueResolution(r, .{ .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, t.input.code, content_id, .call_line, found.background);
+        try queueResolution(r, .{ .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, t.input.code, content_id, t.content.sized(), .call_line, found.background);
         try t.final_input.admit(r, &found.session, t.input.selected.action_id, content_id, .{ .background = found.background, .stopped = false });
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;

@@ -1784,6 +1784,7 @@ const Settlement = struct {
         var shape: ItemShape = .{ .item = item, .text_length = progress.text_length, .part_count = progress.part_count };
         var call_shape: CallShape = .{};
         var call: ?CallShape.Fields = null;
+        var part_bag_length: u64 = 0;
         while (true) {
             if (cut) |at| if (metadata.offset == at) {
                 std.debug.assert(shape.idle());
@@ -1804,7 +1805,14 @@ const Settlement = struct {
                 .item_bag => try s.importBag(a, batch, record, metadata_start, metadata.offset),
                 .message_text => try s.importMessageText(a, batch, record, metadata_start, metadata.offset),
             };
+            switch (import) {
+                .part_bag => part_bag_length = record.decoded_length,
+                .item_bag => s.positions.added(.{ .item = record.decoded_length }),
+                else => {},
+            }
             const part = shape.took(import, id) orelse continue;
+            s.positions.added(.{ .item = (if (part.record.part_kind == .opaque_block) 0 else part.record.decoded_length) + part_bag_length });
+            part_bag_length = 0;
             a.write(insert_part, .{
                 .operation_id = s.binding.operation_id,
                 .item_ordinal = item.ordinal,
@@ -1851,6 +1859,7 @@ const Settlement = struct {
         const name_content_id = try s.importDecoded(a, batch, name);
         const call_id_content_id = try s.importDecoded(a, batch, call_id);
         const arguments_content_id = try s.importDecoded(a, batch, record);
+        s.positions.added(.{ .item = name.decoded_length + call_id.decoded_length + record.decoded_length });
         if (Batch.duplicate(&batch.call_duplicates, index)) return error.InvalidProviderEnvelope;
         const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
         const settled = tool_defs.CallSettlement.of(&call_facts, s.permission_mode, s.first_item_position + record.ordinal);
@@ -1858,6 +1867,7 @@ const Settlement = struct {
             var buffer: [192]u8 = undefined;
             const text = try rejectionText(s.io, s.output, code, &call_facts, name, &buffer);
             if (s.faults.output_import) return error.InjectedContentImportFailure;
+            s.positions.added(.{ .rejection = text.len });
             const value: content_domain.Import = .ofBytes(text, false);
             const row = try content(a, batch, value);
             if (try sinkFor(a, row, value.length)) |sink| {
