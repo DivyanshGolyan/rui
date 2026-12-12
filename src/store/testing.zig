@@ -825,6 +825,12 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
     try exec(storage, sql, args);
 }
 
+pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
+    storage.links().forget();
+    if (storage.engine == .mysql) return mysql_testing.execWithoutForeignKeys(storage, sql, args);
+    return sqlite_only.withoutForeignKeys(storage, sql, args);
+}
+
 pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NULL,call_id_content_id=NULL," ++
     "arguments_content_id=NULL,call_label=NULL,call_subject=NULL,field_metadata=NULL,rejection_code=NULL," ++
     "rejection_content_id=NULL,acceptance_position=NULL,action_kind=NULL";

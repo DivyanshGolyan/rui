@@ -10,7 +10,7 @@ const utf8 = @import("../../utf8_validation.zig");
 const metadata = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.authorized,action.attempt_ordinal,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
-        " FROM action_operation action " ++ content.Field.join("final", "action.resolution_content_id") ++ "WHERE action.session_ref=?1 AND action.action_id=?2",
+        " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++ content.Field.join("final", "action.resolution_content_id") ++ "WHERE action.session_ref=?1 AND action.action_id=?2",
     .Args = struct { session: []const u8, action_id: u64 },
     .Row = struct {
         authorized: bool,
@@ -143,18 +143,21 @@ pub const SavedResolution = struct {
     }
 };
 
-pub fn readResolution(a: anytype, session: []const u8, action_id: u64) !SavedResolution {
+fn readMetadata(a: anytype, session: []const u8, action_id: u64) !metadata.Result {
     var selected: metadata.Result = null;
     a.read(metadata, .{ .session = session, .action_id = action_id }, &selected);
     try a.run();
-    return try resolution(selected orelse return error.CorruptStore) orelse error.CorruptStore;
+    return selected;
+}
+
+pub fn readResolution(a: anytype, session: []const u8, action_id: u64) !?SavedResolution {
+    const row = try readMetadata(a, session, action_id) orelse return null;
+    return try resolution(row) orelse error.CorruptStore;
 }
 
 pub fn readPublicResolution(a: anytype, session: []const u8, action_id: u64) !SavedResolution {
-    var selected: metadata.Result = null;
-    a.read(metadata, .{ .session = session, .action_id = action_id }, &selected);
-    try a.run();
-    return try resolution(selected orelse return error.ContentNotFound) orelse error.ContentNotFound;
+    const row = try readMetadata(a, session, action_id) orelse return error.ContentNotFound;
+    return try resolution(row) orelse error.ContentNotFound;
 }
 
 fn resolution(row: metadata.Row) !?SavedResolution {
