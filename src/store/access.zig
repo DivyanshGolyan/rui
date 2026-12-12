@@ -260,8 +260,6 @@ fn refuses(comptime expect: rsql.Expect) bool {
 
 const RowGuard = struct { rows: u64, at_most: bool };
 
-/// A refusing write keeps COMMIT out of its message; any other write may share one with COMMIT, so the
-/// server must check its rows before COMMIT runs.
 fn rowGuard(comptime expect: rsql.Expect, target: anytype) ?RowGuard {
     if (comptime refuses(expect)) return null;
     return switch (expect) {

@@ -125,7 +125,6 @@ pub const Engine = union(Kind) {
 
     pub const row_guard_bytes = Mysql.row_guard_bytes;
 
-    /// SQLite steps and checks each write before COMMIT, so only MySQL needs a guard in the message.
     pub inline fn guardRows(e: *Engine, rows: u64, at_most: bool) bool {
         return switch (e.*) {
             .sqlite => false,

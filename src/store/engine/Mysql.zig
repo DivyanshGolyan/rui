@@ -394,9 +394,6 @@ const guard_refused: u16 = 3141;
 const fence_guard = std.fmt.comptimePrint(rowGuard("="), .{1});
 pub const row_guard_bytes = rowGuard("<=").len + 20;
 
-/// Appends a guard after the statement just bound, so the server stops the message unless it changed exactly
-/// (or at most) `rows` rows. false when the statement went alone or no guard fits; appendCommit then keeps
-/// COMMIT out of this message, so the client checks the count before COMMIT is sent.
 pub fn guardRows(self: *Mysql, rows: u64, at_most: bool) bool {
     const s = self.state;
     if (s.long_query) return false;

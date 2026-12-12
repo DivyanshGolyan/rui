@@ -1507,7 +1507,7 @@ test "store.mysql live a write whose row check fails saves nothing, though COMMI
     const queries = &storage.engine.mysql.state.connection.queries;
     const before = queries.*;
     try std.testing.expectError(error.CorruptStore, storage.queue().write(insertTouching, .{ &storage, 9000401, 9000499 }));
-    try std.testing.expectEqual(before + 2, queries.*); // the message carrying COMMIT, then its ROLLBACK
+    try std.testing.expectEqual(before + 2, queries.*);
     if (storage.engine.mysql.state.failure) |failure| try std.testing.expect(failure != error.CheckFailedAfterCommit);
     try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
 }
