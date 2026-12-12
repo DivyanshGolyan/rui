@@ -552,6 +552,7 @@ const written_tables = blk: {
                 .{ .name = "admission_position", .type = .int, .nullable = true, .check = r.of("admission_position>0", .{}) },
                 .{ .name = "sender_session_ref", .type = .{ .text = null }, .nullable = true, .read_by = .both },
                 .{ .name = "source_action_id", .type = .int, .nullable = true },
+                .{ .name = "skill_count", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
             },
             .primary_key = &.{"admission_id"},
             .uniques = &.{ &.{"command_key"}, &.{"retry_turn_id"}, &.{"source_action_id"}, &.{ "admission_id", "source_kind" } },

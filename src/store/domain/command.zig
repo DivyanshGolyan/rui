@@ -230,10 +230,11 @@ fn admitFromSession(
     digest: *const [32]u8,
     configured: ?*const configuration_domain.Applied,
     answer: *const StoredAnswer,
+    skills: u32,
 ) !u64 {
     try queueMessageCommand(a, target, key, content_id, digest, configured, answer);
     if (!std.mem.eql(u8, &sender.ref, &target.ref)) a.write(name_first_sender_creator, .{ .target = target.*, .sender = &sender.ref });
-    return sourced_input.queue(a, target, .{ .peer = .{ .key = key, .session = sender.* } }, content_id);
+    return sourced_input.queue(a, target, .{ .peer = .{ .key = key, .session = sender.*, .skills = skills } }, content_id);
 }
 
 const name_first_sender_creator = rsql.Write(.{
@@ -639,7 +640,7 @@ pub const SubmitMessage = struct {
         const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
         t.answer = .{ .accepted = true };
         try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
-        const admission_id = try sourced_input.queue(r, &t.head, .{ .person = command.key.slice() }, text_id);
+        const admission_id = try sourced_input.queue(r, &t.head, .{ .person = .{ .key = command.key.slice(), .skills = skillCount(t.input.captured) } }, text_id);
         if (t.input.import_step) |own| own.queueAdvance(r, t.head, .{ .operation = null });
         t.later = .{ .skills = .of(admission_id, &t.head, boundOf(t.input.captured)) };
         t.admission_id = admission_id;
@@ -681,6 +682,10 @@ pub const SubmitMessage = struct {
 };
 
 const nothing_bound: skills_domain.Bound = .{};
+
+fn skillCount(captured: ?*const skills_domain.MessageCapture) u32 {
+    return @intCast(boundOf(captured).skills.len);
+}
 
 fn boundOf(captured: ?*const skills_domain.MessageCapture) *const skills_domain.Bound {
     const value = captured orelse return &nothing_bound;
@@ -765,7 +770,7 @@ pub const DeliverAgentMessage = struct {
                 if (t.reach == .restore_and_admit) archive_membership.restore(r, receiver.session);
                 const text_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.text, r.faults());
                 const digest = sentDigest("rui/core/message_agent/v1", &content_string.digest(t.input.text));
-                const admission_id = try admitFromSession(r, &t.facts.?.session, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true });
+                const admission_id = try admitFromSession(r, &t.facts.?.session, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true }, skillCount(t.input.captured));
                 t.input.skills.* = .of(admission_id, &receiver.session, boundOf(t.input.captured));
                 return t.saveSkills(r);
             },
@@ -932,7 +937,7 @@ pub const DeliverChildEnding = struct {
                     .none, .unavailable => .{ try content_parts.Saving.saveBytes(r, &t.message, t.text, r.faults()), content_string.digest(t.text) },
                 };
                 const digest = sentDigest("rui/core/child_ending/v1", &content_digest);
-                const admission_id = try admitFromSession(r, &found.child, &parent.session, t.key, content_id, &digest, null, &.{ .accepted = true });
+                const admission_id = try admitFromSession(r, &found.child, &parent.session, t.key, content_id, &digest, null, &.{ .accepted = true }, skillCount(t.input.captured));
                 t.skills = .of(admission_id, &parent.session, boundOf(t.input.captured));
             },
             .skill => try t.skills.save(r, r.faults()),
@@ -1185,7 +1190,7 @@ pub const StartAgent = struct {
         const text_id = try content_parts.Saving.saveBytes(r, &t.message, task, r.faults());
         const digest = sentDigest("rui/core/start_agent/v1", &content_string.digest(task));
         t.answer = .{ .accepted = true, .revision = applied.revision, .created = true };
-        t.admission_id = try admitFromSession(r, &t.facts.?.session, &applied.head, t.key, text_id, &digest, applied, &t.answer);
+        t.admission_id = try admitFromSession(r, &t.facts.?.session, &applied.head, t.key, text_id, &digest, applied, &t.answer, skillCount(t.input.captured));
         t.later = .{ .skills = .of(t.admission_id, &applied.head, boundOf(t.input.captured)) };
         return t.saveSkills(r);
     }

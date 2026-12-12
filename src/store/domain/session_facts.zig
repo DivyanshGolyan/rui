@@ -481,10 +481,9 @@ pub const Picked = struct {
 
 const picked_queue = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,count(k.admission_id) AS skills " ++
+    .sql = "SELECT m.admission_id,m.retry_turn_id IS NOT NULL AS retry,m.skill_count AS skills " ++
         "FROM session_state waiting JOIN admission m @index(admission_session_order) ON m.session_ref=waiting.session_ref " ++
-        "LEFT JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
-        "WHERE waiting.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>=waiting.queue_first GROUP BY m.admission_id,m.retry_turn_id",
+        "WHERE waiting.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>=waiting.queue_first",
     .Args = struct { session: []const u8 },
     .Row = struct { admission_id: rsql.Positive, retry: bool, skills: u64 },
     .cardinality = .each,

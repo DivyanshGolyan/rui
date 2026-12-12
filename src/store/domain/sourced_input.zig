@@ -7,8 +7,8 @@ const rules = @import("../rules/rule.zig");
 const SourceKind = @import("../../source_kind.zig").SourceKind;
 
 pub const Source = union(enum) {
-    person: []const u8,
-    peer: struct { key: []const u8, session: rsql.SessionHead },
+    person: struct { key: []const u8, skills: u32 },
+    peer: struct { key: []const u8, session: rsql.SessionHead, skills: u32 },
     action_final: struct { key: []const u8, action_id: u64 },
     action_value: struct { key: []const u8, action_id: u64, ordinal: u64 },
 
@@ -59,16 +59,16 @@ pub const admit_retry = rsql.Write(.{
 });
 
 const admit_message = rsql.Write(.{
-    .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) VALUES(?1,@session(?2),?3,?4,?5,@now,?6)",
-    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, source_kind: u8 },
+    .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind,skill_count) VALUES(?1,@session(?2),?3,?4,?5,@now,?6,?7)",
+    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, source_kind: u8, skills: u32 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 pub const person_sql = admit_message.sql;
 
 const admit_sent_message = rsql.Write(.{
-    .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind) " ++
-        "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6),?7)",
-    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, sender: rsql.SessionHead, source_kind: u8 },
+    .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind,skill_count) " ++
+        "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6),?7,?8)",
+    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, sender: rsql.SessionHead, source_kind: u8, skills: u32 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -113,14 +113,16 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .content_id = content_id,
             .position = position,
             .source_kind = source_kind,
+            .skills = 0,
         }),
-        .person => |key| a.write(admit_message, .{
+        .person => |person_source| a.write(admit_message, .{
             .admission_id = admission_id,
             .session = target.*,
-            .key = key,
+            .key = person_source.key,
             .content_id = content_id,
             .position = position,
             .source_kind = source_kind,
+            .skills = person_source.skills,
         }),
         .peer => |peer| a.write(admit_sent_message, .{
             .admission_id = admission_id,
@@ -130,6 +132,7 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .position = position,
             .source_kind = source_kind,
             .sender = peer.session,
+            .skills = peer.skills,
         }),
     }
     positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second() } });
