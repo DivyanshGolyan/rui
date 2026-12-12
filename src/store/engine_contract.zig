@@ -656,9 +656,9 @@ fn sh104_model_fact_effort_masks_are_format_defined(case: *store_testing.Case) !
     const insert = "INSERT INTO model_fact(model_id,context_window,efforts,openai_listed,generation) VALUES(?1,NULL,?2,0,1)";
     const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.StatementFailed;
     try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "below", @as(i64, -1) }));
-    try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "above", @as(i64, 64) }));
+    try std.testing.expectError(constraint_error, store_testing.exec(&storage, insert, .{ "above", @as(i64, 128) }));
     try store_testing.exec(&storage, insert, .{ "empty", @as(i64, 0) });
-    try store_testing.exec(&storage, insert, .{ "full", @as(i64, 63) });
+    try store_testing.exec(&storage, insert, .{ "full", @as(i64, 127) });
 }
 
 fn sh104_every_args_type_round_trips_through_a() !void {

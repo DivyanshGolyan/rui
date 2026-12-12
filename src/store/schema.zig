@@ -1608,15 +1608,17 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "context_capture", .step = 118 },
     .{ .name = "action_value", .step = 118 },
     .{ .name = "turn", .step = 141 },
-    .{ .name = "session", .step = 119 },
-    .{ .name = "session_revision", .step = 120 },
+    .{ .name = "session", .step = 152 },
+    .{ .name = "session_revision", .step = 152 },
     .{ .name = "conversation_entry", .step = 151 },
-    .{ .name = "model_call", .step = 132 },
+    .{ .name = "model_call", .step = 152 },
     .{ .name = "model_output_item", .step = 151 },
     .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 133 },
     .{ .name = "session_inbox", .step = 134 },
     .{ .name = "store", .step = 134 },
+    .{ .name = "model_fact", .step = 152 },
+    .{ .name = "session_state", .step = 152 },
 };
 
 fn rebuiltAfter(statement: []const u8, step: u32) bool {
@@ -2356,11 +2358,38 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
     while (lines.next()) |line| {
         if (!droppedAfter(later, engine, table, line)) {
             if (!first) try kept.append(allocator, '\n');
-            try kept.appendSlice(allocator, line);
+            if (modifiedAfter(later, engine, table, line)) |definition| {
+                try kept.append(allocator, ' ');
+                try kept.appendSlice(allocator, definition);
+                if (std.mem.endsWith(u8, line, ",")) try kept.append(allocator, ',');
+            } else try kept.appendSlice(allocator, line);
             first = false;
         }
     }
     return kept.toOwnedSlice(allocator);
+}
+
+fn modifiedAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) ?[]const u8 {
+    if (line.len == 0 or line[0] != ' ') return null;
+    const column = std.mem.sliceTo(std.mem.trimStart(u8, line, " "), ' ');
+    if (column.len == 0) return null;
+    var definition: ?[]const u8 = null;
+    for (later) |step| for (switch (engine) {
+        .sqlite => step.sqlite,
+        .mysql => step.mysql,
+    }) |statement| {
+        const prefix = "ALTER TABLE ";
+        if (!std.mem.startsWith(u8, statement, prefix) or !std.mem.startsWith(u8, statement[prefix.len..], table) or
+            statement.len <= prefix.len + table.len or statement[prefix.len + table.len] != ' ') continue;
+        var clauses = std.mem.splitSequence(u8, statement[prefix.len + table.len ..], ",");
+        while (clauses.next()) |clause| {
+            const trimmed = std.mem.trim(u8, clause, " ");
+            if (!std.mem.startsWith(u8, trimmed, "MODIFY ")) continue;
+            const modified = trimmed["MODIFY ".len..];
+            if (std.mem.eql(u8, std.mem.sliceTo(modified, ' '), column)) definition = modified;
+        }
+    };
+    return definition;
 }
 
 fn droppedAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) bool {
