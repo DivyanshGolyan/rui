@@ -2,7 +2,6 @@ const std = @import("std");
 const descriptor = @import("descriptor_capacity.zig");
 const settings = @import("server_mcp_settings.zig");
 const Custody = @import("execution.zig").CustodyPool;
-const Lifecycle = @import("server_host.zig").Lifecycle;
 const os = @import("os");
 const Self = @This();
 
@@ -24,7 +23,7 @@ room: usize,
 counts: Counts = .initFill(0),
 mutex: std.Io.Mutex = .init,
 custody: ?*Custody = null,
-lifecycle: ?*Lifecycle = null,
+dispatch: ?*std.Io.Event = null,
 ceiling: ?usize = null,
 refresh: bool = false,
 
@@ -47,15 +46,15 @@ pub fn maximumCalls(self: *const Self) !usize {
     return @min(fitted, self.ceiling orelse fitted);
 }
 
-pub fn bind(self: *Self, custody: *Custody, lifecycle: *Lifecycle) void {
+pub fn bind(self: *Self, custody: *Custody, dispatch: *std.Io.Event) void {
     self.custody = custody;
-    self.lifecycle = lifecycle;
+    self.dispatch = dispatch;
     if (!self.resize()) unreachable;
 }
 
 pub fn unbind(self: *Self) void {
     self.custody = null;
-    self.lifecycle = null;
+    self.dispatch = null;
 }
 
 pub fn descriptors(self: *const Self) usize {
@@ -67,7 +66,7 @@ pub fn descriptors(self: *const Self) usize {
     const remote = live + self.counts.get(.startup_http);
     if (remote == 0) return base;
     const wake: usize = if (os.tag == .macos) 2 else 1;
-    const streams = @import("server_mcp_tasks.zig").max_running + 2 * remote;
+    const streams = @import("mcp_task_poll.zig").max_running + 2 * remote;
     const refresh = if (self.refresh) auth else 0;
     return base + refresh + live * wake + streams * @import("http").max_dial_attempts;
 }
@@ -93,7 +92,7 @@ pub fn release(self: *Self, use: Use) void {
     defer self.mutex.unlock(self.io);
     self.counts.getPtr(use).* -= 1;
     if (!self.resize()) unreachable;
-    if (self.lifecycle) |lifecycle| lifecycle.wakeDispatch();
+    if (self.dispatch) |dispatch| dispatch.set(self.io);
 }
 
 test "live MCP capacity follows targets, draining children and authentication jobs" {
@@ -135,12 +134,12 @@ test "live MCP admission agrees with startup and returns all capacity when a tar
         const plan = try descriptor.plan(current, limit, ceiling);
         var custody = try Custody.growing(try budget.maximumCalls());
         defer custody.deinit();
-        var lifecycle = Lifecycle.init(io, undefined, false, null, null);
-        budget.bind(&custody, &lifecycle);
+        var dispatch: std.Io.Event = .unset;
+        budget.bind(&custody, &dispatch);
         defer budget.unbind();
         try std.testing.expectEqual(plan.serving.calls, custody.admissionLimit());
         budget.release(.startup_http);
         try std.testing.expectEqual((try descriptor.plan(needs, limit, ceiling)).serving.calls, custody.admissionLimit());
-        try std.testing.expect(lifecycle.dispatchWakeIsSet());
+        try std.testing.expect(dispatch.isSet());
     }
 }
