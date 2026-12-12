@@ -1561,7 +1561,6 @@ pub const State = struct {
     card: bool = false,
     sidebar: ?[4]u64 = null,
     list_focused: bool = false,
-    headings: Headings = .{},
     startup: Startup = .{},
 
     host_line: bool = false,
@@ -2185,6 +2184,7 @@ const Node = struct {
     attention: u64 = 0,
     depth: u32 = 0,
     hidden: bool = false,
+    heading: ?u8 = null,
     old_position: ?usize = null,
     line: ?usize = null,
     representative: ?u32 = null,
@@ -3592,13 +3592,22 @@ fn arrange(state: *State) error{OutOfMemory}!void {
     }
     state.order.items.len = kept;
     state.pin_end = pin_kept;
-    state.headings = .{};
+    var previous_group: ?u8 = null;
+    var next_line: usize = 0;
     state.ordered_refs.items.len = 0;
     for (state.order.items, 0..) |index, position_| {
         if (state.sidebar) |days| {
-            if (position_ >= state.pin_end and nodes[index].depth == 0) state.headings.include(position_, days, rows[index].ranked_at);
-        }
-        nodes[index].line = position_ + state.headings.len + @intFromBool(state.sidebar == null and state.pin_end != 0 and position_ >= state.pin_end);
+            if (position_ >= state.pin_end and nodes[index].depth == 0) {
+                const group = Headings.group(days, rows[index].ranked_at);
+                if (previous_group != group) {
+                    nodes[index].heading = group;
+                    next_line += 1;
+                }
+                previous_group = group;
+            }
+        } else if (state.pin_end != 0 and position_ == state.pin_end) next_line += 1;
+        nodes[index].line = next_line;
+        next_line += 1;
         if (state.releasing and !rows[index].born_held) if (nodes[index].old_position) |old| {
             if (old != position_) rows[index].flash_until_ms = state.now_ms +| 700;
         };
@@ -3614,14 +3623,11 @@ fn arrange(state: *State) error{OutOfMemory}!void {
         const node = nodes[index];
         hash = std.hash.Wyhash.hash(hash, &rows[index].reference);
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.depth));
+        if (node.heading) |group| hash = std.hash.Wyhash.hash(hash, &.{group});
         const folded = isFolded(state, rows[index].reference) and node.descendants != 0;
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&folded));
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.descendants));
         if (folded) hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.attention));
-    }
-    for (state.headings.slice()) |item| {
-        hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&item.row));
-        hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&item.group));
     }
     const tree = hash;
     if (state.tree_presentation == null or state.tree_presentation.? != tree) state.presentation_revision +%= 1;
@@ -4520,22 +4526,13 @@ fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize 
 }
 
 const Headings = struct {
-    const Item = struct { row: usize, group: usize };
     const labels = [_][]const u8{ "Today", "Yesterday", "Previous 7 days", "Earlier" };
-    items: [labels.len]Item = undefined,
-    len: usize = 0,
 
-    fn slice(self: *const Headings) []const Item {
-        return self.items[0..self.len];
-    }
-
-    fn include(self: *Headings, row: usize, days: [4]u64, updated: u64) void {
-        const group: usize = for (days[1..], 0..) |start, i| {
-            if (updated >= start) break i;
-        } else labels.len - 1;
-        if (self.len > 0 and self.items[self.len - 1].group >= group) return;
-        self.items[self.len] = .{ .row = row, .group = group };
-        self.len += 1;
+    fn group(days: [4]u64, updated: u64) u8 {
+        for (days[1..], 0..) |start, i| {
+            if (updated >= start) return @intCast(i);
+        }
+        return labels.len - 1;
     }
 };
 
@@ -4552,7 +4549,9 @@ pub const Lines = struct {
 
     pub fn count(state: *const State) usize {
         if (searchPresentation(state)) |search| return @max(1, search.rows.len * 2 + searchNoticeLines(search));
-        return @max(1, state.order.items.len + state.headings.len + @intFromBool(gapAt(state) != null) + @intFromBool(loadingOlder(state)));
+        const rows = state.order.items.len;
+        const lines = if (rows == 0) 0 else lineOf(state, rows - 1) + 1;
+        return @max(1, lines + @intFromBool(loadingOlder(state)));
     }
 
     fn lineOf(state: *const State, row: usize) usize {
@@ -4560,12 +4559,13 @@ pub const Lines = struct {
     }
 
     fn rowsBefore(state: *const State, line: usize) usize {
-        var before = line -| @intFromBool(if (gapAt(state)) |gap| line > gap else false);
-        for (state.headings.slice()) |item| {
-            if (item.row >= before) break;
-            before -= 1;
+        var first: usize = 0;
+        var end = state.order.items.len;
+        while (first < end) {
+            const mid = first + (end - first) / 2;
+            if (lineOf(state, mid) < line) first = mid + 1 else end = mid;
         }
-        return before;
+        return first;
     }
 
     pub fn searchTarget(state: *const State, choice: @import("overview_search.zig").Choice) ?usize {
@@ -4608,10 +4608,10 @@ pub const Lines = struct {
         if (loadingOlder(state) and line + 1 == count(state)) return .loading_older;
         if (state.order.items.len == 0) return .empty;
         if (gapAt(state) == line) return .gap;
-        for (state.headings.slice(), 0..) |item, i| {
-            if (line == item.row + i) return .{ .heading = item.group };
-        }
-        return .{ .row = rowsBefore(state, line) };
+        const row = rowsBefore(state, line);
+        const node = state.nodes.items[state.order.items[row]];
+        if (node.line.? != line) return .{ .heading = node.heading.? };
+        return .{ .row = row };
     }
 
     pub fn spins(state: *const State, line: usize, caps: Caps) bool {
@@ -13610,6 +13610,33 @@ test "sidebar name fitting preserves short qualifiers and whole words" {
             try std.testing.expect(try sidebarName(&built, 0, name, width, .{}) <= width);
         }
     }
+}
+
+test "sidebar held arrivals start new date runs without moving existing rows" {
+    var state = try opened(&.{
+        session("a1b2c3", .{ .finished = ago(700000) }, .{ .label = "Pin", .pin_order = 1 }),
+        session("b4n8wd", .{ .finished = ago(800000) }, .{ .label = "Old", .descendant_count = 1 }),
+    });
+    defer testRelease(&state);
+    _ = try step(&state, .{ .layout = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days } });
+    try foldRow(&state, .{ .reference = "b4n8wd".*, .folded = false });
+    _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = true } });
+    const child = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Child", .creator = "b4n8wd".* });
+    _ = try refresh(&state, .changed, testToken(2), &.{child});
+    for ([_]*const Reference{ "d4e5f6", "e5f6g7", "f6g7h8", "g7h8j9" }, [_]u64{ 60, 86400, 180000, 700000 }, 0..) |ref, age, i| {
+        const root = session(ref, .{ .finished = ago(age) }, .{ .label = Headings.labels[i] });
+        _ = try refresh(&state, .changed, testToken(3 + i), &.{root});
+        try std.testing.expectEqual(i, Lines.kind(&state, 4 + 2 * i).?.heading);
+        try std.testing.expectEqual(5 + 2 * i, lineOfReference(&state, ref.*).?);
+        try std.testing.expectEqual(@as(usize, 2), lineOfReference(&state, "b4n8wd".*).?);
+    }
+    try std.testing.expectEqual(@as(usize, 0), Lines.kind(&state, 0).?.row);
+    try std.testing.expectEqual(@as(usize, 3), Lines.kind(&state, 1).?.heading);
+    try std.testing.expectEqual(@as(usize, 3), lineOfReference(&state, child.reference).?);
+    _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = false } });
+    try expectOrder(&state, &.{ "Pin", "Today", "Yesterday", "Previous 7 days", "Earlier", "Old", "Child" });
+    try std.testing.expectEqual(@as(usize, 11), Lines.count(&state));
+    for (0..4) |i| try std.testing.expectEqual(i, Lines.kind(&state, 1 + 2 * i).?.heading);
 }
 
 test "sidebar holds date boundaries with the cursor and leaves pins above them" {
