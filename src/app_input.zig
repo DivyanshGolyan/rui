@@ -183,6 +183,7 @@ pub const Facts = struct {
     session_open: bool = false,
     settings: Settings = .{},
     wide: bool = false,
+    search_open: bool = false,
     frame: Frame = .{},
     accepts_tab: bool = false,
     mouse_target: ?Target = null,
@@ -472,6 +473,10 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
             return focus.effects;
         };
         switch (state.area) {
+            .list => if (input.key.printable and facts.wide and facts.session_open and !facts.search_open) {
+                state.area = .main;
+                return .{ .field = .input, .focus = .main, .route = .{ .session = .{ .under = .main, .pasted = false } }, .redraw = true };
+            },
             .settings_row, .button => {
                 if (input.key.enter) return .{ .activate = currentFocus(state.*), .route = .swallow, .redraw = true };
                 if (input.key.intent == .escape) {
@@ -481,7 +486,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
                 state.area = .main;
                 return .{ .field = .input, .focus = .main, .route = if (facts.session_open) .{ .session = .{ .under = .main, .pasted = false } } else .{ .overview = .{ .under = .main, .pasted = false } }, .redraw = true };
             },
-            else => {},
+            .main => {},
         }
     }
 
@@ -771,8 +776,9 @@ test "SUI-243 every layer, area and input moves the state as the table says" {
         .{ .layers = &.{.sign_in_over_settings}, .events = &.{.close_sign_in}, .layer = .settings },
         .{ .layers = &.{.settings}, .events = &.{.printable}, .layer = .main, .area = .main },
         .{ .layers = &.{.settings}, .events = &.{.escape}, .layer = .main },
-        .{ .layers = &.{.main}, .areas = &.{ .settings_row, .button }, .events = &.{ .printable, .escape, .tab, .paste_start }, .area = .main },
-        .{ .layers = &.{.main}, .areas = &.{ .main, .list }, .events = &.{ .printable, .escape, .tab, .paste_start } },
+        .{ .layers = &.{.main}, .events = &.{.printable}, .area = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .settings_row, .button }, .events = &.{ .escape, .tab, .paste_start }, .area = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .main, .list }, .events = &.{ .escape, .tab, .paste_start } },
         .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .printable, .escape } },
         .{ .layers = &.{ .settings, .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .enter, .tab, .paste_start, .paste_end, .wheel, .key_release, .back_to_list, .list_click, .click_list, .chat_click, .focus_input, .focus_feed } },
         .{ .layers = &.{.main}, .events = &.{ .enter, .paste_end, .wheel, .key_release } },
@@ -1082,7 +1088,7 @@ pub fn sui4PasteOwnership() !void {
         try std.testing.expectEqual(!overview, start.route == .session);
         try std.testing.expect(state.pasting);
         for (paste) |_| {
-            const text = step(&state, facts, .{ .key = .{ .intent = null } });
+            const text = step(&state, facts, .{ .key = .{ .printable = true } });
             try std.testing.expectEqual(start.route, text.route);
         }
         const end = step(&state, facts, .paste_end);
