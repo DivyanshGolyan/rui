@@ -6024,6 +6024,22 @@
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "settings-mcp-target",
+      "note": "One keyboard path accepts a URL or a startup command without asking for a transport.",
+      "open": "Server setup",
+      "needs": ["settings-mcp"],
+      "steps": [
+        {"text": "/mcp"},
+        {"keys": ["Enter"]},
+        {"wait": "Add server"},
+        {"gone": "Reading servers"},
+        {"keys": ["Enter"]},
+        {"wait": "URL or command"}
+      ],
+      "expect": ["URL or command", "Paste here", "Review server", "Cancel"],
+      "absent": ["Add HTTP", "Add stdio", "Bearer token", "Environment"]
+    },
+    {
       "name": "settings-mcp-http",
       "note": "Settings opens the HTTP server form next to Connections.",
       "open": "Fix retry deadline",
