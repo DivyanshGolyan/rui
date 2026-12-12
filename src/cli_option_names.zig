@@ -14,6 +14,7 @@ pub const names = [_][]const u8{
     "clear-model",
     "compaction-instructions",
     "compaction-trigger",
+    "config-file",
     "device-code",
     "drain",
     "drain-seconds",

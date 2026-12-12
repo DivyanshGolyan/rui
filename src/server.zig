@@ -432,7 +432,7 @@ const Intake = struct {
                 consumed = try self.receiveEnvironment(bytes);
                 if (consumed == bytes.len) return;
             }
-            if (self.route == .configure or self.route == .message) {
+            if (self.route == .configure or self.route == .message or self.route == .mcp_manage) {
                 try self.input.appendSlice(self.owner.facts.allocator, bytes[consumed..]);
                 self.handOver(.receive);
             } else self.apply(try self.receive(bytes[consumed..]));
@@ -919,23 +919,26 @@ fn descriptorTransport(served: *const providers.Providers) descriptor_capacity.T
 
 extern "c" fn rui_write_readiness(fd: c_int, bytes: [*]const u8, length: usize) c_int;
 
-fn hostNeeds(observation: descriptor_limit.Observation, line_capacity: usize, served: *const providers.Providers, http_servers: usize, stdio_servers: usize) descriptor_capacity.Needs {
+fn hostNeeds(observation: descriptor_limit.Observation, line_capacity: usize, served: *const providers.Providers) descriptor_capacity.Needs {
     return .{
         .inherited = observation.open_descriptors,
         .line_capacity = line_capacity,
         .ordinary_exchanges = product_defaults.intake_capacity,
         .control_exchanges = 3,
         .transport = descriptorTransport(served),
-        .authentication_configured = served.anySignIn(),
+        .authentication_configured = true,
         .os_tag = os.tag,
-        .extra_execution = mcpDescriptors(http_servers, stdio_servers),
+        .extra_execution = liveMcpDescriptors(),
     };
 }
 
-fn mcpDescriptors(http_servers: usize, stdio_servers: usize) usize {
-    const http_fds = if (http_servers == 0) 0 else @import("server_mcp.zig").capacity + 2 * http_servers + 2;
-    const stdio_fds = if (stdio_servers == 0) 0 else server_mcp_settings.pollfds_per_child * stdio_servers + server_mcp_settings.spawn_transient_fds;
-    return http_fds + stdio_fds;
+fn liveMcpDescriptors() usize {
+    const max_targets = host_settings.max_mcp_servers + server_mcp_relist.Relist.max_dynamic;
+    const waker_fds = if (os.tag == .macos) 2 else 1;
+    const per_target = @max(waker_fds, server_mcp_settings.pollfds_per_child);
+    const listings_and_subscriptions = 2 * host_settings.max_mcp_servers;
+    const streams = @import("server_mcp.zig").capacity + @import("server_mcp_tasks.zig").max_running + listings_and_subscriptions;
+    return max_targets * per_target + server_mcp_settings.spawn_transient_fds + @import("http").max_dial_attempts * streams;
 }
 
 noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?*const std.atomic.Value(bool)) !void {
@@ -968,11 +971,9 @@ pub noinline fn serve(
     var connections = try server_mcp_settings.Connections.init(allocator, io, settings, host_directory, tuning.mcp_sign_ins);
     defer connections.deinit(allocator);
     const mcp_servers = connections.servers;
-    const stdio_servers = connections.stdioCount();
-    const http_servers = mcp_servers.len - stdio_servers;
     descriptor_limit.raise(std.math.maxInt(usize));
     const descriptor_observation = try descriptor_limit.observe(io);
-    const capacity = switch (try descriptor_capacity.plan(hostNeeds(descriptor_observation, line_capacity, served, http_servers, stdio_servers), descriptor_observation.soft_limit, limits.test_call_ceiling)) {
+    const capacity = switch (try descriptor_capacity.plan(hostNeeds(descriptor_observation, line_capacity, served), descriptor_observation.soft_limit, limits.test_call_ceiling)) {
         .serving => |serving| serving,
         .short => |one_call| {
             stderr.print(
@@ -1027,7 +1028,7 @@ pub noinline fn serve(
     var instance: protocol.InstanceId = undefined;
     try std.Io.randomSecure(io, &instance);
     mcp_relist.* = server_mcp_relist.Relist.init(allocator, mcp_servers, std.mem.readInt(u64, instance[0..8], .little));
-    defer connections.shutdown(io);
+    mcp_relist.enableLive(io, &connections);
     defer mcp_relist.deinit();
     const storage = &serving.storage;
     openStore(io, storage, lease, endpoint, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
@@ -1050,8 +1051,11 @@ pub noinline fn serve(
         settings.tools.bash.timeout_ms.value,
         tuning.home,
         tuning.github_environment,
+        tuning.mcp_process,
+        host_directory,
+        tuning.mcp_sign_ins,
         settings,
-        if (mcp_servers.len != 0) mcp_relist else null,
+        mcp_relist,
         connections,
         instance,
         intake_capacity,
@@ -1125,8 +1129,11 @@ fn serveOpened(
     bash_timeout_ms: u64,
     home: ?[]const u8,
     github_environment: ?*const std.process.Environ.Map,
+    mcp_process: ?std.process.Init,
+    host_directory: []const u8,
+    mcp_sign_ins: ?[]const u8,
     settings: *const host_settings.Settings,
-    mcp_relist: ?*server_mcp_relist.Relist,
+    mcp_relist: *server_mcp_relist.Relist,
     mcp_servers: server_mcp_settings.Connections,
     instance: protocol.InstanceId,
     intake_capacity: usize,
@@ -1139,7 +1146,7 @@ fn serveOpened(
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
 ) !void {
-    if (mcp_relist) |owner| try offerMcpTools(io, allocator, storage, owner, startup_lifetime.cancellation());
+    try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
     try storage.validateRetryWaits(limits.retry_waits_ms);
     try lease.prepareForServing(hooks.fails(.startup_cleanup));
     host_endpoint.sweepNeighbors(allocator, endpoint);
@@ -1210,7 +1217,11 @@ fn serveOpened(
     var usage_asks: @import("UsageAsks.zig") = .{};
     var open_lines: line_intake.OpenLines = try .init(allocator, settings.interface.line_capacity.value);
     defer open_lines.deinit(allocator);
+    const Manager = @import("mcp_management.zig").Manager;
+    const management = try Manager.start(mcp_process, host_directory, settings_digest != null, settings, mcp_relist, &lifecycle, storage, mcp_sign_ins);
+    defer Manager.stop(management);
     const replies_shared: server_replies.Shared = .{
+        .mcp_management = management,
         .io = io,
         .allocator = allocator,
         .lease = lease,
@@ -1274,6 +1285,7 @@ fn serveOpened(
         .presets = settings.presets.specs,
         .bash_facts = bash_facts,
         .mcp_servers = mcp_servers,
+        .mcp_management = management,
     };
     const execution_thread = try signal_stack.spawn(.{}, executionMain, .{ execution_shared, execution_settings, &execution_state });
     defer {
@@ -1543,6 +1555,7 @@ const Route = enum {
     public_part_content,
     skill_suggestions,
     model_list,
+    mcp_manage,
     tools_reload,
     tools_status,
     line,
@@ -1557,7 +1570,7 @@ const Route = enum {
 
     fn isControl(self: Route) bool {
         return switch (self) {
-            .host_stop, .host_pause, .tools_reload, .unsupported_control => true,
+            .host_stop, .host_pause, .mcp_manage, .tools_reload, .unsupported_control => true,
             inline else => |route| if (comptime route.commandKind()) |command_kind|
                 command_spec.spec(command_kind).is_control
             else
@@ -1590,6 +1603,7 @@ fn requestLimit(target: Route) u64 {
         .host_info => protocol.max_host_info_request_bytes,
         .host_stop => protocol.max_host_stop_request_bytes,
         .host_pause => protocol.max_host_pause_request_bytes,
+        .mcp_manage => protocol.shapeBytes(protocol.mcp_manage.request),
         .tools_reload => protocol.max_tools_reload_request_bytes,
         .session_search => protocol.max_session_search_request_bytes,
         .action_publish => protocol.shapeBytes(protocol.action_publish_request),
@@ -1622,7 +1636,7 @@ test "command route projection preserves control classification" {
         };
         try std.testing.expectEqual(expected, comptime route.commandKind());
         const expected_control = switch (route) {
-            .host_stop, .host_pause, .tools_reload, .unsupported_control, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => true,
+            .host_stop, .host_pause, .mcp_manage, .tools_reload, .unsupported_control, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop => true,
             else => false,
         };
         try std.testing.expectEqual(expected_control, route.isControl());
@@ -1716,6 +1730,8 @@ const HeaderReader = struct {
             .skill_suggestions
         else if (std.mem.eql(u8, path, "/v1/model-list"))
             .model_list
+        else if (std.mem.eql(u8, path, protocol.mcp_manage.path))
+            .mcp_manage
         else if (std.mem.eql(u8, path, "/v1/control/tools-reload"))
             .tools_reload
         else if (std.mem.eql(u8, path, "/v1/tools-status"))
@@ -2712,6 +2728,7 @@ test "retired reserved exchanges cannot block their successors while workers are
                 .host_info => "host-info",
                 .host_stop => "control/host-stop",
                 .host_pause => "control/host-pause",
+                .mcp_manage => "control/mcp-manage",
                 .tools_reload => "control/tools-reload",
                 .session_stop => "control/session-stop",
                 .session_archive => "control/session-archive",
@@ -3791,14 +3808,12 @@ test "MySQL Host readiness reports doublewrite OFF while SQLite stays unchanged"
     try std.testing.expect(protocol.shapeBytes(shape.head) + optional_bytes <= protocol.max_host_info_response_bytes);
 }
 
-test "MCP socket capacity is reserved beside model and Bash descriptors" {
-    const http = @import("server_mcp.zig").capacity + 2 * 2 + 2;
-    const stdio = server_mcp_settings.pollfds_per_child * 3 + server_mcp_settings.spawn_transient_fds;
-    try std.testing.expectEqual(@as(usize, 0), mcpDescriptors(0, 0));
-    try std.testing.expectEqual(http, mcpDescriptors(2, 0));
-    try std.testing.expectEqual(stdio, mcpDescriptors(0, 3));
-    try std.testing.expectEqual(http + stdio, mcpDescriptors(2, 3));
-    try std.testing.expectEqual(@as(usize, @import("server_mcp.zig").capacity + 2 * 2 + 2 + 3 * 3 + 4), mcpDescriptors(2, 3));
+test "live MCP reserves descriptors before any server is configured" {
+    const targets = host_settings.max_mcp_servers + server_mcp_relist.Relist.max_dynamic;
+    const children = targets * server_mcp_settings.pollfds_per_child + server_mcp_settings.spawn_transient_fds;
+    const connections = @import("server_mcp.zig").capacity + @import("server_mcp_tasks.zig").max_running + 2 * host_settings.max_mcp_servers;
+    try std.testing.expect(liveMcpDescriptors() >= children);
+    try std.testing.expect(liveMcpDescriptors() >= 2 * targets + connections * @import("http").max_dial_attempts);
 }
 
 fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_request.Request, offer: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
@@ -5194,4 +5209,11 @@ test "SH-65 Host wire admits image bytes in order and preserves refusal identity
         }
     }
     try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
+}
+
+test "MCP management runs on the control worker" {
+    const route = try HeaderReader.parseRoute("POST /v1/control/mcp-manage HTTP/1.1");
+    try std.testing.expectEqual(protocol.Kind.mcp_manage, route.kind());
+    try std.testing.expect(route.isControl());
+    try std.testing.expect(!Route.atomicOnly(route));
 }

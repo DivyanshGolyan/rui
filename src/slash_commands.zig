@@ -75,6 +75,7 @@ const ConversationName = enum {
     copy,
     discard,
     effort,
+    mcp,
     model,
     new,
     pin,
@@ -95,6 +96,7 @@ pub const conversation = Commands(ConversationName, .{
     .copy = .{ .description = "copy the last answer", .argument = .{ .choice = copy_words } },
     .discard = .{ .listed = false },
     .effort = .{ .description = "", .argument = .effort },
+    .mcp = .{ .description = "manage MCP servers" },
     .model = .{ .description = "" },
     .new = .{ .description = "start a new chat" },
     .pin = .{ .description = "" },
@@ -534,10 +536,9 @@ test "a /requests list keeps the newest saved Messages, after the original's /re
     const key = "01234567-89ab-4cde-8012-0123456789ab";
     var requests: Saved = .{};
     const total = Saved.capacity + 5;
-    comptime std.debug.assert(std.math.gcd(11, total) == 1);
     var keys: [total][36]u8 = undefined;
     for (0..total) |index| {
-        const order = (index * 11) % total;
+        const order = if (index % 2 == 0) index / 2 else total - 1 - index / 2;
         _ = std.fmt.bufPrint(&keys[order], "{x:0>8}-89ab-4cde-8012-0123456789ab", .{order}) catch unreachable;
         requests.offer(.{ .nanoseconds = @as(i96, @intCast(order)) * 60_000_000_000 }, "12:34", &keys[order]);
     }
@@ -591,7 +592,7 @@ test "a /requests list takes only keys the parser reads back as one word the lis
 }
 
 test "a draft is a command line, one unfinished slash word, or a Message, by the whole grammar" {
-    const names = [_][]const u8{ "archive", "clear", "copy", "discard", "effort", "model", "new", "pin", "recover", "reload-skills", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
+    const names = [_][]const u8{ "archive", "clear", "copy", "discard", "effort", "mcp", "model", "new", "pin", "recover", "reload-skills", "reload-tools", "rename", "requests", "result", "setup", "unarchive", "unpin" };
     try std.testing.expectEqual(std.enums.values(conversation.Name).len, names.len);
     const Draft = conversation.Draft;
     for (names) |name| {
@@ -895,7 +896,7 @@ test "SUI-131 the first-word catalogue and exact archive eligibility agree" {
         .{ .state = .archiving },
         .{ .state = .archived, .unarchive = true },
     };
-    const inventory = [_][]const u8{ "archive", "clear", "copy ", "effort ", "model", "new", "pin", "reload-skills", "reload-tools", "rename ", "requests", "result ", "setup ", "unarchive", "unpin" };
+    const inventory = [_][]const u8{ "archive", "clear", "copy ", "effort ", "mcp", "model", "new", "pin", "reload-skills", "reload-tools", "rename ", "requests", "result ", "setup ", "unarchive", "unpin" };
     for (cases) |case| {
         try std.testing.expectEqual(case.archive, conversationArchiveEligible(.archive, case.state));
         try std.testing.expectEqual(case.unarchive, conversationArchiveEligible(.unarchive, case.state));

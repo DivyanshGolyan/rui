@@ -6,7 +6,7 @@ const HostStartupWait = @import("HostStartupWait.zig");
 const TerminalText = @import("TerminalText.zig");
 const activation = @import("host_activation.zig");
 
-const Launch = @import("host_facts.zig").Launch;
+const Launch = @import("launch_readiness.zig").Launch;
 
 pub const Result = struct {
     outcome: union(enum) { ready: Ready, failed: Failure },

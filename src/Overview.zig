@@ -221,6 +221,7 @@ const Job = union(enum) {
     pin: view.PinRequest,
     models: ModelWork,
     defaults: DefaultsEdit,
+    mcp: []const u8,
     saved_connections,
     connection_detail: AppSettings.DetailRequest,
     connection_check: struct { ticket: u64, request: *connection_editor.Request },
@@ -240,6 +241,7 @@ const Job = union(enum) {
 
     fn deinit(self: Job, gpa: std.mem.Allocator) void {
         switch (self) {
+            .mcp => |command| gpa.free(command),
             .defaults => |edit| edit.deinit(gpa),
             .connection_edit => |edit| edit.request.destroy(gpa),
             .connection_check => |check| check.request.destroy(gpa),
@@ -259,6 +261,7 @@ const Answer = union(enum) {
     reply: Reply,
     menu: struct { value: model_picker.Menu },
     model_refresh: client.ModelRefreshReply,
+    mcp: []const u8,
     saved_connections: ?SavedConnections,
     connection_detail: AppSettings.DetailRead,
     connection_check: AppSettings.DraftCheckOutcome,
@@ -268,6 +271,7 @@ const Answer = union(enum) {
 
     fn deinit(self: *Answer, gpa: std.mem.Allocator) void {
         switch (self.*) {
+            .mcp => |reply| gpa.free(reply),
             .menu => |*menu| menu.value.deinit(gpa),
             .model_refresh => |*reply| reply.menu.deinit(gpa),
             .connection_detail => |*read| if (read.* == .found) {
@@ -279,7 +283,7 @@ const Answer = union(enum) {
     }
 };
 
-const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests, .{
+const Commands = @import("command_queue.zig").Queue(Job, 11 + view.max_requests, .{
     .host = .{ .class = .read, .coalesces = true },
     .start_host = .{ .class = .mutation },
     .dial = .{ .class = .read },
@@ -293,6 +297,7 @@ const Commands = @import("command_queue.zig").Queue(Job, 10 + view.max_requests,
     .models = .{ .class = .read },
     .defaults = .{ .class = .mutation, .saves = true },
     .restart = .{ .class = .mutation, .saves = true, .coalesces = true },
+    .mcp = .{ .class = .mutation, .saves = true },
     .saved_connections = .{ .class = .read },
     .connection_detail = .{ .class = .read },
     .connection_check = .{ .class = .read },
@@ -1768,6 +1773,16 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn connections(raw: *anyopaque) ?AppSettings.ConnectionsSnapshot {
             return owner(raw).connections_seen;
         }
+        fn mcp(raw: *anyopaque, command: []const u8) !void {
+            const overview = owner(raw);
+            if (overview.state.hasLeft()) return error.Closing;
+            try overview.commands.add(.{ .mcp = command });
+        }
+        fn openLink(raw: *anyopaque, url: []const u8) !void {
+            const init = owner(raw).init;
+            const opener = @import("os").linkOpener(init.environ_map) orelse return error.NoBrowser;
+            try opener.open(init.io, url);
+        }
         fn askConnections(raw: *anyopaque) void {
             const overview = owner(raw);
             overview.queueHost(null);
@@ -1824,7 +1839,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -1955,7 +1970,7 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     self.job.deinit(self.init.gpa);
     self.job = next;
     self.worker.start(self.init.io, self, work) catch |err| {
-        if (next == .connection_edit or next == .connection_detail or next == .saved_connections or next == .connection_check or next == .sign_out) {
+        if (next == .mcp or next == .connection_edit or next == .connection_detail or next == .saved_connections or next == .connection_check or next == .sign_out) {
             _ = try self.deliver(err);
             return;
         }
@@ -2027,6 +2042,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             _ = try preferences.update(self.options.home, edit.edit, &readiness);
         },
         .restart => self.answer = .{ .restarted = try self.ops.restart(self, requests) },
+        .mcp => |command| self.answer = .{ .mcp = try @import("mcp_client.zig").request(self.init.io, self.init.gpa, self.options.store, command) },
         .saved_connections => self.answer = .{ .saved_connections = self.readSavedConnections() },
         .connection_detail => |request| {
             var failure: @import("start_report.zig").Failure = .init(.settings_invalid, "Host settings could not be read.");
@@ -2142,6 +2158,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 return self.menuAnswered(.{ .model_refresh = .{ .work = issued, .at_ns = now, .reply = reply } }, &menu);
             },
         },
+        .mcp => self.root.updateConnections(.{ .mcp = if (outcome) |_| answer.mcp else |err| err }),
         .saved_connections => {
             self.root.updateConnections(.{ .saved = if (outcome) |_| answer.saved_connections else |_| null });
         },
@@ -2528,7 +2545,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     const line = hostLine(state);
     const detail: ?*const HostLaunch = if (self.state.holdsHost() or state == .incompatible or state == .unreadable) null else self.host.failedStart();
     const mark = marks.marks.get(if (detail != null and detail.?.* == .failed) .failed else line.mark);
-    const key = if (self.hostNext()) |next| if (self.root.session != null) next.label() else @tagName(next) else "";
+    const key = if (self.hostNext()) |next| if (self.root.session != null) host_facts.nextLabel(next) else @tagName(next) else "";
     const script: glyphs.Script = .of(self.caps.drawsUnicode());
     const between = glyphs.get(script).separator;
     const parts = .{ if (self.caps.drawsUnicode()) mark.unicode else mark.ascii, line.words, if (key.len == 0) "" else between, key };

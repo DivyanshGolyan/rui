@@ -43,74 +43,14 @@ pub const Observation = union(enum) {
     }
 };
 
-pub const Launch = union(enum) {
-    ready: void,
-    failed: Failure,
+pub const Launch = @import("launch_readiness.zig").Launch;
 
-    pub const Next = enum {
-        start,
-        retry,
-
-        pub fn label(self: Launch.Next) []const u8 {
-            return switch (self) {
-                .start => start_label,
-                .retry => retry_label,
-            };
-        }
+pub fn nextLabel(next: Launch.Next) []const u8 {
+    return switch (next) {
+        .start => start_label,
+        .retry => retry_label,
     };
-    pub const Failure = struct {
-        kind: Kind,
-        err: anyerror,
-        refusal: ?start_report.Failure = null,
-        handover_words: ?[]const u8 = null,
-        restorable: bool = false,
-
-        pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format, restore_failed };
-
-        pub fn words(self: Failure) []const u8 {
-            if (self.handover_words) |words_for_handover| return words_for_handover;
-            if (self.refusal) |refusal| if (refusal.code == .settings_invalid) return "settings invalid";
-            return switch (self.kind) {
-                .setup, .worker, .os_launch => "could not start",
-                .child_refused => "refused to start",
-                .child_closed => "quit on start",
-                .startup_full => "start unconfirmed",
-                .readiness_timeout => "start timed out",
-                .incompatible => "different Rui version",
-                .store_access => "can't read Store",
-                .store_identity => "not the same Store",
-                .mysql_unavailable => "can't start from here",
-                .interrupted => "start interrupted",
-                .provider_unserved => "does not serve this provider",
-                .store_format => "needs a compatible Rui",
-                .restore_failed => "restore failed",
-            };
-        }
-
-        pub fn reason(self: *const Failure) ?[]const u8 {
-            if (self.handover_words != null) return null;
-            if (self.refusal) |*refusal| if (refusal.code == .settings_invalid) return refusal.message.slice();
-            return null;
-        }
-
-        pub fn restore(self: *const Failure) bool {
-            return self.restorable and self.reason() != null;
-        }
-
-        pub fn next(self: Failure) ?Launch.Next {
-            return switch (self.kind) {
-                .incompatible, .store_identity, .mysql_unavailable, .provider_unserved, .store_format => null,
-                else => .retry,
-            };
-        }
-    };
-    pub fn words(self: Launch) []const u8 {
-        return switch (self) {
-            .ready => "",
-            .failed => |failure| failure.words(),
-        };
-    }
-};
+}
 
 pub const HostFacts = struct {
     observation: Observation = .unread,
@@ -243,7 +183,7 @@ test "Host facts keep a failed start until the Host is read ready or a new start
 }
 
 test "the start and retry labels both lead with the letter the Host start key reads" {
-    for (std.enums.values(Launch.Next)) |next| try std.testing.expect(std.mem.startsWith(u8, next.label(), start_key));
+    for (std.enums.values(Launch.Next)) |next| try std.testing.expect(std.mem.startsWith(u8, nextLabel(next), start_key));
 }
 
 test "a start that failed for good offers no retry" {

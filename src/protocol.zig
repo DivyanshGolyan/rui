@@ -240,6 +240,7 @@ pub const Kind = enum {
     public_part_content,
     skill_suggestions,
     model_list,
+    mcp_manage,
     tools_reload,
     tools_status,
 };
@@ -860,6 +861,7 @@ fn RequestOf(comptime Custody: type) type {
             instance: ?InstanceId = null,
             generation: ?u64 = null,
         },
+        mcp_manage: struct { store: Bounded(max_store_bytes), command: []const u8 },
         tools_reload: struct { store: Bounded(max_store_bytes) = .{}, server: ?Bounded(@import("tool_record.zig").max_server_bytes) = null },
         tools_status: struct { store: Bounded(max_store_bytes) = .{} },
 
@@ -870,7 +872,7 @@ fn RequestOf(comptime Custody: type) type {
                 .action_publish => |*command| try command.text.removeTemporaryContent(io),
                 .app_call_result => |*command| try command.text.removeTemporaryContent(io),
                 .history_import_item => |*command| try command.item.removeTemporaryContent(io),
-                .history_import_begin, .history_import_seal, .app_call_claim, .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_reload, .tools_status => {},
+                .history_import_begin, .history_import_seal, .app_call_claim, .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .mcp_manage, .tools_reload, .tools_status => {},
             }
         }
 
@@ -953,6 +955,18 @@ fn ParserOf(comptime Custody: type) type {
                 .model_list => {
                     out.* = .{ .model_list = .{ .store = store } };
                     try self.parseModelList(&out.model_list, &members);
+                },
+                .mcp_manage => {
+                    const Field = enum { command };
+                    var seen: std.enums.EnumSet(Field) = .empty;
+                    _ = try self.nextCommandField(Field, &members, &seen) orelse return error.MissingField;
+                    try self.skipWhitespace();
+                    const command_start = self.source.start;
+                    if (self.source.input[command_start] != '{') return error.InvalidJsonShape;
+                    try self.skipNestedValue(max_json_depth);
+                    if (self.source.start - command_start > mcp_manage.max_command_bytes) return error.ValueTooLong;
+                    out.* = .{ .mcp_manage = .{ .store = store, .command = self.source.input[command_start..self.source.start] } };
+                    try self.endCommand(&members);
                 },
                 .tools_reload => {
                     out.* = .{ .tools_reload = .{ .store = store } };
@@ -1106,7 +1120,7 @@ fn ParserOf(comptime Custody: type) type {
         const Header = struct { kind: Kind, store: Bounded(max_store_bytes) };
 
         fn scanHeader(self: *Parser) !Header {
-            const Field = enum { version, kind, store, text, value, parts, configuration };
+            const Field = enum { version, kind, store, text, value, parts, configuration, command };
             try self.expectByte('{');
             var members: Members = .{};
             var seen: std.enums.EnumSet(Field) = .empty;
@@ -1136,6 +1150,7 @@ fn ParserOf(comptime Custody: type) type {
                         kind = named;
                     },
                     .store => try self.readSmallString(&store),
+                    .command => try self.skipNestedValue(max_json_depth),
                     .text => {
                         if (kind) |named| if (named != .message) return error.UnexpectedField;
                         try self.scanContentEnvelope(true);
@@ -2074,8 +2089,11 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn skipValue(self: *Parser) !void {
-            const max_skipped_depth = 4;
-            var closers: [max_skipped_depth]u8 = undefined;
+            try self.skipNestedValue(4);
+        }
+
+        fn skipNestedValue(self: *Parser, comptime limit: usize) !void {
+            var closers: [limit]u8 = undefined;
             var depth: usize = 0;
             var discard: DiscardSink = .{};
             while (true) {
@@ -2562,6 +2580,14 @@ pub const skill_suggestions_reply = struct {
 pub const model_list_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, "}" };
 pub const model_refresh_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"refresh\",\"connection\":", Hole{ .string = @import("connection.zig").max_name_bytes }, "}" };
 pub const model_observe_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"observe\",\"connection\":", Hole{ .string = @import("connection.zig").max_name_bytes }, ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\"}" };
+
+pub const mcp_manage = struct {
+    pub const path = "/v1/control/mcp-manage";
+    pub const max_command_bytes = @import("host_settings.zig").max_document_bytes;
+    pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"mcp_manage\",\"store\":", store_hole, ",\"command\":" };
+    pub const request = head ++ .{ Hole{ .text = max_command_bytes }, "}" };
+    pub const reply_type = "mcp_management";
+};
 
 pub const tools_reload_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"tools_reload\",\"store\":", store_hole };
@@ -4522,5 +4548,19 @@ test "session search accepts a start or a cursor without mixing them" {
                 .continue_from => |cursor| try std.testing.expectEqualStrings("opaque", cursor.slice()),
             }
         }
+    }
+}
+
+test "MCP management requires exactly one command object" {
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"mcp_manage\",\"store\":\"s\"";
+    inline for (.{
+        .{ "}", error.MissingField },
+        .{ ",\"command\":[]}", error.InvalidJsonShape },
+        .{ ",\"command\":{},\"command\":{}}", error.UnexpectedField },
+        .{ ",\"command\":{},\"other\":true}", error.UnexpectedField },
+    }) |case| {
+        var source: MetadataSource = .{ .input = head ++ case[0] };
+        var parser = Tested.Parser{ .source = &source };
+        try std.testing.expectError(case[1], parseForTest(&parser));
     }
 }

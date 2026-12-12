@@ -170,7 +170,7 @@ fn listsName(list: []const u8, name: []const u8) bool {
     return false;
 }
 
-const golden_tools = "bash find_tools list_models message_agent read_transcript search_sessions skill start_agent stop_action timer watch_github_pr web_search";
+const golden_tools = "bash configure_mcp_server find_tools list_mcp_servers list_models message_agent read_transcript search_sessions skill start_agent stop_action timer watch_github_pr web_search";
 
 fn choice(state: input.FieldState, text: []const u8) Choice {
     var value: Choice = .{ .state = state };
@@ -239,7 +239,7 @@ fn creationFieldCases() !void {
             const compact = tokenField(compact_state, "00042");
             const resolved = resolve(catalog.shipped, .{
                 .creating = true,
-                .parent = if (has_parent) .{ .tools = "bash,find_tools,list_models,lookup,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github_pr,web_search", .permission_mode = .ask } else null,
+                .parent = if (has_parent) .{ .tools = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,lookup,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github_pr,web_search", .permission_mode = .ask } else null,
                 .provider = provider,
                 .model = model.id,
                 .tool_result_images = true,
@@ -448,7 +448,7 @@ test "parent creation uses inherited provider for omitted compaction regardless 
         try std.testing.expectEqual(binding.saved_compact_at, compactionTrigger(catalog.shipped, binding.saved_provider, "claude-opus-5-5"));
         const resolved = resolve(catalog.shipped, .{
             .creating = true,
-            .parent = .{ .tools = "bash,find_tools,list_models,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github_pr,web_search", .permission_mode = .bypass },
+            .parent = .{ .tools = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github_pr,web_search", .permission_mode = .bypass },
             .provider = testName("codex"),
             .model = "claude-opus-5-5",
             .tool_result_images = true,
@@ -547,10 +547,10 @@ fn toolProfileCases() !void {
         .{ .model = "unlisted-model", .accepts_images = true },
         .{ .model = "gpt-3.5-turbo-next", .accepts_images = true },
     };
-    const text_allowed = "bash find_tools list_models message_agent read_transcript search_sessions skill start_agent stop_action timer watch_github_pr web_search";
-    const image_allowed = "bash find_tools list_models message_agent read_image read_transcript search_sessions skill start_agent stop_action timer watch_github_pr web_search";
-    const parent_text = "bash,find_tools,list_models,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github_pr,web_search";
-    const parent_image = "bash,find_tools,list_models,message_agent,read_image,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github_pr,web_search";
+    const text_allowed = "bash configure_mcp_server find_tools list_mcp_servers list_models message_agent read_transcript search_sessions skill start_agent stop_action timer watch_github_pr web_search";
+    const image_allowed = "bash configure_mcp_server find_tools list_mcp_servers list_models message_agent read_image read_transcript search_sessions skill start_agent stop_action timer watch_github_pr web_search";
+    const parent_text = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github_pr,web_search";
+    const parent_image = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_image,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github_pr,web_search";
     const mode = choice(.value, "ask");
     const effort = choice(.omitted, "");
     const compact = tokenField(.omitted, "");

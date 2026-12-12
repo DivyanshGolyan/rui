@@ -244,7 +244,7 @@ The timer holds one Active Capacity credit while it runs. If all credits are occ
 
 ### Loading tools on demand
 
-The built-in catalog, in name order, is `bash`, `find_tools`, `list_models`, `message_agent`, `read_image`, `read_transcript`, `search_sessions`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github_pr`, `web_search`.
+The built-in catalog, in name order, is `bash`, `configure_mcp_server`, `find_tools`, `list_mcp_servers`, `list_models`, `message_agent`, `read_image`, `read_transcript`, `search_sessions`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github_pr`, `web_search`.
 Fresh CLI and TUI Sessions allow and load every built-in tool, except `read_image` when the model does not support images or the Host cannot read them.
 
 Set `--tools` to the tools a Session may use, and `--loaded-tools` to offer its model a smaller
@@ -265,6 +265,32 @@ Words are split on ASCII spaces; supply one to eight, at most 64 bytes each.
 The result lists loaded names and description previews.
 They become callable on the next request.
 Searches that find nothing report how many tools remain unloaded.
+
+### Managing MCP servers
+
+Open **Settings → MCP servers** or type `/mcp` in a Session. Choose **Add HTTP** for a URL or **Add stdio** for a local command. Select a server to inspect its tools, edit it, sign in, reload, disable or remove it. **Refresh** reads the current status. **Reload** asks the server for a fresh tool list.
+
+These changes apply across the Host without restarting it. Disabling a server keeps its configuration and sign-in. A server that cannot connect stays in the list. When you replace a working server, Rui keeps the previous connection available until the replacement lists its tools. Calls already in progress can finish on their original connection.
+
+```sh
+rui mcp add docs https://docs.example.org/mcp
+rui mcp get docs
+rui mcp update docs --config-file docs.json
+rui mcp disable docs
+rui mcp enable docs
+rui mcp remove docs
+```
+
+The file contains one server object, such as `{"stdio":{"command":"docs-server","args":["--stdio"]}}`. `rui host start` saves changes in the Host settings. A foreground Host started with `rui host serve`, including one started by the TypeScript SDK, keeps live changes until that Host exits.
+
+In a new Session with the default tools, `find_tools` can search servers added while the Session is open. The model receives matching tool schemas on the next request. Explicit tool lists, including those on restricted child Sessions, continue to limit discovery. Sessions created before this feature keep their saved tool lists.
+
+`list_mcp_servers({})` shows the servers on this Host. Pass `name` to check one server’s connection, sign-in and tools.
+`configure_mcp_server` changes a server for every Session on the Host. In `ask` mode, Rui asks for approval before making the change. In `bypass` mode, it proceeds immediately.
+
+Give `operation` and `name`. For `add` or `update`, include the complete `config` object as it would appear under `tools.mcp.NAME`. Use environment variable or file references for secrets.
+`update` replaces the configuration and preserves the enabled state. Other operations are `enable`, `disable`, `remove`, `reload`, `sign_in` and `sign_out`.
+Omit `name` with `reload` to reload all servers. For `sign_in`, open the returned link and check progress with `list_mcp_servers`.
 
 ### Discovering models and presets
 

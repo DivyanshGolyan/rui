@@ -1219,7 +1219,7 @@ fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.
         break :blk .ofBytes(unknown_tool_indeterminate, false);
     };
     return switch (runner) {
-        inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |kind| comptime blk: {
+        inline .bash, .core, .mcp, .read_image, .github_pr_watch, .timer => |kind| comptime blk: {
             @setEvalBranchQuota(1_000_000);
             break :blk .ofBytes(kind.indeterminateText(), false);
         },
@@ -1228,7 +1228,7 @@ fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.
             break :blk .ofBytes(tool_defs.Runner.app.indeterminateText(), false);
         },
         .imported => error.CorruptStore,
-        .core, .provider => unreachable,
+        .provider => unreachable,
     };
 }
 

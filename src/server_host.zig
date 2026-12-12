@@ -156,6 +156,7 @@ pub const Tuning = struct {
     settings_digest: ?settings_handoff.Digest = null,
     home: ?[]const u8 = null,
     mcp_sign_ins: ?[]const u8 = null,
+    mcp_process: ?std.process.Init = null,
     github_environment: ?*const std.process.Environ.Map = null,
     limits: Limits = .{},
     hooks: Hooks = .{},

@@ -1,3 +1,4 @@
+export { McpServers, RuiMcpError, type McpServer, type McpServerConfig, type McpSignIn } from "./mcp.ts";
 export { Rui, type HostSettings, type ClientOptions, type ExitEvent } from "./client.ts";
 export { ContentIsPartsError, RuiRequestError, RuiStartError, RuiStoreFailedError, RuiUnavailableError, RuiWaitTimeoutError, type MissingSetting } from "./errors.ts";
 export {

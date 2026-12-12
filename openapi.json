@@ -1751,6 +1751,52 @@
         }
       }
     },
+    "/v1/control/mcp-manage": {
+      "post": {
+        "operationId": "mcpManage",
+        "summary": "Manage the Host's MCP servers. Add and update take a full server configuration. Reload without a name refreshes all servers.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WireVersion"
+          },
+          {
+            "$ref": "#/components/parameters/HostInstance"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpManageRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpManageReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A refusal or failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/control/tools-reload": {
       "post": {
         "operationId": "toolsReload",
@@ -7044,6 +7090,10 @@
                 "additionalProperties": {
                   "type": "object",
                   "properties": {
+                    "enabled": {
+                      "type": "boolean",
+                      "description": "Run this server and offer its tools. Disable to retain configuration and sign-in without connecting."
+                    },
                     "url": {
                       "anyOf": [
                         {
@@ -8588,6 +8638,663 @@
             "additionalProperties": false
           }
         ]
+      },
+      "McpManageReply": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "$ref": "#/components/schemas/WireVersion"
+          },
+          "type": {
+            "const": "mcp_management"
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "x-maxBytes": 64
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "transport": {
+                  "type": "string",
+                  "enum": [
+                    "http",
+                    "stdio"
+                  ]
+                },
+                "url": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "connected",
+                    "connecting",
+                    "disconnected",
+                    "disabled",
+                    "authentication_required"
+                  ]
+                },
+                "auth": {
+                  "type": "string"
+                },
+                "tools": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "left_out": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "tool_names": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "config": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "error": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "enabled",
+                "transport",
+                "status",
+                "auth",
+                "tools",
+                "left_out"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "authorization_url": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "type",
+          "servers"
+        ],
+        "additionalProperties": false
+      },
+      "McpManageRequest": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "$ref": "#/components/schemas/WireVersion"
+          },
+          "kind": {
+            "const": "mcp_manage"
+          },
+          "store": {
+            "type": "string",
+            "maxLength": 492,
+            "x-rui-max-bytes": 492
+          },
+          "command": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "operation": {
+                    "const": "list"
+                  }
+                },
+                "required": [
+                  "operation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "operation": {
+                    "const": "reload"
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "x-maxBytes": 64
+                  }
+                },
+                "required": [
+                  "operation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "get",
+                      "enable",
+                      "disable",
+                      "remove",
+                      "sign_in",
+                      "sign_out"
+                    ]
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "x-maxBytes": 64
+                  }
+                },
+                "required": [
+                  "operation",
+                  "name"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "operation": {
+                    "type": "string",
+                    "enum": [
+                      "add",
+                      "update"
+                    ]
+                  },
+                  "name": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "x-maxBytes": 64
+                  },
+                  "config": {
+                    "$ref": "#/components/schemas/McpServerConfig"
+                  }
+                },
+                "required": [
+                  "operation",
+                  "name",
+                  "config"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "version",
+          "kind",
+          "store",
+          "command"
+        ],
+        "additionalProperties": false
+      },
+      "McpServerConfig": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Run this server and offer its tools. Disable to retain configuration and sign-in without connecting."
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2048,
+                "x-maxBytes": 2048,
+                "format": "https_endpoint",
+                "description": "HTTPS, or plain HTTP to a loopback host."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bearerToken": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "env": {
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "maxLength": 128,
+                            "x-maxBytes": 128
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "hex": {
+                                "type": "string",
+                                "maxLength": 256,
+                                "x-maxBytes": 256,
+                                "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                              }
+                            },
+                            "required": [
+                              "hex"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ],
+                        "x-rui-kind": "bytes"
+                      }
+                    },
+                    "required": [
+                      "env"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "file": {
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "hex": {
+                                "type": "string",
+                                "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                              }
+                            },
+                            "required": [
+                              "hex"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ],
+                        "x-rui-kind": "bytes",
+                        "x-rui-native-path-limit": true
+                      }
+                    },
+                    "required": [
+                      "file"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "value": {
+                        "type": "string",
+                        "maxLength": 1024,
+                        "x-maxBytes": 1024
+                      }
+                    },
+                    "required": [
+                      "value"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Literal secret; accepted only from a pipe, never from a settings file."
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "owner": {
+                        "const": true
+                      }
+                    },
+                    "required": [
+                      "owner"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "format": "credential-source",
+                "description": "HTTP bearer-token source. Leave it unset for a server that needs no token, or one you sign in to with rui mcp sign-in."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-rui-kind": "secret"
+          },
+          "oauthClient": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "x-maxBytes": 1024,
+                    "description": "The registered client id."
+                  },
+                  "secret": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "env": {
+                                "oneOf": [
+                                  {
+                                    "type": "string",
+                                    "maxLength": 128,
+                                    "x-maxBytes": 128
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "hex": {
+                                        "type": "string",
+                                        "maxLength": 256,
+                                        "x-maxBytes": 256,
+                                        "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                      }
+                                    },
+                                    "required": [
+                                      "hex"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                ],
+                                "x-rui-kind": "bytes"
+                              }
+                            },
+                            "required": [
+                              "env"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "file": {
+                                "oneOf": [
+                                  {
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "hex": {
+                                        "type": "string",
+                                        "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                      }
+                                    },
+                                    "required": [
+                                      "hex"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                ],
+                                "x-rui-kind": "bytes",
+                                "x-rui-native-path-limit": true
+                              }
+                            },
+                            "required": [
+                              "file"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "value": {
+                                "type": "string",
+                                "maxLength": 1024,
+                                "x-maxBytes": 1024
+                              }
+                            },
+                            "required": [
+                              "value"
+                            ],
+                            "additionalProperties": false,
+                            "description": "Literal secret; accepted only from a pipe, never from a settings file."
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "owner": {
+                                "const": true
+                              }
+                            },
+                            "required": [
+                              "owner"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ],
+                        "format": "credential-source",
+                        "description": "The client's secret source, if the sign-in service gave one."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "x-rui-kind": "secret"
+                  }
+                },
+                "additionalProperties": false,
+                "description": "The OAuth client you registered with the server's sign-in service, for rui mcp sign-in. Leave it unset to let Rui register itself."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stdio": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string",
+                    "maxLength": 1023,
+                    "x-maxBytes": 1023,
+                    "description": "Executable name or path, passed directly to the operating system."
+                  },
+                  "args": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "maxLength": 2048,
+                      "x-maxBytes": 2048
+                    },
+                    "description": "Arguments passed directly to the executable, in order."
+                  },
+                  "cwd": {
+                    "anyOf": [
+                      {
+                        "oneOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "hex": {
+                                "type": "string",
+                                "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                              }
+                            },
+                            "required": [
+                              "hex"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ],
+                        "x-rui-kind": "bytes",
+                        "x-rui-native-path-limit": true,
+                        "format": "absolute-path",
+                        "description": "Absolute working directory. Default: the Host directory."
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "x-rui-kind": "bytes",
+                    "x-rui-native-path-limit": true
+                  },
+                  "env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "env": {
+                                  "oneOf": [
+                                    {
+                                      "type": "string",
+                                      "maxLength": 128,
+                                      "x-maxBytes": 128
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "hex": {
+                                          "type": "string",
+                                          "maxLength": 256,
+                                          "x-maxBytes": 256,
+                                          "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                        }
+                                      },
+                                      "required": [
+                                        "hex"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  ],
+                                  "x-rui-kind": "bytes"
+                                }
+                              },
+                              "required": [
+                                "env"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "file": {
+                                  "oneOf": [
+                                    {
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "hex": {
+                                          "type": "string",
+                                          "pattern": "^([0-9a-f]{2})*(?![\\s\\S])"
+                                        }
+                                      },
+                                      "required": [
+                                        "hex"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  ],
+                                  "x-rui-kind": "bytes",
+                                  "x-rui-native-path-limit": true
+                                }
+                              },
+                              "required": [
+                                "file"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "value": {
+                                  "type": "string",
+                                  "maxLength": 1024,
+                                  "x-maxBytes": 1024
+                                }
+                              },
+                              "required": [
+                                "value"
+                              ],
+                              "additionalProperties": false,
+                              "description": "Literal secret; accepted only from a pipe, never from a settings file."
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "owner": {
+                                  "const": true
+                                }
+                              },
+                              "required": [
+                                "owner"
+                              ],
+                              "additionalProperties": false
+                            }
+                          ],
+                          "format": "credential-source",
+                          "description": "Named sources for child environment variables."
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "x-rui-kind": "secret"
+                    },
+                    "propertyNames": {
+                      "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+                    },
+                    "maxProperties": 16,
+                    "description": "Named sources for child environment variables."
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Local MCP process. Select either stdio or the HTTP URL and token."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "callTimeoutMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295,
+            "description": "The longest one tool call may run."
+          },
+          "backgroundAfterMs": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9223372036854775807,
+                "description": "Background this server's calls after this many milliseconds; 0 never backgrounds them. Default: execution.backgroundAfterMs."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "description": "Named MCP servers whose tools Sessions may use."
       },
       "MessageConflictReply": {
         "type": "object",
@@ -17157,7 +17864,9 @@
                 "type": "string",
                 "enum": [
                   "bash",
+                  "configure_mcp_server",
                   "find_tools",
+                  "list_mcp_servers",
                   "list_models",
                   "message_agent",
                   "read_image",
@@ -17745,7 +18454,9 @@
                 "type": "string",
                 "enum": [
                   "bash",
+                  "configure_mcp_server",
                   "find_tools",
+                  "list_mcp_servers",
                   "list_models",
                   "message_agent",
                   "read_image",

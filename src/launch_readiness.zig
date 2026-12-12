@@ -1,7 +1,66 @@
 const std = @import("std");
-const host_facts = @import("host_facts.zig");
 
-const Kind = host_facts.Launch.Failure.Kind;
+const start_report = @import("start_report.zig");
+
+pub const Launch = union(enum) {
+    ready: void,
+    failed: Failure,
+
+    pub const Next = enum { start, retry };
+    pub const Failure = struct {
+        kind: Kind,
+        err: anyerror,
+        refusal: ?start_report.Failure = null,
+        handover_words: ?[]const u8 = null,
+        restorable: bool = false,
+
+        pub const Kind = enum { setup, worker, os_launch, child_refused, child_closed, startup_full, readiness_timeout, incompatible, store_access, store_identity, mysql_unavailable, interrupted, provider_unserved, store_format, restore_failed };
+
+        pub fn words(self: Failure) []const u8 {
+            if (self.handover_words) |words_for_handover| return words_for_handover;
+            if (self.refusal) |refusal| if (refusal.code == .settings_invalid) return "settings invalid";
+            return switch (self.kind) {
+                .setup, .worker, .os_launch => "could not start",
+                .child_refused => "refused to start",
+                .child_closed => "quit on start",
+                .startup_full => "start unconfirmed",
+                .readiness_timeout => "start timed out",
+                .incompatible => "different Rui version",
+                .store_access => "can't read Store",
+                .store_identity => "not the same Store",
+                .mysql_unavailable => "can't start from here",
+                .interrupted => "start interrupted",
+                .provider_unserved => "does not serve this provider",
+                .store_format => "needs a compatible Rui",
+                .restore_failed => "restore failed",
+            };
+        }
+
+        pub fn reason(self: *const Failure) ?[]const u8 {
+            if (self.handover_words != null) return null;
+            if (self.refusal) |*refusal| if (refusal.code == .settings_invalid) return refusal.message.slice();
+            return null;
+        }
+
+        pub fn restore(self: *const Failure) bool {
+            return self.restorable and self.reason() != null;
+        }
+
+        pub fn next(self: Failure) ?Launch.Next {
+            return switch (self.kind) {
+                .incompatible, .store_identity, .mysql_unavailable, .provider_unserved, .store_format => null,
+                else => .retry,
+            };
+        }
+    };
+    pub fn words(self: Launch) []const u8 {
+        return switch (self) {
+            .ready => "",
+            .failed => |failure| failure.words(),
+        };
+    }
+};
+
 const ns_per_ms = 1_000_000;
 
 pub const identity_mismatch_tag = "[store_identity_mismatch]\n";
@@ -22,7 +81,7 @@ pub const Facts = struct {
 pub const Step = union(enum) {
     ready,
     refused,
-    failed: struct { kind: Kind, err: anyerror },
+    failed: struct { kind: Launch.Failure.Kind, err: anyerror },
     wait: struct { lock_gate: bool },
 };
 
@@ -46,7 +105,7 @@ fn ended(facts: Facts) Step {
     return failed(if (facts.startup.len == 0) .child_closed else .child_refused, error.HostStartupFailed);
 }
 
-fn failed(kind: Kind, err: anyerror) Step {
+fn failed(kind: Launch.Failure.Kind, err: anyerror) Step {
     return .{ .failed = .{ .kind = kind, .err = err } };
 }
 
