@@ -112,6 +112,13 @@ nonempty filters and fails if none match a named test. It skips the separate
 `unit-http1` and `unit-url` suites. Use `test-logic-only` for ReleaseSafe
 verification with both suites.
 
+For native and Store edits, `zig build test-native-dev -Dtest-filter='input capture retains exact ordered ranges'`
+runs the filtered `src/tests.zig` aggregate in Debug with ReleaseSafe SQLite.
+It skips the separate renderer, signal, and OS checks. Use `test-native` or
+`test-store` for verification. When you repeat a filter on either Debug target,
+one named match is enough for the whole run. Run each filter separately if you
+need to confirm that each selects a test.
+
 Explicit `-Dtest-filter` invocations retain the original single `test` binary,
 full debug info, filter behavior and globals. This also preserves
 renderer-mutation reproduction and cache-execution probes. Their `test`,
