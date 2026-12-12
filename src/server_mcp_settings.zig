@@ -526,12 +526,12 @@ pub const Connections = struct {
         const clients = try gpa.alloc(*Transport, std.math.divCeil(usize, endpoints, http.max_endpoints) catch unreachable);
         var made: usize = 0;
         errdefer {
-            for (clients[0..made]) |client| destroyClient(gpa, client);
+            for (clients[0..made]) |transport| destroyClient(gpa, transport);
             gpa.free(clients);
         }
-        for (clients) |*client| {
+        for (clients) |*transport| {
             const count = @min(http.max_endpoints, endpoints - made * http.max_endpoints);
-            client.* = try self.createClient(gpa, io, count);
+            transport.* = try self.createClient(gpa, io, count);
             made += 1;
         }
         return clients;
@@ -719,9 +719,40 @@ test "MCP startup assigns every HTTP endpoint a transport across complete and pa
         connections.http_clients = try connections.createClients(gpa, std.testing.io, count);
         defer connections.destroyClients(gpa);
         for (0..count) |index| {
-            const client = connections.clientFor(index);
-            _ = try client.addServer("http://127.0.0.1:1/mcp");
-            if (index != 0) try std.testing.expectEqual(index % http.max_endpoints == 0, client != connections.clientFor(index - 1));
+            const transport = connections.clientFor(index);
+            _ = try transport.addServer("http://127.0.0.1:1/mcp");
+            if (index != 0) try std.testing.expectEqual(index % http.max_endpoints == 0, transport != connections.clientFor(index - 1));
         }
     }
+}
+
+test "MCP HTTP sends every admitted request concurrently even when no reply arrives" {
+    const Running = @import("mcp/Running.zig");
+    const poll = @import("test_poll");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var listener = try (try std.Io.net.IpAddress.parseLiteral("127.0.0.1:0")).listen(io, .{ .kernel_backlog = 128 });
+    defer listener.deinit(io);
+    const connections: Connections = .{ .call_capacity = 65 };
+    const transport = try connections.createClient(gpa, io, 1);
+    defer Connections.destroyClient(gpa, transport);
+    const server = try transport.testingServer(listener.socket.address.getPort(), "");
+    const requests = try gpa.alloc(Running, connections.call_capacity + 2);
+    defer gpa.free(requests);
+    var count: usize = 0;
+    defer for (requests[0..count]) |*request| request.deinit();
+    for (requests) |*request| {
+        try request.start(gpa, .{ .target = .{ .http = server }, .client = client, .request = .{ .task = .{ .method = .get, .task_id = "held" } }, .id = 1, .server_name = "docs", .timeout_ms = 60_000 }, 0);
+        count += 1;
+    }
+    try poll.waitUntil(io, poll.after(io, .fromSeconds(10)), requests, struct {
+        fn sent(all: []Running) !bool {
+            var pending = false;
+            for (all) |*request| {
+                if (request.step(1, .observe) == .ended) return error.UnexpectedResponse;
+                if (!request.channel.http.requestSent()) pending = true;
+            }
+            return !pending;
+        }
+    }.sent);
 }
