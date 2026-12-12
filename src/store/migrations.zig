@@ -2474,4 +2474,14 @@ pub const steps = [_]Step{
             "UPDATE model_call m JOIN (SELECT c.operation_id,first_value(c.reasoning_effort) OVER (PARTITION BY c.session_ref,r.provider,CASE r.codec WHEN 'openai-responses/1' THEN 'openai_responses' WHEN 'openai-responses/2' THEN 'openai_responses' WHEN 'openai-responses/3' THEN 'openai_responses' WHEN 'anthropic-messages/1' THEN 'anthropic_messages' WHEN 'open-responses/1' THEN 'openai_responses' WHEN 'openai-chat-completions/1' THEN 'openai_chat_completions' END,r.model ORDER BY c.admission_position) AS effort FROM model_call c JOIN session_revision r ON r.session_ref=c.session_ref AND r.revision=c.settings_revision) firsts ON firsts.operation_id=m.operation_id SET m.starting_effort=firsts.effort",
         },
     },
+    .{
+        .sqlite = &.{
+            "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":2}' AND session_ref IN (SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)",
+            "UPDATE session_state SET detail='{\"v\":3}' WHERE detail='{\"v\":2}'",
+        },
+        .mysql = &.{
+            "UPDATE session_state SET detail='{\"v\":3,\"tree\":true}' WHERE detail='{\"v\":2}' AND session_ref IN (SELECT session_ref FROM session WHERE parent_ref IS NOT NULL UNION SELECT parent_ref FROM session WHERE parent_ref IS NOT NULL)",
+            "UPDATE session_state SET detail='{\"v\":3}' WHERE detail='{\"v\":2}'",
+        },
+    },
 };

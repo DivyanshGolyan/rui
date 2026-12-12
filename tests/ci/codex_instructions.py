@@ -20,14 +20,15 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 DIRECTORY = ROOT / "src/model_instructions"
 EDITS = DIRECTORY / "codex_edits.txt"
 
-CODEX_RELEASE = "rust-v0.172.0"
-CODEX_COMMIT = "3d86e43b075adeba2193ec5c22ac92f55afd82e6"
+CODEX_RELEASE = "rust-v0.177.3"
+CODEX_COMMIT = "58a34cdec07973026e933ce8ee6d436df11d22b9"
 
 TEMPLATES = {
     "luna": ("gpt-6-luna",),
     "terra-astra": ("gpt-6.1-terra", "gpt-6-astra"),
     "sol": ("gpt-6.1-sol",),
     "sol-astra-62": ("gpt-6.2-sol", "gpt-6.2-astra"),
+    "astra-63": ("gpt-6.3-astra",),
 }
 
 PINNED_SHA256 = {
@@ -35,6 +36,7 @@ PINNED_SHA256 = {
     "terra-astra": "4ddce5803b638f01342f657002289d1307634c677df840eeefdd4bc5b451276d",
     "sol": "d12e6dbdfd4a4ddb26a1f6048b69a32b8b32f74e4add9791d1dff7f4cac0b032",
     "sol-astra-62": "aa47d2dee261594c4944241b646088730d74d87afa4da8d2da0554540a5e7623",
+    "astra-63": "6e6fec53f844610a8e2283eb363f6796ac96ae04a6ac9cdbaab04edc1b968655",
 }
 
 
@@ -69,7 +71,8 @@ def parse_edits(text):
 
 
 def apply(name, upstream, edits):
-    lines = upstream.splitlines(keepends=True)
+    unterminated = not upstream.endswith("\n")
+    lines = (upstream + "\n" if unterminated else upstream).splitlines(keepends=True)
     for templates, old, new in edits:
         if name not in templates:
             continue
@@ -79,7 +82,8 @@ def apply(name, upstream, edits):
             raise EditError(f"{name}: edit matches {len(starts)} places, expected 1:\n{old}")
         at = starts[0]
         lines[at:at + width] = new.splitlines(keepends=True)
-    return "".join(lines)
+    result = "".join(lines)
+    return result[:-1] if unterminated and result.endswith("\n") else result
 
 
 def vendored(name):

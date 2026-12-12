@@ -5,7 +5,7 @@ For the OpenAI models Codex publishes instructions for, Rui adds Codex's own tem
 
 - `codex/` holds each template byte for byte as Codex publishes it in `codex-rs/models-manager/models.json`, at the commit pinned in [`tests/ci/codex_instructions.py`](../../tests/ci/codex_instructions.py), which also maps templates to models.
 - [`codex_edits.txt`](codex_edits.txt) lists every line Rui changes, each with its reason. Everything else ships as Codex wrote it.
-- `luna.txt`, `terra-astra.txt`, `sol.txt` and `sol-astra-62.txt` are the shipped result, which `src/model_catalog.zig` embeds.
+- `luna.txt`, `terra-astra.txt`, `sol.txt`, `sol-astra-62.txt` and `astra-63.txt` are the shipped result, which `src/model_catalog.zig` embeds.
 
 Policy tests prove, offline, that the shipped files equal Codex's templates plus the edits and that `codex/` has the SHA-256 digests Codex published at the pinned commit. `python3 tests/ci/codex_instructions.py verify` re-downloads Codex's file to confirm the copy.
 To change an edit, edit `codex_edits.txt` and run `python3 tests/ci/codex_instructions.py write`.

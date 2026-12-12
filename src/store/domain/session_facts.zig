@@ -55,10 +55,12 @@ pub fn uncoveredInputSql(comptime sessions: []const u8) []const u8 {
 
 pub const session_facts = rsql.Read(.{
     .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
-        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
+        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last,min(m.admitted_at) AS earliest_at FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
         "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN attempt_ordinal=0 THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last," ++
+        "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++
+        "initial.admitted_at AS turn_admitted_at,(s.parent_ref IS NOT NULL OR EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)) AS tree," ++
         "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce((SELECT continues_state.turn_continues FROM session_state continues_state WHERE continues_state.session_ref=active.session_ref),0)=1 AS continues," ++
         "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
         "initial.retry_turn_id IS NOT NULL AS retry_start," ++
@@ -201,6 +203,10 @@ pub const SessionRow = struct {
     importing: bool,
     queued: ?rsql.Positive,
     queued_last: ?rsql.Positive,
+    queued_first_at: ?u64,
+    queued_earliest_at: ?u64,
+    turn_admitted_at: ?u64,
+    tree: bool,
     operation: ?rsql.Positive,
     turn_id: ?rsql.Positive,
     first_admission_id: ?rsql.Positive,
@@ -247,13 +253,18 @@ pub fn sessionOf(row: *const SessionRow) readiness_rule.Session {
 }
 
 pub fn headOf(row: *const SessionRow) session_state.State {
-    const queue: ?session_state.Queue = if (row.queued) |first| .{ .first = first.get(), .last = row.queued_last.?.get() } else null;
-    const turn = sessionOf(row).turn orelse return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue };
-    return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue, .turn = .{
+    const queue: ?session_state.Queue = if (row.queued) |first| .{
+        .first = first.get(),
+        .last = row.queued_last.?.get(),
+        .at = if (row.queued_first_at) |at| .{ .first = at, .earliest = row.queued_earliest_at orelse at } else null,
+    } else null;
+    const turn = sessionOf(row).turn orelse return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue, .tree = row.tree };
+    return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue, .tree = row.tree, .turn = .{
         .id = row.turn_id.?.get(),
         .first_admission = row.first_admission_id.?.get(),
         .input_cutoff = row.input_cutoff.?.get(),
         .facts = turn,
+        .admitted = row.turn_admitted_at,
     } };
 }
 
@@ -429,7 +440,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
                 @panic("a Session's turn_continues differs from its stored head");
             };
             const derived = oracle.derived[at] orelse continue;
-            if (oracle.stored[at]) |stored| if (std.meta.eql(stored, derived)) continue;
+            if (oracle.stored[at]) |stored| if (session_state.agrees(stored, derived)) continue;
             std.debug.print("session {x}: stored head {any}\nderived head {any}\n", .{ id, oracle.stored[at], derived });
             @panic("a Session's stored head differs from the head its rows derive");
         }

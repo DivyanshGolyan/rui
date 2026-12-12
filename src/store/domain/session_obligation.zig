@@ -112,7 +112,7 @@ const FactsRow = struct {
     child: ?rsql.Positive,
 };
 
-const set_since = rsql.Write(.{
+pub const set_since = rsql.Write(.{
     .sql = "UPDATE session SET obligation_since=?2 WHERE session_ref=@session(?1)",
     .Args = struct { session: rsql.SessionHead, since: ?u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },

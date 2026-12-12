@@ -259,3 +259,40 @@ test "Session work dates a tool group by its last acceptance, even when the cloc
     try std.testing.expectEqual(@as(u64, 70), try expectOneWork(&storage, &tmp, bypass.slice(), "pending"));
     try std.testing.expect(!storage.isFenced());
 }
+
+fn reconcileReadRuns(database: *c.sqlite3) i64 {
+    var runs: i64 = 0;
+    var statement = c.sqlite3_next_stmt(database, null);
+    while (statement) |each| : (statement = c.sqlite3_next_stmt(database, each)) {
+        if (std.mem.startsWith(u8, std.mem.span(c.sqlite3_sql(each)), reconcile_read)) runs += c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_RUN, 0);
+    }
+    return runs;
+}
+
+test "a lone Session's obligation follows its own input through a Turn with no obligation read, and a tree's still reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const lone = try configureTestSession(&storage, "lone-obligation");
+    const database = storage.sqliteDatabase();
+    const saved = "SELECT coalesce(obligation_since,0) FROM session WHERE session_ref=?1";
+    const admitted = "SELECT admitted_at FROM admission WHERE command_key='lone-message'";
+    _ = statementWorkSince(database);
+    try submitTestMessage(&storage, &tmp, "lone-file", "lone-message", lone.slice(), "work");
+    try std.testing.expectEqual(try store_testing.queryU64(&storage, admitted, .{}), try store_testing.queryU64(&storage, saved, .{lone.slice()}));
+    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqual(try store_testing.queryU64(&storage, admitted, .{}), try store_testing.queryU64(&storage, saved, .{lone.slice()}));
+    try store_testing.settleItemsForTesting(&storage, &tmp, binding, &.{"{\"type\":\"message\",\"id\":\"lone-answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, saved, .{lone.slice()}));
+    try std.testing.expectEqual(@as(i64, 0), reconcileReadRuns(database));
+
+    const child = try configureTestSession(&storage, "tree-obligation-child");
+    try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ lone.slice(), child.slice() });
+    _ = statementWorkSince(database);
+    try submitTestMessage(&storage, &tmp, "tree-file", "tree-message", child.slice(), "work");
+    try std.testing.expect(reconcileReadRuns(database) > 0);
+    const child_admitted = try store_testing.queryU64(&storage, "SELECT admitted_at FROM admission WHERE command_key='tree-message'", .{});
+    try std.testing.expectEqual(child_admitted, try store_testing.queryU64(&storage, saved, .{lone.slice()}));
+}
