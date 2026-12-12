@@ -183,6 +183,7 @@ pub const Facts = struct {
     session_open: bool = false,
     settings: Settings = .{},
     wide: bool = false,
+    search_open: bool = false,
     frame: Frame = .{},
     accepts_tab: bool = false,
     mouse_target: ?Target = null,
@@ -472,6 +473,10 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
             return focus.effects;
         };
         switch (state.area) {
+            .list => if (input.key.printable and facts.wide and facts.session_open and !facts.search_open) {
+                state.area = .main;
+                return .{ .field = .input, .focus = .main, .route = .{ .session = .{ .under = .main, .pasted = false } }, .redraw = true };
+            },
             .settings_row, .button => {
                 if (input.key.enter) return .{ .activate = currentFocus(state.*), .route = .swallow, .redraw = true };
                 if (input.key.intent == .escape) {
@@ -481,7 +486,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
                 state.area = .main;
                 return .{ .field = .input, .focus = .main, .route = if (facts.session_open) .{ .session = .{ .under = .main, .pasted = false } } else .{ .overview = .{ .under = .main, .pasted = false } }, .redraw = true };
             },
-            else => {},
+            .main => {},
         }
     }
 
