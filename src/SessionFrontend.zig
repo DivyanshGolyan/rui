@@ -1861,7 +1861,7 @@ test "App Session retains the draft across a permission card arriving during pas
     self.input.editor().setCursor(4);
     const pasted: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = true };
     const typed: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = false };
-    root.input.pasting = true;
+    root.input.paste = .forwarding;
     try appKey(self, &ctx, .paste_start, pasted);
     try appKey(self, &ctx, .{ .key_press = .{ .codepoint = 0, .text = "12" } }, pasted);
     self.app_consent.apply(.{ .prepared = 17 });
@@ -1871,18 +1871,18 @@ test "App Session retains the draft across a permission card arriving during pas
     try std.testing.expectEqual(@as(?u64, 17), self.app_consent.drawn);
     try self.app_card.take(&ctx, .enter, true);
     try std.testing.expectEqual(@as(?u64, 17), self.app_consent.request);
-    root.input.pasting = false;
+    root.input.paste = .idle;
     const before_scroll = self.app_preview.first;
     try std.testing.expect(screen.height > 0);
     try appKey(self, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.page_down } }, typed);
     _ = try widget_.draw(draw_context);
     try std.testing.expect(self.app_preview.first.order(before_scroll) == .gt);
     try std.testing.expectEqualStrings("head12TAIL", self.input.composition().bytes);
-    root.input.pasting = true;
+    root.input.paste = .forwarding;
     self.live.work.first_action = null;
     try widget_.handleEvent(&ctx, .tick);
     try appKey(self, &ctx, .{ .key_press = .{ .codepoint = 0, .text = "discarded" } }, pasted);
-    root.input.pasting = false;
+    root.input.paste = .idle;
     try appKey(self, &ctx, .paste_end, typed);
     try std.testing.expectEqualStrings("head12TAIL", self.input.composition().bytes);
     try std.testing.expectEqual(@as(usize, 6), self.input.composition().cursor);
@@ -5443,7 +5443,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
                 held.self.app_consent.apply(.{ .adopt = 41 });
                 held.self.app_input.permission = &held.self.app_card;
             },
-            .paste => held.root.input.pasting = true,
+            .paste => held.root.input.paste = .forwarding,
             .focus => {
                 try std.testing.expect(try held.root.focusList(&ctx));
                 try std.testing.expect(!held.self.app_content.selectionHeld());
@@ -5467,7 +5467,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
         held.self.app_consent.apply(.withdraw);
         held.self.app_input.permission = null;
         held.root.input.area = .main;
-        held.root.input.pasting = false;
+        held.root.input.paste = .idle;
         held.size = .{ .width = 46, .height = 30 };
         try held.frame();
         try std.testing.expect(!held.self.app_content.dragging());
@@ -11749,12 +11749,12 @@ test "App Session palette refuses clicks on stale drafts closed lists and during
     try std.testing.expectEqualStrings("/ren", held.self.input.composition().bytes);
     try std.testing.expectEqual(null, held.self.pending.command());
     _ = try held.draw();
-    held.root.input.pasting = true;
+    held.root.input.paste = .forwarding;
     events.consume_event = false;
     try held.root.widget().captureEvent(&events, click);
     try std.testing.expect(events.consume_event);
     try std.testing.expectEqualStrings("/ren", held.self.input.composition().bytes);
-    held.root.input.pasting = false;
+    held.root.input.paste = .idle;
     held.self.app_consent.apply(.{ .adopt = 41 });
     try widget_.handleEvent(&events, click);
     try std.testing.expectEqualStrings("/ren", held.self.input.composition().bytes);
@@ -12608,7 +12608,7 @@ test "App Session bracketed paste keeps Tab literal with drawn command and skill
     try held.keys("\x1b[200~a\tb\n/review\x1b[201~");
     try std.testing.expectEqualStrings("/rea\tb\n/reviewview", self.input.composition().bytes);
     try std.testing.expectEqual("/rea\tb\n/review".len, self.input.composition().cursor);
-    try std.testing.expect(!held.root.input.pasting and !self.input.editor().pasting());
+    try std.testing.expect(!held.root.input.inPaste() and !self.input.editor().pasting());
     try std.testing.expect(self.submission.core.intent == null and !self.input.lent());
     try std.testing.expect(held.left == null);
 }
@@ -12645,7 +12645,7 @@ test "App Session paste completion preserves retained draft caret after empty ne
         try std.testing.expectEqual(!list_focused, held.self.input.editor().pasting());
         try held.keys(paste);
         try held.keys("\x1b[201~");
-        try std.testing.expect(!held.root.input.pasting);
+        try std.testing.expect(!held.root.input.inPaste());
         try std.testing.expect(!held.self.input.editor().pasting());
         try std.testing.expect(held.self.submission.core.intent == null and !held.self.input.lent());
         var pasted: [32]u8 = undefined;

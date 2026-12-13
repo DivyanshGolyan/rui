@@ -8,7 +8,6 @@ pub const Handoff = struct {
     pub const Origin = union(enum) { list, prospect, chat: [@import("session_id.zig").bytes]u8 };
     origin: Origin,
     rejected: bool = false,
-    pasting: bool = false,
 
     pub fn start(visible: Visible, from: ?[@import("session_id.zig").bytes]u8) ?Handoff {
         return .{ .origin = switch (visible) {
@@ -22,7 +21,6 @@ pub const Handoff = struct {
         destination_on_cancel: Origin,
         list_visible: bool,
         show_rejection: bool,
-        can_publish: bool,
     };
 
     pub fn view(self: Handoff) View {
@@ -30,23 +28,30 @@ pub const Handoff = struct {
             .destination_on_cancel = self.origin,
             .list_visible = self.origin == .list,
             .show_rejection = self.rejected,
-            .can_publish = !self.pasting,
         };
     }
 
     pub const Input = union(enum) { paste_start, paste_end, key: ?@import("app_input.zig").Intent, pointer: bool, other };
     pub const Effect = enum { cancel, reject, drain, ignore, list, pass };
 
-    pub fn route(self: *Handoff, input: Input) Effect {
+    pub fn route(state: *@import("app_input.zig").State, pending: ?*Handoff, input: Input) Effect {
+        if (input == .other) return .pass;
+        const held = pending != null and state.onMain();
+        const edge: @import("app_input.zig").State.PasteEvent = if (input == .paste_start and held) .reject else if (input == .paste_end) .intercepted_end else .input;
+        switch (state.framePaste(edge)) {
+            .consume => {
+                if (!held or input != .paste_start) return .ignore;
+            },
+            .ended => return .drain,
+            .pass => if (!held) return .pass,
+        }
+        const self = pending.?;
         switch (input) {
             .other => return .pass,
             .pointer => |in_list| return if (self.origin == .list) .list else if (in_list) .pass else .ignore,
-            .paste_start => self.pasting = true,
-            .paste_end => {
-                self.pasting = false;
-                return .drain;
-            },
-            .key => |intent| if (!self.pasting) if (intent) |action| switch (action) {
+            .paste_start => {},
+            .paste_end => return .pass,
+            .key => |intent| if (intent) |action| switch (action) {
                 .escape => return .cancel,
                 .exit, .overview => return .pass,
                 .next, .previous => {},
@@ -280,4 +285,31 @@ test "which read goes ahead when the reader is free, and what a scroll cancels" 
             try std.testing.expectEqual(expect.effect, std.meta.activeTag(effect));
         }
     }
+}
+
+test "navigation drains rejected paste across retarget, removal, covers and all pointer actions" {
+    const app_input = @import("app_input.zig");
+    const origins = [_]Handoff{
+        Handoff.start(.list, null).?,
+        Handoff.start(.chat, null).?,
+        Handoff.start(.chat, "aaaaaa".*).?,
+    };
+    for (origins) |origin| for ([_]bool{ false, true }) |replace| {
+        var state: app_input.State = .{};
+        var first = origin;
+        try std.testing.expectEqual(Handoff.Effect.reject, Handoff.route(&state, &first, .paste_start));
+        try std.testing.expect(state.inPaste() and first.view().show_rejection);
+        var next = Handoff.start(.chat, "bbbbbb".*).?;
+        const pending = if (replace) &next else null;
+        for ([_]?*Handoff{ &first, pending }) |current| {
+            for ([_]Handoff.Input{ .{ .pointer = true }, .{ .pointer = false }, .{ .key = .overview }, .{ .key = .escape }, .{ .key = .exit }, .{ .key = null } }) |input| {
+                try std.testing.expectEqual(Handoff.Effect.ignore, Handoff.route(&state, current, input));
+            }
+        }
+        _ = app_input.step(&state, .{}, .open_settings);
+        try std.testing.expectEqual(Handoff.Effect.ignore, Handoff.route(&state, pending, .{ .key = null }));
+        try std.testing.expectEqual(Handoff.Effect.drain, Handoff.route(&state, pending, .paste_end));
+        try std.testing.expect(!state.inPaste());
+        try std.testing.expectEqual(Handoff.Effect.pass, Handoff.route(&state, null, .{ .key = null }));
+    };
 }
