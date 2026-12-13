@@ -231,12 +231,18 @@ pub const State = struct {
         };
     }
 
-    pub fn isAnthropic(self: State) bool {
-        return self.destination == .anthropic;
-    }
+    pub const Setup = struct {
+        set_default: bool,
+        anthropic: bool,
+        switch_method: bool,
+    };
 
-    pub fn setsDefault(self: State) bool {
-        return self.entry == .onboarding;
+    pub fn setup(self: State) Setup {
+        return .{
+            .set_default = self.entry == .onboarding,
+            .anthropic = self.destination == .anthropic,
+            .switch_method = self.entry != .again,
+        };
     }
 
     pub fn endpointForForm(self: State, action: Action, opening: bool) ?ApiDestination {
@@ -247,19 +253,15 @@ pub const State = struct {
         return std.mem.indexOfScalar(Control, self.controls(), control) != null;
     }
 
-    pub fn canSwitchMethod(self: State) bool {
-        return self.entry != .again;
-    }
-
     pub fn subtitle(self: State) ?[]const u8 {
         return switch (self.page) {
-            .account => if (self.setsDefault()) "Sign in to begin. Your sign-in never enters a chat." else "Keeps your default for new chats.",
+            .account => if (self.setup().set_default) "Sign in to begin. Your sign-in never enters a chat." else "Keeps your default for new chats.",
             .method => switch (self.entry) {
                 .again => |method| if (method == .browser) "Replaces the browser login across Stores." else "Replaces the device login across Stores.",
                 .add => "Each method replaces its shared login.",
                 .onboarding => "Sets the default for new chats.",
             },
-            .api => if (self.isAnthropic()) "Use the first model listed by api.anthropic.com for new chats." else if (self.setsDefault()) "Sets the default for new chats." else "Updates OpenAI for this Store.",
+            .api => if (self.setup().anthropic) "Use the first model listed by api.anthropic.com for new chats." else if (self.setup().set_default) "Sets the default for new chats." else "Updates OpenAI for this Store.",
             else => null,
         };
     }

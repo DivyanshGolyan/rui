@@ -19,6 +19,10 @@ pub const Settled = struct { landing: landing.Landing, connected: ?Activation };
 pub const Named = struct {
     check: host_start.PublicationCheck,
     model: protocol.Bounded(protocol.max_model_bytes),
+
+    pub fn defaults(self: *const Named) @import("preference_document.zig").Edit {
+        return .{ .provider = .{ .set = self.check.name.slice() }, .model = .{ .set = self.model.slice() } };
+    }
 };
 pub const Publication = union(enum) {
     saved: host_start.Connection,
@@ -179,7 +183,7 @@ test "a published sign-in activates its saved connection, an OpenAI sign-in reus
         .{ .run = &fresh, .connection = null, .provider = .codex, .want = .none, .save_defaults = true },
     };
     for (&rows) |*row| for ([_]core.Entry{ .onboarding, .{ .add = .{ .named = true } }, .{ .again = .browser }, .{ .again = .device } }) |entry| {
-        const plan = row.run.activationPlan(&row.connection, row.provider, core.State.init(entry).setsDefault());
+        const plan = row.run.activationPlan(&row.connection, row.provider, core.State.init(entry).setup().set_default);
         if (row.want == .inactive) {
             try std.testing.expectEqual(null, plan);
             continue;

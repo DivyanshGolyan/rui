@@ -105,7 +105,7 @@ const FormFault = enum { inspect, map };
 fn ensureFormWithFault(self: *Self, fault: ?FormFault) !*Form {
     if (self.form) |mapped| return mapped.value;
     if (fault == .inspect) return error.InjectedConnectionInspectFailure;
-    const original: host_start.ConnectionInfo = if (self.state.isAnthropic()) .{} else try host_start.formStart(self.init, self.target.slice());
+    const original: host_start.ConnectionInfo = if (self.state.setup().anthropic) .{} else try host_start.formStart(self.init, self.target.slice());
     if (fault == .map) return error.InjectedFormMapFailure;
     const mapped = try pages.Mapped(Form).map();
     mapped.value.init(original, self.selectors.model);
@@ -266,14 +266,12 @@ fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published 
     const home = init_.environ_map.get("HOME") orelse "";
     var defaults: ?(anyerror!void) = null;
     if (plan.named) |receipt| {
-        const provider = receipt.check.name.slice();
-        const model = receipt.model.slice();
-        intent.provider = provider;
-        intent.model = model;
+        intent.provider = receipt.check.name.slice();
+        intent.model = receipt.model.slice();
         if (plan.save_defaults) {
             var readiness: core.Readinesses = .{};
             readiness.set(receipt.check.name, .configured);
-            defaults = if (preferences.update(home, .{ .provider = .{ .set = provider }, .model = .{ .set = model } }, &readiness)) |_| {} else |err| err;
+            defaults = if (preferences.update(home, receipt.defaults(), &readiness)) |_| {} else |err| err;
         }
     } else if (plan.save_defaults) defaults = preferences.saveProviderAfterLogin(home, frozen.provider.?);
     return .{ .defaults = defaults, .activation = self.activate.?(init_, intent, plan.intended), .connection = connection };
@@ -436,7 +434,7 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
         .account => |provider| {
             var intent = self.selectors;
             intent.provider = intent.provider orelse @tagName(provider);
-            self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+            self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
         },
         .form => if (!try self.freezeForm()) return false,
     }
@@ -446,13 +444,13 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
 
 fn freezeForm(self: *Self) !bool {
     const form = try self.ensureForm();
-    if (self.state.isAnthropic()) {
+    if (self.state.setup().anthropic) {
         if (form.key.rejected != null or !api_key.valid(form.key.text())) {
             self.issue = "Enter one Anthropic API key without spaces.";
             _ = self.state.step(.{ .invalid = .key });
             return false;
         }
-        self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = .{ .store = self.target.slice() }, .provider = null, .model = "", .key = .{ .provided = form.key.text() } };
+        self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = .{ .store = self.target.slice() }, .provider = null, .model = "", .key = .{ .provided = form.key.text() } };
         return true;
     }
     const endpoint_edit = form.endpointEdit();
@@ -481,7 +479,7 @@ fn freezeForm(self: *Self) !bool {
     if (self.target.slice().len != 0) intent.store = self.target.slice();
     intent.provider = "openai";
     intent.model = model;
-    self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
+    self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
     return true;
 }
 fn initAllocator(self: *Self) std.mem.Allocator {
@@ -495,7 +493,7 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
     if (!self.layout.drawn.shown().current(self.state)) return;
     var next = self.state;
     const effect = next.step(.{ .activate = .{ .attempt = self.layout.drawn.attempt, .page = self.layout.drawn.page, .action = action } });
-    const replace_form = next.isAnthropic() != self.state.isAnthropic();
+    const replace_form = next.setup().anthropic != self.state.setup().anthropic;
     const plan: core.Activation = .of(effect, .{
         .leaves = self.state.current(),
         .reaches = next.current(),
@@ -791,9 +789,9 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     const account_column = 3 + "Custom connection".len + 2;
     const compact = Panel.valueEnd(room) < account_column + "Use your subscription".len;
     const title: []const u8 = switch (self.state.current()) {
-        .account => if (self.state.setsDefault()) "Welcome to Rui" else "Add connection",
+        .account => if (self.state.setup().set_default) "Welcome to Rui" else "Add connection",
         .method => "ChatGPT account",
-        .api => if (self.state.isAnthropic()) "Connect to Anthropic" else "Connect with an API key",
+        .api => if (self.state.setup().anthropic) "Connect to Anthropic" else "Connect with an API key",
         .browser => "Continue in your browser",
         .device => "Use a device code",
         .stopping => "Stopping sign-in",
@@ -813,7 +811,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "ChatGPT", if (compact) "Your plan" else "Use your subscription", .chatgpt, .{ .choose = .subscription });
             try append(&rows, a, "OpenAI API key", if (compact) "Metered" else "Pay by usage", .api_key, .{ .choose = .api_key });
             if (self.state.offers(.anthropic)) try append(&rows, a, "Anthropic API key", if (compact) "Claude" else "Use Claude", .anthropic, .{ .choose = .anthropic });
-            if (self.state.offers(.custom)) try append(&rows, a, "Custom connection", if (self.state.setsDefault()) (if (compact) "Base URL" else "Responses API URL") else if (compact) "Named API" else "Name a provider", .custom, .{ .choose = .custom });
+            if (self.state.offers(.custom)) try append(&rows, a, "Custom connection", if (self.state.setup().set_default) (if (compact) "Base URL" else "Responses API URL") else if (compact) "Named API" else "Name a provider", .custom, .{ .choose = .custom });
         },
         .method => {
             if (self.state.offers(.browser)) try append(&rows, a, "Browser", if (compact) "This computer" else "Recommended on this computer.", .browser, .{ .method = .browser });
@@ -828,7 +826,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             if (self.form) |mapped| {
                 const form = mapped.value;
                 const field_width = Panel.valueWidth(room) -| 1;
-                if (self.state.isAnthropic()) {
+                if (self.state.setup().anthropic) {
                     try appendEditor(&rows, ctx, "API key", &form.key, .key, field_width, "Paste your Anthropic API key");
                 } else {
                     try appendEditor(&rows, ctx, form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
@@ -847,7 +845,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Paste callback", if (browser_typed != 0) mask else if (browser_stray) "Not the sign-in address. Paste again." else if (browser_checking) glyphs.text(self.caps.drawsUnicode(), "Checking address…") else "Paste final browser address, then enter", .callback, .callback);
             try button(&buttons, a, "Open browser", .open_page, if (browser_link.len != 0) .{ .open = browser_link } else null);
             try button(&buttons, a, "Copy URL", .copy_url, if (browser_link.len != 0) .{ .copy_url = browser_link } else null);
-            try button(&buttons, a, if (!self.state.canSwitchMethod()) "Cancel" else "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (!self.state.setup().switch_method) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .device => {
             try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
@@ -855,7 +853,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Code", if (code.slice().len != 0) try a.dupe(u8, code.slice()) else glyphs.text(self.caps.drawsUnicode(), "Waiting for code…"), null, null);
             try button(&buttons, a, "Copy code", .copy_code, if (code.slice().len != 0) .{ .copy = code } else null);
             try button(&buttons, a, "Open browser", .open_page, .{ .open = device_link });
-            try button(&buttons, a, if (!self.state.canSwitchMethod()) "Cancel" else "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (!self.state.setup().switch_method) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .stopping => try append(&rows, a, "Please wait", glyphs.text(self.caps.drawsUnicode(), "Ending the sign-in…"), null, null),
         .saving => {
