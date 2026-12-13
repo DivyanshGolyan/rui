@@ -32,6 +32,7 @@ class BashTiming(unittest.TestCase):
     def test_response_cohorts(self):
         lines = self.call(1, 1100) + self.call(2, 1200, 'bash_wait', 1045)
         lines.insert(11, event(2, 'bash_parked', 1207))
+        lines.append(event(2, 'bash_ticket_ready', 1209))
         lines.append(event(1, 'provider_completion_removed', 1100, queued_after=2))
         self.call(3, 1300, 'skill')
         result = summarize(iter(lines), self.window, self.ids)
@@ -45,6 +46,8 @@ class BashTiming(unittest.TestCase):
             'prepared_to_durable': 4, 'durable_to_handoff': 5, 'handoff_to_exit_observed': 6,
             'exit_observed_to_retirement': 7, 'retirement_to_result': 8, 'result_to_next_request': 9, 'slot': 12, 'flush_to_removal': 0, 'removal_to_settlement': 1})
         self.assertEqual(slow['parked'], 1)
+        self.assertEqual(slow['ms']['parked_to_ready']['mean'], 2)
+        self.assertEqual(slow['ms']['ready_to_observed']['mean'], 1)
         self.assertEqual(slow['ms']['parked']['p95'], 3)
         self.assertEqual(slow['ms']['result_to_next_request']['p50'], 1009)
 
@@ -117,7 +120,14 @@ class BashTiming(unittest.TestCase):
         lines = (launch(1, 'bash_direct', 998, 998) + [event(1, 'bash_parked', 1002)]
                  + launch(2, 'bash_preparation_busy', 999, 1020)
                  + launch(3, 'bash_no_credit', 1000, 2010))
+        for extra in ([], [event(1, 'bash_ticket_ready', 1000)], [event(1, 'bash_ticket_ready', 1006)],
+                      [event(1, 'bash_ticket_ready', 1003)] * 2, [event(1, 'bash_ticket_ready', 1003), event(2, 'bash_ticket_ready', 1024)]):
+            self.assertIsNone(summarize(lines + extra, self.window, self.ids)['selection'])
+        early = summarize(lines + [event(1, 'bash_ticket_ready', 1001)], self.window, self.ids)['selection']
+        self.assertEqual(early['parked_seconds'], dict(before_ready=0, after_ready=.006))
+        lines.append(event(1, 'bash_ticket_ready', 1003))
         result = summarize(lines, self.window, self.ids)['selection']
+        self.assertEqual(result['parked_seconds'], dict(before_ready=.002, after_ready=.004))
         self.assertEqual(result['peak_pending'], 2)
         self.assertEqual(result['mean_pending'], 1.02)
         self.assertEqual(result['settled_wait_ms'], {'bash_no_credit': dict(n=1, p50=1010, p95=1010, p99=1010, mean=1010)})

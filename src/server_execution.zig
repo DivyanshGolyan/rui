@@ -2767,7 +2767,7 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
     }
     const ticket = slot.bash_preparing.awaiting_sync;
     if (ticket != 0) {
-        switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+        switch (bashLaunchStep(run, slot, ticket)) {
             .wait => return false,
             .launch => startDurableBash(run, slot, &workspace.bash_prepared, ticket),
             .discard => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
@@ -2840,7 +2840,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
-    switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
+    switch (bashLaunchStep(run, slot, ticket)) {
         .wait => {
             slot.bash_preparing.awaiting_sync = ticket;
             run.shared.probes.traceAction("bash_parked", action_binding);
@@ -2859,9 +2859,19 @@ fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
 
 const ParkedStep = enum { launch, wait, discard };
 
-fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8) ParkedStep {
+fn bashLaunchStep(run: *Run, slot: *ExecutionSlot, ticket: store_module.Ticket) ParkedStep {
+    var ready_ns: ?u64 = null;
+    const probes = run.shared.probes;
+    const step = parkedLaunch(run, ticket, "Bash dispatch handoff", if (probes.hooks.observation_plan == .mixed_timing) &ready_ns else null);
+    if (ready_ns) |at| {
+        if (slot.bash_preparing.awaiting_sync != 0) probes.traceTicketReady(slot.bash_preparing.attempt.binding, at);
+    }
+    return step;
+}
+
+fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8, ready_ns: ?*?u64) ParkedStep {
     const allowed = run.shared.lifecycle.launchAllowed();
-    const state = run.shared.store.ticketState(ticket);
+    const state = run.shared.store.ticketStateWithTiming(ticket, ready_ns);
     if (allowed and state == .lost) run.shared.lifecycle.fenceDispatch(phase, error.StoreFenced);
     return parkedStep(allowed, state);
 }
@@ -3503,7 +3513,7 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
-    switch (parkedLaunch(run, ticket, "dispatch handoff")) {
+    switch (parkedLaunch(run, ticket, "dispatch handoff", null)) {
         .wait => {
             active.awaiting_sync = ticket;
             run.shared.probes.traceOperation("model_parked", binding);
@@ -3522,7 +3532,7 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     while (walk.next()) |slot| {
         const ticket = slot.provider.awaiting_sync;
         if (ticket == 0) continue;
-        const next = parkedLaunch(run, ticket, "dispatch handoff");
+        const next = parkedLaunch(run, ticket, "dispatch handoff", null);
         if (next == .wait) continue;
         slot.provider.awaiting_sync = 0;
         moved = true;

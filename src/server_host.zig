@@ -928,17 +928,21 @@ pub const Probes = struct {
     }
 
     pub inline fn traceAction(self: *Probes, phase: []const u8, binding: store_module.ActionAttemptBinding) void {
-        if (self.hooks.phase_trace) self.writeActionTrace(phase, binding);
+        if (self.hooks.phase_trace) self.writeActionTrace(phase, binding, null);
     }
 
-    noinline fn writeActionTrace(self: *Probes, phase: []const u8, binding: store_module.ActionAttemptBinding) void {
+    pub fn traceTicketReady(self: *Probes, binding: store_module.ActionAttemptBinding, at: u64) void {
+        self.writeActionTrace("bash_ticket_ready", binding, at);
+    }
+
+    noinline fn writeActionTrace(self: *Probes, phase: []const u8, binding: store_module.ActionAttemptBinding, at: ?u64) void {
         var publication = self.beginObservation(phase, null);
         defer if (publication) |*value| value.finish();
         var trace: protocol.DiagnosticBuffer = .{};
         trace.append("{\"rui_test_phase\":") catch return;
         trace.appendJsonString(phase) catch return;
         trace.appendFmt(",\"at_ns\":\"{d}\",\"turn\":\"{d}\",\"operation\":\"{d}\",\"action\":\"{d}\"}}", .{
-            nowNs(self.io),
+            at orelse nowNs(self.io),
             binding.turn_id,
             binding.parent_operation_id,
             binding.action_id,

@@ -33,7 +33,7 @@ def _read(events, operations):
         try:
             phase = event['rui_test_phase']
             lost |= event.get('trace_lost') is True
-            if phase not in (*PHASES, *OFFERS, 'bash_parked', REMOVED, *MODEL_PHASES):
+            if phase not in (*PHASES, *OFFERS, 'bash_parked', 'bash_ticket_ready', REMOVED, *MODEL_PHASES):
                 continue
             op = int(event['operation'])
             if op not in operations:
@@ -59,11 +59,22 @@ def _read(events, operations):
     return traces, depths, admissions, lost
 
 
+def _ready(trace):
+    if 'bash_parked' not in trace:
+        return trace.get('bash_durable') if 'bash_ticket_ready' not in trace else None
+    ready = trace.get('bash_ticket_ready')
+    parked = trace['bash_parked']
+    prepared = trace.get('bash_prepared')
+    if None in (ready, parked, prepared) or ready < prepared:
+        return None
+    return max(parked, ready)
+
+
 def _timings(calls):
     counts = dict(expected=len(calls), valid=0, missing=0, out_of_order=0,
                   duplicates=0, flush_overlaps=0, parked=0)
     samples = {name: [] for name in (*GAPS, 'parked')}
-    samples.update(slot=[], flush_to_removal=[], removal_to_settlement=[])
+    samples.update(parked_to_ready=[], ready_to_observed=[], slot=[], flush_to_removal=[], removal_to_settlement=[])
     samples.update({name: [] for name in (*ADMISSION, 'result_to_admission')})
     for sent, received, trace, admission in calls:
         if received is None or any(name not in trace for name in PHASES):
@@ -95,6 +106,10 @@ def _timings(calls):
             samples['removal_to_settlement'].append((times[0] - removed) / 1e6)
         if parked is not None:
             counts['parked'] += 1
+            ready = _ready(trace)
+            if ready is not None and ready <= trace['bash_durable']:
+                samples['parked_to_ready'].append((ready - parked) / 1e6)
+                samples['ready_to_observed'].append((trace['bash_durable'] - ready) / 1e6)
             samples['parked'].append((trace['bash_durable'] - parked) / 1e6)
         for name, (start, end) in zip(GAPS, pairwise([sent, *times]), strict=True):
             samples[name].append((end - start) / 1e6)
@@ -171,7 +186,7 @@ def _slot(traces, begin, end, first, last):
 
 def _selection(traces, begin, end):
     waits = defaultdict(list)
-    changes = defaultdict(lambda: [0, 0, 0])
+    changes = defaultdict(lambda: [0, 0, 0, 0])
     for trace in traces:
         offers = trace.keys() & set(OFFERS)
         if len(offers) != 1:
@@ -180,30 +195,34 @@ def _selection(traces, begin, end):
         settled, start, durable, stop = (trace.get(k) for k in (
             'model_settlement_committed', 'bash_prepare_start', 'bash_durable', 'bash_handoff_committed'))
         parked = trace.get('bash_parked', durable)
-        times = [trace[reason], settled, start, trace.get('bash_prepared'), parked, durable, stop]
+        ready = _ready(trace)
+        times = [trace[reason], settled, start, trace.get('bash_prepared'), parked, ready, durable, stop]
         if None in times or times != sorted(times):
             return None
         if begin <= settled < end:
             waits[reason].append((start - settled) / 1e6)
-        for i, (left, right) in enumerate(((settled, start), (start, stop), (parked, durable))):
+        for i, (left, right) in enumerate(((settled, start), (start, stop), (parked, durable), (ready, durable))):
             if left < end and right > begin:
                 changes[max(left, begin)][i] += 1
                 changes[min(right, end)][i] -= 1
-    pending = busy = parked = total = held = paused = peak = 0
+    pending = busy = parked = total = held = paused = observed = published = peak = 0
     cursor = begin
-    for at, (delta, slots, parks) in sorted(changes.items()):
+    for at, (delta, slots, parks, releases) in sorted(changes.items()):
         area = pending * (at - cursor)
         total += area
         held += area * busy
         paused += area * parked
+        observed += area * published
+        published += releases
         pending += delta
         busy += slots
         parked += parks
-        if not 0 <= parked <= busy <= 1:
+        if not 0 <= published <= parked <= busy <= 1:
             return None
         peak = max(peak, pending)
         cursor = at
     return dict(settled_wait_ms={k: _distribution(v) for k, v in waits.items()},
+                parked_seconds=dict(before_ready=(paused - observed) / 1e9, after_ready=observed / 1e9),
                 mean_pending=total / (end - begin), peak_pending=peak,
                 pending_seconds=dict(parked=paused / 1e9, other_busy=(held - paused) / 1e9,
                                      unoccupied=(total - held) / 1e9))

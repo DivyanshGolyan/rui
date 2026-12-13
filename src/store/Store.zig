@@ -2534,7 +2534,11 @@ pub const Store = struct {
     }
 
     pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
-        return switch (self.syncer().state(ticket)) {
+        return self.ticketStateWithTiming(ticket, null);
+    }
+
+    pub fn ticketStateWithTiming(self: *Store, ticket: Ticket, ready_ns: ?*?u64) TicketState {
+        return switch (self.syncer().stateWithTiming(ticket, ready_ns)) {
             .given_up => .redone,
             .durable => .durable,
             .pending => if (self.isFenced()) .lost else .pending,

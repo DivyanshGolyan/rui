@@ -209,6 +209,7 @@ fn selected(self: *Self, phase: []const u8, subject: ?[]const u8) bool {
             "bash_retired",
             "bash_result_returned",
             "bash_parked",
+            "bash_ticket_ready",
             "provider_completion_removed",
             "model_admitted",
             "preparation_started",
