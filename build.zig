@@ -380,6 +380,9 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSafe,
         .link_libc = true,
     });
+    const wire_options = b.addOptions();
+    wire_options.addOption([]const u8, "store_metrics_prefix", "");
+    mysql_connection.addOptions("build_options", wire_options);
     mysql_connection.addImport("mysql_limits", product.addMysqlLimits(b));
     if (product.addTlsClient(b, target, .ReleaseSafe, pinned_transport, product.addUrl(b), product.addOs(b))) |tls_client| {
         mysql_connection.addImport("tls_client", tls_client);

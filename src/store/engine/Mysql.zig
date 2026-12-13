@@ -1,4 +1,5 @@
 const std = @import("std");
+const metrics = @import("mysql_metrics.zig");
 const engine = @import("../engine.zig");
 const Store = @import("../Store.zig");
 const provider_route = @import("../../provider_route.zig");
@@ -29,6 +30,8 @@ state: *State,
 
 pub const State = struct {
     connection: wire.Connection,
+    counters: if (metrics.enabled) *metrics.Counters else void = undefined,
+    group: if (metrics.enabled) metrics.Group else void = if (metrics.enabled) .{} else {},
     testing_shape: if (is_test) QueryShape else void = if (is_test) .{} else {},
     served: *const provider_route.Served = &unserved,
     pauses: *const @import("../../connection_pause.zig").Pauses = &@import("../../connection_pause.zig").none,
@@ -177,6 +180,15 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
         state.testing_oracle = store_options.testing_oracle;
     }
     try state.connection.open(options, &refusal);
+    if (metrics.enabled) {
+        const counters = metrics.Counters.create(io) catch |err| {
+            state.connection.close();
+            return err;
+        };
+        state.counters = counters;
+        state.connection.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .io = io };
+    }
+    errdefer if (metrics.enabled) state.counters.destroy();
     const opened = try @import("mysql_open.zig").open(&state.connection, io, .{ .database = options.database, .found_schema_version = store_options.found_schema_version }, selector);
     state.doublewrite = opened.doublewrite;
     state.store_id = opened.store_id;
@@ -256,6 +268,7 @@ pub fn close(self: *Mysql) error{StoreCloseFailed}!void {
     self.state.sink.close();
     const failed = self.state.failure != null;
     mysql_open.closeOwned(&self.state.connection);
+    if (metrics.enabled) self.state.counters.destroy();
     allocator.free(self.state.kinds);
     std.crypto.secureZero(u8, std.mem.asBytes(&self.state.login));
     allocator.destroy(self.state);
@@ -442,6 +455,7 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
         }
     }
     try self.appendControls();
+    if (comptime metrics.enabled and S.kind == .write) self.state.group.bind(S.text);
     const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
     const n = try literal.length(S.mysql, S.Args, args, bound);
     if (n + 1 > self.state.connection.batchRoom()) {
@@ -544,6 +558,7 @@ pub fn drain(self: *Mysql) Failure!void {
 fn committed(self: *Mysql) void {
     const s = self.state;
     s.committing = false;
+    if (metrics.enabled) s.group.committed(s.counters);
     s.commit_stood = true;
     s.endTransaction();
     s.commit_seq += 1;
@@ -665,6 +680,7 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
         self.state.pass_failure = null;
         try self.discardBatch();
     } else try self.check();
+    if (metrics.enabled) self.state.group.control(which);
     switch (which) {
         .begin => {
             self.state.begin = .pending;
@@ -722,6 +738,7 @@ pub fn queueCommit(self: *Mysql) Failure!void {
     writeSave(self.state) catch return error.BindFailed;
     self.state.fence_result = self.state.prefix_results + 1;
     self.state.prefix_results += 2;
+    if (metrics.enabled) self.state.group.sending(.separate);
     self.state.commit_result = self.state.prefix_results;
     self.state.committing = true;
     if (is_test) self.state.testing_shape.controls += 1;
@@ -742,6 +759,7 @@ pub fn appendCommit(self: *Mysql) bool {
     if (s.begin == .none or s.begin == .pending or fence_bytes + 8 > s.connection.batchRoom()) return false;
     writeSave(s) catch return false;
     s.committing = true;
+    if (metrics.enabled) s.group.sending(.with_writes);
     s.inline_commit = .buffered;
     return true;
 }

@@ -68,6 +68,20 @@ class ModelTest(unittest.TestCase):
         self.assertIn(f"head -c {real.output_bytes}", real.command)
 
 class CostTest(unittest.TestCase):
+    def test_mysql_latency_splits_elapsed_time_and_replaces_only_the_commit_timer(self):
+        cost = {"query_ms": 8000, "commit_ms": 100, "inline_commits": 5,
+                "round_trips": 500, "sql_bytes": 12300, "calls_per_committed_group": [25, 50, 25]}
+        local = run(mysql_cost=cost, commits=100, added_rtt_ms=0)
+        delayed = local | {"added_rtt_ms": 0.5}
+        row = loop_cost.per_call(delayed)
+        self.assertEqual(row["outside_queries_ms_per_call"], 20)
+        self.assertEqual(row["query_gap_ms_per_call"], 75.2)
+        self.assertEqual(row["modeled_3ms_commit_ms_per_call"], 102)
+        self.assertNotIn("modeled_3ms_commit_ms_per_call", loop_cost.per_call(local))
+        for other in (local, run(), delayed | {"added_rtt_ms": 1}):
+            with self.assertRaisesRegex(ValueError, "workload"):
+                loop_cost.compare([delayed], [other])
+
     def test_loop_is_the_busiest_thread(self):
         self.assertEqual(loop_cost.loop_thread({"10": 0.5, "12": 3.25, "13": 1.0}), ("12", 3.25))
 
@@ -195,7 +209,7 @@ class FailingMysql:
 class SetupFailureTest(unittest.TestCase):
     def measure(self, rui, mysql=None):
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        every = os.sched_getaffinity(0)
+        every = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
         refused = []
 
         def attempt():
@@ -214,11 +228,11 @@ class SetupFailureTest(unittest.TestCase):
 
     def test_a_refused_database_is_reported_and_dropped(self):
         mysql = FailingMysql()
-        self.assertIsInstance(self.measure("/bin/false", mysql), RuntimeError)
+        self.assertIsInstance(self.measure("/usr/bin/false", mysql), RuntimeError)
         self.assertTrue(mysql.dropped)
 
     def test_a_host_that_never_starts_is_reported(self):
-        self.measure("/bin/false")
+        self.measure("/usr/bin/false")
 
 
 if __name__ == "__main__":
