@@ -1,5 +1,5 @@
 const std = @import("std");
-const metrics = @import("../mysql_metrics.zig");
+const metrics = @import("mysql_metrics.zig");
 const engine = @import("../engine.zig");
 const Store = @import("../Store.zig");
 const provider_route = @import("../../provider_route.zig");

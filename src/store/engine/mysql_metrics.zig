@@ -1,8 +1,8 @@
 const std = @import("std");
-const pages = @import("../os/pages.zig");
+const pages = @import("../../os/pages.zig");
 const prefix = @import("build_options").store_metrics_prefix;
 
-pub const enabled = @import("wire/mysql_connection.zig").metrics_enabled;
+pub const enabled = @import("../wire/mysql_connection.zig").metrics_enabled;
 
 pub const Counters = extern struct {
     version: u64 = 1,
@@ -36,7 +36,7 @@ pub const Group = struct {
     saved: usize = 0,
     with_writes: bool = false,
 
-    pub fn control(self: *Group, which: @import("write_batch.zig").Control) void {
+    pub fn control(self: *Group, which: @import("../write_batch.zig").Control) void {
         switch (which) {
             .begin, .rollback => self.* = .{},
             .savepoint => self.saved = self.calls,
