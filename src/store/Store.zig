@@ -1666,6 +1666,7 @@ pub const Store = struct {
             _ = try self.advanceHistoryFloor(mapped.value);
             return .progress;
         };
+        if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         const selected_attempt = try self.queue().write(admitModelAttemptHeld, .{ self, admission_kind, faults, start, preparation });
         if (selected_attempt != null) {
             preparation.deinit();
@@ -1688,6 +1689,10 @@ pub const Store = struct {
     }
 
     noinline fn admitModelAttemptHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+        if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
+        defer if (faults.admission_timing) |timing| {
+            timing.released_ns = Faults.AdmissionTiming.now(self.io);
+        };
         const entry = try enter(self, .none);
         defer entry.release();
         const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
@@ -2722,6 +2727,17 @@ pub const Faults = struct {
     rollback_failure: bool = false,
     control_trace: ?ControlTrace = null,
     settlement_trace: ?SettlementTrace = null,
+    admission_timing: ?*AdmissionTiming = null,
+
+    pub const AdmissionTiming = struct {
+        requested_ns: u64,
+        acquired_ns: u64,
+        released_ns: u64,
+
+        fn now(io: std.Io) u64 {
+            return @intCast(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds);
+        }
+    };
 };
 
 pub const ControlTracePhase = enum { lock_requested, lock_acquired, durable_acceptance, store_complete };

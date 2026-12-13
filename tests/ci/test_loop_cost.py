@@ -321,6 +321,7 @@ class MixedWorkloadTest(unittest.TestCase):
                     if not late:
                         window.sent(0, second, end - 5, end - 3)
                     answer = window.request(0, end + 1, 'r3')
+                    self.assertEqual(window.followups, {'r1': ('r2', end - 5), 'r2': ('r3', end + 1)})
                     window.sent(0, answer, end + 1, end + 1)
                     if late:
                         window.sent(0, second, end - 5, end - 3)

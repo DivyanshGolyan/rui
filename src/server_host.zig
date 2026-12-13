@@ -652,6 +652,7 @@ pub const Probes = struct {
     pub fn writeTrace(self: *Probes, trace: *protocol.DiagnosticBuffer, publication: *?TestObservation.Publication) void {
         if (!self.hooks.phase_trace) return;
         if (publication.*) |*value| value.record(trace.slice());
+        if (self.hooks.observation_plan == .mixed_timing and self.observation != null) return;
         if (!stderr.tryAcquire()) {
             self.trace_lost.store(true, .release);
             return;
@@ -836,6 +837,17 @@ pub const Probes = struct {
         self.writeTrace(&trace, &publication);
     }
 
+    pub noinline fn traceAdmission(self: *Probes, binding: store_module.AttemptBinding, timing: store_module.Faults.AdmissionTiming) void {
+        var trace: protocol.DiagnosticBuffer = .{};
+        trace.appendFmt(
+            "{{\"rui_test_phase\":\"model_admitted\",\"at_ns\":\"{d}\",\"turn\":\"{d}\",\"operation\":\"{d}\",\"attempt\":\"{d}\",\"requested_ns\":\"{d}\",\"acquired_ns\":\"{d}\",\"released_ns\":\"{d}\"}}",
+            .{ nowNs(self.io), binding.turn_id, binding.operation_id, binding.attempt_ordinal, timing.requested_ns, timing.acquired_ns, timing.released_ns },
+        ) catch return;
+        var publication = self.beginObservation("model_admitted", null);
+        defer if (publication) |*value| value.finish();
+        self.writeTrace(&trace, &publication);
+    }
+
     pub inline fn tracePreparationAdvance(
         self: *Probes,
         phase: []const u8,
@@ -907,6 +919,12 @@ pub const Probes = struct {
             .{ nowNs(self.io), queued_after, binding.turn_id, binding.operation_id, binding.attempt_ordinal },
         ) catch return;
         self.writeTrace(&trace, &publication);
+    }
+
+    pub fn traceBashExit(self: *Probes, observation: bash.Execution.LeaderObservation, binding: store_module.ActionAttemptBinding) void {
+        if (observation == .none) return;
+        self.traceAction("bash_exit_observed", binding);
+        if (observation == .open_pipes) self.traceAction("bash_leader_observed_with_open_pipes", binding);
     }
 
     pub inline fn traceAction(self: *Probes, phase: []const u8, binding: store_module.ActionAttemptBinding) void {

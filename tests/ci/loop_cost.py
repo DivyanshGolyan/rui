@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
+import bash_timing
 import mixed_workload
 import mysql_cost
 
@@ -509,6 +510,9 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         store = root / "store"
         store.mkdir(mode=0o700)
         host_cpus, workload_cpus = cpus
+        trace = profile.endswith('-trace')
+        if trace and mysql is None:
+            raise ValueError('mixed tracing requires MySQL')
         speed = mixed_workload.PACE.get(profile)
         window = mixed_workload.Window(agents, speed) if speed else None
         model = Model(model_tls(root), PROFILES['bench'] if window else PROFILES[profile], window)
@@ -529,11 +533,12 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             os.sched_setaffinity(0, host_cpus)
         try:
             host, ready = host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"},
-                                                           timeout=60)
+                                                           observations="mixed_timing" if trace else None, timeout=60)
         finally:
             if workload_cpus is not None:
                 os.sched_setaffinity(0, workload_cpus)
-        cleanup.callback(host_process.stop_process, host, timeout=120)
+        serving = cleanup.enter_context(contextlib.ExitStack())
+        serving.callback(host_process.stop_process, host, timeout=120)
         for stream, name in ((host.stdout, "stdout"), (host.stderr, "stderr")):
             threading.Thread(target=drain, args=(stream, root / f"host.{name}"), daemon=True).start()
         threading.Thread(target=model.serve_forever, daemon=True).start()
@@ -635,6 +640,11 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                     f"SELECT m.response_id,m.resolution_code,COALESCE(a.resolution_code,'-') "
                     f"FROM {mysql.database}.model_call m LEFT JOIN {mysql.database}.action_operation a "
                     "ON a.parent_operation_id=m.operation_id"))
+            if trace:
+                rows = mysql.sql(f"SELECT response_id,operation_id FROM {mysql.database}.model_call")
+                operations = {rid: int(op) for rid, op in (row.split('\t') for row in rows.splitlines())}
+                serving.close()
+                run['bash_timing'] = bash_timing.checked(host.rui_observations.records, window, operations)
         return run
 
 
