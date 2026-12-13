@@ -114,11 +114,32 @@ pub const State = struct {
     field: Field = .input,
     area: union(enum) { main, list, settings_row, button: Target } = .main,
 
-    pasting: bool = false,
+    paste: enum { idle, forwarding, draining } = .idle,
     clipboard_generation: u64 = 0,
 
     pub fn inPaste(self: State) bool {
-        return self.pasting;
+        return self.paste != .idle;
+    }
+
+    pub const PasteEvent = enum { forward, reject, finish, input, intercepted_end };
+
+    pub fn framePaste(self: *State, event: PasteEvent) enum { pass, consume, ended } {
+        if (self.paste == .draining) {
+            if (event != .finish and event != .intercepted_end) return .consume;
+            self.paste = .idle;
+            return .ended;
+        }
+        switch (event) {
+            .forward => self.paste = .forwarding,
+            .reject => {
+                self.invalidateClipboardDestination();
+                self.paste = .draining;
+                return .consume;
+            },
+            .finish => self.paste = .idle,
+            .input, .intercepted_end => {},
+        }
+        return .pass;
     }
 
     pub fn signInOpen(self: State) bool {
@@ -149,7 +170,7 @@ pub const State = struct {
     }
 
     pub fn clipboardDestination(self: State) ?u64 {
-        if (!self.draftFocused() or self.pasting) return null;
+        if (!self.draftFocused() or self.inPaste()) return null;
         return self.clipboard_generation;
     }
 
@@ -323,7 +344,7 @@ pub fn sideBySide(width: u16) bool {
 }
 
 pub fn sidebarResizeAllowed(state: State, facts: Facts) bool {
-    return state.layer == .main and facts.wide and facts.session_open and !facts.frame.modal and !state.pasting;
+    return state.layer == .main and facts.wide and facts.session_open and !facts.frame.modal and !state.inPaste();
 }
 
 fn navigated(layer: Layer, page: Effects.Page) Effects {
@@ -428,20 +449,20 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         .key, .paste_start, .paste_end, .mouse => {},
     }
     switch (input) {
-        .paste_start => state.pasting = true,
-        .paste_end => state.pasting = false,
+        .paste_start => _ = state.framePaste(.forward),
+        .paste_end => _ = state.framePaste(.finish),
         else => {},
     }
     if (input == .mouse) switch (input.mouse) {
         .divider_press => return if (sidebarResizeAllowed(state.*, facts)) .{} else .{ .route = .swallow },
-        .click, .list_click, .chat_click => if (state.pasting) return .{ .route = .swallow },
+        .click, .list_click, .chat_click => if (state.inPaste()) return .{ .route = .swallow },
         .wheel, .motion => {},
     };
     if (state.layer == .sign_in) return .{ .route = .sign_in };
     if (input == .key and state.layer == .settings) {
         const page = facts.settings;
         const key = input.key;
-        if (state.pasting) return if (page.takes_paste) .{} else .{ .route = .swallow };
+        if (state.inPaste()) return if (page.takes_paste) .{} else .{ .route = .swallow };
         if (key.intent == .exit) return .{ .route = app_keys, .redraw = true };
         const closes = key.intent == .escape;
         if (closes and page.nested) return .{ .page = .back, .route = .swallow, .redraw = true };
@@ -460,9 +481,9 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         if (!page.takes_key) return .{ .route = app_keys, .redraw = true };
         return .{};
     }
-    if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and input.key.intent == .overview)
+    if (state.layer == .main and !state.inPaste() and input == .key and !(facts.frame.modal and facts.session_open) and input.key.intent == .overview)
         return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .list_origin = state.listFocused() or !facts.session_open } } };
-    if (input == .key and !state.pasting and !facts.frame.modal) {
+    if (input == .key and !state.inPaste() and !facts.frame.modal) {
         const move: ?Intent = if (facts.accepts_tab and state.area == .main and state.field == .input and input.key.intent == .next) null else if (input.key.intent) |intent| switch (intent) {
             .next, .previous => intent,
             .exit, .escape, .overview => null,
@@ -515,10 +536,10 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         return .{ .field = .input, .focus = .main, .redraw = true, .route = if (facts.session_open) .{ .session = .{ .under = .main, .pasted = true } } else .{ .overview = .{ .under = .main, .pasted = true } } };
     }
     if (state.layer != .main or input == .mouse) return .{};
-    const delivery: Effects.Delivery = .{ .under = .main, .pasted = state.pasting };
+    const delivery: Effects.Delivery = .{ .under = .main, .pasted = state.inPaste() };
     if (facts.frame.modal and facts.session_open) return .{ .route = .{ .session = delivery } };
-    if (state.listFocused()) return .{ .route = .{ .overview = .{ .under = .main, .pasted = state.pasting } } };
-    return .{ .route = if (facts.session_open) .{ .session = delivery } else .{ .overview = .{ .under = .main, .pasted = state.pasting } } };
+    if (state.listFocused()) return .{ .route = .{ .overview = .{ .under = .main, .pasted = state.inPaste() } } };
+    return .{ .route = if (facts.session_open) .{ .session = delivery } else .{ .overview = .{ .under = .main, .pasted = state.inPaste() } } };
 }
 
 pub fn currentFocus(state: State) Target {
@@ -695,7 +716,7 @@ pub fn sui4RootRouting() !void {
         const row = rows[matched.?];
         used[matched.?] = true;
         const pasting = event == .pasted_printable or event == .pasted_enter or event == .pasted_click or event == .paste_end;
-        var state: State = .{ .layer = Case.layer(layer), .pasting = pasting };
+        var state: State = .{ .layer = Case.layer(layer), .paste = if (pasting) .forwarding else .idle };
         const effects = step(&state, Case.facts(session, page, event), Case.input(event));
         const main_pane: Pane = if (session) .session else .overview;
         try std.testing.expectEqual(main_pane, backgroundPane(state, session, true));
@@ -707,7 +728,7 @@ pub fn sui4RootRouting() !void {
         });
         try std.testing.expectEqual(row.effects, effects);
         try std.testing.expectEqual(Case.layer(row.layer orelse layer), state.layer);
-        try std.testing.expectEqual(row.pasting orelse pasting, state.pasting);
+        try std.testing.expectEqual(row.pasting orelse pasting, state.inPaste());
     };
     for (used) |hit| try std.testing.expect(hit);
 
@@ -728,7 +749,7 @@ pub fn sui4RootRouting() !void {
     for (straddles) |expected| {
         try std.testing.expectEqual(expected.effects, step(&state, Case.facts(false, .plain, .enter), expected.input));
         try std.testing.expectEqual(Case.layer(expected.layer), state.layer);
-        try std.testing.expectEqual(expected.pasting, state.pasting);
+        try std.testing.expectEqual(expected.pasting, state.inPaste());
     }
 }
 
@@ -738,7 +759,7 @@ test "Settings gives exit keys to the app even while a form takes input" {
         for (input_to_paste) |takes_paste| {
             const facts: Facts = .{ .settings = .{ .takes_key = true, .takes_paste = takes_paste } };
             const input: Input = .{ .key = .{ .intent = exit } };
-            var state: State = .{ .layer = .settings, .pasting = true };
+            var state: State = .{ .layer = .settings, .paste = .forwarding };
             try std.testing.expectEqual(@as(Effects.Route, if (takes_paste) .pass else .swallow), step(&state, facts, input).route);
             _ = step(&state, facts, .paste_end);
             try std.testing.expectEqual(app_keys, step(&state, facts, input).route);
@@ -983,7 +1004,7 @@ test "App input admits the sidebar divider only in a wide chat without a cover, 
         const facts: Facts = .{ .wide = wide, .session_open = session_open, .frame = .{ .modal = modal }, .mouse_target = .input };
         const allowed = layer == .main and wide and session_open and !modal and !pasting;
         for ([_]Area{ .list, .main, .settings_row, .{ .button = .stop } }) |area| {
-            const start: State = .{ .layer = layer, .area = area, .field = .model, .pasting = pasting };
+            const start: State = .{ .layer = layer, .area = area, .field = .model, .paste = if (pasting) .forwarding else .idle };
             var state = start;
             const effect = step(&state, facts, .{ .mouse = .divider_press });
             try std.testing.expectEqual(allowed, sidebarResizeAllowed(start, facts));
@@ -995,7 +1016,7 @@ test "App input admits the sidebar divider only in a wide chat without a cover, 
 
 test "App input list focus routes every list event to its semantic owner and mouse returns focus" {
     for ([_]bool{ false, true }) |pasting| {
-        var state: State = .{ .area = .list, .pasting = pasting };
+        var state: State = .{ .area = .list, .paste = if (pasting) .forwarding else .idle };
         for ([_]Input{ .{ .key = .{ .intent = null } }, .paste_start, .paste_end }) |input| {
             const result = step(&state, .{ .session_open = true, .wide = true }, input);
             try std.testing.expect(result.route == .overview);
@@ -1057,7 +1078,7 @@ test "App input Tab never activates or edits and paste cannot traverse" {
     try std.testing.expectEqual(Target.settings_row, currentFocus(state));
     const activate = step(&state, facts, .{ .key = .{ .intent = null, .enter = true } });
     try std.testing.expectEqual(@as(?Target, .settings_row), activate.activate);
-    state.pasting = true;
+    state.paste = .forwarding;
     const pasted = step(&state, facts, .{ .key = .{ .intent = .next } });
     try std.testing.expect(pasted.activate == null and pasted.focus == null);
     try std.testing.expectEqual(Target.settings_row, currentFocus(state));
@@ -1086,7 +1107,7 @@ pub fn sui4PasteOwnership() !void {
         const overview = list_focused or !session_open;
         try std.testing.expectEqual(overview, start.route == .overview);
         try std.testing.expectEqual(!overview, start.route == .session);
-        try std.testing.expect(state.pasting);
+        try std.testing.expect(state.inPaste());
         for (paste) |_| {
             const text = step(&state, facts, .{ .key = .{ .printable = true } });
             try std.testing.expectEqual(start.route, text.route);
@@ -1094,14 +1115,14 @@ pub fn sui4PasteOwnership() !void {
         const end = step(&state, facts, .paste_end);
         try std.testing.expectEqual(std.meta.activeTag(start.route), std.meta.activeTag(end.route));
         const delivery = if (overview) end.route.overview else end.route.session;
-        try std.testing.expect(!delivery.pasted and !state.pasting);
+        try std.testing.expect(!delivery.pasted and !state.inPaste());
         try std.testing.expectEqual(list_focused, state.listFocused());
     };
 }
 
 test "Option session navigation routes main chords without taking paste or modal custody" {
     for ([_]Intent{.overview}) |intent| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |open| for ([_]bool{ false, true }) |focused| for ([_]bool{ false, true }) |pasted| for ([_]Layer{ .main, .settings, .{ .sign_in = .{ .over = .main } } }) |layer| {
-        var state: State = .{ .layer = layer, .area = if (focused) .list else .main, .pasting = pasted };
+        var state: State = .{ .layer = layer, .area = if (focused) .list else .main, .paste = if (pasted) .forwarding else .idle };
         const effects = step(&state, .{ .wide = wide, .session_open = open }, .{ .key = .{ .intent = intent } });
         if (layer == .sign_in) {
             try std.testing.expect(effects.route == .sign_in);
@@ -1118,7 +1139,7 @@ test "Option session navigation routes main chords without taking paste or modal
             } else try std.testing.expect(effects.route == .session);
         }
         try std.testing.expectEqual(focused, state.listFocused());
-        try std.testing.expectEqual(pasted, state.pasting);
+        try std.testing.expectEqual(pasted, state.inPaste());
         try std.testing.expect(effects.focus == null);
     };
 }
@@ -1177,7 +1198,7 @@ test "keys reach the draft only on the main screen's main area with the draft fi
     const areas = [_]Area{ .main, .list, .settings_row, .{ .button = .back } };
     for (layers) |layer| for (areas) |area| for (std.enums.values(Field)) |field| for ([_]bool{ false, true }) |pasting| {
         errdefer std.debug.print("layer={s} area={s} field={s} pasting={}\n", .{ @tagName(layer), @tagName(area), @tagName(field), pasting });
-        const state: State = .{ .layer = layer, .area = area, .field = field, .pasting = pasting, .clipboard_generation = 7 };
+        const state: State = .{ .layer = layer, .area = area, .field = field, .paste = if (pasting) .forwarding else .idle, .clipboard_generation = 7 };
         const draft = layer == .main and area == .main and field == .input;
         try std.testing.expectEqual(draft, state.draftFocused());
         try std.testing.expectEqual(if (draft and !pasting) @as(?u64, 7) else null, state.clipboardDestination());

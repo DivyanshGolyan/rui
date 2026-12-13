@@ -638,7 +638,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         },
     }
     const semantic = listKey(input, delivery);
-    if (!delivery.pasted and semantic == .action and semantic.action == .clear) self.cancelOpen();
+    if (!delivery.pasted and semantic == .action and semantic.action == .clear) try self.cancelDestination(ctx);
     const before = self.state.selection();
     try self.appNext(ctx, try self.event(.{ .input = .{
         .key = semantic,
@@ -723,7 +723,7 @@ fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bo
         .none => if (taken == .edit_key) return false,
         .append, .redraw, .refused => {},
     }
-    if (follow or outcome == .submit or (outcome == .action and outcome.action == .enter)) self.cancelOpen();
+    if (follow or outcome == .submit or (outcome == .action and outcome.action == .enter)) _ = self.stepOpen(.cancel);
     if (follow) self.app_sessions.followSelection();
     return true;
 }
@@ -902,7 +902,12 @@ fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void
 
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     const destination = next orelse return;
-    if (destination != .open and destination != .focus_chat and destination != .open_search) self.cancelOpen();
+    switch (destination) {
+        .open, .focus_chat, .open_search => {},
+        .open_settings, .choose_startup_model => if (self.root.switching == null) self.cancelOpen(),
+        .compose, .new_session => if (self.app_session == null) self.cancelOpen(),
+        .leave => self.cancelOpen(),
+    }
     switch (destination) {
         .leave => {
             self.root.closePresentations();
@@ -1828,7 +1833,7 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
     const first_run = self.signInIsFirstRun();
     if (!std.mem.eql(u8, self.options.store, activation.store.slice())) {
         std.debug.assert(self.worker.thread == null);
-        self.root.endSwitch();
+        self.cancelOpen();
         self.signed_in_store = activation.store;
         self.options.store = self.signed_in_store.slice();
     }
@@ -9062,7 +9067,7 @@ fn sui4CapturedPaste() !void {
     try std.testing.expectEqual(@as(usize, 0), overview.state.request_count);
     try std.testing.expectEqualStrings(text, overview.state.notice.?.bytes[0..overview.state.notice.?.len]);
 
-    overview.root.input.pasting = false;
+    overview.root.input.paste = .idle;
     for ([_]vxfw.Event{ enter, exit }) |input| {
         try appKey(overview, &ctx, input, .{ .under = .main, .pasted = true });
         try std.testing.expect(!ctx.quit);
@@ -9071,7 +9076,7 @@ fn sui4CapturedPaste() !void {
     }
 
     overview.root.input.layer = .settings;
-    overview.root.input.pasting = true;
+    overview.root.input.paste = .forwarding;
     try appKey(overview, &ctx, enter, .{ .under = .main, .pasted = false });
     try std.testing.expect(overview.app_session.?.frontend.?.isDraft());
     try std.testing.expectEqual(@as(usize, 1), overview.commands.queued().len);
@@ -10251,5 +10256,72 @@ test "navigation returns to the committed composer or chat on Escape and Search 
         if (!draft) try std.testing.expectEqualStrings(&source, restored.session);
         try std.testing.expectEqualStrings("unsent draft", restored.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), restored.input.composition().cursor);
+    };
+}
+
+test "navigation protects the pending origin behind Settings and during bracketed paste" {
+    const Origin = enum { list, chat, prospect };
+    const Phase = enum { confirm, activity, reveal };
+    for (std.enums.values(Origin)) |origin| for (std.enums.values(Phase)) |phase| {
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        const rig = fixture.rig;
+        const overview = rig.overview;
+        const root = &overview.root;
+        const source = try fixture.resumeHistoricalEmpty();
+        const target = if (origin == .chat) try EmptySessionOwner.seedHistoricalEmpty() else source;
+        if (origin != .chat) try fixture.leave();
+        if (origin == .prospect) {
+            try std.testing.expect(try rig.clickNewSession(140, 30) == null);
+            try std.testing.expect(try rig.settle() == null);
+        }
+        var shown = try rig.shown(140, 30);
+        defer shown.deinit();
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.appNext(&ctx, .{ .open = .{ .reference = target } });
+        if (phase != .confirm) try rig.finishOpen(&ctx);
+        if (phase == .reveal) {
+            const chat = fixture.frontend();
+            chat.reading.opening.on(.{ .landed = .opening });
+            chat.revealActivity(.{ .position = 17, .ordinal = 2 });
+        }
+        try std.testing.expect(root.switching != null);
+        try overview.appNext(&ctx, .open_settings);
+        try std.testing.expect(root.switching != null);
+        try rig.finishOpen(&ctx);
+        try std.testing.expect(root.input.settingsOpen());
+        try std.testing.expect(try rig.press("\x1b") == null);
+        var pending = try rig.shown(140, 30);
+        defer pending.deinit();
+        try std.testing.expect(root.input.onMain() and root.switching != null);
+        try std.testing.expectEqualStrings(@tagName(origin), @tagName(root.switching.?.handoff.view().destination_on_cancel));
+        try root.widget().captureEvent(&ctx, .paste_start);
+        try std.testing.expect(root.input.inPaste());
+        for ([_]vxfw.Event{
+            .{ .mouse = .{ .row = 0, .col = 32, .button = .left, .type = .press, .mods = .{} } },
+            .{ .key_press = .{ .codepoint = vaxis.Key.tab } },
+            .{ .key_press = .{ .codepoint = 'x' } },
+            .{ .key_press = .{ .codepoint = vaxis.Key.enter } },
+        }) |input| {
+            ctx.consume_event = false;
+            try root.widget().captureEvent(&ctx, input);
+            try std.testing.expect(ctx.consume_event);
+        }
+        const chat = fixture.frontend();
+        chat.reading.opening.on(.{ .landed = .opening });
+        if (phase == .reveal) {
+            try std.testing.expect(chat.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
+            try std.testing.expect(chat.asks.update(.{ .reveal_settled = chat.asks.asked(.feed) }) == .show_reveal);
+        }
+        var held = try rig.shown(140, 30);
+        defer held.deinit();
+        try std.testing.expect(root.switching != null);
+        try root.widget().captureEvent(&ctx, .paste_end);
+        var ready = try rig.shown(140, 30);
+        defer ready.deinit();
+        try std.testing.expect(!root.input.inPaste() and root.switching == null);
+        try std.testing.expectEqualStrings("", chat.input.composition().bytes);
+        try std.testing.expect(chat.submission.core.intent == null);
     };
 }
