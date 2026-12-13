@@ -204,7 +204,7 @@ Pass an AbortSignal as `signal` to end the iterator immediately, even while it w
 
 `ruicode/pi-durable` reads the chats of a [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable) app through that library's own `Storage` methods and lands each one in a Rui Session of its own, so a storage backend of your own works unchanged. It runs no pi-durable code: pass your already-open `Storage` and the `Context` your pi-durable gives it.
 
-One conversation is one Session, found by the same key on every run, so a run that stopped resumes where it left off and a run over conversations already imported sends nothing. Items the Host has no door for yet — a system prompt, a context head and image parts — are counted under the refusal that holds them, never dropped silently.
+One conversation is one Session, found by the same key on every run, so a run that stopped resumes where it left off and a run over conversations already imported sends nothing.
 
 ```ts
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -223,6 +223,19 @@ run.failed; // conversations a later run retries
 ```
 
 Pass the same `session` spec on every run of a namespace: a Session is found by its idempotency key, and the Host refuses a repeat of a key whose content changed.
+
+For each completed scan the importer checks this balance before requesting a seal. A mismatch fails the conversation.
+
+```ts
+scan.scanned === scan.consumed + skipped.customKind + skipped.displayOnly
+    + skipped.emptyItem + skipped.unmatchedResult
+```
+
+Compare `scan.scanned` with an independent count of entries visible to that conversation in the same source snapshot. A fork includes its inherited prefix. A resume scans the whole view again. An already sealed import returns `scan: null`, while a completed empty scan reports two zeros. `readConversation` reports `null` until its items are exhausted.
+
+Each folded tool result counts as a consumed entry. `sent` counts items sent this run and `landed` counts items across runs. Check `skipped.reasoning`, `call`, `foreignImage` and `contextEdits` separately for missing parts or edits. `droppedReasoning` covers only the Host's drops from this run's sends.
+
+Check `failed` and `sealed` as well. The balance cannot detect omissions by storage or changed content at previously landed ordinals. A seal checks item count. Neither check establishes lossless transfer or justifies deleting the source.
 
 The same run from a shell is `npx ruicode-pi-durable-import --plan ./import-plan.mjs`, whose plan module default-exports the `storage`, `context`, `settings`, `session` and `namespace` above, or a function returning them. Run it with `--help` for the rest.
 

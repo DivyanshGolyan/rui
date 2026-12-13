@@ -14,11 +14,9 @@ import {
 } from "./storage.ts";
 
 /**
- * Why a translation or an import left something behind, and how often. Each reason names its
- * owner: the **source**, where pi-durable recorded something the hub cannot say, or the **Host**,
- * where the hub says it and `src/server_import.zig` has no Store door for it yet. The Host's
- * reasons stay zero in a plain translation, which yields those items; `importConversation` counts
- * them as it leaves them out.
+ * `customKind`, `displayOnly`, `emptyItem` and `unmatchedResult` each count whole entries.
+ * `reasoning`, `call`, `foreignImage` and `contextEdits` count parts or edits, possibly several
+ * per entry, even on a skipped entry. Host reasoning drops are reported separately.
  */
 export interface PiSkipped {
 	/** Source: an entry of a kind this spoke does not map, such as an app's own `defineEntry` kind. */
@@ -42,6 +40,17 @@ export interface PiSkipped {
 	/** Source: one `EntryRecord.edits` override, which changes what an earlier entry gave the
 	 * model. The hub has no member for one. */
 	contextEdits: number;
+}
+
+export const ENTRY_SKIPS = ["customKind", "displayOnly", "emptyItem", "unmatchedResult"] as const;
+export const PART_SKIPS = ["reasoning", "call", "foreignImage", "contextEdits"] as const;
+const partitioned: [Exclude<keyof PiSkipped, (typeof ENTRY_SKIPS)[number] | (typeof PART_SKIPS)[number]>] extends [never] ? true : never = true;
+void partitioned;
+
+/** Counts for a completed scan of one conversation's visible entries. */
+export interface PiScan {
+	readonly scanned: number;
+	readonly consumed: number;
 }
 
 /** A fresh count, every reason at zero. */
@@ -93,6 +102,20 @@ export class PiTranslator {
 	#next = 0;
 	#held: Held | undefined;
 	readonly #marks: Mark[] = [];
+
+	/** Entries accepted so far, including each result folded into an assistant item. */
+	get consumed(): number {
+		return this.#marks.length;
+	}
+
+	/** Check the translation against the number of visible entries the reader saw. */
+	verifyScan(scanned: number): PiScan {
+		const skipped = ENTRY_SKIPS.reduce((sum, reason) => sum + this.skipped[reason], 0);
+		if (scanned !== this.consumed + skipped) {
+			throw new Error(`pi-durable entry mismatch: scanned ${scanned}, consumed ${this.consumed}, skipped ${skipped}`);
+		}
+		return { scanned, consumed: this.consumed };
+	}
 
 	/** The items `entry` completes, which may be none. */
 	push(entry: PiEntryRecord): TranscriptItem[] {
@@ -258,12 +281,12 @@ export class PiTranslator {
 }
 
 /** Translates `entries`, in ascending id order, into one conversation's items and what it skipped. */
-export function translate(entries: Iterable<PiEntryRecord>): { items: TranscriptItem[]; skipped: PiSkipped } {
+export function translate(entries: Iterable<PiEntryRecord>): { items: TranscriptItem[]; skipped: PiSkipped; consumed: number } {
 	const translator = new PiTranslator();
 	const items: TranscriptItem[] = [];
 	for (const entry of entries) items.push(...translator.push(entry));
 	items.push(...translator.end());
-	return { items, skipped: translator.skipped };
+	return { items, skipped: translator.skipped, consumed: translator.consumed };
 }
 
 function single<T extends PiMessage>(entry: PiEntryRecord, role: T["role"]): T | undefined {

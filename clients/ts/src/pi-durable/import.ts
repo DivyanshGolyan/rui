@@ -5,7 +5,7 @@ import { RuiRequestError } from "../errors.ts";
 import type { ImportedHistory, ImportHistoryOptions, ImportSource, TranscriptItem } from "../history-import.ts";
 import type { SessionCreate } from "../sessions.ts";
 import { PI_DURABLE_SYSTEM, PI_DURABLE_TARGET, type PiCursor, type PiStorage } from "./storage.ts";
-import { addSkipped, noneSkipped, PiTranslator, type PiSkipped } from "./transcript.ts";
+import { addSkipped, noneSkipped, PiTranslator, type PiScan, type PiSkipped } from "./transcript.ts";
 
 const PAGE = 256;
 
@@ -63,6 +63,8 @@ export interface PiConversationImport {
 	readonly importId: string;
 	/** The import ended, so the Session takes Messages. */
 	readonly sealed: boolean;
+	/** Full visible history, including the prefix on resume. Null when already sealed without a scan. */
+	readonly scan: PiScan | null;
 	/** Items this run sent. Zero when an earlier run had sealed the import. */
 	readonly sent: number;
 	/** Items the import holds, this run's and every earlier run's. */
@@ -87,6 +89,8 @@ export interface PiImportAll {
 
 /** One conversation read: its items, and what the read left behind. */
 export interface PiRead {
+	/** Null until the reader exhausts and verifies the scan. */
+	readonly scan: PiScan | null;
 	/** The conversation's `transcript/1` items, in the order its model saw them. */
 	readonly items: AsyncIterable<TranscriptItem>;
 	/** Filled as `items` is pulled, and complete once it is exhausted. */
@@ -145,19 +149,23 @@ export async function* listConversations(storage: PiStorage, options: PiImportOp
  */
 export function readConversation(storage: PiStorage, conversationId: number, options: PiImportOptions): PiRead {
 	const translator = new PiTranslator();
+	let scan: PiScan | null = null;
 	const limit = options.pageSize ?? PAGE;
 	async function* items(): AsyncGenerator<TranscriptItem> {
+		let scanned = 0;
 		let cursor: PiCursor | undefined;
 		for (;;) {
 			options.signal?.throwIfAborted();
 			const page = await storage.scanEntries({ conversationId, order: "ascending" }, limit, cursor, options.context);
+			scanned += page.items.length;
 			for (const entry of page.items) yield* translator.push(entry);
 			if (page.next === undefined) break;
 			cursor = page.next;
 		}
 		yield* translator.end();
+		scan = translator.verifyScan(scanned);
 	}
-	return { items: items(), skipped: translator.skipped };
+	return { items: items(), skipped: translator.skipped, get scan() { return scan; } };
 }
 
 /**
@@ -191,7 +199,7 @@ export async function importConversation(
 	});
 	return {
 		conversationId, namespace, session: session.id, importId: imported.importId, sealed: imported.sealed,
-		sent: imported.sent, landed: imported.landed, droppedReasoning: imported.droppedReasoning, skipped: read.skipped,
+		scan: read.scan, sent: imported.sent, landed: imported.landed, droppedReasoning: imported.droppedReasoning, skipped: read.skipped,
 	};
 }
 
