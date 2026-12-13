@@ -1,7 +1,6 @@
 const std = @import("std");
 const content_domain = @import("content.zig");
 const agents_md = @import("agents_md.zig");
-const model_admission = @import("model_admission.zig");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
 const connection = @import("../../connection.zig");
@@ -48,6 +47,31 @@ pub const in_batch = blk: {
 const proposal_items = "WHERE item.operation_id=active.operation_id AND item.item_ordinal>=0 AND item.session_ref=active.session_ref AND item.item_kind=3";
 const proposal_actions = "LEFT JOIN action_operation action ON action.parent_operation_id=item.operation_id AND action.session_ref=item.session_ref AND action.call_ordinal=item.call_ordinal " ++ proposal_items;
 
+fn appliedFrontierSql(comptime session: []const u8) []const u8 {
+    return "coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1)";
+}
+
+pub fn unappliedInstructionsSql(comptime session: []const u8) []const u8 {
+    return "r.session_ref=" ++ session ++ " AND r.revision>" ++ appliedFrontierSql(session) ++ " AND r.instructions_updated=1";
+}
+
+pub fn pendingInstructionsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
+    return unappliedInstructionsSql(session) ++ " AND r.revision<=" ++ revision;
+}
+
+pub fn instructionsBytesSql(comptime where: []const u8) []const u8 {
+    return "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++ "WHERE " ++ where ++ ")";
+}
+
+pub fn changedSinceStoredBaseSql(comptime session: []const u8, comptime base: []const u8) []const u8 {
+    return "(" ++ base ++ "=0 OR EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
+        "AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ base ++ ") " ++
+        "OR EXISTS(SELECT 1 FROM model_output_item item @index(model_output_history) " ++
+        "CROSS JOIN model_call suffix ON suffix.operation_id=item.operation_id " ++
+        "WHERE item.session_ref=" ++ session ++ " AND suffix.session_ref=" ++ session ++ " AND suffix.purpose=0 " ++
+        "AND item.session_position>" ++ base ++ "))";
+}
+
 pub fn stoppedSql(comptime sessions: []const u8) []const u8 {
     return "stopped AS (SELECT session_ref,max(admission_cutoff) AS cutoff FROM command WHERE session_ref" ++ sessions ++ " GROUP BY session_ref)";
 }
@@ -69,9 +93,9 @@ pub const session_facts = rsql.Read(.{
         "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN attempt_ordinal=0 THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last,coalesce(queued.skills,0) AS queued_skills," ++
         "coalesce(queued.message_bytes,0) AS message_bytes,coalesce(queued.message_parts,0) AS message_parts,coalesce(queued.skill_bytes,0) AS skill_bytes," ++
-        "NOT " ++ model_admission.changedSinceStoredBaseSql("s.session_ref", "coalesce(state.context_base_position,0)") ++ " AS at_base," ++
-        "CASE WHEN s.revision=1 THEN 0 ELSE (SELECT count(*) FROM session_revision r WHERE " ++ model_admission.pendingInstructionsSql("s.session_ref", "s.revision") ++ ") END AS instructions," ++
-        "CASE WHEN s.revision=1 THEN 0 ELSE " ++ model_admission.instructionsBytesSql(model_admission.unappliedInstructionsSql("s.session_ref")) ++ " END AS instructions_bytes," ++
+        "NOT " ++ changedSinceStoredBaseSql("s.session_ref", "coalesce(state.context_base_position,0)") ++ " AS at_base," ++
+        "CASE WHEN s.revision=1 THEN 0 ELSE (SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") END AS instructions," ++
+        "CASE WHEN s.revision=1 THEN 0 ELSE " ++ instructionsBytesSql(unappliedInstructionsSql("s.session_ref")) ++ " END AS instructions_bytes," ++
         agents_md.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
         agents_md.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
         "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++

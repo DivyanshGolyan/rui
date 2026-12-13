@@ -42,6 +42,7 @@ const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
 const historical_domain = @import("historical.zig");
 const history_floor_domain = @import("history_floor.zig");
+const session_facts = @import("session_facts.zig");
 const model_admission_domain = @import("model_admission.zig");
 const StoredContext = model_admission_domain.StoredContext;
 const replay_wire = @import("replay_wire.zig");
@@ -751,7 +752,7 @@ const settle_facts = rsql.Read(.{
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
         "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
-        "CASE WHEN o.purpose=1 THEN NOT " ++ model_admission_domain.changedSinceStoredBaseSql("o.session_ref", "o.admission_position") ++ " ELSE 0 END AS unchanged," ++
+        "CASE WHEN o.purpose=1 THEN NOT " ++ session_facts.changedSinceStoredBaseSql("o.session_ref", "o.admission_position") ++ " ELSE 0 END AS unchanged," ++
         "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts " ++
         "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "LEFT JOIN tool_set offered ON offered.tool_set_id=o.tool_set_id " ++
