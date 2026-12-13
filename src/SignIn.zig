@@ -559,6 +559,7 @@ fn formEvent(self: *Self, field: core.Field, input: vxfw.Event, pasting: bool) !
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (input == .tick) return self.advance(ctx);
+    if (input == .mouse_enter or input == .mouse_leave) return;
     defer ctx.consumeEvent();
     if (try self.pasteEvent(ctx, input)) return;
     switch (input) {
@@ -2488,6 +2489,17 @@ test "Sign-in provider names remain complete in both choosers at narrow and wide
         const text = try testingText(surface, arena.allocator());
         for ([_][]const u8{ "ChatGPT  ", "OpenAI API key  ", "Custom connection  " }) |label| try std.testing.expect(std.mem.indexOf(u8, text, label) != null);
     };
+}
+
+test "Sign-in hover preserves event consumption across layout" {
+    var page: Self = .{};
+    for ([_]bool{ true, false }) |consumed| {
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty, .consume_event = consumed };
+        try page.widget().handleEvent(&ctx, .mouse_enter);
+        try std.testing.expectEqual(consumed, ctx.consume_event);
+        try page.widget().handleEvent(&ctx, .mouse_leave);
+        try std.testing.expectEqual(consumed, ctx.consume_event);
+    }
 }
 
 test "Sign-in keyboard can choose a visible provider before the highlight redraws" {
