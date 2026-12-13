@@ -1,5 +1,5 @@
 from terminal_screen import (ESCAPE, PLACEHOLDER, DIVIDER_GLYPHS, PANE_COLUMN, cell_width, chat_footer_row,
-                             composer_box, composer_bounds, composer_line, footer_text, split_pane_row)
+                             composer_box, composer_bounds, composer_line, footer_text, split_pane_row, fence_key)
 import json
 import os
 import re
@@ -12,6 +12,7 @@ import canonical_fixture
 from host_process import WaitTimeout, dispose_all, screen_fixture_root, stop_process
 from human_cli_fixture import (
     chat_content_row,
+    draining,
     footer_click,
     conversation_text,
     keyed_frame,
@@ -70,6 +71,7 @@ class Chrome:
         self.callers = []
         self.renderers = {}
         self.descriptors = []
+        self.fence = 0
 
     def __enter__(self):
         self.host = fixture.start_host(self.store, f"http://127.0.0.1:{self.endpoint.server_port}/responses")
@@ -85,6 +87,14 @@ class Chrome:
         )
         if kind is None:
             shutil.rmtree(self.state)
+
+    def send_while_held(self, master, keys):
+        self.fence += 1
+        os.write(master, keys + fence_key(self.fence))
+
+    def await_release(self, master):
+        capture = terminal_capture(master)
+        fixture.wait_for(draining(master, lambda: capture.settled == self.fence), "chat settled after held read")
 
     def session(self, permission="bypass", model="gpt-6-sol"):
         flags = ("--reasoning-effort", "high") if model == "gpt-6.1-terra" else ()
@@ -197,6 +207,203 @@ def configure_refresh_case():
     print("session chrome: a pending Current refresh does not display stale settings for a send", flush=True)
 
 
+def sidebar_click(frame, label):
+    for row, line in enumerate(frame.splitlines(), 1):
+        left = split_pane_row(line)[0] or line
+        if label in left:
+            col = left.index(label) + 1
+            return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()
+    raise AssertionError((label, frame))
+
+
+def sidebar_switch_case():
+    chats = (("alpha", "FIRST 東京 BODY"), ("beta", "SECOND BODY"), ("gamma", "THIRD BODY"))
+    replies = [fixture.sse_answer(label, "reason-" + label, "message-" + label, body)[0] for label, body in chats]
+    with Chrome("rui-switch.", replies) as chrome:
+        verify_private_chrome(chrome)
+        sessions = {}
+        for label, _ in chats:
+            session = sessions[label] = chrome.session()
+            args = ("--store", chrome.store, "--session", session)
+            private_chrome_command(chrome, "session", "configure", *args, "--label", label)
+            private_chrome_command(chrome, "session", "send", *args, input="seed")
+            fixture.wait_for(lambda: json.loads(private_chrome_command(chrome, "session", "inspect", *args))
+                             ["work"]["state"]["kind"] == "finished", "seeded Session finished")
+        master, caller, screen = chrome.open(sessions["alpha"], lambda frame:
+            chats[0][1] in frame and all(label in frame for label, _ in chats), columns=120)
+        draft = chrome.frame(master, b"saved draft", lambda frame: composing(frame, "saved draft"))
+        captured, release = threading.Event(), threading.Event()
+
+        def hold_destination(record):
+            if sessions["beta"].encode() not in record:
+                return True
+            captured.set()
+            release.wait(30)
+            return False
+
+        def visible(frame):
+            assert "Chat still opening." not in frame, "sidebar switch showed the full overview"
+            bodies = [label for label, body in chats if body in frame]
+            assert len(bodies) == 1, "sidebar switch cleared or mixed conversations"
+            assert "LEAK" not in frame and "PASTED" not in frame, "input reached a hidden composer"
+            return bodies[0]
+
+        for route in ("/v1/inspect-session", "/v1/activity-page"):
+            captured.clear()
+            release.clear()
+            proxy = canonical_fixture.ReplyProxy(chrome.host, route, lambda response: response, before_forward=hold_destination)
+            try:
+                capture = terminal_capture(master)
+                capture.listener = lambda frame, *_: visible(frame)
+                chrome.send_while_held(master, sidebar_click(draft, "beta"))
+                fixture.wait_for(draining(master, captured.is_set), "pending beta read")
+                assert visible(capture.completed) == "alpha"
+                stale = b"\x1b[<0;78;23M\x1b[<0;78;23mLEAK\x1b[200~PASTED\x1b[201~\r"
+                chrome.frame(master, stale, lambda frame:
+                    visible(frame) == "alpha" and "Input ignored while opening chat." in frame)
+                latest = sidebar_click(draft, "gamma")
+
+                def arrived(frame):
+                    active = visible(frame)
+                    assert active != "beta", "an obsolete choice replaced the visible conversation"
+                    return active == "gamma"
+                switched = chrome.frame(master, latest, arrived)
+                assert composing(switched, "") and not proxy.mutations
+            finally:
+                release.set()
+                proxy.close()
+            chrome.await_release(master)
+            draft = chrome.frame(master, sidebar_click(switched, "alpha"), lambda frame: visible(frame) == "alpha")
+            assert composing(draft, "saved draft")
+        beta = chrome.frame(master, sidebar_click(draft, "beta"), lambda frame: visible(frame) == "beta")
+        assert "Input ignored" not in beta
+        chrome.frame(master, b"other draft", lambda frame: composing(frame, "other draft"))
+        draft = chrome.frame(master, sidebar_click(beta, "alpha"), lambda frame: visible(frame) == "alpha")
+        for route in ("/v1/inspect-session", "/v1/activity-page"):
+            for rapid in (False, True):
+                captured.clear()
+                release.clear()
+                replacing = threading.Event()
+
+                def hold_both(record):
+                    if sessions["gamma"].encode() in record:
+                        replacing.set()
+                        release.wait(30)
+                        return False
+                    return hold_destination(record)
+
+                proxy = canonical_fixture.ReplyProxy(chrome.host, route, lambda response: response, before_forward=hold_both)
+                try:
+                    capture.listener = lambda frame, *_: visible(frame)
+                    chrome.send_while_held(master, sidebar_click(draft, "beta"))
+                    fixture.wait_for(draining(master, captured.is_set), "pending beta before Escape")
+                    if rapid:
+                        chrome.send_while_held(master, sidebar_click(draft, "gamma"))
+                        fixture.wait_for(draining(master, replacing.is_set), "pending gamma before Escape")
+                    draft = chrome.frame(master, ESCAPE, lambda frame:
+                        visible(frame) == "alpha" and composing(frame, "saved draft") and capture.frame.visible)
+                finally:
+                    release.set()
+                    proxy.close()
+                chrome.await_release(master)
+        beta = chrome.frame(master, sidebar_click(draft, "beta"), lambda frame: visible(frame) == "beta")
+        assert composing(beta, "other draft")
+        chrome.leave(master, caller)
+
+
+def search_landing_case():
+    messages = ["historicalneedle", *(f"recent{i}" for i in range(10)), "sourcebody"]
+    replies = [fixture.sse_answer(text, "reason-" + text, "message-" + text, text)[0] for text in messages]
+    with Chrome("rui-landing.", replies) as chrome:
+        verify_private_chrome(chrome)
+        target, source = chrome.session(), chrome.session()
+        for index, text in enumerate(messages):
+            session = source if text == "sourcebody" else target
+            args = ("--store", chrome.store, "--session", session)
+            private_chrome_command(chrome, "session", "send", *args, input=f"turn {index}")
+            fixture.wait_for(lambda: json.loads(private_chrome_command(chrome, "session", "inspect", *args))
+                             ["work"]["state"]["kind"] == "finished", "search fixture finished")
+        master, caller, _ = chrome.open(source, lambda frame: "sourcebody" in frame, columns=130, height=28)
+        chrome.frame(master, b"\x13historicalneedle", lambda frame: "Assistant · historicalneedle" in frame)
+        captured, release = threading.Event(), threading.Event()
+
+        def hold_reveal(record):
+            page = json.loads(record)
+            if page.get("session") == target and page.get("direction") == "backward" and page.get("limit") == "8":
+                captured.set()
+                return release.wait(30)
+            return True
+
+        panes = []
+        def observe(frame, *_):
+            panes.append("\n".join(row[PANE_COLUMN:] for row in frame.splitlines()))
+
+        proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/activity-page", lambda response: response,
+                                             before_forward=hold_reveal)
+        try:
+            capture = terminal_capture(master)
+            capture.listener = observe
+            chrome.send_while_held(master, b"\r")
+            fixture.wait_for(draining(master, captured.is_set), "historical reveal requested")
+            observe(capture.completed)
+            release.set()
+            fixture.wait_for(draining(master, lambda: "historicalneedle" in panes[-1]), "requested hit visible in chat")
+            chrome.await_release(master)
+            assert all(("sourcebody" in pane) != ("historicalneedle" in pane) and "recent9" not in pane for pane in panes), \
+                "search exposed an empty or unrelated page before the requested hit"
+        finally:
+            release.set()
+            proxy.close()
+        chrome.leave(master, caller)
+
+
+def compact_navigation_case():
+    replies = [fixture.sse_answer(label, "reason-" + label, "message-" + label, label + " body")[0]
+               for label in ("alpha", "beta")]
+    with Chrome("rui-compact.", replies) as chrome:
+        verify_private_chrome(chrome)
+        sessions = {}
+        for label in ("alpha", "beta"):
+            session = sessions[label] = chrome.session()
+            args = ("--store", chrome.store, "--session", session)
+            private_chrome_command(chrome, "session", "configure", *args, "--label", label)
+            private_chrome_command(chrome, "session", "send", *args, input="seed")
+            fixture.wait_for(lambda: json.loads(private_chrome_command(chrome, "session", "inspect", *args))
+                             ["work"]["state"]["kind"] == "finished", "compact fixture finished")
+        master, caller, _ = chrome.open(sessions["alpha"], lambda frame: "alpha body" in frame, columns=75, height=28)
+        listing = chrome.frame(master, ESCAPE, lambda frame: "Archived" in frame and "beta" in frame)
+        captured, release = threading.Event(), threading.Event()
+
+        def hold(record):
+            if sessions["beta"].encode() not in record:
+                return True
+            captured.set()
+            return release.wait(30)
+
+        proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/activity-page", lambda response: response, before_forward=hold)
+        try:
+            frames = []
+            capture = terminal_capture(master)
+            capture.listener = lambda frame, *_: frames.append(frame)
+            click = sidebar_click(listing, "beta")
+            chrome.send_while_held(master, click)
+            fixture.wait_for(draining(master, captured.is_set), "compact Activity held")
+            chrome.send_while_held(master, click + b"blocked")
+            fixture.wait_for(draining(master, lambda: "Input ignored" in capture.completed or "Opening…" in capture.completed),
+                             "input during repeated selection")
+            assert all("Search" in frame and "New" in frame and "Archived" in frame for frame in frames), \
+                "compact chat selection replaced or rearranged list controls"
+            release.set()
+            destination = chrome.frame(master, b"", lambda frame: "beta body" in frame and composing(frame, ""))
+            chrome.await_release(master)
+            assert "Chat still opening." not in destination and "Input ignored" not in destination, "stale opening notice"
+            assert not proxy.mutations
+        finally:
+            release.set()
+            proxy.close()
+        chrome.leave(master, caller)
+
+
 def configure_receipt_case():
     def draft_visible(frame):
         box = composer_box(frame)
@@ -247,14 +454,6 @@ def configure_receipt_case():
                                           not footer(frame).endswith(("enter retry · esc close", "enter edit · esc close")))
             finally:
                 proxy.close()
-
-            def sidebar_click(frame, label):
-                for row, line in enumerate(frame.splitlines(), 1):
-                    left = split_pane_row(line)[0] or line
-                    if label in left:
-                        col = left.index(label) + 1
-                        return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()
-                raise AssertionError((label, frame))
 
             switched = chrome.frame(master, sidebar_click(second, "other-config"),
                                     lambda frame: composing(frame, "") and "other-config" in frame)
@@ -322,6 +521,9 @@ def sidebar_resize_case():
 
 
 def main():
+    sidebar_switch_case()
+    search_landing_case()
+    compact_navigation_case()
     sidebar_resize_case()
     configure_refresh_case()
     configure_receipt_case()

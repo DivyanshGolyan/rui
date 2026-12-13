@@ -1289,7 +1289,7 @@ pub const Binding = struct {
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
 
-pub const Laid = struct { size: Size, sidebar: ?[4]u64 = null, list_focused: bool = false, card: bool = false, host_line: bool = false };
+pub const Laid = struct { size: Size, pending_footer: bool = false, sidebar: ?[4]u64 = null, list_focused: bool = false, card: bool = false, host_line: bool = false };
 
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
 
@@ -1692,6 +1692,7 @@ pub const State = struct {
 
     size: Size = .{},
     card: bool = false,
+    pending_footer: bool = false,
     sidebar: ?[4]u64 = null,
     list_focused: bool = false,
     startup: Startup = .{},
@@ -2655,6 +2656,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.size = frame.size;
             state.card = frame.card;
             state.host_line = frame.host_line;
+            state.pending_footer = frame.pending_footer;
             state.list_focused = frame.list_focused;
             if (!std.meta.eql(state.sidebar, frame.sidebar)) {
                 state.sidebar = frame.sidebar;
@@ -5123,7 +5125,7 @@ pub fn controls(arena: Allocator, state: *const State, keys_in_list: bool, width
     const open = searchPresentation(state) != null;
     const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
     const new: Button = .{ .icon = if (caps.unicode) new_icon else "+", .word = "New", .room = "New".len };
-    const worded = state.conversing == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
+    const worded = state.sidebar == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;
     const new_at = width -| 1 -| new.cells(worded);
     const search_at = new_at -| @as(usize, if (worded) 3 else 2) -| search.cells(worded);
     const plus = lit.control(.{ .cursor = lit.cursor(state.cursor.selected == .new_session, keys_in_list) });
@@ -5178,7 +5180,7 @@ pub fn newestEmpty(rows: []const Row, binding: ?Default) ?Reference {
 }
 
 pub fn footerShown(state: *const State) bool {
-    return footerRight(state).len > 0 or footerNotice(state) != null;
+    return state.pending_footer or footerRight(state).len > 0 or footerNotice(state) != null;
 }
 
 pub fn footerRight(state: *const State) []const u8 {

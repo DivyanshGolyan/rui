@@ -168,6 +168,7 @@ live: struct {
 unseen: feed_reads.Unseen = .{},
 open_group: @import("activity_group.zig").OpenGroup = .{},
 asks: Asks = .{},
+interrupted_reveal: ?u64 = null,
 presence: departure.Presence = .here,
 notice: session_chrome.Board(notice_capacity) = .{},
 clear_arm: session_keys.ClearArm = .{},
@@ -504,6 +505,11 @@ fn cancelPointerSelection(raw: *anyopaque) void {
     _ = self.cancelSelections(.selection);
 }
 
+fn presentable(raw: *anyopaque) bool {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return !self.reading.opening.owing() and (self.asks.reveal == .none or self.app_consent.asking());
+}
+
 fn hiddenFrame(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.app_content.retireFrame();
@@ -560,7 +566,7 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
     return .{ .len = candidates.len, .modal = self.panel.covers(self.app_info.standaloneOpen()) };
 }
 
-pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
+pub fn attach(self: *Self, hooks: AppHooks) Root.Attachment {
     self.app_hooks = hooks;
     if (hooks.notice) |said| self.notice.update(.{ .post = said }) else self.notice.update(.withdraw);
     hooks.root.ownSessionFocus(.{ .context = self, .changed = focusChanged, .cancel_footer_choice = cancelFooterChoice, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } });
@@ -575,7 +581,11 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
     self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .tools = chromeClick(.tools), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .connection = chromeClick(.{ .footer = .connection }), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
-    return self.widget();
+    return self.rootAttachment();
+}
+
+fn rootAttachment(self: *Self) Root.Attachment {
+    return .{ .widget = self.widget(), .readiness = .{ .staged = presentable }, .keys = self.keyOwner() };
 }
 
 fn toPanel(self: *Self, event: chat_panel.Panel.Event) void {
@@ -1575,6 +1585,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.screen.showFile(self.init.io, self.files.action, .action);
+        if (self.asks.reveal != .none) self.interrupted_reveal = self.asks.generation;
         self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input().invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
@@ -1652,7 +1663,10 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         break :note if (self.submission.facts().pendingNote()) note else null;
     } else null;
     self.app_document.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
-    self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
+    const finding = struct {
+        const line: vxfw.Text = .{ .text = "Finding message…" };
+    };
+    self.app_body.shown = if (screen.view != .feed) self.app_document.widget() else if (self.asks.reveal != .none and self.interrupted_reveal == self.asks.generation) finding.line.widget() else self.app_content.widget();
     const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
     const keyboard = self.app_hooks.root.input().draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());
@@ -1805,7 +1819,7 @@ test "App Session retains the draft across a permission card arriving during pas
     };
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
     var caps: Caps = .{ .depth = .none };
-    const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
+    const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps }).widget;
     self.reading.opening.on(.{ .landed = .opening });
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
@@ -2114,7 +2128,7 @@ test "App Session link click leaves for the peer only where Esc would leave" {
     Hooks.left = null;
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
     var caps: Caps = .{ .depth = .none };
-    const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
+    const widget_ = self.attach(.{ .root = .of(&root), .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps }).widget;
     self.reading.opening.on(.{ .landed = .opening });
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
@@ -2598,6 +2612,11 @@ fn slashCommand(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
         },
         .unknown => self.unknownCommand(text),
     }
+}
+
+pub fn cancelOpening(self: *Self, ctx: *vxfw.EventContext) !void {
+    _ = try self.requestLeave(null, .close, null);
+    try self.depart(ctx);
 }
 
 pub fn newSession(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -4794,8 +4813,9 @@ const HeldFrontend = struct {
         held.self.pace.next_ns = std.math.maxInt(i96);
         held.self.submission.environment = .empty;
         const child = held.self.attach(.{ .drafts = drafts, .root = .of(&held.root), .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen, .caps = &held.caps, .keep_image = keepImage });
-        held.root.session = child;
-        held.root.session_keys = held.self.keyOwner();
+        held.root.session = child.widget;
+        held.root.session_keys = child.keys;
+        held.root.session_readiness = child.readiness;
         return held;
     }
 
@@ -7927,7 +7947,7 @@ const ChromeFixture = struct {
         }.line;
         fixture.self.begin(init_, "unused", "k7m2qx", "unused", .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page }, undefined, undefined, undefined, fixture.screen, &fixture.interrupted, lender);
         fixture.root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-        fixture.widget = fixture.self.attach(.{ .root = .of(&fixture.root), .context = fixture.self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &fixture.caps });
+        fixture.widget = fixture.self.attach(.{ .root = .of(&fixture.root), .context = fixture.self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &fixture.caps }).widget;
         fixture.self.reading.opening.on(.{ .landed = .opening });
         fixture.screen.feed.at_end = true;
         fixture.screen.feed.at_start = true;
@@ -7956,7 +7976,7 @@ const ChromeFixture = struct {
 
     fn press(fixture: *ChromeFixture, key: vaxis.Key) !void {
         testEnsureQueue(fixture.self);
-        if (fixture.root.session == null) try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
+        if (fixture.root.session == null) try fixture.root.openSession(&fixture.ctx, fixture.self.rootAttachment());
         fixture.ctx.consume_event = false;
         const phase = fixture.ctx.phase;
         defer fixture.ctx.phase = phase;
@@ -7970,7 +7990,7 @@ const ChromeFixture = struct {
 
     fn clickDetails(fixture: *ChromeFixture) !void {
         testEnsureQueue(fixture.self);
-        if (fixture.root.session == null) try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
+        if (fixture.root.session == null) try fixture.root.openSession(&fixture.ctx, fixture.self.rootAttachment());
         try chromeClick(.details)(fixture.self, &fixture.ctx);
     }
 
@@ -8037,7 +8057,7 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
     try seedFeed(fixture.screen, TerminalText.user_message_on ++ "Build the docs…\n" ++ TerminalText.user_message_off ++ "✓ Build the docs\n");
     const anchor = fixture.screen.anchor;
-    try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
+    try fixture.root.openSession(&fixture.ctx, fixture.self.rootAttachment());
     const arena = fixture.arena.allocator();
     for ([_]struct { width: u16, column_x: u16, text_x: u16, right_x: u16 }{
         .{ .width = 140, .column_x = 49, .text_x = 116, .right_x = 132 },
@@ -8790,7 +8810,7 @@ test "App Session keeps its real draft browsing anchor and focused composer acro
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
+    try fixture.root.openSession(&fixture.ctx, fixture.self.rootAttachment());
     const draw: vxfw.DrawContext = .{ .arena = fixture.arena.allocator(), .cell_arena = fixture.arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 26 }, .cell_size = .{} };
     _ = try fixture.root.widget().draw(draw);
     try fixture.press(.{ .codepoint = vaxis.Key.up, .mods = .{ .shift = true } });
@@ -8829,7 +8849,7 @@ test "App Session footer takes list visibility from Root across desktop and phon
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
+    try fixture.root.openSession(&fixture.ctx, fixture.self.rootAttachment());
     const height = 30;
     for ([_]struct { width: u16, list: bool, right: u16 }{
         .{ .width = 140, .list = true, .right = 132 },
@@ -12647,7 +12667,7 @@ test "App Session quote gesture preserves the caret and cancels under Escape mod
         var fixture: ChromeFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
-        try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
+        try fixture.root.openSession(&fixture.ctx, fixture.self.rootAttachment());
         const self = fixture.self;
         self.screen.feed.trim(self.screen.feed.count, 0);
         var document: viewport.Sized(128, true) = .{};
@@ -13043,4 +13063,32 @@ test "`& N`, the model word and the effort word share one edge view: a second cl
     try std.testing.expect(!self.tools.open and !self.app_info.standaloneOpen());
     try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
     try std.testing.expectEqual(cursor, self.input.composition().cursor);
+}
+
+test "navigation reveals a permission before a historical hit without exposing the unrelated tail" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    defer held.root.endSwitch();
+    try seedFeed(held.screen, "Unrelated tail\n");
+    held.root.committed = .list;
+    try held.root.beginSwitch(std.testing.allocator, &held.screen.vx, null);
+    held.self.revealActivity(.{ .position = 8 });
+    try std.testing.expect(!presentable(&held.self));
+    const file = try held.adopt(3);
+    defer file.close(std.testing.io);
+    const card = try held.shownThroughRoot();
+    try std.testing.expect(std.mem.indexOf(u8, card, "Allow once") != null);
+    try std.testing.expect(std.mem.indexOf(u8, card, "Unrelated tail") == null);
+    try std.testing.expect(held.self.asks.reveal == .queued);
+    try std.testing.expect(held.self.app_consent.handle(.{ .press = .allow_once }, false) == null);
+    try std.testing.expect(held.self.app_consent.pressed != null);
+    try std.testing.expect(held.self.app_consent.observe(.{ .held = false, .awaited = null }));
+    try std.testing.expect(held.self.app_consent.handle(.{ .release = .allow_once }, false) == null);
+    try std.testing.expect(held.self.app_consent.handle(.enter, false) == null);
+    held.self.app_input.permission = null;
+    held.screen.withdrawAction();
+    const reading = try held.shownThroughRoot();
+    try std.testing.expect(std.mem.indexOf(u8, reading, "Unrelated tail") == null);
+    try std.testing.expect(std.mem.indexOf(u8, reading, "Finding message") != null);
+    try std.testing.expectEqualDeep(feed_window.Key{ .position = 8 }, (try held.self.nextRead(.allow_margin)).?.reveal);
 }

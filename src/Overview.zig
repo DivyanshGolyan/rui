@@ -481,6 +481,7 @@ fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const first_command = ctx.cmds.items.len;
     try frontend.readerWake(ctx);
     self.root.keepBackgroundFocus(ctx, first_command);
+    try self.root.restoreSwitchFocus(ctx);
 }
 
 fn stopApp(self: *Self) void {
@@ -598,7 +599,9 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             if (host_facts.Changed.of(before, self.tickSeen()) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
-            if (self.title.next(open, self.state.needsYou(), .of(self.caps.drawsUnicode()))) |text| try ctx.setTitle(text);
+            if (self.root.switching == null) if (self.title.next(open, self.state.needsYou(), .of(self.caps.drawsUnicode()))) |text| {
+                try ctx.setTitle(text);
+            };
         },
         .key_press, .paste_start, .paste_end => try appKey(self, ctx, input, .{
             .under = if (self.root.input.settingsOpen()) .settings else .main,
@@ -610,6 +613,13 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery: app_input.Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.root.switching != null and !delivery.pasted and input == .key_press and keypress.named(input.key_press) == .escape) {
+        self.follow = .{ .return_to = self.switchOrigin() };
+        if (self.app_session) |left| if (left.frontend) |frontend| return frontend.cancelOpening(ctx);
+        if (self.follow.return_to != null) return self.followNext(ctx, null);
+        self.cancelOpen();
+        return;
+    }
     switch (overview_search.route(.{
         .open = delivery.under == .main and self.search.presentation() != null,
         .owns = delivery.list_origin or self.root.session == null,
@@ -845,6 +855,7 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (click == .search) {
+        try self.cancelListDestination(ctx);
         const View = enum { search };
         switch (disclosure.press(View, if (self.search.presentation() != null) .search else null, .search)) {
             .close => try self.closeSearch(ctx),
@@ -859,7 +870,7 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerro
     if (click == .search_result) {
         const effect = self.search.step(.{ .choose = click.search_result });
         if (effect.follow) {
-            self.cancelOpen();
+            _ = self.stepOpen(.cancel);
             self.app_sessions.followSelection();
         }
         ctx.redraw = true;
@@ -892,7 +903,8 @@ fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void
 
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     const destination = next orelse return;
-    if (destination != .open) self.cancelOpen();
+    if (destination == .open_search) try self.cancelListDestination(ctx);
+    if (destination != .open and destination != .focus_chat) self.cancelOpen();
     switch (destination) {
         .leave => {
             self.root.closePresentations();
@@ -957,7 +969,7 @@ fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Operation {
         .return_to = self.follow.return_to,
     });
     if (decision.cancel) self.confirmation.task.cancel();
-    if (decision.clear_return) self.follow.return_to = null;
+    if (decision.clear_return and !(change == .request and self.root.switching != null)) self.follow.return_to = null;
     switch (decision.search) {
         .keep => {},
         .abandon => _ = self.search.step(.abandon_landing),
@@ -966,7 +978,22 @@ fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Operation {
     return decision.action;
 }
 
+fn cancelListDestination(self: *Self, ctx: *vxfw.EventContext) !void {
+    if (!self.root.holdingList()) return;
+    self.follow = .{};
+    if (self.app_session) |left| if (left.frontend) |frontend| return frontend.cancelOpening(ctx);
+    self.cancelOpen();
+}
+
+fn switchOrigin(self: *Self) ?view.Reference {
+    return switch (self.root.switching.?.origin) {
+        .list => null,
+        .chat => |reference| reference,
+    };
+}
+
 fn cancelOpen(self: *Self) void {
+    self.root.endSwitch();
     const action = self.stepOpen(.cancel);
     std.debug.assert(action == .none);
 }
@@ -983,6 +1010,7 @@ fn applyOpen(self: *Self, ctx: *vxfw.EventContext, first: view.Opening.Change) !
             },
             .confirm_initial => |reference| change = .{ .completed = self.confirmInitial(reference) },
             .start, .recover => |reference| {
+                if (self.root.committed == .list) try self.root.beginSwitch(self.init.gpa, self.attention.vx, null);
                 if (action == .recover) try self.dropFailedOpen(ctx);
                 self.confirmation.start(self.init, self.options.store, self.hooks.confirm, reference) catch |err| {
                     change = .{ .completed = .{ .failed = err } };
@@ -1192,7 +1220,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });
-    try self.root.openSession(ctx, child, frontend.keyOwner());
+    try self.root.openSession(ctx, child);
     if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
         const action = self.stepOpen(.search_landed);
         std.debug.assert(action == .none);
@@ -1217,12 +1245,16 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
             try self.retired.append(self.init.gpa, .{ .left = left.*, .frame = self.frames.count() });
             self.app_session = null;
             _ = try self.event(.{ .conversation = null });
+            const source = if (self.root.switching != null) self.switchOrigin() else from;
+            if (outcome == .returned and (self.follow.pending != null or self.follow.return_to != null)) {
+                if (self.root.committed != .none) try self.root.beginSwitch(self.init.gpa, self.attention.vx, from);
+            } else self.root.endSwitch();
             try self.root.closeSession(ctx);
             if (outcome == .new_session) {
                 self.follow = .{};
                 return self.appNext(ctx, try self.event(.{ .clicked = .{ .target = .new_session } }));
             }
-            return self.followNext(ctx, from);
+            return self.followNext(ctx, source);
         },
     };
     ctx.quit = true;
@@ -1546,10 +1578,15 @@ fn drawSettings(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
 fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const footer = try ctx.arena.create(@import("widgets/Footer.zig"));
+    const messages = @import("session_notice.zig");
+    const status: ?@import("marks.zig").Say = if (self.root.holdingList())
+        (if (self.root.switching.?.rejected) messages.switch_input else .quiet(messages.opening_not_ready.words))
+    else
+        view.footerNotice(&self.state);
     footer.* = .{
         .left = "",
         .right = view.footerRight(&self.state),
-        .notice = if (view.footerNotice(&self.state)) |notice| try @import("session_chrome.zig").noticeLine(ctx.arena, notice, .of(self.caps.drawsUnicode())) else null,
+        .notice = if (status) |notice| try @import("session_chrome.zig").noticeLine(ctx.arena, notice, .of(self.caps.drawsUnicode())) else null,
         .style = @import("widget_style.zig").of(self.caps, .{ .colour = .quiet }),
     };
     if (self.state.noticeShown()) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
@@ -1591,7 +1628,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .whole = part == .whole,
         .first_run_sign_in = self.signInIsFirstRun(),
         .hides_overview = self.state.hidesOverview(),
-        .chat_open = self.root.session != null,
+        .chat_open = self.root.session != null and !self.root.holdingList(),
         .list_focused = self.root.input.listFocused(),
         .on_settings_row = self.root.input.onSettingsRow(),
         .settings_chosen = self.state.selection() == .settings,
@@ -1611,6 +1648,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .list_focused = self.root.input.listFocused() and !self.root.input.onSettingsRow(),
         .card = card != null,
         .host_line = host != null,
+        .pending_footer = self.root.holdingList(),
     } });
     const awake_ms = self.animationMs();
     const frame = awake_ms / view.spin_interval_ms;
@@ -1783,6 +1821,8 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
     const first_run = self.signInIsFirstRun();
     if (!std.mem.eql(u8, self.options.store, activation.store.slice())) {
         std.debug.assert(self.worker.thread == null);
+        self.root.endSwitch();
+        self.root.committed = .none;
         self.signed_in_store = activation.store;
         self.options.store = self.signed_in_store.slice();
     }
@@ -1937,6 +1977,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
 }
 
 fn destroy(self: *Self) void {
+    self.root.endSwitch();
     std.debug.assert(self.confirmation.task.thread == null);
     if (self.search_worker) |*search_worker| search_worker.deinit();
     self.root.closeSettingsReference();
@@ -5934,7 +5975,7 @@ test "App overview schedules spinning rows only while Root shows the list" {
             .{ .width = 46, .open = true, .visible = false },
             .{ .width = 46, .open = false, .visible = true },
         }) |layout| {
-            if (layout.open and overview.root.session == null) try overview.root.openSession(&ctx, session.widget(), null);
+            if (layout.open and overview.root.session == null) try overview.root.openSession(&ctx, .{ .widget = session.widget(), .readiness = .immediate });
             if (!layout.open and overview.root.session != null) try overview.root.closeSession(&ctx);
             _ = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = layout.width, .height = 24 }, .cell_size = .{} });
             const drawn: view.Drawn = .{ .first = overview.app_sessions.shown.first, .end = overview.app_sessions.shown.end };
@@ -5973,7 +6014,7 @@ test "App overview prepares full-width list rows and splits only beside a Sessio
     const chat: vxfw.Text = .{ .text = "Chat", .width_basis = .parent };
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
-    try overview.root.openSession(&ctx, chat.widget(), null);
+    try overview.root.openSession(&ctx, .{ .widget = chat.widget(), .readiness = .immediate });
     const wide = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 40 }, .cell_size = .{} });
     const panes = wide.children[0].surface.children;
     try std.testing.expectEqual(@as(u16, 38), overview.state.size.width);
@@ -6135,7 +6176,7 @@ test "App overview list press follows only after the open child settles and open
             try std.testing.expectEqualStrings("b4n8wd", &overview.opened);
             Seen.now.conversations += 1;
             Seen.now.conversed = overview.opened;
-            try overview.root.openSession(ctx, overview.app_sessions.widget(), null);
+            try overview.root.openSession(ctx, .{ .widget = overview.app_sessions.widget(), .readiness = .immediate });
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -6308,7 +6349,7 @@ test "App sidebar card follows overview locale across layouts and screen selecti
         for (0..2) |paint| {
             if (paint != 0) try overview.paintCursor();
             for ([_]bool{ false, true }) |open| {
-                if (open) try overview.root.openSession(&events, session.widget(), null) else try overview.root.closeSession(&events);
+                if (open) try overview.root.openSession(&events, .{ .widget = session.widget(), .readiness = .immediate }) else try overview.root.closeSession(&events);
                 for ([_]u16{ 46, 99, 100, 140 }) |width| {
                     const surface = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
                     const layout = surface.children[0].surface;
@@ -6357,7 +6398,7 @@ test "App list click opens its chat and retires the open one" {
             try std.testing.expect(overview.root.session == null);
             Seen.now.conversations += 1;
             Seen.now.conversed = overview.opened;
-            try overview.root.openSession(ctx, overview.app_sessions.widget(), null);
+            try overview.root.openSession(ctx, .{ .widget = overview.app_sessions.widget(), .readiness = .immediate });
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -6425,7 +6466,7 @@ test "App root navigation shows and focuses the main pane before every Session s
             try std.testing.expect((try focus(ctx)).eql(overview.widget()));
             Seen.now.conversations += 1;
             Seen.now.conversed = overview.opened;
-            try overview.root.openSession(ctx, @This().widget(overview), null);
+            try overview.root.openSession(ctx, .{ .widget = @This().widget(overview), .readiness = .immediate });
         }
         fn widget(overview: *Self) vxfw.Widget {
             return .{ .userdata = overview, .eventHandler = @This().event, .drawFn = @This().draw };
@@ -7078,7 +7119,7 @@ fn sidebarControls() !void {
         const child: vxfw.Text = .{ .text = "Chat transcript" };
         fn open(overview: *Self, ctx: *vxfw.EventContext) !void {
             _ = try overview.event(.{ .conversation = overview.opened });
-            try overview.root.openSession(ctx, child.widget(), null);
+            try overview.root.openSession(ctx, .{ .widget = child.widget(), .readiness = .immediate });
         }
     };
     const rig = try openListed();
@@ -9161,7 +9202,7 @@ test "App overview list arrows open nothing on a wide screen; Enter opens the hi
         fn open(overview: *Self, ctx: *vxfw.EventContext) !void {
             Seen.now.conversations += 1;
             Seen.now.conversed = overview.opened;
-            try overview.root.openSession(ctx, chat.widget(), null);
+            try overview.root.openSession(ctx, .{ .widget = chat.widget(), .readiness = .immediate });
         }
     };
     {
