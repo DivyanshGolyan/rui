@@ -225,8 +225,10 @@ pub fn openSession(self: *Self, ctx: *vxfw.EventContext, child: Attachment) !voi
     self.session = child.widget;
     self.session_keys = child.keys;
     self.session_readiness = child.readiness;
-    try self.showMain(ctx);
+    const first_command = ctx.cmds.items.len;
+    if (self.switching == null or self.input.onMain()) try self.showMain(ctx);
     try child.widget.handleEvent(ctx, .init);
+    self.keepBackgroundFocus(ctx, first_command);
     ctx.redraw = true;
 }
 
@@ -271,8 +273,7 @@ pub fn closeSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 pub fn signedIn(self: *Self, ctx: *vxfw.EventContext) !void {
-    self.endSwitch();
-    self.committed = .none;
+    if (self.switching == null) self.committed = .none;
     try self.navigate(ctx, .signed_in);
 }
 
@@ -287,7 +288,7 @@ fn facts(self: *const Self, key: ?vaxis.Key) app_input.Facts {
     var frame = self.focus_frame;
     frame.markModal(if (self.focusOwner()) |owner| if (owner.modal) |modal| modal(owner.context) else frame.isModal() else false);
     if (!self.input.settingsOpen()) return .{ .session_open = session_open, .wide = app_input.sideBySide(self.size.width), .frame = frame, .accepts_tab = if (self.focusOwner()) |owner| if (owner.accepts_tab) |accepts| accepts(owner.context) else false else false };
-    return .{ .session_open = session_open, .settings = self.settings_page.inputFacts(key) };
+    return .{ .session_open = session_open and self.switching == null, .settings = self.settings_page.inputFacts(key) };
 }
 
 fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, routed: ?vxfw.Event) !void {
@@ -407,13 +408,12 @@ fn publication(self: *Self) Publication {
 }
 
 fn canPublish(self: *Self) bool {
-    const pending = self.switching orelse return false;
-    return pending.handoff.view().can_publish and self.publication() == .ready;
+    return self.switching != null and !self.input.inPaste() and self.publication() == .ready;
 }
 
 pub fn retrySwitch(self: *Self) bool {
     const pending = if (self.switching) |*held| held else return false;
-    if (!pending.handoff.retry(self.publication())) return false;
+    if (self.input.inPaste() or !pending.handoff.retry(self.publication())) return false;
     self.session_readiness.staged.retry(self.session.?.userdata);
     return true;
 }
@@ -473,8 +473,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         ctx.consumeEvent();
         return;
     };
-    if (self.switching) |*held| if (self.input.onMain()) {
-        if (routed == .key_press and @import("keypress.zig").named(routed.key_press) == .ctrl_r and self.retrySwitch()) return ctx.consumeAndRedraw();
+    if (self.switching != null or self.input.inPaste()) {
         const input: chat_open.Handoff.Input = switch (routed) {
             .mouse => |mouse| .{ .pointer = self.sidebar.geometry().regionAt(mouse) == .lhs },
             .key_press => |key| .{ .key = @import("tui_keys.zig").intentOf(@import("keypress.zig").named(key)) },
@@ -482,11 +481,14 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
             .paste_end => .paste_end,
             else => .other,
         };
-        switch (held.handoff.route(input)) {
+        switch (chat_open.Handoff.route(&self.input, if (self.switching) |*held| &held.handoff else null, input)) {
             .list => return,
             .pass => {},
             .ignore => return ctx.consumeEvent(),
-            .reject => return ctx.consumeAndRedraw(),
+            .reject => {
+                if (routed == .key_press and @import("keypress.zig").named(routed.key_press) == .ctrl_r) _ = self.retrySwitch();
+                return ctx.consumeAndRedraw();
+            },
             .cancel => {
                 try self.overview.handleEvent(ctx, routed);
                 return ctx.consumeAndRedraw();
@@ -496,7 +498,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
                 return ctx.consumeAndRedraw();
             },
         }
-    };
+    }
     if (routed == .key_press) {
         @import("widgets/Hover.zig").keyPressed();
         ctx.redraw = true;
@@ -1307,7 +1309,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
         try std.testing.expectEqual(@as(usize, if (choice == .model or pasted) 0 else text.len), fixture.overview_keys);
         try std.testing.expectEqual(choice != .none, page.hasChoice());
         try std.testing.expectEqual(row, page.panel.cursor.selected);
-        try std.testing.expect(!root.input.pasting and !page.model_choice.pasting);
+        try std.testing.expect(!root.input.inPaste() and !page.model_choice.pasting);
         try std.testing.expectEqual(@as(usize, 0), fixture.saves);
         const overview_keys = fixture.overview_keys;
         const selected = if (page.panel.cursor.choice) |open| open.selected else null;
@@ -1316,7 +1318,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
         try std.testing.expectEqual(overview_keys, fixture.overview_keys);
         try std.testing.expectEqual(choice != .none, page.hasChoice());
         try std.testing.expectEqual(selected, if (page.panel.cursor.choice) |open| open.selected else null);
-        try std.testing.expect(root.input.layer.settingsOpen() and !ctx.quit and !root.input.pasting);
+        try std.testing.expect(root.input.layer.settingsOpen() and !ctx.quit and !root.input.inPaste());
         try app_events.send(&ctx, "\r", root.widget(), page.widget());
         try std.testing.expectEqual(@as(usize, 1), fixture.saves);
         switch (choice) {
@@ -1815,10 +1817,10 @@ test "Root leaves a ground gap, not a rule, between the sidebar card and the cha
     for ([_]i16{ list_width - 1, list_width }) |col| {
         press.col = col;
         try std.testing.expectEqual(.divider, root.sidebar.geometry().regionAt(press));
-        root.input.pasting = true;
+        root.input.paste = .forwarding;
         try mouse(&ctx, frame, press);
         try std.testing.expect(ctx.consume_event);
-        root.input.pasting = false;
+        root.input.paste = .idle;
         try mouse(&ctx, frame, press);
         try std.testing.expect(!ctx.consume_event);
         try std.testing.expect(root.input.listFocused());
@@ -1845,7 +1847,7 @@ test "Root leaves a ground gap, not a rule, between the sidebar card and the cha
             try std.testing.expect(drawn.children[0].surface.widget.eql(pane.widget()));
         }
     }
-    root.input.pasting = true;
+    root.input.paste = .forwarding;
     const pasting = try root.widget().draw(draw_ctx);
     try std.testing.expectEqual(null, pasting.children[0].surface.children[1].surface.mouse_grab);
 }
