@@ -67,8 +67,136 @@ test "a feed read runs as a fill only when it fills an edge, and as its own phas
 
 pub fn Policy(comptime Cursor: type) type {
     return struct {
+        pub const Opening = struct {
+            epoch: u64 = 0,
+            phase: union(enum) { ready, requested, jumping, seeking: Edges, unavailable: ?Edges } = .requested,
+
+            const Edges = struct { before: Cursor, end: Cursor };
+            pub const Presentation = enum { waiting, ready, unavailable };
+
+            pub fn presentation(self: *const Opening) Presentation {
+                return switch (self.phase) {
+                    .ready => .ready,
+                    .requested, .jumping, .seeking => .waiting,
+                    .unavailable => .unavailable,
+                };
+            }
+
+            pub fn before(self: *const Opening) ?Cursor {
+                return if (self.phase == .seeking) self.phase.seeking.before else null;
+            }
+
+            pub fn current(self: *const Opening, read: Read, page: Page) bool {
+                if (read == .opening) return page.opening_epoch == self.epoch;
+                if (!page.opening_fill) return true;
+                return self.phase == .seeking and page.opening_epoch == self.epoch and std.meta.eql(page.started_from, self.before());
+            }
+
+            pub fn accepts(self: *const Opening, phase: ReadPhase, read: Read, page: ?Page, same_message: bool) bool {
+                if (phase != .activity and phase != .fill) return true;
+                const requested_page = page orelse return true;
+                return same_message and self.current(read, requested_page);
+            }
+
+            pub const Result = union(enum) { ordinary, waiting, replace: Cursor, stale, unavailable };
+
+            pub fn receive(self: *Opening, read: Read, page: Page, empty: bool, at_start: bool, low: ?Cursor, high: ?Cursor) Result {
+                if (!self.current(read, page)) return .stale;
+                if (read != .opening and !page.opening_fill) return .ordinary;
+                const end: ?Cursor = if (page.opening_fill) self.phase.seeking.end else high;
+                if (empty and !at_start) {
+                    const edge = low orelse return self.fail();
+                    if (page.opening_fill) {
+                        const previous = self.phase.seeking.before;
+                        const direction = if (@typeInfo(Cursor) == .int) std.math.order(edge, previous) else edge.order(previous);
+                        if (direction != .lt) return self.fail();
+                    }
+                    self.on(.{ .seek = .{ .before = edge, .end = end orelse return self.fail() } });
+                    return .waiting;
+                }
+                self.on(.settled);
+                return if (page.opening_fill) .{ .replace = end.? } else .ordinary;
+            }
+
+            fn fail(self: *Opening) Result {
+                self.on(.failed);
+                return .unavailable;
+            }
+
+            pub fn failed(self: *Opening, page: Page) void {
+                if (page.opening_fill and self.current(.fill_above, page)) _ = self.fail();
+            }
+
+            pub fn retry(self: *Opening) bool {
+                if (self.phase != .unavailable) return false;
+                self.on(.retry_failed);
+                return true;
+            }
+
+            pub fn scrolled(self: *Opening, has_rows: bool) void {
+                if (self.retry() or !has_rows) return;
+                if (self.phase == .jumping or self.phase == .seeking) self.on(.draft);
+            }
+
+            pub const Event = union(enum) {
+                draft,
+                accepted_message,
+                created,
+                landed: Read,
+                seek: Edges,
+                settled,
+                failed,
+                retry_failed,
+                jump,
+            };
+
+            pub fn on(self: *Opening, event: Event) void {
+                switch (event) {
+                    .seek => |edges| self.phase = .{ .seeking = edges },
+                    .settled => self.phase = .ready,
+                    .failed => {
+                        const failed_edges: ?Edges = if (self.phase == .seeking) self.phase.seeking else null;
+                        self.phase = .{ .unavailable = failed_edges };
+                    },
+                    .retry_failed => {
+                        self.epoch +%= 1;
+                        const failed_edges = self.phase.unavailable;
+                        self.phase = if (failed_edges) |edges| .{ .seeking = edges } else .requested;
+                    },
+                    .jump => {
+                        self.epoch +%= 1;
+                        self.phase = .jumping;
+                    },
+                    .draft, .created, .accepted_message => {
+                        self.epoch +%= 1;
+                        self.phase = if (event == .draft) .ready else .requested;
+                    },
+                    .landed => |read| {
+                        if (read == .opening and (self.phase == .requested or self.phase == .jumping)) self.phase = .ready;
+                        if (read == .scan and self.phase == .unavailable) self.phase = .{ .unavailable = null };
+                    },
+                }
+            }
+
+            pub fn jumpToEnd(self: *Opening, at_end: bool) Jump {
+                if (self.retry() or self.phase == .seeking) return .keep_frame;
+                if (!at_end and self.phase == .ready) self.on(.jump);
+                return if (at_end) .follow else .keep_frame;
+            }
+
+            pub fn owing(self: *const Opening) bool {
+                return self.presentation() == .waiting;
+            }
+
+            pub fn feedRead(self: *const Opening, activity_page: bool) Read {
+                return if (self.owing() and activity_page) .opening else .scan;
+            }
+        };
+
         pub const State = struct {
             opening: bool,
+            opening_before: ?Cursor = null,
+            opening_epoch: u64 = 0,
             now_ns: i96,
             scan_due_ns: i96,
             need: feed.Feed(Cursor).Need = .none,
@@ -131,7 +259,7 @@ pub fn Policy(comptime Cursor: type) type {
         };
 
         pub fn nextRead(state: State, prefetch: Prefetch) ?Read {
-            if (state.opening) return .opening;
+            if (state.opening) return if (state.opening_before != null) .fill_above else .opening;
             if (state.now_ns >= state.scan_due_ns) return .scan;
             if (state.action_named and !state.choice_open and !state.submission) return .permission;
             if (!state.geometry_ready) return null;
@@ -157,6 +285,8 @@ pub fn Policy(comptime Cursor: type) type {
             novelty_after: ?Cursor = null,
             continuing: bool = false,
             piece: bool = false,
+            opening_fill: bool = false,
+            opening_epoch: u64 = 0,
         };
 
         pub const Cycle = struct {
@@ -247,8 +377,8 @@ pub fn Policy(comptime Cursor: type) type {
 
         pub fn request(read: Read, state: State) ?Page {
             return switch (read) {
-                .opening => .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null },
-                .fill_above => .{ .direction = .backward, .kinds = .visible, .started_from = state.low, .from = state.low, .piece = state.low_continued },
+                .opening => .{ .direction = .backward, .kinds = .all, .started_from = null, .from = null, .opening_epoch = state.opening_epoch },
+                .fill_above => if (state.opening_before) |edge| .{ .direction = .backward, .kinds = .visible, .started_from = edge, .from = edge, .opening_fill = true, .opening_epoch = state.opening_epoch } else .{ .direction = .backward, .kinds = .visible, .started_from = state.low, .from = state.low, .piece = state.low_continued },
                 .scan => state.scan.page(),
                 .fill_below => .{ .direction = .forward, .kinds = .visible, .started_from = state.high, .from = state.high, .novelty_after = state.high, .piece = state.high_continues },
                 .permission, .hint => null,
@@ -328,38 +458,6 @@ pub fn Policy(comptime Cursor: type) type {
 
 pub const Jump = enum { follow, keep_frame };
 
-pub const Opening = struct {
-    owed: bool = true,
-
-    pub const Event = union(enum) {
-        draft,
-        accepted_message,
-        created,
-        landed: Read,
-    };
-
-    pub fn on(self: *Opening, event: Event) void {
-        self.owed = switch (event) {
-            .draft => false,
-            .accepted_message, .created => true,
-            .landed => |read| self.owed and read != .opening,
-        };
-    }
-
-    pub fn jumpToEnd(self: *Opening, at_end: bool) Jump {
-        self.owed = self.owed or !at_end;
-        return if (at_end) .follow else .keep_frame;
-    }
-
-    pub fn owing(self: *const Opening) bool {
-        return self.owed;
-    }
-
-    pub fn feedRead(self: *const Opening, activity_page: bool) Read {
-        return if (self.owed and activity_page) .opening else .scan;
-    }
-};
-
 pub const CurrentTake = struct {
     line: bool,
     tools: bool,
@@ -395,6 +493,7 @@ test "a whole-chat page reads Current for a stale line, the status page or the t
 }
 
 test "feed_reads owes an opening read from acceptance, creation and a jump away from the end until one lands" {
+    const Opening = Policy(u64).Opening;
     for ([_]bool{ false, true }) |owed| {
         const cases = [_]struct { event: Opening.Event, after: bool }{
             .{ .event = .draft, .after = false },
@@ -402,24 +501,25 @@ test "feed_reads owes an opening read from acceptance, creation and a jump away 
             .{ .event = .created, .after = true },
         };
         for (cases) |case| {
-            var opening: Opening = .{ .owed = owed };
+            var opening: Opening = .{ .phase = if (owed) .requested else .ready };
             opening.on(case.event);
-            try std.testing.expectEqual(case.after, opening.owed);
+            try std.testing.expectEqual(case.after, opening.owing());
         }
         for (std.enums.values(Read)) |read| {
-            var opening: Opening = .{ .owed = owed };
+            var opening: Opening = .{ .phase = if (owed) .requested else .ready };
             opening.on(.{ .landed = read });
-            try std.testing.expectEqual(owed and read != .opening, opening.owed);
+            try std.testing.expectEqual(owed and read != .opening, opening.owing());
         }
         for ([_]bool{ false, true }) |at_end| {
-            var opening: Opening = .{ .owed = owed };
+            var opening: Opening = .{ .phase = if (owed) .requested else .ready };
             try std.testing.expectEqual(@as(Jump, if (at_end) .follow else .keep_frame), opening.jumpToEnd(at_end));
-            try std.testing.expectEqual(owed or !at_end, opening.owed);
+            try std.testing.expectEqual(owed or !at_end, opening.owing());
         }
     }
 }
 
 test "feed_reads takes the owed opening read only on an activity page" {
+    const Opening = Policy(u64).Opening;
     const cases = [_]struct { owed: bool, activity: bool, read: Read }{
         .{ .owed = false, .activity = false, .read = .scan },
         .{ .owed = false, .activity = true, .read = .scan },
@@ -427,7 +527,7 @@ test "feed_reads takes the owed opening read only on an activity page" {
         .{ .owed = true, .activity = true, .read = .opening },
     };
     for (cases) |case| {
-        const opening: Opening = .{ .owed = case.owed };
+        const opening: Opening = .{ .phase = if (case.owed) .requested else .ready };
         try std.testing.expectEqual(case.read, opening.feedRead(case.activity));
         try std.testing.expectEqual(case.owed, opening.owing());
     }
@@ -515,9 +615,9 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan and jump" {
     }
     try std.testing.expect(P.applyScan(null, null, 0).rows == .append);
     try std.testing.expectEqual(@as(usize, 7), P.applyScan(null, high, 7).rows.count_only);
-    var jumped: Opening = .{ .owed = false };
+    var jumped: P.Opening = .{ .phase = .ready };
     _ = jumped.jumpToEnd(false);
-    state.opening = jumped.owed;
+    state.opening = jumped.owing();
     try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
 
     const independent_scan = P.request(.scan, state).?;
@@ -816,5 +916,65 @@ test "feed_reads counts new rows below only while the reader looks away, until i
         var unseen: Unseen = .{};
         for (case.events) |event| unseen.update(event);
         try std.testing.expectEqual(case.rows, unseen.rows());
+    }
+}
+
+test "a sparse tail advances without geometry, rejects stale completions, and accepts authoritative emptiness" {
+    const P = Policy(u64);
+    var opening: P.Opening = .{};
+    var state: P.State = .{ .opening = true, .geometry_ready = false, .at_end = false, .now_ns = 1, .scan_due_ns = 0 };
+    const first = P.request(.opening, state).?;
+    try std.testing.expect(opening.receive(.opening, first, true, false, 33, 48) == .waiting);
+    opening.on(.{ .landed = .opening });
+    state.opening = opening.owing();
+    state.opening_before = opening.before();
+    try std.testing.expectEqual(Read.fill_above, P.nextRead(state, .defer_margin).?);
+    const fill = P.request(.fill_above, state).?;
+    try std.testing.expectEqual(33, fill.from.?);
+    try std.testing.expect(opening.receive(.fill_above, fill, true, false, 17, 32) == .waiting);
+    try std.testing.expect(opening.receive(.fill_above, fill, false, false, 17, 32) == .stale);
+    opening.failed(fill);
+    try std.testing.expectEqual(17, opening.before().?);
+    state.opening_before = opening.before();
+    const finish = P.request(.fill_above, state).?;
+    try std.testing.expectEqual(48, opening.receive(.fill_above, finish, true, true, null, null).replace);
+    try std.testing.expect(!opening.owing());
+    opening.on(.created);
+    state.opening_epoch = opening.epoch;
+    try std.testing.expect(opening.receive(.opening, P.request(.opening, state).?, true, true, null, null) == .ordinary);
+    opening.on(.{ .landed = .opening });
+    try std.testing.expect(!opening.owing());
+}
+
+test "a sparse tail stops on missing or nondecreasing edges and retries only the failed intent" {
+    const P = Policy(u64);
+    for ([_]?u64{ null, 33, 40 }) |stalled| {
+        var opening: P.Opening = .{};
+        var state: P.State = .{ .opening = true, .geometry_ready = false, .at_end = false, .now_ns = 1, .scan_due_ns = 100 };
+        try std.testing.expect(!opening.retry());
+        const first = P.request(.opening, state).?;
+        try std.testing.expect(opening.receive(.opening, first, true, false, 33, 48) == .waiting);
+        opening.on(.{ .landed = .opening });
+        state.opening_before = opening.before();
+        const fill = P.request(.fill_above, state).?;
+        try std.testing.expect(opening.receive(.fill_above, fill, true, false, stalled, 40) == .unavailable);
+        try std.testing.expectEqual(.unavailable, opening.presentation());
+        state.opening = opening.owing();
+        state.opening_before = opening.before();
+        try std.testing.expectEqual(null, P.nextRead(state, .allow_margin));
+        try std.testing.expect(opening.retry());
+        try std.testing.expect(!opening.retry());
+        try std.testing.expectEqual(.waiting, opening.presentation());
+        state.opening = opening.owing();
+        state.opening_before = opening.before();
+        state.opening_epoch = opening.epoch;
+        const retry = P.request(.fill_above, state).?;
+        try std.testing.expectEqual(fill.from, retry.from);
+        try std.testing.expect(opening.receive(.fill_above, fill, false, false, 17, 32) == .stale);
+        opening.failed(fill);
+        try std.testing.expectEqual(.waiting, opening.presentation());
+        try std.testing.expectEqual(48, opening.receive(.fill_above, retry, false, false, 17, 32).replace);
+        try std.testing.expectEqual(.ready, opening.presentation());
+        try std.testing.expect(!opening.retry());
     }
 }

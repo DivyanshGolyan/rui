@@ -920,7 +920,10 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
             try self.root.openStartupModel(ctx, provider);
             askModels(self);
         },
-        .focus_chat => try self.root.focusChat(ctx),
+        .focus_chat => {
+            _ = self.root.retrySwitch();
+            try self.root.focusChat(ctx);
+        },
         .compose => |composer| {
             try self.root.showMain(ctx);
             if (self.root.session != null) {
@@ -1587,7 +1590,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const footer = try ctx.arena.create(@import("widgets/Footer.zig"));
     const messages = @import("session_notice.zig");
     const status: ?@import("marks.zig").Say = if (self.holdingList())
-        (if (self.root.switching.?.handoff.view().show_rejection) messages.switch_input else .quiet(messages.opening_not_ready.words))
+        (if (self.root.switchNotice()) |words| .attention(words) else .quiet(messages.opening_not_ready.words))
     else
         view.footerNotice(&self.state);
     footer.* = .{

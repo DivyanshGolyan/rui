@@ -7,8 +7,22 @@ pub const Visible = enum { none, list, chat };
 pub const Handoff = struct {
     pub const Origin = union(enum) { list, prospect, chat: [@import("session_id.zig").bytes]u8 };
     origin: Origin,
+    failure: [64]u8 = undefined,
     rejected: bool = false,
     pasting: bool = false,
+
+    pub const Publication = union(enum) { waiting, ready, unavailable: [@import("session_id.zig").bytes]u8 };
+
+    pub fn notice(self: *Handoff, state: Publication) ?[]const u8 {
+        if (state == .unavailable) return std.fmt.bufPrint(&self.failure, "{s} failed. ctrl+r retry, esc back.", .{&state.unavailable}) catch unreachable;
+        return if (self.rejected) @import("session_notice.zig").switch_rejection else null;
+    }
+
+    pub fn retry(self: *Handoff, state: Publication) bool {
+        if (self.pasting or state != .unavailable) return false;
+        self.rejected = false;
+        return true;
+    }
 
     pub fn start(visible: Visible, from: ?[@import("session_id.zig").bytes]u8) ?Handoff {
         return .{ .origin = switch (visible) {
@@ -21,7 +35,6 @@ pub const Handoff = struct {
     pub const View = struct {
         destination_on_cancel: Origin,
         list_visible: bool,
-        show_rejection: bool,
         can_publish: bool,
     };
 
@@ -29,7 +42,6 @@ pub const Handoff = struct {
         return .{
             .destination_on_cancel = self.origin,
             .list_visible = self.origin == .list,
-            .show_rejection = self.rejected,
             .can_publish = !self.pasting,
         };
     }

@@ -66,9 +66,11 @@ pub const FocusOwner = struct {
     } = null,
 };
 
+pub const Publication = chat_open.Handoff.Publication;
+
 pub const Readiness = union(enum) {
     immediate,
-    staged: *const fn (*anyopaque) bool,
+    staged: struct { check: *const fn (*anyopaque) Publication, retry: *const fn (*anyopaque) void },
 };
 
 pub const Attachment = struct {
@@ -396,14 +398,28 @@ fn captureCells(self: *Self, vx: *vaxis.Vaxis, pending: *Switch) !void {
     pending.size = .{ .width = width, .height = last.height };
 }
 
+fn publication(self: *Self) Publication {
+    const session = self.session orelse return .waiting;
+    return switch (self.session_readiness) {
+        .immediate => .ready,
+        .staged => |stage| stage.check(session.userdata),
+    };
+}
+
 fn canPublish(self: *Self) bool {
     const pending = self.switching orelse return false;
-    const session = self.session orelse return false;
-    if (!pending.handoff.view().can_publish) return false;
-    return switch (self.session_readiness) {
-        .immediate => true,
-        .staged => |ready| ready(session.userdata),
-    };
+    return pending.handoff.view().can_publish and self.publication() == .ready;
+}
+
+pub fn retrySwitch(self: *Self) bool {
+    const pending = if (self.switching) |*held| held else return false;
+    if (!pending.handoff.retry(self.publication())) return false;
+    self.session_readiness.staged.retry(self.session.?.userdata);
+    return true;
+}
+
+pub fn switchNotice(self: *Self) ?[]const u8 {
+    return self.switching.?.handoff.notice(self.publication());
 }
 
 pub fn restoreSwitchFocus(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -420,18 +436,19 @@ fn drawSwitch(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const self: *Self = @ptrCast(@alignCast(raw));
     const pending = &self.switching.?;
     const size = ctx.max.size();
+    const notice = self.switchNotice();
     if (std.meta.eql(pending.size, size)) {
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.switchingPane(), size);
         @memcpy(surface.buffer, pending.cells);
-        if (pending.handoff.view().show_rejection and size.height > 0) {
-            const words = @import("session_notice.zig").switch_rejection;
+        if (size.height > 0 and notice != null) {
+            const words = notice.?;
             for (surface.buffer[0..size.width], 0..) |*cell, i| {
                 cell.* = .{ .char = .{ .grapheme = if (i < words.len) words[i..][0..1] else " " }, .style = .{ .reverse = true } };
             }
         }
         return surface;
     }
-    const loading: vxfw.Text = .{ .text = if (pending.handoff.view().show_rejection) @import("session_notice.zig").switch_rejection else glyphs.text(self.appCaps().drawsUnicode(), "Opening…") };
+    const loading: vxfw.Text = .{ .text = notice orelse glyphs.text(self.appCaps().drawsUnicode(), "Opening…") };
     var surface = try loading.widget().draw(ctx);
     surface.widget = self.switchingPane();
     return surface;
@@ -457,6 +474,7 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         return;
     };
     if (self.switching) |*held| if (self.input.onMain()) {
+        if (routed == .key_press and @import("keypress.zig").named(routed.key_press) == .ctrl_r and self.retrySwitch()) return ctx.consumeAndRedraw();
         const input: chat_open.Handoff.Input = switch (routed) {
             .mouse => |mouse| .{ .pointer = self.sidebar.geometry().regionAt(mouse) == .lhs },
             .key_press => |key| .{ .key = @import("tui_keys.zig").intentOf(@import("keypress.zig").named(key)) },
