@@ -5337,9 +5337,11 @@
           ]
         },
         {
-          "wait": "\u25cc and one more thing"
+          "wait": "and one more thing",
+          "empty_composer": true
         }
       ],
+      "expect_dim": [{"text": "and one more thing", "dim": true}],
       "cast": [
         {
           "label": "Queue a follow-up",
