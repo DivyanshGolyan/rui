@@ -111,7 +111,7 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.look.style });
     var screen: vaxis.Screen = undefined;
-    const window = surface.window(&screen, self.look.method);
+    const window = surface.window(ctx.withWidthMethod(self.look.method), &screen);
     const children = try ctx.arena.alloc(vxfw.SubSurface, @intFromBool(body_height != 0) + @as(usize, @intFromBool(draft != null)));
     var count: usize = 0;
     if (body_height != 0) {

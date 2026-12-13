@@ -119,7 +119,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height });
     @memset(surface.buffer, .{ .style = self.style });
     var screen: vaxis.Screen = undefined;
-    const window = surface.window(&screen, self.caps.width);
+    const window = surface.window(ctx.withWidthMethod(self.caps.width), &screen);
     const body = window.child(.{ .x_off = @intCast(placed.content.col), .y_off = @intCast(placed.content.row), .width = placed.content.width, .height = placed.content.height });
     const bounds = RowInset.bounds(placed.content.width);
     const shown = switch (frame) {
