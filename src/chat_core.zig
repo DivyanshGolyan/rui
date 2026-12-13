@@ -17,13 +17,13 @@ pub fn Schedule(comptime Target: type, comptime Key: type, comptime Step: type) 
         };
 
         pub fn next(asks: *Asks, draft: anytype, facts: Facts, feed: Policy.State, prefetch: feed_reads.Prefetch) ?Launch {
-            switch (asks.update(.{ .reader_idle = .{ .covered = facts.action_view or feed.choice_open or feed.opening } })) {
+            switch (asks.update(.{ .reader_idle = .{ .covered = facts.action_view or feed.choice_open or feed.opening != .ready } })) {
                 .reveal => |key| return .{ .reveal = key },
                 .launch => |request| return .{ .open = request },
                 .none => {},
                 else => unreachable,
             }
-            if (!feed.opening) if (draft.nextStep()) |step| return .{ .recall = step };
+            if (feed.opening == .ready) if (draft.nextStep()) |step| return .{ .recall = step };
             const read = Policy.nextRead(feed, prefetch) orelse return null;
             return .{ .feed = .{ .read = read, .page = Policy.request(read, feed) } };
         }
@@ -113,7 +113,7 @@ test "a free reader serves a reveal, then an open, then a sent message, then the
             .newer_nothing_shown => draft.recall = .{ .pending = 1 },
         };
         const feed: S.Policy.State = .{
-            .opening = case.feed == .opening,
+            .opening = if (case.feed == .opening) .waiting else .ready,
             .now_ns = 0,
             .scan_due_ns = if (case.feed == .scan or case.feed == .opening) 0 else 1,
             .at_end = true,

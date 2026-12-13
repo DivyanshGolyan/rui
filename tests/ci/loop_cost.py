@@ -5,7 +5,8 @@
     loop_cost.py measure --rui BIN --engine mysql --mysql-url URL --mysql-sql CMD --out run.json
     loop_cost.py compare --base a.json [b.json] --head c.json [d.json]
 
-Every agent runs TURNS turns of a profile's calls per turn; each call but the last asks for a
+With --profile mixed, agents continuously submit seeded turns for a timed diagnostic.
+For the fixed profiles every agent runs TURNS turns of a profile's calls per turn; each call but the last asks for a
 Bash tool that sleeps TOOL_SLEEP seconds. The fake model streams its reply in 4-byte deltas,
 first token after 2.4 s, 34 tokens/s. Profile "bench" (the default, what the gate compares)
 sends ~430 B replies and ~350 B tool output. Profile "real" sends 1.5 KB replies and 12 KiB tool
@@ -49,6 +50,7 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
+import mixed_workload
 import mysql_cost
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -125,7 +127,7 @@ def classify(body: bytes, calls_per_turn: int) -> Request:
     return Request(agent, body.count(b'"function_call_output"', at) >= calls_per_turn - 1)
 
 
-def sse_events(response_id, with_tool, profile):
+def sse_events(response_id, with_tool, profile, mixed=None):
     text = profile.reply
     message = {"type": "message", "id": f"{response_id}-m", "status": "completed", "role": "assistant",
                "phase": "commentary" if with_tool else "final_answer",
@@ -137,9 +139,9 @@ def sse_events(response_id, with_tool, profile):
     payloads.append({"type": "response.output_item.done", "output_index": 0, "item": message})
     output = [message]
     if with_tool:
-        call = {"type": "function_call", "id": f"{response_id}-c", "status": "completed", "name": "bash",
+        call = {"type": "function_call", "id": f"{response_id}-c", "status": "completed", "name": mixed.tool if mixed else "bash",
                 "call_id": f"{response_id}-call",
-                "arguments": json.dumps({"cmd": profile.command, "timeout_ms": None, "description": "Run tests"},
+                "arguments": json.dumps(mixed.arguments if mixed else {"cmd": profile.command, "timeout_ms": None, "description": "Run tests"},
                                         separators=(",", ":"))}
         payloads += [{"type": "response.output_item.added", "output_index": 1, "item": {"type": "function_call", "id": call["id"]}},
                      {"type": "response.output_item.done", "output_index": 1, "item": call}]
@@ -231,6 +233,16 @@ def per_call(run: dict) -> dict:
         row["query_gap_ms_per_call"] = round((cost["query_ms"] - run["server"]["wait_ms"]) / calls, 4)
         if run.get("added_rtt_ms") == 0.5:
             row["modeled_3ms_commit_ms_per_call"] = round((elapsed_ms - cost["commit_ms"] + 3 * run["commits"]) / calls, 4)
+    if 'window' in run:
+        window = run['window']
+        row.pop('connection_ms_per_call', None)
+        row.pop('modeled_3ms_commit_ms_per_call', None)
+        row['flush_overlaps'] = sum(window.get('flush_overlaps', {}).values())
+        row['window_agents'] = window['agents']
+        row['window_calls_per_s'] = window['calls_per_s']
+        row['provider_late_ms_p95'] = window['provider_late_ms']['p95']
+        for name, times in window['turnaround_ms'].items():
+            row.update({f'{name}_turnaround_ms_{q}': value for q, value in times.items()})
     return row
 
 
@@ -257,11 +269,13 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
     workloads = {workload(r) for r in base + head}
     if len(workloads) != 1:
         raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads, key=str)}")
+    mixed = base[0].get('profile') in mixed_workload.PACE
     rows = [per_call(r) for r in base], [per_call(r) for r in head]
     keys = dict.fromkeys(key for side in rows for row in side for key in row)
     width = max(26, max(map(len, keys)) + 1)
+    duration = 'timed window' if mixed else f"{base[0]['turns']} turns"
     lines = [(f"{base[0]['engine']}, {base[0].get('profile', 'bench')} profile, "
-              f"{base[0]['agents']} agents x {base[0]['turns']} turns, "
+              f"{base[0]['agents']} agents x {duration}, "
              f"{len(base)} base and {len(head)} head runs (medians)"),
              f"{'measure':<{width}}{'base':>10}{'head':>10}{'change':>9}"]
     regressed = []
@@ -274,10 +288,10 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
             continue
         change = (h - b) / b if b else 0.0
         flag = ""
-        if (key in GATED and change > tolerance) or (key in COUNTED and h > b + STATEMENT_SLACK):
+        if not mixed and ((key in GATED and change > tolerance) or (key in COUNTED and h > b + STATEMENT_SLACK)):
             regressed.append(key)
             flag = "  regressed"
-        target = f"  target {TARGET[key]:g}" if key in TARGET else ""
+        target = f"  target {TARGET[key]:g}" if not mixed and key in TARGET else ""
         lines.append(f"{key:<{width}}{b:>10g}{h:>10g}{change:>+8.1%}{flag}{target}")
     return Comparison(lines, regressed)
 
@@ -287,7 +301,8 @@ class Model(socketserver.ThreadingTCPServer):
     daemon_threads = True
     request_queue_size = 1024
 
-    def __init__(self, tls, profile):
+    def __init__(self, tls, profile, window=None):
+        self.window = window
         super().__init__(("127.0.0.1", 0), Stream)
         self.tls = tls
         self.profile = profile
@@ -300,10 +315,28 @@ class Model(socketserver.ThreadingTCPServer):
         sock, address = super().get_request()
         return self.tls.wrap_socket(sock, server_side=True), address
 
-    def answered(self, agent):
+    def response(self, body, started):
+        request = classify(body, self.profile.calls_per_turn)
         with self.lock:
-            done = self.turn_done.get(agent)
-        if done is not None:
+            self.calls += 1
+            self.request_bytes.append(len(body))
+            response_id = f"r{self.calls}"
+            call = None
+            if self.window:
+                if request.agent not in self.turn_done:
+                    raise ValueError('mixed request has no active agent')
+                call = self.window.request(request.agent, started, response_id)
+                request = Request(request.agent, call.tool is None)
+        profile = Profile(1, call.reply_bytes, 0) if call else self.profile
+        events = sse_events(response_id, not request.last_call, profile, call)
+        return response_id, [events, 0, b'', request, started if call else time.monotonic(), call]
+
+    def answered(self, request, call, started, flushed=None):
+        with self.lock:
+            if call:
+                self.window.sent(request.agent, call, started, flushed)
+            done = self.turn_done.get(request.agent)
+        if request.last_call and done is not None:
             done.set()
 
 
@@ -321,12 +354,16 @@ class Stream(socketserver.BaseRequestHandler):
         bodies, pending = {}, {}
         while True:
             now, wake = time.monotonic(), None
+            finished = []
             for stream_id, response in list(pending.items()):
-                events, sent, unsent, request, started = response
-                due = due_events(started, now, len(events))
+                events, sent, unsent, request, started, call = response
+                if call:
+                    due, at = call.delivery(started, now, len(events))
+                else:
+                    due = due_events(started, now, len(events))
+                    at = started + FIRST_TOKEN_S + due / TOKENS_PER_S if due < len(events) else None
                 unsent += b"".join(events[sent:due])
-                if due < len(events):
-                    at = started + FIRST_TOKEN_S + due / TOKENS_PER_S
+                if at is not None:
                     wake = at if wake is None else min(wake, at)
                 while unsent:
                     k = min(len(unsent), conn.local_flow_control_window(stream_id), conn.max_outbound_frame_size)
@@ -338,10 +375,16 @@ class Stream(socketserver.BaseRequestHandler):
                 if not unsent and due == len(events):
                     conn.end_stream(stream_id)
                     del pending[stream_id]
-                    if request.last_call and request.agent is not None:
-                        server.answered(request.agent)
+                    if call:
+                        finished.append((request, call, started))
+                    elif request.last_call:
+                        server.answered(request, call, started)
             if out := conn.data_to_send():
                 sock.sendall(out)
+            if finished:
+                flushed = time.monotonic()
+                for result in finished:
+                    server.answered(*result, flushed)
             sock.settimeout(None if wake is None else max(0.001, wake - time.monotonic()))
             try:
                 data = sock.recv(65536)
@@ -359,15 +402,9 @@ class Stream(socketserver.BaseRequestHandler):
                     conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                 elif isinstance(event, h2.events.StreamEnded):
                     body = bytes(bodies.pop(event.stream_id))
-                    request = classify(body, server.profile.calls_per_turn)
-                    with server.lock:
-                        server.calls += 1
-                        server.request_bytes.append(len(body))
-                        response_id = f"r{server.calls}"
+                    response_id, pending[event.stream_id] = server.response(body, time.monotonic())
                     conn.send_headers(event.stream_id, [(":status", "200"), ("content-type", "text/event-stream"),
                                                         ("x-request-id", response_id), ("openai-model", "model-a-served")])
-                    pending[event.stream_id] = [sse_events(response_id, not request.last_call, server.profile), 0, b"", request,
-                                                time.monotonic()]
 
 
 def model_tls(root):
@@ -472,7 +509,9 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         store = root / "store"
         store.mkdir(mode=0o700)
         host_cpus, workload_cpus = cpus
-        model = Model(model_tls(root), PROFILES[profile])
+        speed = mixed_workload.PACE.get(profile)
+        window = mixed_workload.Window(agents, speed) if speed else None
+        model = Model(model_tls(root), PROFILES['bench'] if window else PROFILES[profile], window)
         cleanup.callback(model.server_close)
         env = dict(os.environ)
         if mysql is not None:
@@ -500,6 +539,12 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         threading.Thread(target=model.serve_forever, daemon=True).start()
         cleanup.callback(model.shutdown)
         configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
+        if window:
+            (root / '.git').mkdir()
+            configuration['tools'] = ['bash', 'skill', 'read_transcript']
+            demo = root / '.agents/skills/demo'
+            demo.mkdir(parents=True)
+            (demo / 'SKILL.md').write_text('---\nname: demo\ndescription: Demo\n---\nSynthetic check\n')
         clients = threading.Semaphore(CLIENTS)
 
         def ask(kind, **fields):
@@ -508,17 +553,30 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             assert answer["answer"]["status"] == "accepted", answer
             return answer["answer"]
 
+        def configure(index):
+            return ask("configure", key=f"c{index}", session="", configuration=configuration)["session"]
+
+        if window:
+            with concurrent.futures.ThreadPoolExecutor(CLIENTS) as pool:
+                sessions = list(pool.map(configure, range(agents)))
+
+        cancelled = threading.Event()
+
         def agent(index):
             done = threading.Event()
             with model.lock:
                 model.turn_done[index] = done
-            session = ask("configure", key=f"c{index}", session="", configuration=configuration)["session"]
-            for turn in range(turns):
+            session = sessions[index] if window else configure(index)
+            if window and cancelled.wait(max(0, started + window.offsets[index] - time.monotonic())):
+                return
+            turn = 0
+            while (time.monotonic() < window.end if window else turn < turns):
                 done.clear()
                 ask("message", key=f"m{index}-{turn}", session=session,
                     text={"state": "value", "value": user_text(index, turn)})
                 if not done.wait(600):
                     raise AssertionError(f"agent {index} turn {turn} was never answered")
+                turn += 1
 
         if mysql_metrics_dir is not None:
             if os.sched_getaffinity(host.pid) != host_cpus:
@@ -531,9 +589,15 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         if mysql_metrics_dir is not None:
             wire_before = mysql_cost.read_wire(mysql_metrics_dir, host.pid)
         started = time.monotonic()
+        if window:
+            window.start(started)
         with concurrent.futures.ThreadPoolExecutor(agents) as pool:
-            for future in [pool.submit(agent, i) for i in range(agents)]:
-                future.result()
+            futures = [pool.submit(agent, i) for i in range(agents)]
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    future.result()
+            finally:
+                cancelled.set()
         quiet(host.pid)
         elapsed = time.monotonic() - started
         if mysql_metrics_dir is not None:
@@ -546,7 +610,12 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                "loop_tid_rank": sorted(after_threads, key=int).index(tid),
                "request_kb_p50": round(statistics.median(model.request_bytes) / 1024, 1),
                "request_kb_max": round(max(model.request_bytes) / 1024, 1)}
-        expected = agents * turns * PROFILES[profile].calls_per_turn
+        if window:
+            run['turns'] = None
+            run['window'] = window.result()
+            expected = window.responses
+        else:
+            expected = agents * turns * PROFILES[profile].calls_per_turn
         assert model.calls == expected, f"{model.calls} model calls, expected {expected}"
         if mysql:
             run["server"] = server_delta(before_server, mysql.totals())
@@ -561,6 +630,11 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 if cost["commit_ms"] <= 0 or sum(v for k, v in cost.items() if k.startswith("stage_")) <= 0:
                     raise ValueError("Missing MySQL stage or commit timers")
                 run["mysql_cost"] = cost
+            if window:
+                window.verify(mysql.sql(
+                    f"SELECT m.response_id,m.resolution_code,COALESCE(a.resolution_code,'-') "
+                    f"FROM {mysql.database}.model_call m LEFT JOIN {mysql.database}.action_operation a "
+                    "ON a.parent_operation_id=m.operation_id"))
         return run
 
 
@@ -572,7 +646,7 @@ def main(argv=None):
     run.add_argument("--engine", choices=("sqlite", "mysql"), required=True)
     run.add_argument("--agents", type=int, default=1000)
     run.add_argument("--turns", type=int, default=2)
-    run.add_argument("--profile", choices=tuple(PROFILES), default="bench")
+    run.add_argument("--profile", choices=(*PROFILES, *mixed_workload.PACE), default="bench")
     run.add_argument("--mysql-metrics-dir", type=Path, help="Private counter directory for an instrumented Host and isolated MySQL server")
     run.add_argument("--mysql-url", help="Store URL without a database, e.g. mysql://root:pw@host:3306/?ssl-ca=ca.pem")
     run.add_argument("--mysql-sql", help="command that runs SQL from stdin and prints tab-separated rows")

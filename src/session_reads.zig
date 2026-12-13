@@ -3523,3 +3523,26 @@ test "session_reads a row that can go to pieces keeps every summary: past its ma
         }
     }
 }
+
+test "a sparse tail reaches the feed before visible history through backward Activity" {
+    var tail: [16]FakeHost.Tail = undefined;
+    for (&tail, 0..) |*row, i| {
+        var message = FakeHost.message(316 + i).admission;
+        message.origin = .{ .action = 19 };
+        row.* = .{ .value = .{ .received = message } };
+    }
+    var host: FakeHost = .{ .history = 315, .history_users = true, .tail = &tail, .end = 331, .held = true };
+    var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 331 } } };
+    try host.read(&job);
+    try std.testing.expectEqual(0, job.result.row_count);
+    try std.testing.expect(!job.result.at_start and job.result.at_end);
+    try std.testing.expectEqual(316, job.result.low.?.position);
+    try std.testing.expectEqual(331, job.result.high.?.position);
+    const low = job.result.low;
+    job.request.feed_page = .{ .direction = .backward, .kinds = .visible, .from = low, .started_from = low };
+    job.request.feed_read = .fill_above;
+    job.result = .{};
+    try host.read(&job);
+    try std.testing.expect(job.result.row_count > 0);
+    try std.testing.expectEqual(315, job.result.shownRows()[job.result.row_count - 1].key.position);
+}
