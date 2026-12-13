@@ -129,7 +129,7 @@ fn advanceInner(self: *Request) Error!Outcome {
 
 fn evidence(self: *const Request) []const u8 {
     const capture = self.capture orelse return self.answer.buffered();
-    return capture.prefix();
+    return capture.progress().prefix;
 }
 
 fn seal(self: *Request) Error!void {

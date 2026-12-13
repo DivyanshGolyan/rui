@@ -558,13 +558,11 @@ test "MCP stdio Listing settles complete pages across EOF and rejects incomplete
         const connection = try begin(probe_script ++ read_first ++ case.tail, null, generation);
         defer connection.deinit();
         try ready(connection);
-        var entries: std.array_list.Managed(Listing.Entry) = .init(testing.allocator);
-        defer entries.deinit();
-        var arena: [512]u8 = undefined;
+        var catalog = Listing.Catalog.init(testing.allocator, Listing.testingBacking());
+        defer catalog.deinit();
         var listing: Listing = undefined;
         try listing.init(.{ .stdio = connection }, "fixture", test_client, .{
-            .entries = &entries,
-            .arena = &arena,
+            .catalog = &catalog,
             .answer = &.{},
             .request = &.{},
             .token = &.{},
@@ -782,7 +780,7 @@ fn partialListing(comptime prefix: []const u8, comptime suffix: []const u8) !voi
     , null, 29);
     defer connection.deinit();
     try ready(connection);
-    const pending = Pending.start(testing.allocator, .{ .stdio = connection }, "fixture", test_client, 0) orelse return error.OutOfMemory;
+    const pending = Pending.start(testing.allocator, @import("Listing.zig").testingBacking(), .{ .stdio = connection }, "fixture", test_client, 0) orelse return error.OutOfMemory;
     defer pending.finish();
     for ([_]u64{ 9000, 18000 }) |now| {
         while (true) {
@@ -819,7 +817,7 @@ test "MCP stdio split call replies cannot keep a silent listing alive" {
     , null, 30);
     defer connection.deinit();
     try ready(connection);
-    const pending = Pending.start(testing.allocator, .{ .stdio = connection }, "fixture", test_client, 0) orelse return error.OutOfMemory;
+    const pending = Pending.start(testing.allocator, @import("Listing.zig").testingBacking(), .{ .stdio = connection }, "fixture", test_client, 0) orelse return error.OutOfMemory;
     defer pending.finish();
     connection.step(0);
     const first = try queueCall(connection, "{}");
