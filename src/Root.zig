@@ -286,7 +286,7 @@ pub fn openStartupModel(self: *Self, ctx: *vxfw.EventContext, provider: @import(
 }
 
 pub fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
-    self.closePresentations();
+    self.closeMainPresentation();
     try self.navigate(ctx, .open_sign_in);
 }
 
