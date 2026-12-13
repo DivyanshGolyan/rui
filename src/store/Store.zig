@@ -438,21 +438,20 @@ pub const Store = struct {
         };
         const length = text.length() catch return fence(self, error.CorruptStore);
         const prefix = page.prefixes.get(found.content_id, length) catch return fence(self, error.CorruptStore);
-        var hash = content_string.hasher();
-        hash.update(prefix);
+        const reference: content_domain.ContentReference = .{ .length = length, .digest = found.metadata.digest };
+        var check: content_domain.DigestCheck = .{};
+        if (!check.absorb(reference, 0, prefix)) return fence(self, error.CorruptStore);
         if (prefix.len != 0) try emit(sink, .{ .text = .{ .field = field, .bytes = prefix } });
         var offset = prefix.len;
         if (offset < length and page.window.len == 0) page.window = try allocator.alloc(u8, content_domain.ContentReader.content_window_bytes);
         while (offset < length) {
             const chunk = page.window[0..@min(length - offset, page.window.len)];
             try self.queue().run(readHostToolSetTextHeld, .{ self, found.content_id, offset, chunk });
-            hash.update(chunk);
+            if (!check.absorb(reference, offset, chunk)) return fence(self, error.CorruptStore);
             try emit(sink, .{ .text = .{ .field = field, .bytes = chunk } });
             offset += chunk.len;
         }
-        const digest = hash.finalResult();
-        if (!std.mem.eql(u8, &digest, &found.metadata.digest)) return fence(self, error.CorruptStore);
-        return digest;
+        return reference.digest;
     }
 
     pub fn readHostToolSet(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
