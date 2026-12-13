@@ -108,6 +108,24 @@ class BashTiming(unittest.TestCase):
             self.assertEqual(result['store_held']['n'], 0)
             self.assertEqual(result['result_to_next_request']['n'], 2)
 
+    def test_pending_time_counts_each_waiter_and_clips_warmup_and_drain(self):
+        self.ids = {'warm': 1, 'fast': 2, 'slow': 3}
+        self.window.all_bash.update(self.ids)
+        def launch(op, reason, settled, start):
+            return [event(op, reason, settled), event(op, 'model_settlement_committed', settled),
+                    *phases(op, start - 3)[1:]]
+        lines = (launch(1, 'bash_direct', 998, 998) + [event(1, 'bash_parked', 1002)]
+                 + launch(2, 'bash_preparation_busy', 999, 1020)
+                 + launch(3, 'bash_no_credit', 1000, 2010))
+        result = summarize(lines, self.window, self.ids)['selection']
+        self.assertEqual(result['peak_pending'], 2)
+        self.assertEqual(result['mean_pending'], 1.02)
+        self.assertEqual(result['settled_wait_ms'], {'bash_no_credit': dict(n=1, p50=1010, p95=1010, p99=1010, mean=1010)})
+        self.assertEqual(result['pending_seconds'], dict(parked=.006, other_busy=.026, unoccupied=.988))
+        for bad in (lines[1:], lines + [lines[0]], lines + [event(1, 'bash_no_credit', 998)],
+                    lines + [event(2, 'bash_parked', 900)]):
+            self.assertIsNone(summarize(bad, self.window, self.ids)['selection'])
+
     def test_empty_stderr(self):
         self.call(1, 1100)
         result = summarize([], self.window, self.ids)

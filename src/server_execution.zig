@@ -264,11 +264,22 @@ const Run = struct {
         return self.slots.count(.bash_preparing) == 0;
     }
 
-    fn settlementBashCapacity(self: *const Run, call_count: u64) ?DispatchCapacity {
-        if (call_count != 1 or !self.shared.lifecycle.launchAllowed()) return null;
-        if (self.shared.probes.storeFaults(.attempt_admission).attempt_before_commit) return null;
+    const BashOffer = union(enum) {
+        bash_not_single,
+        bash_launch_closed,
+        bash_fault,
+        bash_no_credit,
+        bash_preparation_busy,
+        offer: DispatchCapacity,
+    };
+
+    fn settlementBashCapacity(self: *const Run, call_count: u64) BashOffer {
+        if (call_count != 1) return .bash_not_single;
+        if (!self.shared.lifecycle.launchAllowed()) return .bash_launch_closed;
+        if (self.shared.probes.storeFaults(.attempt_admission).attempt_before_commit) return .bash_fault;
         const capacity = self.dispatchCapacity().workInput();
-        return if (capacity.bash_open) capacity else null;
+        if (!capacity.hasCredit()) return .bash_no_credit;
+        return if (capacity.bash_open) .{ .offer = capacity } else .bash_preparation_busy;
     }
 };
 
@@ -2021,21 +2032,21 @@ test "model settlement offers Bash only for one call with credit, preparation sp
     run.shared.probes = &probes;
     const provider_token = custody.reserve().?;
     defer custody.releaseUnused(provider_token) catch unreachable;
-    try std.testing.expect(run.settlementBashCapacity(0) == null);
-    try std.testing.expect(run.settlementBashCapacity(2) == null);
-    try std.testing.expect(run.settlementBashCapacity(1).?.free_credit == .one);
+    try std.testing.expect(run.settlementBashCapacity(0) == .bash_not_single);
+    try std.testing.expect(run.settlementBashCapacity(2) == .bash_not_single);
+    try std.testing.expect(run.settlementBashCapacity(1).offer.free_credit == .one);
     const token = custody.reserve().?;
-    try std.testing.expect(run.settlementBashCapacity(1) == null);
+    try std.testing.expect(run.settlementBashCapacity(1) == .bash_no_credit);
     try custody.releaseUnused(token);
     run.slots.set(run.slots.at(token.index), .{ .bash_preparing = undefined });
-    try std.testing.expect(run.settlementBashCapacity(1) == null);
+    try std.testing.expect(run.settlementBashCapacity(1) == .bash_preparation_busy);
     run.slots.set(run.slots.at(token.index), .free);
     probes.hooks.failures.insert(.attempt_before_commit);
-    try std.testing.expect(run.settlementBashCapacity(1) == null);
+    try std.testing.expect(run.settlementBashCapacity(1) == .bash_fault);
     probes.hooks.failures.remove(.attempt_before_commit);
-    try std.testing.expect(run.settlementBashCapacity(1) != null);
+    try std.testing.expect(run.settlementBashCapacity(1) == .offer);
     _ = lifecycle.advance(.fenced);
-    try std.testing.expect(run.settlementBashCapacity(1) == null);
+    try std.testing.expect(run.settlementBashCapacity(1) == .bash_launch_closed);
 }
 
 test "transport waits at the idle cadence unless Bash runs" {
@@ -3897,11 +3908,19 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
 
 fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module.AttemptBinding, faults: store_module.Faults) !?action_attempt.Attempt {
     const output = &workspace.settlement;
-    if (run.settlementBashCapacity(output.call_count)) |capacity| {
-        if (coverNextCall(run)) {
-            const parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
-            return action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_input);
-        }
+    const decision = run.settlementBashCapacity(output.call_count);
+    const probes = run.shared.probes;
+    switch (decision) {
+        .offer => |capacity| {
+            if (coverNextCall(run)) {
+                const parts = run.execution.attempts(run.shared.store, probes, run.settings.background_after_ms);
+                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_input);
+                probes.traceOperation(if (attempt != null) "bash_direct" else "bash_offer_declined", binding);
+                return attempt;
+            }
+            probes.traceOperation("bash_cover_failed", binding);
+        },
+        else => probes.traceOperation(@tagName(decision), binding),
     }
     try run.shared.store.settleModelSuccess(binding, output, faults);
     return null;
