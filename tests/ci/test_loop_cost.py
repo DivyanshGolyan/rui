@@ -197,14 +197,15 @@ class TargetListTest(unittest.TestCase):
         self.assertEqual(loop_cost.commits(digests), 10)
 
     def test_digests_cover_only_the_workload_interval(self):
-        before = [{"count": 3, "cpu_ms": 1.5, "statement": "SELECT GET_LOCK ( ? , ? )"},
-                  {"count": 2, "cpu_ms": 0.5, "statement": "COMMIT"}]
-        after = [{"count": 3, "cpu_ms": 1.5, "statement": "SELECT GET_LOCK ( ? , ? )"},
-                 {"count": 12, "cpu_ms": 2.5, "statement": "COMMIT"},
-                 {"count": 4, "cpu_ms": 3.0, "statement": "SAVEPOINT `rui_write`"}]
-        self.assertEqual(loop_cost.digests_delta(before, after),
-                         [{"count": 10, "cpu_ms": 2.0, "statement": "COMMIT"},
-                          {"count": 4, "cpu_ms": 3.0, "statement": "SAVEPOINT `rui_write`"}])
+        def sample(digest, n, cpu, elapsed, rows):
+            return dict(digest=digest, count=n, cpu_ms=cpu, elapsed_ms=elapsed, rows_examined=rows,
+                        statement='SELECT `shared_truncated_prefix`')
+
+        setup = sample('a', 3, 1.5, 2, 10)
+        before = [setup, sample('b', 2, .5, 1, 5)]
+        new = sample('c', 4, 3, 4, 12)
+        after = [setup, sample('b', 12, 2.5, 8, 9), new]
+        self.assertEqual(loop_cost.digests_delta(before, after), [sample('b', 10, 2, 7, 4), new])
 
     def test_compare_fails_any_rise_in_off_list_statements(self):
         def counted(off):
@@ -258,6 +259,22 @@ class SetupFailureTest(unittest.TestCase):
 
 
 class MixedWorkloadTest(unittest.TestCase):
+    def test_isolated_bash_turns_have_no_tool_delay_or_competing_session(self):
+        mixed = loop_cost.mixed_workload
+        with self.assertRaises(ValueError):
+            mixed.Window(2, profile=mixed.ISOLATED)
+        window = mixed.Window(1, profile=mixed.ISOLATED)
+        window.start(0)
+        for i in range(4):
+            now = window.begin + i
+            call = window.request(0, now, str(i))
+            self.assertEqual(call.tool, 'bash' if i % 2 == 0 else None)
+            self.assertEqual(call.delay, 0)
+            window.sent(0, call, now, now + call.duration_s)
+        result = window.result()
+        self.assertEqual(result['responses'], {'bash': 2, 'answer': 2})
+        self.assertEqual(result['turnaround_ms']['bash']['p50'], 750)
+
     def test_session_plans_are_independent_of_the_order_workers_run(self):
         mixed = loop_cost.mixed_workload
         left, right = mixed.Window(2), mixed.Window(2)

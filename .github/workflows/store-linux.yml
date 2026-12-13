@@ -11,10 +11,10 @@ on:
         description: Full ancestor SHA for a matched benchmark
         type: string
       workload:
-        description: Benchmark workload (mixed requires a base SHA and MySQL metrics)
+        description: Benchmark workload (timed workloads require a base SHA and MySQL metrics)
         type: choice
         default: bench
-        options: [bench, mixed, mixed-2x, mixed-trace, mixed-2x-trace]
+        options: [bench, mixed, mixed-2x, mixed-trace, mixed-2x-trace, isolated-trace]
       mysql_added_rtt_ms:
         description: MySQL-only metrics with added RTT in ms (both commits must support store-metrics-prefix)
         type: choice

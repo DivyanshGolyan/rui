@@ -5,6 +5,7 @@
     loop_cost.py measure --rui BIN --engine mysql --mysql-url URL --mysql-sql CMD --out run.json
     loop_cost.py compare --base a.json [b.json] --head c.json [d.json]
 
+With --profile isolated-trace --agents 1, a single Session alternates a no-delay Bash call and an answer.
 With --profile mixed, agents continuously submit seeded turns for a timed diagnostic.
 For the fixed profiles every agent runs TURNS turns of a profile's calls per turn; each call but the last asks for a
 Bash tool that sleeps TOOL_SLEEP seconds. The fake model streams its reply in 4-byte deltas,
@@ -174,13 +175,13 @@ def on_target_list(statement: str) -> bool | None:
 
 
 def digests_delta(before: list, after: list) -> list:
-    earlier = {d["statement"]: d for d in before}
+    earlier = {d['digest']: d for d in before}
     delta = []
     for d in after:
-        start = earlier.get(d["statement"], {"count": 0, "cpu_ms": 0.0})
-        if d["count"] > start["count"]:
-            delta.append({"count": d["count"] - start["count"], "cpu_ms": d["cpu_ms"] - start["cpu_ms"],
-                          "statement": d["statement"]})
+        start = earlier.get(d['digest'], {})
+        if d['count'] > start.get('count', 0):
+            totals = {k: d[k] - start.get(k, 0) for k in ('count', 'cpu_ms', 'elapsed_ms', 'rows_examined')}
+            delta.append(totals | {'digest': d['digest'], 'statement': d['statement']})
     return delta
 
 
@@ -270,7 +271,7 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
     workloads = {workload(r) for r in base + head}
     if len(workloads) != 1:
         raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads, key=str)}")
-    mixed = base[0].get('profile') in mixed_workload.PACE
+    mixed = base[0].get('profile') in mixed_workload.TIMED
     rows = [per_call(r) for r in base], [per_call(r) for r in head]
     keys = dict.fromkeys(key for side in rows for row in side for key in row)
     width = max(26, max(map(len, keys)) + 1)
@@ -482,10 +483,12 @@ class Mysql:
 
     def digests(self):
         rows = self.sql(
-            "SELECT COUNT_STAR, SUM_CPU_TIME/1e9, REPLACE(REPLACE(DIGEST_TEXT, CHAR(9), ' '), CHAR(10), ' ') "
+            "SELECT DIGEST, COUNT_STAR, SUM_CPU_TIME/1e9, SUM_TIMER_WAIT/1e9, SUM_ROWS_EXAMINED, "
+            "REPLACE(REPLACE(DIGEST_TEXT, CHAR(9), ' '), CHAR(10), ' ') "
             f"FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='{self.database}';")
-        return [{"count": int(n), "cpu_ms": float(cpu), "statement": text}
-                for n, cpu, text in (line.split("\t", 2) for line in rows.splitlines())]
+        return [dict(digest=digest, count=int(n), cpu_ms=float(cpu), elapsed_ms=float(elapsed),
+                     rows_examined=int(examined), statement=text)
+                for digest, n, cpu, elapsed, examined, text in (line.split('\t', 5) for line in rows.splitlines())]
 
     def drop(self):
         self.sql(f"DROP DATABASE IF EXISTS {self.database};")
@@ -513,8 +516,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         trace = profile.endswith('-trace')
         if trace and mysql is None:
             raise ValueError('mixed tracing requires MySQL')
-        speed = mixed_workload.PACE.get(profile)
-        window = mixed_workload.Window(agents, speed) if speed else None
+        window = mixed_workload.Window(agents, profile=profile) if profile in mixed_workload.TIMED else None
         model = Model(model_tls(root), PROFILES['bench'] if window else PROFILES[profile], window)
         cleanup.callback(model.server_close)
         env = dict(os.environ)
@@ -626,6 +628,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             run["server"] = server_delta(before_server, mysql.totals())
             run["top_statements"] = mysql.top()
             workload = digests_delta(before_digests, mysql.digests())
+            if window:
+                run['workload_digests'] = sorted(workload, key=lambda d: -d['elapsed_ms'])[:30]
             run["off_list"] = off_list(workload)
             run["commits"] = commits(workload)
             if mysql_metrics_dir is not None:
@@ -656,7 +660,7 @@ def main(argv=None):
     run.add_argument("--engine", choices=("sqlite", "mysql"), required=True)
     run.add_argument("--agents", type=int, default=1000)
     run.add_argument("--turns", type=int, default=2)
-    run.add_argument("--profile", choices=(*PROFILES, *mixed_workload.PACE), default="bench")
+    run.add_argument("--profile", choices=(*PROFILES, *mixed_workload.TIMED), default="bench")
     run.add_argument("--mysql-metrics-dir", type=Path, help="Private counter directory for an instrumented Host and isolated MySQL server")
     run.add_argument("--mysql-url", help="Store URL without a database, e.g. mysql://root:pw@host:3306/?ssl-ca=ca.pem")
     run.add_argument("--mysql-sql", help="command that runs SQL from stdin and prints tab-separated rows")
