@@ -1,5 +1,7 @@
 const std = @import("std");
 const content_domain = @import("content.zig");
+const agents_md = @import("agents_md.zig");
+const model_admission = @import("model_admission.zig");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
 const connection = @import("../../connection.zig");
@@ -67,9 +69,14 @@ pub const session_facts = rsql.Read(.{
         "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN attempt_ordinal=0 THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last,coalesce(queued.skills,0) AS queued_skills," ++
         "coalesce(queued.message_bytes,0) AS message_bytes,coalesce(queued.message_parts,0) AS message_parts,coalesce(queued.skill_bytes,0) AS skill_bytes," ++
+        "NOT " ++ model_admission.changedSinceStoredBaseSql("s.session_ref", "coalesce(state.context_base_position,0)") ++ " AS at_base," ++
+        "(SELECT count(*) FROM session_revision r WHERE " ++ model_admission.pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
+        model_admission.instructionsBytesSql(model_admission.unappliedInstructionsSql("s.session_ref")) ++ " AS instructions_bytes," ++
+        agents_md.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
+        agents_md.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
         "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++
         "initial.admitted_at AS turn_admitted_at,(s.parent_ref IS NOT NULL OR EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)) AS tree," ++
-        "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce((SELECT continues_state.turn_continues FROM session_state continues_state WHERE continues_state.session_ref=active.session_ref),0)=1 AS continues," ++
+        "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce(state.turn_continues,0)=1 AS continues," ++
         "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
         "initial.retry_turn_id IS NOT NULL AS retry_start," ++
         "EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0) AS responded," ++
@@ -80,6 +87,7 @@ pub const session_facts = rsql.Read(.{
         "(SELECT coalesce(sum(CASE WHEN item.call_ordinal IS NULL OR (item.rejection_code IS NULL AND action.action_id IS NULL) THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unbound," ++
         "coalesce(opened.actions,0) AS open_actions,coalesce(opened.unattempted,0) AS unattempted " ++
         "FROM session s " ++
+        "LEFT JOIN session_state state ON state.session_ref=s.session_ref " ++
         "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
         "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
         "LEFT JOIN model_call current ON current.operation_id=active.operation_id " ++
@@ -215,6 +223,11 @@ pub const SessionRow = struct {
     message_bytes: u64,
     message_parts: u64,
     skill_bytes: u64,
+    at_base: bool,
+    instructions: u64,
+    instructions_bytes: u64,
+    agents_md: u64,
+    agents_md_bytes: u64,
     queued_first_at: ?u64,
     queued_earliest_at: ?u64,
     turn_admitted_at: ?u64,
@@ -272,14 +285,26 @@ pub fn headOf(row: *const SessionRow) session_state.State {
         .skills = row.queued_skills,
         .weight = .{ .bytes = row.message_bytes, .parts = row.message_parts, .skill_bytes = row.skill_bytes },
     } else null;
-    const turn = sessionOf(row).turn orelse return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue, .tree = row.tree };
-    return .{ .open_actions = row.open_actions, .unattempted = row.unattempted, .queue = queue, .tree = row.tree, .turn = .{
-        .id = row.turn_id.?.get(),
-        .first_admission = row.first_admission_id.?.get(),
-        .input_cutoff = row.input_cutoff.?.get(),
-        .facts = turn,
-        .admitted = row.turn_admitted_at,
-    } };
+    return .{
+        .open_actions = row.open_actions,
+        .unattempted = row.unattempted,
+        .queue = queue,
+        .tree = row.tree,
+        .at_base = row.at_base,
+        .pending = .{
+            .instructions = row.instructions,
+            .instructions_bytes = row.instructions_bytes,
+            .agents_md = row.agents_md,
+            .agents_md_bytes = row.agents_md_bytes,
+        },
+        .turn = if (sessionOf(row).turn) |turn| .{
+            .id = row.turn_id.?.get(),
+            .first_admission = row.first_admission_id.?.get(),
+            .input_cutoff = row.input_cutoff.?.get(),
+            .facts = turn,
+            .admitted = row.turn_admitted_at,
+        } else null,
+    };
 }
 
 pub fn Derived(comptime capacity: usize) type {
@@ -313,7 +338,7 @@ pub fn Derived(comptime capacity: usize) type {
 }
 
 const oracle_facts = rsql.Read(.{
-    .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ session_facts.sql["WITH ".len..],
+    .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ session_facts.text["WITH ".len..],
     .Args = Named,
     .Row = SessionRow,
     .cardinality = .each,

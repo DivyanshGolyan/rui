@@ -4,7 +4,16 @@ const obligation_rule = @import("obligation_rule.zig");
 const readiness_rule = @import("readiness_rule.zig");
 const turn_policy = @import("turn_policy.zig");
 
+pub const Pending = struct {
+    instructions: u64 = 0,
+    instructions_bytes: u64 = 0,
+    agents_md: u64 = 0,
+    agents_md_bytes: u64 = 0,
+};
+
 pub const State = struct {
+    pending: Pending = .{},
+    at_base: bool = false,
     turn: ?Turn = null,
     open_actions: u64 = 0,
     unattempted: u64 = 0,
@@ -45,6 +54,11 @@ pub const Event = union(enum) {
     continuation_recorded: struct { turn: u64 },
     turn_selected: struct { turn: u64 },
     input_admitted: struct { admission: u64, at: u64, skills: u64 = 0, weight: Weight = .{} },
+    instructions_added: u64,
+    agents_md_added: u64,
+    context_projected,
+    context_advanced,
+    compacted: struct { unchanged: bool },
     child_started,
     inputs_taken: struct { through: u64, next: ?u64, skills: u64 = 0, weight: Weight = .{} },
 };
@@ -147,6 +161,17 @@ pub fn transition(state: State, event: Event) State {
             .skills = if (next.queue) |queue| queue.skills -| taken.skills else 0,
             .weight = if (next.queue) |queue| queue.weight.minus(taken.weight) else .{},
         } else null,
+        .instructions_added => |bytes| {
+            next.pending.instructions += 1;
+            next.pending.instructions_bytes += bytes;
+        },
+        .agents_md_added => |bytes| {
+            next.pending.agents_md += 1;
+            next.pending.agents_md_bytes += bytes;
+        },
+        .context_projected => next.pending = .{},
+        .context_advanced => next.at_base = false,
+        .compacted => |base| next.at_base = base.unchanged,
         .child_started => next.tree = true,
     }
     return next;
@@ -330,20 +355,23 @@ pub const detail = struct {
             try w.print(",\"queue\":[{d},{d},{d},{d},{d},{d},", .{ queue.first, queue.last, queue.skills, queue.weight.bytes, queue.weight.parts, queue.weight.skill_bytes });
             if (queue.at) |at| try w.print("{d},{d}]", .{ at.first, at.earliest }) else try w.writeAll("null,null]");
         }
+        if (state.at_base) try w.writeAll(",\"at_base\":true");
+        const pending = state.pending;
+        if (!std.meta.eql(pending, Pending{})) try w.print(",\"pending\":[{d},{d},{d},{d}]", .{ pending.instructions, pending.instructions_bytes, pending.agents_md, pending.agents_md_bytes });
         if (state.turn) |turn| {
             const facts = turn.facts;
-            try w.print(",\"turn\":{{\"id\":{d},\"first_admission\":{d},\"input_cutoff\":{d},\"operation\":{d},\"continues\":{},\"selected\":{},\"retry_start\":{},\"responded\":{}", .{
+            try w.print(",\"open\":[{d},{d},{d},{d},{},{},{},{},", .{
                 turn.id, turn.first_admission, turn.input_cutoff, facts.operation, facts.continues, facts.selected, facts.retry_start, facts.responded,
             });
-            if (turn.admitted) |at| try w.print(",\"admitted_at\":{d}", .{at});
+            if (turn.admitted) |at| try w.print("{d},", .{at}) else try w.writeAll("null,");
             if (facts.current) |current| {
-                try w.print(",\"current\":{{\"resolution\":\"{s}\"", .{resolutionName(current.resolution)});
-                if (current.retry_due_at_ms) |due| try w.print(",\"retry_due_at_ms\":{d}", .{due});
-                try w.print(",\"attempt\":{d},\"proposals\":{d},\"calls\":{d},\"unanswered\":{d},\"unbound\":{d}}}", .{
+                try w.print("[\"{s}\",", .{resolutionName(current.resolution)});
+                if (current.retry_due_at_ms) |due| try w.print("{d},", .{due}) else try w.writeAll("null,");
+                try w.print("{d},{d},{d},{d},{d}]", .{
                     current.attempt_ordinal, current.proposals, current.calls, current.unanswered, current.unbound,
                 });
-            }
-            try w.writeAll("}");
+            } else try w.writeAll("null");
+            try w.writeAll("]");
         }
         try w.writeAll("}");
     }
@@ -354,6 +382,9 @@ pub const detail = struct {
         open_actions: u64 = 0,
         unattempted: u64 = 0,
         queue: ?[8]?u64 = null,
+        pending: ?[4]u64 = null,
+        at_base: bool = false,
+        open: ?struct { u64, u64, u64, u64, bool, bool, bool, bool, ?u64, ?struct { []const u8, ?u64, u64, u64, u64, u64, u64 } } = null,
         turn: ?struct {
             id: u64,
             first_admission: u64,
@@ -380,9 +411,9 @@ pub const detail = struct {
         if (text.len > max_bytes) return null;
         var scratch: [2 * max_bytes]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
-        const stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
+        var stored = std.json.parseFromSliceLeaky(Stored, fixed.allocator(), text, .{}) catch return null;
         if (stored.v != version) return null;
-        var state: State = .{ .open_actions = stored.open_actions, .unattempted = stored.unattempted, .tree = stored.tree };
+        var state: State = .{ .at_base = stored.at_base, .open_actions = stored.open_actions, .unattempted = stored.unattempted, .tree = stored.tree };
         if (stored.queue) |queue| {
             const first_id, const last_id, const skills, const bytes, const parts, const skill_bytes, const first_at, const earliest_at = queue;
             const first = first_id orelse return null;
@@ -394,6 +425,29 @@ pub const detail = struct {
                 .skills = skills orelse return null,
                 .weight = .{ .bytes = bytes orelse return null, .parts = parts orelse return null, .skill_bytes = skill_bytes orelse return null },
                 .at = if (first_at) |at| .{ .first = at, .earliest = earliest_at.? } else null,
+            };
+        }
+        if (stored.pending) |pending| {
+            const instructions, const instructions_bytes, const agents_md, const agents_md_bytes = pending;
+            state.pending = .{ .instructions = instructions, .instructions_bytes = instructions_bytes, .agents_md = agents_md, .agents_md_bytes = agents_md_bytes };
+        }
+        if (stored.open) |open| {
+            if (stored.turn != null) return null;
+            const id, const first, const cutoff, const operation, const continues, const selected, const retry_start, const responded, const admitted, const current = open;
+            stored.turn = .{
+                .id = id,
+                .first_admission = first,
+                .input_cutoff = cutoff,
+                .operation = operation,
+                .continues = continues,
+                .selected = selected,
+                .retry_start = retry_start,
+                .responded = responded,
+                .admitted_at = admitted,
+                .current = if (current) |values| blk: {
+                    const resolution, const due, const attempt, const proposals, const calls, const unanswered, const unbound = values;
+                    break :blk .{ .resolution = resolution, .retry_due_at_ms = due, .attempt = attempt, .proposals = proposals, .calls = calls, .unanswered = unanswered, .unbound = unbound };
+                } else null,
             };
         }
         if (stored.turn) |turn| state.turn = .{
@@ -849,6 +903,11 @@ test "every event moves a Session's state as its row in this table says" {
         .{ .before = open, .event = .{ .continuation_recorded = .{ .turn = 5 } }, .after = open },
         .{ .before = open, .event = .{ .turn_selected = .{ .turn = 5 } }, .after = after.turn(after.selected) },
         .{ .before = .idle, .event = .{ .input_admitted = .{ .admission = 6, .at = 106 } }, .after = .{ .queue = .{ .first = 6, .last = 6, .at = .{ .first = 106, .earliest = 106 } } } },
+        .{ .before = .idle, .event = .{ .instructions_added = 7 }, .after = .{ .pending = .{ .instructions = 1, .instructions_bytes = 7 } } },
+        .{ .before = .idle, .event = .{ .agents_md_added = 8 }, .after = .{ .pending = .{ .agents_md = 1, .agents_md_bytes = 8 } } },
+        .{ .before = .{ .pending = .{ .instructions = 1, .agents_md = 2 } }, .event = .context_projected, .after = .idle },
+        .{ .before = .idle, .event = .{ .compacted = .{ .unchanged = true } }, .after = .{ .at_base = true } },
+        .{ .before = .{ .at_base = true }, .event = .context_advanced, .after = .idle },
         .{ .before = .idle, .event = .child_started, .after = .in_tree },
         .{ .before = .{ .queue = .{ .first = 6, .last = 6 } }, .event = .{ .inputs_taken = .{ .through = 6, .next = null } }, .after = .idle },
         .{ .before = .{ .queue = .{ .first = 6, .last = 9 } }, .event = .{ .inputs_taken = .{ .through = 6, .next = 9 } }, .after = .{ .queue = .{ .first = 9, .last = 9 } } },
@@ -880,7 +939,7 @@ test "every state survives its detail, and text of another version or shape is n
     }
     try std.testing.expectEqualStrings(detail.idle_text, detail.encode(.idle).slice());
     const most = std.math.maxInt(u64);
-    const widest: State = .{ .tree = true, .open_actions = most, .unattempted = most, .queue = .{ .first = most, .last = most, .skills = most, .weight = .{ .bytes = most, .parts = most, .skill_bytes = most }, .at = .{ .first = most, .earliest = most } }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .admitted = most, .facts = .{
+    const widest: State = .{ .at_base = true, .pending = .{ .instructions = most, .instructions_bytes = most, .agents_md = most, .agents_md_bytes = most }, .tree = true, .open_actions = most, .unattempted = most, .queue = .{ .first = most, .last = most, .skills = most, .weight = .{ .bytes = most, .parts = most, .skill_bytes = most }, .at = .{ .first = most, .earliest = most } }, .turn = .{ .id = most, .first_admission = most, .input_cutoff = most, .admitted = most, .facts = .{
         .operation = most,
         .continues = false,
         .selected = false,
@@ -972,4 +1031,26 @@ test "waiting weights survive detail and partial consumption until the queue cle
     state = transition(state, .{ .inputs_taken = .{ .through = 3, .next = 4, .weight = first } });
     try std.testing.expectEqual(last, detail.decode(detail.encode(state).slice()).?.queue.?.weight);
     try std.testing.expect(transition(state, .{ .inputs_taken = .{ .through = 4, .next = null } }).queue == null);
+}
+
+test "pending context accumulates until projection and survives Turn changes" {
+    var state = transition(openState(), .{ .instructions_added = 9 });
+    state = transition(state, .{ .agents_md_added = 0 });
+    state = transition(state, .{ .instructions_added = 4 });
+    state = transition(state, .{ .agents_md_added = 11 });
+    state = detail.decode(detail.encode(state).slice()).?;
+    try std.testing.expectEqual(openState(), transition(state, .context_projected));
+    state = transition(state, .turn_closed);
+    try std.testing.expectEqual(Pending{ .instructions = 2, .instructions_bytes = 13, .agents_md = 2, .agents_md_bytes = 11 }, state.pending);
+    try std.testing.expectEqualStrings(detail.idle_text, detail.encode(transition(state, .context_projected)).slice());
+}
+
+test "legacy Turn objects decode without pending context and ambiguous Turns are refused" {
+    const legacy =
+        \\{"v":3,"turn":{"id":5,"first_admission":3,"input_cutoff":4,"operation":40,"continues":false,"selected":false,"retry_start":false,"responded":true,"current":{"resolution":"unresolved","retry_due_at_ms":0,"attempt":1,"proposals":0,"calls":0,"unanswered":0,"unbound":0}}
+    ;
+    try std.testing.expectEqual(openState(), detail.decode(legacy ++ "}").?);
+    try std.testing.expect(detail.decode(legacy ++ ",\"open\":[5,3,4,40,false,false,false,true,null,null]}") == null);
+    try std.testing.expect(detail.decode("{\"v\":3,\"pending\":[1,2,3]}") == null);
+    try std.testing.expect(detail.decode(detail.idle_text ++ @as([detail.max_bytes]u8, @splat(32))) == null);
 }

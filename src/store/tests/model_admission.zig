@@ -2199,3 +2199,37 @@ test "a Session retry sends the model configured after the failure and each earl
         }
     }.run);
 }
+
+test "model admission rebuilds pending instructions and captures on reopen and projects each once" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            const session = before_reopen: {
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const target = try configureTestSession(&storage, "pending-config");
+                var patch: wire_request.ConfigureCommand = .{};
+                try patch.key.set("pending-patch");
+                try patch.session.set(target.slice());
+                patch.configuration.instructions = try testingBytesContent(&tmp, "pending-update", "new instructions");
+                defer patch.removeTemporaryContent(std.testing.io) catch unreachable;
+                try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+                try store_testing.writeHeadForTesting(&storage, target.slice(), @import("../../session_state.zig").detail.idle_text);
+                break :before_reopen target;
+            };
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const capture: @import("../domain/agents_md.zig").Candidate = .{ .directory = "/repo", .text = "project instructions" };
+            try store_testing.submitTestMessageBound(&storage, &tmp, "pending-first", "pending-first", session.slice(), "first", .{ .agents_md = &.{capture} });
+            try store_testing.submitTestMessageBound(&storage, &tmp, "pending-second", "pending-second", session.slice(), "second", .{ .agents_md = &.{capture} });
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
+            try submitTestMessage(&storage, &tmp, "pending-third", "pending-third", session.slice(), "third");
+            try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND source_revision=2", .{session.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND source_capture_sequence IS NOT NULL", .{session.slice()}));
+        }
+    }.run);
+}

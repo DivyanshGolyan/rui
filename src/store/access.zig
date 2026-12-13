@@ -104,10 +104,12 @@ pub const Positions = struct {
     }
 
     pub fn added(self: *Positions, piece: history_totals.Piece) void {
+        if (piece == .entry) self.event(.context_advanced);
         self.history.add(piece);
     }
 
     pub fn addedInput(self: *Positions, weight: admission_rule.Weight) void {
+        self.event(.context_advanced);
         self.history.entry += weight.bytes + weight.skill_bytes;
         self.history.entry_parts += weight.parts;
     }

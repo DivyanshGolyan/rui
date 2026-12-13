@@ -1,4 +1,6 @@
 const std = @import("std");
+const agents_md = @import("agents_md.zig");
+const model_admission = @import("model_admission.zig");
 const rsql = @import("../rsql.zig");
 const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
@@ -10,8 +12,10 @@ const per_access = change_ring.Touched.max;
 
 const unchecked = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE s.session_ref>?1 AND (s_state.detail IS NULL OR s_state.detail<>?2 OR " ++
-        "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_at=0)) ORDER BY s.session_ref LIMIT " ++
+        "WHERE s.session_ref>?1 AND (s_state.detail IS NULL OR s_state.detail<>?2 OR s_state.context_base_position<>0 OR " ++
+        "EXISTS(SELECT 1 FROM turn active WHERE active.session_ref=s.session_ref AND active.outcome_at=0) OR " ++
+        "EXISTS(SELECT 1 FROM session_revision r WHERE " ++ model_admission.unappliedInstructionsSql("s.session_ref") ++ ") OR " ++
+        agents_md.pendingCountSql("s.session_ref") ++ ">0) ORDER BY s.session_ref LIMIT " ++
         std.fmt.comptimePrint("{d}", .{per_access}),
     .Args = struct { after: []const u8, idle: []const u8 },
     .Row = struct { session: rsql.SessionHead },

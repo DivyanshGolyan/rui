@@ -144,6 +144,7 @@ pub const Saving = struct {
         if (!try admits(saving.found)) return;
         const content_id = try content.importSequential(a, &saving.body, candidate.text);
         a.write(insert_capture, .{ .session = saving.session, .directory = candidate.directory, .directory_digest = candidate.digest(), .content_id = content_id });
+        (try a.positions(saving.session)).event(.{ .agents_md_added = saving.body.length });
     }
 };
 
