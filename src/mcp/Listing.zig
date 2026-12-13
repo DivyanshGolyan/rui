@@ -18,9 +18,47 @@ pub const Entry = struct {
     input_schema: []const u8,
 };
 
+const Capture = @import("AnswerCapture.zig");
+pub const Backing = Capture.Storage;
+
+pub fn testingBacking() Backing {
+    const Counter = struct {
+        var used: std.atomic.Value(u64) = .init(0);
+    };
+    return .{ .io = std.testing.io, .directory = "", .action = 1, .catalog = true, .budget = .{ .used = &Counter.used, .limit = std.math.maxInt(u64) } };
+}
+
+pub const Catalog = struct {
+    allocator: std.mem.Allocator,
+    backing: Backing,
+    entries: std.ArrayList(Entry) = .empty,
+    pages: std.ArrayList(Capture.Mapping) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, backing: Backing) Catalog {
+        return .{ .allocator = allocator, .backing = backing };
+    }
+
+    pub fn take(self: *Catalog) Catalog {
+        const owned = self.*;
+        self.* = .init(owned.allocator, owned.backing);
+        return owned;
+    }
+
+    fn clear(self: *Catalog) void {
+        for (self.pages.items) |page| page.deinit();
+        self.pages.clearRetainingCapacity();
+        self.entries.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *Catalog) void {
+        self.clear();
+        self.pages.deinit(self.allocator);
+        self.entries.deinit(self.allocator);
+    }
+};
+
 pub const Storage = struct {
-    entries: *std.array_list.Managed(Entry),
-    arena: []u8,
+    catalog: *Catalog,
     answer: []u8,
     request: []u8,
     token: []u8,
@@ -44,13 +82,12 @@ client: post.Client,
 label: []const u8,
 storage: Storage,
 current: union(enum) {
-    http: struct { server: Transport.Server, request: Request = undefined },
+    http: struct { server: Transport.Server, request: Request = undefined, capture: Capture = undefined },
     stdio: struct { connection: *Connection, ticket: Connection.Ticket = undefined },
 },
 page_open: bool,
 auth_refusal: ?enum { unauthorized, insufficient_scope } = null,
 cursors: std.StringHashMapUnmanaged(void) = .empty,
-arena: std.heap.FixedBufferAllocator,
 left_out: u64,
 ttl_ms: ?u64,
 
@@ -72,18 +109,26 @@ pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Clie
         .storage = storage,
         .current = current,
         .page_open = false,
-        .arena = .init(storage.arena),
         .left_out = 0,
         .ttl_ms = null,
     };
-    storage.entries.clearRetainingCapacity();
+    storage.catalog.clear();
     try self.openPage(null);
 }
 
 pub fn deinit(self: *Listing, now_ms: u64) void {
+    self.closePage(now_ms);
+    self.cursors.deinit(self.storage.catalog.allocator);
+    self.cursors = .empty;
+}
+
+fn closePage(self: *Listing, now_ms: u64) void {
     if (!self.page_open) return;
     switch (self.current) {
-        .http => |*http| http.request.deinit(),
+        .http => |*http| {
+            http.request.deinit();
+            http.capture.reset();
+        },
         .stdio => |*stdio| stdio.connection.discard(stdio.ticket, now_ms),
     }
     self.page_open = false;
@@ -94,7 +139,7 @@ pub fn httpClient(self: *const Listing) ?*Transport {
 }
 
 pub fn entries(self: *const Listing) []const Entry {
-    return self.storage.entries.items;
+    return self.storage.catalog.entries.items;
 }
 
 pub fn leftOut(self: *const Listing) u64 {
@@ -134,8 +179,10 @@ fn openPage(self: *Listing, cursor: ?[]const u8) !void {
                 else => |other| return other,
             };
             try http.request.init(http.server, request, id, self.storage.answer);
+            http.capture = .init(self.storage.catalog.backing, self.storage.answer, 0);
+            http.request.capture = &http.capture;
         },
-        .stdio => |*stdio| stdio.ticket = try stdio.connection.queue(.{ .list = cursor }),
+        .stdio => |*stdio| stdio.ticket = try stdio.connection.queueWithStorage(.{ .list = cursor }, self.storage.catalog.backing),
     }
     self.page_open = true;
 }
@@ -169,57 +216,71 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
                 }
             },
         } orelse return .unavailable;
-        const cursor = try self.take(result) orelse return .listed;
-        self.deinit(now_ms);
-        try self.openPage(cursor);
+        const cursor = try self.take(result);
+        self.closePage(now_ms);
+        try self.openPage(cursor orelse return .listed);
     }
 }
 
 fn take(self: *Listing, result: []const u8) Error!?[]const u8 {
     const list = reply.readList(result) catch return error.BadSchema;
     self.ttl_ms = list.shortestTtl(self.ttl_ms);
+    if (list.next_cursor) |cursor| if (self.cursors.contains(cursor)) return error.RepeatedCursor;
+    return self.stage(list) catch error.NoRoom;
+}
+
+noinline fn stage(self: *Listing, list: reply.ListPage) !?[]const u8 {
+    const catalog = self.storage.catalog;
+    const allocator = catalog.allocator;
+    var buffer: [8192]u8 = undefined;
+    var page = Capture.init(catalog.backing, &buffer, 0);
+    defer page.reset();
+    const writer = page.sink();
+    const Span = struct { name: usize, description: ?usize, end: usize };
+    var spans: std.ArrayList(Span) = .empty;
+    defer spans.deinit(allocator);
     var tools = reply.Tools.init(list);
     while (tools.next()) |listed| switch (listed) {
         .left_out => |left| self.leave(left.name, "bad definition"),
-        .tool => |tool| try self.add(tool),
+        .tool => |tool| {
+            if (!functionName(tool.name)) {
+                self.leave(tool.name, "bad definition");
+                continue;
+            }
+            shape.writeSchema(writer, tool.input_schema) catch |err| switch (err) {
+                error.WriteFailed => return err,
+                error.NameTaken, error.Malformed => {
+                    self.leave(tool.name, "bad definition");
+                    continue;
+                },
+            };
+            try writer.writeAll(tool.name);
+            if (tool.description) |text| try writer.writeAll(text);
+            try spans.append(allocator, .{ .name = tool.name.len, .description = if (tool.description) |d| d.len else null, .end = @intCast(page.progress().received) });
+        },
     };
-    const cursor = list.next_cursor orelse return null;
-    if (self.cursors.contains(cursor)) return error.RepeatedCursor;
-    const kept = try self.copy(cursor);
-    self.cursors.putNoClobber(self.arena.allocator(), kept, {}) catch return error.NoRoom;
+    if (list.next_cursor) |cursor| try writer.writeAll(cursor);
+    try catalog.entries.ensureUnusedCapacity(allocator, spans.items.len);
+    try catalog.pages.ensureUnusedCapacity(allocator, 1);
+    const mapping = try page.seal();
+    catalog.pages.appendAssumeCapacity(mapping);
+    const bytes: []const u8 = mapping.bytes;
+    var start: usize = 0;
+    for (spans.items) |span| {
+        const desc = span.end - (span.description orelse 0);
+        const name = desc - span.name;
+        catalog.entries.appendAssumeCapacity(.{ .name = bytes[name..desc], .description = if (span.description != null) bytes[desc..span.end] else null, .input_schema = bytes[start..name] });
+        start = span.end;
+    }
+    if (list.next_cursor == null) return null;
+    const kept = bytes[start..];
+    try self.cursors.putNoClobber(allocator, kept, {});
     return kept;
 }
 
 fn leave(self: *Listing, name: ?[]const u8, reason: []const u8) void {
     self.left_out += 1;
     stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.label, name orelse "(unnamed)", reason });
-}
-
-fn add(self: *Listing, tool: reply.Tool) Error!void {
-    if (!functionName(tool.name)) {
-        self.leave(tool.name, "bad definition");
-        return;
-    }
-    const mark = self.arena.end_index;
-    const name = try self.copy(tool.name);
-    const description: ?[]const u8 = if (tool.description) |text| try self.copy(text) else null;
-    const room = self.storage.arena[self.arena.end_index..];
-    var writer: std.Io.Writer = .fixed(room);
-    shape.writeSchema(&writer, tool.input_schema) catch |err| switch (err) {
-        error.WriteFailed => return error.NoRoom,
-        error.NameTaken, error.Malformed => {
-            self.arena.end_index = mark;
-            self.leave(tool.name, "bad definition");
-            return;
-        },
-    };
-    const schema = writer.buffered();
-    self.arena.end_index += schema.len;
-    self.storage.entries.append(.{ .name = name, .description = description, .input_schema = schema }) catch return error.NoRoom;
-}
-
-fn copy(self: *Listing, bytes: []const u8) Error![]const u8 {
-    return self.arena.allocator().dupe(u8, bytes) catch error.NoRoom;
 }
 
 fn functionName(name: []const u8) bool {
@@ -247,14 +308,13 @@ fn run(script: *Script, storage: Storage, listing: *Listing) !Outcome {
 }
 
 const TestRoom = struct {
-    entries: std.array_list.Managed(Entry) = .init(std.testing.allocator),
-    arena: [2048]u8 = undefined,
+    catalog: Catalog = .init(std.testing.allocator, testingBacking()),
     answer: [1024]u8 = undefined,
     request: [1024]u8 = undefined,
     token: [64]u8 = undefined,
 
     fn storage(self: *TestRoom) Storage {
-        return .{ .entries = &self.entries, .arena = &self.arena, .answer = &self.answer, .request = &self.request, .token = &self.token };
+        return .{ .catalog = &self.catalog, .answer = &self.answer, .request = &self.request, .token = &self.token };
     }
 };
 
@@ -276,20 +336,20 @@ test "a listing follows distinct cursors through empty pages until the last tool
     more[15] = numberedPage(17, write, null);
     var script: Script = .{ .reply = pageOf("", "p2"), .more = &more };
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqualStrings("write", listing.entries()[0].name);
 }
 
-test "a listing rejects a cursor cycle and exhausts only the supplied arena" {
+test "a listing rejects a cursor cycle and fails on scratch exhaustion" {
     var cycle: Script = .{ .reply = pageOf("", "a"), .more = &.{ numberedPage(2, "", "b"), numberedPage(3, "", "a") } };
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectError(error.RepeatedCursor, run(&cycle, room.storage(), &listing));
-    var tiny = room.storage();
-    tiny.arena = tiny.arena[0..1];
+    const tiny = room.storage();
+    tiny.catalog.backing.budget.limit = 0;
     var script: Script = .{ .reply = pageOf("", "a") };
     try std.testing.expectError(error.NoRoom, run(&script, tiny, &listing));
 }
@@ -297,7 +357,7 @@ test "a listing rejects a cursor cycle and exhausts only the supplied arena" {
 test "a listing collects tools across pages and shapes their schemas" {
     var script: Script = .{ .reply = pageOf(search, "p2"), .more = &.{numberedPage(2, write, null)} };
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     const found = listing.entries();
@@ -313,17 +373,17 @@ test "a listing collects tools across pages and shapes their schemas" {
 
 test "MCP malformed tools accumulate across pages beyond 32 bits" {
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = .{
         .client = .{ .name = "rui", .version = "test" },
         .label = "docs",
         .storage = room.storage(),
         .current = undefined,
         .page_open = false,
-        .arena = .init(&room.arena),
         .left_out = std.math.maxInt(u32) - 1,
         .ttl_ms = null,
     };
+    defer listing.deinit(0);
     try std.testing.expectEqualStrings("more", (try listing.take("{\"tools\":[null,{}],\"nextCursor\":\"more\"}")).?);
     try std.testing.expect(try listing.take("{\"tools\":[false]}") == null);
     try std.testing.expectEqual(@as(u64, 4_294_967_297), listing.leftOut());
@@ -333,7 +393,7 @@ test "a tool with a bad definition or name is left out and counted" {
     const bad = "{\"name\":\"has.dot\",\"inputSchema\":{\"type\":\"object\"}},{\"inputSchema\":{}},";
     var script: Script = .{ .reply = pageOf(bad ++ write, null) };
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(usize, 1), listing.entries().len);
@@ -344,19 +404,19 @@ test "a tool whose schema is malformed is left out and its siblings are kept" {
     const malformed = "{\"name\":\"bad\",\"description\":\"x\",\"inputSchema\":{\"properties\":[]}},{\"name\":\"worse\",\"inputSchema\":{\"required\":\"q\"}},";
     var script: Script = .{ .reply = pageOf(malformed ++ write, null) };
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(usize, 1), listing.entries().len);
     try std.testing.expectEqualStrings("write", listing.entries()[0].name);
     try std.testing.expectEqual(@as(u64, 2), listing.leftOut());
-    try std.testing.expectEqual(listing.entries()[0].name.ptr, @as([*]const u8, &room.arena));
+    try document.check(listing.entries()[0].input_schema);
 }
 
 test "two tools of one name are both listed; the merge leaves both out" {
     var script: Script = .{ .reply = pageOf(write ++ "," ++ write, null) };
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(usize, 2), listing.entries().len);
@@ -367,7 +427,7 @@ test "a schema that already names the description property leaves that tool out"
     const taken = "{\"name\":\"t\",\"inputSchema\":{\"properties\":{\"rui_call_description\":{}}}}";
     var script: Script = .{ .reply = pageOf(taken ++ "," ++ write, null) };
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(usize, 1), listing.entries().len);
@@ -377,7 +437,7 @@ test "a schema that already names the description property leaves that tool out"
 test "a JSON-RPC error or a bad status leaves the server unavailable" {
     const failure = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"down\"}}");
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     var rpc: Script = .{ .reply = failure };
     try std.testing.expectEqual(Outcome.unavailable, try run(&rpc, room.storage(), &listing));
@@ -388,8 +448,8 @@ test "a JSON-RPC error or a bad status leaves the server unavailable" {
 test "a listing fails if its entry allocation fails" {
     var script: Script = .{ .reply = pageOf(write, null) };
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var room: TestRoom = .{ .entries = .init(failing.allocator()) };
-    defer room.entries.deinit();
+    var room: TestRoom = .{ .catalog = .init(failing.allocator(), testingBacking()) };
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectError(error.NoRoom, run(&script, room.storage(), &listing));
 }
@@ -399,7 +459,7 @@ test "EXR-70 a listing keeps the smallest positive ttlMs over its pages" {
     const second = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ttlMs\":120000,\"tools\":[" ++ write ++ "]}}");
     var script: Script = .{ .reply = first, .more = &.{second} };
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(?u64, 120_000), listing.ttlMs());
@@ -413,7 +473,7 @@ test "every page carries the token the listing started with, whatever its source
     try transport.init(std.testing.allocator, std.testing.io, .{});
     defer transport.deinit();
     var room: TestRoom = .{};
-    defer room.entries.deinit();
+    defer room.catalog.deinit();
     var listing: Listing = undefined;
     var source = "access.one".*;
     try listing.init(.{ .http = try transport.testingServer(script.port, &source) }, "test", .{ .name = "rui", .version = "test" }, room.storage());
@@ -428,4 +488,47 @@ test "every page carries the token the listing started with, whatever its source
     const page_two = script.seen[0..script.seen_len];
     try std.testing.expect(std.mem.indexOf(u8, page_two, "\"cursor\":\"p2\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page_two, "authorization: Bearer access.one\r\n") != null);
+}
+
+test "MCP discovery outlives page reuse beyond four MiB and releases scratch after a refused page" {
+    var used: std.atomic.Value(u64) = .init(0);
+    var room: TestRoom = .{};
+    room.catalog.backing.budget = .{ .used = &used, .limit = 6 * 1024 * 1024 };
+    {
+        defer room.catalog.deinit();
+        var listing: Listing = .{
+            .client = .{ .name = "rui", .version = "test" },
+            .label = "docs",
+            .storage = room.storage(),
+            .current = undefined,
+            .page_open = false,
+            .left_out = 0,
+            .ttl_ms = null,
+        };
+        defer listing.deinit(0);
+        const page = try std.testing.allocator.alloc(u8, 65 * 1024);
+        defer std.testing.allocator.free(page);
+        for (0..65) |index| {
+            var out: std.Io.Writer = .fixed(page);
+            try out.print("{{\"tools\":[{{\"name\":\"item{d}\",\"description\":\"", .{index});
+            try out.splatByteAll('x', 64 * 1024);
+            try out.print("\",\"inputSchema\":{{}}}}],\"nextCursor\":\"p{d}\"}}", .{index});
+            _ = try listing.take(out.buffered());
+        }
+        @memset(page, 0);
+        const charged = used.load(.acquire);
+        try std.testing.expect(charged > 4 * 1024 * 1024);
+        room.catalog.backing.budget.limit = charged;
+        try std.testing.expectError(error.NoRoom, listing.take("{\"tools\":[" ++ write ++ "]}"));
+        try std.testing.expectEqual(charged, used.load(.acquire));
+        try std.testing.expectEqual(65, listing.entries().len);
+        try std.testing.expectEqualStrings("item0", listing.entries()[0].name);
+        try std.testing.expectEqualStrings("item64", listing.entries()[64].name);
+        for (listing.entries()) |entry| {
+            try std.testing.expectEqual(64 * 1024, entry.description.?.len);
+            try std.testing.expect(std.mem.allEqual(u8, entry.description.?, 'x'));
+            try document.check(entry.input_schema);
+        }
+    }
+    try std.testing.expectEqual(0, used.load(.acquire));
 }

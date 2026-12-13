@@ -981,6 +981,7 @@ pub noinline fn serve(
             return error.DescriptorCapacityInsufficient;
         },
     };
+    var scratch_charge: std.atomic.Value(u64) = .init(0);
     var connections = try server_mcp_settings.Connections.initWithCapacity(allocator, io, settings, host_directory, tuning.mcp_sign_ins, hosts, try mcp_capacity.maximumCalls());
     defer connections.deinit(allocator);
     const mcp_servers = connections.servers;
@@ -1023,6 +1024,7 @@ pub noinline fn serve(
     mcp_relist.* = try server_mcp_relist.Relist.init(allocator, mcp_servers, std.mem.readInt(u64, instance[0..8], .little));
     mcp_relist.enableLive(io, &connections);
     mcp_relist.capacity = &mcp_capacity;
+    mcp_relist.catalog_storage = .{ .io = io, .directory = lease.paths.scratch.slice(), .action = 1, .catalog = true, .budget = .{ .used = &scratch_charge, .limit = scratch_limit_bytes } };
     defer mcp_relist.deinit();
     const storage = &serving.storage;
     openStore(io, storage, lease, endpoint, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
@@ -1140,9 +1142,11 @@ fn serveOpened(
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
 ) !void {
+    try lease.prepareScratch(hooks.fails(.startup_cleanup));
+    const scratch_used = mcp_relist.catalog_storage.budget.used;
     try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
     try storage.validateRetryWaits(limits.retry_waits_ms);
-    try lease.prepareForServing(hooks.fails(.startup_cleanup));
+    try lease.clearStopRecord();
     host_endpoint.sweepNeighbors(allocator, endpoint);
 
     var listener = try endpoint.listen(.{ .kernel_backlog = 128 });
@@ -1169,7 +1173,6 @@ fn serveOpened(
     var lifecycle: server_host.Lifecycle = .init(io, lease, settings.execution.paused.value, intake_wake[1], storage.redoFlag());
     var probes: server_host.Probes = .init(io, hooks);
     var execution_state: execution_owner.Execution = undefined;
-    var scratch_used: std.atomic.Value(u64) = .init(0);
     var allowance_diagnostic: server_host.AllowanceDiagnostic = .{};
     const test_pause = @import("testing/pause.zig");
     var pause_owner = test_pause.PauseController.init(io, std.heap.c_allocator);
@@ -1184,14 +1187,14 @@ fn serveOpened(
     defer if (comptime test_pause.enabled) {
         if (pause_adapter) |adapter| adapter.stop();
     };
-    try execution_state.initGrowing(mcp_relist, &lifecycle, &scratch_used, storage);
+    try execution_state.initGrowing(mcp_relist, &lifecycle, scratch_used, storage);
     defer execution_state.deinit(storage);
     try probes.openObservation();
     defer probes.closeObservation();
     var retention = output_retention.Queue.initializeWithRemoval(
         io,
         lease.paths.scratch.slice(),
-        .{ .used = &scratch_used, .limit = scratch_limit_bytes },
+        .{ .used = scratch_used, .limit = scratch_limit_bytes },
         retention_entries,
         if (hooks.retention_removal) .injected_failure else .native,
     );
@@ -1226,7 +1229,7 @@ fn serveOpened(
         .model_lists = &model_lists,
         .usage = &usage,
         .usage_asks = &usage_asks,
-        .scratch_used = &scratch_used,
+        .scratch_used = scratch_used,
         .environments = environments,
         .open_lines = &open_lines,
     };

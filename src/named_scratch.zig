@@ -12,6 +12,7 @@ pub const NumericName = enum {
     @"bash-stdin",
     @"mcp-output",
     @"mcp-answer",
+    @"mcp-list",
     @"image-input",
     @"pr-watch",
     report,

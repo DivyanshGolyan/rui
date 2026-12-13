@@ -149,6 +149,11 @@ pub const StoreLease = struct {
     }
 
     pub noinline fn prepareForServing(self: *StoreLease, fault_cleanup: bool) !void {
+        try self.prepareScratch(fault_cleanup);
+        try self.clearStopRecord();
+    }
+
+    pub noinline fn prepareScratch(self: *StoreLease, fault_cleanup: bool) !void {
         var scratch = try self.store_dir.createDirPathOpen(self.io, "scratch", .{
             .permissions = .fromMode(0o700),
             .open_options = .{ .iterate = true },
@@ -156,6 +161,9 @@ pub const StoreLease = struct {
         defer scratch.close(self.io);
         try validatePrivateDirectory(scratch, self.io);
         try cleanupOwnedIngress(&scratch, self.io, fault_cleanup);
+    }
+
+    pub fn clearStopRecord(self: *StoreLease) !void {
         self.store_dir.deleteFile(self.io, stop_record_name) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,

@@ -153,7 +153,7 @@ fn allocateHttp(self: *Running, storage: ?AnswerCapture.Storage, payload_bytes: 
     const request_bytes = std.math.add(usize, payload_bytes, request_margin) catch return error.OutOfMemory;
     self.request = try self.gpa.alloc(u8, request_bytes);
     self.answer = pages.mapZeroed(u8, window_bytes) catch return error.OutOfMemory;
-    if (storage) |owner| self.capture = .init(owner, self.answer);
+    if (storage) |owner| self.capture = .init(owner, self.answer, 0);
 }
 
 fn transition(self: *Running, event: State.Event) void {
