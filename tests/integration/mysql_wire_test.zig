@@ -65,7 +65,7 @@ const Login = struct {
     transport: enum { tcp, tcp_tls, unix_socket },
     user: []const u8 = "rui",
     password: []const u8,
-    trust: ?mysql_connection.tls.Trust = null,
+    trust: ?mysql_connection.Trust = null,
 };
 
 fn open(driver: *Driver, server: *const Server, login: Login, refusal: *std.Io.Writer) !void {
@@ -244,8 +244,41 @@ test "TCP under TLS verifies the server and carries the full password exchange" 
     try transcript.expect("ok 0");
     driver.close();
     try openReady(driver, &server, .{ .transport = .tcp_tls, .password = server.password });
+    try expectEncrypted(driver);
+    driver.close();
+}
+
+test "encrypted-only requires TLS on login and reconnect and preserves authentication errors" {
+    var server: Server = try .init();
+    defer server.deinit();
+    const driver = try std.testing.allocator.create(Driver);
+    defer std.testing.allocator.destroy(driver);
+    var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer refusal.deinit();
+    var options: mysql_connection.Options = .{
+        .address = .{ .tcp_tls = .{ .host = "localhost", .port = server.port, .trust = .{ .ca_file = server.ca_file } } },
+        .user = "rui",
+        .password = "wrong",
+        .database = "rui",
+        .deadline_ms = 30_000,
+    };
+    try std.testing.expectError(error.UntrustedPeer, driver.open(options, &refusal.writer));
+    options.address.tcp_tls.trust = .encrypted_only;
+    try std.testing.expectError(error.LoginRefused, driver.open(options, &refusal.writer));
+    options.password = server.password;
+    try driver.open(options, &refusal.writer);
+    defer driver.close();
+    try expectEncrypted(driver);
+    driver.disconnect();
+    options.address.tcp_tls.trust = .system;
+    try std.testing.expectError(error.TlsRefused, driver.reopen(options, &refusal.writer));
+    options.address.tcp_tls.trust = .encrypted_only;
+    try driver.reopen(options, &refusal.writer);
+    try expectEncrypted(driver);
+}
+
+fn expectEncrypted(driver: *Driver) !void {
     var status = try run(driver, "SHOW SESSION STATUS LIKE 'Ssl_version'");
     defer status.deinit();
     try std.testing.expect(std.mem.indexOf(u8, status.text.written(), "\nrow\nvalue 11 Ssl_version\nvalue 7 TLSv1.") != null);
-    driver.close();
 }

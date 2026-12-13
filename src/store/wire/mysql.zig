@@ -886,10 +886,15 @@ test "TLS: the SSLRequest goes first, and the handshake response follows it afte
     try std.testing.expectEqualSlices(u8, request[4..], response[4..36]);
 }
 
-test "TLS is refused by a server that does not offer it" {
+pub fn greetingWithoutTls() [greeting.len]u8 {
     var edited = greeting[0..greeting.len].*;
     const at = 4 + 1 + std.mem.indexOfScalar(u8, edited[5..], 0).? + 1 + 4 + 8 + 1;
     edited[at + 1] &= ~@as(u8, Capability.ssl >> 8);
+    return edited;
+}
+
+test "TLS is refused by a server that does not offer it" {
+    const edited = greetingWithoutTls();
     var client: Client = try .init(tls_options);
     try std.testing.expectError(error.TlsRefused, readOne(&client, &edited));
     var plain: Client = try .init(plain_options);

@@ -1374,10 +1374,34 @@ noinline fn recordCapacity(writer: *HostDiagnostics, active_capacity: usize, des
     }));
 }
 
+test "mysql encrypted-only survives Host settings resolution and resets on replacement" {
+    const gpa = std.testing.allocator;
+    var bytes: host_settings.MysqlBytes = .{};
+    defer bytes.wipe();
+    try bytes.set(gpa, "mysql://user:pw@db.example/db?ssl-mode=encrypted-only");
+    const encrypted = try mysqlLogin(gpa, &bytes);
+    defer encrypted.destroy();
+    try bytes.set(gpa, "mysql://user:pw@db.example/db");
+    const verified = try mysqlLogin(gpa, &bytes);
+    defer verified.destroy();
+    try std.testing.expect(encrypted.options().address.tcp_tls.trust == .encrypted_only);
+    try std.testing.expect(verified.options().address.tcp_tls.trust == .system);
+}
+
 noinline fn mysqlLogin(gpa: std.mem.Allocator, bytes: *const host_settings.MysqlBytes) !*MysqlUrl {
     const source = bytes.parsed.?;
     const login = try gpa.create(MysqlUrl);
-    login.* = .{ .allocator = gpa, .user = source.user, .password = source.password, .host = source.host, .socket = source.socket, .database = source.database, .ca_file = source.ca_file, .port = source.port };
+    login.* = .{
+        .allocator = gpa,
+        .user = source.user,
+        .password = source.password,
+        .host = source.host,
+        .socket = source.socket,
+        .database = source.database,
+        .encrypted_only = source.encrypted_only,
+        .ca_file = source.ca_file,
+        .port = source.port,
+    };
     return login;
 }
 

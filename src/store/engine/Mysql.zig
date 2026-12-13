@@ -109,7 +109,7 @@ const Joined = enum {
 const unserved: provider_route.Served = .{};
 
 const Login = struct {
-    address: enum { unix_socket, tcp_tls, tcp },
+    address: enum { unix_socket, tcp_tls, tcp_encrypted_only, tcp },
     host: Bounded(253) = .{ .len = 0 },
     port: u16 = 0,
     user: Bounded(wire.mysql.max_user_bytes) = .{ .len = 0 },
@@ -125,7 +125,7 @@ const Login = struct {
                 login.host.set(path) catch return null;
             },
             .tcp_tls => |t| {
-                login.address = .tcp_tls;
+                login.address = if (t.trust == .encrypted_only) .tcp_encrypted_only else .tcp_tls;
                 login.host.set(t.host) catch return null;
                 login.port = t.port;
             },
@@ -145,7 +145,11 @@ const Login = struct {
         return .{
             .address = switch (self.address) {
                 .unix_socket => .{ .unix_socket = self.host.slice() },
-                .tcp_tls => .{ .tcp_tls = .{ .host = self.host.slice(), .port = self.port, .trust = .system } },
+                .tcp_tls, .tcp_encrypted_only => .{ .tcp_tls = .{
+                    .host = self.host.slice(),
+                    .port = self.port,
+                    .trust = if (self.address == .tcp_encrypted_only) .encrypted_only else .system,
+                } },
                 .tcp => .{ .tcp = .{ .host = self.host.slice(), .port = self.port } },
             },
             .user = self.user.slice(),
@@ -1183,6 +1187,13 @@ test "MySQL content query shape counts causes independently of wire sends" {
 
 test {
     _ = mysql_open;
+}
+
+test "mysql encrypted-only reconnect retains the selected mode after login cleanup" {
+    const url = try @import("../../mysql_url.zig").create(std.testing.allocator, "mysql://u:secret@db.example.com/db?ssl-mode=encrypted-only");
+    const login = Login.of(url.options());
+    url.destroy();
+    try std.testing.expect(login.?.options().address.tcp_tls.trust == .encrypted_only);
 }
 
 test "mysql reconnect login owns its credentials even with ssl-ca trust" {

@@ -6650,7 +6650,7 @@
                               }
                             ],
                             "format": "mysql-login-source",
-                            "description": "The MySQL login URL source. TCP verifies TLS; ssl-ca names an absolute PEM path."
+                            "description": "The MySQL login URL source. TCP requires TLS. Server authentication is on by default and can be disabled only by explicit opt-in."
                           },
                           {
                             "type": "null"

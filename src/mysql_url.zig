@@ -10,6 +10,7 @@ password: @FieldType(Value, "password") = .{},
 host: @FieldType(Value, "host") = .{},
 socket: @FieldType(Value, "socket") = .{},
 database: @FieldType(Value, "database") = .{},
+encrypted_only: bool = false,
 ca_file: @FieldType(Value, "ca_file") = .{},
 port: @FieldType(Value, "port") = Value.default_port,
 
@@ -24,8 +25,17 @@ pub fn create(allocator: std.mem.Allocator, text: []const u8) !*Url {
 pub const parse = parseInto;
 
 pub fn options(self: *Url) wire.Options {
+    const trust: wire.Trust = if (self.encrypted_only)
+        .encrypted_only
+    else if (self.ca_file.len != 0)
+        .{ .ca_file = self.ca_file.slice() }
+    else
+        .system;
     return .{
-        .address = if (self.socket.len != 0) .{ .unix_socket = self.socket.slice() } else .{ .tcp_tls = .{ .host = self.host.slice(), .port = self.port, .trust = if (self.ca_file.len != 0) .{ .ca_file = self.ca_file.slice() } else .system } },
+        .address = if (self.socket.len != 0)
+            .{ .unix_socket = self.socket.slice() }
+        else
+            .{ .tcp_tls = .{ .host = self.host.slice(), .port = self.port, .trust = trust } },
         .user = self.user.slice(),
         .password = self.password.slice(),
         .password_to_wipe = &self.password.bytes,
@@ -62,6 +72,26 @@ test "mysql launch URLs decode credentials and select verified TLS or a socket" 
     const ipv6 = try create(std.testing.allocator, "mysql://u:p@[::1]/db");
     defer ipv6.destroy();
     try std.testing.expectEqualStrings("::1", ipv6.options().address.tcp_tls.host);
+}
+
+test "mysql encrypted-only requires an exact standalone TCP option" {
+    const url = try create(std.testing.allocator, "mysql://u:p@host/db?ssl-mode=encrypted-only");
+    defer url.destroy();
+    try std.testing.expect(url.options().address.tcp_tls.trust == .encrypted_only);
+    for ([_][]const u8{
+        "host/db?ssl-mode=encrypted-only&ssl-ca=/ca",
+        "host/db?ssl-ca=/ca&ssl-mode=encrypted-only",
+        "host/db?ssl-mode=encrypted-only&ssl-mode=encrypted-only",
+        "host/db?ssl-mode=encrypted-only&",
+        "host/db?ssl-mode=ENCRYPTED-ONLY",
+        "host/db?ssl-mode=encrypted%2Donly",
+        "/tmp/mysql.sock/db?ssl-mode=encrypted-only",
+        "%2Ftmp%2Fmysql.sock/db?ssl-mode=encrypted-only",
+    }) |target| {
+        var buf: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "mysql://u:p@{s}", .{target});
+        try std.testing.expectError(error.InvalidMysqlUrl, create(std.testing.allocator, text));
+    }
 }
 
 test "mysql launch URLs refuse malformed logins without echoing input" {

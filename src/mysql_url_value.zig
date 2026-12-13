@@ -12,6 +12,7 @@ pub fn ValueWith(comptime ca_file_bytes: usize) type {
         host: Bounded(253) = .{},
         socket: Bounded(107) = .{},
         database: Bounded(64) = .{},
+        encrypted_only: bool = false,
         ca_file: Bounded(ca_file_bytes) = .{},
         port: u16 = default_port,
 
@@ -31,7 +32,9 @@ pub fn ValueWith(comptime ca_file_bytes: usize) type {
 pub fn parseInto(self: anytype, text: []const u8) error{InvalidMysqlUrl}!void {
     if (!std.mem.startsWith(u8, text, "mysql://") or std.mem.indexOfAny(u8, text, "#\r\n\x00") != null) return error.InvalidMysqlUrl;
     const query_start = std.mem.indexOfScalar(u8, text, '?') orelse text.len;
-    if (query_start != text.len) {
+    self.encrypted_only = query_start != text.len and std.mem.eql(u8, text[query_start + 1 ..], "ssl-mode=encrypted-only");
+    self.ca_file.len = 0;
+    if (query_start != text.len and !self.encrypted_only) {
         const query = text[query_start + 1 ..];
         const key = "ssl-ca=";
         if (!std.mem.startsWith(u8, query, key) or std.mem.indexOfAny(u8, query, "&?") != null) return error.InvalidMysqlUrl;
@@ -50,7 +53,7 @@ pub fn parseInto(self: anytype, text: []const u8) error{InvalidMysqlUrl}!void {
     try decode(&self.database, target[slash + 1 ..], false);
     if (address.len == 0 or self.database.len == 0 or std.mem.indexOfScalar(u8, self.database.slice(), '/') != null) return error.InvalidMysqlUrl;
     if (address[0] == '/' or std.mem.startsWith(u8, address, "%2F") or std.mem.startsWith(u8, address, "%2f")) {
-        if (self.ca_file.len != 0) return error.InvalidMysqlUrl;
+        if (query_start != text.len) return error.InvalidMysqlUrl;
         try decode(&self.socket, address, true);
         if (!std.fs.path.isAbsolute(self.socket.slice())) return error.InvalidMysqlUrl;
         return;
