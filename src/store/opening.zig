@@ -20,7 +20,7 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     self.queue().opened();
     try deriveHeads(self);
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
-        self.adoptHostTools(.{ .host_tool_set = &tool_record.built_in_tool_set, .set_id = 0 });
+        self.adoptHostTools(.{ .set_id = 0 });
     }
 }
 
@@ -46,31 +46,32 @@ pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !v
         const index = offered.find(record.name) orelse return error.InvalidHostToolSet;
         if (!std.mem.eql(u8, &offered.digests[index], digest)) return error.InvalidHostToolSet;
     }
-    _ = try saveToolSet(self, offered, saveHostToolSetHeld);
+    const unavailable = offered.unavailableServers();
+    _ = try saveToolSet(self, offered, saveHostToolSetHeld, &unavailable);
 }
 
 pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
     if (!offered.valid()) return error.InvalidHostToolSet;
     for (offered.records) |*record| if (record.owner != .imported) return error.InvalidHostToolSet;
-    return saveToolSet(self, offered, saveImportedToolSetHeld);
+    return saveToolSet(self, offered, saveImportedToolSetHeld, {});
 }
 
-fn saveImportedToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
+fn saveImportedToolSetHeld(self: *Store, _: void, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
     return transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
 }
 
-fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype) !u64 {
+fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype, summary: anytype) !u64 {
     const digest = tool_set_domain.toolSetDigest(offered);
-    if (try self.queue().write(held, .{ self, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
+    if (try self.queue().write(held, .{ self, summary, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
     var start: usize = 0;
     while (start < offered.records.len) : (start += tool_set_domain.records_per_transaction)
-        _ = try self.queue().write(held, .{ self, offered, &digest, start });
-    return (try self.queue().write(held, .{ self, offered, &digest, offered.records.len })) orelse error.CorruptStore;
+        _ = try self.queue().write(held, .{ self, summary, offered, &digest, start });
+    return (try self.queue().write(held, .{ self, summary, offered, &digest, offered.records.len })) orelse error.CorruptStore;
 }
 
-fn saveHostToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
+fn saveHostToolSetHeld(self: *Store, unavailable: *const tool_record.UnavailableServers, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
     const set_id = (try transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start }, .{})) orelse return null;
-    self.adoptHostTools(.{ .host_tool_set = offered, .set_id = set_id });
+    self.adoptHostTools(.{ .set_id = set_id, .member_count = offered.records.len, .unavailable = unavailable.* });
     return set_id;
 }
 

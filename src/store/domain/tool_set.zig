@@ -461,18 +461,21 @@ pub const Selection = struct {
         var each = names.iterator();
         while (each.next()) |name| : (count += 1) {
             if (count == owners.len) return null;
-            const record = switch (tool_set.resolve(name)) {
+            owners[count] = switch (tool_set.resolve(name)) {
                 .found => |index| found: {
                     digest.add(&tool_set.digests[index]);
-                    break :found &tool_set.records[index];
+                    break :found tool_set.records[index].owner;
                 },
                 .app => |index| app: {
                     digest.add(&tool_set.app_digests[index]);
-                    break :app &tool_set.apps[index];
+                    break :app tool_set.apps[index].owner;
+                },
+                .matched => |hit| matched: {
+                    digest.add(&hit.digest);
+                    break :matched hit.owner;
                 },
                 .unknown_tool, .mcp_server_unavailable => return null,
             };
-            owners[count] = record.owner;
         }
         return .init(names, digest.final(), owners[0..count], detail);
     }
@@ -496,7 +499,7 @@ const selection_records = rsql.Read(.{
     .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.digest AS description,input_schema.digest AS input_schema " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE " ++ withDiscoveredMcpSql("tool", "?2") ++ " ORDER BY tool.name",
+        "WHERE member.tool_set_id IN (?1,?2) AND " ++ withDiscoveredMcpSql("tool", "?2") ++ " ORDER BY member.tool_set_id,member.ordinal",
     .Args = struct { set: u64, host: u64 },
     .Row = struct {
         name: Bounded(tool_record.max_name_bytes),
@@ -512,16 +515,126 @@ const selection_records = rsql.Read(.{
     .cardinality = .each,
 });
 
+pub const RequestedHost = struct {
+    id: u64,
+    view: tool_record.HostToolSet,
+    matches: tool_record.RequestedNames = undefined,
+    expected: usize,
+    seen: usize = 0,
+    checking: bool = false,
+    previous: Bounded(tool_name.max_bytes) = .{},
+    declaration: []const tool_record.Record = &.{},
+    invalid: bool = false,
+    clash: bool = false,
+
+    pub fn prepare(self: *RequestedHost, a: anytype, host: *const store_core.HostTools, requested: *const command_input.ToolsField) void {
+        self.* = .{ .id = host.set_id, .expected = host.member_count, .view = tool_record.built_in_tool_set };
+        self.view.unavailable = &host.unavailable;
+        if (requested.state != .value or !self.dynamic()) return;
+        var it = requested.iterator();
+        while (it.next()) |name| {
+            if (tool_record.built_in_tool_set.find(name) != null) continue;
+            self.borrow(requested);
+            self.scan(a);
+            break;
+        }
+    }
+
+    fn dynamic(self: *const RequestedHost) bool {
+        return self.id != 0 and self.expected > tool_record.built_in_tool_set.records.len;
+    }
+
+    pub fn borrow(self: *RequestedHost, names: *const command_input.ToolsField) void {
+        if (!self.dynamic()) return;
+        self.matches.init(names.names.slice());
+        self.view.requested = &self.matches;
+    }
+
+    pub fn appendSaved(self: *RequestedHost, names: *const command_input.ToolsField, row: anytype) !void {
+        if (self.view.requested == null) return;
+        self.matches.extend(names.names.slice());
+        if (row.available) try self.add(row);
+    }
+
+    pub fn checked(self: *const RequestedHost) error{CorruptStore}!*const tool_record.HostToolSet {
+        if (self.invalid or (self.checking and self.seen != self.expected)) return error.CorruptStore;
+        return &self.view;
+    }
+
+    pub fn withApps(self: *const RequestedHost, apps: []const tool_record.Record, digests: []const [32]u8) !tool_record.HostToolSet {
+        var result = (try self.checked()).*;
+        result.apps = apps;
+        result.app_digests = digests;
+        return result;
+    }
+
+    pub fn savedSelection(self: *RequestedHost, names: *const command_input.ToolsField) SavedSelection {
+        self.view.requested = null;
+        return .of(names, &self.matches.digests);
+    }
+
+    pub fn checkDeclaration(self: *RequestedHost, a: anytype, records: []const tool_record.Record) bool {
+        if (!self.dynamic()) return false;
+        for (records) |record| {
+            if (self.view.requested) |names| if (names.covers(record.name)) continue;
+            self.declaration = records;
+            self.scan(a);
+            return true;
+        }
+        return false;
+    }
+
+    fn scan(self: *RequestedHost, a: anytype) void {
+        self.checking = true;
+        self.previous = .{};
+        self.seen = 0;
+        a.readEach(selection_records, .{ .set = self.id, .host = 0 }, self.expected + 1, self);
+    }
+
+    pub fn visit(self: *RequestedHost, row: *const selection_records.Row) bool {
+        self.accept(row) catch {
+            self.invalid = true;
+            return false;
+        };
+        return true;
+    }
+
+    fn accept(self: *RequestedHost, row: *const selection_records.Row) !void {
+        if (self.seen >= self.expected or std.mem.order(u8, self.previous.slice(), row.name.slice()) != .lt) return error.CorruptStore;
+        self.previous = row.name;
+        self.seen += 1;
+        if (self.declaration.len != 0) {
+            for (self.declaration) |record| if (row.name.eql(record.name)) {
+                self.clash = true;
+                break;
+            };
+        }
+        try self.add(row);
+    }
+
+    pub fn add(self: *RequestedHost, row: anytype) !void {
+        const name = row.name.slice();
+        const policy = try storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms);
+        const record: tool_record.Record = .{ .name = name, .remote_name = row.remote_name.slice(), .server = row.server.slice(), .owner = row.owner, .app = policy orelse .{} };
+        if (!record.validMetadata() or row.owner == .imported) return error.CorruptStore;
+        if (self.declaration.len != 0 or self.view.requested == null or !self.matches.covers(name)) return;
+        const identity: tool_record.RecordIdentity = .{ .name = name, .remote_name = record.remote_name, .owner = row.owner, .server = record.server, .description = tool_record.storedDigest(row.owner, .description, row.description), .input_schema = tool_record.storedDigest(row.owner, .input_schema, row.input_schema), .app = policy };
+        try self.matches.save(name, row.owner, identity.digest());
+    }
+};
+
 pub const SavedSelection = struct {
     names: *const command_input.ToolsField,
     digest: tool_record.SetDigest = .init(),
     owner_bits: [owner_tag_bits]Positions = @splat(.empty),
     matched: Positions = .empty,
-    count: usize = 0,
+    digests: *Digests,
     invalid: bool = false,
 
-    pub fn of(names: *const command_input.ToolsField) SavedSelection {
-        return .{ .names = names };
+    pub const Digests = [tool_name.max_tools][32]u8;
+
+    pub fn of(names: *const command_input.ToolsField, digests: *Digests) SavedSelection {
+        return .{ .names = names, .digests = digests };
     }
 
     pub fn queue(self: *SavedSelection, a: anytype, source_set: u64) void {
@@ -536,14 +649,15 @@ pub const SavedSelection = struct {
     const Positions = std.bit_set.IntegerBitSet(tool_name.max_tools);
 
     pub fn selection(self: *SavedSelection, detail: *SelectionDetail) !Selection {
-        if (self.invalid or self.count != self.names.count or self.matched.count() != self.count) return error.CorruptStore;
+        if (self.invalid or self.matched.count() != self.names.count) return error.CorruptStore;
         var owners: [tool_name.max_tools]tool_record.Owner = undefined;
-        for (owners[0..self.count], 0..) |*owner, position| {
+        for (owners[0..self.names.count], 0..) |*owner, position| {
+            self.digest.add(&self.digests[position]);
             var tag: @typeInfo(tool_record.Owner).@"enum".tag_type = 0;
             for (self.owner_bits, 0..) |bits, bit| tag |= @as(@TypeOf(tag), @intFromBool(bits.isSet(position))) << @intCast(bit);
             owner.* = std.enums.fromInt(tool_record.Owner, tag) orelse return error.CorruptStore;
         }
-        return .init(self.names, self.digest.final(), owners[0..self.count], detail);
+        return .init(self.names, self.digest.final(), owners[0..self.names.count], detail);
     }
 
     pub fn visit(self: *SavedSelection, row: *const selection_records.Row) bool {
@@ -554,6 +668,7 @@ pub const SavedSelection = struct {
                 self.invalid = true;
                 return false;
             }
+            if (self.matched.isSet(position)) self.invalid = true;
             self.matched.set(position);
             for (&self.owner_bits, 0..) |*bits, bit| bits.setValue(position, (@backingInt(row.owner) >> @intCast(bit)) & 1 == 1);
             const app = storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms) catch {
@@ -569,8 +684,7 @@ pub const SavedSelection = struct {
                 .input_schema = tool_record.storedDigest(row.owner, .input_schema, row.input_schema),
                 .app = app,
             };
-            self.digest.add(&identity.digest());
-            self.count += 1;
+            self.digests[position] = identity.digest();
             break;
         };
         return true;
@@ -593,14 +707,15 @@ pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64,
 
 const lane_app_members = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT lane.app_tool_set_id AS set_id,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms," ++
+    .sql = "SELECT lane.app_tool_set_id AS set_id,EXISTS(SELECT 1 FROM tool_set_member sm JOIN tool_record st ON st.tool_record_id=sm.tool_record_id WHERE sm.tool_set_id=?2 AND st.name=tool.name) AS shadowed,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms," ++
         "description.digest AS description,input_schema.digest AS input_schema " ++
         "FROM session lane JOIN tool_set_member member ON member.tool_set_id=lane.app_tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
         "WHERE lane.session_ref=?1 AND tool.owner='app' ORDER BY tool.name",
-    .Args = struct { lane: []const u8 },
+    .Args = struct { lane: []const u8, host: u64 },
     .Row = struct {
         set_id: u64,
+        shadowed: bool,
         name: Bounded(tool_record.max_name_bytes),
         remote_name: Bounded(tool_record.max_name_bytes),
         owner: tool_record.Owner,
@@ -617,12 +732,12 @@ const lane_app_members = rsql.Read(.{
 pub fn offeredAppNamesTo(view: *const tool_record.HostToolSet, parent_names: []const u8, out: *Bounded(max_app_names_bytes)) void {
     var narrowed = false;
     for (view.apps) |*app| {
-        if (view.find(app.name) == null and listsName(parent_names, app.name)) narrowed = true;
+        if (!view.hasHost(app.name) and listsName(parent_names, app.name)) narrowed = true;
     }
     var buffer: [max_app_names_bytes]u8 = undefined;
     var length: usize = 0;
     for (view.apps) |*app| {
-        if (view.find(app.name) != null) continue;
+        if (view.hasHost(app.name)) continue;
         if (narrowed and !listsName(parent_names, app.name)) continue;
         if (length != 0) {
             buffer[length] = ',';
@@ -644,8 +759,8 @@ pub const LaneApps = struct {
     digests: [app_tools.max_records][32]u8 = undefined,
     records: [app_tools.max_records]tool_record.Record = undefined,
 
-    pub fn queue(self: *LaneApps, a: anytype, lane: []const u8) void {
-        a.readEach(lane_app_members, .{ .lane = lane }, app_tools.max_records + 1, self);
+    pub fn queue(self: *LaneApps, a: anytype, lane: []const u8, host: u64) void {
+        a.readEach(lane_app_members, .{ .lane = lane, .host = host }, app_tools.max_records + 1, self);
     }
 
     pub fn visit(self: *LaneApps, row: *const lane_app_members.Row) bool {
@@ -670,6 +785,7 @@ pub const LaneApps = struct {
             .app = app,
         };
         self.set = row.set_id;
+        if (row.shadowed) return true;
         self.names[self.count] = row.name;
         self.policies[self.count] = app;
         self.digests[self.count] = identity.digest();
@@ -688,7 +804,8 @@ pub const LaneApps = struct {
         return .{
             .records = host.records,
             .digests = host.digests,
-            .configured_servers = host.configured_servers,
+            .requested = host.requested,
+            .unavailable = host.unavailable,
             .apps = self.records[0..self.count],
             .app_digests = self.digests[0..self.count],
         };
@@ -799,8 +916,36 @@ test "Selection finishSelection writes app set zero for a selection that names n
 
 test "a saved selection built from names is corrupt until the store has read the rows it names" {
     const names = try command_input.ToolsField.of(&.{"ask"});
-    var saved = SavedSelection.of(&names);
+    var digests: SavedSelection.Digests = undefined;
+    var saved = SavedSelection.of(&names, &digests);
     var detail: SelectionDetail = .{};
 
     try std.testing.expectError(error.CorruptStore, saved.selection(&detail));
+}
+
+test "saved selection hashes requested names in canonical order across reversed source and discovered rows" {
+    const names = try command_input.ToolsField.of(&.{ "alpha", "beta", "gamma" });
+    const records = [_]tool_record.Record{
+        .{ .name = "alpha", .owner = .mcp, .server = "host" },
+        .{ .name = "beta", .owner = .rui },
+        .{ .name = "gamma", .owner = .mcp, .server = "source" },
+    };
+    var rows: [records.len]selection_records.Row = undefined;
+    var expected: tool_record.SetDigest = .init();
+    for (&records, &rows) |*record, *row| {
+        expected.add(&tool_record.recordDigest(record));
+        row.* = .{ .name = try .from(record.name), .remote_name = .{}, .server = try .from(record.server), .owner = record.owner, .replay = .{}, .restart_limit = 0, .wait_ms = 0, .description = content_string.digest(""), .input_schema = content_string.digest("") };
+    }
+    const digest = expected.final();
+    for ([_][3]usize{ .{ 2, 1, 0 }, .{ 1, 2, 0 }, .{ 0, 2, 1 } }) |order| {
+        var digests: SavedSelection.Digests = undefined;
+        var saved = SavedSelection.of(&names, &digests);
+        for (order) |index| try std.testing.expect(saved.visit(&rows[index]));
+        var detail: SelectionDetail = .{};
+        const selection = try saved.selection(&detail);
+        try std.testing.expectEqualSlices(u8, &digest, &selection.digest);
+        try std.testing.expectEqualStrings("{\"rui\":[\"beta\"],\"provider\":[],\"mcp\":[\"alpha\",\"gamma\"],\"app\":[],\"imported\":[]}", selection.detail);
+        _ = saved.visit(&rows[0]);
+        try std.testing.expectError(error.CorruptStore, saved.selection(&detail));
+    }
 }

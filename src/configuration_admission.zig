@@ -87,12 +87,14 @@ fn switchRejection(saved: SavedConnection, requested: connection.Name, served: *
 pub fn toolsRejection(host_tool_set: *const tool_record.HostToolSet, served: *const provider_route.Served, provider: connection.Name, tools: *const ToolsField) ?Rejection {
     var names = tools.iterator();
     while (names.next()) |name| {
-        switch (host_tool_set.resolve(name)) {
-            .found => |index| if (host_tool_set.records[index].owner == .provider and !served.runsTool(provider.slice(), name)) return .provider_tool_missing,
-            .app => {},
+        const owner = switch (host_tool_set.resolve(name)) {
+            .found => |index| host_tool_set.records[index].owner,
+            .matched => |hit| hit.owner,
+            .app => continue,
             .unknown_tool => return .unknown_tool,
             .mcp_server_unavailable => return .mcp_server_unavailable,
-        }
+        };
+        if (owner == .provider and !served.runsTool(provider.slice(), name)) return .provider_tool_missing;
     }
     return null;
 }

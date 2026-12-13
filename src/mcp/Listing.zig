@@ -38,12 +38,6 @@ pub const Catalog = struct {
         return .{ .allocator = allocator, .backing = backing };
     }
 
-    pub fn take(self: *Catalog) Catalog {
-        const owned = self.*;
-        self.* = .init(owned.allocator, owned.backing);
-        return owned;
-    }
-
     fn clear(self: *Catalog) void {
         for (self.pages.items) |page| page.deinit();
         self.pages.clearRetainingCapacity();
@@ -262,7 +256,7 @@ noinline fn stage(self: *Listing, list: reply.ListPage) !?[]const u8 {
     if (list.next_cursor) |cursor| try writer.writeAll(cursor);
     try catalog.entries.ensureUnusedCapacity(allocator, spans.items.len);
     try catalog.pages.ensureUnusedCapacity(allocator, 1);
-    const mapping = try page.seal();
+    const mapping = try page.seal(.mapped);
     catalog.pages.appendAssumeCapacity(mapping);
     const bytes: []const u8 = mapping.bytes;
     var start: usize = 0;

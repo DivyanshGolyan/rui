@@ -169,6 +169,17 @@ test "loaded tools preserve and intersect a saved subset through the tool set" {
             update.configuration.loaded_tools = try .of(&.{ "bash", "find_tools", "web_search" });
             try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND loaded_tool_set_id IS NULL", .{session.slice()}));
+            const source = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{session.slice()});
+            try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=3 WHERE tool_set_id=?1 AND ordinal=0", .{source});
+            try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=0 WHERE tool_set_id=?1 AND ordinal=2", .{source});
+            try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=2 WHERE tool_set_id=?1 AND ordinal=3", .{source});
+            try update.key.set("loaded-reversed-source");
+            update.configuration.tools.state = .omitted;
+            update.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
+            try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+            try std.testing.expectEqual(loaded_id, try store_testing.queryU64(&storage, "SELECT loaded_tool_set_id FROM session WHERE session_ref=?1", .{session.slice()}));
+            try std.testing.expect((try storage.configure(&update, .{})).accepted.replayed);
+
             try update.key.set("loaded-subset-empty");
             update.configuration.tools = try .of(&.{});
             update.configuration.loaded_tools.state = .omitted;
@@ -773,7 +784,9 @@ test "MCP missing tools refuse create update creating Message and start_agent wi
                 try create.key.set("mcp-missing-create");
                 create.configuration.tools = try .of(&.{ "bash", "lookup", "zz_absent" });
                 try check(try storage.configure(&create, .{}), unavailable, detail, false);
+                const before_replay = storage.testing_content_work.rounds;
                 try check(try storage.configure(&create, .{}), unavailable, detail, true);
+                try std.testing.expectEqual(1, storage.testing_content_work.rounds - before_replay);
                 var update: wire_request.ConfigureCommand = .{ .session = parent };
                 try update.key.set("mcp-missing-update");
                 update.configuration.tools = create.configuration.tools;
@@ -923,7 +936,8 @@ test "a replaced Host tool set can be freed once the save returns" {
             defer text.deinit();
             if (reply.rejected.message) |detail| try detail.write(&text.writer);
             try std.testing.expectEqualStrings("spec.tools: lookup is not a known tool; MCP server notes is unavailable and may provide it", text.written());
-            try std.testing.expectEqual(@as(*const tool_defs.HostToolSet, &second), storage.hostTools().host_tool_set);
+            try std.testing.expectEqualDeep(second.unavailableServers(), storage.hostTools().unavailable);
+            try std.testing.expectEqual(second.records.len, storage.hostTools().member_count);
         }
     }.run);
 }
@@ -1233,7 +1247,8 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
 
             const names = try command_input.ToolsField.of(&.{"ask"});
             var offer: tool_offer_domain.Freeze = .{};
-            var selection: tool_set_domain.SavedSelection = .of(&names);
+            var scratch_detail: tool_set_domain.SelectionDetail = .{};
+            var selection: tool_set_domain.SavedSelection = savedSelection(&names, &scratch_detail);
             try storage.readToolDigestsForTesting(app_set, &offer, &selection);
             var offered: ?[32]u8 = null;
             for (offer.projection.members[0..offer.projection.count]) |member| {
@@ -1243,10 +1258,13 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
             var expected_set: tool_record.SetDigest = .init();
             expected_set.add(&saved_digest);
             const expected_selection = expected_set.final();
-            var scratch_detail: tool_set_domain.SelectionDetail = .{};
             try std.testing.expectEqualSlices(u8, &expected_selection, &(try selection.selection(&scratch_detail)).digest);
         }
     }.run);
+}
+
+fn savedSelection(names: *const command_input.ToolsField, detail: *tool_set_domain.SelectionDetail) tool_set_domain.SavedSelection {
+    return .of(names, @ptrCast(detail.bytes[0..@sizeOf(tool_set_domain.SavedSelection.Digests)]));
 }
 
 const SavedCatalogCheck = struct {
@@ -1449,7 +1467,8 @@ test "a host tool whose description and schema a database team deleted reads bac
             const set = try store_testing.queryU64(&storage, "SELECT host_tool_set_id FROM store WHERE slot=1", .{});
             const names = try command_input.ToolsField.of(&.{"gone_tool"});
             var offer: tool_offer_domain.Freeze = .{};
-            var selection: tool_set_domain.SavedSelection = .of(&names);
+            var scratch_detail: tool_set_domain.SelectionDetail = .{};
+            var selection: tool_set_domain.SavedSelection = savedSelection(&names, &scratch_detail);
             try storage.readToolDigestsForTesting(set, &offer, &selection);
             var offered: ?[32]u8 = null;
             for (offer.projection.members[0..offer.projection.count]) |member| {
@@ -1458,7 +1477,6 @@ test "a host tool whose description and schema a database team deleted reads bac
             try std.testing.expectEqualSlices(u8, &saved.digests[at], &(offered orelse return error.TestUnexpectedResult));
             var expected: tool_record.SetDigest = .init();
             expected.add(&saved.digests[at]);
-            var scratch_detail: tool_set_domain.SelectionDetail = .{};
             try std.testing.expectEqualSlices(u8, &expected.final(), &(try selection.selection(&scratch_detail)).digest);
         }
     }.run);
@@ -1497,9 +1515,9 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             expected_set.add(&tool_record.recordDigest(&declared.records[0]));
             const set_names = try command_input.ToolsField.of(&.{"ask"});
             var offer: tool_offer_domain.Freeze = .{};
-            var selection: tool_set_domain.SavedSelection = .of(&set_names);
-            try storage.readToolDigestsForTesting(first_set, &offer, &selection);
             var scratch_detail: tool_set_domain.SelectionDetail = .{};
+            var selection: tool_set_domain.SavedSelection = savedSelection(&set_names, &scratch_detail);
+            try storage.readToolDigestsForTesting(first_set, &offer, &selection);
             try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection(&scratch_detail)).digest);
             const replay = try storage.configure(&create, .{});
             try std.testing.expect(replay.accepted.replayed);
@@ -1580,9 +1598,9 @@ fn expectAppSetReadsBack(storage: *Store, root: []const u8, document: []const u8
     }
     const set_names = try command_input.ToolsField.of(names[0..count]);
     var offer: tool_offer_domain.Freeze = .{};
-    var selection: tool_set_domain.SavedSelection = .of(&set_names);
-    try storage.readToolDigestsForTesting(set, &offer, &selection);
     var scratch_detail: tool_set_domain.SelectionDetail = .{};
+    var selection: tool_set_domain.SavedSelection = savedSelection(&set_names, &scratch_detail);
+    try storage.readToolDigestsForTesting(set, &offer, &selection);
     try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection(&scratch_detail)).digest);
 }
 
@@ -2260,7 +2278,9 @@ test "SH-173 an app tool never shares a name with a Host tool: a clashing declar
             try opening.saveHostToolSet(&storage, &.{ .records = &clash, .digests = &clash_digests });
             var refused_create = try store_testing.completeConfiguration("sh173-clash", "", workspace, "model-a");
             declareAppTools(&refused_create.configuration, ask_app_tool);
+            const before_clash = storage.testing_content_work.rounds;
             const refused = try storage.configure(&refused_create, .{});
+            try std.testing.expectEqual(3, storage.testing_content_work.rounds - before_clash);
             try std.testing.expectEqual(protocol.ConfigurationRejection.app_tool_host_clash, refused.rejected.code);
 
             try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
@@ -2357,6 +2377,31 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             try opening.saveHostToolSet(&storage, &.{ .records = &records, .digests = &digests });
 
             var document: [app_tools.max_document_bytes]u8 = undefined;
+            var configured: protocol.ToolsField = .{ .state = .value };
+            for (configured_names) |name| try configured.insert(name);
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const near_limit_examples = 1226;
+            var near = std.Io.Writer.fixed(&document);
+            try near.writeAll("[{\"name\":\"large_app\",\"description\":\"Large.\",\"input_schema\":{\"type\":\"object\",\"examples\":[");
+            for (0..near_limit_examples) |_| try near.writeAll("{\"x\":1},");
+            try near.writeAll("{}]}}]");
+            var large = try completeConfiguration("near-128", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            declareAppTools(&large.configuration, near.buffered());
+            large.configuration.tools = configured;
+            const accepted = try storage.configure(&large, .{});
+            try std.testing.expect(accepted == .accepted);
+            var covered = try completeConfiguration("covered-app", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            declareAppTools(&covered.configuration, ask_app_tool);
+            covered.configuration.tools = try .of(&.{ "ask", "bash" });
+            const before_covered = storage.testing_content_work.rounds;
+            try std.testing.expect((try storage.configure(&covered, .{})) == .accepted);
+            try std.testing.expectEqual(7, storage.testing_content_work.rounds - before_covered);
+            try covered.key.set("covered-miss");
+            covered.configuration.tools = try .of(&.{ "ask", "no_such_tool" });
+            const before_miss = storage.testing_content_work.rounds;
+            try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, (try storage.configure(&covered, .{})).rejected.code);
+            try std.testing.expectEqual(4, storage.testing_content_work.rounds - before_miss);
+
             var writer = std.Io.Writer.fixed(&document);
             try writer.writeByte('[');
             for (0..app_tools.max_records) |index| {
@@ -2367,13 +2412,12 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             }
             try writer.writeByte(']');
 
-            var configured: protocol.ToolsField = .{ .state = .value };
-            for (configured_names) |name| try configured.insert(name);
-            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             var root_create = try completeConfiguration("sh174-root", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
             declareAppTools(&root_create.configuration, writer.buffered());
             root_create.configuration.tools = configured;
+            const before_create = storage.testing_content_work.rounds;
             const root_reply = try storage.configure(&root_create, .{});
+            try std.testing.expectEqual(7, storage.testing_content_work.rounds - before_create);
             try expectAccepted("root", root_reply);
             var root_buffer: [128]u8 = undefined;
             const root = keepRef(&root_buffer, root_reply.accepted.session.slice());
