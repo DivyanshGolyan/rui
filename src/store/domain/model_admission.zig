@@ -270,14 +270,16 @@ pub const Probe = if (@import("builtin").is_test) struct {
 } else struct {};
 
 pub const retry_admission_page_rows: usize = 101;
+fn retryDueSql(comptime now: []const u8) []const u8 {
+    return "o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " AND o.retry_due_at_ms<=" ++ now;
+}
 const retry_admission_select_text = std.fmt.comptimePrint(
     "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms,o.admission_position,o.history_floor,o.purpose," ++
         compaction_writer.hostWroteSql("o") ++ " AS host," ++ operation_effort.effectiveSql("o") ++ " AS effort," ++
         replay_wire.operationBindingSql("frozen") ++ "," ++ rsql.session_head_columns ++ " " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "JOIN session_revision frozen ON frozen.session_ref=o.session_ref AND frozen.revision=o.settings_revision " ++
-        "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
-        "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
+        "WHERE " ++ retryDueSql("?1") ++ " AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.operation_id LIMIT {d}",
     .{retry_admission_page_rows},
 );
@@ -2283,6 +2285,82 @@ const due_retries = rsql.Read(.{
     .cardinality = .each,
 });
 
+const retry_call = rsql.Read(.{
+    .sql = "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms,o.admission_position,o.history_floor,o.purpose," ++
+        "o.import_ordinal IS NOT NULL AS imported,o.settings_revision,o.effort_source_revision,o.reasoning_effort,o.previous_reasoning_effort " ++
+        "FROM model_call o WHERE o.operation_id=?1 AND " ++ retryDueSql("?2"),
+    .Args = struct { operation: u64, now_ms: u64 },
+    .Row = struct {
+        turn_id: rsql.Positive,
+        operation_id: rsql.Positive,
+        attempt_ordinal: rsql.Positive,
+        retry_due_at_ms: u64,
+        admission_position: rsql.Positive,
+        history_floor: ?rsql.Positive,
+        purpose: u1,
+        imported: bool,
+        settings_revision: rsql.Positive,
+        effort_source_revision: rsql.Positive,
+        reasoning_effort: ?model_capability.ReasoningEffort,
+        previous_reasoning_effort: ?model_capability.ReasoningEffort,
+    },
+    .cardinality = .optional,
+});
+
+const retry_revision = rsql.Read(.{
+    .sql = "SELECT " ++ replay_wire.operationBindingSql("frozen") ++ ",frozen.compaction_instructions_content_id IS NOT NULL AS instructions " ++
+        "FROM session_revision frozen WHERE frozen.session_ref=?1 AND frozen.revision=?2",
+    .Args = struct { session: []const u8, revision: u64 },
+    .Row = struct { provider: connection.Name, codec: provider_name.Codec, model: Bounded(model_capability.max_model_bytes), instructions: bool },
+    .cardinality = .optional,
+});
+
+const retry_refusal = rsql.Read(.{
+    .sql = "SELECT refusal.refused_operation_id FROM session_revision refusal WHERE " ++ operation_effort.refusalMatchSql("?1", "?2", "?3"),
+    .Args = struct { session: []const u8, revision: u64, operation: u64 },
+    .Row = struct { refused_operation_id: rsql.Positive },
+    .cardinality = .optional,
+});
+
+const RetryPoint = struct {
+    call: retry_call.Result = null,
+    head: model_settlement_domain.AttemptSession = .{},
+    revision: retry_revision.Result = null,
+    refusal: retry_refusal.Result = null,
+    session: rsql.SessionHead = undefined,
+
+    fn queueFrozen(point: *RetryPoint, r: anytype, input: AdmitRetry.Input) !bool {
+        const call = point.call orelse return false;
+        point.session = try point.head.session(.{ .operation_id = call.operation_id.get(), .turn_id = call.turn_id.get(), .attempt_ordinal = call.attempt_ordinal.get() });
+        const ref = &point.session.ref;
+        const head = input.heads.committed(ref) orelse return false;
+        if (head.importing or !input.gate.admits(head.provider.?.slice())) return false;
+        r.read(retry_revision, .{ .session = ref, .revision = call.settings_revision.get() }, &point.revision);
+        r.read(retry_refusal, .{ .session = ref, .revision = call.effort_source_revision.get(), .operation = call.operation_id.get() }, &point.refusal);
+        return true;
+    }
+
+    fn visit(point: *const RetryPoint, choice: *RetryChoice) void {
+        const frozen = point.revision orelse return;
+        const call = point.call.?;
+        _ = choice.visit(&.{
+            .turn_id = call.turn_id,
+            .operation_id = call.operation_id,
+            .attempt_ordinal = call.attempt_ordinal,
+            .retry_due_at_ms = call.retry_due_at_ms,
+            .admission_position = call.admission_position,
+            .history_floor = call.history_floor,
+            .purpose = call.purpose,
+            .host = compaction_writer.hostWrote(call.imported, frozen.codec, frozen.instructions),
+            .effort = if (point.refusal != null) call.previous_reasoning_effort else call.reasoning_effort,
+            .provider = frozen.provider,
+            .codec = frozen.codec,
+            .model = frozen.model,
+            .session = point.session,
+        });
+    }
+};
+
 const next_scheduled_retry = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT o.retry_due_at_ms FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref " ++
@@ -2362,8 +2440,19 @@ pub const AdmitRetry = struct {
             return cursor.after;
         }
     };
-    pub const Input = struct { io: std.Io, active: ActiveOperationFilter, scheduled: ?*?u64, ready: *const ready_set.ReadySet, scratch: *Scratch, cursor: ?Cursor };
-    pub const Scratch = struct { choice: RetryChoice, replay: replay_assessment.Read = .{} };
+    pub const Page = struct {
+        ids: [retry_admission_page_rows]u64 = undefined,
+        count: usize = 0,
+        index: usize = 0,
+
+        pub fn visit(page: *Page, row: *const due_retries.Row) bool {
+            page.ids[page.count] = row.operation_id.get();
+            page.count += 1;
+            return page.count < page.ids.len;
+        }
+    };
+    pub const Input = struct { io: std.Io, active: ActiveOperationFilter, scheduled: ?*?u64, ready: *const ready_set.ReadySet, scratch: *Scratch, cursor: ?Cursor, ids: *Page, heads: *const rsql.HeadsRead, gate: connection_pause.Gate };
+    pub const Scratch = struct { choice: RetryChoice, point: RetryPoint = .{}, replay: replay_assessment.Read = .{} };
     pub const Result = union(enum) { done: ?AttemptAdmission, blocked: struct { notice: Store.ReplayNotice, cursor: ?Cursor } };
     pub const Ordinary = store_core.Ordinary.none;
     pub const Declined = error{RetryNoLongerDue};
@@ -2372,6 +2461,7 @@ pub const AdmitRetry = struct {
     input: Input,
     limit: u64 = 0,
     next_scheduled: next_scheduled_retry.Result = null,
+    selection: enum { ordinary, ids, point, frozen, exhausted } = .ordinary,
 
     pub fn step(t: *AdmitRetry, r: *transition.Round(AdmitRetry), ran: ?rounds.At) !transition.Next(AdmitRetry) {
         const page = ran orelse {
@@ -2379,7 +2469,19 @@ pub const AdmitRetry = struct {
             t.limit = try std.math.add(u64, t.input.active.maximum_exclusions, @as(u64, t.input.ready.replay.count()) + 1);
             t.input.scratch.* = .{ .choice = .{ .active = t.input.active, .now_ms = now_ms, .ready = t.input.ready } };
             if (t.input.cursor) |cursor| t.input.scratch.choice.after = cursor.startAfter(now_ms);
-            t.queuePage(r);
+            if (t.input.scratch.choice.after == 0) {
+                t.input.ids.count = 0;
+                t.input.ids.index = 0;
+                t.queuePage(r);
+            } else if (t.input.ids.index < t.input.ids.count) {
+                t.queuePoint(r);
+            } else if (t.input.ids.count != 0 and t.input.ids.count < retry_admission_page_rows) {
+                t.selection = .exhausted;
+            } else {
+                t.selection = .ids;
+                t.input.ids.* = .{};
+                r.readEach(due_retries, .{ .now_ms = now_ms, .after = t.input.scratch.choice.after }, retry_admission_page_rows, t.input.ids);
+            }
             if (t.input.scheduled != null) r.read(next_scheduled_retry, .{ .now_ms = now_ms }, &t.next_scheduled);
             return .{ .round = .first_page };
         };
@@ -2387,6 +2489,32 @@ pub const AdmitRetry = struct {
         if (page == .first_page) if (t.input.scheduled) |out| {
             out.* = if (t.next_scheduled) |row| row.retry_due_at_ms else null;
         };
+        switch (t.selection) {
+            .ordinary => {},
+            .exhausted => return .{ .done = .{ .done = null } },
+            .ids => {
+                if (t.input.ids.count == 0) return .{ .done = .{ .done = null } };
+                t.queuePoint(r);
+                return .{ .round = .next_page };
+            },
+            .point, .frozen => {
+                const point = &t.input.scratch.point;
+                if (t.selection == .point and try point.queueFrozen(r, t.input)) {
+                    t.selection = .frozen;
+                    return .{ .round = .next_page };
+                }
+                const choice = &t.input.scratch.choice;
+                if (t.selection == .frozen) point.visit(choice);
+                if (choice.corrupt) return error.CorruptStore;
+                if (choice.chosen == null) {
+                    choice.* = .{ .active = t.input.active, .now_ms = choice.now_ms, .ready = t.input.ready };
+                    t.input.ids.* = .{};
+                    t.selection = .ordinary;
+                    t.queuePage(r);
+                    return .{ .round = .next_page };
+                }
+            },
+        }
         const frozen = switch (try t.input.scratch.choice.next(t.limit)) {
             .page => {
                 t.queuePage(r);
@@ -2431,6 +2559,16 @@ pub const AdmitRetry = struct {
         (try r.positions(chosen.session)).event(.{ .attempt_started = .{ .operation = chosen.operation_id.get(), .attempt_ordinal = chosen.attempt_ordinal.get() + 1 } });
         if (r.faults().attempt_before_commit) return error.InjectedAttemptCommitFailure;
         return .commit;
+    }
+
+    fn queuePoint(t: *AdmitRetry, r: *transition.Round(AdmitRetry)) void {
+        const ids = t.input.ids;
+        t.selection = .point;
+        const op = ids.ids[ids.index];
+        const point = &t.input.scratch.point;
+        r.read(retry_call, .{ .operation = op, .now_ms = t.input.scratch.choice.now_ms }, &point.call);
+        point.head.queueOperation(r, op);
+        ids.index += 1;
     }
 
     fn queuePage(t: *AdmitRetry, r: *transition.Round(AdmitRetry)) void {

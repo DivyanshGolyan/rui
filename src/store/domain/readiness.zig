@@ -276,6 +276,7 @@ pub fn openLanes(capacity: action_domain.Capacity) ready_set.Lanes {
 }
 
 pub const Ready = struct {
+    retry_ids: model_admission.AdmitRetry.Page = .{},
     retry_prefix: ?struct { generation: u64, providers: ready_set.Providers, cursor: model_admission.AdmitRetry.Cursor } = null,
     set: ready_set.ReadySet = .empty,
     through: ?u64 = null,

@@ -2545,9 +2545,10 @@ pub const Store = struct {
     ) !model_admission_domain.AdmissionProgress {
         const ready = &self.identities().ready;
         const Retry = model_admission_domain.AdmitRetry;
-        const providers = readiness_domain.admitted(.of(self.servedSet(), self.connectionPauses()));
+        const gate = connection_pause.Gate.of(self.servedSet(), self.connectionPauses());
+        const providers = readiness_domain.admitted(gate);
         const cursor = ready.takeRetryPrefix(self.commitGeneration(), providers);
-        const result = try transition.apply(self, Retry, .{ .io = self.io, .active = active, .scheduled = scheduled, .ready = &ready.set, .scratch = self.reportScratch(Retry.Scratch), .cursor = if (scheduled != null) cursor else null }, faults);
+        const result = try transition.apply(self, Retry, .{ .io = self.io, .active = active, .scheduled = scheduled, .ready = &ready.set, .scratch = self.reportScratch(Retry.Scratch), .ids = &ready.retry_ids, .heads = self.headsRead(), .gate = gate, .cursor = if (scheduled != null) cursor else null }, faults);
         switch (result) {
             .done => |admission| return .{ .done = admission },
             .blocked => |blocked| {

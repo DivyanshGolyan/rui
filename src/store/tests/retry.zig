@@ -63,7 +63,9 @@ test "native replay exclusion retry prefix yields to earlier newly due or no lon
             return id.* == operation;
         }
         fn run(case: *store_testing.Case) !void {
-            for ([_]bool{ false, true }) |active| {
+            const Scenario = enum { active, crossing, continuation, held_active };
+            for ([_]Scenario{ .active, .crossing, .continuation, .held_active }) |scenario| {
+                const active = scenario == .active;
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -85,6 +87,11 @@ test "native replay exclusion retry prefix yields to earlier newly due or no lon
                 try store_testing.settleCompactionForTesting(&storage, &tmp, compact, &.{.compaction});
                 const frozen = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try storage.settleModelAttemptFailure(frozen, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = @splat(60000) } }, .{});
+                const tail = try configureTestSession(&storage, "tail-create");
+                try submitTestMessage(&storage, &tmp, "tail", "tail", tail.slice(), "retry last");
+                const later = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(later, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = @splat(60000) } }, .{});
+                try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{later.operation_id});
                 try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?2 WHERE operation_id=?1", .{ earlier.operation_id, @as(u64, if (active) 1 else 32000) });
                 try store_testing.exec(&storage, "UPDATE model_call SET reasoning_effort='persistent',effort_update=1,retry_due_at_ms=1 WHERE operation_id=?1", .{frozen.operation_id});
                 const work = try storage.dispatchWork(false, .fromFree(1, true));
@@ -98,9 +105,15 @@ test "native replay exclusion retry prefix yields to earlier newly due or no lon
                 try std.testing.expect(try storage.tryAdmitNextModelRetryStep(filter, .{}, &due) == .progress);
                 try std.testing.expectEqual(!active, storage.identities().ready.retry_prefix != null);
                 if (!active) try std.testing.expectEqual(@as(?u64, 32000), due);
-                vtable.now = clockAt;
+                if (scenario == .held_active) {
+                    const exclude: ActiveOperationFilter = .{ .context = &later.operation_id, .containsFn = matches, .maximum_exclusions = 1 };
+                    try std.testing.expect((try storage.tryAdmitNextModelRetry(exclude, .{}, &due)) == null);
+                    try std.testing.expect(storage.identities().ready.retry_prefix == null);
+                }
+                if (scenario != .continuation) vtable.now = clockAt;
                 const next = (try storage.tryAdmitNextModelRetry(.empty(), .{}, &due)).?.permit.binding;
-                try std.testing.expectEqual(earlier.operation_id, next.operation_id);
+                try std.testing.expectEqual(if (scenario == .continuation) later.operation_id else earlier.operation_id, next.operation_id);
+                try std.testing.expect(storage.identities().ready.retry_prefix == null);
                 try std.testing.expectEqual(@as(u64, 2), next.attempt_ordinal);
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT attempt_ordinal FROM model_call WHERE operation_id=?1", .{frozen.operation_id}));
             }

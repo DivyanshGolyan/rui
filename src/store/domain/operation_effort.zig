@@ -2,8 +2,12 @@ const replay_wire = @import("replay_wire.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
 
+pub fn refusalMatchSql(comptime session: []const u8, comptime revision: []const u8, comptime operation: []const u8) []const u8 {
+    return "refusal.session_ref=" ++ session ++ " AND refusal.revision=" ++ revision ++ " AND refusal.refused_operation_id=" ++ operation;
+}
+
 fn refusedSql(comptime operation: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session_revision refusal WHERE refusal.session_ref=" ++ operation ++ ".session_ref AND refusal.revision=" ++ operation ++ ".effort_source_revision AND refusal.refused_operation_id=" ++ operation ++ ".operation_id)";
+    return "EXISTS(SELECT 1 FROM session_revision refusal WHERE " ++ refusalMatchSql(operation ++ ".session_ref", operation ++ ".effort_source_revision", operation ++ ".operation_id") ++ ")";
 }
 
 pub fn effectiveSql(comptime operation: []const u8) []const u8 {
