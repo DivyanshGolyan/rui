@@ -286,7 +286,7 @@ pub fn openStartupModel(self: *Self, ctx: *vxfw.EventContext, provider: @import(
 }
 
 pub fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
-    self.closePresentations();
+    self.closeMainPresentation();
     try self.navigate(ctx, .open_sign_in);
 }
 
@@ -294,7 +294,16 @@ pub fn closeSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .close_sign_in);
 }
 
+pub fn addNamedConnection(self: *Self, ctx: *vxfw.EventContext) !void {
+    try self.closeSignIn(ctx);
+    self.settings_page.addNamed();
+}
+
 pub fn signedIn(self: *Self, ctx: *vxfw.EventContext) !void {
+    if (self.input.settingsOpen()) {
+        self.settings_page.signedIn();
+        return self.closeSignIn(ctx);
+    }
     self.recordFrame(.none);
     try self.navigate(ctx, .signed_in);
 }

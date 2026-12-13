@@ -122,10 +122,6 @@ pub fn loginOf(name: connection.Name) ?[]const u8 {
     return if (builtInOf(name)) |provider| provider.facts().login else null;
 }
 
-pub fn signInOf(name: connection.Name) ?[]const u8 {
-    return if (builtInOf(name)) |provider| provider.facts().sign_in else null;
-}
-
 test "CM-49 served lookup finds exactly the listed names" {
     var served: Served = .{};
     try std.testing.expect(!served.servesModel());

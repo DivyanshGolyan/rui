@@ -3274,8 +3274,10 @@ def frame_initial_ready(terminal, first_wait=None, allow_exit=False):
         side, end = r"^ *(?:[┆│▕|] +)?", r" *(?:[┆│▏|] *)?$"
         guided = (any(re.search(side + re.escape(title) + end, text, re.M)
                       for title in frame_wording("Welcome to Rui"))
-                  and all(re.search(side + re.escape(label) + r" {2,}\S", text, re.M)
-                          for label in ("ChatGPT", "API key"))
+                  and re.search(side + r"ChatGPT {2,}\S", text, re.M)
+                  and (re.search(side + r"API key {2,}\S", text, re.M)
+                       or (re.search(side + r"OpenAI API key {2,}\S", text, re.M)
+                           and re.search(side + r"Custom connection {2,}\S", text, re.M)))
                   and any(re.search(side + re.escape(close) + r"(?: {2,}\S|" + end + ")", text, re.M)
                           for close in frame_wording("Close")))
         return ((composer_box(text) is not None or ("Settings" in text and frame_wording_contains("Chats  Archived", text)) or guided)
@@ -3639,7 +3641,7 @@ def frame_drive_upgrade(run, terminal, state, fixture, steps=None):
         terminal.wait(lambda _c: "/releases/redirect" in releases.requests, "release discovery HTTP response")
         return
     steps(run, terminal, [{"mouse": {"at": "Settings", "do": "click"}}, {"wait": "Notifications"},
-                                {"keys": ["Down"] * 5 + ["Enter"]}])
+                                {"keys": ["Down"] * 4 + ["Enter"]}])
     if gate is not None:
         frame_wait(run, terminal, " · publishing", timeout=40)
     elif state["upgrade"] == "failure":

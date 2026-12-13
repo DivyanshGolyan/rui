@@ -77,6 +77,7 @@ pub const Props = struct {
     title_widget: ?vxfw.Widget = null,
     show_title: bool = true,
     centered_heading: bool = false,
+    field_value_column: u16 = value_column,
     top_rule: bool = true,
     bottom_gap: bool = false,
     unicode: bool = true,
@@ -385,8 +386,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const live = self.props.custom_choice == null and field.selectable;
             const cell_style = if (live) self.look(self.cursor.choice == null and self.cursor.selected == index, .{ .row = row, .width = size.width }) else self.look(null, .{ .row = row, .width = size.width });
             fillRow(surface, row, cell_style);
-            _ = paintTo(ctx, surface, try displayText(ctx.arena, field.label, self.props.unicode), 3, row, if (field.quiet) quietOn(self.props.style.quiet, cell_style) else cell_style, @min(value_column, RowInset.bounds(size.width).end));
-            try self.drawFieldValue(ctx, &surface, index, row, value_column, cell_style, &children, &targets);
+            _ = paintTo(ctx, surface, try displayText(ctx.arena, field.label, self.props.unicode), 3, row, if (field.quiet) quietOn(self.props.style.quiet, cell_style) else cell_style, @min(self.props.field_value_column, RowInset.bounds(size.width).end));
+            try self.drawFieldValue(ctx, &surface, index, row, self.props.field_value_column, cell_style, &children, &targets);
         }
         if (self.cursor.choice) |choice| if (choice.field == index and !self.props.overlay_choices) {
             for (choice.list.labels, 0..) |label, at| {
@@ -490,7 +491,7 @@ fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     for (self.props.fields) |field| {
         if (!field.visible) continue;
         const value = @max(field.reserve, try text(ctx, field.value, unicode) + try text(ctx, field.tail orelse "", unicode));
-        widest = @max(widest, if (value == 0) 3 + try text(ctx, field.label, unicode) + RowInset.right else value_column + value + 1 + RowInset.right);
+        widest = @max(widest, if (value == 0) 3 + try text(ctx, field.label, unicode) + RowInset.right else self.props.field_value_column + value + 1 + RowInset.right);
     }
     if (self.cursor.choice) |choice| {
         widest = @max(widest, if (self.props.overlay_choices) value_column + try self.widestLabel(ctx, choice.list.labels) + 1 + RowInset.right else blk: {
@@ -1109,7 +1110,7 @@ pub const KeyList = struct {
         rows: []const ButtonRow,
         focused: ?usize = null,
         userdata: *anyopaque,
-        pressed: *const fn (*anyopaque, usize) void,
+        pressed: *const fn (*anyopaque, *vxfw.EventContext, usize) anyerror!void,
     };
 
     pub const Placed = struct { rect: Hover.Rect, id: usize, idle: bool };
@@ -1167,7 +1168,7 @@ pub const KeyList = struct {
                 if (mouse.button != .left or mouse.type != .press) return;
                 if (self.buttons) |buttons| for (self.button_rects) |placed| {
                     if (!placed.rect.contains(mouse.col, mouse.row)) continue;
-                    if (!placed.idle) buttons.pressed(buttons.userdata, placed.id);
+                    if (!placed.idle) try buttons.pressed(buttons.userdata, ctx, placed.id);
                     ctx.consumeAndRedraw();
                     return;
                 };
@@ -2016,7 +2017,7 @@ test "Panel floating list moves left so its widest label shows whole, and stays 
 test "KeyList buttons sit on their rows, apart at the right end, a click presses a live one and never an idle one, and the focused one is underlined" {
     const Presses = struct {
         last: ?usize = null,
-        fn pressed(raw: *anyopaque, id: usize) void {
+        fn pressed(raw: *anyopaque, _: *vxfw.EventContext, id: usize) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.last = id;
         }
@@ -2061,7 +2062,7 @@ test "KeyList buttons sit on their rows, apart at the right end, a click presses
 
 test "a list taller than its box keeps the focused button and the rows it reports into on screen, and a pinned notice on the bottom line" {
     const Ignore = struct {
-        fn pressed(_: *anyopaque, _: usize) void {}
+        fn pressed(_: *anyopaque, _: *vxfw.EventContext, _: usize) !void {}
     };
     var ignore: u8 = 0;
     var fields: [64]Field = undefined;

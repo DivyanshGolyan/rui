@@ -45,7 +45,7 @@ pub const Backend = struct {
     memory: ?*const fn (*anyopaque) ?view.Memory = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
     pick_startup_model: ?*const fn (*anyopaque, *vxfw.EventContext, connection.Name, []const u8) anyerror!void = null,
-    sign_in: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
+    sign_in: ?*const fn (*anyopaque, *vxfw.EventContext, @import("sign_in.zig").Entry) anyerror!void = null,
     connections: ?*const fn (*anyopaque) ?ConnectionsSnapshot = null,
     mcp: ?Mcp.Backend = null,
     ask_connections: ?*const fn (*anyopaque) void = null,
@@ -231,15 +231,35 @@ fn controlsOf(comptime buttons: []const Button, live: u8, out: *[buttons.len]Pan
 fn liveButtons(self: *const Self) u8 {
     const backend = self.backend orelse return 0;
     var live: u8 = 0;
-    if (backend.edit_connections != null and self.requests.detail == null and !self.requests.connection_edit) live |= Button.add.bit();
+    if ((backend.sign_in != null or backend.edit_connections != null) and self.requests.detail == null and !self.requests.connection_edit) live |= Button.add.bit();
     if (backend.restart_host != null and self.restartView() != .running) live |= Button.restart.bit();
     return live;
 }
 
-fn pressButton(self: *Self, button: Button) void {
+fn signIn(self: *Self, ctx: *vxfw.EventContext, entry: @import("sign_in.zig").Entry) !void {
+    const backend = self.backend orelse return;
+    const open = backend.sign_in orelse return;
+    self.connection_notice = null;
+    open(backend.context, ctx, entry) catch |err| {
+        if (err != error.DefaultsUnavailable) return err;
+        self.connection_notice = "Settings busy. Try again.";
+    };
+}
+
+pub fn addNamed(self: *Self) void {
+    self.editorAction(.add);
+}
+
+pub fn signedIn(self: *Self) void {
+    self.readValues();
+    self.readConnections();
+    self.refreshStep(.{ .opened = self.clock() });
+}
+
+fn pressButton(self: *Self, ctx: *vxfw.EventContext, button: Button) !void {
     if (button.bit() & self.drawn.live == 0) return;
     switch (button) {
-        .add => self.editorAction(.add),
+        .add => if (self.backend.?.sign_in != null) try self.signIn(ctx, .{ .add = .{ .named = self.backend.?.edit_connections != null } }) else self.addNamed(),
         .restart => self.askRestart(),
     }
 }
@@ -341,7 +361,6 @@ fn value(self: *const Self, row: Row) []const u8 {
         .effort => setting_words.effort(self.choiceEffort()),
         .permissions => setting_words.permission(self.permissionMode()),
         .notifications => if (self.stored.values.notifications) "on" else "off",
-        .sign_in => if (self.provider()) |saved| provider_route.signInOf(saved) orelse "unavailable" else "unavailable",
         .version, .memory, .keys, .connections, .mcp => unreachable,
     };
 }
@@ -365,7 +384,6 @@ fn bind(self: *Self) void {
             .effort => "Effort",
             .permissions => "Permissions",
             .notifications => "Notifications",
-            .sign_in => "Sign-in",
             .connections => "Connections",
             .mcp => Mcp.heading,
             .version => "Version",
@@ -438,13 +456,6 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         .version => backend.upgrade(backend.context) catch {
             self.failures.set(.version, " · couldn't start upgrade");
         },
-        .sign_in => {
-            if (backend.sign_in) |open| open(backend.context, ctx) catch |err| {
-                if (err != error.DefaultsUnavailable) return err;
-                self.failures.set(.sign_in, " · settings busy");
-            };
-            return;
-        },
         .memory, .keys, .connections, .mcp => unreachable,
         .model, .effort, .permissions, .notifications => {
             try self.refresh();
@@ -472,7 +483,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         },
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
         .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
-        .sign_in, .version, .memory, .keys, .connections, .mcp => {},
+        .version, .memory, .keys, .connections, .mcp => {},
     }
     ctx.redraw = true;
 }
@@ -485,7 +496,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
             .reasoning_effort = if (self.effort_choices.effortAt(choice)) |effort| .{ .set = effort } else .clear,
         },
         .permissions => .{ .permission_mode = .{ .set = setting_words.permissionAt(choice) } },
-        .model, .notifications, .sign_in, .version, .memory, .keys, .connections, .mcp => unreachable,
+        .model, .notifications, .version, .memory, .keys, .connections, .mcp => unreachable,
     });
 }
 
@@ -890,12 +901,18 @@ const ConnectionInfo = struct {
     const field_count = 7;
 };
 
-fn infoActivate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
+fn infoActivate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const info = if (self.connection_info) |*opened| opened else return;
-    switch (index -| info.fields.len) {
+    const action = index -| info.fields.len;
+    if (info.sign_out != null and self.backend.?.sign_in != null and action == 1) {
+        const target = self.offeredSignOut(info) orelse return;
+        if (self.local_sign_out != .pending) try self.signIn(ctx, .{ .again = if (target == .browser) .browser else .device });
+        return;
+    }
+    switch (action) {
         0 => if (self.backend) |backend| if (backend.check_connection) |check| check(backend.context, info.name),
-        1 => if (info.sign_out != null) {
+        1, 2 => if (info.sign_out != null) {
             if (self.local_sign_out != .pending) {
                 if (self.offeredSignOut(info)) |target| info.confirm_sign_out = .{ .target = target };
             }
@@ -984,13 +1001,18 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
     }
     const can_check = fact != null and self.backend != null and self.backend.?.check_connection != null and check != .checking;
     const offers_sign_out = self.offeredSignOut(info) != null;
+    const again = offers_sign_out and self.backend.?.sign_in != null;
     const check_note = connections_panel.checkText(check, caps.unicode);
     const sign_out_note = if (info.sign_out) |target| self.local_sign_out.forRow(target) else null;
     const status = if (check_note != null and sign_out_note != null)
         try std.fmt.allocPrint(ctx.arena, "{s}\n{s}", .{ check_note.?, sign_out_note.? })
     else
-        check_note orelse sign_out_note orelse "";
+        check_note orelse sign_out_note orelse self.connection_notice orelse "";
+    const needs_room = for (info.fields) |field| {
+        if (field.visible and ctx.stringWidth(field.value) > Panel.valueWidth(ctx.max.width.?)) break true;
+    } else false;
     info.panel.present(.{
+        .field_value_column = if (needs_room) 3 + "Account".len + 1 else Panel.value_column,
         .show_title = false,
         .top_rule = false,
         .action_gap = 1,
@@ -998,9 +1020,10 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
         .unicode = caps.unicode,
         .style = keys_panel.panel(caps).style,
         .fields = &info.fields,
-        .actions = if (offers_sign_out) &.{ "Check", "Sign out" } else if (self.removable(info.entry) != null) &.{ "Check", "Remove" } else &.{"Check"},
+        .actions = if (again) &.{ "Check", "Sign in again", "Sign out" } else if (offers_sign_out) &.{ "Check", "Sign out" } else if (self.removable(info.entry) != null) &.{ "Check", "Remove" } else &.{"Check"},
         .apart_last_action = true,
-        .idle_actions = (if (can_check) @as(u8, 0) else 1) | (if (offers_sign_out and self.local_sign_out == .pending) @as(u8, 2) else 0),
+        .stacked_actions = again and ctx.max.width.? < 48,
+        .idle_actions = (if (can_check) @as(u8, 0) else 1) | (if (offers_sign_out and self.local_sign_out == .pending) @as(u8, if (again) 6 else 2) else 0),
         .userdata = self,
         .on_activate = infoActivate,
     });
@@ -1009,9 +1032,9 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
     return surface;
 }
 
-fn clickButton(raw: *anyopaque, id: usize) void {
+fn clickButton(raw: *anyopaque, ctx: *vxfw.EventContext, id: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.pressButton(@fromBackingInt(@intCast(id)));
+    try self.pressButton(ctx, @fromBackingInt(@intCast(id)));
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -1071,7 +1094,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return ctx.consumeAndRedraw();
             };
             if (@import("keypress.zig").isEnter(key)) {
-                if (self.shown.button) |at| self.pressButton(@fromBackingInt(@intCast(at))) else self.openConnection(self.shown.pickedEntry());
+                if (self.shown.button) |at| try self.pressButton(ctx, @fromBackingInt(@intCast(at))) else self.openConnection(self.shown.pickedEntry());
                 return ctx.consumeAndRedraw();
             }
         }
@@ -1160,7 +1183,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         self.connection_rows.placeholder(&unavailable_rows);
     self.drawn.restart = self.restartView();
     const backend = self.backend;
-    const offers_add = backend != null and backend.?.edit_connections != null;
+    const offers_add = backend != null and (backend.?.sign_in != null or backend.?.edit_connections != null);
     const offers_restart = backend != null and backend.?.restart_host != null;
     const notice = if (self.requests.detail != null)
         glyphs.text(caps.unicode, "Reading saved connection…")
@@ -1222,6 +1245,7 @@ const Fixture = struct {
     checked: [4]?connection.Name = @splat(null),
     checked_count: usize = 0,
     sign_out_calls: usize = 0,
+    sign_in_entry: ?@import("sign_in.zig").Entry = null,
     sign_out_target: ?SignOutTarget = null,
     fail_sign_out: bool = false,
     check_shown: ConnectionCheck = .idle,
@@ -1268,6 +1292,10 @@ const Fixture = struct {
     fn askConnections(raw: *anyopaque) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         self.connection_asks += 1;
+    }
+    fn startSignIn(raw: *anyopaque, _: *vxfw.EventContext, entry: @import("sign_in.zig").Entry) !void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.sign_in_entry = entry;
     }
     fn signOut(raw: *anyopaque, target: SignOutTarget) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1445,10 +1473,6 @@ test "App settings choices submit typed edits and show saved values after the ba
     try page.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(!page.stored.values.notifications);
 
-    page.select(.sign_in);
-    fixture.last_edit = null;
-    try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
     page.select(.version);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.upgrades);
@@ -1661,7 +1685,7 @@ test "App settings page text and ground at 99x20 and 46x20" {
         try std.testing.expect(std.mem.indexOf(u8, text, "   Effort          low") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Permissions     run without asking") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Notifications   on") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "   Sign-in         ChatGPT") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "   Sign-in") == null);
         try std.testing.expect(std.ascii.findIgnoreCase(text, "codex") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Version         0.60.0 · up to date") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Rui") != null);
@@ -1671,20 +1695,12 @@ test "App settings page text and ground at 99x20 and 46x20" {
     }
 }
 
-test "App settings sign-in and effort choices reflect saved values without assuming a provider" {
+test "App settings model and effort choices reflect saved values without assuming a provider" {
     var fixture: Fixture = .{};
-    for ([_][2][]const u8{ .{ "codex", "ChatGPT" }, .{ "chatgpt", "ChatGPT" }, .{ "openai", "API key" } }) |case| {
-        try fixture.values.provider.set(case[0]);
-        var shown: Self = .{ .backend = fixture.backend() };
-        try shown.refresh();
-        shown.bind();
-        try std.testing.expectEqualStrings(case[1], shown.fields[@backingInt(Row.sign_in)].value);
-    }
     try fixture.values.provider.set("openai");
     var page: Self = .{ .backend = fixture.backend() };
     try page.refresh();
     page.bind();
-    try std.testing.expectEqualStrings("API key", page.fields[@backingInt(Row.sign_in)].value);
     try std.testing.expectEqualStrings("model default", page.fields[@backingInt(Row.effort)].value);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -1696,7 +1712,6 @@ test "App settings sign-in and effort choices reflect saved values without assum
     try fixture.values.provider.set("legacy");
     try page.refresh();
     page.bind();
-    try std.testing.expectEqualStrings("unavailable", page.fields[@backingInt(Row.sign_in)].value);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(!page.hasChoice());
     try std.testing.expectEqualStrings(" · models unavailable", page.failures.get(.model).?);
@@ -1856,37 +1871,6 @@ test "App settings shared ASCII capability reaches the panel and model choice ta
             try std.testing.expect(!page.panel.props.unicode and !page.model_choice.props.unicode);
         }
     }
-}
-
-test "App settings Sign-in row opens the shared sign-in screen on Enter" {
-    const SignIn = struct {
-        opens: usize = 0,
-        busy: bool = false,
-        fn open(raw: *anyopaque, _: *vxfw.EventContext) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.busy) return error.DefaultsUnavailable;
-            self.opens += 1;
-        }
-    };
-    var owner: SignIn = .{};
-    var fixture: Fixture = .{};
-    var backend = fixture.backend();
-    var page: Self = .{ .backend = backend };
-    try page.refresh();
-    backend.context = &owner;
-    backend.sign_in = SignIn.open;
-    page.backend = backend;
-    page.select(.sign_in);
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqual(@as(usize, 1), owner.opens);
-    try std.testing.expect(!page.hasChoice());
-    owner.busy = true;
-    try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqual(@as(usize, 1), owner.opens);
-    try std.testing.expectEqualStrings(" · settings busy", page.failures.get(.sign_in).?);
 }
 
 test "App settings mouse hover and click use the same field choices as Enter" {
@@ -2429,6 +2413,8 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
             try std.testing.expect(std.mem.indexOf(u8, opened, "2m ago") != null);
             const narrow = try pageText(&page, arena.allocator(), 46, 30);
             try std.testing.expect(std.mem.indexOf(u8, narrow, "40% used") != null);
+            const compact = try pageText(&page, arena.allocator(), 34, 30);
+            try std.testing.expect(std.mem.indexOf(u8, compact, "ChatGPT (device code)") != null);
         }
         try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
     }
@@ -2697,6 +2683,30 @@ fn clickSignOutControl(page: *Self, ctx: *vxfw.EventContext, label: []const u8) 
         .row = @intCast(std.mem.count(u8, text[0..at], "\n")),
         .col = @intCast(try std.unicode.utf8CountCodepoints(text[line_start..at])),
     } });
+}
+
+test "Connections Sign in again targets the selected local login without signing out" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for (std.enums.values(SignOutTarget)) |target| {
+        var fixture: Fixture = .{ .snapshot = .{ .facts = protocol.connectionsOfRoutes(.{ .codex = if (target == .device_code) .chatgpt_device else .unserved, .chatgpt = if (target == .browser) .chatgpt_plan else .unserved, .openai = .unserved }), .now = 0 } };
+        var backend = fixture.backend();
+        backend.sign_out = Fixture.signOut;
+        backend.sign_in = Fixture.startSignIn;
+        var page: Self = .{ .backend = backend };
+        page.updateConnections(.{ .saved = .{} });
+        page.select(.connections);
+        try press(&page, &events, vaxis.Key.enter);
+        _ = try signOutPageText(&page, events.alloc);
+        try press(&page, &events, vaxis.Key.enter);
+        try clickSignOutControl(&page, &events, "Sign in again");
+        try std.testing.expectEqual(if (target == .browser) @import("sign_in.zig").Method.browser else .device, fixture.sign_in_entry.?.again);
+        try std.testing.expectEqual(Page.connection, page.shownPage());
+        try std.testing.expectEqual(@as(usize, 0), fixture.sign_out_calls);
+        try clickSignOutControl(&page, &events, "Sign out");
+        try std.testing.expectEqual(Page.sign_out, page.shownPage());
+    }
 }
 
 test "Connections Sign out confirms the drawn connection once and retains its result after dismissal" {

@@ -1,10 +1,11 @@
 const std = @import("std");
 pub const Provider = @import("provider_name.zig").Provider;
 pub const Readinesses = @import("provider_selection.zig").Readinesses;
-pub const Account = enum { chatgpt, api_key };
+pub const Account = enum { subscription, api_key, custom };
 pub const Method = enum { browser, device };
+pub const ApiDestination = enum { builtin, custom };
 pub const Field = enum { base, key, model };
-pub const Control = enum { chatgpt, api_key, browser, device, reuse, base, key, model, connect, link, callback, copy_code, open_page, copy_url, switch_method, back, retry, recheck, pause_command, start_command, close };
+pub const Control = enum { chatgpt, api_key, custom, browser, device, reuse, base, key, model, connect, link, callback, copy_code, open_page, copy_url, switch_method, back, retry, recheck, pause_command, start_command, close };
 pub const Attempt = enum {
     browser,
     device,
@@ -166,7 +167,7 @@ pub const Paste = union(enum) {
         };
     }
 };
-pub const Effect = union(enum) { none, start: Attempt, cancel, close, copy: Code, copy_text: []const u8, open: Link, callback };
+pub const Effect = union(enum) { none, start: Attempt, cancel, custom, close, copy: Code, copy_text: []const u8, open: Link, callback };
 pub const Activation = struct {
     refuse_cancel: bool,
     stage_receipt: bool,
@@ -208,10 +209,54 @@ test "an activation refuses a cancel during publication, keeps the receipt befor
     for (rows) |row| try std.testing.expectEqual(row.expected, Activation.of(row.effect, row.facts));
 }
 
+pub const Entry = union(enum) {
+    onboarding,
+    add: struct { named: bool },
+    again: Method,
+};
+
 pub const State = struct {
+    entry: Entry = .onboarding,
+    destination: ApiDestination = .builtin,
     page: Page = .account,
     attempt: u64 = 0,
     focus: ?Control = .chatgpt,
+
+    pub fn init(entry: Entry) State {
+        return switch (entry) {
+            .again => |method| .{ .entry = entry, .page = .method, .focus = if (method == .browser) .browser else .device },
+            else => .{ .entry = entry },
+        };
+    }
+
+    pub fn setsDefault(self: State) bool {
+        return self.entry == .onboarding;
+    }
+
+    pub fn endpointForForm(self: State, action: Action, opening: bool) ?ApiDestination {
+        return if (self.page == .api and (action == .choose or opening)) self.destination else null;
+    }
+
+    pub fn offers(self: State, control: Control) bool {
+        return std.mem.indexOfScalar(Control, self.controls(), control) != null;
+    }
+
+    pub fn canSwitchMethod(self: State) bool {
+        return self.entry != .again;
+    }
+
+    pub fn subtitle(self: State) ?[]const u8 {
+        return switch (self.page) {
+            .account => if (self.setsDefault()) "Sign in to begin. Your sign-in never enters a chat." else "Keeps your default for new chats.",
+            .method => switch (self.entry) {
+                .again => |method| if (method == .browser) "Replaces the browser login across Stores." else "Replaces the device login across Stores.",
+                .add => "Each method replaces its shared login.",
+                .onboarding => "Sets the default for new chats.",
+            },
+            .api => if (self.setsDefault()) "Sets the default for new chats." else "Updates OpenAI for this Store.",
+            else => null,
+        };
+    }
 
     pub fn current(self: State) Page {
         return self.page;
@@ -229,10 +274,14 @@ pub const State = struct {
         return self.attempt;
     }
 
+    fn controlsForMethod(self: State) []const Control {
+        return if (self.entry == .again) (if (self.entry.again == .browser) &.{.browser} else &.{.device}) else &.{ .browser, .device, .reuse };
+    }
+
     pub fn controls(self: State) []const Control {
         return switch (self.page) {
-            .account => &.{ .chatgpt, .api_key },
-            .method => &.{ .browser, .device, .reuse },
+            .account => if (self.entry == .add and !self.entry.add.named) &.{ .chatgpt, .api_key } else &.{ .chatgpt, .api_key, .custom },
+            .method => self.controlsForMethod(),
             .api => &.{ .base, .key, .model, .connect },
             .browser => &.{ .link, .callback, .open_page, .copy_url, .switch_method },
             .device => &.{ .link, .copy_code, .open_page, .switch_method },
@@ -274,7 +323,7 @@ pub const State = struct {
             .cancelled => {
                 if (self.page == .stopping) switch (self.page.stopping) {
                     .account => self.show(.account, .chatgpt),
-                    .method => self.show(.method, .browser),
+                    .method => self.show(.method, self.controlsForMethod()[0]),
                     .close => {
                         self.show(.account, .chatgpt);
                         return .close;
@@ -303,10 +352,24 @@ pub const State = struct {
                 if (drawn.attempt != self.attempt or drawn.page != std.meta.activeTag(self.page)) return .none;
                 switch (drawn.action) {
                     .choose => |account| if (self.page == .account) {
-                        self.show(if (account == .chatgpt) .method else .api, if (account == .chatgpt) .browser else .key);
+                        switch (account) {
+                            .subscription => self.show(.method, .browser),
+                            .api_key => {
+                                self.destination = .builtin;
+                                self.show(.api, .key);
+                            },
+                            .custom => switch (self.entry) {
+                                .onboarding => {
+                                    self.destination = .custom;
+                                    self.show(.api, .base);
+                                },
+                                .add => |add| if (add.named) return .custom,
+                                .again => {},
+                            },
+                        }
                     },
-                    .method => |method| if (self.page == .method) return self.start(if (method == .browser) .browser else .device),
-                    .reuse => if (self.page == .method) return self.start(.existing),
+                    .method => |method| if (self.page == .method and (self.entry != .again or self.entry.again == method)) return self.start(if (method == .browser) .browser else .device),
+                    .reuse => if (self.page == .method and self.entry != .again) return self.start(.existing),
                     .field => |field| if (self.page == .api) {
                         self.focus = switch (field) {
                             .base => .base,
@@ -332,7 +395,7 @@ pub const State = struct {
                     .back, .close => switch (self.page) {
                         .account, .connected => return .close,
                         .pending => if (drawn.action == .close) return .close else self.show(.account, .chatgpt),
-                        .method, .api, .failed => self.show(.account, .chatgpt),
+                        .method, .api, .failed => if (self.entry == .again) return .close else self.show(.account, .chatgpt),
                         .browser, .device, .saving => {
                             const destination: Destination = if (drawn.action == .close) .close else if (self.page == .saving and (self.page.saving == .key or self.page.saving == .recheck)) .account else .method;
                             self.show(.{ .stopping = destination }, null);
@@ -372,7 +435,7 @@ test "SUI-235 Sign-in paste transition over every paste state and event" {
 
 test "SUI-8 Sign-in guided cancellation settles publication" {
     var state: State = .{};
-    try std.testing.expectEqual(Effect.none, act(&state, .{ .choose = .chatgpt }));
+    try std.testing.expectEqual(Effect.none, act(&state, .{ .choose = .subscription }));
     try std.testing.expectEqual(@as(Attempt, .browser), act(&state, .{ .method = .browser }).start);
     const attempt = state.attempt;
     try std.testing.expectEqual(Effect.cancel, act(&state, .switch_method));
@@ -551,5 +614,31 @@ test "every sign-in failure has its own one-line words" {
         const words = failure.words();
         try std.testing.expect(words.len != 0 and std.mem.indexOfAny(u8, words, "\r\n\x1b") == null);
         for (std.enums.values(Failure)[at + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, words, other.words()));
+    }
+}
+
+test "Sign-in offers the named editor only for a writable Settings connection and focuses the URL on first run" {
+    var first: State = .{};
+    try std.testing.expectEqual(Effect.none, act(&first, .{ .choose = .custom }));
+    try std.testing.expect(first.page == .api and first.focus == .base);
+    for ([_]bool{ false, true }) |named| {
+        var add: State = .init(.{ .add = .{ .named = named } });
+        try std.testing.expectEqual(named, std.mem.indexOfScalar(Control, add.controls(), .custom) != null);
+        try std.testing.expectEqual(if (named) Effect.custom else Effect.none, std.meta.activeTag(act(&add, .{ .choose = .custom })));
+    }
+}
+
+test "Sign-in again keeps the selected method across cancellation and backs out to its caller" {
+    for (std.enums.values(Method)) |method| {
+        var state: State = .init(.{ .again = method });
+        const control: Control = if (method == .browser) .browser else .device;
+        try std.testing.expectEqualSlices(Control, &.{control}, state.controls());
+        try std.testing.expectEqual(Effect.none, act(&state, .{ .reuse = .chatgpt }));
+        try std.testing.expectEqual(Effect.none, act(&state, .{ .method = if (method == .browser) .device else .browser }));
+        try std.testing.expect(act(&state, .{ .method = method }) == .start);
+        try std.testing.expectEqual(Effect.cancel, act(&state, .back));
+        _ = state.step(.cancelled);
+        try std.testing.expectEqual(control, state.focus);
+        try std.testing.expectEqual(Effect.close, act(&state, .back));
     }
 }

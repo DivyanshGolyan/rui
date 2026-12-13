@@ -1834,7 +1834,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     };
     self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .frame_drawn = .{ .context = self, .drawn = frameDrawn }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled };
-    self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
+    self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_custom = addNamed, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
     self.app_screen = .{ .content = &self.app_sessions, .input = self.bottomWidget(), .userdata = self, .on_event = appEvent };
@@ -1856,7 +1856,7 @@ fn closeMainPresentation(raw: *anyopaque) void {
 }
 
 fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (self.sign_in.task.thread != null) return;
+    if (self.sign_in.task.thread != null) return error.DefaultsUnavailable;
     if (!view.admitsDefaultsEdit(&self.state) or self.defaultsSave() == .pending or self.queuedOrRunning(.sign_out) != null) return error.DefaultsUnavailable;
     var intent = self.options.selectors;
     intent.store = self.options.store;
@@ -1879,6 +1879,11 @@ fn closeSignIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     try self.root.closeSignIn(ctx);
 }
 
+fn addNamed(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    try self.root.addNamedConnection(ctx);
+}
+
 fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activation) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const first_run = self.signInIsFirstRun();
@@ -1888,12 +1893,14 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
         self.signed_in_store = activation.store;
         self.options.store = self.signed_in_store.slice();
     }
+    const settings = self.root.input.settingsOpen();
     try self.appNext(ctx, try self.event(.{ .signed_in = .{
         .at_s = self.realMs() / 1000,
-        .binding = view.Default.of(activation.binding.provider.slice(), activation.binding.model.slice()),
+        .binding = if (settings) null else view.Default.of(activation.binding.provider.slice(), activation.binding.model.slice()),
         .default_failed = activation.default_failed,
     } }));
     try self.root.signedIn(ctx);
+    if (settings) return;
     if (first_run) _ = try self.event(.{ .presentation_start = self.animationMs() });
     if (self.root.session == null) try ctx.requestFocus(self.widget());
 }
@@ -1961,8 +1968,9 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             const overview = owner(raw);
             overview.release_watch.ask(overview.animationMs());
         }
-        fn signIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
+        fn signIn(raw: *anyopaque, ctx: *vxfw.EventContext, entry: @import("sign_in.zig").Entry) !void {
             try owner(raw).openSignIn(ctx);
+            owner(raw).sign_in.state = .init(entry);
         }
         fn caps(raw: *anyopaque) Caps {
             return owner(raw).caps;
@@ -8062,7 +8070,7 @@ test "Overview pinned New Session hover survives unchanged frames without select
         try std.testing.expect(!rig.overview.app_new_session.row.inner.hover.pointing);
     }
 }
-test "App settings Sign-in Enter and click use the Overview owner and return to settings" {
+test "App settings Connections Add uses the shared chooser and returns to Connections" {
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |click| for ([_]bool{ false, true }) |busy| {
         errdefer std.debug.print("settings sign-in width={d} click={} busy={}\n", .{ width, click, busy });
         const rig = try openOverview();
@@ -8079,16 +8087,20 @@ test "App settings Sign-in Enter and click use the Overview owner and return to 
         if (busy) try overview.saveDefaults(.{ .notifications = true });
         ctx.cmds.clearRetainingCapacity();
         if (click) {
-            try page.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 3, .row = @intCast(page.panel.body.top + @as(u16, @backingInt(AppSettings.Row.sign_in))), .button = .left, .type = .press, .mods = .{} } });
+            try page.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 3, .row = @intCast(page.panel.fieldRow(@backingInt(AppSettings.Row.connections)).?), .button = .left, .type = .press, .mods = .{} } });
         } else {
-            page.select(.sign_in);
+            page.select(.connections);
             try app_events.send(&ctx, "\r", overview.root.widget(), page.widget());
         }
+        try std.testing.expectEqual(AppSettings.Page.connections, page.shownPage());
+        _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
+        try app_events.send(&ctx, "\t", overview.root.widget(), page.widget());
+        try app_events.send(&ctx, "\r", overview.root.widget(), page.widget());
         try std.testing.expectEqual(!busy, overview.root.input.layer.signInOpen());
         try std.testing.expect(overview.root.input.layer.settingsOpen());
         try std.testing.expect(!page.hasChoice());
         if (busy) {
-            try std.testing.expectEqualStrings(" · settings busy", page.failures.get(.sign_in).?);
+            try std.testing.expectEqualStrings("Settings busy. Try again.", page.connection_notice.?);
             for (ctx.cmds.items) |command| try std.testing.expect(command != .request_focus);
             continue;
         }
@@ -8102,7 +8114,7 @@ test "App settings Sign-in Enter and click use the Overview owner and return to 
     };
 }
 
-test "Sign-in completion applies the core default and restores only a visible focus target" {
+test "Sign-in completion keeps the Settings default and restores Connections focus" {
     for ([_]bool{ false, true }) |session_open| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -8118,6 +8130,8 @@ test "Sign-in completion applies the core default and restores only a visible fo
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try overview.root.openSettings(&ctx);
+        overview.root.settings_page.select(.connections);
+        try app_events.send(&ctx, "\r", overview.root.widget(), overview.root.settings_page.widget());
         try overview.root.openSignIn(&ctx);
         ctx.cmds.clearRetainingCapacity();
         var activation: SignIn.Activation = .{ .binding = .{}, .store = .{} };
@@ -8125,18 +8139,14 @@ test "Sign-in completion applies the core default and restores only a visible fo
         try activation.binding.model.set(@import("product_defaults.zig").recommended_model);
         try activation.store.set("/store");
         try signedIn(overview, &ctx, activation);
-        try std.testing.expectEqualStrings("openai", overview.state.default.?.provider.slice());
-        try std.testing.expectEqualStrings(activation.binding.model.slice(), overview.state.default.?.model.slice());
+        try std.testing.expectEqualStrings("codex", overview.state.default.?.provider.slice());
+        try std.testing.expectEqualStrings("gpt-6-luna", overview.state.default.?.model.slice());
+        try std.testing.expectEqual(AppSettings.Page.connections, overview.root.settings_page.shownPage());
         const next_creation = try preferences.load(overview.options.home);
         try std.testing.expectEqual(@as(?model_capability.ReasoningEffort, .low), next_creation.reasoning_effort);
-        try std.testing.expect(!overview.root.input.layer.signInOpen() and !overview.root.input.layer.settingsOpen());
-        const expected = if (session_open) session.widget() else (overview.root.session orelse overview.widget());
-        try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(expected));
-        if (session_open) {
-            for (ctx.cmds.items) |command| if (command == .request_focus) {
-                try std.testing.expect(command.request_focus.eql(session.widget()));
-            };
-        }
+        try std.testing.expect(!overview.root.input.layer.signInOpen() and overview.root.input.layer.settingsOpen());
+        try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(overview.root.settings_page.widget()));
+        if (session_open) try std.testing.expect(overview.root.session.?.eql(session.widget()));
     }
 }
 
