@@ -691,7 +691,7 @@ const set_tools = rsql.Read(.{
 const declared_tools = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ tool_columns ++ "FROM model_call current JOIN " ++ declared_members_from ++ " " ++ tool_texts ++
-        "WHERE current.operation_id=?1 AND member.ordinal>=?3 AND " ++ declared_members_where("?2", "?4", "?5") ++ " ORDER BY member.ordinal " ++
+        "WHERE current.operation_id=?1 AND member.ordinal>=?3 AND " ++ declared_members_where("current.session_ref", "?2", "?4", "?5") ++ " ORDER BY member.ordinal " ++
         std.fmt.comptimePrint("LIMIT {d}", .{tool_batch}),
     .Args = struct { operation: u64, set: u64, ordinal: u64, position: u64, anchor: u64 },
     .Row = ToolRow,
@@ -769,64 +769,81 @@ fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *Historical
     return entry.finishSessionRead(Ordinary.attempt_binding, settingsOf(&access, view, out));
 }
 
-const historical_settings = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
-        tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
-        operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
-        "o.starting_effort,state.prefix_seal," ++
-        content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
-        content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
-        content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++ " " ++
-        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state state ON state.session_ref=o.session_ref " ++
-        "JOIN session_revision r ON r.session_ref=o.session_ref " ++
-        "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
-        content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
-        content_domain.Field.join("summary_instructions", "r.compaction_instructions_content_id") ++ "WHERE o.operation_id=?1",
-    .Args = struct { operation: u64 },
-    .Row = struct {
-        model: *Bounded(model_capability.max_model_bytes),
-        tool_set_id: rsql.Positive,
-        member_count: u64,
-        provider_count: u64,
-        provider: connection.Name,
-        session_ref: *Bounded(session_id.max_reference_bytes),
-        parent_ref: ?Bounded(session_id.max_reference_bytes),
-        workspace: *Bounded(workspace_path.max_bytes),
-        compaction_trigger: ?u64,
-        output_reservation: ?u64,
-        output_limit: u32,
-        reasoning_effort: ?model_capability.ReasoningEffort,
-        effort_update: bool,
-        codec: Bounded(40),
-        plain_codec: bool,
-        purpose: u8,
-        starting_effort: ?model_capability.ReasoningEffort,
-        prefix_seal: ?[prefix_seal.encoded_bytes]u8,
-        instructions_ref: rsql.Positive,
-        instructions_length: ?u64,
-        instructions_digest: ?[32]u8,
-        instructions_private: ?bool,
-        instructions_form: ?u8,
-        instructions_bytes: ?InlineBytes,
-        output_schema_ref: ?rsql.Positive,
-        output_schema_length: ?u64,
-        output_schema_digest: ?[32]u8,
-        output_schema_private: ?bool,
-        output_schema_form: ?u8,
-        summary_instructions_ref: ?rsql.Positive,
-        summary_instructions_length: ?u64,
-        summary_instructions_digest: ?[32]u8,
-        summary_instructions_private: ?bool,
-        summary_instructions_form: ?u8,
-    },
-    .cardinality = .each,
-});
+const SettingsRow = struct {
+    turn_id: i64,
+    attempt_ordinal: i64,
+    resolved: bool,
+    interrupted: bool,
+    model: *Bounded(model_capability.max_model_bytes),
+    tool_set_id: rsql.Positive,
+    member_count: u64,
+    provider_count: u64,
+    provider: connection.Name,
+    session_ref: *Bounded(session_id.max_reference_bytes),
+    parent_ref: ?Bounded(session_id.max_reference_bytes),
+    workspace: *Bounded(workspace_path.max_bytes),
+    compaction_trigger: ?u64,
+    output_reservation: ?u64,
+    output_limit: u32,
+    reasoning_effort: ?model_capability.ReasoningEffort,
+    effort_update: bool,
+    codec: Bounded(40),
+    plain_codec: bool,
+    purpose: u8,
+    starting_effort: ?model_capability.ReasoningEffort,
+    prefix_seal: ?[prefix_seal.encoded_bytes]u8,
+    instructions_ref: rsql.Positive,
+    instructions_length: ?u64,
+    instructions_digest: ?[32]u8,
+    instructions_private: ?bool,
+    instructions_form: ?u8,
+    instructions_bytes: ?InlineBytes,
+    output_schema_ref: ?rsql.Positive,
+    output_schema_length: ?u64,
+    output_schema_digest: ?[32]u8,
+    output_schema_private: ?bool,
+    output_schema_form: ?u8,
+    summary_instructions_ref: ?rsql.Positive,
+    summary_instructions_length: ?u64,
+    summary_instructions_digest: ?[32]u8,
+    summary_instructions_private: ?bool,
+    summary_instructions_form: ?u8,
+};
+
+fn historicalSettings(comptime first: bool) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT " ++ model_settlement_domain.standing_columns ++ ",r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
+            tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
+            operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
+            "o.starting_effort,state.prefix_seal," ++
+            content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
+            content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
+            content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++
+            (if (first) "," ++ boundary_columns else " ") ++
+            "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state state ON state.session_ref=o.session_ref " ++
+            "JOIN session_revision r ON r.session_ref=o.session_ref " ++
+            "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
+            content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
+            content_domain.Field.join("summary_instructions", "r.compaction_instructions_content_id") ++
+            (if (first) boundary_joins else "") ++ "WHERE o.operation_id=?1",
+        .Args = struct { operation: u64 },
+        .Row = if (first) WithBoundary(SettingsRow) else SettingsRow,
+        .cardinality = .each,
+    });
+}
+
+const historical_settings = historicalSettings(true);
+const settings_only = historicalSettings(false);
 
 fn settingsOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalSettings) !void {
     var read: SettingsRead = .init(view, out, &a.store.selector);
     read.queue(a);
-    try store_access.runNamed(a, .{.{ model_settlement_domain.attempt_standing, error.OperationReadFailed }}, error.CorruptStore);
+    try store_access.runAs(a, error.CorruptStore);
+    if (read.standing == null) {
+        _ = try model_settlement_domain.attemptKind(a, view.binding);
+        return error.CorruptStore;
+    }
     return read.settle();
 }
 
@@ -887,11 +904,11 @@ pub const SettingsRead = struct {
     view: *RequestPage,
     out: *HistoricalSettings,
     selector: *const Bounded(store_path.max_bytes),
-    standing: model_settlement_domain.attempt_standing.Result = undefined,
-    decoded: *historical_settings.Row = undefined,
-    count: reads_domain.RowCount = .{},
+    standing: model_settlement_domain.attempt_standing.Result = null,
+    initial: SettingsVisitor(historical_settings) = undefined,
+    repeat: SettingsVisitor(settings_only) = undefined,
     first: bool,
-    boundary: reads_domain.First(output_boundary.Row) = .{},
+    boundary: Boundary = undefined,
     ahead: ?ReadAhead = null,
 
     pub fn init(view: *RequestPage, out: *HistoricalSettings, selector: *const Bounded(store_path.max_bytes)) SettingsRead {
@@ -907,15 +924,10 @@ pub const SettingsRead = struct {
 
     pub fn queue(read: *SettingsRead, a: anytype) void {
         const view = read.view;
-        const row = view.page.?.decoded(historical_settings.Row);
-        row.model = &read.out.model;
-        row.session_ref = &read.out.session;
-        row.workspace = &read.out.workspace;
-        read.decoded = row;
-        model_settlement_domain.queueAttemptKind(a, view.binding, &read.standing);
-        reads_domain.readRow(a, historical_settings, .{ .operation = view.binding.operation_id }, read);
         if (read.first) {
-            a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &read.boundary);
+            read.initial.queue(read, a);
+        } else {
+            read.repeat.queue(read, a);
         }
         if (read.ahead) |*ahead| ahead.queue(a, view);
     }
@@ -925,14 +937,47 @@ pub const SettingsRead = struct {
         read.view.keepRead(.{ .question = .{ .settings = read.out }, .answer = .settings });
     }
 
-    pub fn visit(read: *SettingsRead, row: *const historical_settings.Row) bool {
-        return reads_domain.visitRow(read, row);
+    fn SettingsVisitor(comptime statement: type) type {
+        const Row = statement.Row;
+        return struct {
+            count: reads_domain.RowCount = .{},
+            decoded: *Row,
+            owner: *SettingsRead,
+
+            fn queue(visitor: *@This(), read: *SettingsRead, a: anytype) void {
+                const row = read.view.page.?.decoded(Row);
+                row.model = &read.out.model;
+                row.session_ref = &read.out.session;
+                row.workspace = &read.out.workspace;
+                visitor.* = .{ .decoded = row, .owner = read };
+                reads_domain.readRow(a, statement, .{ .operation = read.view.binding.operation_id }, visitor);
+            }
+
+            pub fn visit(visitor: *@This(), row: *const Row) bool {
+                return reads_domain.visitRow(visitor, row);
+            }
+
+            pub fn keep(visitor: *@This(), row: *const Row) error{CorruptStore}!void {
+                const read = visitor.owner;
+                try read.keepSettings(row);
+                if (statement == historical_settings) {
+                    inline for (@typeInfo(Boundary).@"struct".field_names) |name| @field(read.boundary, name) = @field(row, name);
+                }
+            }
+        };
     }
 
-    pub fn keep(read: *SettingsRead, row: *const historical_settings.Row) error{CorruptStore}!void {
+    fn keepSettings(read: *SettingsRead, row: anytype) error{CorruptStore}!void {
         const view = read.view;
         const out = read.out;
         const page = view.page.?;
+        read.standing = .{
+            .turn_id = row.turn_id,
+            .attempt_ordinal = row.attempt_ordinal,
+            .resolved = row.resolved,
+            .interrupted = row.interrupted,
+            .compaction = row.purpose == 1,
+        };
         page.keep(.batch, row.instructions_ref, &row.instructions_bytes);
         if (row.member_count > @import("../../tool_name.zig").max_offered_tools or row.provider_count > row.member_count) return error.CorruptStore;
         view.tool_set_id = row.tool_set_id.get();
@@ -985,10 +1030,9 @@ pub const SettingsRead = struct {
     pub fn settle(read: *SettingsRead) !void {
         const view = read.view;
         _ = try model_settlement_domain.attemptKindOf(read.standing, view.binding);
-        if (!try read.count.found()) return error.CorruptStore;
-        if (read.first) {
-            try keepOutputBoundary(view, &(read.boundary.row orelse return error.CorruptStore));
-        }
+        const count = if (read.first) read.initial.count else read.repeat.count;
+        if (!try count.found()) return error.CorruptStore;
+        if (read.first) try keepOutputBoundary(view, &read.boundary, requestBinding(read.out));
         if (read.ahead) |*ahead| ahead.settle(view);
     }
 };
@@ -1125,71 +1169,85 @@ pub const RecordSeal = struct {
     pub fn committed(_: *const RecordSeal) Result {}
 };
 
-const selected_base_sql = "CASE WHEN s_state.context_base_position=0 THEN NULL " ++
+const selected_base_sql = "CASE WHEN state.context_base_position=0 THEN NULL " ++
     "ELSE coalesce(" ++
     "(SELECT saved.operation_id FROM model_call saved @index(model_call_admission) " ++
-    "WHERE saved.session_ref=current.session_ref AND saved.admission_position=s_state.context_base_position " ++
-    "AND saved.admission_position<current.admission_position AND saved.purpose=1 AND " ++
+    "WHERE saved.session_ref=o.session_ref AND saved.admission_position=state.context_base_position " ++
+    "AND saved.admission_position<o.admission_position AND saved.purpose=1 AND " ++
     store_schema.resolutionIs("saved.resolution_code", .compacted) ++ " LIMIT 1)," ++
-    compaction_writer.newestBaseSql("current.session_ref", "current.admission_position") ++ ") END";
+    compaction_writer.newestBaseSql("o.session_ref", "o.admission_position") ++ ") END";
 
 const anchor_sql = "(SELECT CASE WHEN count(*)=1 AND count(bag.content_id)=1 THEN min(anchor.session_position) END " ++
     "FROM model_output_item anchor @index(model_output_compaction_anchor) " ++
     content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)") ++
     "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base") ++ ")";
 
-const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("current_revision")), "base.history_floor", "current.history_floor");
-const first_message_sql = "CASE WHEN coalesce(current.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
-    "FROM conversation_entry first @index(conversation_entry_activity_assistant) WHERE first.session_ref=current.session_ref AND first.entry_kind=1),0) END";
+const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("r")), "base.history_floor", "o.history_floor");
+const first_message_sql = "CASE WHEN coalesce(o.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
+    "FROM conversation_entry first @index(conversation_entry_activity_assistant) WHERE first.session_ref=o.session_ref AND first.entry_kind=1),0) END";
+
+const boundary_columns = "o.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
+    "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
+    "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
+    first_message_sql ++ " AS first_message," ++
+    "EXISTS(SELECT 1 FROM conversation_entry message " ++
+    "WHERE message.session_ref=o.session_ref AND message.entry_kind=1 AND message.session_position<o.admission_position " ++
+    "AND " ++ content_domain.Field.isParts("message.content_id") ++ " AND (message.session_position>" ++ selected_floor_sql ++ " OR message.session_position=(" ++ first_message_sql ++ "))) OR " ++
+    "EXISTS(SELECT 1 FROM model_call source JOIN model_output_item called ON called.operation_id=source.operation_id AND called.item_kind=3 " ++
+    "LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
+    "WHERE source.session_ref=o.session_ref AND source.admission_position>" ++ selected_floor_sql ++ " " ++
+    "AND source.admission_position<o.admission_position AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
+    "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<o.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ ") AS compound_inputs," ++
+    "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("o.session_ref", "o.tool_set_id", "o.admission_position", "0") ++ ") AS declares_after_previous," ++
+    "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("o.session_ref", "o.tool_set_id", "0", "0") ++ ") AS declares_alone," ++
+    "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position) AS previous_position ";
+const boundary_joins = "LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++
+    "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision ";
+
+const Boundary = struct {
+    admission_position: rsql.Positive,
+    operation_id: ?rsql.Positive,
+    frontier: u64,
+    own_floor: ?rsql.Positive,
+    base_floor: ?rsql.Positive,
+    base_host: bool,
+    base_provider: ?connection.Name,
+    base_codec: ?provider_name.Codec,
+    base_model: ?Bounded(model_capability.max_model_bytes),
+    anchor_position: ?rsql.Positive,
+    first_message: u64,
+    compound_inputs: bool,
+    declares_after_previous: bool,
+    declares_alone: bool,
+    previous_position: ?u64,
+};
+
+fn WithBoundary(comptime Head: type) type {
+    const head = @typeInfo(Head).@"struct";
+    const tail = @typeInfo(Boundary).@"struct";
+    const count = head.field_names.len + tail.field_names.len;
+    var names: [count][]const u8 = undefined;
+    for (head.field_names ++ tail.field_names, 0..) |name, i| names[i] = name;
+    const attrs: [count]std.lang.Type.Struct.FieldAttributes = @splat(.{});
+    return @Struct(.auto, null, &names, head.field_types ++ tail.field_types, &attrs);
+}
 
 const output_boundary = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT current.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
-        "current.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host,current_revision.provider AS current_provider,current_revision.codec AS current_codec,current_revision.model AS current_model," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
-        "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
-        first_message_sql ++ " AS first_message," ++
-        "EXISTS(SELECT 1 FROM conversation_entry message " ++
-        "WHERE message.session_ref=current.session_ref AND message.entry_kind=1 AND message.session_position<current.admission_position " ++
-        "AND " ++ content_domain.Field.isParts("message.content_id") ++ " AND (message.session_position>" ++ selected_floor_sql ++ " OR message.session_position=(" ++ first_message_sql ++ "))) OR " ++
-        "EXISTS(SELECT 1 FROM model_call source JOIN model_output_item called ON called.operation_id=source.operation_id AND called.item_kind=3 " ++
-        "LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
-        "WHERE source.session_ref=current.session_ref AND source.admission_position>" ++ selected_floor_sql ++ " " ++
-        "AND source.admission_position<current.admission_position AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
-        "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<current.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ ") AS compound_inputs," ++
-        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.tool_set_id", "current.admission_position", "0") ++ ") AS declares_after_previous," ++
-        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.tool_set_id", "0", "0") ++ ") AS declares_alone," ++
-        "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=current.session_ref AND previous.admission_position<current.admission_position) AS previous_position " ++
-        "FROM model_call current " ++
-        "LEFT JOIN session_state s_state ON s_state.session_ref=current.session_ref " ++
-        "LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++
-        "JOIN session_revision current_revision ON current_revision.session_ref=current.session_ref AND current_revision.revision=current.settings_revision " ++
-        "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
-        "WHERE current.operation_id=?1",
+    .sql = "SELECT " ++ replay_wire.operationBindingAsSql("r", "current") ++ "," ++ boundary_columns ++
+        "FROM model_call o LEFT JOIN session_state state ON state.session_ref=o.session_ref " ++
+        "JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
+        boundary_joins ++ "WHERE o.operation_id=?1",
     .Args = struct { operation: u64 },
-    .Row = struct {
-        admission_position: rsql.Positive,
-        operation_id: ?rsql.Positive,
-        frontier: u64,
-        own_floor: ?rsql.Positive,
-        base_floor: ?rsql.Positive,
-        base_host: bool,
+    .Row = WithBoundary(struct {
         current_provider: connection.Name,
         current_codec: provider_name.Codec,
         current_model: Bounded(model_capability.max_model_bytes),
-        base_provider: ?connection.Name,
-        base_codec: ?provider_name.Codec,
-        base_model: ?Bounded(model_capability.max_model_bytes),
-        anchor_position: ?rsql.Positive,
-        first_message: u64,
-        compound_inputs: bool,
-        declares_after_previous: bool,
-        declares_alone: bool,
-        previous_position: ?u64,
-    },
+    }),
     .cardinality = .each,
 });
 
-fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error{CorruptStore}!void {
+fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.Binding) error{CorruptStore}!void {
     view.compound_inputs = row.compound_inputs;
     view.output_boundary = row.admission_position.get();
     view.current_declares = .{ .after_previous = row.declares_after_previous, .alone = row.declares_alone, .previous_position = row.previous_position };
@@ -1197,7 +1255,6 @@ fn keepOutputBoundary(view: *RequestPage, row: *const output_boundary.Row) error
     view.output_frontier = row.frontier;
     view.anchor = if (row.anchor_position) |position| position.get() else null;
     if (view.selected_base != 0 and view.anchor == null) return error.CorruptStore;
-    const request = replay_wire.bindingOf(replay_wire.wireOf(row.current_provider, row.current_codec), row.current_model.slice());
     const recipe = replay_recipe.Recipe.select(request, if (row.operation_id != null) .{
         .position = row.frontier,
         .floor = if (row.base_floor) |floor| floor.get() else 0,
@@ -1226,7 +1283,9 @@ fn checkOutputsStep(a: *ReadAccess, view: *RequestPage) !bool {
     var first: reads_domain.First(output_boundary.Row) = .{};
     a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &first);
     try store_access.runAs(a, error.CorruptStore);
-    try keepOutputBoundary(view, &(first.row orelse return error.CorruptStore));
+    const row = &(first.row orelse return error.CorruptStore);
+    const request = replay_wire.bindingOf(replay_wire.wireOf(row.current_provider, row.current_codec), row.current_model.slice());
+    try keepOutputBoundary(view, row, request);
     return view.outputs_validated;
 }
 
@@ -1321,7 +1380,7 @@ const historical_entries = rsql.Read(.{
         " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ")) OR (e.entry_kind IN (3,6) AND " ++ servedItemSql("?3", "?5") ++ ") " ++
         "OR (e.entry_kind=7 AND owner.admission_position>?3)) UNION ALL " ++
         "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
-        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("earlier.tool_set_id", "earlier.admission_position", "?6") ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.session_ref", "earlier.tool_set_id", "earlier.admission_position", "?6") ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
         nullColumns(3 + 6 * item_fields.len) ++ " " ++
         "FROM model_call current JOIN model_call earlier ON earlier.session_ref=current.session_ref " ++
         "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision " ++
@@ -1412,11 +1471,11 @@ fn dropReadAhead(view: *RequestPage) void {
 
 const declared_members_from = "tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id";
 
-fn declared_members_where(comptime set: []const u8, comptime position: []const u8, comptime anchor: []const u8) []const u8 {
+fn declared_members_where(comptime session: []const u8, comptime set: []const u8, comptime position: []const u8, comptime anchor: []const u8) []const u8 {
     return "member.tool_set_id=" ++ set ++ " AND tool.owner<>'provider' AND " ++ tool_defs.sql.offered("tool.owner") ++ " AND member.tool_record_id NOT IN (" ++
         "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce((" ++
         "SELECT previous.tool_set_id FROM model_call previous " ++
-        "WHERE previous.session_ref=current.session_ref AND previous.admission_position<" ++ position ++
+        "WHERE previous.session_ref=" ++ session ++ " AND previous.admission_position<" ++ position ++
         " AND " ++ anchored.sql("previous.admission_position", anchor) ++ " ORDER BY previous.admission_position DESC LIMIT 1),0))";
 }
 
@@ -1603,7 +1662,7 @@ const Page = struct {
 
     const arena_bytes = 128 * 1024;
 
-    const rows = .{ historical_settings.Row, historical_entries.Row, part_content.Row, overflow_page.Row, ToolRow, group_results.Row };
+    const rows = .{ historical_settings.Row, SettingsRow, historical_entries.Row, part_content.Row, overflow_page.Row, ToolRow, group_results.Row };
     const row_align = 16;
     const row_bytes = bytes: {
         var most: usize = 0;

@@ -202,7 +202,7 @@ const call_session = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const standing_columns = "o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved,o.interrupted_by_command_key IS NOT NULL AS interrupted";
+pub const standing_columns = "o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved,o.interrupted_by_command_key IS NOT NULL AS interrupted";
 
 pub const attempt_standing = rsql.Read(.{
     .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction FROM model_call o WHERE o.operation_id=?1",
