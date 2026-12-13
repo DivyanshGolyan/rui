@@ -55,7 +55,6 @@ const store_access = @import("access.zig");
 const agents_md_domain = @import("domain/agents_md.zig");
 const write_batch = @import("write_batch.zig");
 const CommitCause = write_batch.CommitCause;
-const measuring = @import("mysql_metrics.zig").enabled;
 const pass_plan = @import("pass_plan.zig");
 const transition = @import("transition.zig");
 const Access = store_access.Access;
@@ -3036,7 +3035,7 @@ pub fn commitsWithWrites(self: *Store) bool {
     if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
     const facts = self.groupFacts();
     const inline_commit = write_batch.commitsWithWrites(state, armed, facts);
-    if (measuring and inline_commit and self.engine == .mysql) self.engine.mysql.state.group.cause = write_batch.barrier(facts).?;
+    if (inline_commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(facts, .standalone);
     return inline_commit;
 }
 
@@ -3124,9 +3123,7 @@ fn finishBatch(context: *anyopaque, may_hold: bool) bool {
 
 fn finishGroup(self: *Store, offer: ?write_batch.Group, forced: CommitCause) bool {
     const plan = write_batch.finish(self.batch, offer);
-    if (measuring and plan.result == .commit and self.engine == .mysql) {
-        self.engine.mysql.state.group.cause = if (offer) |facts| write_batch.barrier(facts).? else forced;
-    }
+    if (plan.result == .commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(offer, forced);
     defer {
         if (plan.result != .hold) {
             self.identities().taken = .empty;

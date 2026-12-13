@@ -1,5 +1,6 @@
 const std = @import("std");
-const metrics = @import("../mysql_metrics.zig");
+const write_batch = @import("../write_batch.zig");
+const metrics = @import("mysql_metrics.zig");
 const engine = @import("../engine.zig");
 const Store = @import("../Store.zig");
 const provider_route = @import("../../provider_route.zig");
@@ -742,6 +743,10 @@ pub fn queueCommit(self: *Mysql) Failure!void {
     self.state.commit_result = self.state.prefix_results;
     self.state.committing = true;
     if (is_test) self.state.testing_shape.controls += 1;
+}
+
+pub inline fn noteCommitCause(self: *Mysql, offer: ?write_batch.Group, forced: write_batch.CommitCause) void {
+    if (metrics.enabled) self.state.group.cause = if (offer) |facts| write_batch.barrier(facts).? else forced;
 }
 
 pub fn commitArmed(self: *const Mysql) bool {
