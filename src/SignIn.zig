@@ -741,6 +741,8 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     var buttons: std.ArrayList(Button) = .empty;
     var code_field: ?usize = null;
     const a = ctx.arena;
+    const account_column = 3 + "Custom connection".len + 2;
+    const compact = Panel.valueEnd(room) < account_column + "Use your subscription".len;
     const title: []const u8 = switch (self.state.current()) {
         .account => if (self.state.entry == .onboarding) "Welcome to Rui" else "Add connection",
         .method => "ChatGPT account",
@@ -761,9 +763,9 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     const device_link = "https://auth.openai.com/codex/device";
     switch (self.state.current()) {
         .account => {
-            try append(&rows, a, "ChatGPT", "Use your subscription", .chatgpt, .{ .choose = .subscription });
-            try append(&rows, a, "OpenAI API key", "Pay by usage", .api_key, .{ .choose = .api_key });
-            if (std.mem.indexOfScalar(core.Control, self.state.controls(), .custom) != null) try append(&rows, a, "Custom connection", if (self.state.entry == .onboarding) "Use a Responses API URL" else "Name a provider", .custom, .{ .choose = .custom });
+            try append(&rows, a, "ChatGPT", if (compact) "Your plan" else "Use your subscription", .chatgpt, .{ .choose = .subscription });
+            try append(&rows, a, "OpenAI API key", if (compact) "Metered" else "Pay by usage", .api_key, .{ .choose = .api_key });
+            if (std.mem.indexOfScalar(core.Control, self.state.controls(), .custom) != null) try append(&rows, a, "Custom connection", if (self.state.entry == .onboarding) (if (compact) "Base URL" else "Responses API URL") else if (compact) "Named API" else "Name a provider", .custom, .{ .choose = .custom });
         },
         .method => {
             if (self.state.entry != .again or self.state.entry.again == .browser) try append(&rows, a, "Browser", "Recommended on this computer.", .browser, .{ .method = .browser });
@@ -877,6 +879,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             .stacked_actions = button_width > room,
             .top_rule = !Dialog.framed(size),
             .centered_heading = true,
+            .field_value_column = if (self.state.current() == .account) account_column else Panel.value_column,
             .style = .{
                 .ground = look.ground,
                 .selection = look.selection,
@@ -2486,4 +2489,15 @@ test "Sign-in unknown API settings reach typed form failure instead of a guessed
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.SettingsInvalid, page.stopTo(&report.writer));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "SettingsInvalid"));
+}
+
+test "Sign-in provider names remain complete in both choosers at narrow and wide sizes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]core.Entry{ .onboarding, .{ .add = .{ .named = true } } }) |entry| for ([_]u16{ 40, 46, 140 }) |width| {
+        var page: Self = .{ .state = .init(entry) };
+        const surface = try testingDraw(&page, arena.allocator(), width, 30);
+        const text = try testingText(surface, arena.allocator());
+        for ([_][]const u8{ "ChatGPT  ", "OpenAI API key  ", "Custom connection  " }) |label| try std.testing.expect(std.mem.indexOf(u8, text, label) != null);
+    };
 }
