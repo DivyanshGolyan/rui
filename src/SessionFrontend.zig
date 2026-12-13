@@ -536,7 +536,7 @@ fn feedEntered(self: *Self) void {
 
 fn modalFocus(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.panel.covers(self.app_info.standaloneOpen());
+    return self.keptViewing() != null or self.panel.covers(self.app_info.standaloneOpen());
 }
 
 fn acceptsTab(raw: *anyopaque) bool {
@@ -563,7 +563,7 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
         .{ .target = .stop, .widget = self.chrome.focusWidget(.stop).?, .activate = @import("Chip.zig").activate },
     };
     @memcpy(items[0..candidates.len], &candidates);
-    return .{ .len = candidates.len, .modal = self.panel.covers(self.app_info.standaloneOpen()) };
+    return .{ .len = candidates.len, .modal = modalFocus(self) };
 }
 
 pub fn attach(self: *Self, hooks: AppHooks) Root.Attachment {
@@ -1502,16 +1502,27 @@ fn thumbnailAt(raw: *anyopaque, digest: [32]u8) ?vaxis.Image {
 
 fn imageOpened(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.history_viewing = null;
-    _ = self.viewer.update(self.input.images().len, .{ .open = index });
-    self.tiles.leave();
-    ctx.consumeAndRedraw();
+    self.openViewer(ctx, .{ .draft = index });
 }
 
 fn appImage(raw: *anyopaque, ctx: *vxfw.EventContext, opened: FeedView.Opened) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    _ = self.viewer.update(self.input.images().len, .close);
-    self.history_viewing = opened;
+    self.openViewer(ctx, .{ .history = opened });
+}
+
+fn openViewer(self: *Self, ctx: *vxfw.EventContext, viewing: Viewing) void {
+    self.app_hooks.root.input().invalidateClipboardDestination();
+    switch (viewing) {
+        .draft => |index| {
+            self.history_viewing = null;
+            _ = self.viewer.update(self.input.images().len, .{ .open = index });
+        },
+        .history => |opened| {
+            _ = self.viewer.update(self.input.images().len, .close);
+            self.history_viewing = opened;
+        },
+    }
+    self.tiles.leave();
     ctx.consumeAndRedraw();
 }
 
@@ -1553,11 +1564,8 @@ fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, viewing: V
 
 fn tileKey(self: *Self, ctx: *vxfw.EventContext, shown: usize, tile: session_keys.Tile) !void {
     const outcome = self.tiles.press(tile.at, shown, tile.key);
-    if (outcome.opened) |index| {
-        _ = self.viewer.update(self.input.images().len, .{ .open = index });
-    } else if (outcome.removed) |index| {
-        self.removeImage(index);
-    }
+    if (outcome.opened) |index| return self.openViewer(ctx, .{ .draft = index });
+    if (outcome.removed) |index| self.removeImage(index);
     ctx.consumeAndRedraw();
 }
 
@@ -2319,6 +2327,61 @@ test "a draft holding fewer, as many or more images than get thumbnails draws, a
         try std.testing.expect((try rowWith(held, "Image")) != null);
         try std.testing.expectEqual(@as(?usize, count - 1), held.self.viewer.at);
     }
+}
+
+test "image viewer owns Tab, pointer and delayed paste over the split chat" {
+    const focus = @import("app_input.zig").currentFocus;
+    const Gesture = enum { tab, reverse, click, clipboard, returned };
+    for (std.enums.values(Gesture)) |gesture| for (std.enums.values(enum { uncovered, keyboard, mouse, history })) |cover| {
+        errdefer std.debug.print("gesture={s} cover={s}\n", .{ @tagName(gesture), @tagName(cover) });
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        held.size = .{ .width = 140, .height = 26 };
+        try held.settle();
+        var ctx = held.context();
+        const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+        try held.self.input.addImage(image);
+        held.self.app_hooks.thumbnails = fakeThumbnails;
+        const root = held.root.widget();
+        const frame = try root.draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{ .width = 10, .height = 20 } });
+        const generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination;
+        switch (cover) {
+            .uncovered => {},
+            .keyboard => try held.keys("\x1b[A\r"),
+            .mouse => {
+                const origin = FeedView.originIn(frame, held.self.app_input.composer.widget(), 0, 0) orelse return error.TestExpectedComposer;
+                for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{
+                    .row = @intCast(origin.row + 1),
+                    .col = @intCast(origin.col + 2),
+                    .button = .left,
+                    .type = kind,
+                    .mods = .{},
+                });
+            },
+            .history => try appImage(&held.self, &ctx, .{ .digest = image.digest(), .at = 0, .count = 1 }),
+        }
+        const covered = cover != .uncovered;
+        const title = "Image 1 of 1";
+        try std.testing.expectEqual(covered, std.mem.indexOf(u8, try held.shownThroughRoot(), title) != null);
+        const before = focus(held.root.input);
+        switch (gesture) {
+            .click => try held.deliver(&ctx, .{ .mouse = .{ .row = 2, .col = 2, .button = .left, .type = .press, .mods = .{} } }),
+            .tab, .reverse => for (0..3) |_| {
+                try held.keys(if (gesture == .tab) "\t" else "\x1b[Z");
+                try std.testing.expectEqual(covered, before == focus(held.root.input));
+                if (!covered) break;
+                try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), title) != null);
+            },
+            .clipboard, .returned => {
+                if (covered and gesture == .returned) try held.keys("\x1b");
+                var result: vxfw.clipboard.Result = .{ .generation = generation, .outcome = .{ .text = "x" } };
+                try root.handleEvent(&ctx, .{ .clipboard_read = &result });
+                try std.testing.expectEqualStrings(if (covered) "" else "x", held.self.input.composition().bytes);
+            },
+        }
+        if (gesture == .tab or gesture == .click) try std.testing.expectEqual(covered, before == focus(held.root.input));
+        try std.testing.expectEqual(covered and gesture != .returned, std.mem.indexOf(u8, try held.shownThroughRoot(), title) != null);
+    };
 }
 
 test "an opened draft image takes the viewer's keys, and a place left by removals elsewhere never reopens it" {
