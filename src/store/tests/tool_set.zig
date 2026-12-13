@@ -1345,6 +1345,24 @@ test "saved host tool visitor batches small records and streams across content c
             var stopped: SavedCatalogCheck = .{ .expected = host, .abort = true };
             try std.testing.expectError(error.SinkStopped, storage.visitSavedHostTools(std.testing.allocator, &stopped, SavedCatalogCheck.emit));
             try std.testing.expectError(error.OutOfMemory, storage.visitSavedHostTools(std.testing.failing_allocator, &stopped, SavedCatalogCheck.emit));
+            scratch.reset();
+            try std.testing.expectError(error.OutOfMemory, storage.readHostToolSet(scratch.allocator()));
+            const materialized = try std.testing.allocator.alloc(u8, 1024 * 1024);
+            defer std.testing.allocator.free(materialized);
+            var fixed = std.heap.FixedBufferAllocator.init(materialized);
+            {
+                var saved = (try storage.readHostToolSet(fixed.allocator())).?;
+                defer saved.deinit(fixed.allocator());
+                try std.testing.expect(saved.toolSet().valid());
+                try std.testing.expectEqualSlices([32]u8, &digests, saved.digests);
+            }
+            fixed.reset();
+            try opening.saveHostToolSet(&storage, &tool_record.built_in_tool_set);
+            var prior = try storage.readToolSet(fixed.allocator(), tool_set_domain.toolSetDigest(&host));
+            defer prior.deinit(fixed.allocator());
+            try std.testing.expect(prior.toolSet().valid());
+            try std.testing.expectEqualSlices([32]u8, &digests, prior.digests);
+            try std.testing.expectError(error.ContentNotFound, storage.readToolSet(std.testing.failing_allocator, @splat(0)));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
@@ -1357,25 +1375,33 @@ test "saved host tool visitor fences false counts, ordinal gaps, bad remote name
             var digests: [records.len][32]u8 = undefined;
             for (&records, &digests) |*record, *digest| digest.* = tool_record.recordDigest(record);
             const host: tool_record.HostToolSet = .{ .records = &records, .digests = &digests };
-            for ([_]enum { count, gap, remote, private, digest }{ .count, .gap, .remote, .private, .digest }) |damage| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
-                defer storage.close() catch unreachable;
-                const set = try store_testing.queryU64(&storage, "SELECT host_tool_set_id FROM store WHERE slot=1", .{});
-                const id = try store_testing.queryU64(&storage, "SELECT description_content_id FROM tool_record WHERE name='zz_page'", .{});
-                switch (damage) {
-                    .count => try store_testing.exec(&storage, "UPDATE tool_set SET member_count=9223372036854775807 WHERE tool_set_id=?1", .{set}),
-                    .gap => try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=999 WHERE tool_set_id=?1 AND ordinal=0", .{set}),
-                    .remote => try store_testing.exec(&storage, "UPDATE tool_record SET remote_name='wrong' WHERE name='zz_page'", .{}),
-                    .private => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{id}),
-                    .digest => try store_testing.exec(&storage, "UPDATE content SET digest=?1 WHERE content_id=?2", .{ store_testing.Blob{ .bytes = &protocol.contentDigest("damaged") }, id }),
+            for ([_]enum { visit, host, digest }{ .visit, .host, .digest }) |reader| {
+                for ([_]enum { count, gap, remote, private, digest }{ .count, .gap, .remote, .private, .digest }) |damage| {
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var storage: Store = undefined;
+                    try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host });
+                    defer storage.close() catch unreachable;
+                    const set = try store_testing.queryU64(&storage, "SELECT host_tool_set_id FROM store WHERE slot=1", .{});
+                    const id = try store_testing.queryU64(&storage, "SELECT description_content_id FROM tool_record WHERE name='zz_page'", .{});
+                    switch (damage) {
+                        .count => try store_testing.exec(&storage, "UPDATE tool_set SET member_count=9223372036854775807 WHERE tool_set_id=?1", .{set}),
+                        .gap => try store_testing.exec(&storage, "UPDATE tool_set_member SET ordinal=999 WHERE tool_set_id=?1 AND ordinal=0", .{set}),
+                        .remote => try store_testing.exec(&storage, "UPDATE tool_record SET remote_name='wrong' WHERE name='zz_page'", .{}),
+                        .private => try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{id}),
+                        .digest => try store_testing.exec(&storage, "UPDATE content SET digest=?1 WHERE content_id=?2", .{ store_testing.Blob{ .bytes = &protocol.contentDigest("damaged") }, id }),
+                    }
+                    switch (reader) {
+                        .visit => {
+                            var check: SavedCatalogCheck = .{ .expected = host };
+                            try std.testing.expectError(error.CorruptStore, storage.visitSavedHostTools(std.testing.allocator, &check, SavedCatalogCheck.emit));
+                            try std.testing.expect(check.index < records.len);
+                        },
+                        .host => try std.testing.expectError(error.CorruptStore, storage.readHostToolSet(std.testing.allocator)),
+                        .digest => try std.testing.expectError(error.CorruptStore, storage.readToolSet(std.testing.allocator, tool_set_domain.toolSetDigest(&host))),
+                    }
+                    try std.testing.expect(storage.isFenced());
                 }
-                var check: SavedCatalogCheck = .{ .expected = host };
-                try std.testing.expectError(error.CorruptStore, storage.visitSavedHostTools(std.testing.allocator, &check, SavedCatalogCheck.emit));
-                try std.testing.expect(storage.isFenced());
-                try std.testing.expect(check.index < records.len);
             }
         }
     }.run);
@@ -1407,6 +1433,11 @@ test "a host tool whose description and schema a database team deleted reads bac
             var check: SavedCatalogCheck = .{ .expected = saved.toolSet(), .missing = at };
             try storage.visitSavedHostTools(std.testing.allocator, &check, SavedCatalogCheck.emit);
             try std.testing.expectEqual(saved.records.len, check.index);
+            var by_digest = try storage.readToolSet(std.testing.allocator, tool_set_domain.toolSetDigest(&host));
+            defer by_digest.deinit(std.testing.allocator);
+            try std.testing.expect(by_digest.toolSet().valid());
+            try std.testing.expectEqualSlices([32]u8, saved.digests, by_digest.digests);
+            try std.testing.expectEqualSlices(store_core.SavedHostToolSet.Unavailable, saved.unavailable, by_digest.unavailable);
             const stand_in: tool_record.Record = .{ .name = "gone_tool", .owner = .mcp, .server = "docs", .description = "", .input_schema = "{\"type\":\"object\"}" };
             try std.testing.expectEqualStrings(stand_in.description, saved.records[at].description);
             try std.testing.expectEqualStrings(stand_in.input_schema, saved.records[at].input_schema);
