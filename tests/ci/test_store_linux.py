@@ -51,6 +51,10 @@ class StoreLinuxTest(unittest.TestCase):
             linux.validate(mysql, 'mysql', lost=1)
 
     def test_mixed_requires_paired_mysql_metrics(self):
+        for profile in ('mixed-trace', 'mixed-2x-trace'):
+            self.assertEqual(linux.mixed_workload.PACE[profile], linux.mixed_workload.PACE[profile.removesuffix('-trace')])
+            with self.assertRaises(ValueError):
+                linux.metrics_settings('off', 'base', profile)
         for args in [('off', 'base', 'mixed'), ('0', '', 'mixed'), ('0', 'base', 'real')]:
             with self.subTest(args=args), self.assertRaises(ValueError):
                 linux.metrics_settings(*args)

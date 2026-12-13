@@ -836,6 +836,17 @@ pub const Probes = struct {
         self.writeTrace(&trace, &publication);
     }
 
+    pub noinline fn traceAdmission(self: *Probes, binding: store_module.AttemptBinding, timing: store_module.Faults.AdmissionTiming) void {
+        var trace: protocol.DiagnosticBuffer = .{};
+        trace.appendFmt(
+            "{{\"rui_test_phase\":\"model_admitted\",\"at_ns\":\"{d}\",\"turn\":\"{d}\",\"operation\":\"{d}\",\"attempt\":\"{d}\",\"requested_ns\":\"{d}\",\"acquired_ns\":\"{d}\",\"released_ns\":\"{d}\"}}",
+            .{ nowNs(self.io), binding.turn_id, binding.operation_id, binding.attempt_ordinal, timing.requested_ns, timing.acquired_ns, timing.released_ns },
+        ) catch return;
+        var publication = self.beginObservation("model_admitted", null);
+        defer if (publication) |*value| value.finish();
+        self.writeTrace(&trace, &publication);
+    }
+
     pub inline fn tracePreparationAdvance(
         self: *Probes,
         phase: []const u8,

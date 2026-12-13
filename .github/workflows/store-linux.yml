@@ -14,7 +14,7 @@ on:
         description: Benchmark workload (mixed requires a base SHA and MySQL metrics)
         type: choice
         default: bench
-        options: [bench, mixed, mixed-2x]
+        options: [bench, mixed, mixed-2x, mixed-trace, mixed-2x-trace]
       mysql_added_rtt_ms:
         description: MySQL-only metrics with added RTT in ms (both commits must support store-metrics-prefix)
         type: choice

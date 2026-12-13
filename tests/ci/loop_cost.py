@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
+import bash_timing
 import mixed_workload
 import mysql_cost
 
@@ -509,6 +510,9 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         store = root / "store"
         store.mkdir(mode=0o700)
         host_cpus, workload_cpus = cpus
+        trace = profile.endswith('-trace')
+        if trace and mysql is None:
+            raise ValueError('mixed tracing requires MySQL')
         speed = mixed_workload.PACE.get(profile)
         window = mixed_workload.Window(agents, speed) if speed else None
         model = Model(model_tls(root), PROFILES['bench'] if window else PROFILES[profile], window)
@@ -525,6 +529,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         args = [rui, "host", "serve", "--store", store, "--set", "providers={}",
                 "--set", f"providers.codex.endpoint=https://localhost:{model.server_address[1]}/responses",
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={root / 'cert.pem'}"]
+        if trace:
+            args.append('--test-phase-trace')
         if host_cpus is not None:
             os.sched_setaffinity(0, host_cpus)
         try:
@@ -533,9 +539,17 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         finally:
             if workload_cpus is not None:
                 os.sched_setaffinity(0, workload_cpus)
-        cleanup.callback(host_process.stop_process, host, timeout=120)
+        drains = cleanup.enter_context(contextlib.ExitStack())
+        serving = cleanup.enter_context(contextlib.ExitStack())
+        serving.callback(host_process.stop_process, host, timeout=120)
         for stream, name in ((host.stdout, "stdout"), (host.stderr, "stderr")):
-            threading.Thread(target=drain, args=(stream, root / f"host.{name}"), daemon=True).start()
+            path = root / f"host.{name}"
+            if trace and name == 'stderr':
+                reader = drains.enter_context(os.fdopen(os.dup(stream.fileno()), 'rb'))
+                trace_pool = drains.enter_context(concurrent.futures.ThreadPoolExecutor(1))
+                diagnostics = trace_pool.submit(drain, reader, path)
+            else:
+                threading.Thread(target=drain, args=(stream, path), daemon=True).start()
         threading.Thread(target=model.serve_forever, daemon=True).start()
         cleanup.callback(model.shutdown)
         configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
@@ -635,6 +649,13 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                     f"SELECT m.response_id,m.resolution_code,COALESCE(a.resolution_code,'-') "
                     f"FROM {mysql.database}.model_call m LEFT JOIN {mysql.database}.action_operation a "
                     "ON a.parent_operation_id=m.operation_id"))
+            if trace:
+                rows = mysql.sql(f"SELECT response_id,operation_id FROM {mysql.database}.model_call")
+                operations = {rid: int(op) for rid, op in (row.split('\t') for row in rows.splitlines())}
+                serving.close()
+                diagnostics.result(timeout=30)
+                with (root / 'host.stderr').open(errors='replace') as lines:
+                    run['bash_timing'] = bash_timing.summarize(lines, window, operations)
         return run
 
 

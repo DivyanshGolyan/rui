@@ -7,6 +7,7 @@ from typing import NamedTuple
 WARMUP = 60
 SECONDS = 90
 PACE = {'mixed': 1, 'mixed-2x': 2}
+PACE.update({f'{name}-trace': speed for name, speed in PACE.items()})
 
 
 class Call(NamedTuple):
@@ -77,6 +78,7 @@ class Window:
         self.pending = {}
         self.followups = {}
         self.flushed = {}
+        self.all_bash = set()
         self.participants = set()
         self.counts = collections.Counter()
         self.late_ms = []
@@ -87,7 +89,7 @@ class Window:
 
     def request(self, agent, now, response_id):
         if agent in self.pending:
-            self.followups[self.pending.pop(agent)] = now
+            self.followups[self.pending.pop(agent)] = response_id, now
         call = Call(0, 0, 128, None, 0, 0) if now >= self.end else next(self.plans[agent])
         if call.tool:
             self.pending[agent] = response_id
@@ -101,6 +103,8 @@ class Window:
 
     def sent(self, agent, call, started, now):
         self.responses += 1
+        if call.tool == 'bash':
+            self.all_bash.add(call.response_id)
         kind = 'bash_wait' if call.delay else call.tool or 'answer'
         if self.begin <= now < self.end:
             if call.tool:
@@ -116,7 +120,8 @@ class Window:
         gaps = collections.defaultdict(list)
         overlaps = collections.Counter()
         for response_id, (kind, sent) in self.flushed.items():
-            gap = self.followups[response_id] - sent
+            _, received = self.followups[response_id]
+            gap = received - sent
             if gap < 0:
                 overlaps[kind] += 1
             else:

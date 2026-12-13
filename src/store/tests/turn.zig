@@ -40,7 +40,10 @@ test "while new Turns are held, waiting input joins only an open Turn" {
             defer storage.close() catch unreachable;
             const open = try configureTestSession(&storage, "held-open-config");
             try submitTestMessage(&storage, &tmp, "held-first", "held-first-key", open.slice(), "first");
-            const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            var timing: store_core.Faults.AdmissionTiming = undefined;
+            const first = (try storage.admitModelAttempt(.message, .{ .admission_timing = &timing })).?.permit.binding;
+            try std.testing.expect(timing.requested_ns <= timing.acquired_ns);
+            try std.testing.expect(timing.acquired_ns <= timing.released_ns);
             try submitTestMessage(&storage, &tmp, "held-second", "held-second-key", open.slice(), "second");
             try settleMessagesForTesting(&storage, &tmp, first, 1, false, null);
             const idle = try configureTestSession(&storage, "held-idle-config");

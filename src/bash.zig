@@ -571,7 +571,7 @@ pub const Execution = struct {
         cleanup: ?CleanupObservation,
         made_progress: bool,
         retired: bool,
-        leader_observed_with_open_pipes: bool,
+        leader_observed: enum { none, open_pipes, closed_pipes },
         timeout_action: ?TimeoutAction,
         fault: ?anyerror,
     };
@@ -653,7 +653,7 @@ pub const Execution = struct {
         return .{
             .made_progress = made_progress,
             .retired = self.retired(),
-            .leader_observed_with_open_pipes = leader_observed and !self.lifecycle.view().pipes_closed,
+            .leader_observed = if (!leader_observed) .none else if (self.lifecycle.view().pipes_closed) .closed_pipes else .open_pipes,
             .timeout_action = timeout_action,
             .cleanup = cleanup,
             .fault = fault,
@@ -1463,11 +1463,13 @@ test "service acts on its service-time observation rather than an earlier one" {
     var stale = runningWithDeadline(started, 20);
     const idle = stale.serviceAt(scratch, &window, before, .none);
     try std.testing.expect(idle.timeout_action == null);
+    try std.testing.expect(idle.leader_observed == .none);
     try std.testing.expect(idle.fault == null);
     try std.testing.expect(stale.lifecycle.view().phase == .running);
     var unobservable = runningWithDeadline(started, 20);
     const failed = unobservable.serviceAt(scratch, &window, before, .failed);
     try std.testing.expect(failed.timeout_action == null);
+    try std.testing.expect(failed.leader_observed == .none);
     try std.testing.expect(failed.fault.? == error.BashObserveFailed);
     try std.testing.expectEqual(BashLifecycle.StopReason.infrastructure_shutdown, unobservable.lifecycle.view().stop_reason);
     const stop = unobservable.requestStop(deadline.after(before, 50));
@@ -1477,6 +1479,7 @@ test "service acts on its service-time observation rather than an earlier one" {
     var witnessed = runningWithDeadline(started, 20);
     const seen = witnessed.serviceAt(scratch, &window, before, .{ .observed = .{ .exited = 0 } });
     try std.testing.expect(seen.timeout_action == null);
+    try std.testing.expect(seen.leader_observed == .closed_pipes);
     try std.testing.expect(seen.fault == null);
     try std.testing.expect(seen.made_progress);
     try std.testing.expect(witnessed.lifecycle.view().phase == .grace);

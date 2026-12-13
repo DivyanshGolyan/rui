@@ -2305,7 +2305,8 @@ fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
             if (service.timeout_action) |action| {
                 run.shared.probes.traceActionDeadline("bash_deadline_serviced", action.deadline_ns, action.signal_failed, active.attempt.binding);
             }
-            if (service.leader_observed_with_open_pipes) {
+            if (service.leader_observed != .none) run.shared.probes.traceAction("bash_exit_observed", active.attempt.binding);
+            if (service.leader_observed == .open_pipes) {
                 run.shared.probes.traceAction("bash_leader_observed_with_open_pipes", active.attempt.binding);
                 if (comptime test_pause.enabled) reachAction(run, .action_bash_exit_observed, active.attempt.binding);
             }
@@ -2724,6 +2725,7 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, attempt: action_attempt.
     std.debug.assert(slot.* == .free);
     moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt, .admitted = input.runner.bash.watch });
     const action_binding = attempt.binding;
+    run.shared.probes.traceAction("bash_prepare_start", action_binding);
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, action_binding);
     const arguments = run.shared.store.openContent(input.arguments) catch |err| {
         settleActionFailure(slot, .storage_failed, "Bash input could not be opened.");
@@ -2812,6 +2814,7 @@ fn discardBashResources(
 
 fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared) void {
     const action_binding = slot.bash_preparing.attempt.binding;
+    run.shared.probes.traceAction("bash_prepared", action_binding);
     if (comptime test_pause.enabled) reachAction(run, .action_before_handoff, action_binding);
     run.shared.probes.holdAt(.{ .action_launch = action_binding });
     if (!run.shared.lifecycle.launchAllowed()) {
@@ -2828,7 +2831,10 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         return;
     };
     switch (parkedLaunch(run, ticket, "Bash dispatch handoff")) {
-        .wait => slot.bash_preparing.awaiting_sync = ticket,
+        .wait => {
+            slot.bash_preparing.awaiting_sync = ticket;
+            run.shared.probes.traceAction("bash_parked", action_binding);
+        },
         .launch => startDurableBash(run, slot, prepared, ticket),
         .discard => discardBashResources(run, slot, prepared.takeCleanup()),
     }
@@ -2876,6 +2882,7 @@ test "a parked launch starts only while launching is allowed and its ticket is d
 fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
     const token = slot.bash_preparing.attempt.token;
     const action_binding = slot.bash_preparing.attempt.binding;
+    run.shared.probes.traceAction("bash_durable", action_binding);
     const work = &run.bash_work.usable()[token.index];
     var refused: bash.ArgumentSizes = .{};
     switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, slot.bash_preparing.admitted, .{
@@ -2970,6 +2977,7 @@ fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
 noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const active = &slot.bash;
     const binding = active.attempt.binding;
+    run.shared.probes.traceAction("bash_retired", binding);
     const profile = tool_record.Runner.bash.resultProfile(true);
     const result = toolResults(run).create(binding.action_id, profile) catch |err| {
         _ = failBash(run, slot, "Bash result allocation", err);
@@ -2985,6 +2993,7 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
     const delivered = active.attempt.settle(.{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } });
+    run.shared.probes.traceAction("bash_result_returned", binding);
     switch (delivered) {
         .delivered, .session_stop => if (comptime test_pause.enabled) reachAction(run, .action_result_committed, binding),
         .lost, .fenced => {},
@@ -3105,7 +3114,10 @@ fn admitNewAttempt(
     if (pending.pending() and !pending.pendingReady()) return .progress;
     if (!coverNextCall(run)) return .retry_later;
     const token = run.custody.reserve() orelse return .no_work;
-    const progress = run.shared.store.admitModelAttemptStep(kind, run.shared.probes.storeFaults(.attempt_admission), .{
+    var timing: store_module.Faults.AdmissionTiming = undefined;
+    var faults = run.shared.probes.storeFaults(.attempt_admission);
+    if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
+    const progress = run.shared.store.admitModelAttemptStep(kind, faults, .{
         .view = &preparation.page,
         .settings = &preparation.settings,
         .remembered = model_adapter.remembered(&run.history_memos),
@@ -3125,6 +3137,7 @@ fn admitNewAttempt(
             return .no_work;
         },
     };
+    if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
     return beginAdmittedAttempt(run, token, &admission.permit, preparation, admission.request_started);
 }
 
@@ -3203,10 +3216,12 @@ fn advanceModelPreparation(
     run.shared.probes.traceOperation("preparation_advance_started", owner.binding);
     var progress = preparation.advance(byte_allowance, item_allowance);
     while (progress == .read) {
+        run.shared.probes.traceOperation("model_page_start", owner.binding);
         run.shared.store.readRequestPage(&preparation.page) catch |err| {
             progress = .{ .failed = err };
             break;
         };
+        run.shared.probes.traceOperation("model_page_end", owner.binding);
         progress = preparation.proceed();
     }
     const stats = preparation.advanceStats();
@@ -3230,6 +3245,7 @@ fn advanceModelPreparation(
             const leased = run.settings.providers.get(request.provider).?.credential.leased();
             switch (execution.modelDecision(.{ .prepared = .{ .authentication_required = leased } })) {
                 .authenticate => {
+                    run.shared.probes.traceOperation("model_auth_start", owner.binding);
                     moveSlot(run, slot, .model_authenticating, .{ .owner = owner });
                     _ = advanceCredentialWork(run, reactor.?, run.auth_worker.?, request, listings);
                 },
@@ -3432,6 +3448,7 @@ fn launchPreparedRequest(
         .rejection = served.credential.rejection(lease),
         .refusals = if (served.policy) |own| own.refusals else &.{},
     });
+    run.shared.probes.traceOperation("model_preparation_released", binding);
     const active = &slot.provider;
     active.transfer.start(reactor, request, binding, .{
         .fields = headers.fields(),
@@ -3477,7 +3494,10 @@ fn launchPreparedRequest(
         return;
     };
     switch (parkedLaunch(run, ticket, "dispatch handoff")) {
-        .wait => active.awaiting_sync = ticket,
+        .wait => {
+            active.awaiting_sync = ticket;
+            run.shared.probes.traceOperation("model_parked", binding);
+        },
         .launch => handOffRequest(run, reactor, slot, ticket),
         .discard => {
             active.transfer.deinit();
@@ -3509,6 +3529,7 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
 fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) void {
     const active = &slot.provider;
     const binding = active.owner.binding;
+    run.shared.probes.traceOperation("model_durable", binding);
     run.shared.store.withDispatchHandoff(
         binding,
         ticket,

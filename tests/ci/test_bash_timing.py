@@ -1,0 +1,140 @@
+import json
+import unittest
+
+from bash_timing import summarize
+from mixed_workload import Window
+
+
+def event(op, phase, ms, **fields):
+    return json.dumps(dict(operation=str(op), rui_test_phase=phase, at_ns=str(ms * 1_000_000), **fields)) + '\n'
+
+
+def phases(op, start):
+    return [event(op, phase, start + offset) for phase, offset in (
+        ('model_settlement_committed', 1), ('bash_prepare_start', 3), ('bash_prepared', 6),
+        ('bash_durable', 10), ('bash_handoff_committed', 15), ('bash_exit_observed', 21),
+        ('bash_retired', 28), ('bash_result_returned', 36))]
+
+
+class BashTiming(unittest.TestCase):
+    def setUp(self):
+        self.window = Window(0)
+        self.window.begin, self.window.end = 1, 2
+        self.ids = {}
+
+    def call(self, op, start, kind='bash', duration=45):
+        rid = f'private-{op}'
+        self.ids[rid] = op
+        self.window.flushed[rid] = kind, start / 1000
+        self.window.followups[rid] = f'private-{op+1}', (start + duration) / 1000
+        return phases(op, start)
+
+    def test_response_cohorts(self):
+        lines = self.call(1, 1100) + self.call(2, 1200, 'bash_wait', 1045)
+        lines.insert(11, event(2, 'bash_parked', 1207))
+        lines.append(event(1, 'provider_completion_removed', 1100, queued_after=2))
+        self.call(3, 1300, 'skill')
+        result = summarize(iter(lines), self.window, self.ids)
+        self.assertNotIn('private', json.dumps(result, allow_nan=False))
+        fast, slow = result['bash'], result['bash_wait']
+        self.assertEqual(fast['expected'], 1)
+        self.assertEqual(fast['valid'], 1)
+        self.assertEqual(fast['parked'], 0)
+        self.assertEqual({name: stats['p50'] for name, stats in fast['ms'].items() if stats['n']}, {
+            'flush_to_settlement': 1, 'settlement_to_prepare_start': 2, 'preparation': 3,
+            'prepared_to_durable': 4, 'durable_to_handoff': 5, 'handoff_to_exit_observed': 6,
+            'exit_observed_to_retirement': 7, 'retirement_to_result': 8, 'result_to_next_request': 9, 'slot': 12, 'flush_to_removal': 0, 'removal_to_settlement': 1})
+        self.assertEqual(slow['parked'], 1)
+        self.assertEqual(slow['ms']['parked']['p95'], 3)
+        self.assertEqual(slow['ms']['result_to_next_request']['p50'], 1009)
+
+    def test_partial_stderr_preserves_only_valid_samples(self):
+        lines = ['noise', '{"rui_test_phase":', '["rui_test_phase"]']
+        lines += [event(1, 'unrelated', 1099, trace_lost=True)]
+        lines += self.call(1, 1100)[:-1]
+        lines += self.call(2, 1200) + [event(2, 'bash_parked', 1211)]
+        lines += self.call(3, 1300, duration=35)
+        lines += self.call(4, 1400) + [event(4, 'bash_prepared', 1406)]
+        lines += self.call(5, 1500)
+        self.window.flushed['private-5'] = 'bash', 1.502
+        lines += self.call(6, 1600)
+        self.call(7, 1700)
+        result = summarize(lines, self.window, self.ids)
+        self.assertTrue(result['trace_lost'])
+        fast = result['bash']
+        self.assertEqual(fast['expected'], 7)
+        self.assertEqual(fast['valid'], 1)
+        self.assertEqual(fast['missing'], 2)
+        self.assertEqual(fast['out_of_order'], 2)
+        self.assertEqual(fast['duplicates'], 1)
+        self.assertEqual(fast['flush_overlaps'], 1)
+        self.assertEqual(fast['ms']['preparation']['n'], 1)
+        self.assertEqual(result['slot']['incomplete'], 1)
+        self.assertIsNone(result['slot']['fraction'])
+
+    def test_slot_and_queue_use_window_boundaries(self):
+        self.ids = {'warmup': 1, 'drain': 2, 'answer': 3}
+        self.window.all_bash.update(('warmup', 'drain'))
+        lines = [event(1, 'bash_prepare_start', 900), event(1, 'bash_handoff_committed', 1200),
+                 event(2, 'bash_prepare_start', 1700), event(2, 'bash_handoff_committed', 2100)]
+        lines += [event(op, 'provider_completion_removed', ms, queued_after=str(op))
+                  for op, ms in [(1, 1000), (2, 2000), (3, 1999), (4, 1500)]]
+        result = summarize(lines, self.window, self.ids)
+        self.assertEqual(result['slot']['fraction'], .5)
+        self.assertEqual(result['slot']['intervals'], 2)
+        self.assertEqual(result['queue_expected_all'], 3)
+        self.assertEqual(result['queue_valid_all'], 3)
+        self.assertEqual(result['queued_after'], dict(n=2, p50=2, p95=3, p99=3, mean=2))
+        self.assertEqual(result['bash']['expected'], 0)
+        self.window.all_bash.add('answer')
+        self.assertIsNone(summarize(lines, self.window, self.ids)['slot']['fraction'])
+        lines += [event(3, 'bash_prepare_start', 1100), event(3, 'bash_handoff_committed', 1800)]
+        slot = summarize(lines, self.window, self.ids)['slot']
+        self.assertEqual(slot['overlaps'], 2)
+        self.assertEqual(slot['observed_fraction'], 1)
+        self.assertIsNone(slot['fraction'])
+
+    def test_admission_uses_the_next_operation_and_excludes_partial_or_reversed_spans(self):
+        lines = self.call(1, 1100) + self.call(2, 1200)
+        marks = dict(requested_ns=1137000000, acquired_ns=1139000000, released_ns=1142000000)
+        admitted = event(2, 'model_admitted', 1143, **marks)
+        result = summarize(lines + [admitted], self.window, self.ids)['bash']['ms']
+        for key, expected in [('result_to_store_request', 1), ('store_queue', 2), ('store_held', 3),
+                              ('store_return_to_admission', 1), ('admission_to_request', 2), ('result_to_admission', 7)]:
+            self.assertEqual(result[key]['n'], 1)
+            self.assertEqual(result[key]['mean'], expected)
+        for invalid in [[admitted, admitted], [event(2, 'model_admitted', 1141, **marks)],
+                        [event(2, 'model_admitted', 1143)], [event(1, 'model_admitted', 1143, **marks)]]:
+            result = summarize(lines + invalid, self.window, self.ids)['bash']['ms']
+            self.assertEqual(result['store_held']['n'], 0)
+            self.assertEqual(result['result_to_next_request']['n'], 2)
+
+    def test_empty_stderr(self):
+        self.call(1, 1100)
+        result = summarize([], self.window, self.ids)
+        self.assertEqual(result['bash']['missing'], 1)
+        self.assertEqual(result['bash']['ms']['preparation'], {'n': 0})
+        self.assertEqual(result['queue_valid_all'], 0)
+        self.assertEqual(result['queued_after'], {'n': 0})
+        self.assertIsNone(result['slot']['fraction'])
+
+    def test_model_advances_partition_the_slot_and_exclude_parked_launch(self):
+        self.ids['answer'] = 1
+        lines = [event(1, 'model_admitted', 1000, requested_ns=1, acquired_ns=2, released_ns=3)]
+        lines.extend(event(1, phase, at) for phase, at in (
+            ('preparation_started', 1001), ('preparation_advance_started', 1003),
+            ('model_page_start', 1004), ('model_page_end', 1007), ('preparation_advance_completed', 1009),
+            ('preparation_advance_started', 1015), ('preparation_advance_completed', 1017),
+            ('preparation_completed', 1018), ('model_auth_start', 1019), ('model_preparation_released', 1021),
+            ('model_parked', 1022), ('model_durable', 1030)))
+        model = summarize(lines, self.window, self.ids)['model']
+        self.assertEqual(model['slot']['fraction'], .021)
+        self.assertEqual(model['valid'], 1)
+        self.assertEqual({k: v['mean'] for k, v in model['ms'].items()}, {
+            'occupied': 21, 'setup': 1, 'between_advances': 9, 'advance_outside_page': 5,
+            'page_read': 3, 'prepared_to_release': 3, 'auth_to_release': 2, 'provider_parked': 8})
+        for invalid in (lines[:4] + lines[5:], lines[:5] + lines[6:],
+                        lines + [event(1, 'model_page_start', 1010), event(1, 'model_page_end', 1011)]):
+            broken = summarize(invalid, self.window, self.ids)['model']
+            self.assertEqual((broken['expected'], broken['valid']), (1, 0))
+            self.assertEqual(broken['slot']['fraction'], .021)
