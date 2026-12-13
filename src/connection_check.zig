@@ -50,6 +50,12 @@ fn namedModel(policy: ?*const connection.Connection) ?[]const u8 {
     return null;
 }
 
+pub fn firstListedModel(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !ModelId {
+    var model: ModelId = .{};
+    if (try discover(allocator, io, served, ca_file, deadline, cancel, &model) != .available) return error.NoModels;
+    return model;
+}
+
 fn discover(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), model: *ModelId) !Listing {
     if (cancel.load(.acquire)) return error.Cancelled;
     const discovery = served.modelDiscovery() orelse return .unlisted;
@@ -327,6 +333,29 @@ test "Draft model discovery reports only usable list evidence and the model a te
     try std.testing.expectError(error.InvalidModelList, listEvidence(allocator, .openai, &candidate, "{\"data\":[{\"error\":\"a provider message\"}]}", &model));
 }
 
+pub fn runPeerCheck(comptime T: type, comptime work: anytype, peer: *http.testing.Peer, context: anytype) !T {
+    const Pump = struct {
+        peer: *http.testing.Peer,
+        done: *const std.atomic.Value(bool),
+
+        fn step(self: @This()) !bool {
+            try self.peer.pump();
+            return self.done.load(.acquire);
+        }
+    };
+    const io = std.testing.io;
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var done: std.atomic.Value(bool) = .init(false);
+    var pending = try std.Io.concurrent(io, work, .{ context, deadline, &cancel, &done });
+    @import("test_poll").waitUntil(io, deadline, Pump{ .peer = peer, .done = &done }, Pump.step) catch |err| {
+        cancel.store(true, .release);
+        _ = pending.cancel(io) catch {};
+        return err;
+    };
+    return pending.await(io);
+}
+
 test "Draft Test lists models, sends one test request, and reports the provider's answer" {
     const Peer = @import("http").testing.Peer;
     const Fixture = struct {
@@ -353,16 +382,6 @@ test "Draft Test lists models, sends one test request, and reports the provider'
             return probe(std.testing.allocator, std.testing.io, served, null, deadline, cancel);
         }
 
-        const Pump = struct {
-            peer: *Peer,
-            done: *const std.atomic.Value(bool),
-
-            fn step(self: @This()) !bool {
-                try self.peer.pump();
-                return self.done.load(.acquire);
-            }
-        };
-
         fn expectRequest(expected: Expected, actual: Request) !void {
             switch (expected) {
                 .untried => try std.testing.expect(actual == .untried),
@@ -376,7 +395,6 @@ test "Draft Test lists models, sends one test request, and reports the provider'
             }
         }
     };
-    const io = std.testing.io;
     const meta_refusal = "{\"error\":{\"code\":null,\"message\":\"`input[3]` did not match any supported type\",\"param\":\"input[3]\",\"type\":\"invalid_request_error\"}}";
     for ([_]Fixture.Answer{
         .{ .listing_status = 200, .listing_body = "{\"data\":[{\"id\":\"draft-model\"}]}", .listing = .available, .request = .accepted },
@@ -398,18 +416,7 @@ test "Draft Test lists models, sends one test request, and reports the provider'
         const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond, .context = @constCast(&answer) });
         defer peer.stop();
         const served: providers.Served = .{ .endpoint = peer.url(), .credential = .none, .codec = .@"open-responses/1", .list = .openai };
-        const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
-        var cancel: std.atomic.Value(bool) = .init(false);
-        var done: std.atomic.Value(bool) = .init(false);
-        var pending = try std.Io.concurrent(io, Fixture.work, .{ &served, deadline, &cancel, &done });
-        var joined = false;
-        defer if (!joined) {
-            cancel.store(true, .release);
-            _ = pending.cancel(io) catch {};
-        };
-        try @import("test_poll").waitUntil(io, deadline, Fixture.Pump{ .peer = peer, .done = &done }, Fixture.Pump.step);
-        const observed = try pending.await(io);
-        joined = true;
+        const observed = try runPeerCheck(Result, Fixture.work, peer, &served);
         try std.testing.expectEqual(answer.listing, observed.listing);
         try Fixture.expectRequest(answer.request, observed.request);
         const sent: usize = if (answer.request == .untried) 1 else 2;

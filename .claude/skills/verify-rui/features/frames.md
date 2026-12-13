@@ -28,7 +28,7 @@ The scenario fields, cast entries and step kinds are defined by `scripts/frames.
 - Style checks run on the saved capture: `expect_dim`, `expect_background` and `expect_style` (see `scripts/frames.json` for their fields).
 - For answer-markdown changes, capture `chat,chat-scrolled,chat-top,markdown,markdown-wrapped,day-chat,no-color` at both sizes. Tool-fold states start narrow so selection survives the sidebar appearing.
 - For chat-info layout changes, capture `chat-info,chat-info-model` at 140×40 and 46×30 in text and PNG. For model changes, also capture `settings-model,settings-model-filter` and `model-picker,model-filter`. Inspect that the retained input sits above the single info footer and that Folder keeps its HOME-relative `~`.
-- The `first-run`, `first-run-browser`, `first-run-codex`, `first-run-key` and `first-run-custom` states open a terminal without local credentials. `RUI_TEST_LOGIN=waiting` points browser sign-in at a loopback issuer and exchanges no tokens. Drawing the device-code frame must not write the clipboard. These captures do not prove clipboard delivery, physical-terminal clicks or active Host configuration.
+- The `first-run`, `first-run-browser`, `first-run-codex`, `first-run-key`, `first-run-anthropic` and `first-run-custom` states open a terminal without local credentials. `RUI_TEST_LOGIN=waiting` points browser sign-in at a loopback issuer and exchanges no tokens. Drawing the device-code frame must not write the clipboard. These captures do not prove clipboard delivery, physical-terminal clicks or active Host configuration.
 
 ## Recordings
 

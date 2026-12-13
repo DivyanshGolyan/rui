@@ -294,9 +294,9 @@ pub fn closeSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .close_sign_in);
 }
 
-pub fn addNamedConnection(self: *Self, ctx: *vxfw.EventContext) !void {
+pub fn addNamedConnection(self: *Self, ctx: *vxfw.EventContext, choice: @import("sign_in.zig").Named) !void {
     try self.closeSignIn(ctx);
-    self.settings_page.addNamed();
+    self.settings_page.addNamed(choice);
 }
 
 pub fn signedIn(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -356,8 +356,9 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
     if (effects.focus == .list and !pointed) if (self.list_entered) |hook| try hook.entered(hook.context);
     switch (effects.route) {
         .pass => {},
-        .sign_in => {
-            try self.sign_in.?.handleEvent(ctx, routed.?);
+        .sign_in, .connection_editor => {
+            const target = if (effects.route == .sign_in) self.sign_in.? else self.settings_page.widget();
+            try target.handleEvent(ctx, routed.?);
             ctx.consumeEvent();
         },
         .overview => |delivery| {
@@ -556,6 +557,7 @@ fn routeSwitchControl(self: *Self, ctx: *vxfw.EventContext, routed: vxfw.Event) 
 
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (routed == .focus_out and self.input.signInOpen() and self.input.settingsOpen()) return self.sign_in.?.handleEvent(ctx, routed);
     if (self.settle) |*settle| if (routed == .key_press and settle.state.take(routed.key_press.codepoint)) {
         ctx.consumeEvent();
         return;
@@ -671,7 +673,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .init => {
             try ctx.requestFocus(self.overview);
             try self.overview.handleEvent(ctx, .init);
-            if (self.input.signInOpen()) try ctx.requestFocus(self.sign_in.?);
+            if (self.input.signInOpen()) try ctx.requestFocus(if (self.input.settingsOpen()) self.settings_page.widget() else self.sign_in.?);
             try ctx.tick(16, self.widget());
             ctx.redraw = true;
         },
@@ -939,7 +941,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const chat_keys = self.input.chatKeys();
     const chat_cover: ?vxfw.Widget = if (switching or covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     if (chat_cover != null) self.sidebar.hide();
-    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.sign_in.?.draw(ctx) else try self.settingsDialog(ctx, size) };
+    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.signInDialog(ctx) else try self.settingsDialog(ctx, size) };
     if (!covering or signing) {
         self.settings_hold = .{};
         self.settings_page.retireFrame();
@@ -962,6 +964,15 @@ fn caretIn(surface: vxfw.Surface, origin: vxfw.RelativePoint) ?vxfw.CursorState 
     if (surface.cursor) |cursor| return .{ .row = @intCast(origin.row + cursor.row), .col = @intCast(origin.col + cursor.col), .shape = cursor.shape };
     for (surface.children) |child| if (caretIn(child.surface, .{ .row = origin.row + child.origin.row, .col = origin.col + child.origin.col })) |found| return found;
     return null;
+}
+
+fn signInDialog(self: *Self, ctx: vxfw.DrawContext) !vxfw.Surface {
+    var surface = try self.sign_in.?.draw(ctx);
+    if (self.input.settingsOpen()) {
+        surface.widget = self.settings_page.widget();
+        surface.cursor = caretIn(surface, .{ .row = 0, .col = 0 });
+    }
+    return surface;
 }
 
 fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.Allocator.Error!vxfw.Surface {
@@ -1518,8 +1529,8 @@ test "Settings opens as a full-width dialog on a cleared screen, and Sign-in fro
         const layer = drawn.children[0].surface;
         for (layer.buffer) |cell| try std.testing.expect(std.mem.eql(u8, cell.char.grapheme, " ") and cell.style.eql(@import("widget_style.zig").of(.{}, .{})));
         try std.testing.expectEqual(size, layer.size);
-        try std.testing.expectEqual(!signing, containsWidget(layer, root.settings_page.widget()));
-        try std.testing.expectEqual(signing, layer.widget.eql(page.widget()));
+        try std.testing.expect(containsWidget(layer, root.settings_page.widget()));
+        try std.testing.expectEqual(signing, layer.widget.eql(root.settings_page.widget()));
         if (signing) continue;
         try std.testing.expect(inert(layer.widget));
         try std.testing.expectEqual(@as(usize, if (Dialog.framed(size)) 2 else 1), layer.children.len);

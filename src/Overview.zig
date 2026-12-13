@@ -1834,7 +1834,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     };
     self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .frame_drawn = .{ .context = self, .drawn = frameDrawn }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled };
-    self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_custom = addNamed, .on_close = closeSignIn, .caps = &self.caps };
+    self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_named = addNamed, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
     self.app_screen = .{ .content = &self.app_sessions, .input = self.bottomWidget(), .userdata = self, .on_event = appEvent };
@@ -1879,9 +1879,9 @@ fn closeSignIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     try self.root.closeSignIn(ctx);
 }
 
-fn addNamed(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
+fn addNamed(raw: *anyopaque, ctx: *vxfw.EventContext, choice: @import("sign_in.zig").Named) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    try self.root.addNamedConnection(ctx);
+    try self.root.addNamedConnection(ctx, choice);
 }
 
 fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activation) !void {
@@ -8105,9 +8105,9 @@ test "App settings Connections Add uses the shared chooser and returns to Connec
             continue;
         }
         try std.testing.expect(overview.root.sign_in.?.eql(overview.sign_in.widget()));
-        try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(overview.sign_in.widget()));
+        try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(page.widget()));
         try std.testing.expect(!overview.signInIsFirstRun());
-        try app_events.send(&ctx, "\x1b", overview.root.widget(), overview.sign_in.widget());
+        try app_events.send(&ctx, "\x1b", overview.root.widget(), page.widget());
         try std.testing.expect(!overview.root.input.layer.signInOpen());
         try std.testing.expect(overview.root.input.layer.settingsOpen() and !ctx.quit);
         try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(page.widget()));

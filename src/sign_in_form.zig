@@ -33,6 +33,7 @@ pub const Form = struct {
     pub fn chooseEndpoint(self: *Form, destination: core.ApiDestination) void {
         const base = responseBase(host_start.openai_endpoint);
         const next = switch (destination) {
+            .anthropic => return,
             .builtin => base,
             .custom => if (self.original.custom()) self.initial_base.slice() else "",
         };

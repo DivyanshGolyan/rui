@@ -55,7 +55,7 @@ scratch: ?*const fn (std.process.Init) anyerror!std.Io.File = null,
 receipts: Receipts = .{},
 userdata: ?*anyopaque = null,
 on_done: ?*const fn (*anyopaque, *vxfw.EventContext, Activation) anyerror!void = null,
-on_custom: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
+on_named: ?*const fn (*anyopaque, *vxfw.EventContext, core.Named) anyerror!void = null,
 on_close: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
 caps: *const Caps = &default_caps,
 form: ?pages.Mapped(Form) = null,
@@ -69,6 +69,7 @@ handoff: @import("sign_in_handoff.zig") = .{},
 code: core.Code = .{},
 browser: ?pages.Mapped(Browser) = null,
 attempt: core.Attempt = .existing,
+discover: @TypeOf(&host_start.discoverAnthropic) = host_start.discoverAnthropic,
 run: run_entry = .{},
 threadlocal var current: *Self = undefined;
 
@@ -104,7 +105,7 @@ const FormFault = enum { inspect, map };
 fn ensureFormWithFault(self: *Self, fault: ?FormFault) !*Form {
     if (self.form) |mapped| return mapped.value;
     if (fault == .inspect) return error.InjectedConnectionInspectFailure;
-    const original = try host_start.formStart(self.init, self.target.slice());
+    const original: host_start.ConnectionInfo = if (self.state.setup().anthropic) .{} else try host_start.formStart(self.init, self.target.slice());
     if (fault == .map) return error.InjectedFormMapFailure;
     const mapped = try pages.Mapped(Form).map();
     mapped.value.init(original, self.selectors.model);
@@ -120,6 +121,7 @@ fn closeForm(self: *Self) void {
 
 pub fn cancel(self: *Self) void {
     self.handoff.cancel();
+    self.task.cancel();
 }
 pub fn stop(self: *Self) !void {
     self.cancel();
@@ -217,7 +219,9 @@ fn runAttempt(self: *Self) !Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
     const fixture = std.mem.eql(u8, init_.environ_map.get("RUI_TEST_LOGIN") orelse "", "waiting");
-    var connection: ?host_start.ConnectionSave = null;
+    var connection: ?run_entry.Publication = null;
+    const store = self.target.slice();
+    var failure: @import("start_report.zig").Failure = undefined;
     switch (self.attempt) {
         .browser => try provider_login.chatgpt(init_, .{ .provider = .chatgpt }, if (fixture) .{ .fixture = "http://127.0.0.1:1" } else .openai, show, .{ .read = pasted }, cancelled, publish),
         .device => {
@@ -228,24 +232,48 @@ fn runAttempt(self: *Self) !Published {
             }
             try provider_login.codex(init_, .{ .provider = .codex }, codex_auth.login, display, cancelled, publish);
         },
-        .key => {
-            connection = try host_start.saveConnection(init_, self.target.slice(), frozen.endpoint, frozen.key, frozen.model, publish);
+        .key => switch (frozen.setup) {
+            .guided => |guided| connection = .guided(try host_start.saveConnection(init_, store, guided.endpoint, guided.key, frozen.intent.model.?, publish)),
+            .anthropic => |key| {
+                const existing = try host_start.inspectSavedConnections(init_, store, &failure);
+                const name = @import("connection_name.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
+                const model = self.discover(init_, store, name, key, &self.task.requests().cancellation.?.stopped) catch {
+                    return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
+                };
+                if (!publish()) return error.LoginInterrupted;
+                connection = try run_entry.Publication.fromNamed(try host_start.editSavedConnection(init_, store, name, .{ .anthropic = key }, &failure), model);
+            },
+            .account, .recheck => unreachable,
         },
         .existing => if (!publish()) return error.LoginInterrupted,
         .recheck => {
             if (!publish()) return error.LoginInterrupted;
-            const saved_ = self.run.savedConnection() orelse return error.ConnectionNotActive;
-            connection = try host_start.confirmConnection(init_, self.target.slice(), saved_);
+            if (self.run.namedReceipt()) |receipt| {
+                const result = host_start.confirmSavedConnection(init_, store, receipt.check, &failure) catch |err| host_start.ConnectionPublication{ .unconfirmed = .{ .check = receipt.check, .cause = err } };
+                connection = try run_entry.Publication.fromNamed(result, receipt.model);
+            } else {
+                const saved_ = self.run.savedConnection() orelse return error.ConnectionNotActive;
+                connection = .guided(try host_start.confirmConnection(init_, store, saved_));
+            }
         },
     }
     return self.activatePublished(connection);
 }
-fn activatePublished(self: *Self, connection: ?host_start.ConnectionSave) Published {
+fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
-    const plan = self.run.activationPlan(&connection, frozen.provider, frozen.set_default) orelse return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection };
-    const defaults: anyerror!void = if (plan.save_defaults) preferences.saveProviderAfterLogin(init_.environ_map.get("HOME") orelse "", frozen.provider) else {};
-    return .{ .defaults = defaults, .activation = self.activate.?(init_, frozen.intent, plan.intended), .connection = connection };
+    const plan = self.run.activationPlan(&connection, frozen) orelse return .{ .defaults = null, .activation = error.ConnectionNotActive, .connection = connection };
+    const home = init_.environ_map.get("HOME") orelse "";
+    const defaults: ?(anyerror!void) = switch (plan.defaults) {
+        .keep => null,
+        .provider => |provider| preferences.saveProviderAfterLogin(home, provider),
+        .named => |receipt| save: {
+            var readiness: core.Readinesses = .{};
+            readiness.set(receipt.check.name, .configured);
+            break :save if (preferences.update(home, receipt.defaults(), &readiness)) |_| {} else |err| err;
+        },
+    };
+    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent, plan.intended), .connection = connection };
 }
 fn closeBrowser(self: *Self) ?core.Failure {
     std.debug.assert(self.task.thread == null);
@@ -264,7 +292,7 @@ fn beginWithFault(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt, f
     self.attempt = attempt;
     self.code = .{};
     std.debug.assert(self.run.outcome == null);
-    if (!attempt.keepsSaved(if (self.run.frozen) |frozen| frozen.provider else null)) self.run.saved = null;
+    if (self.run.frozen == null or !self.run.frozen.?.target().keepsSaved(attempt)) self.run.saved = null;
     self.handoff.arm();
     if (self.init == null) return;
     if (attempt == .browser) {
@@ -301,6 +329,7 @@ fn advance(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn failedKind(self: *const Self, failure: @FieldType(Outcome, "failed")) core.Failure {
     return switch (failure.cause) {
+        error.AnthropicListingFailed => .anthropic_listing,
         error.Reported => failure.shown orelse .login,
         error.LoginExpired => .expired,
         error.LoginDenied => .denied,
@@ -320,7 +349,11 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
         },
         .published => |published| {
             if (published.connection) |connection| switch (connection) {
-                .saved => {},
+                .saved, .named => {},
+                .unconfirmed => |u| {
+                    try writer.print("Connection settings publication unconfirmed ({s}). Recheck before use.\n", .{@errorName(u.cause)});
+                    return @as(?anyerror, u.cause);
+                },
                 .uncertain => |uncertain| {
                     try writer.print("Connection settings publication unconfirmed ({s}). Retained private key ", .{@errorName(uncertain.cause)});
                     try @import("TerminalText.zig").writeShellWord(writer, uncertain.connection.key_file.slice());
@@ -332,7 +365,7 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
                     return @as(?anyerror, failure.cause);
                 },
             };
-            const default_error: ?anyerror = if (published.defaults) |_| null else |err| err;
+            const default_error = published.defaultError();
             if (default_error) |err| try writer.print("Default not saved ({s}).\n", .{@errorName(err)});
             if (published.activation) |*activation| {
                 if (activation.launch) |*launch| try host_launch.writeDiagnostics(launch, writer, 0);
@@ -380,7 +413,7 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
         },
         .published => |published| {
             const settled = published.settled(self.run.saved != null);
-            if (settled.landing.keep_connection) self.run.saved = published.connection;
+            if (settled.landing.keep_connection) self.run.saved = published.receipt(self.run.saved);
             if (settled.landing.issue) |words| self.issue = words;
             _ = self.state.step(settled.landing.input);
             if (settled.connected) |activation| if (self.on_done) |done| try done(self.userdata.?, ctx, activation);
@@ -390,17 +423,17 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
 }
 
 fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
-    const frozen: sign_in_freeze.Frozen = .{ .provider = if (self.run.frozen) |last| last.provider else null, .saved = self.run.savedConnection() != null };
+    const frozen: sign_in_freeze.Frozen = .{ .target = if (self.run.frozen) |last| last.target() else null, .saved = self.run.frozen != null and (self.run.savedConnection() != null or self.run.namedReceipt() != null) };
     switch (sign_in_freeze.freeze(attempt, action, frozen)) {
         .nothing => return false,
         .again => {
-            self.run.frozen.?.key = .{ .provided = "" };
+            self.run.frozen.?.setup = .{ .recheck = frozen.target.? };
             return true;
         },
         .account => |provider| {
             var intent = self.selectors;
             intent.provider = intent.provider orelse @tagName(provider);
-            self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+            self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .setup = .{ .account = provider } };
         },
         .form => if (!try self.freezeForm()) return false,
     }
@@ -418,6 +451,7 @@ fn freezeForm(self: *Self) !bool {
     defer if (endpoint_edit == .base) if (endpoint) |value| self.initAllocator().free(value);
     const key = form.submittedKey();
     const model = switch (sign_in_freeze.formModel(.{
+        .anthropic = self.state.setup().anthropic,
         .refused = form.refusedField(),
         .endpoint_valid = endpoint != null,
         .custom = if (endpoint) |value| !std.mem.eql(u8, value, host_start.openai_endpoint) else false,
@@ -430,13 +464,17 @@ fn freezeForm(self: *Self) !bool {
             _ = self.state.step(.{ .invalid = invalid.field });
             return false;
         },
+        .anthropic => {
+            self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = .{ .store = self.target.slice() }, .setup = .{ .anthropic = key.?.provided } };
+            return true;
+        },
         .model => |model| model,
     };
     var intent = self.selectors;
     if (self.target.slice().len != 0) intent.store = self.target.slice();
     intent.provider = "openai";
     intent.model = model;
-    self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
+    self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .setup = .{ .guided = .{ .key = key.?, .endpoint = endpoint_edit } } };
     return true;
 }
 fn initAllocator(self: *Self) std.mem.Allocator {
@@ -450,12 +488,13 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
     if (!self.layout.drawn.shown().current(self.state)) return;
     var next = self.state;
     const effect = next.step(.{ .activate = .{ .attempt = self.layout.drawn.attempt, .page = self.layout.drawn.page, .action = action } });
+    const replace_form = next.setup().anthropic != self.state.setup().anthropic;
     const plan: core.Activation = .of(effect, .{
         .leaves = self.state.current(),
         .reaches = next.current(),
         .worker = self.task.thread != null,
         .publishing = self.handoff.publishing(),
-        .form = self.form != null,
+        .form = self.form != null and !replace_form,
     });
     if (plan.refuse_cancel) {
         self.issue = "Finishing publication. Its saved result cannot be cancelled.";
@@ -475,6 +514,7 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
             return;
         }
     }
+    if (replace_form) self.closeForm();
     self.state = next;
     if (plan.wipe_key) if (self.form) |mapped| mapped.value.wipeKey();
     if (plan.open_form) {
@@ -501,7 +541,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effect: core.Effect) !void {
             self.cancel();
             if (self.task.thread == null) _ = self.state.step(.cancelled);
         },
-        .custom => try self.on_custom.?(self.userdata.?, ctx),
+        .named => |choice| try self.on_named.?(self.userdata.?, ctx, choice),
         .close => {
             if (self.form) |mapped| mapped.value.wipeKey();
             if (self.on_close) |close| try close(self.userdata.?, ctx);
@@ -570,9 +610,19 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 fn pasteEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !bool {
+    if (self.state.setup().anthropic and self.state.current() == .api and self.paste != .ignore) {
+        const focused = self.layout.drawn.shown().activeField(self.state, self.task.thread != null) == .key;
+        const paste = @import("panel_editor.zig").KeyPaste.check(input, self.paste == .field, focused, &self.issue);
+        if (paste == .cancel) if (self.form) |form| form.value.wipeKey();
+        if (paste != .proceed) {
+            self.paste = .ignore;
+            ctx.redraw = true;
+        }
+    }
     switch (input) {
         .focus_out => if (self.paste == .none) return false,
         .paste_start => {
+            if (self.paste == .ignore) return true;
             self.paste = self.paste.next(.{ .paste_start = self.layout.drawn.shown().pasteTarget(self.state, self.task.thread != null) });
             if (self.paste == .field) try self.formEvent(self.paste.field, input, true);
             return true;
@@ -626,6 +676,7 @@ fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.
             ctx.redraw = true;
         },
         .field_enter => |field| {
+            if (!shown.current(self.state)) return;
             const editor = (try self.ensureForm()).editor(field);
             if (@import("panel_editor.zig").event(editor, input, false, &self.issue) == .submit) _ = self.state.step(.{ .move = true });
             ctx.redraw = true;
@@ -745,9 +796,9 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     const account_column = 3 + "Custom connection".len + 2;
     const compact = Panel.valueEnd(room) < account_column + "Use your subscription".len;
     const title: []const u8 = switch (self.state.current()) {
-        .account => if (self.state.setsDefault()) "Welcome to Rui" else "Add connection",
+        .account => if (self.state.setup().set_default) "Welcome to Rui" else "Add connection",
         .method => "ChatGPT account",
-        .api => "Connect with an API key",
+        .api => if (self.state.setup().anthropic) "Connect to Anthropic" else "Connect with an API key",
         .browser => "Continue in your browser",
         .device => "Use a device code",
         .stopping => "Stopping sign-in",
@@ -766,7 +817,8 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
         .account => {
             try append(&rows, a, "ChatGPT", if (compact) "Your plan" else "Use your subscription", .chatgpt, .{ .choose = .subscription });
             try append(&rows, a, "OpenAI API key", if (compact) "Metered" else "Pay by usage", .api_key, .{ .choose = .api_key });
-            if (self.state.offers(.custom)) try append(&rows, a, "Custom connection", if (self.state.setsDefault()) (if (compact) "Base URL" else "Responses API URL") else if (compact) "Named API" else "Name a provider", .custom, .{ .choose = .custom });
+            if (self.state.offers(.anthropic)) try append(&rows, a, "Anthropic API key", if (compact) "Claude" else "Use Claude", .anthropic, .{ .choose = .anthropic });
+            if (self.state.offers(.custom)) try append(&rows, a, "Custom connection", if (self.state.setup().set_default) (if (compact) "Base URL" else "Responses API URL") else if (compact) "Named API" else "Name a provider", .custom, .{ .choose = .custom });
         },
         .method => {
             if (self.state.offers(.browser)) try append(&rows, a, "Browser", if (compact) "This computer" else "Recommended on this computer.", .browser, .{ .method = .browser });
@@ -781,9 +833,13 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             if (self.form) |mapped| {
                 const form = mapped.value;
                 const field_width = Panel.valueWidth(room) -| 1;
-                try appendEditor(&rows, ctx, form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
-                try appendEditor(&rows, ctx, form.label(.key), &form.key, .key, field_width, if (form.keepsSource()) "Existing source (type to replace)" else "Paste your API key");
-                try appendEditor(&rows, ctx, form.label(.model), &form.model, .model, field_width, "Required for custom services");
+                if (self.state.setup().anthropic) {
+                    try appendEditor(&rows, ctx, "API key", &form.key, .key, field_width, "Paste your Anthropic API key");
+                } else {
+                    try appendEditor(&rows, ctx, form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
+                    try appendEditor(&rows, ctx, form.label(.key), &form.key, .key, field_width, if (form.keepsSource()) "Existing source (type to replace)" else "Paste your API key");
+                    try appendEditor(&rows, ctx, form.label(.model), &form.model, .model, field_width, "Required for custom services");
+                }
                 try button(&buttons, a, "Connect", .connect, .connect);
             }
         },
@@ -796,7 +852,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Paste callback", if (browser_typed != 0) mask else if (browser_stray) "Not the sign-in address. Paste again." else if (browser_checking) glyphs.text(self.caps.drawsUnicode(), "Checking address…") else "Paste final browser address, then enter", .callback, .callback);
             try button(&buttons, a, "Open browser", .open_page, if (browser_link.len != 0) .{ .open = browser_link } else null);
             try button(&buttons, a, "Copy URL", .copy_url, if (browser_link.len != 0) .{ .copy_url = browser_link } else null);
-            try button(&buttons, a, if (!self.state.canSwitchMethod()) "Cancel" else "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (!self.state.setup().switch_method) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .device => {
             try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
@@ -804,7 +860,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Code", if (code.slice().len != 0) try a.dupe(u8, code.slice()) else glyphs.text(self.caps.drawsUnicode(), "Waiting for code…"), null, null);
             try button(&buttons, a, "Copy code", .copy_code, if (code.slice().len != 0) .{ .copy = code } else null);
             try button(&buttons, a, "Open browser", .open_page, .{ .open = device_link });
-            try button(&buttons, a, if (!self.state.canSwitchMethod()) "Cancel" else "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (!self.state.setup().switch_method) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .stopping => try append(&rows, a, "Please wait", glyphs.text(self.caps.drawsUnicode(), "Ending the sign-in…"), null, null),
         .saving => {
@@ -1199,9 +1255,9 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             gate.entered.set(task.io);
             gate.released.waitUncancelable(task.io);
             const frozen = gate.page.run.frozen.?;
-            try gate.key.set(frozen.key.provided);
-            try gate.base.set(frozen.endpoint.base);
-            try gate.model.set(frozen.model);
+            try gate.key.set(frozen.setup.guided.key.provided);
+            try gate.base.set(frozen.setup.guided.endpoint.base);
+            try gate.model.set(frozen.intent.model.?);
         }
     };
     {
@@ -1388,11 +1444,11 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
         try page.target.set("/synthetic store");
         const account = try testingDraw(&page, ctx.alloc, width, 30);
         const text = try testingText(account, ctx.alloc);
-        try std.testing.expectEqual(@as(usize, 4), page.layout.drawn.hits.len);
+        try std.testing.expectEqual(@as(usize, 5), page.layout.drawn.hits.len);
         try std.testing.expect(std.mem.indexOf(u8, text, "Choose account") == null and std.mem.indexOf(u8, text, "Navigation") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Sign in to begin.") != null and std.mem.indexOf(u8, text, "Tab / Shift-Tab") == null);
         try std.testing.expectEqual(@as(usize, 1), account.children[0].surface.children.len);
-        const leave_hit = page.layout.drawn.hits[3];
+        const leave_hit = page.layout.drawn.hits[4];
         try std.testing.expect(leave_hit.action == .back and leave_hit.row > page.layout.drawn.hits[1].row + 1);
         try std.testing.expectEqualStrings("e", account.children[1].surface.readCell(@intCast(leave_hit.start - account.children[1].origin.col), @intCast(leave_hit.row - account.children[1].origin.row)).char.grapheme);
         try std.testing.expect(std.mem.indexOf(u8, text, "Close") == null);
@@ -1797,7 +1853,7 @@ test "Sign-in API pending receipt never authorizes a later ChatGPT method" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    var page: Self = .{ .run = .{ .saved = .{ .saved = .{} } } };
+    var page: Self = .{ .run = .{ .saved = .{ .connection = .{ .saved = .{} } } } };
     try std.testing.expect(try page.freeze(.browser, .{ .method = .browser }));
     try page.begin(&ctx, .browser);
     try std.testing.expect(page.run.saved == null);
@@ -1815,16 +1871,16 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     try connection.key_file.set("/synthetic-host/.openai-owned.key");
     var page: Self = .{
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
-        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .provider = .openai, .model = "custom-model", .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } }, .saved = .{ .saved = connection } },
+        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .guided = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } }, .saved = .{ .connection = .{ .saved = connection } } },
     };
     try std.testing.expect(try page.freeze(.existing, .retry));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
     try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
     try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
-    try std.testing.expectEqualStrings("", page.run.frozen.?.key.provided);
+    try std.testing.expect(page.run.frozen.?.setup == .recheck);
     try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
     try std.testing.expect(try page.freeze(.existing, .{ .reuse = .codex }));
-    try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.provider);
+    try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.setup.account);
 }
 
 test "Connect on the API form stops at the field the sign-in core names, with its words" {
@@ -1855,7 +1911,7 @@ test "Connect on the API form stops at the field the sign-in core names, with it
                 .model => .model,
             }), page.state.focus);
             try std.testing.expectEqualStrings(step.words.?, page.issue.?);
-        } else try std.testing.expectEqualStrings(@import("product_defaults.zig").recommended_model, page.run.frozen.?.model);
+        } else try std.testing.expectEqualStrings(@import("product_defaults.zig").recommended_model, page.run.frozen.?.intent.model.?);
     }
 }
 
@@ -1978,8 +2034,8 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
     const page = &rig.page;
     page.state = .{ .page = .method, .attempt = 7, .focus = .browser };
     page.attempt = .key;
-    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .provider = .openai, .model = "old-model", .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
-    page.run.saved = .{ .saved = .{} };
+    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .setup = .{ .guided = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } } } };
+    page.run.saved = .{ .connection = .{ .saved = .{} } };
     page.run.outcome = .{ .failed = .{ .cause = error.LoginDenied } };
     page.scratch = Hooks.unavailable;
     try rig.send("\r");
@@ -1987,7 +2043,7 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
     try std.testing.expect(page.receipts.kept == null);
     try std.testing.expectEqual(@as(u64, 7), page.state.attempt);
     try std.testing.expect(page.state.page == .method and page.attempt == .key and page.task.thread == null);
-    try std.testing.expectEqualStrings("old-model", page.run.frozen.?.model);
+    try std.testing.expectEqualStrings("old-model", page.run.frozen.?.intent.model.?);
     try std.testing.expect(page.run.saved != null and page.run.outcome.?.failed.cause == error.LoginDenied);
     page.scratch = testingScratch;
     try page.stageReceipt(null);
@@ -2052,7 +2108,7 @@ test "Sign-in setup map and worker start failures retain cause and permit recove
         try rig.open();
         defer rig.close();
         const page = &rig.page;
-        page.run.frozen = .{ .intent = .{}, .provider = .chatgpt, .model = "fixture-model", .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+        page.run.frozen = .{ .intent = .{}, .setup = .{ .account = .chatgpt } };
         page.state = .{ .page = .browser };
         try page.beginWithFault(&rig.ctx, .browser, fault);
         const expected = if (fault == .browser_map) error.InjectedBrowserMapFailure else error.InjectedWorkerStartFailure;
@@ -2379,7 +2435,7 @@ test "Sign-in stale blank key cannot activate a superseded connection, and retry
     try std.testing.expect(first == .saved);
     const assignment = try host_start.connectionAssignment(page.init.?, rig.arena.allocator(), store, &first.saved);
     try std.testing.expect(std.mem.indexOf(u8, assignment, "first-key") == null);
-    try rig.send("\t\t\r");
+    try rig.send("\t\t\t\r");
     try std.testing.expect(page.state.page == .api and page.form.?.value.original.reusable());
     const endpoint = first.saved.endpoint.slice();
     const other = try host_start.saveConnection(page.init.?, store, .{ .unchanged = endpoint }, .{ .provided = "second-key" }, "custom-model", Hooks.yes);
@@ -2421,7 +2477,7 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try connection.key_file.set("/synthetic retained/.private.key");
         const form = try page.ensureForm();
         _ = form.model.set("custom-model", "custom-model".len);
-        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .provider = .openai, .model = form.model.text(), .key = .{ .provided = "" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } };
+        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .guided = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } };
         page.state.page = .{ .saving = .key };
         page.run.outcome = .{ .published = page.activatePublished(.{ .uncertain = .{ .connection = connection, .cause = error.DirectorySyncFailed } }) };
         try page.settle(.{ .screen = &rig.ctx });
@@ -2439,10 +2495,10 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try std.testing.expectEqual(@as(usize, 0), Hooks.activations);
         try std.testing.expect(page.form.?.value == form and page.run.savedConnection() != null);
         try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
-        try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.model);
+        try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
         if (renamed) {
             try std.testing.expect(page.state.page == .pending);
-            try std.testing.expectEqual(cause, page.run.saved.?.uncertain.cause);
+            try std.testing.expectEqual(cause, page.run.saved.?.connection.uncertain.cause);
         } else {
             try std.testing.expect(page.state.page == .failed);
             try std.testing.expectEqual(core.Attempt.recheck, page.state.page.failed.retry);
@@ -2480,6 +2536,97 @@ test "Sign-in unknown API settings reach typed form failure instead of a guessed
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "SettingsInvalid"));
 }
 
+test "Anthropic onboarding masks and cancels a key, retries a refused listing and rechecks the same named connection" {
+    const Fixture = struct {
+        fn discover(_: std.process.Init, _: []const u8, _: @import("connection_name.zig").Name, key: []const u8, _: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
+            if (!std.mem.eql(u8, key, "fixture-key")) return error.NoModels;
+            var model: protocol.Bounded(protocol.max_model_bytes) = .{};
+            try model.set("claude-fixture");
+            return model;
+        }
+        var calls: usize = 0;
+        fn activate(_: std.process.Init, intent: selection.Intent, connection: ?*const host_start.Connection) !Activation {
+            try std.testing.expectEqual(null, connection);
+            try std.testing.expectEqualStrings("anthropic", intent.provider.?);
+            try std.testing.expectEqualStrings("claude-fixture", intent.model.?);
+            calls += 1;
+            if (calls == 1) return error.HostLaunchFailed;
+            var answer: Activation = .{ .binding = .{}, .store = .{} };
+            try answer.binding.provider.set(intent.provider.?);
+            try answer.binding.model.set(intent.model.?);
+            try answer.store.set(intent.store.?);
+            return answer;
+        }
+    };
+    var rig: BrowserRig = undefined;
+    try rig.open();
+    defer rig.close();
+    const page = &rig.page;
+    const home = rig.env.get("HOME").?;
+    const store = try std.fs.path.join(rig.arena.allocator(), &.{ home, "selected" });
+    try page.target.set(store);
+    page.discover = Fixture.discover;
+    page.activate = Fixture.activate;
+    Fixture.calls = 0;
+    try rig.send("\t\t\rdiscard-me");
+    const text = try testingText(try testingDraw(page, rig.arena.allocator(), 90, 28), rig.arena.allocator());
+    for ([_][]const u8{ "discard-me", "Base URL", "Model ID", "Request format" }) |hidden| try std.testing.expect(std.mem.indexOf(u8, text, hidden) == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "**********") != null);
+    try rig.send("\x1b");
+    try std.testing.expect(page.state.focus == .anthropic and page.form.?.value.key.text().len == 0);
+    try rig.send("\r\r\r");
+    try std.testing.expect(page.state.focus == .key and page.issue != null);
+    try rig.send("refused\r\r");
+    try rig.wait(testingCompleted);
+    try page.advance(&rig.ctx);
+    try std.testing.expect(page.state.page.failed.failure == .anthropic_listing);
+    try std.testing.expectEqual(0, (try preferences.load(home)).provider.len);
+    var failure: @import("start_report.zig").Failure = undefined;
+    try std.testing.expectEqual(0, (try host_start.inspectSavedConnections(page.init.?, store, &failure)).len);
+    try rig.send("\r\x1b[200~fixture-key\x1b[201~\r\r");
+    try rig.wait(testingCompleted);
+    try page.advance(&rig.ctx);
+    try std.testing.expect(page.state.page == .pending);
+    const revision = (try preferences.load(home)).defaults_revision;
+    try rig.send("\r");
+    try rig.wait(testingCompleted);
+    try page.advance(&rig.ctx);
+    try std.testing.expect(page.state.page == .connected);
+    try std.testing.expectEqual(revision, (try preferences.load(home)).defaults_revision);
+    try std.testing.expectEqual(2, Fixture.calls);
+    const reopened = try preferences.load(home);
+    try std.testing.expect(reopened.provider.eql("anthropic") and reopened.model.eql("claude-fixture"));
+    try std.testing.expectEqual(1, (try host_start.inspectSavedConnections(page.init.?, store, &failure)).len);
+    var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
+    try std.testing.expectError(error.AnthropicListingFailed, page.stopTo(&report.writer));
+    try std.testing.expect(std.mem.indexOf(u8, report.written(), "fixture-key") == null);
+}
+
+test "Anthropic onboarding cancels an in-flight listing before any publication" {
+    const Fixture = struct {
+        fn discover(init_: std.process.Init, _: []const u8, _: @import("connection_name.zig").Name, _: []const u8, stopped: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
+            const poll = @import("test_poll");
+            try poll.waitUntil(init_.io, poll.after(init_.io, .fromSeconds(10)), stopped, poll.isSet);
+            return error.Cancelled;
+        }
+    };
+    var rig: BrowserRig = undefined;
+    try rig.open();
+    defer rig.close();
+    rig.page.discover = Fixture.discover;
+    const home = rig.env.get("HOME").?;
+    try rig.page.target.set(try std.fs.path.join(rig.arena.allocator(), &.{ home, "new-store" }));
+    try rig.send("\t\t\rfixture-key\r\r");
+    try std.testing.expect(rig.page.state.page == .saving);
+    try rig.send("\x1b");
+    try rig.wait(testingCompleted);
+    try rig.page.advance(&rig.ctx);
+    try std.testing.expect(rig.page.state.page == .account);
+    try std.testing.expectEqual(0, rig.page.form.?.value.key.text().len);
+    try std.testing.expectEqual(0, (try preferences.load(home)).provider.len);
+    try std.testing.expectError(error.FileNotFound, rig.tmp.dir.openDir(std.testing.io, "new-store", .{}));
+}
+
 test "Sign-in provider names remain complete in both choosers at narrow and wide sizes" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2487,8 +2634,42 @@ test "Sign-in provider names remain complete in both choosers at narrow and wide
         var page: Self = .{ .state = .init(entry) };
         const surface = try testingDraw(&page, arena.allocator(), width, 30);
         const text = try testingText(surface, arena.allocator());
-        for ([_][]const u8{ "ChatGPT  ", "OpenAI API key  ", "Custom connection  " }) |label| try std.testing.expect(std.mem.indexOf(u8, text, label) != null);
+        for ([_][]const u8{ "ChatGPT  ", "OpenAI API key  ", "Anthropic API key  ", "Custom connection  " }) |label| try std.testing.expect(std.mem.indexOf(u8, text, label) != null);
     };
+}
+
+test "Sign-in Anthropic accepts immediate text and paste before the first key field draw" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    var page: Self = .{};
+    defer page.closeForm();
+    _ = try testingDraw(&page, ctx.alloc, 46, 30);
+    try page.activateDrawn(&ctx, .{ .choose = .anthropic });
+    const text: vxfw.Event = .{ .key_press = .{ .codepoint = 'a', .text = "a" } };
+    try page.widget().handleEvent(&ctx, text);
+    try page.widget().handleEvent(&ctx, .paste_start);
+    try page.widget().handleEvent(&ctx, text);
+    try page.widget().handleEvent(&ctx, .paste_end);
+    try std.testing.expectEqual(@as(usize, 2), page.form.?.value.editor(.key).text().len);
+}
+
+test "Sign-in Anthropic rejects a paste interrupted by focus loss or a changed field" {
+    for ([_]bool{ false, true }) |blur| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        var page: Self = .{ .state = .{ .page = .api, .focus = .key, .destination = .anthropic } };
+        defer page.closeForm();
+        _ = try page.ensureForm();
+        try testingSend(&page, &ctx, "\x1b[200~abc", 100, 30);
+        if (blur) try page.widget().handleEvent(&ctx, .focus_out) else page.state.focus = .connect;
+        try testingSend(&page, &ctx, "def\x1b[201~", 100, 30);
+        try std.testing.expectEqual(@as(usize, 0), page.form.?.value.key.text().len);
+        try std.testing.expect(page.paste == .none and page.task.thread == null);
+        const screen = try testingText(try testingDraw(&page, ctx.alloc, 100, 30), ctx.alloc);
+        try std.testing.expect(std.mem.indexOf(u8, screen, "Paste cancelled") != null);
+    }
 }
 
 test "Sign-in hover preserves event consumption across layout" {
@@ -2504,27 +2685,27 @@ test "Sign-in hover preserves event consumption across layout" {
 
 test "Sign-in keyboard can choose a visible provider before the highlight redraws" {
     const Owner = struct {
-        opened: bool = false,
-        fn custom(raw: *anyopaque, _: *vxfw.EventContext) !void {
+        opened: ?core.Named = null,
+        fn named(raw: *anyopaque, _: *vxfw.EventContext, choice: core.Named) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.opened = true;
+            self.opened = choice;
         }
     };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_]core.Entry{ .onboarding, .{ .add = .{ .named = true } } }) |entry| for ([_]u16{ 40, 140 }) |width| {
+    for ([_]core.Entry{ .onboarding, .{ .add = .{ .named = true } } }) |entry| for ([_]u16{ 40, 140 }) |width| inline for (std.enums.values(core.Named)) |choice| {
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         var owner: Owner = .{};
-        var page: Self = .{ .state = .init(entry), .userdata = &owner, .on_custom = Owner.custom };
+        var page: Self = .{ .state = .init(entry), .userdata = &owner, .on_named = Owner.named };
         defer page.closeForm();
         _ = try testingDraw(&page, ctx.alloc, width, 30);
-        const moves = std.mem.indexOfScalar(core.Control, page.state.controls(), .custom).?;
+        const moves = std.mem.indexOfScalar(core.Control, page.state.controls(), @field(core.Control, @tagName(choice))).?;
         for (0..moves) |_| try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         if (entry == .add) {
-            try std.testing.expect(owner.opened);
+            try std.testing.expectEqual(choice, owner.opened.?);
         } else {
-            try std.testing.expect(page.state.current() == .api and page.state.destination == .custom);
+            try std.testing.expect(page.state.current() == .api and page.state.destination == @field(core.ApiDestination, @tagName(choice)));
         }
     };
 }
