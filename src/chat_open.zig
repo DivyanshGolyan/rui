@@ -185,9 +185,13 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
             return self.reveal == .reading and std.meta.eql(self.reveal.reading, read);
         }
 
-        pub fn landing(self: *const Self, opening: bool, permission: bool, required: ?Key) Landing {
+        pub fn landing(self: *const Self, opening: @import("feed_reads.zig").Presentation, permission: bool, required: ?Key) Landing {
             if (permission) return .permission;
-            if (opening) return .waiting;
+            switch (opening) {
+                .waiting => return .waiting,
+                .unavailable => return .unavailable,
+                .ready => {},
+            }
             if (required) |key| {
                 const target = switch (self.reveal) {
                     .none, .unavailable => return .unavailable,
@@ -324,7 +328,7 @@ test "a reveal waits until nothing covers the feed and the reader is free, and s
         try std.testing.expectEqual(case.shows, effect == .show_reveal);
         if (effect == .show_reveal) _ = open.update(.{ .installed = effect.show_reveal });
         const failed = case.settled == .failed or (case.between != null and case.between.? == .message_sent);
-        try std.testing.expectEqual(if (failed) Landing.unavailable else Landing.ready, open.landing(false, false, null));
+        try std.testing.expectEqual(if (failed) Landing.unavailable else Landing.ready, open.landing(.ready, false, null));
     }
 }
 
@@ -341,11 +345,11 @@ test "late success and failure cannot settle a newer reader even for the same hi
         const second = open.reveal.reading;
         for ([_]?Asked{ first.request, null, second.request }) |completion| {
             try std.testing.expect(open.update(.{ .reveal_settled = .{ .read = first, .completed = completion } }) == .none);
-            try std.testing.expectEqual(Landing.waiting, open.landing(false, false, replacement));
+            try std.testing.expectEqual(Landing.waiting, open.landing(.ready, false, replacement));
         }
         const accepted = open.update(.{ .reveal_settled = .{ .read = second, .completed = second.request } }).show_reveal;
         _ = open.update(.{ .installed = accepted });
-        try std.testing.expectEqual(Landing.ready, open.landing(false, false, replacement));
+        try std.testing.expectEqual(Landing.ready, open.landing(.ready, false, replacement));
     }
 }
 
@@ -356,42 +360,45 @@ test "dropping a required hit revokes readiness even after installation" {
     try std.testing.expectEqual(@as(u64, 7), open.update(idle).reveal);
     const accepted = open.update(.{ .reveal_settled = .{ .read = open.reveal.reading, .completed = open.asked(.feed) } }).show_reveal;
     _ = open.update(.{ .installed = accepted });
-    try std.testing.expectEqual(Landing.ready, open.landing(false, false, 7));
+    try std.testing.expectEqual(Landing.ready, open.landing(.ready, false, 7));
     _ = open.update(.dropped);
-    try std.testing.expectEqual(Landing.unavailable, open.landing(false, false, 7));
-    try std.testing.expectEqual(Landing.ready, open.landing(false, false, null));
+    try std.testing.expectEqual(Landing.unavailable, open.landing(.ready, false, 7));
+    try std.testing.expectEqual(Landing.ready, open.landing(.ready, false, null));
     _ = open.update(.{ .installed = accepted });
-    try std.testing.expectEqual(Landing.unavailable, open.landing(false, false, 7));
+    try std.testing.expectEqual(Landing.unavailable, open.landing(.ready, false, 7));
 }
 
 test "a joined reveal remains pending until installed, superseded or retried" {
     const idle: Open.Event = .{ .reader_idle = .{ .covered = false } };
     var open: Open = .{};
-    try std.testing.expectEqual(Landing.waiting, open.landing(true, false, null));
-    try std.testing.expectEqual(Landing.ready, open.landing(false, false, null));
-    try std.testing.expectEqual(Landing.unavailable, open.landing(false, false, 4));
-    try std.testing.expectEqual(Landing.permission, open.landing(false, true, 4));
+    try std.testing.expectEqual(Landing.permission, open.landing(.waiting, true, null));
+    try std.testing.expectEqual(Landing.permission, open.landing(.unavailable, true, 4));
+    try std.testing.expectEqual(Landing.unavailable, open.landing(.unavailable, false, null));
+    try std.testing.expectEqual(Landing.waiting, open.landing(.waiting, false, null));
+    try std.testing.expectEqual(Landing.ready, open.landing(.ready, false, null));
+    try std.testing.expectEqual(Landing.unavailable, open.landing(.ready, false, 4));
+    try std.testing.expectEqual(Landing.permission, open.landing(.ready, true, 4));
     var stale: Open.Acceptance = undefined;
     for ([_]u64{ 4, 4, 4 }, 0..) |key, index| {
         _ = open.update(.{ .reveal = key });
-        try std.testing.expectEqual(Landing.permission, open.landing(false, true, key));
-        try std.testing.expectEqual(Landing.waiting, open.landing(false, false, key));
+        try std.testing.expectEqual(Landing.permission, open.landing(.ready, true, key));
+        try std.testing.expectEqual(Landing.waiting, open.landing(.ready, false, key));
         try std.testing.expectEqual(key, open.update(idle).reveal);
         const accepted = open.update(.{ .reveal_settled = .{ .read = open.reveal.reading, .completed = open.asked(.feed) } }).show_reveal;
-        try std.testing.expectEqual(Landing.waiting, open.landing(false, false, key));
+        try std.testing.expectEqual(Landing.waiting, open.landing(.ready, false, key));
         switch (index) {
             0 => stale = accepted,
             1 => {
                 _ = open.update(.{ .installation_failed = accepted });
-                try std.testing.expectEqual(Landing.unavailable, open.landing(false, false, key));
+                try std.testing.expectEqual(Landing.unavailable, open.landing(.ready, false, key));
             },
             else => {
                 _ = open.update(.{ .installed = stale });
-                try std.testing.expectEqual(Landing.waiting, open.landing(false, false, key));
+                try std.testing.expectEqual(Landing.waiting, open.landing(.ready, false, key));
                 _ = open.update(.{ .installed = accepted });
-                try std.testing.expectEqual(Landing.ready, open.landing(false, false, key));
-                try std.testing.expectEqual(Landing.unavailable, open.landing(false, false, 5));
-                try std.testing.expectEqual(Landing.permission, open.landing(false, true, 5));
+                try std.testing.expectEqual(Landing.ready, open.landing(.ready, false, key));
+                try std.testing.expectEqual(Landing.unavailable, open.landing(.ready, false, 5));
+                try std.testing.expectEqual(Landing.permission, open.landing(.ready, true, 5));
             },
         }
     }

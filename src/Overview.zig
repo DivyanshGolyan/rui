@@ -681,6 +681,7 @@ fn bindVisit(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, v
     const binding = self.visits.bind(visit, frontend.session) orelse return;
     frontend.cancelReveal();
     self.root.visit(.{ .bound = binding });
+    frontend.retryOpening();
     if (visit.activity()) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
     switch (visit.requestedFocus()) {
         .chat => if (self.root.switching == null) try self.root.focusInput(ctx),
@@ -8635,7 +8636,7 @@ const EmptySessionOwner = struct {
             .env = .{ .status_taken = session },
             .request = .{
                 .phase = .activity,
-                .feed_page = FeedPolicy.request(.scan, .{ .opening = false, .now_ns = 0, .scan_due_ns = std.math.maxInt(i96), .at_end = true }),
+                .feed_page = FeedPolicy.request(.scan, .{ .opening = .ready, .now_ns = 0, .scan_due_ns = std.math.maxInt(i96), .at_end = true }),
                 .open_status = true,
             },
             .result = .{
