@@ -20,7 +20,7 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     self.queue().opened();
     try deriveHeads(self);
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
-        self.adoptHostTools(.{ .set_id = 0 });
+        self.adoptHostTools(.{ .set_id = 0, .verified_builtins = true });
     }
 }
 
@@ -46,8 +46,8 @@ pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !v
         const index = offered.find(record.name) orelse return error.InvalidHostToolSet;
         if (!std.mem.eql(u8, &offered.digests[index], digest)) return error.InvalidHostToolSet;
     }
-    const unavailable = offered.unavailableServers();
-    _ = try saveToolSet(self, offered, saveHostToolSetHeld, &unavailable);
+    var host: store_core.HostTools = .{ .set_id = 0, .verified_builtins = true, .member_count = offered.records.len, .unavailable = offered.unavailableServers() };
+    _ = try saveToolSet(self, offered, saveHostToolSetHeld, &host);
 }
 
 pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet) !u64 {
@@ -69,9 +69,10 @@ fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime h
     return (try self.queue().write(held, .{ self, summary, offered, &digest, offered.records.len })) orelse error.CorruptStore;
 }
 
-fn saveHostToolSetHeld(self: *Store, unavailable: *const tool_record.UnavailableServers, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
+fn saveHostToolSetHeld(self: *Store, host: *store_core.HostTools, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
     const set_id = (try transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start }, .{})) orelse return null;
-    self.adoptHostTools(.{ .set_id = set_id, .member_count = offered.records.len, .unavailable = unavailable.* });
+    host.set_id = set_id;
+    self.adoptHostTools(host.*);
     return set_id;
 }
 
@@ -89,9 +90,8 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
 
             const external: tool_record.Record = .{ .name = @tagName(builtin), .owner = .mcp, .server = "notes", .description = "Read a note.", .input_schema = "{\"type\":\"object\"}" };
             const historical: tool_record.HostToolSet = .{ .records = &.{external}, .digests = &.{tool_record.recordDigest(&external)} };
-            const digest = tool_set_domain.toolSetDigest(&historical);
-            _ = try storage.queue().write(saveHostToolSetHeld, .{ &storage, &historical, &digest, @as(?usize, 0) });
-            _ = (try storage.queue().write(saveHostToolSetHeld, .{ &storage, &historical, &digest, @as(?usize, 1) })).?;
+            var old_host: store_core.HostTools = .{ .set_id = 0, .member_count = historical.records.len, .verified_builtins = false };
+            _ = try saveToolSet(&storage, &historical, saveHostToolSetHeld, &old_host);
 
             var workspace: [protocol.max_workspace_bytes]u8 = undefined;
             var create = try testing.completeConfiguration("external-session", "", try testing.canonicalCwd(std.testing.io, &workspace), "model-a");

@@ -528,12 +528,12 @@ pub const RequestedHost = struct {
     clash: bool = false,
 
     pub fn prepare(self: *RequestedHost, a: anytype, host: *const store_core.HostTools, requested: *const command_input.ToolsField) void {
-        self.* = .{ .id = host.set_id, .expected = host.member_count, .view = tool_record.built_in_tool_set };
+        self.* = .{ .id = host.set_id, .expected = host.member_count, .view = if (host.verified_builtins) tool_record.built_in_tool_set else .{ .records = &.{}, .digests = &.{} } };
         self.view.unavailable = &host.unavailable;
         if (requested.state != .value or !self.dynamic()) return;
         var it = requested.iterator();
         while (it.next()) |name| {
-            if (tool_record.built_in_tool_set.find(name) != null) continue;
+            if (self.view.find(name) != null) continue;
             self.borrow(requested);
             self.scan(a);
             break;
@@ -541,7 +541,7 @@ pub const RequestedHost = struct {
     }
 
     fn dynamic(self: *const RequestedHost) bool {
-        return self.id != 0 and self.expected > tool_record.built_in_tool_set.records.len;
+        return self.id != 0 and self.expected > self.view.records.len;
     }
 
     pub fn borrow(self: *RequestedHost, names: *const command_input.ToolsField) void {

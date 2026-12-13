@@ -3449,6 +3449,7 @@ pub const SavedHostToolSet = struct {
 };
 
 pub const HostTools = struct {
+    verified_builtins: bool,
     member_count: usize = tool_record.built_in_tool_set.records.len,
     unavailable: tool_record.UnavailableServers = .{},
     set_id: u64,
