@@ -68,7 +68,7 @@ const Owner = struct {
 
     fn bind(self: *Owner, root: *Root, ctx: *vxfw.EventContext) !void {
         root.session_focus = .{ .context = self, .changed = changed, .candidates = candidates };
-        try root.openSession(ctx, self.widget(), .{ .context = self, .take = keys });
+        try root.openSession(ctx, .{ .widget = self.widget(), .readiness = .immediate, .keys = .{ .context = self, .take = keys } });
     }
 };
 

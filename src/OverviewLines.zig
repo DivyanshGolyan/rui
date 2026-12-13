@@ -258,7 +258,8 @@ fn sui45TabsGeometry() !void {
             28 => 41,
             else => @intCast(raw_width),
         };
-        state.conversing = if (sidebar) "aaaaaa".* else null;
+        state.conversing = "aaaaaa".*;
+        state.sidebar = if (sidebar) @splat(0) else null;
         state.archive = filter;
         var clicks: Clicks = .{};
         var controls: SessionControls = .{ .state = &state, .caps = .{ .unicode = unicode }, .userdata = &clicks, .on_click = Clicks.take };
