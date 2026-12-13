@@ -814,7 +814,7 @@ pub fn discoverAnthropic(init: std.process.Init, key: []const u8, cancel: *const
     defer arena.deinit();
     const entry = switch (try served_connection.parse(arena.allocator(), anthropic_preset, checks.host_field)) {
         .ok => |value| value,
-        .refused => return error.InvalidPreset,
+        .refused => return error.SettingsInvalid,
     };
     const settings = try arena.allocator().create(hs.Settings);
     settings.* = .{};
@@ -824,7 +824,7 @@ pub fn discoverAnthropic(init: std.process.Init, key: []const u8, cancel: *const
     var failure: start_report.Failure = undefined;
     const deadline: std.Io.Clock.Timestamp = .fromNow(init.io, .{ .raw = .fromSeconds(20), .clock = .awake });
     try resolveConnection(init, settings, &entry, &connected, &failure, .{ .serving = .{ .deadline = deadline, .cancel = cancel } }, key);
-    const served = connected.served(&entry) orelse return error.InvalidPreset;
+    const served = connected.served(&entry) orelse return error.SettingsInvalid;
     return @import("connection_check.zig").firstListedModel(init.gpa, init.io, &served, deadline, cancel);
 }
 
