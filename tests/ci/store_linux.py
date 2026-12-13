@@ -60,21 +60,74 @@ def validate(run, engine, lost=0):
         raise ValueError('missing CPU, statement or commit measurements')
 
 
-def benchmark(trees, results, name, socket, password):
-    loop_cost.cpu_halves()
-    for tree in trees.values():
-        subprocess.run(['zig', 'build', '-j1', '-Doptimize=ReleaseSafe'], cwd=tree, check=True)
-    port, ca = mysql_server.start_tls(name, socket, password, '--env', 'MYSQL_ROOT_HOST=%',
+def metrics_settings(choice, base):
+    if choice == 'off':
+        return {}
+    if not base or choice not in ('0', '0.5', '1'):
+        raise ValueError('MySQL metrics require a base SHA and added RTT of 0, 0.5 or 1 ms')
+    host, workload = loop_cost.cpu_halves()
+    return {'added_rtt_ms': float(choice), 'host_cpus': sorted(host), 'mysql_cpus': sorted(workload)}
+
+
+def configure_mysql(name, settings):
+    pid, network = subprocess.check_output([
+        'docker', 'inspect', '--format', '{{.State.Pid}} {{.NetworkSettings.SandboxKey}}', name,
+    ], text=True).split()
+    if int(pid) <= 0 or sorted(os.sched_getaffinity(int(pid))) != settings['mysql_cpus']:
+        raise ValueError('MySQL CPU affinity does not match the requested allocation')
+    tc = ['sudo', '-n', 'nsenter', f'--net={network}', 'sh', '-ec',
+          'ns=$(readlink /proc/self/ns/net); '
+          'test "$ns" != "$0" || { echo "Refusing host network" >&2; exit 1; }; exec tc "$@"',
+          os.readlink('/proc/self/ns/net')]
+    delay = int(settings['added_rtt_ms'] * 1000)
+    subprocess.run([*tc, 'qdisc', 'add', 'dev', 'eth0', 'root', 'netem', 'delay', f'{delay}us'], check=True)
+    state = json.loads(subprocess.check_output([*tc, '-j', 'qdisc', 'show', 'dev', 'eth0'], text=True))
+    print(settings, verified_netem(state, delay), flush=True)
+
+
+def verified_netem(state, delay):
+    root = next((q for q in state if q['kind'] == 'netem' and q.get('root')), None)
+    reported_us = root['options'].get('delay', {}).get('delay', 0) * 1_000_000 if root else None
+    if reported_us is None or not abs(reported_us - delay) <= 1:
+        raise ValueError(f'expected MySQL netem delay {delay}us, got {state}')
+    return root
+
+
+def metric_directories(socket, sides):
+    metrics = {}
+    for side in sides:
+        directory = Path(socket).resolve().parent / f'metrics-{side}'
+        directory.mkdir(mode=0o700)
+        metrics[side] = str(directory) + '/'
+    return metrics
+
+
+def benchmark(trees, results, name, socket, password, settings):
+    metrics = metric_directories(socket, trees) if settings else {}
+    docker_args = []
+    if settings:
+        docker_args = ['--cpuset-cpus', ','.join(map(str, settings['mysql_cpus']))]
+    else:
+        loop_cost.cpu_halves()
+    for side, tree in trees.items():
+        build = ['zig', 'build', '-j1', '-Doptimize=ReleaseSafe']
+        if settings:
+            build.append(f'-Dstore-metrics-prefix={metrics[side]}')
+        subprocess.run(build, cwd=tree, check=True)
+    port, ca = mysql_server.start_tls(name, socket, password, *docker_args, '--env', 'MYSQL_ROOT_HOST=%',
                                       command=('--require-secure-transport=ON', '--sync-binlog=1',
                                                '--innodb-flush-log-at-trx-commit=1', '--performance-schema-digests-size=30000'))
+    if settings:
+        configure_mysql(name, settings)
     url = f'mysql://root:{password}@127.0.0.1:{port}/?ssl-ca={ca}'
     client = ['docker', 'exec', '-i', name, 'mysql', '-uroot', f'-p{password}', '-N']
     server = loop_cost.Mysql(url, shlex.join(client))
-    settings = server.sql('SELECT @@sync_binlog,@@innodb_flush_log_at_trx_commit,@@log_bin,@@performance_schema')
-    if settings.split() != ['1'] * 4:
+    durability = server.sql('SELECT @@sync_binlog,@@innodb_flush_log_at_trx_commit,@@log_bin,@@performance_schema')
+    if durability.split() != ['1'] * 4:
         raise ValueError('expected durable MySQL with Performance Schema')
     failures = []
-    for engine in ('sqlite', 'mysql'):
+    engines = ('mysql',) if settings else ('sqlite', 'mysql')
+    for engine in engines:
         runs = {}
         for side, tree in trees.items():
             out = results / f'{engine}-{side}.json'
@@ -83,9 +136,17 @@ def benchmark(trees, results, name, socket, password):
             if engine == 'mysql':
                 server.sql('TRUNCATE performance_schema.events_statements_summary_by_digest')
                 args.extend(['--mysql-url', url, '--mysql-sql', shlex.join(client)])
+            if settings:
+                args.extend(['--mysql-metrics-dir', metrics[side]])
             subprocess.run(args, check=True, cwd=tree)
             lost = int(server.sql("SHOW GLOBAL STATUS LIKE 'Performance_schema_digest_lost'").split()[1]) if engine == 'mysql' else 0
             runs[side] = json.loads(out.read_text())
+            if settings:
+                runs[side].update(settings)
+                out.write_text(json.dumps(runs[side]) + '\n')
+                cost = runs[side].get('mysql_cost', {})
+                if min(cost.get('round_trips', 0), cost.get('sql_bytes', 0)) <= 0:
+                    raise ValueError(f'{side} missing MySQL round trips or SQL bytes')
             validate(runs[side], engine, lost)
         comparison = loop_cost.compare([runs['base']], [runs['head']])
         report = '\n'.join(comparison.lines)
@@ -97,11 +158,12 @@ def benchmark(trees, results, name, socket, password):
         raise SystemExit('Loop cost regressed on ' + ', '.join(failures))
 
 
-def main(head, base, test, output):
+def main(head, base, test, output, mysql_added_rtt_ms='off'):
     refs = revisions(head, base, test)
+    settings = metrics_settings(mysql_added_rtt_ms, base)
     results = Path(output).resolve()
     results.mkdir()
-    inputs = refs | {'filter': test, 'driver': git('rev-parse', 'HEAD')}
+    inputs = refs | settings | {'filter': test, 'driver': git('rev-parse', 'HEAD')}
     (results / 'revisions.json').write_text(json.dumps(inputs) + '\n')
     trees = {side: results.parent / f'store-{side}' for side in refs}
     for side, sha in refs.items():
@@ -111,7 +173,7 @@ def main(head, base, test, output):
     name = f'rui-store-{os.getpid()}'
     with mysql_server.fixture_socket(name) as socket:
         if base:
-            benchmark(trees, results, name, socket, password)
+            benchmark(trees, results, name, socket, password, settings)
         else:
             store_test(trees['head'], test, results, name, socket, password)
 

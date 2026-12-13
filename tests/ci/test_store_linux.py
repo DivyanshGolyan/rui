@@ -47,3 +47,28 @@ class StoreLinuxTest(unittest.TestCase):
                 linux.validate(mysql | change, 'mysql')
         with self.assertRaisesRegex(ValueError, 'lost statement digests'):
             linux.validate(mysql, 'mysql', lost=1)
+
+    def test_metrics_require_a_pair_and_a_supported_added_rtt(self):
+        for choice, base in [('0', ''), ('2', 'base'), ('', 'base')]:
+            with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, 'base SHA'):
+                linux.metrics_settings(choice, base)
+
+    def test_only_the_requested_root_delay_with_microsecond_rounding_is_accepted(self):
+        root = {'kind': 'netem', 'root': True, 'options': {}}
+        self.assertEqual(linux.verified_netem([root], 0), root)
+        for delay, reported in ((500, 500), (500, 499), (1000, 1000)):
+            state = root | {'options': {'delay': {'delay': reported / 1_000_000}}}
+            self.assertEqual(linux.verified_netem([state], delay), state)
+        for state in ([], [root], [root | {'root': False}], [root | {'kind': 'other'}],
+                      [root | {'options': {'delay': {'delay': 0.000498}}}]):
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, 'netem delay'):
+                linux.verified_netem(state, 500)
+
+    def test_metrics_directories_are_private_and_distinct(self):
+        self.assertEqual(linux.metrics_settings('off', 'base'), {})
+        with tempfile.TemporaryDirectory() as root:
+            dirs = linux.metric_directories(Path(root) / 'socket', ('base', 'head'))
+            self.assertNotEqual(dirs['base'], dirs['head'])
+            for directory in dirs.values():
+                self.assertTrue(Path(directory).is_absolute() and directory.endswith('/'))
+                self.assertEqual(Path(directory).stat().st_mode & 0o777, 0o700)

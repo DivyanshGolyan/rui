@@ -341,6 +341,49 @@ pub const host_tool_records = rsql.Read(.{
 
 pub const host_tool_record_batch = 16;
 
+const tool_prefix_bytes = 4096;
+const prefix_ids = content_domain.IdBatch(host_tool_record_batch * 2);
+const tool_prefixes = rsql.Read(.{
+    .sql = "SELECT c.content_id,CASE WHEN c.private=0 AND c.form=0 THEN coalesce(" ++ content_domain.Field.head("c", tool_prefix_bytes) ++ ",X'') END AS prefix" ++ prefix_ids.from,
+    .Args = prefix_ids.Args,
+    .Row = struct { content_id: rsql.Positive, prefix: ?rsql.Blob(tool_prefix_bytes) },
+    .cardinality = .each,
+});
+
+pub const ToolPrefixes = struct {
+    rows: [host_tool_record_batch * 2]tool_prefixes.Row,
+    decoded: tool_prefixes.Row,
+    count: usize,
+
+    pub fn read(self: *ToolPrefixes, a: anytype, records: []const host_tool_records.Row) !void {
+        std.debug.assert(records.len > 0 and records.len <= host_tool_record_batch);
+        var args: tool_prefixes.Args = undefined;
+        inline for (@typeInfo(tool_prefixes.Args).@"struct".field_names, 0..) |name, index| {
+            const record = &records[@min(index / 2, records.len - 1)];
+            @field(args, name) = if (index % 2 == 0) record.description_ref.get() else record.input_schema_ref.get();
+        }
+        self.count = 0;
+        a.readEachFrom(tool_prefixes, &args, self.rows.len, self);
+        try a.run();
+    }
+
+    pub fn visit(self: *ToolPrefixes, row: *const tool_prefixes.Row) bool {
+        self.rows[self.count] = row.*;
+        self.count += 1;
+        return true;
+    }
+
+    pub fn get(self: *const ToolPrefixes, id: u64, length: usize) error{CorruptStore}![]const u8 {
+        for (self.rows[0..self.count]) |*row| {
+            if (row.content_id.get() != id) continue;
+            const prefix = if (row.prefix) |*value| value.slice() else return error.CorruptStore;
+            if (prefix.len != @min(length, tool_prefix_bytes)) return error.CorruptStore;
+            return prefix;
+        }
+        return error.CorruptStore;
+    }
+};
+
 pub fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, digest: *const [32]u8, set_id: u64, detail: ?[]const u8) void {
     a.write(insert_set, .{ .id = set_id, .digest = digest.*, .count = tool_set.records.len, .detail = detail });
     for (tool_set.records, 0..) |*each, ordinal| {

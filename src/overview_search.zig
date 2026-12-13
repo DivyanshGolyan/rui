@@ -91,11 +91,9 @@ pub const Event = union(enum) {
     retry,
     take_work,
     take_target,
+    supersede_activation,
     poll: struct { busy: bool, upgrading: bool, at_ms: u64 },
     interrupted,
-    landing: Destination,
-    arrived: Reference,
-    abandon_landing,
 };
 
 pub const Effect = struct {
@@ -128,7 +126,6 @@ pub const Search = struct {
     work: ?Work = null,
     pending: ?Work = null,
     activation: Activation = .none,
-    landing_target: ?Destination = null,
     retry_at: u64 = 0,
 
     pub fn presentation(self: *const Search) ?Presentation {
@@ -246,6 +243,7 @@ pub const Search = struct {
                 effect.work = self.work;
                 self.work = null;
             },
+            .supersede_activation => self.activation = .none,
             .take_target => if (self.activation == .ready) {
                 effect.target = self.activation.ready;
                 self.activation = .none;
@@ -253,18 +251,6 @@ pub const Search = struct {
             .interrupted => if (self.opened) {
                 if (self.activation == .ready) self.activation = .none;
                 self.phase = self.begin();
-            },
-            .landing => |target| {
-                self.landing_target = target;
-            },
-            .arrived => |session| if (self.landing_target) |target| {
-                if (std.mem.eql(u8, &target.chat(), &session)) {
-                    effect.target = target;
-                    self.landing_target = null;
-                }
-            },
-            .abandon_landing => {
-                self.landing_target = null;
             },
             .poll => |poll| {
                 if (poll.upgrading) {
@@ -643,7 +629,7 @@ test "overview search keeps the selected target when paging evicts rows" {
 test "search Enter waits for the first match of this query only, even across empty pages" {
     const old: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("red"), .archived = false };
     const fresh: Row = .{ .target = .{ .session = "bbbbbb".*, .position = 2, .ordinal = 1 }, .label = null, .snippet = try Snippet.from("red kite"), .archived = false };
-    const Outcome = enum { match, empty, more, edit, close, refresh, failed, unsupported, restart, building };
+    const Outcome = enum { match, empty, more, edit, close, refresh, failed, unsupported, restart, building, superseded };
     for ([_]bool{ false, true }) |retained| for (std.enums.values(Outcome)) |outcome| {
         var search: Search = .{};
         _ = search.step(.{ .open = false });
@@ -658,6 +644,7 @@ test "search Enter waits for the first match of this query only, even across emp
         try std.testing.expect(search.step(.take_target).target == null);
         switch (outcome) {
             .match => {},
+            .superseded => _ = search.step(.supersede_activation),
             .edit, .close, .refresh => {
                 if (outcome == .close) {
                     _ = search.step(.close);

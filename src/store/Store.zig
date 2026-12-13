@@ -54,6 +54,7 @@ const rsql = @import("rsql.zig");
 const store_access = @import("access.zig");
 const agents_md_domain = @import("domain/agents_md.zig");
 const write_batch = @import("write_batch.zig");
+const CommitCause = write_batch.CommitCause;
 const pass_plan = @import("pass_plan.zig");
 const transition = @import("transition.zig");
 const Access = store_access.Access;
@@ -332,19 +333,135 @@ pub const Store = struct {
         return &owned.tools;
     }
 
-    pub fn readHostToolSet(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
-        return self.readHostToolSetChecked(allocator) catch |err| switch (err) {
-            error.CorruptStore => fence(self, error.CorruptStore),
-            else => err,
+    pub const SavedToolHeader = struct {
+        name: []const u8,
+        remote_name: []const u8,
+        server: []const u8,
+        owner: tool_record.Owner,
+        app: tool_record.AppPolicy,
+        description_len: u64,
+        input_schema_len: u64,
+        description_unavailable: bool,
+        input_schema_unavailable: bool,
+    };
+
+    pub const SavedToolEvent = union(enum) {
+        header: SavedToolHeader,
+        text: struct { field: tool_record.Text, bytes: []const u8 },
+        digest: [32]u8,
+    };
+
+    const SavedToolPage = struct {
+        rows: [tool_set_domain.host_tool_record_batch]tool_set_domain.host_tool_records.Row,
+        prefixes: tool_set_domain.ToolPrefixes,
+        window: []u8,
+    };
+
+    pub fn visitSavedHostTools(self: *Store, allocator: std.mem.Allocator, sink: anytype, comptime emit: fn (@TypeOf(sink), SavedToolEvent) anyerror!void) !void {
+        const head = (try self.readHostToolSetSet()) orelse return;
+        try self.visitToolSet(allocator, head, sink, emit);
+    }
+
+    const SavedSetHead = @typeInfo(tool_set_domain.SavedHostToolSet).optional.child;
+
+    fn savedToolCount(self: *Store, head: SavedSetHead) !usize {
+        return std.math.cast(usize, head.member_count) orelse fence(self, error.CorruptStore);
+    }
+
+    fn visitToolSet(self: *Store, allocator: std.mem.Allocator, head: SavedSetHead, sink: anytype, comptime emit: fn (@TypeOf(sink), SavedToolEvent) anyerror!void) !void {
+        const count = try self.savedToolCount(head);
+        if (count == 0) return;
+        const page = try allocator.create(SavedToolPage);
+        defer allocator.destroy(page);
+        page.window = &.{};
+        defer allocator.free(page.window);
+        var previous: Bounded(tool_record.max_name_bytes) = .{};
+        var ordinal: usize = 0;
+        while (ordinal < count) {
+            const n = try self.readHostToolSetRecords(head.tool_set_id.get(), ordinal, &page.rows);
+            if (n != @min(count - ordinal, page.rows.len)) return fence(self, error.CorruptStore);
+            const rows = page.rows[0..n];
+            try self.readToolPrefixes(&page.prefixes, rows);
+            for (rows) |*row| {
+                if (row.ordinal != ordinal or std.mem.order(u8, previous.slice(), row.name.slice()) != .lt) return fence(self, error.CorruptStore);
+                const description = StoredToolText.of(row, .description) catch return fence(self, error.CorruptStore);
+                const schema = StoredToolText.of(row, .input_schema) catch return fence(self, error.CorruptStore);
+                const app = tool_set_domain.storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms) catch return fence(self, error.CorruptStore);
+                const record: tool_record.Record = .{ .name = row.name.slice(), .remote_name = row.remote_name.slice(), .server = row.server.slice(), .owner = row.owner, .app = app orelse .{} };
+                if (!record.validMetadata()) return fence(self, error.CorruptStore);
+                try emit(sink, .{ .header = .{
+                    .name = record.name,
+                    .remote_name = record.remote_name,
+                    .server = record.server,
+                    .owner = record.owner,
+                    .app = record.app,
+                    .description_len = description.length() catch return fence(self, error.CorruptStore),
+                    .input_schema_len = schema.length() catch return fence(self, error.CorruptStore),
+                    .description_unavailable = description == .unavailable,
+                    .input_schema_unavailable = schema == .unavailable,
+                } });
+                const identity: tool_record.RecordIdentity = .{
+                    .name = record.name,
+                    .remote_name = record.remote_name,
+                    .server = record.server,
+                    .owner = record.owner,
+                    .app = app,
+                    .description = try self.visitToolText(allocator, page, sink, emit, .description, description),
+                    .input_schema = try self.visitToolText(allocator, page, sink, emit, .input_schema, schema),
+                };
+                try emit(sink, .{ .digest = identity.digest() });
+                previous = row.name;
+                ordinal += 1;
+            }
+        }
+    }
+
+    pub fn readToolPrefixes(self: *Store, prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row) !void {
+        return self.queue().run(readToolPrefixesHeld, .{ self, prefixes, rows });
+    }
+
+    fn readToolPrefixesHeld(self: *Store, prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row) !void {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeAccess(.read, error{}) = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, prefixes.read(&access, rows));
+    }
+
+    fn visitToolText(self: *Store, allocator: std.mem.Allocator, page: *SavedToolPage, sink: anytype, comptime emit: fn (@TypeOf(sink), SavedToolEvent) anyerror!void, field: tool_record.Text, text: StoredToolText) ![32]u8 {
+        const found = switch (text) {
+            .unavailable => |bytes| {
+                if (bytes.len != 0) try emit(sink, .{ .text = .{ .field = field, .bytes = bytes } });
+                return content_string.digest(bytes);
+            },
+            .stored => |value| value,
         };
+        const length = text.length() catch return fence(self, error.CorruptStore);
+        const prefix = page.prefixes.get(found.content_id, length) catch return fence(self, error.CorruptStore);
+        const reference: content_domain.ContentReference = .{ .length = length, .digest = found.metadata.digest };
+        var check: content_domain.DigestCheck = .{};
+        if (!check.absorb(reference, 0, prefix)) return fence(self, error.CorruptStore);
+        if (prefix.len != 0) try emit(sink, .{ .text = .{ .field = field, .bytes = prefix } });
+        var offset = prefix.len;
+        if (offset < length and page.window.len == 0) page.window = try allocator.alloc(u8, content_domain.ContentReader.content_window_bytes);
+        while (offset < length) {
+            const chunk = page.window[0..@min(length - offset, page.window.len)];
+            try self.queue().run(readHostToolSetTextHeld, .{ self, found.content_id, offset, chunk });
+            if (!check.absorb(reference, offset, chunk)) return fence(self, error.CorruptStore);
+            try emit(sink, .{ .text = .{ .field = field, .bytes = chunk } });
+            offset += chunk.len;
+        }
+        return reference.digest;
+    }
+
+    pub fn readHostToolSet(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
+        const head = (try self.readHostToolSetSet()) orelse return null;
+        return try self.materializeToolSet(allocator, head);
     }
 
     pub fn readToolSet(self: *Store, allocator: std.mem.Allocator, digest: [32]u8) !SavedHostToolSet {
         const head = (try self.readToolSetHead(digest)) orelse return error.ContentNotFound;
-        return self.readToolSetChecked(allocator, head) catch |err| switch (err) {
-            error.CorruptStore => fence(self, error.CorruptStore),
-            else => err,
-        };
+        return self.materializeToolSet(allocator, head);
     }
 
     pub fn readToolSetHead(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
@@ -359,30 +476,8 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, tool_set_domain.savedToolSetOf(&access, .{ .digest = digest }));
     }
 
-    fn readHostToolSetChecked(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
-        const head = (try self.readHostToolSetSet()) orelse return null;
-        return try self.readToolSetChecked(allocator, head);
-    }
-
-    fn readToolSetChecked(self: *Store, allocator: std.mem.Allocator, head: @typeInfo(tool_set_domain.SavedHostToolSet).optional.child) !SavedHostToolSet {
-        const count = std.math.cast(usize, head.member_count) orelse return error.CorruptStore;
-        const rows = try allocator.alloc(tool_set_domain.host_tool_records.Row, count);
-        defer allocator.free(rows);
-        var filled: usize = 0;
-        while (filled < count) {
-            const read = try self.readHostToolSetRecords(head.tool_set_id.get(), filled, rows[filled..]);
-            if (read == 0) return error.CorruptStore;
-            filled += read;
-        }
-        const texts = try allocator.alloc([2]StoredToolText, count);
-        defer allocator.free(texts);
-        var text_bytes: usize = 0;
-        for (rows, texts, 0..) |*row, *text, ordinal| {
-            if (row.ordinal != ordinal) return error.CorruptStore;
-            text.* = .{ try .of(row, .description), try .of(row, .input_schema) };
-            text_bytes = std.math.add(usize, text_bytes, row.name.slice().len + row.remote_name.slice().len + row.server.slice().len) catch return error.CorruptStore;
-            for (text) |each| text_bytes = std.math.add(usize, text_bytes, try each.length()) catch return error.CorruptStore;
-        }
+    fn materializeToolSet(self: *Store, allocator: std.mem.Allocator, head: SavedSetHead) !SavedHostToolSet {
+        const count = try self.savedToolCount(head);
         var saved: SavedHostToolSet = .{
             .records = try allocator.alloc(tool_record.Record, count),
             .digests = &.{},
@@ -392,27 +487,58 @@ pub const Store = struct {
         errdefer saved.deinit(allocator);
         saved.digests = try allocator.alloc([32]u8, count);
         saved.unavailable = try allocator.alloc(SavedHostToolSet.Unavailable, count);
-        saved.texts = try allocator.alloc(u8, text_bytes);
-        var used: usize = 0;
-        for (rows, texts, saved.records, saved.digests, saved.unavailable) |*row, text, *out, *digest, *unavailable| {
-            const name = take(saved.texts, &used, row.name.slice().len);
-            @memcpy(name, row.name.slice());
-            const remote = take(saved.texts, &used, row.remote_name.slice().len);
-            @memcpy(remote, row.remote_name.slice());
-            const server = take(saved.texts, &used, row.server.slice().len);
-            @memcpy(server, row.server.slice());
-            const description = take(saved.texts, &used, try text[0].length());
-            const schema = take(saved.texts, &used, try text[1].length());
-            try self.readToolText(text[0], description);
-            try self.readToolText(text[1], schema);
-            unavailable.* = .{ .description = text[0] == .unavailable, .input_schema = text[1] == .unavailable };
-            const app = (try tool_set_domain.storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms)) orelse tool_record.AppPolicy{};
-            out.* = .{ .name = name, .remote_name = remote, .owner = row.owner, .server = server, .description = description, .input_schema = schema, .app = app };
-            digest.* = tool_record.recordDigest(out);
-        }
-        if (!saved.toolSet().valid()) return error.CorruptStore;
+        var sink: Materializer = .{ .allocator = allocator, .saved = &saved, .lengths = try allocator.alloc(Materializer.Lengths, count) };
+        defer allocator.free(sink.lengths);
+        defer sink.texts.deinit(allocator);
+        try self.visitToolSet(allocator, head, &sink, Materializer.emit);
+        try sink.finish();
         return saved;
     }
+
+    const Materializer = struct {
+        const Lengths = struct { name: usize, remote: usize, server: usize, description: usize, schema: usize };
+
+        allocator: std.mem.Allocator,
+        saved: *SavedHostToolSet,
+        lengths: []Lengths,
+        texts: std.ArrayList(u8) = .empty,
+        index: usize = 0,
+
+        fn emit(self: *Materializer, event: SavedToolEvent) !void {
+            switch (event) {
+                .header => |header| {
+                    self.saved.records[self.index] = .{ .name = "", .owner = header.owner, .app = header.app };
+                    self.saved.unavailable[self.index] = .{ .description = header.description_unavailable, .input_schema = header.input_schema_unavailable };
+                    self.lengths[self.index] = .{ .name = header.name.len, .remote = header.remote_name.len, .server = header.server.len, .description = @intCast(header.description_len), .schema = @intCast(header.input_schema_len) };
+                    try self.texts.appendSlice(self.allocator, header.name);
+                    try self.texts.appendSlice(self.allocator, header.remote_name);
+                    try self.texts.appendSlice(self.allocator, header.server);
+                },
+                .text => |part| try self.texts.appendSlice(self.allocator, part.bytes),
+                .digest => |digest| {
+                    self.saved.digests[self.index] = digest;
+                    self.index += 1;
+                },
+            }
+        }
+
+        fn take(texts: []u8, used: *usize, length: usize) []u8 {
+            defer used.* += length;
+            return texts[used.*..][0..length];
+        }
+
+        fn finish(self: *Materializer) !void {
+            self.saved.texts = try self.texts.toOwnedSlice(self.allocator);
+            var used: usize = 0;
+            for (self.saved.records, self.lengths) |*record, lengths| {
+                record.name = take(self.saved.texts, &used, lengths.name);
+                record.remote_name = take(self.saved.texts, &used, lengths.remote);
+                record.server = take(self.saved.texts, &used, lengths.server);
+                record.description = take(self.saved.texts, &used, lengths.description);
+                record.input_schema = take(self.saved.texts, &used, lengths.schema);
+            }
+        }
+    };
 
     const StoredToolText = union(enum) {
         stored: content_domain.Field.Present,
@@ -432,21 +558,6 @@ pub const Store = struct {
             };
         }
     };
-
-    fn readToolText(self: *Store, text: StoredToolText, destination: []u8) !void {
-        switch (text) {
-            .stored => |found| {
-                try self.readHostToolSetText(found.content_id, destination);
-                if (!std.mem.eql(u8, &content_string.digest(destination), &found.metadata.digest)) return error.CorruptStore;
-            },
-            .unavailable => |stand_in| @memcpy(destination, stand_in),
-        }
-    }
-
-    fn take(texts: []u8, used: *usize, length: usize) []u8 {
-        defer used.* += length;
-        return texts[used.*..][0..length];
-    }
 
     pub fn readHostToolSetSet(self: *Store) !tool_set_domain.SavedHostToolSet {
         return self.queue().run(readHostToolSetSetHeld, .{self});
@@ -587,19 +698,19 @@ pub const Store = struct {
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        if (!self.queue().owned()) return self.queue().run(settleHeld, .{self});
-        return settleHeld(self);
+        if (!self.queue().owned()) return self.queue().run(settleHeld, .{ self, CommitCause.settle });
+        return settleHeld(self, .settle);
     }
 
-    fn settleHeld(self: *Store) error{StoreFenced}!void {
-        if (settleForObservation(self) != .durable) return error.StoreFenced;
+    fn settleHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
+        if (settleForObservation(self, cause) != .durable) return error.StoreFenced;
     }
 
-    fn settleForObservation(self: *Store) Queue.Settlement {
+    fn settleForObservation(self: *Store, cause: CommitCause) Queue.Settlement {
         self.rewindLost();
         if (self.redoPending() and self.queue().defers()) return .failed;
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
-        const ticket = self.requestDurable() orelse return .failed;
+        const ticket = self.requestDurable(cause) orelse return .failed;
         return if (self.syncer().wait(ticket)) .durable else .failed;
     }
 
@@ -638,29 +749,35 @@ pub const Store = struct {
     }
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closeGroupHeld, .{self});
+        return self.queue().run(closeGroupHeld, .{ self, CommitCause.explicit_close });
     }
 
-    pub fn closePass(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closePassHeld, .{self});
+    pub fn closePass(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
+        return self.queue().run(closePassHeld, .{ self, reason });
     }
 
-    fn closePassHeld(self: *Store) error{StoreFenced}!void {
-        try closeGroupHeld(self);
+    fn closePassHeld(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
+        try closeGroupHeld(self, switch (reason) {
+            .idle => .pass_idle,
+            .cap => .pass_cap,
+            .ending => .pass_ending,
+            .redo => .pass_redo,
+        });
         if (!self.redoPending()) self.loss().redo_alone = false;
     }
 
-    fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
+    fn closeGroupHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
         std.debug.assert(self.queue().owned());
         self.rewindLost();
         if (!write_batch.outlived(self.batch)) return;
-        if (finishBatch(self, false)) return;
+        var executor: BatchExecutor = .{ .store = self };
+        if (executor.finishGroup(null, cause)) return;
         self.rewindLost();
         return error.StoreFenced;
     }
 
-    fn requestDurable(self: *Store) ?Ticket {
-        closeGroupHeld(self) catch if (self.isFenced()) return null;
+    fn requestDurable(self: *Store, cause: CommitCause) ?Ticket {
+        closeGroupHeld(self, cause) catch if (self.isFenced()) return null;
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
@@ -1779,14 +1896,14 @@ pub const Store = struct {
         const entry = try enter(self, .none);
         defer entry.release();
         if (watch) |known| {
-            if (ticket == null or !self.durable(ticket.?)) try self.settle();
+            if (ticket == null or !self.durable(ticket.?)) try self.settleHeld(.action_handoff);
             if (self.admissionStillHolds(&known.session, known.generation)) return known;
         }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const generation = self.recordedGeneration();
         const facts = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
-        if (ticket == null or !self.durable(ticket.?)) try self.settle();
+        if (ticket == null or !self.durable(ticket.?)) try self.settleHeld(.action_handoff);
         return facts;
     }
 
@@ -2400,7 +2517,7 @@ pub const Store = struct {
         const entry = try enter(self, .none);
         defer entry.release();
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
-        if (!self.durable(ticket)) try self.settle();
+        if (!self.durable(ticket)) try self.settleHeld(.model_handoff);
     }
 
     pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
@@ -2410,7 +2527,7 @@ pub const Store = struct {
     fn durableTicketHeld(self: *Store) error{StoreFenced}!Ticket {
         if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
         if (write_batch.outlived(self.batch) and self.queue().defers()) return self.syncer().askUncommitted(self.commitGeneration());
-        return self.requestDurable() orelse error.StoreFenced;
+        return self.requestDurable(.queue_observation) orelse error.StoreFenced;
     }
 
     pub fn durable(self: *Store, ticket: Ticket) bool {
@@ -3003,6 +3120,26 @@ const BatchExecutor = struct {
         try loadIdentities(store, store.identities().taken);
     }
 
+    fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
+        const self = executor.store;
+        const plan = write_batch.finish(self.batch, offer);
+        if (plan.result == .commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(offer, forced);
+        defer {
+            if (plan.result != .hold) {
+                self.identities().taken = .empty;
+                self.identities().second = 0;
+                self.identities().admitted_len = 0;
+            }
+            if (self.release_bulk_memory) {
+                self.release_bulk_memory = false;
+                self.engine.releaseUnusedMemory(model_facts_domain.save_statements);
+            }
+        }
+        const ok = write_batch.executeFinish(executor, plan);
+        if (ok and plan.result == .commit and self.engine.batches()) self.landGroupTickets();
+        return ok;
+    }
+
     pub fn finishCommit(executor: *BatchExecutor) !void {
         const store = executor.store;
         if (store.engine != .mysql) return store.engine.control(.commit);
@@ -3059,7 +3196,10 @@ pub fn commitsWithWrites(self: *Store) bool {
     const state = self.batch;
     const armed = self.engine.commitArmed();
     if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
-    return write_batch.commitsWithWrites(state, armed, self.groupFacts());
+    const facts = self.groupFacts();
+    const inline_commit = write_batch.commitsWithWrites(state, armed, facts);
+    if (inline_commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(facts, .standalone);
+    return inline_commit;
 }
 
 pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
@@ -3141,22 +3281,8 @@ fn startBatch(context: *anyopaque) void {
 
 fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     const self: *Store = @ptrCast(@alignCast(context));
-    const plan = write_batch.finish(self.batch, if (may_hold) self.groupFacts() else null);
-    defer {
-        if (plan.result != .hold) {
-            self.identities().taken = .empty;
-            self.identities().second = 0;
-            self.identities().admitted_len = 0;
-        }
-        if (self.release_bulk_memory) {
-            self.release_bulk_memory = false;
-            self.engine.releaseUnusedMemory(model_facts_domain.save_statements);
-        }
-    }
     var executor: BatchExecutor = .{ .store = self };
-    const ok = write_batch.executeFinish(&executor, plan);
-    if (ok and plan.result == .commit and self.engine.batches()) self.landGroupTickets();
-    return ok;
+    return executor.finishGroup(if (may_hold) self.groupFacts() else null, .retry);
 }
 
 pub fn admitted(self: *Store, callback: Store.MessageCommitted, admission: Store.MessageAdmission) void {
@@ -3252,7 +3378,7 @@ fn clearTouchOracleForTesting(self: *Store) void {
 
 fn settleBatch(context: *anyopaque) Queue.Settlement {
     const self: *Store = @ptrCast(@alignCast(context));
-    return self.settleForObservation();
+    return self.settleForObservation(.queue_observation);
 }
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {

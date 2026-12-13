@@ -10,6 +10,10 @@ pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled:
 fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool, reach_prefix: []const u8) void {
     const options = b.addOptions();
     options.addOption(bool, "test_pauses", enabled);
+    if (metrics_prefix == null) metrics_prefix = b.option([]const u8, "store-metrics-prefix", "Absolute path prefix for per-process MySQL benchmark counters") orelse "";
+    const prefix = metrics_prefix.?;
+    if (prefix.len != 0 and !std.fs.path.isAbsolute(prefix)) @panic("store-metrics-prefix must be absolute");
+    options.addOption([]const u8, "store_metrics_prefix", prefix);
     options.addOption([]const u8, "fixture_reach_prefix", reach_prefix);
     const keys = rsqlKeys(b);
     options.addOption([]const u8, "rsql_checker", keys.checker);
@@ -109,6 +113,7 @@ const store_migrations = @import("../src/store/migrations.zig");
 
 pub const schema_version: u32 = store_migrations.baseline + store_migrations.steps.len;
 
+var metrics_prefix: ?[]const u8 = null;
 var rsql_collect: ?bool = null;
 
 pub fn rsqlCollect(b: *std.Build) bool {

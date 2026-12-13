@@ -7,6 +7,8 @@ const ReadPhase = @import("session_departure.zig").ReadPhase;
 pub const scanDue = reading.scanDue;
 pub const scan_interval_ns = reading.scan_interval_ns;
 
+pub const Presentation = enum { waiting, ready, unavailable };
+
 pub const Prefetch = enum { allow_margin, defer_margin };
 
 pub const Pacing = enum { own, linked, owed };
@@ -72,7 +74,6 @@ pub fn Policy(comptime Cursor: type) type {
             phase: union(enum) { ready, requested, jumping, seeking: Edges, unavailable: ?Edges } = .requested,
 
             const Edges = struct { before: Cursor, end: Cursor };
-            pub const Presentation = enum { waiting, ready, unavailable };
 
             pub fn presentation(self: *const Opening) Presentation {
                 return switch (self.phase) {
@@ -194,7 +195,7 @@ pub fn Policy(comptime Cursor: type) type {
         };
 
         pub const State = struct {
-            opening: bool,
+            opening: Presentation,
             opening_before: ?Cursor = null,
             opening_epoch: u64 = 0,
             now_ns: i96,
@@ -232,6 +233,7 @@ pub fn Policy(comptime Cursor: type) type {
             blocked: ?Demand = null,
 
             pub fn failed(self: Fills, read: Read, page: Page) Fills {
+                if (page.opening_fill) return self;
                 return .{ .blocked = switch (read) {
                     .fill_above => .{ .above = page.started_from },
                     .fill_below => .{ .below = page.started_from },
@@ -240,7 +242,7 @@ pub fn Policy(comptime Cursor: type) type {
             }
 
             pub fn observe(self: Fills, state: State) Fills {
-                return if (state.opening or !std.meta.eql(self.blocked, state.demand())) .{} else self;
+                return if (state.opening == .waiting or !std.meta.eql(self.blocked, state.demand())) .{} else self;
             }
 
             pub fn scrolled(self: Fills, state: State, down: bool) Fills {
@@ -259,7 +261,7 @@ pub fn Policy(comptime Cursor: type) type {
         };
 
         pub fn nextRead(state: State, prefetch: Prefetch) ?Read {
-            if (state.opening) return if (state.opening_before != null) .fill_above else .opening;
+            if (state.opening == .waiting) return if (state.opening_before != null) .fill_above else .opening;
             if (state.now_ns >= state.scan_due_ns) return .scan;
             if (state.action_named and !state.choice_open and !state.submission) return .permission;
             if (!state.geometry_ready) return null;
@@ -546,7 +548,7 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan and jump" {
     const F = feed.Feed(Key);
     const low: Key = .{ .position = 10 };
     const high: Key = .{ .position = 30, .ordinal = 2 };
-    var state: P.State = .{ .opening = true, .now_ns = 0, .scan_due_ns = 0, .at_end = true, .action_named = true };
+    var state: P.State = .{ .opening = .waiting, .now_ns = 0, .scan_due_ns = 0, .at_end = true, .action_named = true };
 
     for ([_]F.Need{ .none, .{ .viewport = .above }, .{ .viewport = .below }, .{ .margin = .above }, .{ .margin = .below } }) |need| {
         state.need = need;
@@ -560,7 +562,7 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan and jump" {
     try std.testing.expect(opening.from == null);
     try std.testing.expectEqual(@as(u8, 16), opening.limit);
 
-    state.opening = false;
+    state.opening = .ready;
     state.scan_due_ns = scanDue(0, false);
     var view: F = .{};
     const entries: []const F.Entry = &.{.{ .key = high, .lines = &.{2} }};
@@ -617,7 +619,7 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan and jump" {
     try std.testing.expectEqual(@as(usize, 7), P.applyScan(null, high, 7).rows.count_only);
     var jumped: P.Opening = .{ .phase = .ready };
     _ = jumped.jumpToEnd(false);
-    state.opening = jumped.owing();
+    state.opening = jumped.presentation();
     try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
 
     const independent_scan = P.request(.scan, state).?;
@@ -639,7 +641,7 @@ test "feed_reads policy: opening, fair fills, stale edges, live scan and jump" {
     }
     try std.testing.expect(P.request(.permission, state) == null);
 
-    state = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .at_end = true };
+    state = .{ .opening = .ready, .now_ns = 0, .scan_due_ns = 1, .at_end = true };
     for ([_]bool{ false, true }) |named| for ([_]bool{ false, true }) |choice| for ([_]bool{ false, true }) |submitted| {
         state.action_named = named;
         state.choice_open = choice;
@@ -654,7 +656,7 @@ test "feed_reads orders measured viewport and hint before margins without starvi
     const P = Policy(u64);
     for ([_]@FieldType(P.State, "need"){ .none, .{ .viewport = .above }, .{ .viewport = .below }, .{ .margin = .above }, .{ .margin = .below } }) |need| {
         for ([_]bool{ false, true }) |geometry| for ([_]bool{ false, true }) |hint_due| for ([_]bool{ false, true }) |blocked| for ([_]bool{ false, true }) |selection| {
-            var state: P.State = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .at_end = false, .low = 10, .high = 20, .need = need, .geometry_ready = geometry, .hint_due = hint_due, .selection_held = selection };
+            var state: P.State = .{ .opening = .ready, .now_ns = 0, .scan_due_ns = 1, .at_end = false, .low = 10, .high = 20, .need = need, .geometry_ready = geometry, .hint_due = hint_due, .selection_held = selection };
             if (blocked) state.fills.blocked = state.demand();
             const fill: ?Read = if (state.demand()) |demand| switch (demand) {
                 .above => .fill_above,
@@ -669,7 +671,7 @@ test "feed_reads orders measured viewport and hint before margins without starvi
             try std.testing.expectEqual(Read.permission, P.nextRead(state, .allow_margin).?);
             state.now_ns = 1;
             try std.testing.expectEqual(Read.scan, P.nextRead(state, .allow_margin).?);
-            state.opening = true;
+            state.opening = .waiting;
             try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
         };
     }
@@ -681,7 +683,7 @@ test "feed_reads holds fills during selection without holding scans or permissio
         for ([_]@FieldType(P.State, "need"){ .{ .viewport = side }, .{ .margin = side } }) |need| {
             for (std.enums.values(Prefetch)) |prefetch| {
                 for ([_]bool{ false, true }) |at_end| for ([_]bool{ false, true }) |held| {
-                    var state: P.State = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .need = need, .at_end = at_end, .selection_held = held };
+                    var state: P.State = .{ .opening = .ready, .now_ns = 0, .scan_due_ns = 1, .need = need, .at_end = at_end, .selection_held = held };
                     const admitted = !held and !(side == .below and at_end) and (need == .viewport or prefetch == .allow_margin);
                     const fill: Read = if (side == .above) .fill_above else .fill_below;
                     try std.testing.expectEqual(if (admitted) @as(?Read, fill) else null, P.nextRead(state, prefetch));
@@ -689,7 +691,7 @@ test "feed_reads holds fills during selection without holding scans or permissio
                     try std.testing.expectEqual(Read.permission, P.nextRead(state, prefetch).?);
                     state.now_ns = state.scan_due_ns;
                     try std.testing.expectEqual(Read.scan, P.nextRead(state, prefetch).?);
-                    state.opening = true;
+                    state.opening = .waiting;
                     try std.testing.expectEqual(Read.opening, P.nextRead(state, prefetch).?);
                 };
             }
@@ -800,7 +802,7 @@ test "feed_reads failed fills wait for edge intent without starving live scans o
     const P = Policy(Key);
     for ([_]Read{ .fill_above, .fill_below }) |read| {
         const down = read == .fill_below;
-        var state: P.State = .{ .opening = false, .now_ns = 0, .scan_due_ns = 1, .at_end = false, .low = .{ .position = 10 }, .high = .{ .position = 30 }, .need = .{ .viewport = if (down) .below else .above } };
+        var state: P.State = .{ .opening = .ready, .now_ns = 0, .scan_due_ns = 1, .at_end = false, .low = .{ .position = 10 }, .high = .{ .position = 30 }, .need = .{ .viewport = if (down) .below else .above } };
         const page = P.request(read, state).?;
         try std.testing.expectEqual(read, P.nextRead(state, .allow_margin).?);
         state.fills = state.fills.failed(read, page).observe(state);
@@ -840,7 +842,7 @@ test "feed_reads failed fills wait for edge intent without starving live scans o
         state.fills = state.fills.failed(read, page).observe(state);
         try std.testing.expectEqual(read, P.nextRead(state, .allow_margin).?);
         state.fills = state.fills.failed(read, P.request(read, state).?);
-        state.opening = true;
+        state.opening = .waiting;
         state.fills = state.fills.observe(state);
         try std.testing.expect(state.fills.blocked == null);
         try std.testing.expectEqual(Read.opening, P.nextRead(state, .allow_margin).?);
@@ -922,11 +924,11 @@ test "feed_reads counts new rows below only while the reader looks away, until i
 test "a sparse tail advances without geometry, rejects stale completions, and accepts authoritative emptiness" {
     const P = Policy(u64);
     var opening: P.Opening = .{};
-    var state: P.State = .{ .opening = true, .geometry_ready = false, .at_end = false, .now_ns = 1, .scan_due_ns = 0 };
+    var state: P.State = .{ .opening = .waiting, .geometry_ready = false, .at_end = false, .now_ns = 1, .scan_due_ns = 0 };
     const first = P.request(.opening, state).?;
     try std.testing.expect(opening.receive(.opening, first, true, false, 33, 48) == .waiting);
     opening.on(.{ .landed = .opening });
-    state.opening = opening.owing();
+    state.opening = opening.presentation();
     state.opening_before = opening.before();
     try std.testing.expectEqual(Read.fill_above, P.nextRead(state, .defer_margin).?);
     const fill = P.request(.fill_above, state).?;
@@ -950,7 +952,7 @@ test "a sparse tail stops on missing or nondecreasing edges and retries only the
     const P = Policy(u64);
     for ([_]?u64{ null, 33, 40 }) |stalled| {
         var opening: P.Opening = .{};
-        var state: P.State = .{ .opening = true, .geometry_ready = false, .at_end = false, .now_ns = 1, .scan_due_ns = 100 };
+        var state: P.State = .{ .opening = .waiting, .geometry_ready = false, .at_end = false, .now_ns = 1, .scan_due_ns = 100 };
         try std.testing.expect(!opening.retry());
         const first = P.request(.opening, state).?;
         try std.testing.expect(opening.receive(.opening, first, true, false, 33, 48) == .waiting);
@@ -959,13 +961,13 @@ test "a sparse tail stops on missing or nondecreasing edges and retries only the
         const fill = P.request(.fill_above, state).?;
         try std.testing.expect(opening.receive(.fill_above, fill, true, false, stalled, 40) == .unavailable);
         try std.testing.expectEqual(.unavailable, opening.presentation());
-        state.opening = opening.owing();
+        state.opening = opening.presentation();
         state.opening_before = opening.before();
         try std.testing.expectEqual(null, P.nextRead(state, .allow_margin));
         try std.testing.expect(opening.retry());
         try std.testing.expect(!opening.retry());
         try std.testing.expectEqual(.waiting, opening.presentation());
-        state.opening = opening.owing();
+        state.opening = opening.presentation();
         state.opening_before = opening.before();
         state.opening_epoch = opening.epoch;
         const retry = P.request(.fill_above, state).?;

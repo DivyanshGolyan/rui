@@ -141,6 +141,10 @@ pub const Record = struct {
     server: []const u8 = "",
     app: AppPolicy = .{},
 
+    pub fn validMetadata(self: *const Record) bool {
+        return tool_name.valid(self.name) and validServer(self) and validRemoteName(self) and (self.owner != .app or self.app.valid());
+    }
+
     pub fn runner(self: *const Record) Runner {
         return Runner.of(self);
     }
@@ -360,8 +364,7 @@ pub const HostToolSet = struct {
     pub fn valid(self: *const HostToolSet) bool {
         if (self.records.len != self.digests.len) return false;
         for (self.records, self.digests, 0..) |*each, digest, index| {
-            if (!tool_name.valid(each.name) or !validServer(each) or !validRemoteName(each)) return false;
-            if (each.owner == .app and !each.app.valid()) return false;
+            if (!each.validMetadata()) return false;
             if (index != 0 and std.mem.order(u8, self.records[index - 1].name, each.name) != .lt) return false;
             if (!std.mem.eql(u8, &digest, &recordDigest(each))) return false;
         }
