@@ -55,6 +55,7 @@ scratch: ?*const fn (std.process.Init) anyerror!std.Io.File = null,
 receipts: Receipts = .{},
 userdata: ?*anyopaque = null,
 on_done: ?*const fn (*anyopaque, *vxfw.EventContext, Activation) anyerror!void = null,
+on_custom: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
 on_close: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
 caps: *const Caps = &default_caps,
 form: ?pages.Mapped(Form) = null,
@@ -242,7 +243,7 @@ fn runAttempt(self: *Self) !Published {
 fn activatePublished(self: *Self, connection: ?host_start.ConnectionSave) Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
-    const plan = self.run.activationPlan(&connection, frozen.provider) orelse return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection };
+    const plan = self.run.activationPlan(&connection, frozen.provider, frozen.entry) orelse return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection };
     const defaults: anyerror!void = if (plan.save_defaults) preferences.saveProviderAfterLogin(init_.environ_map.get("HOME") orelse "", frozen.provider) else {};
     return .{ .defaults = defaults, .activation = self.activate.?(init_, frozen.intent, plan.intended), .connection = connection };
 }
@@ -399,7 +400,7 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
         .account => |provider| {
             var intent = self.selectors;
             intent.provider = intent.provider orelse @tagName(provider);
-            self.run.frozen = .{ .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+            self.run.frozen = .{ .entry = self.state.entry, .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
         },
         .form => if (!try self.freezeForm()) return false,
     }
@@ -435,7 +436,7 @@ fn freezeForm(self: *Self) !bool {
     if (self.target.slice().len != 0) intent.store = self.target.slice();
     intent.provider = "openai";
     intent.model = model;
-    self.run.frozen = .{ .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
+    self.run.frozen = .{ .entry = self.state.entry, .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
     return true;
 }
 fn initAllocator(self: *Self) std.mem.Allocator {
@@ -497,6 +498,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effect: core.Effect) !void {
             self.cancel();
             if (self.task.thread == null) _ = self.state.step(.cancelled);
         },
+        .custom => try self.on_custom.?(self.userdata.?, ctx),
         .close => {
             if (self.form) |mapped| mapped.value.wipeKey();
             if (self.on_close) |close| try close(self.userdata.?, ctx);
@@ -737,7 +739,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     var code_field: ?usize = null;
     const a = ctx.arena;
     const title: []const u8 = switch (self.state.current()) {
-        .account => "Welcome to Rui",
+        .account => if (self.state.entry == .onboarding) "Welcome to Rui" else "Add connection",
         .method => "ChatGPT account",
         .api => "Connect with an API key",
         .browser => "Continue in your browser",
@@ -757,14 +759,17 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     switch (self.state.current()) {
         .account => {
             try append(&rows, a, "ChatGPT", "Use your subscription", .chatgpt, .{ .choose = .chatgpt });
-            try append(&rows, a, "API key", "OpenAI or a custom Responses API", .api_key, .{ .choose = .api_key });
+            try append(&rows, a, "OpenAI API key", "Pay by usage", .api_key, .{ .choose = .api_key });
+            if (std.mem.indexOfScalar(core.Control, self.state.controls(), .custom) != null) try append(&rows, a, "Custom connection", if (self.state.entry == .onboarding) "Use a Responses API URL" else "Name a provider", .custom, .{ .choose = .custom });
         },
         .method => {
-            try append(&rows, a, "Browser", "Recommended. Paste callback if needed.", .browser, .{ .method = .browser });
-            try append(&rows, a, "Device code", "Copy a code and approve in a browser.", .device, .{ .method = .device });
-            const readiness = seen.readiness;
-            const usable: ?core.Provider = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) .chatgpt else if (readiness.get(provider_route.nameOf(.codex)).usable()) .codex else null;
-            try append(&rows, a, "Use saved login", if (usable != null) "Reuse this account's local sign-in" else "No usable saved ChatGPT sign-in", .reuse, if (usable) |provider| .{ .reuse = provider } else null);
+            if (self.state.entry != .again or self.state.entry.again == .browser) try append(&rows, a, "Browser", "Recommended on this computer.", .browser, .{ .method = .browser });
+            if (self.state.entry != .again or self.state.entry.again == .device) try append(&rows, a, "Device code", "For SSH or another device.", .device, .{ .method = .device });
+            if (self.state.entry != .again) {
+                const readiness = seen.readiness;
+                const usable: ?core.Provider = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) .chatgpt else if (readiness.get(provider_route.nameOf(.codex)).usable()) .codex else null;
+                try append(&rows, a, "Use saved login", if (usable != null) "Reuse this account's local sign-in" else "No usable saved ChatGPT sign-in", .reuse, if (usable) |provider| .{ .reuse = provider } else null);
+            }
         },
         .api => {
             if (self.form) |mapped| {
@@ -785,7 +790,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Paste callback", if (browser_typed != 0) mask else if (browser_stray) "Not the sign-in address. Paste again." else if (browser_checking) glyphs.text(self.caps.drawsUnicode(), "Checking address…") else "Paste final browser address, then enter", .callback, .callback);
             try button(&buttons, a, "Open browser", .open_page, if (browser_link.len != 0) .{ .open = browser_link } else null);
             try button(&buttons, a, "Copy URL", .copy_url, if (browser_link.len != 0) .{ .copy_url = browser_link } else null);
-            try button(&buttons, a, "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (self.state.entry == .again) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .device => {
             try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
@@ -793,7 +798,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Code", if (code.slice().len != 0) try a.dupe(u8, code.slice()) else glyphs.text(self.caps.drawsUnicode(), "Waiting for code…"), null, null);
             try button(&buttons, a, "Copy code", .copy_code, if (code.slice().len != 0) .{ .copy = code } else null);
             try button(&buttons, a, "Open browser", .open_page, .{ .open = device_link });
-            try button(&buttons, a, "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (self.state.entry == .again) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .stopping => try append(&rows, a, "Please wait", glyphs.text(self.caps.drawsUnicode(), "Ending the sign-in…"), null, null),
         .saving => {
@@ -852,7 +857,16 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     var panel: Panel = .{
         .props = .{
             .title = title,
-            .subtitle = if (self.state.current() == .account) "Sign in to begin. Your sign-in never enters a chat." else null,
+            .subtitle = switch (self.state.current()) {
+                .account => if (self.state.entry == .onboarding) "Sign in to begin. Your sign-in never enters a chat." else "Keeps your default for new chats.",
+                .method => switch (self.state.entry) {
+                    .again => |method| if (method == .browser) "Replaces the browser login across Stores." else "Replaces the device login across Stores.",
+                    .add => "Each method replaces its shared login.",
+                    .onboarding => "Sets the default for new chats.",
+                },
+                .api => if (self.state.entry == .onboarding) "Sets the default for new chats." else "Updates this Store’s OpenAI connection.",
+                else => null,
+            },
             .unicode = self.caps.drawsUnicode(),
             .fields = fields,
             .actions = labels,
@@ -1379,11 +1393,11 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
         try page.target.set("/synthetic store");
         const account = try testingDraw(&page, ctx.alloc, width, 30);
         const text = try testingText(account, ctx.alloc);
-        try std.testing.expectEqual(@as(usize, 3), page.layout.drawn.hits.len);
+        try std.testing.expectEqual(@as(usize, 4), page.layout.drawn.hits.len);
         try std.testing.expect(std.mem.indexOf(u8, text, "Choose account") == null and std.mem.indexOf(u8, text, "Navigation") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Sign in to begin.") != null and std.mem.indexOf(u8, text, "Tab / Shift-Tab") == null);
         try std.testing.expectEqual(@as(usize, 1), account.children[0].surface.children.len);
-        const leave_hit = page.layout.drawn.hits[2];
+        const leave_hit = page.layout.drawn.hits[3];
         try std.testing.expect(leave_hit.action == .back and leave_hit.row > page.layout.drawn.hits[1].row + 1);
         try std.testing.expectEqualStrings("e", account.children[1].surface.readCell(@intCast(leave_hit.start - account.children[1].origin.col), @intCast(leave_hit.row - account.children[1].origin.row)).char.grapheme);
         try std.testing.expect(std.mem.indexOf(u8, text, "Close") == null);

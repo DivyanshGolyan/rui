@@ -1109,7 +1109,7 @@ pub const KeyList = struct {
         rows: []const ButtonRow,
         focused: ?usize = null,
         userdata: *anyopaque,
-        pressed: *const fn (*anyopaque, usize) void,
+        pressed: *const fn (*anyopaque, *vxfw.EventContext, usize) anyerror!void,
     };
 
     pub const Placed = struct { rect: Hover.Rect, id: usize, idle: bool };
@@ -1167,7 +1167,7 @@ pub const KeyList = struct {
                 if (mouse.button != .left or mouse.type != .press) return;
                 if (self.buttons) |buttons| for (self.button_rects) |placed| {
                     if (!placed.rect.contains(mouse.col, mouse.row)) continue;
-                    if (!placed.idle) buttons.pressed(buttons.userdata, placed.id);
+                    if (!placed.idle) try buttons.pressed(buttons.userdata, ctx, placed.id);
                     ctx.consumeAndRedraw();
                     return;
                 };
@@ -2016,7 +2016,7 @@ test "Panel floating list moves left so its widest label shows whole, and stays 
 test "KeyList buttons sit on their rows, apart at the right end, a click presses a live one and never an idle one, and the focused one is underlined" {
     const Presses = struct {
         last: ?usize = null,
-        fn pressed(raw: *anyopaque, id: usize) void {
+        fn pressed(raw: *anyopaque, _: *vxfw.EventContext, id: usize) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.last = id;
         }
@@ -2061,7 +2061,7 @@ test "KeyList buttons sit on their rows, apart at the right end, a click presses
 
 test "a list taller than its box keeps the focused button and the rows it reports into on screen, and a pinned notice on the bottom line" {
     const Ignore = struct {
-        fn pressed(_: *anyopaque, _: usize) void {}
+        fn pressed(_: *anyopaque, _: *vxfw.EventContext, _: usize) !void {}
     };
     var ignore: u8 = 0;
     var fields: [64]Field = undefined;

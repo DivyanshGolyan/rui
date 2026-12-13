@@ -2387,9 +2387,10 @@
       "expect": [
         "Welcome to Rui",
         "ChatGPT",
-        "API key",
+        "OpenAI API key",
+        "Custom connection",
         "esc",
-        "Sign in to begin."
+        "Sign in to begin"
       ],
       "absent": [
         "Provider: [c]",
@@ -2499,7 +2500,7 @@
         },
         {
           "mouse": {
-            "at": "API key",
+            "at": "OpenAI API key",
             "do": "click"
           }
         },
@@ -2526,6 +2527,21 @@
         "sk-secret",
         "Provider: [c]"
       ]
+    },
+    {
+      "name": "first-run-custom",
+      "note": "Custom connection starts in Base URL on first run",
+      "open": "overview",
+      "first_run": true,
+      "steps": [
+        {"wait": "Custom connection"},
+        {"keys": ["Down", "Down", "Enter"]},
+        {"wait": "Base URL"},
+        {"text": "fixture.invalid"},
+        {"wait": "fixture.invalid"}
+      ],
+      "expect": ["Base URL", "fixture.invalid", "API key", "Model ID"],
+      "absent": ["Add custom endpoint"]
     },
     {
       "name": "start-empty",
@@ -2778,11 +2794,12 @@
       "expect": [
         "Rui",
         "Notifications",
-        "Sign-in",
+        "Connections",
         "Version",
         "Keys"
       ],
       "absent": [
+        "Sign-in",
         "What shall we work on?"
       ],
       "absent_sidebar_regex": [
@@ -2816,7 +2833,7 @@
     },
     {
       "name": "settings-signin",
-      "note": "App settings Sign-in: Sign-in takes the Settings dialog's place, a ruled card above the main screen faded to the thread colour",
+      "note": "Open the Add connection chooser from Settings and inspect all three choices",
       "open": "overview",
       "steps": [
         {"wait": "Chats  Archived"},
@@ -2825,13 +2842,16 @@
         {"gone": "What shall we work on?"},
         {"keys": ["End", "Enter"]},
         {"wait": "Notifications"},
-        {"mouse": {"at": "Sign-in", "do": "click"}},
-        {"wait": "Welcome to Rui"}
+        {"mouse": {"at": "Connections", "do": "click"}},
+        {"wait": "Add connection"},
+        {"mouse": {"at": "Add connection", "do": "click"}},
+        {"wait": "Custom connection"}
       ],
       "expect": [
-        "Welcome to Rui",
+        "Add connection",
         "ChatGPT",
-        "API key",
+        "OpenAI API key",
+        "Custom connection",
         "esc"
       ],
       "absent": [
@@ -2974,7 +2994,7 @@
       "expect": [
         "Rui",
         "Notifications",
-        "Sign-in",
+        "Connections",
         "Version"
       ],
       "absent": [
@@ -3396,7 +3416,7 @@
       "expect": [
         "Rui",
         "Notifications",
-        "Sign-in",
+        "Connections",
         "Version"
       ],
       "absent": [
@@ -3453,7 +3473,7 @@
       "expect": [
         "Rui",
         "Notifications",
-        "Sign-in",
+        "Connections",
         "Version"
       ],
       "absent": [
@@ -5886,7 +5906,6 @@
             "Down",
             "Down",
             "Down",
-            "Down",
             "Enter"
           ]
         },
@@ -6002,7 +6021,6 @@
             "Down",
             "Down",
             "Down",
-            "Down",
             "Enter"
           ]
         },
@@ -6068,7 +6086,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Add server"},
         {"gone": "Reading servers"},
         {"mouse": {"at": "Add server", "do": "click"}},
@@ -6109,10 +6127,12 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
+        {"wait": "Custom connection"},
+        {"keys": ["Down", "Down", "Enter"]},
         {"wait": "Add custom endpoint"}
       ],
       "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Save connection", "Test connection"],
@@ -6127,10 +6147,12 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
+        {"wait": "Custom connection"},
+        {"keys": ["Down", "Down", "Enter"]},
         {"wait": "Add custom endpoint"},
         {"keys": ["Tab", "Tab", "Enter"]},
         {"wait": "Environment variable"}
@@ -6146,10 +6168,12 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
+        {"wait": "Custom connection"},
+        {"keys": ["Down", "Down", "Enter"]},
         {"wait": "Add custom endpoint"},
         {"mouse": {"at": "Open Responses", "do": "click"}},
         {"wait": "OpenAI Chat Completions"}
@@ -6165,10 +6189,12 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
+        {"wait": "Custom connection"},
+        {"keys": ["Down", "Down", "Enter"]},
         {"wait": "Add custom endpoint"},
         {"text": "PTY Gateway"},
         {"keys": ["Tab"]},
@@ -6188,7 +6214,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
@@ -6208,7 +6234,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
@@ -6236,7 +6262,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
@@ -6294,7 +6320,6 @@
         },
         {
           "keys": [
-            "Down",
             "Down",
             "Down",
             "Down",
@@ -6359,7 +6384,6 @@
         },
         {
           "keys": [
-            "Down",
             "Down",
             "Down",
             "Down",
@@ -6433,7 +6457,6 @@
             "Down",
             "Down",
             "Down",
-            "Down",
             "Enter"
           ]
         },
@@ -6494,7 +6517,6 @@
             "Down",
             "Down",
             "Down",
-            "Down",
             "Enter"
           ]
         },
@@ -6514,7 +6536,10 @@
         "ada@example.com",
         "just now",
         "47% used",
-        "100% used"
+        "100% used",
+        "Check",
+        "Sign in again",
+        "Sign out"
       ],
       "absent": [
         "Browsing",
@@ -6535,7 +6560,7 @@
         {"gone": "What shall we work on?"},
         {"keys": ["End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "7d 47%"},
         {"keys": ["Enter"]},
         {"wait": "47% used"},
@@ -6558,7 +6583,7 @@
         {"gone": "What shall we work on?"},
         {"keys": ["End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "7d 47%"},
         {"keys": ["Enter"]},
         {"wait": "47% used"},
@@ -9227,7 +9252,7 @@
       "first_run": true,
       "steps": [
         {"wait": "Welcome to Rui"},
-        {"mouse": {"at": "API key", "do": "click"}},
+        {"mouse": {"at": "OpenAI API key", "do": "click"}},
         {"wait": "Connect with an API key"},
         {"text": "\u001b[200~kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\u001b[201~"},
         {"wait": "Paste refused in API key"}
@@ -9630,7 +9655,7 @@
       ],
       "expect": [
         "Notifications",
-        "Sign-in",
+        "Connections",
         "Version",
         "Keys",
         "Settings",
