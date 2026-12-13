@@ -1,11 +1,12 @@
 const std = @import("std");
+const Cause = @import("write_batch.zig").CommitCause;
 const pages = @import("../os/pages.zig");
 const prefix = @import("build_options").store_metrics_prefix;
 
 pub const enabled = @import("wire/mysql_connection.zig").metrics_enabled;
 
 pub const Counters = extern struct {
-    version: u64 = 1,
+    version: u64 = 2,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -13,6 +14,7 @@ pub const Counters = extern struct {
     calls: u64 = 0,
     query_ns: u64 = 0,
     groups: [66]u64 = @splat(0),
+    causes: [std.enums.values(Cause).len]u64 = @splat(0),
 
     pub fn create(io: std.Io) !*Counters {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -32,6 +34,7 @@ pub const Counters = extern struct {
 };
 
 pub const Group = struct {
+    cause: Cause = .standalone,
     calls: usize = 0,
     saved: usize = 0,
     with_writes: bool = false,
@@ -57,6 +60,7 @@ pub const Group = struct {
 
     pub fn committed(self: *Group, counters: *Counters) void {
         counters.commits += 1;
+        counters.causes[@backingInt(self.cause)] += 1;
         counters.inline_commits += @intFromBool(self.with_writes);
         counters.calls += self.calls;
         counters.groups[@min(self.calls, counters.groups.len - 1)] += 1;
@@ -120,4 +124,20 @@ test "MySQL metrics count only surviving model calls at confirmation across roll
             }
         }
     }
+}
+
+test "MySQL metrics count one cause per confirmation independently of inline delivery" {
+    var counters: Counters = .{};
+    var group: Group = .{};
+    for (std.enums.values(Cause)) |cause| {
+        for (std.enums.values(Group.Delivery)) |delivery| {
+            group.control(.begin);
+            group.cause = cause;
+            group.sending(delivery);
+            group.committed(&counters);
+        }
+        try std.testing.expectEqual(2, counters.causes[@backingInt(cause)]);
+    }
+    try std.testing.expectEqual(counters.causes.len, counters.inline_commits);
+    try std.testing.expectEqual(2 * counters.causes.len, counters.commits);
 }

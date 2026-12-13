@@ -54,6 +54,8 @@ const rsql = @import("rsql.zig");
 const store_access = @import("access.zig");
 const agents_md_domain = @import("domain/agents_md.zig");
 const write_batch = @import("write_batch.zig");
+const CommitCause = write_batch.CommitCause;
+const measuring = @import("mysql_metrics.zig").enabled;
 const pass_plan = @import("pass_plan.zig");
 const transition = @import("transition.zig");
 const Access = store_access.Access;
@@ -587,19 +589,19 @@ pub const Store = struct {
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        if (!self.queue().owned()) return self.queue().run(settleHeld, .{self});
-        return settleHeld(self);
+        if (!self.queue().owned()) return self.queue().run(settleHeld, .{ self, CommitCause.settle });
+        return settleHeld(self, .settle);
     }
 
-    fn settleHeld(self: *Store) error{StoreFenced}!void {
-        if (settleForObservation(self) != .durable) return error.StoreFenced;
+    fn settleHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
+        if (settleForObservation(self, cause) != .durable) return error.StoreFenced;
     }
 
-    fn settleForObservation(self: *Store) Queue.Settlement {
+    fn settleForObservation(self: *Store, cause: CommitCause) Queue.Settlement {
         self.rewindLost();
         if (self.redoPending() and self.queue().defers()) return .failed;
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
-        const ticket = self.requestDurable() orelse return .failed;
+        const ticket = self.requestDurable(cause) orelse return .failed;
         return if (self.syncer().wait(ticket)) .durable else .failed;
     }
 
@@ -638,7 +640,7 @@ pub const Store = struct {
     }
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closeGroupHeld, .{self});
+        return self.queue().run(closeGroupHeld, .{ self, CommitCause.explicit_close });
     }
 
     pub fn closePass(self: *Store) error{StoreFenced}!void {
@@ -646,21 +648,21 @@ pub const Store = struct {
     }
 
     fn closePassHeld(self: *Store) error{StoreFenced}!void {
-        try closeGroupHeld(self);
+        try closeGroupHeld(self, .pass_end);
         if (!self.redoPending()) self.loss().redo_alone = false;
     }
 
-    fn closeGroupHeld(self: *Store) error{StoreFenced}!void {
+    fn closeGroupHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
         std.debug.assert(self.queue().owned());
         self.rewindLost();
         if (!write_batch.outlived(self.batch)) return;
-        if (finishBatch(self, false)) return;
+        if (finishGroup(self, null, cause)) return;
         self.rewindLost();
         return error.StoreFenced;
     }
 
-    fn requestDurable(self: *Store) ?Ticket {
-        closeGroupHeld(self) catch if (self.isFenced()) return null;
+    fn requestDurable(self: *Store, cause: CommitCause) ?Ticket {
+        closeGroupHeld(self, cause) catch if (self.isFenced()) return null;
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
@@ -1779,14 +1781,14 @@ pub const Store = struct {
         const entry = try enter(self, .none);
         defer entry.release();
         if (watch) |known| {
-            if (ticket == null or !self.durable(ticket.?)) try self.settle();
+            if (ticket == null or !self.durable(ticket.?)) try self.settleHeld(.action_handoff);
             if (self.admissionStillHolds(&known.session, known.generation)) return known;
         }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const generation = self.recordedGeneration();
         const facts = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
-        if (ticket == null or !self.durable(ticket.?)) try self.settle();
+        if (ticket == null or !self.durable(ticket.?)) try self.settleHeld(.action_handoff);
         return facts;
     }
 
@@ -2400,7 +2402,7 @@ pub const Store = struct {
         const entry = try enter(self, .none);
         defer entry.release();
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
-        if (!self.durable(ticket)) try self.settle();
+        if (!self.durable(ticket)) try self.settleHeld(.model_handoff);
     }
 
     pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
@@ -2410,7 +2412,7 @@ pub const Store = struct {
     fn durableTicketHeld(self: *Store) error{StoreFenced}!Ticket {
         if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
         if (write_batch.outlived(self.batch) and self.queue().defers()) return self.syncer().askUncommitted(self.commitGeneration());
-        return self.requestDurable() orelse error.StoreFenced;
+        return self.requestDurable(.queue_observation) orelse error.StoreFenced;
     }
 
     pub fn durable(self: *Store, ticket: Ticket) bool {
@@ -3032,7 +3034,10 @@ pub fn commitsWithWrites(self: *Store) bool {
     const state = self.batch;
     const armed = self.engine.commitArmed();
     if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
-    return write_batch.commitsWithWrites(state, armed, self.groupFacts());
+    const facts = self.groupFacts();
+    const inline_commit = write_batch.commitsWithWrites(state, armed, facts);
+    if (measuring and inline_commit and self.engine == .mysql) self.engine.mysql.state.group.cause = write_batch.barrier(facts).?;
+    return inline_commit;
 }
 
 pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
@@ -3114,7 +3119,14 @@ fn startBatch(context: *anyopaque) void {
 
 fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     const self: *Store = @ptrCast(@alignCast(context));
-    const plan = write_batch.finish(self.batch, if (may_hold) self.groupFacts() else null);
+    return finishGroup(self, if (may_hold) self.groupFacts() else null, .retry);
+}
+
+fn finishGroup(self: *Store, offer: ?write_batch.Group, forced: CommitCause) bool {
+    const plan = write_batch.finish(self.batch, offer);
+    if (measuring and plan.result == .commit and self.engine == .mysql) {
+        self.engine.mysql.state.group.cause = if (offer) |facts| write_batch.barrier(facts).? else forced;
+    }
     defer {
         if (plan.result != .hold) {
             self.identities().taken = .empty;
@@ -3225,7 +3237,7 @@ fn clearTouchOracleForTesting(self: *Store) void {
 
 fn settleBatch(context: *anyopaque) Queue.Settlement {
     const self: *Store = @ptrCast(@alignCast(context));
-    return self.settleForObservation();
+    return self.settleForObservation(.queue_observation);
 }
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
