@@ -5,6 +5,7 @@ import secrets
 import shlex
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import loop_cost
@@ -63,7 +64,7 @@ def validate(run, engine, lost=0, workload='bench'):
                 or not 0 < window.get('agents', 0) <= run['agents']
                 or window.get('calls_per_s') != calls / mixed_workload.SECONDS
                 or sum(window.get('responses', {}).values()) != calls
-                or {k: v['n'] for k, v in window['turnaround_ms'].items()}
+                or Counter({k: v['n'] for k, v in window['turnaround_ms'].items()}) + Counter(window.get('flush_overlaps', {}))
                 != {k: v for k, v in window['responses'].items() if k != 'answer'}):
             raise ValueError(f'expected a complete {mixed_workload.SECONDS}-second mixed workload')
     elif (run['turns'], run['calls']) != (2, 8000):

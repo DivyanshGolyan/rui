@@ -76,6 +76,16 @@ class StoreLinuxTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             linux.validate(run, 'mysql', lost=1, workload='mixed')
 
+    def test_cross_connection_overlaps_account_for_excluded_samples(self):
+        run = self.mixed_run(9000)
+        run['window']['turnaround_ms']['bash']['n'] -= 1
+        run['window']['flush_overlaps'] = {'bash': 1}
+        linux.validate(run, 'mysql', workload='mixed')
+        for incorrect in ({}, {'skill': 1}, {'bash': 2}):
+            run['window']['flush_overlaps'] = incorrect
+            with self.assertRaises(ValueError):
+                linux.validate(run, 'mysql', workload='mixed')
+
     def test_accelerated_workload_accepts_different_verified_totals(self):
         for total in (9100, 9200):
             run = self.mixed_run(total) | {'profile': 'mixed-2x'}

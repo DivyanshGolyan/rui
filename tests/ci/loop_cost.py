@@ -237,6 +237,7 @@ def per_call(run: dict) -> dict:
         window = run['window']
         row.pop('connection_ms_per_call', None)
         row.pop('modeled_3ms_commit_ms_per_call', None)
+        row['flush_overlaps'] = sum(window.get('flush_overlaps', {}).values())
         row['window_agents'] = window['agents']
         row['window_calls_per_s'] = window['calls_per_s']
         row['provider_late_ms_p95'] = window['provider_late_ms']['p95']
@@ -330,10 +331,10 @@ class Model(socketserver.ThreadingTCPServer):
         events = sse_events(response_id, not request.last_call, profile, call)
         return response_id, [events, 0, b'', request, started if call else time.monotonic(), call]
 
-    def answered(self, request, call, started):
+    def answered(self, request, call, started, flushed=None):
         with self.lock:
             if call:
-                self.window.sent(request.agent, call, started, time.monotonic())
+                self.window.sent(request.agent, call, started, flushed)
             done = self.turn_done.get(request.agent)
         if request.last_call and done is not None:
             done.set()
@@ -380,8 +381,10 @@ class Stream(socketserver.BaseRequestHandler):
                         server.answered(request, call, started)
             if out := conn.data_to_send():
                 sock.sendall(out)
-            for result in finished:
-                server.answered(*result)
+            if finished:
+                flushed = time.monotonic()
+                for result in finished:
+                    server.answered(*result, flushed)
             sock.settimeout(None if wake is None else max(0.001, wake - time.monotonic()))
             try:
                 data = sock.recv(65536)

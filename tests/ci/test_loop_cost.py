@@ -304,6 +304,35 @@ class MixedWorkloadTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window.verify(invalid)
 
+    def test_followups_match_their_proposal_even_when_flush_reports_arrive_late(self):
+        mixed = loop_cost.mixed_workload
+        for late in (False, True):
+            for overlap in (False, True):
+                with self.subTest(late=late, overlap=overlap):
+                    window = mixed.Window(1)
+                    window.start(0)
+                    window.plans[0] = iter(mixed.Call(1, 2, 20, name, 0, 50) for name in ('bash', 'skill'))
+                    end = window.end
+                    first = window.request(0, end - 8, 'r1')
+                    sent = end - 4 if overlap else end - 6
+                    if not late:
+                        window.sent(0, first, end - 8, sent)
+                    second = window.request(0, end - 5, 'r2')
+                    if not late:
+                        window.sent(0, second, end - 5, end - 3)
+                    answer = window.request(0, end + 1, 'r3')
+                    window.sent(0, answer, end + 1, end + 1)
+                    if late:
+                        window.sent(0, second, end - 5, end - 3)
+                        window.sent(0, first, end - 8, sent)
+                    result = window.result()
+                    self.assertEqual(result['turnaround_ms']['skill']['p50'], 4000)
+                    self.assertEqual(result['flush_overlaps'], {'bash': 1} if overlap else {})
+                    if overlap:
+                        self.assertNotIn('bash', result['turnaround_ms'])
+                    else:
+                        self.assertEqual(result['turnaround_ms']['bash']['p50'], 1000)
+
     def test_mixed_comparison_reports_window_not_a_latency_or_regression_gate(self):
         sample = run(profile='mixed', turns=None, window={'agents': 25, 'calls_per_s': 15, 'provider_late_ms': {'p95': 4},
                                                       'turnaround_ms': {'bash': {'p50': 30}}})

@@ -16,6 +16,7 @@ class Call(NamedTuple):
     tool: str | None
     delay: float
     output_bytes: int
+    response_id: str | None = None
 
     def paced(self, speed):
         return self._replace(first_s=self.first_s / speed, duration_s=self.duration_s / speed, delay=self.delay / speed)
@@ -73,8 +74,9 @@ class Window:
         self.offsets = [next(plan) for plan in self.plans]
         self.expected = {}
         self.responses = 0
-        self.last = {}
-        self.gaps = collections.defaultdict(list)
+        self.pending = {}
+        self.followups = {}
+        self.flushed = {}
         self.participants = set()
         self.counts = collections.Counter()
         self.late_ms = []
@@ -84,13 +86,13 @@ class Window:
         self.end = self.begin + SECONDS
 
     def request(self, agent, now, response_id):
-        if agent in self.last:
-            tool, sent = self.last.pop(agent)
-            if self.begin <= sent < self.end:
-                self.gaps[tool].append((now - sent) * 1000)
+        if agent in self.pending:
+            self.followups[self.pending.pop(agent)] = now
         call = Call(0, 0, 128, None, 0, 0) if now >= self.end else next(self.plans[agent])
+        if call.tool:
+            self.pending[agent] = response_id
         self.expected[response_id] = 'tool_proposals\tsucceeded' if call.tool else 'answer\t-'
-        return call
+        return call._replace(response_id=response_id)
 
     def verify(self, rows):
         outcomes = rows.splitlines()
@@ -100,20 +102,28 @@ class Window:
     def sent(self, agent, call, started, now):
         self.responses += 1
         kind = 'bash_wait' if call.delay else call.tool or 'answer'
-        if call.tool:
-            self.last[agent] = kind, now
         if self.begin <= now < self.end:
+            if call.tool:
+                self.flushed[call.response_id] = kind, now
             self.participants.add(agent)
             self.counts[kind] += 1
             self.late_ms.append(1000 * (now - started - call.duration_s))
 
     def result(self):
         count = sum(self.counts.values())
-        if not count or self.last:
+        if not count or self.pending or self.responses != len(self.expected):
             raise ValueError('empty window or unfinished tool follow-ups')
-        return {'seconds': SECONDS, 'agents': len(self.participants), 'calls': count, 'calls_per_s': count / SECONDS, 'responses': dict(self.counts),
+        gaps = collections.defaultdict(list)
+        overlaps = collections.Counter()
+        for response_id, (kind, sent) in self.flushed.items():
+            gap = self.followups[response_id] - sent
+            if gap < 0:
+                overlaps[kind] += 1
+            else:
+                gaps[kind].append(1000 * gap)
+        return {'flush_overlaps': dict(overlaps), 'seconds': SECONDS, 'agents': len(self.participants), 'calls': count, 'calls_per_s': count / SECONDS, 'responses': dict(self.counts),
                 'provider_late_ms': distribution(self.late_ms),
-                'turnaround_ms': {k: distribution(v) for k, v in self.gaps.items()}}
+                'turnaround_ms': {k: distribution(v) for k, v in gaps.items()}}
 
 
 def distribution(values):
