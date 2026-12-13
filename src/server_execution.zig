@@ -2305,10 +2305,9 @@ fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
             if (service.timeout_action) |action| {
                 run.shared.probes.traceActionDeadline("bash_deadline_serviced", action.deadline_ns, action.signal_failed, active.attempt.binding);
             }
-            if (service.leader_observed != .none) run.shared.probes.traceAction("bash_exit_observed", active.attempt.binding);
-            if (service.leader_observed == .open_pipes) {
-                run.shared.probes.traceAction("bash_leader_observed_with_open_pipes", active.attempt.binding);
-                if (comptime test_pause.enabled) reachAction(run, .action_bash_exit_observed, active.attempt.binding);
+            run.shared.probes.traceBashExit(service.leader_observed, active.attempt.binding);
+            if (comptime test_pause.enabled) {
+                if (service.leader_observed == .open_pipes) reachAction(run, .action_bash_exit_observed, active.attempt.binding);
             }
             if (service.fault) |err| {
                 made_progress = failBash(run, slot, "Bash process service", err) or made_progress;

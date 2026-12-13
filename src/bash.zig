@@ -567,11 +567,22 @@ pub const Execution = struct {
         signal_failed: bool,
     };
 
+    pub const LeaderObservation = enum {
+        none,
+        open_pipes,
+        closed_pipes,
+
+        fn from(observed: bool, pipes_closed: bool) LeaderObservation {
+            if (!observed) return .none;
+            return if (pipes_closed) .closed_pipes else .open_pipes;
+        }
+    };
+
     pub const ServiceResult = struct {
         cleanup: ?CleanupObservation,
         made_progress: bool,
         retired: bool,
-        leader_observed: enum { none, open_pipes, closed_pipes },
+        leader_observed: LeaderObservation,
         timeout_action: ?TimeoutAction,
         fault: ?anyerror,
     };
@@ -653,7 +664,7 @@ pub const Execution = struct {
         return .{
             .made_progress = made_progress,
             .retired = self.retired(),
-            .leader_observed = if (!leader_observed) .none else if (self.lifecycle.view().pipes_closed) .closed_pipes else .open_pipes,
+            .leader_observed = LeaderObservation.from(leader_observed, self.lifecycle.view().pipes_closed),
             .timeout_action = timeout_action,
             .cleanup = cleanup,
             .fault = fault,
@@ -1439,6 +1450,13 @@ test "one batch answers each group check as its own probe would" {
     try std.testing.expect(single[0]);
     try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(probes[0].leader, &probes[0].observation));
     try std.testing.expectEqual(@as(c_int, 1), rui_bash_reap(probes[1].leader, &probes[1].observation));
+}
+
+test "leader exit reports pipe state only on the observing service pass" {
+    const Observation = Execution.LeaderObservation;
+    for ([_]bool{ false, true }) |closed| try std.testing.expectEqual(Observation.none, Observation.from(false, closed));
+    try std.testing.expectEqual(Observation.open_pipes, Observation.from(true, false));
+    try std.testing.expectEqual(Observation.closed_pipes, Observation.from(true, true));
 }
 
 test "service acts on its service-time observation rather than an earlier one" {

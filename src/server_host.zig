@@ -921,6 +921,12 @@ pub const Probes = struct {
         self.writeTrace(&trace, &publication);
     }
 
+    pub fn traceBashExit(self: *Probes, observation: bash.Execution.LeaderObservation, binding: store_module.ActionAttemptBinding) void {
+        if (observation == .none) return;
+        self.traceAction("bash_exit_observed", binding);
+        if (observation == .open_pipes) self.traceAction("bash_leader_observed_with_open_pipes", binding);
+    }
+
     pub inline fn traceAction(self: *Probes, phase: []const u8, binding: store_module.ActionAttemptBinding) void {
         if (self.hooks.phase_trace) self.writeActionTrace(phase, binding);
     }
