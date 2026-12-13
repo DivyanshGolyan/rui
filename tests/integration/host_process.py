@@ -116,7 +116,7 @@ OBSERVATION_LIMITS = {"list": 2 * (102 + 42), "status": 3 * (12 + 40 + 20) + 2 +
                       "interrupt": 1, "recovery": 2 * 4 + 2, "managed": 9,
                       "bash_cleanup": 6 * 3 + 3 * 321 + 601 + 201 + 6,
                       "bash_pipes": 1 + 2,
-                      "request_wait": 64}
+                      "request_wait": 64, "mixed_timing": 1_000_000}
 OBSERVATION_STATE_BYTES = 5 * 8
 OBSERVATION_SEALED = 1 << 63
 OBSERVATION_FIELDS = {
@@ -162,6 +162,10 @@ OBSERVATION_FIELDS = {
     39: "temp_store",
     40: "busy_timeout_ms",
     41: "journal_mode",
+    42: "queued_after",
+    43: "requested_ns",
+    44: "acquired_ns",
+    45: "released_ns",
 }
 
 
@@ -264,8 +268,8 @@ class _Observations:
         with self.condition:
             assert len(self.records) + len(self.pending_records) < self.limit, "observation population exceeded fixture bound"
             assert sequence > len(self.records) and sequence not in self.pending_records, "duplicate observation sequence"
-            assert all(item["run"] == record["run"] for item in self.records), "mixed observation runs"
-            assert all(item["run"] == record["run"] for item in self.pending_records.values()), "mixed observation runs"
+            previous = self.records[0] if self.records else next(iter(self.pending_records.values()), None)
+            assert previous is None or previous["run"] == record["run"], "mixed observation runs"
             self.pending_records[sequence] = record
             while len(self.records) + 1 in self.pending_records:
                 self.records.append(self.pending_records.pop(len(self.records) + 1))

@@ -8,7 +8,7 @@ const TestHold = struct {
     var before_sealed_loss: ?*const fn () void = null;
 };
 
-pub const Plan = enum { control, control_peers, status, stop, list, transport, dispatch, interrupt, recovery, managed, bash_cleanup, bash_pipes, execution, sqlite, request_wait };
+pub const Plan = enum { control, control_peers, status, stop, list, transport, dispatch, interrupt, recovery, managed, bash_cleanup, bash_pipes, execution, sqlite, request_wait, mixed_timing };
 pub const record_bytes = 512; // POSIX minimum atomic pipe-write size.
 const header_bytes = 28;
 const Shared = extern struct {
@@ -63,6 +63,10 @@ const FieldId = enum(u8) {
     temp_store = 39,
     busy_timeout_ms = 40,
     journal_mode = 41,
+    queued_after = 42,
+    requested_ns = 43,
+    acquired_ns = 44,
+    released_ns = 45,
 };
 const Record = struct {
     rui_test_phase: Text,
@@ -107,6 +111,10 @@ const Record = struct {
     temp_store: ?Int(i64) = null,
     busy_timeout_ms: ?Int(i64) = null,
     journal_mode: ?Text = null,
+    queued_after: ?Text = null,
+    requested_ns: ?Text = null,
+    acquired_ns: ?Text = null,
+    released_ns: ?Text = null,
 };
 
 comptime {
@@ -182,6 +190,34 @@ pub const Publication = struct {
 };
 
 fn selected(self: *Self, phase: []const u8, subject: ?[]const u8) bool {
+    if (self.plan == .mixed_timing) {
+        inline for (.{
+            "model_settlement_committed",
+            "bash_prepare_start",
+            "bash_prepared",
+            "bash_durable",
+            "bash_handoff_committed",
+            "bash_exit_observed",
+            "bash_retired",
+            "bash_result_returned",
+            "bash_parked",
+            "provider_completion_removed",
+            "model_admitted",
+            "preparation_started",
+            "preparation_completed",
+            "model_preparation_released",
+            "preparation_advance_started",
+            "preparation_advance_completed",
+            "model_page_start",
+            "model_page_end",
+            "model_auth_start",
+            "model_parked",
+            "model_durable",
+        }) |name| {
+            if (std.mem.eql(u8, phase, name)) return true;
+        }
+        return false;
+    }
     if (self.plan == .request_wait) return std.mem.eql(u8, phase, "request_observation_full") or
         std.mem.eql(u8, phase, "request_observation_tier1") or
         std.mem.eql(u8, phase, "request_observation_tier2");
@@ -384,6 +420,7 @@ test "private owner observations preserve selected custody through SIGKILL" {
             .managed => "codex_transfer",
             .execution => "settlement_complete",
             .sqlite => "sqlite_diagnostic",
+            .mixed_timing => "model_admitted",
             .request_wait => "request_observation_tier2",
             .list, .transport, .status, .stop => "connection_resources_released",
         };
@@ -452,6 +489,7 @@ test "private owner observations seal admission without forgiving held or late p
             .managed => "codex_transfer",
             .execution => "settlement_complete",
             .sqlite => "sqlite_diagnostic",
+            .mixed_timing => "model_admitted",
             .request_wait => "request_observation_tier2",
             .list, .transport, .status, .stop => "connection_resources_released",
         };

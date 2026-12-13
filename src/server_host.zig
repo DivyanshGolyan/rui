@@ -652,6 +652,7 @@ pub const Probes = struct {
     pub fn writeTrace(self: *Probes, trace: *protocol.DiagnosticBuffer, publication: *?TestObservation.Publication) void {
         if (!self.hooks.phase_trace) return;
         if (publication.*) |*value| value.record(trace.slice());
+        if (self.hooks.observation_plan == .mixed_timing and self.observation != null) return;
         if (!stderr.tryAcquire()) {
             self.trace_lost.store(true, .release);
             return;

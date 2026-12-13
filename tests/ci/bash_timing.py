@@ -1,4 +1,3 @@
-import json
 from collections import defaultdict
 from itertools import pairwise
 
@@ -23,16 +22,13 @@ def _distribution(values):
     return distribution(values) | {'mean': sum(values) / len(values)} if values else {'n': 0}
 
 
-def _read(lines, operations):
+def _read(events, operations):
     traces = defaultdict(dict)
     depths = {}
     admissions = {}
     lost = False
-    for line in lines:
-        if 'rui_test_phase' not in line:
-            continue
+    for event in events:
         try:
-            event = json.loads(line)
             phase = event['rui_test_phase']
             lost |= event.get('trace_lost') is True
             if phase not in (*PHASES, 'bash_parked', REMOVED, *MODEL_PHASES):
@@ -171,9 +167,9 @@ def _slot(traces, begin, end, first, last):
                 observed_fraction=fraction, fraction=None if incomplete or overlaps else fraction)
 
 
-def summarize(lines, window, response_ids):
+def summarize(events, window, response_ids):
     begin, end = round(window.begin * 1e9), round(window.end * 1e9)
-    traces, depths, admissions, lost = _read(lines, set(response_ids.values()))
+    traces, depths, admissions, lost = _read(events, set(response_ids.values()))
     groups = {'bash': [], 'bash_wait': []}
     slot_ops = {response_ids[rid] for rid in window.all_bash}
     for rid, (kind, sent) in window.flushed.items():
@@ -192,3 +188,18 @@ def summarize(lines, window, response_ids):
             'queue_expected_all': len(response_ids),
             'queue_valid_all': sum(traces[op][REMOVED] is not None for op in depths),
             'queued_after': _distribution(queue)}
+
+
+def checked(events, window, operations):
+    result = summarize(events, window, operations)
+    if result['trace_lost'] or result['queue_valid_all'] != len(operations):
+        raise ValueError('Incomplete completion observations')
+    model = result['model']
+    if (result['slot']['fraction'] is None or model['slot']['fraction'] is None
+            or not model['valid'] or model['valid'] != model['expected']):
+        raise ValueError('Incomplete preparation observations')
+    for kind in ('bash', 'bash_wait'):
+        group = result[kind]
+        if group['valid'] != group['expected'] or group['ms']['result_to_admission']['n'] != group['expected']:
+            raise ValueError(f'Incomplete {kind} follow-up observations')
+    return result

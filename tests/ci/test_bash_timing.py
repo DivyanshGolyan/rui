@@ -1,12 +1,12 @@
 import json
 import unittest
 
-from bash_timing import summarize
+from bash_timing import checked, summarize
 from mixed_workload import Window
 
 
 def event(op, phase, ms, **fields):
-    return json.dumps(dict(operation=str(op), rui_test_phase=phase, at_ns=str(ms * 1_000_000), **fields)) + '\n'
+    return dict(operation=str(op), rui_test_phase=phase, at_ns=str(ms * 1_000_000), **fields)
 
 
 def phases(op, start):
@@ -48,9 +48,8 @@ class BashTiming(unittest.TestCase):
         self.assertEqual(slow['ms']['parked']['p95'], 3)
         self.assertEqual(slow['ms']['result_to_next_request']['p50'], 1009)
 
-    def test_partial_stderr_preserves_only_valid_samples(self):
-        lines = ['noise', '{"rui_test_phase":', '["rui_test_phase"]']
-        lines += [event(1, 'unrelated', 1099, trace_lost=True)]
+    def test_partial_capture_preserves_only_valid_samples(self):
+        lines = [event(1, 'unrelated', 1099, trace_lost=True)]
         lines += self.call(1, 1100)[:-1]
         lines += self.call(2, 1200) + [event(2, 'bash_parked', 1211)]
         lines += self.call(3, 1300, duration=35)
@@ -127,7 +126,11 @@ class BashTiming(unittest.TestCase):
             ('preparation_advance_started', 1015), ('preparation_advance_completed', 1017),
             ('preparation_completed', 1018), ('model_auth_start', 1019), ('model_preparation_released', 1021),
             ('model_parked', 1022), ('model_durable', 1030)))
-        model = summarize(lines, self.window, self.ids)['model']
+        complete = lines + [event(1, 'provider_completion_removed', 1040, queued_after=0)]
+        model = checked(complete, self.window, self.ids)['model']
+        for broken in (lines, complete[1:], complete + [complete[-1]], complete + [dict(lines[0], trace_lost=True)]):
+            with self.assertRaises(ValueError):
+                checked(broken, self.window, self.ids)
         self.assertEqual(model['slot']['fraction'], .021)
         self.assertEqual(model['valid'], 1)
         self.assertEqual({k: v['mean'] for k, v in model['ms'].items()}, {

@@ -36,7 +36,7 @@ FIELDS = (
     "process_memory_current_bytes", "process_memory_highwater_bytes", "cache_used_bytes",
     "cache_spills", "hard_heap_limit_bytes", "page_size_bytes", "cache_size_setting",
     "cache_spill_threshold", "mmap_size_bytes", "synchronous", "temp_store", "busy_timeout_ms",
-    "journal_mode",
+    "journal_mode", "queued_after", "requested_ns", "acquired_ns", "released_ns",
 )
 
 

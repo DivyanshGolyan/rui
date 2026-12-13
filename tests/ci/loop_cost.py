@@ -529,27 +529,18 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         args = [rui, "host", "serve", "--store", store, "--set", "providers={}",
                 "--set", f"providers.codex.endpoint=https://localhost:{model.server_address[1]}/responses",
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={root / 'cert.pem'}"]
-        if trace:
-            args.append('--test-phase-trace')
         if host_cpus is not None:
             os.sched_setaffinity(0, host_cpus)
         try:
             host, ready = host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"},
-                                                           timeout=60)
+                                                           observations="mixed_timing" if trace else None, timeout=60)
         finally:
             if workload_cpus is not None:
                 os.sched_setaffinity(0, workload_cpus)
-        drains = cleanup.enter_context(contextlib.ExitStack())
         serving = cleanup.enter_context(contextlib.ExitStack())
         serving.callback(host_process.stop_process, host, timeout=120)
         for stream, name in ((host.stdout, "stdout"), (host.stderr, "stderr")):
-            path = root / f"host.{name}"
-            if trace and name == 'stderr':
-                reader = drains.enter_context(os.fdopen(os.dup(stream.fileno()), 'rb'))
-                trace_pool = drains.enter_context(concurrent.futures.ThreadPoolExecutor(1))
-                diagnostics = trace_pool.submit(drain, reader, path)
-            else:
-                threading.Thread(target=drain, args=(stream, path), daemon=True).start()
+            threading.Thread(target=drain, args=(stream, root / f"host.{name}"), daemon=True).start()
         threading.Thread(target=model.serve_forever, daemon=True).start()
         cleanup.callback(model.shutdown)
         configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
@@ -653,9 +644,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 rows = mysql.sql(f"SELECT response_id,operation_id FROM {mysql.database}.model_call")
                 operations = {rid: int(op) for rid, op in (row.split('\t') for row in rows.splitlines())}
                 serving.close()
-                diagnostics.result(timeout=30)
-                with (root / 'host.stderr').open(errors='replace') as lines:
-                    run['bash_timing'] = bash_timing.summarize(lines, window, operations)
+                run['bash_timing'] = bash_timing.checked(host.rui_observations.records, window, operations)
         return run
 
 
