@@ -6,7 +6,7 @@ const prefix = @import("build_options").store_metrics_prefix;
 pub const enabled = @import("../wire/mysql_connection.zig").metrics_enabled;
 
 pub const Counters = extern struct {
-    version: u64 = 2,
+    version: u64 = 3,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,

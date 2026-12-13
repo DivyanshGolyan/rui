@@ -228,9 +228,12 @@ pub const CommitCause = enum(u8) {
     settle,
     action_handoff,
     model_handoff,
-    pass_end,
+    pass_idle,
     explicit_close,
     retry,
+    pass_cap,
+    pass_ending,
+    pass_redo,
 };
 
 pub fn barrier(g: Group) ?CommitCause {

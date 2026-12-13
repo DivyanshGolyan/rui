@@ -130,3 +130,20 @@ class WireCostTest(unittest.TestCase):
                 changed[75] += change
                 with self.assertRaisesRegex(ValueError, 'causes'):
                     mysql_cost.wire_delta(before, changed, 5, 10)
+
+    def test_pass_reasons_replace_the_old_total_only_in_the_raw_histogram(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counts = [41, 401, 10, 6, 5, 2_000_000, 6, 3, 1] + [0] * 63
+            reasons = [0] * 12 + [4, 0, 0, 3, 2, 1]
+            (root / '77.mysql').write_bytes(struct.pack('=91Q', 3, *counts, *reasons))
+            after = mysql_cost.read_wire(root, 77)
+            cost = mysql_cost.wire_delta([0] * len(after), after, 5, 10)
+            self.assertNotIn('pass_end', cost['commit_causes'])
+            self.assertEqual(sum(cost['commit_causes'].values()), 10)
+            row = mysql_cost.per_call(cost, 5)
+            for name, value in [('idle', 0.8), ('cap', 0.6), ('ending', 0.4), ('redo', 0.2), ('end', 2)]:
+                self.assertEqual(row[f'commit_pass_{name}_per_call'], value)

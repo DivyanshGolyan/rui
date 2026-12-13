@@ -642,12 +642,17 @@ pub const Store = struct {
         return self.queue().run(closeGroupHeld, .{ self, CommitCause.explicit_close });
     }
 
-    pub fn closePass(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closePassHeld, .{self});
+    pub fn closePass(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
+        return self.queue().run(closePassHeld, .{ self, reason });
     }
 
-    fn closePassHeld(self: *Store) error{StoreFenced}!void {
-        try closeGroupHeld(self, .pass_end);
+    fn closePassHeld(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
+        try closeGroupHeld(self, switch (reason) {
+            .idle => .pass_idle,
+            .cap => .pass_cap,
+            .ending => .pass_ending,
+            .redo => .pass_redo,
+        });
         if (!self.redoPending()) self.loss().redo_alone = false;
     }
 

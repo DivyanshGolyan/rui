@@ -1356,8 +1356,8 @@ const NativeTurn = struct {
         return self.run.shared.lifecycle.executionEnding();
     }
 
-    pub fn closePass(self: *NativeTurn) bool {
-        self.run.shared.store.closePass() catch |err| {
+    pub fn closePass(self: *NativeTurn, reason: execution_turn.PassEnd) bool {
+        self.run.shared.store.closePass(reason) catch |err| {
             if (self.run.shared.store.redoPending()) return true;
             self.fenced = true;
             self.run.shared.lifecycle.fenceDispatch("pass group commit", err);
