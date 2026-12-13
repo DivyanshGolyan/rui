@@ -229,6 +229,35 @@ pub const State = struct {
         };
     }
 
+    pub fn setsDefault(self: State) bool {
+        return self.entry == .onboarding;
+    }
+
+    pub fn endpointForForm(self: State, action: Action, opening: bool) ?ApiDestination {
+        return if (self.page == .api and (action == .choose or opening)) self.destination else null;
+    }
+
+    pub fn offers(self: State, control: Control) bool {
+        return std.mem.indexOfScalar(Control, self.controls(), control) != null;
+    }
+
+    pub fn canSwitchMethod(self: State) bool {
+        return self.entry != .again;
+    }
+
+    pub fn subtitle(self: State) ?[]const u8 {
+        return switch (self.page) {
+            .account => if (self.setsDefault()) "Sign in to begin. Your sign-in never enters a chat." else "Keeps your default for new chats.",
+            .method => switch (self.entry) {
+                .again => |method| if (method == .browser) "Replaces the browser login across Stores." else "Replaces the device login across Stores.",
+                .add => "Each method replaces its shared login.",
+                .onboarding => "Sets the default for new chats.",
+            },
+            .api => if (self.setsDefault()) "Sets the default for new chats." else "Updates OpenAI for this Store.",
+            else => null,
+        };
+    }
+
     pub fn current(self: State) Page {
         return self.page;
     }

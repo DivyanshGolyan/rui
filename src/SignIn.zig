@@ -243,7 +243,7 @@ fn runAttempt(self: *Self) !Published {
 fn activatePublished(self: *Self, connection: ?host_start.ConnectionSave) Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
-    const plan = self.run.activationPlan(&connection, frozen.provider, frozen.entry) orelse return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection };
+    const plan = self.run.activationPlan(&connection, frozen.provider, frozen.set_default) orelse return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection };
     const defaults: anyerror!void = if (plan.save_defaults) preferences.saveProviderAfterLogin(init_.environ_map.get("HOME") orelse "", frozen.provider) else {};
     return .{ .defaults = defaults, .activation = self.activate.?(init_, frozen.intent, plan.intended), .connection = connection };
 }
@@ -400,7 +400,7 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
         .account => |provider| {
             var intent = self.selectors;
             intent.provider = intent.provider orelse @tagName(provider);
-            self.run.frozen = .{ .entry = self.state.entry, .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+            self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
         },
         .form => if (!try self.freezeForm()) return false,
     }
@@ -436,7 +436,7 @@ fn freezeForm(self: *Self) !bool {
     if (self.target.slice().len != 0) intent.store = self.target.slice();
     intent.provider = "openai";
     intent.model = model;
-    self.run.frozen = .{ .entry = self.state.entry, .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
+    self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
     return true;
 }
 fn initAllocator(self: *Self) std.mem.Allocator {
@@ -486,8 +486,8 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
         };
         self.issue = null;
     }
-    if (self.state.current() == .api and (action == .choose or plan.open_form)) {
-        self.form.?.value.chooseEndpoint(self.state.destination);
+    if (self.state.endpointForForm(action, plan.open_form)) |destination| {
+        self.form.?.value.chooseEndpoint(destination);
     }
     try self.apply(ctx, effect);
     ctx.consumeAndRedraw();
@@ -744,7 +744,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     const account_column = 3 + "Custom connection".len + 2;
     const compact = Panel.valueEnd(room) < account_column + "Use your subscription".len;
     const title: []const u8 = switch (self.state.current()) {
-        .account => if (self.state.entry == .onboarding) "Welcome to Rui" else "Add connection",
+        .account => if (self.state.setsDefault()) "Welcome to Rui" else "Add connection",
         .method => "ChatGPT account",
         .api => "Connect with an API key",
         .browser => "Continue in your browser",
@@ -765,15 +765,15 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
         .account => {
             try append(&rows, a, "ChatGPT", if (compact) "Your plan" else "Use your subscription", .chatgpt, .{ .choose = .subscription });
             try append(&rows, a, "OpenAI API key", if (compact) "Metered" else "Pay by usage", .api_key, .{ .choose = .api_key });
-            if (std.mem.indexOfScalar(core.Control, self.state.controls(), .custom) != null) try append(&rows, a, "Custom connection", if (self.state.entry == .onboarding) (if (compact) "Base URL" else "Responses API URL") else if (compact) "Named API" else "Name a provider", .custom, .{ .choose = .custom });
+            if (self.state.offers(.custom)) try append(&rows, a, "Custom connection", if (self.state.setsDefault()) (if (compact) "Base URL" else "Responses API URL") else if (compact) "Named API" else "Name a provider", .custom, .{ .choose = .custom });
         },
         .method => {
-            if (self.state.entry != .again or self.state.entry.again == .browser) try append(&rows, a, "Browser", "Recommended on this computer.", .browser, .{ .method = .browser });
-            if (self.state.entry != .again or self.state.entry.again == .device) try append(&rows, a, "Device code", "For SSH or another device.", .device, .{ .method = .device });
-            if (self.state.entry != .again) {
+            if (self.state.offers(.browser)) try append(&rows, a, "Browser", if (compact) "This computer" else "Recommended on this computer.", .browser, .{ .method = .browser });
+            if (self.state.offers(.device)) try append(&rows, a, "Device code", if (compact) "SSH or remote" else "For SSH or another device.", .device, .{ .method = .device });
+            if (self.state.offers(.reuse)) {
                 const readiness = seen.readiness;
                 const usable: ?core.Provider = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) .chatgpt else if (readiness.get(provider_route.nameOf(.codex)).usable()) .codex else null;
-                try append(&rows, a, "Use saved login", if (usable != null) "Reuse this account's local sign-in" else "No usable saved ChatGPT sign-in", .reuse, if (usable) |provider| .{ .reuse = provider } else null);
+                try append(&rows, a, "Use saved login", if (usable != null) (if (compact) "Local login" else "Reuse this account's local sign-in") else if (compact) "Unavailable" else "No usable saved ChatGPT sign-in", .reuse, if (usable) |provider| .{ .reuse = provider } else null);
             }
         },
         .api => {
@@ -795,7 +795,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Paste callback", if (browser_typed != 0) mask else if (browser_stray) "Not the sign-in address. Paste again." else if (browser_checking) glyphs.text(self.caps.drawsUnicode(), "Checking address…") else "Paste final browser address, then enter", .callback, .callback);
             try button(&buttons, a, "Open browser", .open_page, if (browser_link.len != 0) .{ .open = browser_link } else null);
             try button(&buttons, a, "Copy URL", .copy_url, if (browser_link.len != 0) .{ .copy_url = browser_link } else null);
-            try button(&buttons, a, if (self.state.entry == .again) "Cancel" else "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (!self.state.canSwitchMethod()) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .device => {
             try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
@@ -803,7 +803,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Code", if (code.slice().len != 0) try a.dupe(u8, code.slice()) else glyphs.text(self.caps.drawsUnicode(), "Waiting for code…"), null, null);
             try button(&buttons, a, "Copy code", .copy_code, if (code.slice().len != 0) .{ .copy = code } else null);
             try button(&buttons, a, "Open browser", .open_page, .{ .open = device_link });
-            try button(&buttons, a, if (self.state.entry == .again) "Cancel" else "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (!self.state.canSwitchMethod()) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .stopping => try append(&rows, a, "Please wait", glyphs.text(self.caps.drawsUnicode(), "Ending the sign-in…"), null, null),
         .saving => {
@@ -862,16 +862,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     var panel: Panel = .{
         .props = .{
             .title = title,
-            .subtitle = switch (self.state.current()) {
-                .account => if (self.state.entry == .onboarding) "Sign in to begin. Your sign-in never enters a chat." else "Keeps your default for new chats.",
-                .method => switch (self.state.entry) {
-                    .again => |method| if (method == .browser) "Replaces the browser login across Stores." else "Replaces the device login across Stores.",
-                    .add => "Each method replaces its shared login.",
-                    .onboarding => "Sets the default for new chats.",
-                },
-                .api => if (self.state.entry == .onboarding) "Sets the default for new chats." else "Updates OpenAI for this Store.",
-                else => null,
-            },
+            .subtitle = self.state.subtitle(),
             .unicode = self.caps.drawsUnicode(),
             .fields = fields,
             .actions = labels,
@@ -1127,7 +1118,7 @@ test "Sign-in guided fields keep edits focus caret masking and paste authority" 
     }
 }
 
-test "Sign-in keyboard activation and editing require the committed focused control" {
+test "Sign-in accepts a visible provider immediately but editing requires committed focus" {
     const Input = struct {
         fn send(page: *Self, ctx: *vxfw.EventContext, bytes: []const u8) !void {
             var events: @import("testing/app_events.zig").Events = .init(bytes);
@@ -1142,10 +1133,7 @@ test "Sign-in keyboard activation and editing require the committed focused cont
         defer page.closeForm();
         _ = try testingDraw(&page, ctx.alloc, 90, 28);
         try Input.send(&page, &ctx, "\t\r");
-        try std.testing.expect(page.state.page == .account and page.task.thread == null);
-        _ = try testingDraw(&page, ctx.alloc, 90, 28);
-        try Input.send(&page, &ctx, "\r");
-        try std.testing.expect(page.state.page == .api);
+        try std.testing.expect(page.state.page == .api and page.task.thread == null);
     }
     {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2527,4 +2515,15 @@ test "Sign-in keyboard can choose a visible provider before the highlight redraw
             try std.testing.expect(page.state.current() == .api and page.state.destination == .custom);
         }
     };
+}
+
+test "Sign-in method descriptions fit narrow terminals" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u16{ 40, 46 }) |width| {
+        var page: Self = .{ .state = .{ .page = .method, .focus = .browser } };
+        const surface = try testingDraw(&page, arena.allocator(), width, 30);
+        const text = try testingText(surface, arena.allocator());
+        for ([_][]const u8{ "This computer", "SSH or remote", "Unavailable" }) |description| try std.testing.expect(std.mem.indexOf(u8, text, description) != null);
+    }
 }

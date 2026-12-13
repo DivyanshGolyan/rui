@@ -1881,8 +1881,7 @@ fn closeSignIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
 
 fn addNamed(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    try self.root.closeSignIn(ctx);
-    self.root.settings_page.addNamed();
+    try self.root.addNamedConnection(ctx);
 }
 
 fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activation) !void {
@@ -1894,17 +1893,14 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
         self.signed_in_store = activation.store;
         self.options.store = self.signed_in_store.slice();
     }
-    const settings = self.root.input.layer.settingsOpen();
+    const settings = self.root.input.settingsOpen();
     try self.appNext(ctx, try self.event(.{ .signed_in = .{
         .at_s = self.realMs() / 1000,
         .binding = if (settings) null else view.Default.of(activation.binding.provider.slice(), activation.binding.model.slice()),
         .default_failed = activation.default_failed,
     } }));
-    if (settings) {
-        self.root.settings_page.signedIn();
-        return self.root.closeSignIn(ctx);
-    }
     try self.root.signedIn(ctx);
+    if (settings) return;
     if (first_run) _ = try self.event(.{ .presentation_start = self.animationMs() });
     if (self.root.session == null) try ctx.requestFocus(self.widget());
 }

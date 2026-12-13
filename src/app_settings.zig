@@ -1009,6 +1009,7 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
     else
         check_note orelse sign_out_note orelse self.connection_notice orelse "";
     info.panel.present(.{
+        .field_value_column = if (ctx.max.width.? < 48) 3 + "Account".len + 1 else Panel.value_column,
         .show_title = false,
         .top_rule = false,
         .action_gap = 1,
@@ -2409,6 +2410,8 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
             try std.testing.expect(std.mem.indexOf(u8, opened, "2m ago") != null);
             const narrow = try pageText(&page, arena.allocator(), 46, 30);
             try std.testing.expect(std.mem.indexOf(u8, narrow, "40% used") != null);
+            const compact = try pageText(&page, arena.allocator(), 34, 30);
+            try std.testing.expect(std.mem.indexOf(u8, compact, "ChatGPT (device code)") != null);
         }
         try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
     }
