@@ -1,0 +1,158 @@
+[
+  {
+    "name": "first-run",
+    "size": "140x40",
+    "files": {
+      "png": "first-run@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Centered guided account chooser; no Session or chat composer is created",
+    "cells_sha256": "b5d0faaa365d53f981893e395f12e23ff86951c01770c259111d8c8405722554"
+  },
+  {
+    "name": "first-run",
+    "size": "46x30",
+    "files": {
+      "png": "first-run@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Centered guided account chooser; no Session or chat composer is created",
+    "cells_sha256": "7112b5d7c193e789ef4dbfd054911855b96144242397d2eeb1618c64bebc3c70"
+  },
+  {
+    "name": "first-run-anthropic",
+    "size": "140x40",
+    "files": {
+      "png": "first-run-anthropic@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Enter a masked Anthropic key without submitting it.",
+    "cells_sha256": "76ea7391bc8510f75e9d6f443468cb087d4b58bfee8eaeb2635ae28e1900630a"
+  },
+  {
+    "name": "first-run-anthropic",
+    "size": "46x30",
+    "files": {
+      "png": "first-run-anthropic@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Enter a masked Anthropic key without submitting it.",
+    "cells_sha256": "1af2217321fe68aef3ad0216b570739282b22c369370b821f699edd1f0dc9bb8"
+  },
+  {
+    "name": "first-run-custom",
+    "size": "140x40",
+    "files": {
+      "png": "first-run-custom@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Custom connection starts in Base URL on first run",
+    "cells_sha256": "c71934c157765a1b9a0647b553c55ea83db0b87c9ef3390115bc33b480b6e9a3"
+  },
+  {
+    "name": "first-run-custom",
+    "size": "46x30",
+    "files": {
+      "png": "first-run-custom@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Custom connection starts in Base URL on first run",
+    "cells_sha256": "d0e24926daa319eb8bca4c016465363cc676ac20c2223e04f1f1511595c089a4"
+  },
+  {
+    "name": "settings-signin",
+    "size": "140x40",
+    "files": {
+      "png": "settings-signin@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Open the Add connection chooser from Settings and inspect all four choices",
+    "cells_sha256": "aca859fd21fb83ed1a3ceb1c6514f3078cacdc40195394ddc077eda38274086b"
+  },
+  {
+    "name": "settings-signin",
+    "size": "46x30",
+    "files": {
+      "png": "settings-signin@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Open the Add connection chooser from Settings and inspect all four choices",
+    "cells_sha256": "171340030a851524cace1691eca5e5125233ff8ed4b588302d6bee8966f5765d"
+  },
+  {
+    "name": "settings-connections-anthropic",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-anthropic@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Enter a masked Anthropic key without submitting it.",
+    "cells_sha256": "76aa723481cf31e8a6f72066bca6cf9d0c7fe7fe2aa8aab6402031f6da9253e3"
+  },
+  {
+    "name": "settings-connections-anthropic",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-anthropic@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "Enter a masked Anthropic key without submitting it.",
+    "cells_sha256": "6eadbb5c12456b09932d303afe8efde0ae0d85d504b42d5fcede2193fef1bb62"
+  },
+  {
+    "name": "settings-connections-editor",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-editor@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+    "cells_sha256": "d640b451315f3d9556ce9be1478148928b59b3ae7480157f3b0270f1b979c0d8"
+  },
+  {
+    "name": "settings-connections-editor",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-editor@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a4c73b27e5279e594940d113fdb7dd34c179af04",
+    "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
+    "cells_sha256": "955425829724ad20f26477923fe67965236a0137f28bacf21d653029883d9957"
+  }
+]
