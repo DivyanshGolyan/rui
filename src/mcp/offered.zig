@@ -10,8 +10,7 @@ const list_idle_ms = 10_000;
 
 const prefix_separator = @import("../tool_record.zig").prefix_separator;
 const tool_name = @import("../tool_name.zig");
-const arena_bytes = 4 * 1024 * 1024;
-const answer_bytes = 512 * 1024;
+const answer_bytes = @import("http").read_buffer_bytes;
 const request_bytes = 8 * 1024;
 
 pub const Source = struct {
@@ -21,8 +20,6 @@ pub const Source = struct {
 };
 
 pub const built_in_source = "Rui";
-
-pub const Error = error{OutOfMemory};
 
 pub const Drop = struct {
     source: usize,
@@ -53,75 +50,86 @@ pub const Report = struct {
 
 const Item = struct {
     source: ?usize,
-    server: []const u8,
     remote: []const u8,
     name: []const u8 = "",
+    origin: union(enum) { saved: *const tools.Record, fresh: *const Listing.Entry },
     reason: ?Drop.Reason = null,
-    record: tools.Record,
+
+    fn definition(self: Item) tools.Record {
+        return switch (self.origin) {
+            .saved => |record| record.*,
+            .fresh => |entry| .{ .name = entry.name, .owner = .mcp, .description = entry.description orelse "", .input_schema = entry.input_schema },
+        };
+    }
 };
 
 fn byRemote(_: void, a: Item, b: Item) bool {
-    return std.mem.order(u8, a.remote, b.remote) == .lt;
+    return switch (std.mem.order(u8, a.remote, b.remote)) {
+        .eq => (a.source orelse std.math.maxInt(usize)) < (b.source orelse std.math.maxInt(usize)),
+        .lt => true,
+        .gt => false,
+    };
+}
+
+fn resolveNames(memory: std.mem.Allocator, items: []Item, sources: []const Source) !void {
+    std.mem.sortUnstable(Item, items, {}, byRemote);
+    var start: usize = 0;
+    while (start < items.len) {
+        var end = start + 1;
+        while (end < items.len and std.mem.eql(u8, items[start].remote, items[end].remote)) end += 1;
+        const group = items[start..end];
+        var distinct: usize = 0;
+        for (group, 0..) |*item, i| {
+            if ((i > 0 and group[i - 1].source == item.source) or (i + 1 < group.len and group[i + 1].source == item.source)) {
+                item.reason = .listed_twice;
+            } else distinct += 1;
+        }
+        for (group) |*item| {
+            if (item.reason != null) continue;
+            if (item.source == null or distinct == 1) {
+                item.name = item.remote;
+                continue;
+            }
+            item.name = try std.fmt.allocPrint(memory, "{s}{s}{s}", .{ sources[item.source.?].server, prefix_separator, item.remote });
+            if (item.name.len > tool_name.max_bytes) item.reason = .too_long;
+        }
+        start = end;
+    }
+    std.mem.sortUnstable(Item, items, {}, byName);
+    for (items, 0..) |*item, i| {
+        if (item.reason != null or item.name.len == item.remote.len) continue;
+        if ((i > 0 and std.mem.eql(u8, items[i - 1].name, item.name)) or
+            (i + 1 < items.len and std.mem.eql(u8, items[i + 1].name, item.name))) item.reason = .clashes;
+    }
 }
 
 fn byName(_: void, a: Item, b: Item) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
 }
 
-pub noinline fn merge(arena: std.mem.Allocator, output: std.mem.Allocator, saved: ?*const tools.HostToolSet, sources: []const Source, report: *Report) Error!tools.HostToolSet {
+const Capture = @import("AnswerCapture.zig");
+const Published = struct { set: tools.HostToolSet, payload: Capture.Mapping };
+
+pub noinline fn publish(arena: std.mem.Allocator, output: std.mem.Allocator, saved: ?*const tools.HostToolSet, sources: []const Source, report: *Report, backing: Listing.Backing) !Published {
     var drops: std.ArrayList(Drop) = .empty;
     var candidates: std.ArrayList(Item) = .empty;
-    var own: std.ArrayList(Item) = .empty;
-    for (tools.built_in_tool_set.records) |record| try candidates.append(arena, .{ .source = null, .server = "", .remote = record.name, .name = record.name, .record = record });
+    var count = tools.built_in_tool_set.records.len;
+    for (sources) |source| if (source.listed) |entries| {
+        count += entries.len;
+    };
+    try candidates.ensureTotalCapacityPrecise(arena, count);
+    for (tools.built_in_tool_set.records) |*record| candidates.appendAssumeCapacity(.{ .source = null, .remote = record.name, .origin = .{ .saved = record } });
     for (sources, 0..) |source, index| {
-        own.clearRetainingCapacity();
         if (source.listed) |entries| {
-            for (entries) |entry| try own.append(arena, mcpItem(index, source.server, entry.name, .{
-                .name = "",
-                .description = entry.description orelse "",
-                .input_schema = entry.input_schema,
-                .owner = .mcp,
-                .server = source.server,
-            }));
+            for (entries) |*entry| try candidates.append(arena, .{ .source = index, .remote = entry.name, .origin = .{ .fresh = entry } });
         } else if (saved) |tool_set| {
-            for (tool_set.records) |record| {
+            for (tool_set.records) |*record| {
                 if (record.owner == .mcp and std.mem.eql(u8, record.server, source.server))
-                    try own.append(arena, mcpItem(index, source.server, record.remoteName(), record));
+                    try candidates.append(arena, .{ .source = index, .remote = record.remoteName(), .origin = .{ .saved = record } });
             }
         }
-        std.mem.sortUnstable(Item, own.items, {}, byRemote);
-        for (own.items, 0..) |item, at| {
-            const twice = (at > 0 and std.mem.eql(u8, own.items[at - 1].remote, item.remote)) or
-                (at + 1 < own.items.len and std.mem.eql(u8, own.items[at + 1].remote, item.remote));
-            if (twice) try drops.append(arena, .{ .source = index, .name = item.remote, .reason = .listed_twice }) else try candidates.append(arena, item);
-        }
     }
-
-    var counts: std.StringHashMapUnmanaged(u32) = .empty;
-    for (candidates.items) |item| {
-        const found = try counts.getOrPut(arena, item.remote);
-        found.value_ptr.* = if (found.found_existing) found.value_ptr.* + 1 else 1;
-    }
-    var plain: std.StringHashMapUnmanaged(void) = .empty;
-    for (candidates.items) |*item| {
-        if (item.source == null or counts.get(item.remote).? == 1) {
-            item.name = item.remote;
-            try plain.put(arena, item.name, {});
-            continue;
-        }
-        item.name = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ item.server, prefix_separator, item.remote });
-        if (item.name.len > tool_name.max_bytes) item.reason = .too_long;
-    }
-    var prefixed: std.StringHashMapUnmanaged(u32) = .empty;
-    for (candidates.items) |item| if (item.source != null and counts.get(item.remote).? != 1 and item.reason == null) {
-        const found = try prefixed.getOrPut(arena, item.name);
-        found.value_ptr.* = if (found.found_existing) found.value_ptr.* + 1 else 1;
-    };
-    for (candidates.items) |*item| {
-        if (item.source == null or counts.get(item.remote).? == 1 or item.reason != null) continue;
-        if (plain.contains(item.name) or prefixed.get(item.name).? > 1) item.reason = .clashes;
-    }
-
+    try resolveNames(arena, candidates.items, sources);
     var kept: usize = 0;
     for (candidates.items) |item| {
         if (item.reason) |reason| {
@@ -140,32 +148,45 @@ pub noinline fn merge(arena: std.mem.Allocator, output: std.mem.Allocator, saved
     };
     report.* = .{ .drops = drops.items, .servers = totals };
 
-    std.mem.sortUnstable(Item, selected, {}, byName);
-    const records = try output.alloc(tools.Record, selected.len);
-    const digests = try output.alloc([32]u8, selected.len);
-    for (selected, records, digests) |item, *record, *digest| {
-        record.* = if (item.source == null) item.record else .{
-            .name = try output.dupe(u8, item.name),
-            .remote_name = try output.dupe(u8, item.remote),
-            .description = try output.dupe(u8, item.record.description),
-            .input_schema = try output.dupe(u8, item.record.input_schema),
-            .owner = .mcp,
-            .server = try output.dupe(u8, item.server),
-        };
-        digest.* = tools.recordDigest(record);
-    }
     const configured_servers = try output.alloc([]const u8, sources.len);
     for (sources, configured_servers) |source, *name| name.* = try output.dupe(u8, source.server);
-    return .{ .records = records, .digests = digests, .configured_servers = configured_servers };
-}
-
-fn mcpItem(source: usize, server: []const u8, remote: []const u8, record: tools.Record) Item {
-    return .{ .source = source, .server = server, .remote = remote, .record = record };
+    const records = try output.alloc(tools.Record, selected.len);
+    const digests = try output.alloc([32]u8, selected.len);
+    var window: [8192]u8 = undefined;
+    var spool = Capture.init(backing, &window, 0);
+    defer spool.reset();
+    for (selected, records, digests) |item, *record, *digest| {
+        const definition = item.definition();
+        record.* = if (item.source == null) definition else .{
+            .name = try output.dupe(u8, item.name),
+            .remote_name = try output.dupe(u8, item.remote),
+            .description = definition.description,
+            .input_schema = definition.input_schema,
+            .owner = .mcp,
+            .server = configured_servers[item.source.?],
+        };
+        if (item.source != null and item.origin == .saved) {
+            try spool.sink().writeAll(record.description);
+            try spool.sink().writeAll(record.input_schema);
+        }
+        digest.* = tools.recordDigest(record);
+    }
+    const payload = try spool.seal();
+    var remaining: []const u8 = payload.bytes;
+    for (records, selected) |*record, item| {
+        if (item.source == null or item.origin != .saved) continue;
+        record.description = remaining[0..record.description.len];
+        remaining = remaining[record.description.len..];
+        record.input_schema = remaining[0..record.input_schema.len];
+        remaining = remaining[record.input_schema.len..];
+    }
+    std.debug.assert(remaining.len == 0);
+    return .{ .set = .{ .records = records, .digests = digests, .configured_servers = configured_servers }, .payload = payload };
 }
 
 pub const Pending = struct {
     scratch: std.mem.Allocator,
-    entries: std.array_list.Managed(Listing.Entry),
+    catalog: Listing.Catalog,
     room: []u8,
     listing: Listing,
     progress: Listing.Progress,
@@ -174,16 +195,16 @@ pub const Pending = struct {
 
     pub const Step = union(enum) { waiting, listed, failed };
 
-    pub fn start(scratch: std.mem.Allocator, target: Listing.Target, label: []const u8, client: post.Client, now_ms: u64) ?*Pending {
+    pub fn start(scratch: std.mem.Allocator, backing: Listing.Backing, target: Listing.Target, label: []const u8, client: post.Client, now_ms: u64) ?*Pending {
         const extra_room: usize = if (target == .http) answer_bytes + request_bytes + target.http.bearer_token.len else 0;
-        const room = pages.mapZeroed(u8, arena_bytes + extra_room) catch return null;
+        const room = pages.mapZeroed(u8, extra_room) catch return null;
         const self = scratch.create(Pending) catch {
             pages.unmapZeroed(room);
             return null;
         };
         self.* = .{
             .scratch = scratch,
-            .entries = .init(scratch),
+            .catalog = .init(scratch, backing),
             .room = room,
             .listing = undefined,
             .progress = undefined,
@@ -195,11 +216,10 @@ pub const Pending = struct {
             label,
             client,
             .{
-                .entries = &self.entries,
-                .arena = room[0..arena_bytes],
-                .answer = if (target == .http) room[arena_bytes..][0..answer_bytes] else &.{},
-                .request = if (target == .http) room[arena_bytes + answer_bytes ..][0..request_bytes] else &.{},
-                .token = if (target == .http) room[arena_bytes + answer_bytes + request_bytes ..] else &.{},
+                .catalog = &self.catalog,
+                .answer = if (target == .http) room[0..answer_bytes] else &.{},
+                .request = if (target == .http) room[answer_bytes..][0..request_bytes] else &.{},
+                .token = if (target == .http) room[answer_bytes + request_bytes ..] else &.{},
             },
         ) catch {
             pages.unmapZeroed(room);
@@ -225,6 +245,10 @@ pub const Pending = struct {
             .unavailable => .failed,
             .listed => .listed,
         };
+    }
+
+    pub fn takeCatalog(self: *Pending) Listing.Catalog {
+        return self.catalog.take();
     }
 
     pub fn leftOut(self: *const Pending) u64 {
@@ -254,7 +278,7 @@ pub const Pending = struct {
     pub fn finish(self: *Pending) void {
         self.listing.deinit(self.observed_ms);
         pages.unmapZeroed(self.room);
-        self.entries.deinit();
+        self.catalog.deinit();
         self.scratch.destroy(self);
     }
 };
@@ -273,7 +297,9 @@ test "listed tools join the built-ins in name order" {
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{ listed("search"), listed("alpha") };
-    const merged = try merge(memory.allocator(), memory.allocator(), null, &.{.{ .server = "docs", .listed = &found }}, &report);
+    const merged_owned = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "docs", .listed = &found }}, &report, Listing.testingBacking());
+    defer merged_owned.payload.deinit();
+    const merged = merged_owned.set;
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(tools.built_in_tool_set.records.len + 2, merged.records.len);
     const at = merged.find("search").?;
@@ -289,7 +315,9 @@ test "EXR-69 a clash with a built-in is offered under the server prefix, and the
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{listed("bash")};
-    const merged = try merge(memory.allocator(), memory.allocator(), null, &.{.{ .server = "docs", .listed = &found }}, &report);
+    const merged_owned = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "docs", .listed = &found }}, &report, Listing.testingBacking());
+    defer merged_owned.payload.deinit();
+    const merged = merged_owned.set;
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(tools.Owner.rui, merged.records[merged.find("bash").?].owner);
     const prefixed = offeredOwner(&merged, "docs__bash").?;
@@ -304,10 +332,12 @@ test "EXR-69 two servers that list one name are both offered under their prefixe
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{listed("search")};
-    const merged = try merge(memory.allocator(), memory.allocator(), null, &.{
+    const merged_owned = try publish(memory.allocator(), memory.allocator(), null, &.{
         .{ .server = "a", .listed = &found },
         .{ .server = "b", .listed = &found },
-    }, &report);
+    }, &report, Listing.testingBacking());
+    defer merged_owned.payload.deinit();
+    const merged = merged_owned.set;
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(@as(?usize, null), merged.find("search"));
     try std.testing.expectEqualStrings("a", offeredOwner(&merged, "a__search").?.server);
@@ -328,11 +358,13 @@ test "EXR-69 a prefixed name over the byte limit leaves its tool out with its re
     const raw: []const u8 = &raw_bytes;
     const plain = [_]Listing.Entry{listed("keep")};
     const clash = [_]Listing.Entry{ listed(raw), listed("keep2") };
-    const merged = try merge(memory.allocator(), memory.allocator(), null, &.{
+    const merged_owned = try publish(memory.allocator(), memory.allocator(), null, &.{
         .{ .server = long_a, .listed = &clash },
         .{ .server = long_b, .listed = &.{listed(raw)} },
         .{ .server = "c", .listed = &plain },
-    }, &report);
+    }, &report, Listing.testingBacking());
+    defer merged_owned.payload.deinit();
+    const merged = merged_owned.set;
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(@as(?usize, null), merged.find(raw));
     try std.testing.expect(merged.find("keep2") != null);
@@ -352,11 +384,13 @@ test "EXR-69 a prefixed name that clashes leaves its tool out while the other to
     var report: Report = .{};
     const x = [_]Listing.Entry{listed("x")};
     const plain = [_]Listing.Entry{listed("a__x")};
-    const merged = try merge(memory.allocator(), memory.allocator(), null, &.{
+    const merged_owned = try publish(memory.allocator(), memory.allocator(), null, &.{
         .{ .server = "a", .listed = &x },
         .{ .server = "b", .listed = &x },
         .{ .server = "c", .listed = &plain },
-    }, &report);
+    }, &report, Listing.testingBacking());
+    defer merged_owned.payload.deinit();
+    const merged = merged_owned.set;
     try std.testing.expect(merged.valid());
     try std.testing.expectEqualStrings("c", offeredOwner(&merged, "a__x").?.server);
     try std.testing.expectEqualStrings("b", offeredOwner(&merged, "b__x").?.server);
@@ -370,7 +404,9 @@ test "a name a server lists twice is left out by both entries" {
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{ listed("twice"), listed("twice"), listed("once") };
-    const merged = try merge(memory.allocator(), memory.allocator(), null, &.{.{ .server = "docs", .listed = &found }}, &report);
+    const merged_owned = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "docs", .listed = &found }}, &report, Listing.testingBacking());
+    defer merged_owned.payload.deinit();
+    const merged = merged_owned.set;
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(@as(?usize, null), merged.find("twice"));
     try std.testing.expect(merged.find("once") != null);
@@ -386,16 +422,20 @@ test "EXR-69 the same tools in a different source order give the same offered na
     const z = [_]Listing.Entry{listed("a__x")};
     var report_one: Report = .{};
     var report_two: Report = .{};
-    const one = try merge(memory.allocator(), memory.allocator(), null, &.{
+    const one_owned = try publish(memory.allocator(), memory.allocator(), null, &.{
         .{ .server = "a", .listed = &x },
         .{ .server = "b", .listed = &y },
         .{ .server = "c", .listed = &z },
-    }, &report_one);
-    const two = try merge(memory.allocator(), memory.allocator(), null, &.{
+    }, &report_one, Listing.testingBacking());
+    defer one_owned.payload.deinit();
+    const one = one_owned.set;
+    const two_owned = try publish(memory.allocator(), memory.allocator(), null, &.{
         .{ .server = "c", .listed = &z },
         .{ .server = "b", .listed = &y },
         .{ .server = "a", .listed = &x },
-    }, &report_two);
+    }, &report_two, Listing.testingBacking());
+    defer two_owned.payload.deinit();
+    const two = two_owned.set;
     try std.testing.expectEqual(one.records.len, two.records.len);
     for (one.records, one.digests) |record, digest| {
         const at = two.find(record.name) orelse return error.TestUnexpectedResult;
@@ -412,15 +452,19 @@ test "an unlisted server keeps its saved tools and a listed one replaces them" {
     var report: Report = .{};
     const before_up = [_]Listing.Entry{listed("old_up")};
     const before_down = [_]Listing.Entry{listed("kept")};
-    const saved = try merge(memory.allocator(), memory.allocator(), null, &.{
+    const saved_owned = try publish(memory.allocator(), memory.allocator(), null, &.{
         .{ .server = "up", .listed = &before_up },
         .{ .server = "down", .listed = &before_down },
-    }, &report);
+    }, &report, Listing.testingBacking());
+    defer saved_owned.payload.deinit();
+    const saved = saved_owned.set;
     const fresh = [_]Listing.Entry{listed("new_up")};
-    const again = try merge(memory.allocator(), memory.allocator(), &saved, &.{
+    const again_owned = try publish(memory.allocator(), memory.allocator(), &saved, &.{
         .{ .server = "up", .listed = &fresh },
         .{ .server = "down", .listed = null },
-    }, &report);
+    }, &report, Listing.testingBacking());
+    defer again_owned.payload.deinit();
+    const again = again_owned.set;
     try std.testing.expect(again.find("new_up") != null);
     try std.testing.expect(again.find("old_up") == null);
     try std.testing.expectEqualStrings("down", again.records[again.find("kept").?].server);
@@ -431,8 +475,12 @@ test "a server removed from settings loses its saved tools" {
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{listed("gone")};
-    const saved = try merge(memory.allocator(), memory.allocator(), null, &.{.{ .server = "old", .listed = &found }}, &report);
-    const again = try merge(memory.allocator(), memory.allocator(), &saved, &.{}, &report);
+    const saved_owned = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "old", .listed = &found }}, &report, Listing.testingBacking());
+    defer saved_owned.payload.deinit();
+    const saved = saved_owned.set;
+    const again_owned = try publish(memory.allocator(), memory.allocator(), &saved, &.{}, &report, Listing.testingBacking());
+    defer again_owned.payload.deinit();
+    const again = again_owned.set;
     try std.testing.expectEqual(tools.built_in_tool_set.records.len, again.records.len);
 }
 
@@ -441,11 +489,15 @@ test "a saved tool of an unreachable server and a fresh one with its name are bo
     defer memory.deinit();
     var report: Report = .{};
     const found = [_]Listing.Entry{listed("search")};
-    const saved = try merge(memory.allocator(), memory.allocator(), null, &.{.{ .server = "down", .listed = &found }}, &report);
-    const again = try merge(memory.allocator(), memory.allocator(), &saved, &.{
+    const saved_owned = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "down", .listed = &found }}, &report, Listing.testingBacking());
+    defer saved_owned.payload.deinit();
+    const saved = saved_owned.set;
+    const again_owned = try publish(memory.allocator(), memory.allocator(), &saved, &.{
         .{ .server = "down", .listed = null },
         .{ .server = "up", .listed = &found },
-    }, &report);
+    }, &report, Listing.testingBacking());
+    defer again_owned.payload.deinit();
+    const again = again_owned.set;
     try std.testing.expectEqual(@as(?usize, null), again.find("search"));
     try std.testing.expectEqualStrings("search", offeredOwner(&again, "down__search").?.remote_name);
     try std.testing.expectEqualStrings("search", offeredOwner(&again, "up__search").?.remote_name);
@@ -474,10 +526,12 @@ test "EXR-69 a large MCP catalog prefixes both clashing tools across servers" {
     const buffer = try std.testing.allocator.alloc(u8, output_bytes);
     defer std.testing.allocator.free(buffer);
     var output = std.heap.FixedBufferAllocator.init(buffer);
-    const merged = try merge(memory.allocator(), output.allocator(), null, &.{
+    const merged_owned = try publish(memory.allocator(), output.allocator(), null, &.{
         .{ .server = "first", .listed = first },
         .{ .server = "second", .listed = second },
-    }, &report);
+    }, &report, Listing.testingBacking());
+    defer merged_owned.payload.deinit();
+    const merged = merged_owned.set;
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(tools.built_in_tool_set.records.len + first.len + second.len, merged.records.len);
     try std.testing.expectEqual(@as(usize, 0), report.drops.len);
@@ -491,7 +545,9 @@ test "MCP missing tools distinguish empty servers from saved copies without gues
     defer memory.deinit();
     var report: Report = .{};
     const entries = [_]Listing.Entry{listed("kept")};
-    const saved = try merge(memory.allocator(), memory.allocator(), null, &.{.{ .server = "notes", .listed = &entries }}, &report);
+    const saved_owned = try publish(memory.allocator(), memory.allocator(), null, &.{.{ .server = "notes", .listed = &entries }}, &report, Listing.testingBacking());
+    defer saved_owned.payload.deinit();
+    const saved = saved_owned.set;
     for ([_]struct { sources: []const Source, previous: ?*const tools.HostToolSet = null, unavailable: bool }{
         .{ .sources = &.{}, .unavailable = false },
         .{ .sources = &.{.{ .server = "notes", .listed = &entries }}, .unavailable = false },
@@ -500,13 +556,17 @@ test "MCP missing tools distinguish empty servers from saved copies without gues
         .{ .sources = &.{.{ .server = "notes", .listed = null }}, .previous = &saved, .unavailable = false },
         .{ .sources = &.{ .{ .server = "notes", .listed = null }, .{ .server = "other", .listed = null } }, .previous = &saved, .unavailable = true },
     }) |case| {
-        const host_tool_set = try merge(memory.allocator(), memory.allocator(), case.previous, case.sources, &report);
+        const host_tool_set_owned = try publish(memory.allocator(), memory.allocator(), case.previous, case.sources, &report, Listing.testingBacking());
+        defer host_tool_set_owned.payload.deinit();
+        const host_tool_set = host_tool_set_owned.set;
         try std.testing.expectEqualStrings(if (case.unavailable) "mcp_server_unavailable" else "unknown_tool", @tagName(host_tool_set.resolve("lookup")));
         try std.testing.expect(host_tool_set.resolve("bash") == .found);
         if (case.previous != null) try std.testing.expect(host_tool_set.resolve("kept") == .found);
     }
 
-    const host_tool_set = try merge(memory.allocator(), memory.allocator(), null, &.{ .{ .server = "notes", .listed = null }, .{ .server = "other", .listed = null } }, &report);
+    const host_tool_set_owned = try publish(memory.allocator(), memory.allocator(), null, &.{ .{ .server = "notes", .listed = null }, .{ .server = "other", .listed = null } }, &report, Listing.testingBacking());
+    defer host_tool_set_owned.payload.deinit();
+    const host_tool_set = host_tool_set_owned.set;
     var buffer: [tools.HostToolSet.max_refusal_message_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     try host_tool_set.writeMissingTool("lookup", &writer);
@@ -523,7 +583,9 @@ test "MCP missing tools eight maximum length names fit the request and start_age
         @memset(name, @as(u8, 'a') + @as(u8, @intCast(index)));
         source.* = .{ .server = name, .listed = null };
     }
-    const host_tool_set = try merge(memory.allocator(), memory.allocator(), null, &sources, &report);
+    const host_tool_set_owned = try publish(memory.allocator(), memory.allocator(), null, &sources, &report, Listing.testingBacking());
+    defer host_tool_set_owned.payload.deinit();
+    const host_tool_set = host_tool_set_owned.set;
     const tool = @as([@import("../tool_name.zig").max_bytes]u8, @splat('z'));
     var buffer: [tools.HostToolSet.max_refusal_message_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
@@ -532,7 +594,7 @@ test "MCP missing tools eight maximum length names fit the request and start_age
     for (names) |name| try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), &name) != null);
 }
 
-test "MCP merged tool set owns its bytes, so the saved set and the listed entries can be freed" {
+test "MCP publication borrows fresh payloads and owns fallback bytes and names" {
     var saved_memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     var listed_memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     var merged_memory = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -540,15 +602,21 @@ test "MCP merged tool set owns its bytes, so the saved set and the listed entrie
     var report: Report = .{};
     const old_up = [_]Listing.Entry{.{ .name = try listed_memory.allocator().dupe(u8, "old_up"), .description = "old", .input_schema = "{\"type\":\"object\"}" }};
     const kept = [_]Listing.Entry{.{ .name = try listed_memory.allocator().dupe(u8, "kept"), .description = "stays", .input_schema = "{\"type\":\"object\"}" }};
-    const saved = try merge(saved_memory.allocator(), saved_memory.allocator(), null, &.{
+    const saved_owned = try publish(saved_memory.allocator(), saved_memory.allocator(), null, &.{
         .{ .server = "up", .listed = &old_up },
         .{ .server = "down", .listed = &kept },
-    }, &report);
+    }, &report, Listing.testingBacking());
+    const saved = saved_owned.set;
     const fresh = [_]Listing.Entry{.{ .name = try listed_memory.allocator().dupe(u8, "new_up"), .description = "fresh", .input_schema = "{\"type\":\"object\"}" }};
-    const merged = try merge(listed_memory.allocator(), merged_memory.allocator(), &saved, &.{
+    const merged_owned = try publish(listed_memory.allocator(), merged_memory.allocator(), &saved, &.{
         .{ .server = "up", .listed = &fresh },
         .{ .server = "down", .listed = null },
-    }, &report);
+    }, &report, Listing.testingBacking());
+    defer merged_owned.payload.deinit();
+    const merged = merged_owned.set;
+    try std.testing.expectEqual(fresh[0].description.?.ptr, merged.records[merged.find("new_up").?].description.ptr);
+    try std.testing.expectEqual(kept[0].description.?.len + kept[0].input_schema.len, merged_owned.payload.bytes.len);
+    saved_owned.payload.deinit();
     saved_memory.deinit();
     listed_memory.deinit();
     try std.testing.expectEqual(tools.built_in_tool_set.records.len + 2, merged.records.len);
@@ -571,7 +639,7 @@ test "a pending listing expires on silence and renews on partial reply bytes" {
     var transport: Transport = undefined;
     try transport.init(std.testing.allocator, std.testing.io, .{});
     defer transport.deinit();
-    const pending = Pending.start(std.testing.allocator, .{ .http = try transport.testingServer(script.port, "") }, "test", .{ .name = "rui", .version = "test" }, 0) orelse return error.OutOfMemory;
+    const pending = Pending.start(std.testing.allocator, Listing.testingBacking(), .{ .http = try transport.testingServer(script.port, "") }, "test", .{ .name = "rui", .version = "test" }, 0) orelse return error.OutOfMemory;
     defer pending.finish();
     for (0..1000) |_| {
         try std.testing.expect(pending.advance(0) == .waiting);

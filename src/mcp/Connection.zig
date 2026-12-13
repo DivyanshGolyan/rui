@@ -51,7 +51,7 @@ pub const OwnedReply = struct {
     id: u64,
     bytes: []const u8,
     extent: FrameExtent,
-    capture: ?AnswerCapture = null,
+    capture: ?AnswerCapture.Mapping = null,
     charge: ?ScratchBudget = null,
 
     pub fn answer(self: *const OwnedReply) reply.Answer {
@@ -59,7 +59,7 @@ pub const OwnedReply = struct {
     }
 
     pub fn deinit(self: *OwnedReply) void {
-        if (self.capture) |*capture| capture.reset() else self.allocator.free(self.bytes);
+        if (self.capture) |mapping| mapping.deinit() else self.allocator.free(self.bytes);
         if (self.charge) |budget| budget.release(self.bytes.len);
         self.* = undefined;
     }
@@ -241,7 +241,7 @@ pub fn partialReply(self: *Connection, ticket: Ticket) ?Activity {
     const slot = self.fromTicket(ticket) orelse return null;
     if (slot.*.?.wait != .awaiting) return null;
     if (self.capture) |*capture| {
-        if (slot.*.?.storage == null and capture.receivedBytes() > max_frame_bytes) return null;
+        if (slot.*.?.storage == null and capture.progress().received > max_frame_bytes) return null;
     }
     return switch (self.partialOwner()) {
         .request => |id| if (id == ticket.id) frame.activity else null,
@@ -587,7 +587,7 @@ fn appendFrame(self: *Connection, part: []const u8) !void {
             const capacity = @max(window, self.inbound.items.len);
             try self.inbound.ensureTotalCapacityPrecise(self.gpa, capacity);
             if (self.partial != null) _ = self.partialOwner();
-            self.capture = .resumeFrame(storage, self.inbound.allocatedSlice()[0..capacity], self.inbound.items.len);
+            self.capture = .init(storage, self.inbound.allocatedSlice()[0..capacity], self.inbound.items.len);
         }
     }
     if (self.capture) |*capture| return capture.sink().writeAll(part);
@@ -632,7 +632,7 @@ fn readLines(self: *Connection, bytes: []const u8, now_ms: u64) bool {
 }
 
 fn endRead(self: *Connection, why: Failure, now_ms: u64) void {
-    const bytes = if (self.capture) |*capture| capture.finish() catch capture.prefix() else self.inbound.items;
+    const bytes = if (self.capture) |*capture| capture.finish() catch capture.progress().prefix else self.inbound.items;
     if (reply.stdioPrefixId(bytes)) |id| if (self.slotFor(id)) |slot| {
         const exchange = &slot.*.?;
         if (exchange.kind == .call and exchange.wait == .awaiting) _ = self.keepReply(exchange, bytes, if (why == .frame_too_large) .oversized else .truncated);
@@ -686,7 +686,7 @@ fn subscriber(self: *Connection, id: u64) ?*Exchange {
 }
 
 fn keepReply(self: *Connection, exchange: *Exchange, bytes: []const u8, extent: FrameExtent) bool {
-    if (exchange.storage != null) if (AnswerCapture.takeMapped(&self.capture)) |capture| {
+    if (exchange.storage != null) if (self.capture) |*frame| if (frame.takeMapped()) |capture| {
         self.finishExchange(exchange, .{ .answered = .{ .allocator = self.gpa, .id = exchange.id, .bytes = bytes, .extent = extent, .capture = capture } });
         return true;
     };

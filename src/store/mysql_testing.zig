@@ -1480,7 +1480,7 @@ test "store.mysql live a refusal after writes inside a held group rolls the grou
     try std.testing.expect(storage.redoPending());
     try std.testing.expect(!storage.engine.mysql.inTransaction());
     try std.testing.expect(!storage.isFenced());
-    try storage.closePass();
+    try storage.closePass(.idle);
     try storage.finishRedo();
     try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 9000500 AND 9000502", .{}));
     try storage.queue().write(insertHeld, .{ &storage, 9000500 });
@@ -1490,10 +1490,10 @@ test "store.mysql live a refusal after writes inside a held group rolls the grou
     try std.testing.expectError(error.LiveGuard, storage.queue().write(insertRefused, .{ &storage, 9000502, 9000599 }));
     try storage.queue().write(insertHeld, .{ &storage, 9000501 });
     try std.testing.expect(!storage.engine.mysql.inTransaction());
-    try storage.closePass();
+    try storage.closePass(.idle);
     try storage.queue().write(insertHeld, .{ &storage, 9000503 });
     try std.testing.expect(storage.engine.mysql.inTransaction());
-    try storage.closePass();
+    try storage.closePass(.idle);
     try std.testing.expectEqual(@as(u64, 3), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 9000500 AND 9000503", .{}));
     try std.testing.expect(!storage.isFenced());
 }

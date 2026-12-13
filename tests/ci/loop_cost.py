@@ -22,6 +22,9 @@ compare prints it beside its target of 0. on_list_cpu_ms_per_call is the server 
 still cost, and commits_per_call counts COMMITs (passes) per call, which batching must keep low. --mysql-sql names a command that reads SQL
 on stdin and prints tab-separated rows, for example `docker exec -i db mysql -uroot -pPW -N`.
 
+Use --mysql-metrics-dir only with a matching instrumented binary and a dedicated MySQL server.
+It enables server-wide Performance Schema stage timers. See docs/verification/gates.md.
+
 Run on an otherwise idle Linux machine with 4 or more CPUs: the Host gets the lower half of
 the CPUs and this script the upper half. Compare base and head on the same machine only.
 """
@@ -46,10 +49,13 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
+import mysql_cost
+
 ROOT = Path(__file__).resolve().parents[2]
 
 TOLERANCE = 0.10
-TARGET = {"connection_ms_per_call": 10.0, "statements_per_call": 24.0, "off_list_statements_per_call": 0.0}
+TARGET = {"connection_ms_per_call": 10.0, "statements_per_call": 24.0, "off_list_statements_per_call": 0.0,
+          "round_trips_per_call": 5.0, "commits_per_call": 0.35}
 GATED = ("loop_ms_per_call", "server_cpu_ms_per_call", "connection_ms_per_call")
 COUNTED = ("statements_per_call", "off_list_statements_per_call")
 STATEMENT_SLACK = 0.5
@@ -217,6 +223,14 @@ def per_call(run: dict) -> dict:
             row["on_list_cpu_ms_per_call"] = round((run["server"]["cpu_ms"] - run["off_list"]["cpu_ms"]) / calls, 3)
     if run.get("commits") is not None:
         row["commits_per_call"] = round(run["commits"] / calls, 2)
+    if "mysql_cost" in run:
+        cost = run["mysql_cost"]
+        row.update(mysql_cost.per_call(cost, calls))
+        elapsed_ms = run["elapsed_s"] * 1000
+        row["outside_queries_ms_per_call"] = round((elapsed_ms - cost["query_ms"]) / calls, 4)
+        row["query_gap_ms_per_call"] = round((cost["query_ms"] - run["server"]["wait_ms"]) / calls, 4)
+        if run.get("added_rtt_ms") == 0.5:
+            row["modeled_3ms_commit_ms_per_call"] = round((elapsed_ms - cost["commit_ms"] + 3 * run["commits"]) / calls, 4)
     return row
 
 
@@ -231,7 +245,7 @@ def digest_totals(text: str) -> dict:
 
 
 def workload(run: dict) -> tuple:
-    return run["engine"], run.get("profile", "bench"), run["agents"], run["turns"]
+    return run["engine"], run.get("profile", "bench"), run["agents"], run["turns"], "mysql_cost" in run, run.get("added_rtt_ms")
 
 
 class Comparison(NamedTuple):
@@ -242,24 +256,29 @@ class Comparison(NamedTuple):
 def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
     workloads = {workload(r) for r in base + head}
     if len(workloads) != 1:
-        raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads)}")
+        raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads, key=str)}")
     rows = [per_call(r) for r in base], [per_call(r) for r in head]
+    keys = dict.fromkeys(key for side in rows for row in side for key in row)
+    width = max(26, max(map(len, keys)) + 1)
     lines = [(f"{base[0]['engine']}, {base[0].get('profile', 'bench')} profile, "
               f"{base[0]['agents']} agents x {base[0]['turns']} turns, "
              f"{len(base)} base and {len(head)} head runs (medians)"),
-             f"{'measure':<26}{'base':>10}{'head':>10}{'change':>9}"]
+             f"{'measure':<{width}}{'base':>10}{'head':>10}{'change':>9}"]
     regressed = []
-    for key in rows[0][0]:
-        if key not in rows[1][0]:
+    for key in keys:
+        b, h = (statistics.median(row[key] for row in side) if all(key in row for row in side) else None
+                for side in rows)
+        if b is None or h is None:
+            values = ''.join(f"{value:>10g}" if value is not None else f"{'n/a':>10}" for value in (b, h))
+            lines.append(f"{key:<{width}}{values}{'n/a':>9}")
             continue
-        b, h = (statistics.median(row[key] for row in side) for side in rows)
         change = (h - b) / b if b else 0.0
         flag = ""
         if (key in GATED and change > tolerance) or (key in COUNTED and h > b + STATEMENT_SLACK):
             regressed.append(key)
             flag = "  regressed"
         target = f"  target {TARGET[key]:g}" if key in TARGET else ""
-        lines.append(f"{key:<26}{b:>10g}{h:>10g}{change:>+8.1%}{flag}{target}")
+        lines.append(f"{key:<{width}}{b:>10g}{h:>10g}{change:>+8.1%}{flag}{target}")
     return Comparison(lines, regressed)
 
 
@@ -411,6 +430,11 @@ class Mysql:
             "SELECT IFNULL(SUM(COUNT_STAR),0), IFNULL(SUM(SUM_CPU_TIME),0), IFNULL(SUM(SUM_TIMER_WAIT),0) "
             f"FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='{self.database}';"))
 
+    def commit_ms(self):
+        return float(self.sql(
+            "SELECT IFNULL(SUM(SUM_TIMER_WAIT),0) FROM performance_schema.events_statements_summary_by_digest "
+            f"WHERE SCHEMA_NAME='{self.database}' AND DIGEST_TEXT='COMMIT';")) / 1e9
+
     def top(self, count=15):
         rows = self.sql(
             "SELECT COUNT_STAR, ROUND(SUM_CPU_TIME/1e9,1), LEFT(DIGEST_TEXT,160) "
@@ -436,7 +460,7 @@ def cpu_halves():
     return set(cpus[:len(cpus) // 2]), set(cpus[len(cpus) // 2:])
 
 
-def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile="bench"):
+def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile="bench", mysql_metrics_dir=None):
     sys.path.insert(0, str(ROOT / "tests/integration"))
     sys.argv = [sys.argv[0], str(rui)]
     import h2_fixture
@@ -454,18 +478,22 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         if mysql is not None:
             cleanup.callback(mysql.drop)
             mysql.create(rui)
+            if mysql_metrics_dir is not None:
+                mysql_cost.enable(mysql)
             env["RUI_LOOP_COST_MYSQL_URL"] = mysql.url
             subprocess.run([rui, "host", "set", "--store", store, "store.mysql.url", "env:RUI_LOOP_COST_MYSQL_URL"],
                            capture_output=True, check=True, timeout=30)
         args = [rui, "host", "serve", "--store", store, "--set", "providers={}",
                 "--set", f"providers.codex.endpoint=https://localhost:{model.server_address[1]}/responses",
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={root / 'cert.pem'}"]
-        os.sched_setaffinity(0, host_cpus)
+        if host_cpus is not None:
+            os.sched_setaffinity(0, host_cpus)
         try:
             host, ready = host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"},
                                                            timeout=60)
         finally:
-            os.sched_setaffinity(0, workload_cpus)
+            if workload_cpus is not None:
+                os.sched_setaffinity(0, workload_cpus)
         cleanup.callback(host_process.stop_process, host, timeout=120)
         for stream, name in ((host.stdout, "stdout"), (host.stderr, "stderr")):
             threading.Thread(target=drain, args=(stream, root / f"host.{name}"), daemon=True).start()
@@ -492,15 +520,24 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 if not done.wait(600):
                     raise AssertionError(f"agent {index} turn {turn} was never answered")
 
+        if mysql_metrics_dir is not None:
+            if os.sched_getaffinity(host.pid) != host_cpus:
+                raise ValueError("Host CPU affinity does not match requested allocation")
+            stages_before = mysql_cost.snapshot(mysql)
+            commit_before = mysql.commit_ms()
         before_threads = thread_cpu_s(host.pid)
         before_server = mysql.totals() if mysql else None
         before_digests = mysql.digests() if mysql else None
+        if mysql_metrics_dir is not None:
+            wire_before = mysql_cost.read_wire(mysql_metrics_dir, host.pid)
         started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(agents) as pool:
             for future in [pool.submit(agent, i) for i in range(agents)]:
                 future.result()
         quiet(host.pid)
         elapsed = time.monotonic() - started
+        if mysql_metrics_dir is not None:
+            wire_after = mysql_cost.read_wire(mysql_metrics_dir, host.pid)
         after_threads = thread_cpu_s(host.pid)
         used = {tid: after_threads[tid] - before_threads.get(tid, 0.0) for tid in after_threads}
         tid, loop_cpu = loop_thread(used)
@@ -517,6 +554,13 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             workload = digests_delta(before_digests, mysql.digests())
             run["off_list"] = off_list(workload)
             run["commits"] = commits(workload)
+            if mysql_metrics_dir is not None:
+                cost = mysql_cost.wire_delta(wire_before, wire_after, expected, run["commits"])
+                cost.update(mysql_cost.delta(stages_before, mysql_cost.snapshot(mysql)))
+                cost["commit_ms"] = mysql.commit_ms() - commit_before
+                if cost["commit_ms"] <= 0 or sum(v for k, v in cost.items() if k.startswith("stage_")) <= 0:
+                    raise ValueError("Missing MySQL stage or commit timers")
+                run["mysql_cost"] = cost
         return run
 
 
@@ -529,6 +573,7 @@ def main(argv=None):
     run.add_argument("--agents", type=int, default=1000)
     run.add_argument("--turns", type=int, default=2)
     run.add_argument("--profile", choices=tuple(PROFILES), default="bench")
+    run.add_argument("--mysql-metrics-dir", type=Path, help="Private counter directory for an instrumented Host and isolated MySQL server")
     run.add_argument("--mysql-url", help="Store URL without a database, e.g. mysql://root:pw@host:3306/?ssl-ca=ca.pem")
     run.add_argument("--mysql-sql", help="command that runs SQL from stdin and prints tab-separated rows")
     run.add_argument("--out", required=True, type=Path)
@@ -542,7 +587,10 @@ def main(argv=None):
             if not (opts.mysql_url and opts.mysql_sql):
                 parser.error("--engine mysql needs --mysql-url and --mysql-sql")
             mysql = Mysql(opts.mysql_url, opts.mysql_sql)
-        result = measure(opts.rui.resolve(), opts.engine, opts.agents, opts.turns, cpu_halves(), mysql, profile=opts.profile)
+        if opts.mysql_metrics_dir is not None and not mysql:
+            parser.error("--mysql-metrics-dir requires --engine mysql")
+        result = measure(opts.rui.resolve(), opts.engine, opts.agents, opts.turns, cpu_halves(), mysql,
+                         profile=opts.profile, mysql_metrics_dir=opts.mysql_metrics_dir)
         opts.out.write_text(json.dumps(result, indent=1) + "\n")
         print(json.dumps(per_call(result)))
         return 0

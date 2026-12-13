@@ -118,6 +118,8 @@ const Drawn = struct {
     width: u16 = 0,
     height: u16 = 0,
     visible: Feed.Visible = .{ .first = 0 },
+    peers: []const Hover.Rect = &.{},
+    messages: []const Hover.Rect = &.{},
     links: []const LinkRegion = &.{},
     retry_regions: []const RetryRegion = &.{},
     reveal: ?Revealed = null,
@@ -135,7 +137,6 @@ const ActionRegion = struct {
 const ActionClick = struct { action: Action, rect: Hover.Rect, frame: QuoteFrame, anchor: Feed.Anchor };
 const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
 const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
-const RetryHit = union(enum) { link: u64, padding };
 const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
 
 pub const Origin = struct { row: i32 = 0, col: i32 = 0 };
@@ -170,7 +171,6 @@ pub fn present(self: *Self, props: Props) void {
 
 pub fn retireFrame(self: *Self) void {
     self.drawn = .{};
-    self.hover.targets = &.{};
 }
 
 pub fn presentation(self: *const Self) resident.Presentation {
@@ -363,15 +363,58 @@ fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?Spot {
     return self.keyed((Row{ .document = &self.window.document, .cells = cells, .line = self.window.document.selectionLine(self.layout(), line) }).spot(col));
 }
 
-fn linkHit(self: *const Self, at: Cell) ?LinkClick.Hit {
-    if (at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
-    for (self.drawn.links) |link| {
-        if (!link.rect.contains(@intCast(at.col), @intCast(at.row))) continue;
-        const visible = self.anchor.visible(self.laidEntries(), self.size.height);
-        if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.visible, visible)) return null;
-        return .{ .target = link.point, .freshness = .{ .quote = self.drawn.quote, .visible = self.drawn.visible } };
+const Hit = union(enum) {
+    tile: Opened,
+    retry: u64,
+    web: resident.Point,
+    copy: resident.Key,
+    peer,
+    action: ActionClick,
+    message,
+};
+
+fn regionAt(regions: anytype, at: Cell) ?std.meta.Child(@TypeOf(regions)) {
+    var lo: usize = 0;
+    var hi = regions.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const region = regions[mid];
+        const rect = if (@TypeOf(region) == Hover.Rect) region else region.rect;
+        if (rect.row < at.row) lo = mid + 1 else hi = mid;
+    }
+    for (regions[lo..]) |region| {
+        const rect = if (@TypeOf(region) == Hover.Rect) region else region.rect;
+        if (rect.row != at.row) break;
+        if (rect.contains(@intCast(at.col), @intCast(at.row))) return region;
     }
     return null;
+}
+
+fn hitAt(self: *const Self, value: vaxis.Mouse) ?Hit {
+    const handler = self.handler orelse return null;
+    const at: Cell = .{ .row = value.row, .col = value.col };
+    if (at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
+    if (handler.on_image != null) if (self.tileAt(at)) |opened| return .{ .tile = opened };
+    if (handler.on_retry != null) if (regionAt(self.drawn.retry_regions, at)) |region| {
+        return if (region.padding) null else .{ .retry = self.drawn.quote.presentation.retry.?.offer };
+    };
+    if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.anchor, self.anchor.anchor)) return null;
+    if (handler.on_external != null) if (regionAt(self.drawn.links, at)) |link| return .{ .web = link.point };
+    if (self.drawn.reveal) |shown| if (shown.mark) |mark| if (mark.contains(value.col, value.row)) return .{ .copy = shown.key };
+    if (handler.on_open != null and regionAt(self.drawn.peers, at) != null) return .peer;
+    if (handler.on_action != null) if (regionAt(self.drawn.actions, at)) |region| {
+        return .{ .action = .{ .action = region.action, .rect = region.rect, .frame = self.drawn.quote, .anchor = self.drawn.anchor } };
+    };
+    if (handler.on_focus != null and regionAt(self.drawn.messages, at) != null) return .message;
+    return null;
+}
+
+fn linkHit(self: *const Self, hit: ?Hit) ?LinkClick.Hit {
+    const target = hit orelse return null;
+    if (target != .web) return null;
+    const visible = self.anchor.visible(self.laidEntries(), self.size.height);
+    if (!std.meta.eql(self.drawn.visible, visible)) return null;
+    return .{ .target = target.web, .freshness = .{ .quote = self.drawn.quote, .visible = self.drawn.visible } };
 }
 
 pub const Thumbnails = struct {
@@ -570,24 +613,17 @@ pub fn drawnRetryOffer(self: *const Self) ?u64 {
     return null;
 }
 
-fn retryAt(self: *const Self, at: Cell) ?RetryHit {
-    if (at.row < 0 or at.col < 0 or at.col >= self.drawn.width or at.row >= self.drawn.height) return null;
-    for (self.drawn.retry_regions) |region| if (region.rect.contains(@intCast(at.col), @intCast(at.row))) {
-        return if (region.padding) .padding else .{ .link = self.drawn.quote.presentation.retry.?.offer };
-    };
-    return null;
-}
-
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    try self.hover.handleEvent(ctx, input);
     switch (input) {
-        .mouse => |value| try self.mouse(ctx, value),
+        .mouse => |value| try self.hover.route(ctx, value, self, hitAt, mouse),
         .focus_out => {
+            try self.hover.handleEvent(ctx, .mouse_leave);
             const ends = if (self.selection) |held| interruption.cancels(.focus_lost, held.held()) else true;
             if (ends and self.cancelInteraction()) ctx.redraw = true;
         },
         .mouse_leave => {
+            try self.hover.handleEvent(ctx, .mouse_leave);
             self.reveal.interrupt();
             self.retry_press = null;
             if (self.selection) |held| if (interruption.cancels(.pointer_left, held.held())) {
@@ -603,7 +639,7 @@ fn buttonOf(value: vaxis.Mouse) feed_drag.Button {
     return .{ .left = value.button == .left or value.button == .none, .modified = value.mods.alt or value.mods.ctrl or value.mods.shift };
 }
 
-fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
+fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, hit: ?Hit) !void {
     if (self.capturePointerLifecycle(ctx, value)) return;
     const handler = self.handler orelse return;
     const at: Cell = .{ .row = value.row, .col = value.col };
@@ -613,17 +649,17 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
         return;
     };
     if (value.type == .press) _ = self.cancelQuote();
-    if (try self.tilePressed(ctx, handler, value, at)) return;
-    if (try self.retryPressed(ctx, handler, value, at)) return;
+    if (try self.tilePressed(ctx, handler, value, at, hit)) return;
+    if (try self.retryPressed(ctx, handler, value, at, hit)) return;
     switch (value.type) {
-        .press => try self.pressAt(ctx, handler, value, at),
+        .press => try self.pressAt(ctx, handler, value, at, hit),
         .drag => try self.dragAt(ctx, at),
-        .release => try self.releaseAt(ctx, handler, value, at),
+        .release => try self.releaseAt(ctx, handler, value, at, hit),
         .motion => {},
     }
 }
 
-fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !bool {
+fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell, hit: ?Hit) !bool {
     const pressed = self.tile_press orelse return false;
     switch (value.type) {
         .drag => {
@@ -635,7 +671,9 @@ fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: va
             self.tile_press = null;
             ctx.consumeEvent();
             if (!value.releases(.left) or !std.meta.eql(at, pressed.cell)) return true;
-            const released = self.tileAt(at) orelse return true;
+            const target = hit orelse return true;
+            if (target != .tile) return true;
+            const released = target.tile;
             if (std.meta.eql(released, pressed.opened)) {
                 if (handler.on_image) |open| try open(handler.userdata, ctx, released);
             }
@@ -647,7 +685,7 @@ fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: va
     return false;
 }
 
-fn retryPressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !bool {
+fn retryPressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell, hit: ?Hit) !bool {
     const pressed = self.retry_press orelse return false;
     switch (value.type) {
         .drag => {
@@ -659,9 +697,9 @@ fn retryPressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: v
             self.retry_press = null;
             ctx.consumeEvent();
             if (!buttonOf(value).left or !std.meta.eql(at, pressed.cell)) return true;
-            const hit = self.retryAt(at) orelse return true;
-            if (hit != .link or hit.link != pressed.offer) return true;
-            if (handler.on_retry) |retry| try retry(handler.userdata, ctx, hit.link);
+            const target = hit orelse return true;
+            if (target != .retry or target.retry != pressed.offer) return true;
+            if (handler.on_retry) |retry| try retry(handler.userdata, ctx, target.retry);
             return true;
         },
         .press => self.retry_press = null,
@@ -670,13 +708,13 @@ fn retryPressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: v
     return false;
 }
 
-fn pressAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !void {
+fn pressAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell, hit: ?Hit) !void {
     if (value.button != .left) return;
     const purpose = self.pressPurpose(handler, value) orelse {
         ctx.consumeEvent();
         return;
     };
-    if (purpose == .copy and self.pressControl(handler, at)) {
+    if (purpose == .copy and self.pressControl(handler, at, hit)) {
         ctx.consumeEvent();
         return;
     }
@@ -684,8 +722,8 @@ fn pressAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.
         self.reveal.interrupt();
         return;
     };
-    self.pressed_click = self.clickTarget(at, spot);
-    self.selection = .begin(purpose, buttonOf(value), std.meta.eql(self.drawn.quote, self.quoteFrame()), at, self.size, spot, self.linkHit(at));
+    self.pressed_click = self.clickTarget(at, spot, hit);
+    self.selection = .begin(purpose, buttonOf(value), std.meta.eql(self.drawn.quote, self.quoteFrame()), at, self.size, spot, self.linkHit(hit));
     ctx.consumeEvent();
 }
 
@@ -697,18 +735,18 @@ fn pressPurpose(self: *Self, handler: Handler, value: vaxis.Mouse) ?Purpose {
     return .{ .quote = .{ .target = target, .frame = self.drawn.quote } };
 }
 
-fn pressControl(self: *Self, handler: Handler, at: Cell) bool {
-    if (handler.on_image != null) if (self.tileAt(at)) |opened| {
-        self.reveal.interrupt();
-        self.tile_press = .{ .cell = at, .opened = opened };
-        return true;
-    };
-    if (handler.on_retry != null) if (self.retryAt(at)) |hit| {
-        self.reveal.interrupt();
-        if (hit == .link) self.retry_press = .{ .cell = at, .offer = hit.link };
-        return true;
-    };
-    return false;
+fn pressControl(self: *Self, handler: Handler, at: Cell, hit: ?Hit) bool {
+    if (hit) |target| switch (target) {
+        .tile => |opened| self.tile_press = .{ .cell = at, .opened = opened },
+        .retry => |offer| self.retry_press = .{ .cell = at, .offer = offer },
+        else => return false,
+    } else {
+        if (handler.on_retry == null) return false;
+        const region = regionAt(self.drawn.retry_regions, at) orelse return false;
+        if (!region.padding) return false;
+    }
+    self.reveal.interrupt();
+    return true;
 }
 
 fn dragAt(self: *Self, ctx: *vxfw.EventContext, at: Cell) !void {
@@ -727,9 +765,9 @@ fn dragAt(self: *Self, ctx: *vxfw.EventContext, at: Cell) !void {
     ctx.consumeAndRedraw();
 }
 
-fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell) !void {
+fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxis.Mouse, at: Cell, hit: ?Hit) !void {
     var held = self.selection orelse return;
-    const finished = held.release(at, buttonOf(value), self.linkHit(at));
+    const finished = held.release(at, buttonOf(value), self.linkHit(hit));
     self.selection = null;
     ctx.consumeAndRedraw();
     if (finished == .none) return;
@@ -744,7 +782,7 @@ fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxi
     };
     switch (finished) {
         .none => {},
-        .click => |click| try self.releaseClick(ctx, handler, at, click.plain),
+        .click => |click| try self.releaseClick(ctx, handler, at, click.plain, hit),
         .link => |target| try self.releaseLink(ctx, handler, target),
         .copy => try self.releaseCopy(ctx, handler, held, anchor, head),
     }
@@ -786,25 +824,25 @@ const ClickTarget = union(enum) {
     action: ActionClick,
 };
 
-fn clickTarget(self: *const Self, at: Cell, spot: Spot) ClickTarget {
+fn clickTarget(self: *const Self, at: Cell, spot: Spot, hit: ?Hit) ClickTarget {
     if (at.row < 0 or at.row >= self.drawn.height or at.col < 0 or at.col >= self.drawn.width) return .elsewhere;
-    if (self.drawn.reveal) |shown| if (shown.mark) |mark| if (mark.contains(@intCast(at.col), @intCast(at.row)) and std.meta.eql(self.drawn.quote, self.quoteFrame())) return .{ .copy = shown.key };
+    if (hit) |target| if (target == .copy) return .{ .copy = target.copy };
     const position = self.rowPosition(@intCast(at.row));
     const pin = self.laidRows().pin.clickAt(at.row);
     const point = pin orelse self.window.pointAt((position orelse return .elsewhere).offset) orelse return .elsewhere;
-    if (pin == null) if (self.resolved(spot)) |cell| if (selecting.opens(&self.window.document, cell)) |peer| return .{ .peer = peer[0..@import("session_id.zig").bytes].* };
-    if (std.meta.eql(self.drawn.quote, self.quoteFrame()) and std.meta.eql(self.drawn.anchor, self.anchor.anchor)) {
-        for (self.drawn.actions) |region| {
-            if (region.rect.contains(@intCast(at.col), @intCast(at.row)))
-                return .{ .action = .{ .action = region.action, .rect = region.rect, .frame = self.drawn.quote, .anchor = self.drawn.anchor } };
-        }
-    }
+    if (hit) |target| switch (target) {
+        .peer => if (pin == null) {
+            if (self.resolved(spot)) |cell| if (selecting.opens(&self.window.document, cell)) |peer| return .{ .peer = peer[0..@import("session_id.zig").bytes].* };
+        },
+        .action => |action| return .{ .action = action },
+        else => {},
+    };
     return if (self.window.said(point.key)) |said| .{ .message = .{ .key = point.key, .copyable = said.whole and std.meta.eql(self.drawn.quote, self.quoteFrame()) } } else .{ .select = point };
 }
 
-fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell, plain: bool) !void {
+fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell, plain: bool, hit: ?Hit) !void {
     const spot = try self.spotAt(ctx.alloc, at) orelse return;
-    const target = self.clickTarget(at, spot);
+    const target = self.clickTarget(at, spot, hit);
     if (!std.meta.eql(self.pressed_click, target)) {
         self.reveal.interrupt();
         return;
@@ -820,7 +858,7 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell
         .copy, .elsewhere => {},
         .message, .select => if (handler.on_focus) |focus| try focus(handler.userdata, ctx),
         .peer => |peer| if (handler.on_open) |open| try open(handler.userdata, ctx, &peer),
-        .action => |hit| if (handler.on_action) |act| try act(handler.userdata, ctx, hit.action),
+        .action => |region| if (handler.on_action) |act| try act(handler.userdata, ctx, region.action),
     }
 }
 
@@ -1046,12 +1084,12 @@ fn actionRegion(self: *const Self, position: viewport.Position, pin: resident.Wi
 
 fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_caret: ?u16) !void {
     const arena = ctx.arena;
-    self.hover.targets = &.{};
     const handler = self.handler orelse return;
     const width = surface.size.width;
     if (width == 0) return;
     var peer_hover: selecting.PeerHover = .{};
-    var targets: std.ArrayList(Hover.Rect) = .empty;
+    var peers: std.ArrayList(Hover.Rect) = .empty;
+    var messages: std.ArrayList(Hover.Rect) = .empty;
     var actions: std.ArrayList(ActionRegion) = .empty;
     var rows = self.window.rowsWith(self.drawn.visible, self.layout(), self.presentation());
     for (0..surface.size.height) |row| {
@@ -1060,29 +1098,26 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
         const region = if (handler.on_action != null) self.actionRegion(position, rows.pin, if (row == 0) pin_caret else null, cells, row) else null;
         if (region) |action| {
             try actions.append(arena, action);
-            try targets.append(arena, action.rect);
         } else if (handler.on_focus != null) {
             const point = self.window.pointAt(position.offset);
             if (point != null and self.window.messageSpan(point.?) == null) {
                 const inset = self.window.lineInset(position.offset, self.layout(), self.presentation());
                 if (self.window.document.sentBand(position.offset, width -| inset)) |band|
-                    try targets.append(arena, .{ .row = @intCast(row), .col = @as(i17, inset) + band.x, .width = band.width });
+                    try messages.append(arena, .{ .row = @intCast(row), .col = @as(i17, inset) + band.x, .width = band.width });
             }
         }
-        if (handler.on_open != null) try peer_hover.row(&self.window.document, cells, row, &self.hover, &targets, arena);
+        if (handler.on_open != null) try peer_hover.row(&self.window.document, cells, row, &self.hover, &peers, arena);
     }
     self.drawn.actions = actions.items;
     if (handler.on_retry != null) for (self.drawn.retry_regions) |region| {
         if (region.padding) continue;
         const rect = region.rect;
-        try targets.append(arena, rect);
         const start = @as(usize, @intCast(rect.row)) * surface.size.width + @as(usize, @intCast(rect.col));
         if (self.hover.contains(rect)) for (surface.buffer[start..][0..rect.width]) |*cell| {
             cell.style = Hover.underlined(cell.style);
         };
     };
     if (self.drawn.reveal) |shown| if (shown.mark) |mark| {
-        try targets.append(arena, mark);
         if (self.hover.contains(mark)) for (surface.buffer[@as(usize, @intCast(mark.row)) * surface.size.width ..][@intCast(mark.col)..][0..mark.width]) |*cell| {
             cell.style = Hover.underlined(cell.style);
         };
@@ -1110,7 +1145,8 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
         remaining = remaining[count..];
     }
     peer_hover.paint(surface);
-    self.hover.targets = targets.items;
+    self.drawn.peers = peers.items;
+    self.drawn.messages = messages.items;
 }
 
 fn testFrame(self: *Self, arena: std.mem.Allocator, width: u16, height: u16) !vxfw.Surface {
@@ -1417,6 +1453,8 @@ test "FeedView retry click hits only painted suffix cells including wrapped tail
             const link = if (offset) |at| at >= start and at < start + "ctrl+r retries".len else false;
             const before = clicks.count;
             const at: Cell = .{ .row = @intCast(pad + row), .col = @intCast(col) };
+            try retryMouse(&view, &ctx, at, .motion);
+            try std.testing.expectEqual(link, view.hover.pointing);
             try retryMouse(&view, &ctx, at, .press);
             try std.testing.expectEqual(before, clicks.count);
             try retryMouse(&view, &ctx, at, .release);
@@ -1565,9 +1603,10 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]u16{ 16, 80 }) |width| {
         const initial = try testFrame(&view, arena.allocator(), width, 8);
-        try std.testing.expect(view.hover.targets.len >= 2);
-        const tool = view.hover.targets[0];
-        const retry = view.hover.targets[view.hover.targets.len - 1];
+        const tool = view.drawn.actions[0].rect;
+        const retry = for (view.drawn.retry_regions) |region| {
+            if (!region.padding) break region.rect;
+        } else return error.MissingRetry;
         const before_tools = actions.tools;
         const before_retries = actions.retries;
         for ([_]struct { rect: Hover.Rect, tool: bool }{ .{ .rect = tool, .tool = true }, .{ .rect = retry, .tool = false } }) |case| {
@@ -1599,7 +1638,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
         hidden.retry = null;
         view.present(hidden);
         _ = try testFrame(&view, arena.allocator(), width, 8);
-        for (view.hover.targets) |target| try std.testing.expectEqual(@as(u16, 0), @as(u16, @intCast(target.col)));
+        try std.testing.expectEqual(@as(?u64, null), view.drawnRetryOffer());
         view.present(props);
     }
 }
@@ -3197,6 +3236,10 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
     defer ctx.cmds.deinit(std.testing.allocator);
 
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .motion);
+    try std.testing.expect(view.hover.pointing);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .motion);
+    try std.testing.expect(!view.hover.pointing);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .press);
     _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .release);
@@ -3508,6 +3551,11 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
         if (std.mem.eql(u8, cell.link.uri, "file:///tmp/file")) other = at;
     }
     const at = web orelse return error.MissingWebLink;
+    viewport.measured_lines = 0;
+    try retryMouse(&view, &ctx, at, .motion);
+    try std.testing.expect(view.hover.pointing);
+    try std.testing.expectEqual(vaxis.Mouse.Shape.pointer, ctx.cmds.items[ctx.cmds.items.len - 1].set_mouse_shape);
+    try std.testing.expectEqual(@as(usize, 0), viewport.measured_lines);
     for ([_]bool{ false, true }, 1..) |same_cell_motion, opened| {
         try retryMouse(&view, &ctx, at, .press);
         if (same_cell_motion) try retryMouse(&view, &ctx, at, .drag);
@@ -3517,6 +3565,9 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
     }
     for ([_]Cell{ adjacent orelse return error.MissingAdjacent, other orelse return error.MissingLocal, user orelse return error.MissingUser }) |inert| {
+        try retryMouse(&view, &ctx, inert, .motion);
+        const sent_message = std.meta.eql(inert, user.?);
+        try std.testing.expectEqual(sent_message, view.hover.pointing);
         try retryMouse(&view, &ctx, inert, .press);
         try retryMouse(&view, &ctx, inert, .release);
         try std.testing.expectEqual(@as(usize, 2), actions.count);
@@ -3536,6 +3587,9 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     try std.testing.expectEqual(@as(usize, 2), actions.count);
     try retryMouse(&view, &ctx, at, .press);
     window.revision += 1;
+    try retryMouse(&view, &ctx, at, .motion);
+    try std.testing.expect(!view.hover.pointing);
+    try std.testing.expectEqual(vaxis.Mouse.Shape.default, ctx.cmds.items[ctx.cmds.items.len - 1].set_mouse_shape);
     try retryMouse(&view, &ctx, at, .release);
     try std.testing.expectEqual(@as(usize, 2), actions.count);
     _ = try testFrame(&view, arena.allocator(), 60, 5);
@@ -3546,6 +3600,11 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     _ = try testFrame(&view, arena.allocator(), 59, 5);
     try retryMouse(&view, &ctx, at, .release);
     try std.testing.expectEqual(@as(usize, 2), actions.count);
+    try retryMouse(&view, &ctx, at, .motion);
+    try std.testing.expect(view.hover.pointing);
+    _ = try testFrame(&view, arena.allocator(), 59, 6);
+    try retryMouse(&view, &ctx, at, .motion);
+    try std.testing.expect(!view.hover.pointing);
     try wideWrappedLinks();
     try decoratedRows();
 }
@@ -3587,9 +3646,12 @@ fn wideWrappedLinks() !void {
         for (0..cell.char.width) |column| {
             const at: Cell = .{ .row = @intCast(row), .col = @intCast(col + column) };
             const before = actions.count;
+            try retryMouse(&view, &ctx, at, .motion);
+            const pointed = view.hover.pointing;
             try retryMouse(&view, &ctx, at, .press);
             try retryMouse(&view, &ctx, at, .release);
             try std.testing.expectEqual(before + 1, actions.count);
+            try std.testing.expectEqual(actions.count != before, pointed);
         }
     }
     try std.testing.expect(wrapped);

@@ -108,6 +108,18 @@ gh workflow run store-linux.yml --ref main -f head="$HEAD_SHA" -f base="$BASE_SH
 
 The filtered check requires a passing live MySQL conformance case alongside SQLite. For a comparison, both ReleaseSafe builds finish before either runs. The workflow revision’s `loop_cost.py` measures both binaries with 8,000 calls on SQLite and again on durable MySQL with TLS. Download `store-results` for the revisions, raw measurements and comparisons. Compare only within a job. These diagnostics do not replace PR admission.
 
+### MySQL latency diagnostic
+
+For a MySQL-only comparison, add `-f mysql_added_rtt_ms=0`, `0.5` or `1` to the paired dispatch. Both revisions must support `-Dstore-metrics-prefix`. Use the same revision twice to check the setup. The default `off` keeps the ordinary two-engine comparison.
+
+The diagnostic pins the Host and MySQL to disjoint logical CPU sets, enables stage timing on the disposable server and delays replies inside its network namespace. Zero means no added delay, not zero network latency. Keep the raw CPU assignments and added delay with each result.
+
+- A round trip is one MySQL query message through its final response. Several statements can share one message. SQL bytes exclude packet headers. Protocol bytes come from MySQL and include framing.
+- Calls per pass counts newly opened model calls per confirmed commit, including groups with zero calls. It does not count Host loop iterations. The run rejects mismatched call and commit totals or a group above 64 calls.
+- Each confirmed commit gets one cause. When the Store considers keeping a group open, it reports the first barrier in this order: batching unavailable, fenced Store, observed write, waiting writer, isolated pass, pending announcement or byte cap. A forced close instead names the caller, such as a queue observer, launch handoff or pass end. The pass-end total includes redo, shutdown, no immediate progress, and the progressing-pass cap, in that priority order. These count only closes that actually commit. A ticket requested outside the deferring thread first settles through queue observation. A parked ticket does not count as a commit. Inline delivery is a separate property, not another cause.
+- Query gap is the Host's query time minus server statement time. It includes transport and client work. Time outside queries includes the benchmark's final quiet interval. Stage timings describe server work within statements, not extra elapsed time. The parse and optimize estimate includes setup in MySQL's `starting` stage.
+- At 0.5 ms added RTT the comparison also models a 3 ms commit. It subtracts measured `COMMIT` statement time from elapsed time and adds 3 ms per commit. This estimate does not measure a deployment or simulate changes to batching.
+
 ## Self-hosted Mac runner
 
 Selected checks decides once per run, promotion included, whether to send `macos_build` and `macos_suites` to `["self-hosted", "macOS", "ARM64", "rui-mac"]`.
