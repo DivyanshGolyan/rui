@@ -166,6 +166,14 @@ OBSERVATION_FIELDS = {
     43: "requested_ns",
     44: "acquired_ns",
     45: "released_ns",
+    46: "group_open_ns",
+    47: "ticket_asked_ns",
+    48: "commit_requested_ns",
+    49: "commit_sent_ns",
+    50: "commit_reply_ns",
+    51: "commit_ack_ns",
+    52: "other_query_ns",
+    53: "other_queries",
 }
 
 

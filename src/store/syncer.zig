@@ -1,3 +1,4 @@
+const timing = @import("ticket_timing.zig");
 const builtin = @import("builtin");
 const std = @import("std");
 const os = @import("os");
@@ -25,7 +26,7 @@ pub const Syncer = struct {
 
     const Shared = struct {
         timed_ticket: Ticket = 0,
-        ready_ns: ?u64 = null,
+        publication: ?timing.Publication = null,
         requested: Ticket = 0,
         requested_version: u32 = 0,
         requested_generation: u64 = 0,
@@ -66,13 +67,17 @@ pub const Syncer = struct {
     }
 
     pub fn landAsked(self: *Syncer) void {
+        self.landGroup(null);
+    }
+
+    pub fn landGroup(self: *Syncer, group: ?timing.Group) void {
         std.debug.assert(self.thread == null);
         const ticket, const generation = blk: {
             const shared = self.shared.lock(self.io);
             defer self.shared.unlock(self.io);
             break :blk .{ shared.requested, shared.requested_generation };
         };
-        if (ticket > self.done.raw) self.land(ticket, generation);
+        if (ticket > self.done.raw) self.publish(ticket, generation, group);
     }
 
     pub fn giveUpAsked(self: *Syncer) void {
@@ -85,18 +90,18 @@ pub const Syncer = struct {
         return self.stateWithTiming(ticket, null);
     }
 
-    pub fn stateWithTiming(self: *Syncer, ticket: Ticket, ready_ns: ?*?u64) State {
+    pub fn stateWithTiming(self: *Syncer, ticket: Ticket, publication: ?*?timing.Publication) State {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
         const given_up = shared.given_up;
         if (ticket > given_up.after and ticket <= given_up.through) return .given_up;
         const done = self.durable(ticket);
-        if (ready_ns) |out| {
+        if (publication) |out| {
             if (!done and shared.timed_ticket != ticket) {
                 shared.timed_ticket = ticket;
-                shared.ready_ns = null;
+                shared.publication = null;
             }
-            out.* = if (ticket == shared.timed_ticket) shared.ready_ns else null;
+            out.* = if (ticket == shared.timed_ticket) shared.publication else null;
         }
         return if (done) .durable else .pending;
     }
@@ -173,11 +178,15 @@ pub const Syncer = struct {
     }
 
     fn land(self: *Syncer, ticket: Ticket, generation: u64) void {
+        self.publish(ticket, generation, null);
+    }
+
+    fn publish(self: *Syncer, ticket: Ticket, generation: u64, group: ?timing.Group) void {
         self.landed.durable(self.landed.context, generation);
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
         if (shared.timed_ticket > self.done.raw and shared.timed_ticket <= ticket)
-            shared.ready_ns = @intCast(std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds);
+            shared.publication = .{ .group = group, .ready_ns = @intCast(std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds) };
         if (ticket > self.done.raw) self.done.store(ticket, .release);
         self.synced.broadcast(self.io);
     }
@@ -307,18 +316,19 @@ test "stop syncs what is still requested" {
 test "a pending ticket keeps its first covering publication time across later groups" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
-    var ready: ?u64 = null;
+    var ready: ?timing.Publication = null;
     const first = syncer.askUncommitted(1);
     try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(first, &ready));
     try std.testing.expectEqual(null, ready);
     _ = syncer.askUncommitted(2);
-    syncer.landAsked();
+    syncer.landGroup(.{ .other_queries = 17 });
     try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(first, &ready));
-    const stamp = ready.?;
+    const stamp = ready.?.ready_ns;
     const later = syncer.askUncommitted(3);
     syncer.landAsked();
     try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(first, &ready));
-    try std.testing.expectEqual(stamp, ready.?);
+    try std.testing.expectEqual(stamp, ready.?.ready_ns);
+    try std.testing.expectEqual(17, ready.?.group.?.other_queries);
     try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(later, &ready));
     try std.testing.expectEqual(null, ready);
     const next = syncer.askUncommitted(4);

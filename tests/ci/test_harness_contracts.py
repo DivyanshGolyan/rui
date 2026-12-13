@@ -37,6 +37,8 @@ FIELDS = (
     "cache_spills", "hard_heap_limit_bytes", "page_size_bytes", "cache_size_setting",
     "cache_spill_threshold", "mmap_size_bytes", "synchronous", "temp_store", "busy_timeout_ms",
     "journal_mode", "queued_after", "requested_ns", "acquired_ns", "released_ns",
+    "group_open_ns", "ticket_asked_ns", "commit_requested_ns", "commit_sent_ns",
+    "commit_reply_ns", "commit_ack_ns", "other_query_ns", "other_queries",
 )
 
 
@@ -52,7 +54,7 @@ class ObservationCodecTest(unittest.TestCase):
         self.assertEqual(HOST.OBSERVATION_FIELDS, expected)
 
     def test_frame_decodes_every_id_independent_of_field_order(self):
-        values = {name: f"value-{index}" for index, name in enumerate(FIELDS)}
+        values = {name: f"v-{index}" for index, name in enumerate(FIELDS)}
         values.update(new_connections="0", replays="902")
         payload = b"".join(
             struct.pack("<BH", index, len(value)) + value

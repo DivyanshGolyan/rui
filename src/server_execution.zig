@@ -2836,7 +2836,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
-    const ticket = launchTicket(run, "Bash dispatch handoff") orelse {
+    const ticket = launchTicket(run, "Bash dispatch handoff", run.shared.probes.hooks.observation_plan == .mixed_timing) orelse {
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
@@ -2850,8 +2850,8 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
     }
 }
 
-fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
-    return run.shared.store.durableTicket() catch |err| {
+fn launchTicket(run: *Run, phase: []const u8, timed: bool) ?store_module.Ticket {
+    return run.shared.store.durableTicketWithTiming(timed) catch |err| {
         run.shared.lifecycle.fenceDispatch(phase, err);
         return null;
     };
@@ -2860,18 +2860,18 @@ fn launchTicket(run: *Run, phase: []const u8) ?store_module.Ticket {
 const ParkedStep = enum { launch, wait, discard };
 
 fn bashLaunchStep(run: *Run, slot: *ExecutionSlot, ticket: store_module.Ticket) ParkedStep {
-    var ready_ns: ?u64 = null;
+    var ready: ?store_module.TicketTiming = null;
     const probes = run.shared.probes;
-    const step = parkedLaunch(run, ticket, "Bash dispatch handoff", if (probes.hooks.observation_plan == .mixed_timing) &ready_ns else null);
-    if (ready_ns) |at| {
+    const step = parkedLaunch(run, ticket, "Bash dispatch handoff", if (probes.hooks.observation_plan == .mixed_timing) &ready else null);
+    if (ready) |at| {
         if (slot.bash_preparing.awaiting_sync != 0) probes.traceTicketReady(slot.bash_preparing.attempt.binding, at);
     }
     return step;
 }
 
-fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8, ready_ns: ?*?u64) ParkedStep {
+fn parkedLaunch(run: *Run, ticket: store_module.Ticket, phase: []const u8, ready: ?*?store_module.TicketTiming) ParkedStep {
     const allowed = run.shared.lifecycle.launchAllowed();
-    const state = run.shared.store.ticketStateWithTiming(ticket, ready_ns);
+    const state = run.shared.store.ticketStateWithTiming(ticket, ready);
     if (allowed and state == .lost) run.shared.lifecycle.fenceDispatch(phase, error.StoreFenced);
     return parkedStep(allowed, state);
 }
@@ -3508,7 +3508,7 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
-    const ticket = launchTicket(run, "dispatch handoff") orelse {
+    const ticket = launchTicket(run, "dispatch handoff", false) orelse {
         active.transfer.deinit();
         finishCustodyNow(run, slot);
         return;

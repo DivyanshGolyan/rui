@@ -12,6 +12,10 @@ PHASES = ('model_settlement_committed', 'bash_prepare_start', 'bash_prepared',
 GAPS = ('flush_to_settlement', 'settlement_to_prepare_start', 'preparation',
         'prepared_to_durable', 'durable_to_handoff', 'handoff_to_exit_observed',
         'exit_observed_to_retirement', 'retirement_to_result', 'result_to_next_request')
+GROUP_FIELDS = ('group_open_ns', 'ticket_asked_ns', 'commit_requested_ns', 'commit_sent_ns',
+                'commit_reply_ns', 'commit_ack_ns', 'other_query_ns', 'other_queries')
+GROUP_WAIT = ('parked_to_request', 'request_to_send', 'send_to_reply', 'reply_to_ack', 'ack_to_ready')
+GROUP_INTERVALS = ('open_to_ask', 'ask_to_request', *GROUP_WAIT[1:])
 REMOVED = 'provider_completion_removed'
 ADVANCE = ('preparation_advance_started', 'preparation_advance_completed')
 PAGE = ('model_page_start', 'model_page_end')
@@ -55,6 +59,8 @@ def _read(events, operations):
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
         trace = traces[op]
+        if phase == 'bash_ticket_ready' and any(k in event for k in GROUP_FIELDS):
+            trace['group'] = tuple(event.get(k) for k in GROUP_FIELDS)
         trace[phase] = None if phase in trace else at
     return traces, depths, admissions, lost
 
@@ -184,9 +190,29 @@ def _slot(traces, begin, end, first, last):
                 observed_fraction=fraction, fraction=None if incomplete or overlaps else fraction)
 
 
+def _group_intervals(trace, samples, queries):
+    fields = trace['group']
+    if not all(isinstance(v, str) and v.isascii() and v.isdecimal() and len(v) <= 20 for v in fields):
+        return None
+    *marks, other_ns, count = map(int, fields)
+    marks.append(trace['bash_ticket_ready'])
+    parked = trace['bash_parked']
+    opened, asked, requested = marks[:3]
+    if not opened or asked > parked or marks != sorted(marks) or other_ns > requested - asked:
+        return None
+    for name, (left, right) in zip(GROUP_INTERVALS, pairwise(marks), strict=True):
+        samples[name].append((right - left) / 1e6)
+    samples['other_query'].append(other_ns / 1e6)
+    queries.append(count)
+    return pairwise([parked, *(max(parked, mark) for mark in marks[2:])])
+
+
 def _selection(traces, begin, end):
     waits = defaultdict(list)
-    changes = defaultdict(lambda: [0, 0, 0, 0])
+    changes = defaultdict(lambda: [0] * (4 + len(GROUP_WAIT)))
+    samples = {name: [] for name in (*GROUP_INTERVALS, 'other_query')}
+    queries = []
+    expected = 0
     for trace in traces:
         offers = trace.keys() & set(OFFERS)
         if len(offers) != 1:
@@ -201,14 +227,27 @@ def _selection(traces, begin, end):
             return None
         if begin <= settled < end:
             waits[reason].append((start - settled) / 1e6)
-        for i, (left, right) in enumerate(((settled, start), (start, stop), (parked, durable), (ready, durable))):
+        intervals = [(settled, start), (start, stop), (parked, durable), (ready, durable)]
+        if 'bash_parked' in trace:
+            expected += 1
+            if 'group' in trace:
+                stages = _group_intervals(trace, samples, queries)
+                if stages is None:
+                    return None
+                intervals.extend(stages)
+        for i, (left, right) in enumerate(intervals):
             if left < end and right > begin:
                 changes[max(left, begin)][i] += 1
                 changes[min(right, end)][i] -= 1
     pending = busy = parked = total = held = paused = observed = published = peak = 0
     cursor = begin
-    for at, (delta, slots, parks, releases) in sorted(changes.items()):
+    active = [0] * len(GROUP_WAIT)
+    weighted = [0] * len(GROUP_WAIT)
+    for at, (delta, slots, parks, releases, *stages) in sorted(changes.items()):
         area = pending * (at - cursor)
+        for i, change in enumerate(stages):
+            weighted[i] += area * active[i]
+            active[i] += change
         total += area
         held += area * busy
         paused += area * parked
@@ -221,7 +260,10 @@ def _selection(traces, begin, end):
             return None
         peak = max(peak, pending)
         cursor = at
-    return dict(settled_wait_ms={k: _distribution(v) for k, v in waits.items()},
+    group = dict(expected=expected, valid=len(queries), other_queries=_distribution(queries),
+                 ms={name: _distribution(values) for name, values in samples.items()},
+                 pending_seconds={name: value / 1e9 for name, value in zip(GROUP_WAIT, weighted, strict=True)})
+    return dict(group=group, settled_wait_ms={k: _distribution(v) for k, v in waits.items()},
                 parked_seconds=dict(before_ready=(paused - observed) / 1e9, after_ready=observed / 1e9),
                 mean_pending=total / (end - begin), peak_pending=peak,
                 pending_seconds=dict(parked=paused / 1e9, other_busy=(held - paused) / 1e9,
@@ -252,12 +294,15 @@ def summarize(events, window, response_ids):
             'queued_after': _distribution(queue)}
 
 
-def checked(events, window, operations):
+def checked(events, window, operations, *, require_group=False):
     result = summarize(events, window, operations)
     if result['trace_lost'] or result['queue_valid_all'] != len(operations):
         raise ValueError('Incomplete completion observations')
     if result['selection'] is None:
         raise ValueError('Incomplete Bash selection observations')
+    coverage = result['selection']['group']
+    if (require_group or coverage['valid']) and coverage['valid'] != coverage['expected']:
+        raise ValueError('Incomplete Bash group observations')
     model = result['model']
     if (result['slot']['fraction'] is None or model['slot']['fraction'] is None
             or not model['valid'] or model['valid'] != model['expected']):

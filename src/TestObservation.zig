@@ -67,6 +67,14 @@ const FieldId = enum(u8) {
     requested_ns = 43,
     acquired_ns = 44,
     released_ns = 45,
+    group_open_ns = 46,
+    ticket_asked_ns = 47,
+    commit_requested_ns = 48,
+    commit_sent_ns = 49,
+    commit_reply_ns = 50,
+    commit_ack_ns = 51,
+    other_query_ns = 52,
+    other_queries = 53,
 };
 const Record = struct {
     rui_test_phase: Text,
@@ -115,6 +123,14 @@ const Record = struct {
     requested_ns: ?Text = null,
     acquired_ns: ?Text = null,
     released_ns: ?Text = null,
+    group_open_ns: ?Text = null,
+    ticket_asked_ns: ?Text = null,
+    commit_requested_ns: ?Text = null,
+    commit_sent_ns: ?Text = null,
+    commit_reply_ns: ?Text = null,
+    commit_ack_ns: ?Text = null,
+    other_query_ns: ?Text = null,
+    other_queries: ?Text = null,
 };
 
 comptime {
