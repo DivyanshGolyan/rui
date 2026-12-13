@@ -4791,9 +4791,9 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
         }
         self.live.calls = adopted.calls;
         const cursor = adopted.cursor;
-        self.reading.opening.on(.{ .landed = read });
         self.after_upgrade.update(.read_landed);
         self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.shown() } });
+        self.reading.opening.landed(read, self.pace.scanCycle());
     }
     if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
     if (result.hint) if (self.job.result.hint) |found| self.hint.update(.{ .found = found });
@@ -13632,5 +13632,35 @@ test "navigation keeps the origin inert after a sparse failure until explicit ke
         try std.testing.expect(std.mem.indexOf(u8, text, "entry 315 line 7") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Esc cancel") == null);
         try std.testing.expect(held.root.switching == null);
+    }
+}
+
+test "a sparse tail reconciles the permission scan before publishing the latest window" {
+    for ([_]bool{ false, true }) |advanced| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const self = &fixture.held.self;
+        try fixture.longPage(.opening, 100);
+        _ = try fixture.held.draw();
+        fixture.held.screen.feed.trim(0, 4);
+        try self.jumpToEnd();
+        try fixture.page(.opening, &.{.{ .key = 331, .text = "" }}, false, true);
+        const pending = (try self.nextRead(.defer_margin)).?.feed.page.?;
+        const edge: u64 = if (advanced) 332 else 331;
+        const job = self.freeze(.permission);
+        try std.testing.expectEqual(feed_reads.Read.scan, job.request.feed_read);
+        job.result.cursor = .{ .position = edge };
+        job.result.high = .{ .position = edge, .ordinal = std.math.maxInt(u64) };
+        job.result.at_end = true;
+        try self.launch(job, RowWorkers.ok);
+        try self.settleReader();
+        try std.testing.expectEqual(edge, self.pace.scanCycle().cursor.?.position);
+        const next = (try self.nextRead(.defer_margin)).?.feed;
+        try std.testing.expectEqual(if (advanced) feed_reads.Read.opening else feed_reads.Read.fill_above, next.read);
+        try std.testing.expectEqual(!advanced, self.reading.opening.current(.fill_above, pending));
+        if (advanced) try fixture.longPage(.opening, 317) else try fixture.longPage(.fill_above, 315);
+        try std.testing.expectEqualDeep(self.pace.scanCycle().cursor, self.screen.feed.high);
+        try fixture.page(.scan, &.{.{ .key = edge + 1, .text = "next message" }}, false, true);
+        try std.testing.expectEqual(edge + 1, self.screen.feed.high.?.position);
     }
 }

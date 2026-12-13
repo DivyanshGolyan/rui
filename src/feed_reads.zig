@@ -179,6 +179,14 @@ pub fn Policy(comptime Cursor: type) type {
                 }
             }
 
+            pub fn landed(self: *Opening, read: Read, cycle: Cycle) void {
+                if (read == .scan and self.phase == .seeking and !forwardAttaches(cycle.cursor, self.phase.seeking.end)) {
+                    self.on(.jump);
+                    return;
+                }
+                self.on(.{ .landed = read });
+            }
+
             pub fn jumpToEnd(self: *Opening, at_end: bool) Jump {
                 if (self.retry() or self.phase == .seeking) return .keep_frame;
                 if (!at_end and self.phase == .ready) self.on(.jump);
