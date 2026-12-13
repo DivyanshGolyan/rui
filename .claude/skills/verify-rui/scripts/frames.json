@@ -2388,6 +2388,7 @@
         "Welcome to Rui",
         "ChatGPT",
         "OpenAI API key",
+        "Anthropic API key",
         "Custom connection",
         "esc",
         "Sign in to begin"
@@ -2527,6 +2528,21 @@
         "sk-secret",
         "Provider: [c]"
       ]
+    },
+    {
+      "name": "first-run-anthropic",
+      "note": "Enter a masked Anthropic key without submitting it.",
+      "open": "overview",
+      "first_run": true,
+      "steps": [
+        {"wait": "Anthropic API key"},
+        {"mouse": {"at": "Anthropic API key", "do": "click"}},
+        {"wait": "Connect to Anthropic"},
+        {"text": "fixturekey"},
+        {"wait": "**********"}
+      ],
+      "expect": ["Connect to Anthropic", "API key", "**********"],
+      "absent": ["fixturekey", "Base URL", "Request format", "Model ID"]
     },
     {
       "name": "first-run-custom",
@@ -2833,7 +2849,7 @@
     },
     {
       "name": "settings-signin",
-      "note": "Open the Add connection chooser from Settings and inspect all three choices",
+      "note": "Open the Add connection chooser from Settings and inspect all four choices",
       "open": "overview",
       "steps": [
         {"wait": "Chats  Archived"},
@@ -2851,6 +2867,7 @@
         "Add connection",
         "ChatGPT",
         "OpenAI API key",
+        "Anthropic API key",
         "Custom connection",
         "esc"
       ],
@@ -6118,6 +6135,28 @@
       "expect": ["Command", "helper", "Arguments", "--flag", "Save and run", "Advanced"],
       "absent": ["Directory", "Environment"],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+    },
+    {
+      "name": "settings-connections-anthropic",
+      "note": "Enter a masked Anthropic key without submitting it.",
+      "open": "Fix retry deadline",
+      "needs": ["start", "keys", "settings-connections"],
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "Restart Host"},
+        {"wait": "Add connection"},
+        {"mouse": {"at": "Add connection", "do": "click"}},
+        {"wait": "Anthropic API key"},
+        {"mouse": {"at": "Anthropic API key", "do": "click"}},
+        {"wait": "Add Anthropic"},
+        {"text": "fixturekey"},
+        {"wait": "**********"}
+      ],
+      "expect": ["Add Anthropic", "API key", "**********"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"],
+      "absent": ["fixturekey", "Base URL", "Request format", "Model ID"]
     },
     {
       "name": "settings-connections-editor",

@@ -1361,7 +1361,7 @@ while True:
     def test_first_run_states_are_isolated_and_validate_before_launch(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
-        for name in ("first-run", "first-run-browser", "first-run-codex", "first-run-key", "first-run-custom"):
+        for name in ("first-run", "first-run-browser", "first-run-codex", "first-run-key", "first-run-anthropic", "first-run-custom"):
             self.assertTrue(states[name]["first_run"])
             self.assertEqual(states[name]["open"], "overview")
         for name in ("first-run-browser", "first-run-codex"):

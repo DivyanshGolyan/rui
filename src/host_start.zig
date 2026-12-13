@@ -463,7 +463,10 @@ pub const ConnectionPatch = struct {
     dialect: ?protocol.Codec = null,
 };
 
+const anthropic_preset = @embedFile("connection_presets/anthropic.json");
+
 pub const ConnectionChange = union(enum) {
+    anthropic: []const u8,
     add: struct { label: []const u8, base_url: []const u8, credential: CredentialEdit, dialect: protocol.Codec },
     edit: struct { expected: SavedRevision, patch: ConnectionPatch },
     remove: SavedRevision,
@@ -523,7 +526,7 @@ const ConnectionIntent = union(enum) {
             .named => |*named| switch (named.action) {
                 .confirm => .{ .parent = .open_or_conflict, .key_name = null },
                 .change => |change| .{
-                    .parent = if (change == .add) .create else .open_or_conflict,
+                    .parent = if (change == .add or change == .anthropic) .create else .open_or_conflict,
                     .key_name = if (pastesKey(change)) named.name.slice() else null,
                 },
             },
@@ -532,6 +535,7 @@ const ConnectionIntent = union(enum) {
 
     fn pastesKey(change: ConnectionChange) bool {
         const credential = switch (change) {
+            .anthropic => return true,
             .add => |add| add.credential,
             .edit => |edit| edit.patch.credential orelse return false,
             .remove => return false,
@@ -677,7 +681,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         .change => |change| change,
     };
     switch (change) {
-        .add => {
+        .add, .anthropic => {
             if (addRefusal(revision != null, retired, name)) |refusal| return .{ .settled = switch (refusal) {
                 .conflict => .{ .conflict = revision },
                 .reserved => .reserved,
@@ -693,6 +697,13 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
     var key: ?ConnectionPlan.Key = null;
     if (change == .remove) {
         _ = list.array.orderedRemove(index.?);
+    } else if (change == .anthropic) {
+        var entry = try parse(gpa, anthropic_preset, failure);
+        try put(gpa, &entry, "name", .{ .string = name });
+        try put(gpa, &entry, "credential.source", try pastedKeySource(gpa, change.anthropic, key_path, failure));
+        try list.array.append(entry);
+        key = .{ .pasted = change.anthropic };
+        check.expected = .{ .entry = try entryRevision(gpa, entry) };
     } else {
         const patch: ConnectionPatch = if (change == .edit) change.edit.patch else .{
             .label = change.add.label,
@@ -797,6 +808,26 @@ pub fn prepareDraftConnection(init: std.process.Init, scratch: std.mem.Allocator
     };
 }
 
+pub fn discoverAnthropic(init: std.process.Init, key: []const u8, cancel: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
+    if (!api_key.valid(key)) return error.InvalidApiKey;
+    var arena: std.heap.ArenaAllocator = .init(init.gpa);
+    defer arena.deinit();
+    const entry = switch (try served_connection.parse(arena.allocator(), anthropic_preset, checks.host_field)) {
+        .ok => |value| value,
+        .refused => return error.SettingsInvalid,
+    };
+    const settings = try arena.allocator().create(hs.Settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var connected: providers.Connected = .{};
+    defer connected.wipe();
+    var failure: start_report.Failure = undefined;
+    const deadline: std.Io.Clock.Timestamp = .fromNow(init.io, .{ .raw = .fromSeconds(20), .clock = .awake });
+    try resolveConnection(init, settings, &entry, &connected, &failure, .{ .serving = .{ .deadline = deadline, .cancel = cancel } }, key);
+    const served = connected.served(&entry) orelse return error.SettingsInvalid;
+    return @import("connection_check.zig").firstListedModel(init.gpa, init.io, &served, deadline, cancel);
+}
+
 pub fn runDraftConnectionCheck(init: std.process.Init) !void {
     return check_worker.run(init, evaluateDraftConnection);
 }
@@ -831,14 +862,17 @@ fn savedKeyPlacement(settings: *const hs.Settings, name: []const u8) served_conn
     return .bearer;
 }
 
+fn pastedKeySource(gpa: std.mem.Allocator, key: []const u8, key_path: ?[]const u8, failure: *start_report.Failure) !std.json.Value {
+    if (!api_key.valid(key)) return error.InvalidApiKey;
+    if (key_path) |path| return jsonValue(gpa, .{ .kind = "file", .path = path }, failure);
+    return jsonValue(gpa, .{ .kind = "saved" }, failure);
+}
+
 fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, placement: served_connection.Key.Placement, key_path: ?[]const u8, failure: *start_report.Failure) !std.json.Value {
     if (credential == .keyless) return jsonValue(gpa, .{ .kind = "none" }, failure);
     const source = switch (credential) {
         .keyless => unreachable,
-        .pasted_key => |key| staged: {
-            if (!api_key.valid(key)) return error.InvalidApiKey;
-            break :staged if (key_path) |path| try jsonValue(gpa, .{ .kind = "file", .path = path }, failure) else try jsonValue(gpa, .{ .kind = "saved" }, failure);
-        },
+        .pasted_key => |key| try pastedKeySource(gpa, key, key_path, failure),
         .file => |path| try jsonValue(gpa, .{ .kind = "file", .path = path }, failure),
         .environment => |env| try jsonValue(gpa, .{ .kind = "env", .name = env }, failure),
         .command => |command| try jsonValue(gpa, .{ .kind = "command", .command = command }, failure),
@@ -5088,5 +5122,52 @@ test "a failed handover is unconfirmed only where the old Host may still be runn
         try std.testing.expectEqual(row.kind, result.outcome.failed.cause.kind);
         try std.testing.expectEqual(row.err, result.outcome.failed.cause.err);
         try std.testing.expect(result.outcome.failed.detail == .handover);
+    }
+}
+
+test "Anthropic preset keeps the key private and preserves other accounts" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    var failure: start_report.Failure = undefined;
+    const name = served_connection.Name.parse("anthropic-2").?;
+    const key = "synthetic-second-key";
+    const change: ConnectionChange = .{ .anthropic = key };
+    const cancel: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.InvalidApiKey, discoverAnthropic(init, "bad key", &cancel));
+    try std.testing.expectError(error.Cancelled, discoverAnthropic(init, key, &cancel));
+    const first = try editSavedConnection(init, dir, served_connection.Name.parse("anthropic").?, .{ .anthropic = "synthetic-first-key" }, &failure);
+    try std.testing.expect(first == .committed);
+    const scratch = arena.allocator();
+    const draft = try prepareDraftConnection(init, scratch, dir, name, change, &failure);
+    try std.testing.expectEqualStrings(key, draft.input.pasted_key);
+    try std.testing.expect(std.mem.indexOf(u8, draft.input.document, key) == null);
+    const candidate = (try parse(scratch, draft.input.document, &failure)).object.get("connections").?.array.items;
+    try std.testing.expectEqual(1, candidate.len);
+    var expected = try parse(scratch, anthropic_preset, &failure);
+    try put(scratch, &expected, "name", .{ .string = name.slice() });
+    try std.testing.expectEqualStrings(try encoded(scratch, expected), try encoded(scratch, candidate[0]));
+    try std.testing.expect((try editSavedConnection(init, dir, name, change, &failure)) == .committed);
+    try std.testing.expect((try editSavedConnection(init, dir, name, change, &failure)) == .conflict);
+    const settings = try scratch.create(hs.Settings);
+    settings.* = .{};
+    defer settings.deinit();
+    const document = try saved(init, scratch, dir, settings, &failure);
+    try std.testing.expect(std.mem.indexOf(u8, try encoded(scratch, document), key) == null);
+    try std.testing.expectEqual(2, settings.connections.entries.len);
+    for (settings.connections.entries, [_][]const u8{ "synthetic-first-key", key }) |*entry, want| {
+        try std.testing.expectEqualStrings("Anthropic", entry.value.label);
+        try std.testing.expectEqual(.@"x-api-key", entry.value.keyPlacement());
+        var stored: api_key.Key = .{};
+        defer stored.wipe();
+        try std.testing.expect(try api_key.read(entry.value.credential.key.source.file, &stored));
+        try std.testing.expectEqualStrings(want, stored.slice());
     }
 }

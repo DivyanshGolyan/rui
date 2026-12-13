@@ -57,7 +57,7 @@ The installer adds `~/.local/bin` to your `PATH` unless you set `RUI_NO_MODIFY_P
 
 <a id="start-a-conversation"></a>
 
-Run `rui` in your project directory and [choose your first connection](docs/using-rui.md#sign-in). You can use ChatGPT, an OpenAI API key or a custom Responses API endpoint.
+Run `rui` in your project directory and [choose your first connection](docs/using-rui.md#sign-in). You can use ChatGPT, an OpenAI or Anthropic API key, or a custom Responses API endpoint.
 Bash runs with your full privileges and, by default, without asking; see [approval settings](docs/using-rui.md#approve-bash-commands).
 
 ## Learn more
