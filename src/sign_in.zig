@@ -126,11 +126,13 @@ pub const Shown = struct {
     }
 
     pub fn formEditable(self: Shown, state: State, worker_running: bool) bool {
-        return self.current(state) and self.page == .api and !worker_running;
+        if (worker_running or self.attempt != state.attempt or state.page != .api) return false;
+        return self.page == .api or (self.page == .account and state.destination == .anthropic and state.focus == .key);
     }
 
     pub fn activeField(self: Shown, state: State, worker_running: bool) ?Field {
         if (!self.formEditable(state, worker_running)) return null;
+        if (self.page == .account) return .key;
         const action = self.focusedAction(state) orelse return null;
         return if (action == .field) action.field else null;
     }

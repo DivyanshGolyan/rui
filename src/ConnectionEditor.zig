@@ -43,6 +43,7 @@ panel: Panel = .{},
 fields: [std.enums.values(Field).len]Panel.Field = undefined,
 action_words: [3][]const u8 = undefined,
 drawn_actions: ?[]const Action = null,
+opening_key: bool = false,
 label_bank: [connection.max_label_bytes]u8 = undefined,
 url_bank: [endpoint_bytes]u8 = undefined,
 source_bank: [connection.max_document_bytes]u8 = undefined,
@@ -61,7 +62,10 @@ pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend
     self.label = .initLocked(&self.label_bank, .pastes_only);
     self.url = .initLocked(&self.url_bank, .pastes_only);
     self.wipeSource();
-    if (screen == .anthropic) self.panel.place(@backingInt(Field.source));
+    if (screen == .anthropic) {
+        self.panel.place(@backingInt(Field.source));
+        self.opening_key = true;
+    }
     if (self.form.screen.target()) |target| {
         self.panel.place(if (screen == .remove) self.fields.len else @backingInt(Field.label));
         if (screen == .edit) {
@@ -157,7 +161,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .tick => return,
         .paste_start => {
             if (self.form.paste == .idle) {
-                const field = if (self.drawn_actions != null) self.activeEditor() else null;
+                const field = if (self.opening_key or self.drawn_actions != null) self.activeEditor() else null;
                 self.form.paste = if (field) |active| .{ .field = active } else .discard;
                 if (self.form.paste == .field) _ = self.edit(self.form.paste.field, input, true);
             }
@@ -180,7 +184,12 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return ctx.consumeAndRedraw();
     }
     if (input == .mouse_leave) return self.panel.widget().handleEvent(ctx, input);
-    if (self.drawn_actions == null) return ctx.consumeAndRedraw();
+    if (self.drawn_actions == null) {
+        if (self.opening_key and input == .key_press and @import("keypress.zig").classify(input.key_press) == .text) {
+            _ = self.edit(.source, input, false);
+        }
+        return ctx.consumeAndRedraw();
+    }
     if (input == .key_press) {
         const key = input.key_press;
         if (key.matchExact(vaxis.Key.tab, .{}) or key.matchExact(vaxis.Key.tab, .{ .shift = true })) {
@@ -412,6 +421,7 @@ fn actionWord(self: *const Self, action: Action) []const u8 {
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    self.opening_key = false;
     self.drawn_actions = null;
     const width = Panel.valueWidth(ctx.max.size().width);
     const removing = self.form.screen == .remove;
@@ -1024,6 +1034,17 @@ test "Connection editor ignores a system shortcut in a text field and still take
     try drive.send(.{ .key_press = .{ .codepoint = 'e', .text = "e" } });
     try std.testing.expectEqualStrings("e", drive.editor.label.text());
     try std.testing.expectEqual(@as(?[]const u8, null), drive.editor.issue);
+}
+
+test "Connection editor Anthropic takes text and paste on opening without enabling actions" {
+    var fixture: TestBackend = .{ .want = .{ .anthropic = "" } };
+    var drive = try TestDriver.init(.anthropic, &fixture);
+    defer drive.deinit();
+    try drive.send(.{ .key_press = .{ .codepoint = 'a', .text = "a" } });
+    try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try drive.paste("bc");
+    try std.testing.expectEqual(@as(usize, 3), drive.editor.source.text().len);
+    try std.testing.expect(!drive.editor.form.submitted);
 }
 
 test "Connection editor Anthropic asks only for a masked API key and tests the same connection it saves" {

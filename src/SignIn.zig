@@ -604,6 +604,7 @@ fn formEvent(self: *Self, field: core.Field, input: vxfw.Event, pasting: bool) !
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (input == .tick) return self.advance(ctx);
+    if (input == .mouse_enter or input == .mouse_leave) return;
     defer ctx.consumeEvent();
     if (try self.pasteEvent(ctx, input)) return;
     switch (input) {
@@ -670,6 +671,7 @@ fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.
             ctx.redraw = true;
         },
         .field_enter => |field| {
+            if (!shown.current(self.state)) return;
             const editor = (try self.ensureForm()).editor(field);
             if (@import("panel_editor.zig").event(editor, input, false, &self.issue) == .submit) _ = self.state.step(.{ .move = true });
             ctx.redraw = true;
@@ -2629,6 +2631,33 @@ test "Sign-in provider names remain complete in both choosers at narrow and wide
         const text = try testingText(surface, arena.allocator());
         for ([_][]const u8{ "ChatGPT  ", "OpenAI API key  ", "Anthropic API key  ", "Custom connection  " }) |label| try std.testing.expect(std.mem.indexOf(u8, text, label) != null);
     };
+}
+
+test "Sign-in Anthropic accepts immediate text and paste before the first key field draw" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    var page: Self = .{};
+    defer page.closeForm();
+    _ = try testingDraw(&page, ctx.alloc, 46, 30);
+    try page.activateDrawn(&ctx, .{ .choose = .anthropic });
+    const text: vxfw.Event = .{ .key_press = .{ .codepoint = 'a', .text = "a" } };
+    try page.widget().handleEvent(&ctx, text);
+    try page.widget().handleEvent(&ctx, .paste_start);
+    try page.widget().handleEvent(&ctx, text);
+    try page.widget().handleEvent(&ctx, .paste_end);
+    try std.testing.expectEqual(@as(usize, 2), page.form.?.value.editor(.key).text().len);
+}
+
+test "Sign-in hover preserves event consumption across layout" {
+    var page: Self = .{};
+    for ([_]bool{ true, false }) |consumed| {
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty, .consume_event = consumed };
+        try page.widget().handleEvent(&ctx, .mouse_enter);
+        try std.testing.expectEqual(consumed, ctx.consume_event);
+        try page.widget().handleEvent(&ctx, .mouse_leave);
+        try std.testing.expectEqual(consumed, ctx.consume_event);
+    }
 }
 
 test "Sign-in keyboard can choose a visible provider before the highlight redraws" {

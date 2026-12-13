@@ -290,6 +290,7 @@ pub fn inputFacts(self: *const Self, key: ?vaxis.Key) @import("app_input.zig").F
         .nested = self.shownPage() != .rows,
         .takes_key = if (key) |pressed| self.takesKey(pressed) else false,
         .takes_paste = self.takesPaste(),
+        .connection_editor = self.connection_editor != null,
     };
 }
 

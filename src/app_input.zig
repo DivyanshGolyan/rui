@@ -213,6 +213,7 @@ pub const Facts = struct {
         nested: bool = false,
         takes_key: bool = false,
         takes_paste: bool = false,
+        connection_editor: bool = false,
     };
 };
 
@@ -290,6 +291,7 @@ pub const Effects = struct {
     pub const Route = union(enum) {
         pass,
         sign_in,
+        connection_editor,
         overview: Delivery,
         session: Delivery,
         colors,
@@ -459,6 +461,11 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         .wheel, .motion => {},
     };
     if (state.layer == .sign_in) return .{ .route = .sign_in };
+    if (state.layer == .settings and facts.settings.connection_editor) switch (input) {
+        .paste_start, .paste_end => return .{ .route = .connection_editor },
+        .key => |key| if (state.inPaste() or key.printable) return .{ .route = .connection_editor },
+        else => {},
+    };
     if (input == .key and state.layer == .settings) {
         const page = facts.settings;
         const key = input.key;
@@ -584,6 +591,14 @@ fn focusFor(target: Target, base: Effects) Focused {
             effects.focus = .list;
             return .{ .area = .{ .button = target }, .effects = effects };
         },
+    }
+}
+
+test "Anthropic connection editor owns queued text and paste during focus transfer" {
+    var state: State = .{ .layer = .settings };
+    const facts: Facts = .{ .settings = .{ .connection_editor = true, .takes_key = true, .takes_paste = true } };
+    for ([_]Input{ .{ .key = .{ .printable = true } }, .paste_start, .{ .key = .{ .intent = .escape } }, .paste_end }) |input| {
+        try std.testing.expect(step(&state, facts, input).route == .connection_editor);
     }
 }
 

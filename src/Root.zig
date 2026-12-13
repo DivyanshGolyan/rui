@@ -356,8 +356,9 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
     if (effects.focus == .list and !pointed) if (self.list_entered) |hook| try hook.entered(hook.context);
     switch (effects.route) {
         .pass => {},
-        .sign_in => {
-            try self.sign_in.?.handleEvent(ctx, routed.?);
+        .sign_in, .connection_editor => {
+            const target = if (effects.route == .sign_in) self.sign_in.? else self.settings_page.widget();
+            try target.handleEvent(ctx, routed.?);
             ctx.consumeEvent();
         },
         .overview => |delivery| {
