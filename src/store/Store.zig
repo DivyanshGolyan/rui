@@ -1673,7 +1673,7 @@ pub const Store = struct {
     }
 
     fn admitNextBashHeld(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
-        if (timeout_ms == 0 or timeout_ms > std.math.maxInt(i64)) return error.InvalidActionTimeout;
+        try action_domain.validateTimeout(timeout_ms);
         const entry = try enter(self, .none);
         defer entry.release();
         return entry.finishTransaction(Ordinary.none, faults, admitBashPicked(&entry, capacity, timeout_ms, faults, out));
@@ -1702,7 +1702,7 @@ pub const Store = struct {
         return self.queue().write(admitActionAttemptHeld, .{ self, selected, timeout_ms, faults });
     }
     fn admitActionAttemptHeld(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
-        if (timeout_ms == 0 or timeout_ms > std.math.maxInt(i64)) return error.InvalidActionTimeout;
+        try action_domain.validateTimeout(timeout_ms);
         return transition.apply(self, action_domain.AdmitSelected, .{ .io = self.io, .selected = selected, .timeout_ms = timeout_ms }, faults);
     }
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
@@ -2532,13 +2532,30 @@ pub const Store = struct {
         output: *const ValidatedOutput,
         faults: Faults,
     ) !void {
-        EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
-        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, null), faults });
+        _ = try self.settleOutput(binding, output, null, faults, null);
+    }
+
+    pub fn settleModelSuccessForBash(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, faults: Faults, capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+        try action_domain.validateTimeout(timeout_ms);
+        return self.settleOutput(binding, output, null, faults, .{ .capacity = capacity, .timeout_ms = timeout_ms, .out = out });
     }
 
     pub fn settleImportedOperation(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, item: model_settlement_domain.ImportedItem, faults: Faults) !void {
+        _ = try self.settleOutput(binding, output, item, faults, null);
+    }
+
+    const BashReservation = struct { capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput };
+
+    fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
-        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, @as(?model_settlement_domain.ImportedItem, item), faults });
+        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, imported, faults, reservation });
+    }
+
+    fn bashOffer(self: *Store, reserved: BashReservation) ?action_domain.BashOffer {
+        const ready = &self.identities().ready;
+        const generation = self.recordedGeneration();
+        if (!ready.canStartBash(generation, reserved.capacity)) return null;
+        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .generation = generation };
     }
 
     fn settleModelSuccessHeld(
@@ -2547,12 +2564,22 @@ pub const Store = struct {
         output: *const ValidatedOutput,
         imported: ?model_settlement_domain.ImportedItem,
         faults: Faults,
-    ) !void {
+        reservation: ?BashReservation,
+    ) !?ActionAttemptAdmission {
         const entry = try enter(self, .fromSettlement(faults.settlement_trace));
         defer entry.release();
         const Settle = model_settlement_domain.SettleSuccess;
-        var pages: model_settlement_domain.OutputPages = undefined;
-        var settlement: Settle = .{ .input = .{ .pages = &pages, .io = self.io, .binding = binding, .output = output, .faults = faults, .batch = self.settlementBatch(), .imported = if (imported) |*item| item else null } };
+        var settlement_scratch: model_settlement_domain.SettlementScratch = undefined;
+        var settlement: Settle = .{ .input = .{
+            .bash = if (reservation) |reserved| self.bashOffer(reserved) else null,
+            .scratch = &settlement_scratch,
+            .io = self.io,
+            .binding = binding,
+            .output = output,
+            .faults = faults,
+            .batch = self.settlementBatch(),
+            .imported = if (imported) |*item| item else null,
+        } };
         return entry.finishTransaction(Ordinary.model_success, faults, transition.run(&entry, Settle, &settlement, faults));
     }
 

@@ -2906,3 +2906,67 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
         }
     }.run);
 }
+
+test "direct and deferred Bash admissions preserve the same input and never relaunch after reopen" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const Path = enum { direct, no_credit, bash_closed, untrusted, approval, pair };
+            const available = action_domain.Capacity.fromFree(1, false);
+            for (std.enums.values(Path)) |path| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                var opened = true;
+                defer if (opened) storage.close() catch unreachable;
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, "launch", if (path == .approval) "ask" else "bypass");
+                try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                _ = try storage.dispatchWork(false, available);
+                if (!case.rerun) try std.testing.expect(storage.identities().ready.trusted());
+                var capacity = available;
+                switch (path) {
+                    .no_credit => capacity.free_credit = .none,
+                    .bash_closed => capacity.bash_open = false,
+                    .untrusted => storage.identities().ready.distrust(),
+                    .direct, .approval, .pair => {},
+                }
+                var input: action_domain.ActionExecutionInput = undefined;
+                const direct = try shared_fixtures.settleLaunchCall(&storage, &tmp, model, capacity, .{}, &input, path == .pair);
+                if (!case.rerun or path != .direct) try std.testing.expectEqual(path == .direct, direct != null);
+                if (direct == null) {
+                    try std.testing.expectEqual(@as(u64, if (path == .pair) 2 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=0 AND resolution_code IS NULL", .{}));
+                    if (path == .approval) {
+                        try std.testing.expect(try storage.admitNextBash(available, 1234, .{}, &input) == null);
+                        continue;
+                    }
+                }
+                const admission = direct orelse (try storage.admitNextBash(available, 1234, .{}, &input)).?;
+                try std.testing.expectEqualDeep(admission.permit.binding, input.binding);
+                try std.testing.expectEqual(model.turn_id, input.binding.turn_id);
+                try std.testing.expectEqual(model.operation_id, input.binding.parent_operation_id);
+                try std.testing.expectEqualStrings(session.slice(), input.session.slice());
+                try std.testing.expectEqual(@as(usize, 32), input.sender_handle.slice().len);
+                try std.testing.expectEqual(@as(u64, 5678), input.timeout_ms);
+                try std.testing.expect(input.runner.bash.watch != null);
+                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+                try std.testing.expectEqualStrings(try canonicalCwd(std.testing.io, &cwd), input.runner.bash.workspace.slice());
+                try expectContent(&storage, input.arguments, shared_fixtures.launch_arguments);
+                if (path == .pair) {
+                    _ = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
+                    try std.testing.expectEqual(@as(u64, 1234), input.timeout_ms);
+                    continue;
+                }
+                try std.testing.expect(try storage.nextAction(.bash, available) == null);
+                try storage.close();
+                opened = false;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                opened = true;
+                try std.testing.expect(try storage.admitNextBash(available, 1234, .{}, &input) == null);
+                try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+                try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND attempt_ordinal=1 AND resolution_code='indeterminate'", .{admission.permit.binding.action_id}));
+            }
+        }
+    }.run);
+}

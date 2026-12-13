@@ -1658,6 +1658,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try coreTurn(&storage, &tmp, &meter, &replies);
     try mcpTurn(case, &meter, &replies);
     try appTurn(case, &meter, &replies);
+    try directBashTurn(case, &meter, &replies);
     try localRunnerTurn(case, &meter, &replies, .timer);
     try localRunnerTurn(case, &meter, &replies, .read_image);
     try localRunnerTurn(case, &meter, &replies, .github_pr_watch);
@@ -1902,6 +1903,28 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     try std.testing.expect(replies.keep(storage.pinSession(&pin, .{})) == .accepted);
     try meter.stop(.pinSession);
+}
+
+fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try shared_fixtures.configureTestSessionWithMode(&storage, "budget-direct", "bypass");
+    try submitTestMessage(&storage, &tmp, "budget-direct-input", "budget-direct-message", session.slice(), "run");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const capacity = action_domain.Capacity.fromFree(1, false);
+    _ = try storage.dispatchWork(false, capacity);
+    var input: ActionExecutionInput = undefined;
+    var sample: RoundMeter = .{ .storage = &storage, .checked = meter.checked };
+    sample.start();
+    const direct = try shared_fixtures.settleLaunchCall(&storage, &tmp, model, capacity, .{}, &input, false);
+    try sample.stop(.settleModelSuccessForBash);
+    meter.measured.set(.settleModelSuccessForBash, sample.measured.get(.settleModelSuccessForBash));
+    if (!case.rerun) try std.testing.expect(direct != null);
+    if (direct == null) _ = (try storage.admitNextBash(capacity, 1234, .{}, &input)).?;
+    _ = replies.keep(&input);
 }
 
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {

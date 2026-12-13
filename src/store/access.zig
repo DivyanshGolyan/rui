@@ -44,9 +44,9 @@ pub const Positions = struct {
         self.claim = self.claim.after(.{ .stated = stated orelse return });
     }
 
-    pub fn actionBound(self: *Positions, operation: u64, action: u64, runner: tool_record.Runner, authorized: bool) void {
+    pub fn actionBound(self: *Positions, operation: u64, action: u64, runner: tool_record.Runner, authorized: bool, started: bool) void {
         self.event(.{ .call_bound = .{ .operation = operation } });
-        self.bound.add(action, runner, authorized);
+        if (started) self.event(.action_attempted) else self.bound.add(action, runner, authorized);
     }
 
     fn owed(self: *const Positions) ?struct { before: session_state.Owed, after: session_state.Owed } {

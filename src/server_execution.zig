@@ -253,6 +253,23 @@ const Run = struct {
     bash_places: Reserved(bash_paths.Places) = .empty,
     slots: SlotTable = .{},
     slot_changes: u64 = 0,
+
+    fn dispatchCapacity(self: *const Run) DispatchCapacity {
+        var capacity = self.custody.dispatchCapacity(true);
+        capacity.bash_open = capacity.bash_open and self.bashPreparationOpen();
+        return capacity;
+    }
+
+    fn bashPreparationOpen(self: *const Run) bool {
+        return self.slots.count(.bash_preparing) == 0;
+    }
+
+    fn settlementBashCapacity(self: *const Run, call_count: u64) ?DispatchCapacity {
+        if (call_count != 1 or !self.shared.lifecycle.launchAllowed()) return null;
+        if (self.shared.probes.storeFaults(.attempt_admission).attempt_before_commit) return null;
+        const capacity = self.dispatchCapacity().workInput();
+        return if (capacity.bash_open) capacity else null;
+    }
 };
 
 const SlotTable = @import("slot_table.zig").Table(ExecutionSlot);
@@ -1358,9 +1375,7 @@ const NativeTurn = struct {
     }
 
     pub fn dispatchCapacity(self: *const NativeTurn) DispatchCapacity {
-        var capacity = self.run.custody.dispatchCapacity(true);
-        capacity.bash_open = capacity.bash_open and self.bashPreparationOpen();
-        return capacity;
+        return self.run.dispatchCapacity();
     }
 
     pub fn freeSlots(self: *const NativeTurn) usize {
@@ -1368,7 +1383,7 @@ const NativeTurn = struct {
     }
 
     pub fn bashPreparationOpen(self: *const NativeTurn) bool {
-        return self.run.slots.count(.bash_preparing) == 0;
+        return self.run.bashPreparationOpen();
     }
 
     pub fn modelPreparationOpen(self: *const NativeTurn) bool {
@@ -1859,8 +1874,10 @@ test "call state covers every token custody hands out as both grow, after a part
     defer run.turn_states.deinit();
     try custody.growWhenFull();
     try run.slots.grow(custody.grown());
+    const first_slot = run.slots.at(0);
     for (0..calls) |_| {
         try std.testing.expect(coverNextCall(&run));
+        try std.testing.expectEqual(first_slot, run.slots.at(0));
         const grown = custody.grown();
         for ([_]usize{ run.slots.entries().len, run.bash_work.usable().len, run.bash_places.usable().len, run.history_memos.entries().len, run.turn_states.get(names[0]).entries().len }) |len| {
             try std.testing.expectEqual(grown, len);
@@ -1991,6 +2008,34 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     var drive: Drive = .{ .run = &run };
     try poll.waitUntil(io, poll.after(io, .fromSeconds(10)), &drive, Drive.step);
     try std.testing.expect(std.mem.indexOf(u8, token_server.seen[0..token_server.seen_len], "refresh_token=refresh-one") != null);
+}
+
+test "model settlement offers Bash only for one call with credit, preparation space and launch permission" {
+    var lifecycle: server_host.Lifecycle = .{ .io = std.testing.io, .lease = undefined };
+    var probes: server_host.Probes = .{};
+    var records: [2]execution.CustodyRecord = @splat(.{});
+    var custody = execution.CustodyPool.initialize(&records);
+    var entries: [2]SlotTable.Entry = undefined;
+    var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = &custody, .slots = testSlots(&entries, &.{}) };
+    run.shared.lifecycle = &lifecycle;
+    run.shared.probes = &probes;
+    const provider_token = custody.reserve().?;
+    defer custody.releaseUnused(provider_token) catch unreachable;
+    try std.testing.expect(run.settlementBashCapacity(0) == null);
+    try std.testing.expect(run.settlementBashCapacity(2) == null);
+    try std.testing.expect(run.settlementBashCapacity(1).?.free_credit == .one);
+    const token = custody.reserve().?;
+    try std.testing.expect(run.settlementBashCapacity(1) == null);
+    try custody.releaseUnused(token);
+    run.slots.set(run.slots.at(token.index), .{ .bash_preparing = undefined });
+    try std.testing.expect(run.settlementBashCapacity(1) == null);
+    run.slots.set(run.slots.at(token.index), .free);
+    probes.hooks.failures.insert(.attempt_before_commit);
+    try std.testing.expect(run.settlementBashCapacity(1) == null);
+    probes.hooks.failures.remove(.attempt_before_commit);
+    try std.testing.expect(run.settlementBashCapacity(1) != null);
+    _ = lifecycle.advance(.fenced);
+    try std.testing.expect(run.settlementBashCapacity(1) == null);
 }
 
 test "transport waits at the idle cadence unless Bash runs" {
@@ -2669,6 +2714,12 @@ fn admitBashAttempt(
         .attempt => |attempt| attempt,
         .declined => |declined| return declined.answer(.bash),
     };
+    prepareBashAttempt(run, workspace, attempt);
+    return .admitted;
+}
+
+fn prepareBashAttempt(run: *Run, workspace: *Workspace, attempt: action_attempt.Attempt) void {
+    const input = &workspace.bash_input;
     const slot = run.slots.at(attempt.token.index);
     std.debug.assert(slot.* == .free);
     moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt, .admitted = input.runner.bash.watch });
@@ -2678,7 +2729,7 @@ fn admitBashAttempt(
         settleActionFailure(slot, .storage_failed, "Bash input could not be opened.");
         finishCustodyNow(run, slot);
         run.shared.lifecycle.fenceDispatch("Bash canonical input", err);
-        return .admitted;
+        return;
     };
     if (workspace.bash_preparation.start(
         bashScratch(run),
@@ -2693,7 +2744,6 @@ fn admitBashAttempt(
         var owned = failure;
         finishBashPreparationFailure(run, slot, &owned);
     }
-    return .admitted;
 }
 
 fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
@@ -3805,7 +3855,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         .model_evidence = accepted.model_evidence,
         .request_id = answered.request_id,
     };
-    run.shared.store.settleModelSuccess(owner.binding, &workspace.settlement, run.shared.probes.storeFaults(.{ .model_output = settlement_trace.storeTrace() })) catch |err| {
+    const bash_attempt = settleValidatedOutput(run, workspace, owner.binding, run.shared.probes.storeFaults(.{ .model_output = settlement_trace.storeTrace() })) catch |err| {
         const failure = execution.SettlementFailure.of(err);
         switch (failure) {
             .superseded => run.shared.probes.traceOperation("model_settlement_superseded", owner.binding),
@@ -3816,7 +3866,20 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         return .{ .model = if (failure.provesModel()) .served else .none, .next = .cleanup };
     };
     run.shared.probes.traceOperation("model_settlement_committed", owner.binding);
+    if (bash_attempt) |attempt| prepareBashAttempt(run, workspace, attempt);
     return .{ .model = .served, .next = .cleanup };
+}
+
+fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module.AttemptBinding, faults: store_module.Faults) !?action_attempt.Attempt {
+    const output = &workspace.settlement;
+    if (run.settlementBashCapacity(output.call_count)) |capacity| {
+        if (coverNextCall(run)) {
+            const parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
+            return action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_input);
+        }
+    }
+    try run.shared.store.settleModelSuccess(binding, output, faults);
+    return null;
 }
 
 const ResponseScratch = enum {

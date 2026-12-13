@@ -441,6 +441,10 @@ pub const Ready = struct {
         return ready.queue(reader, ready.reading.sessions[0..1], ready.through.?, null);
     }
 
+    pub fn canStartBash(ready: *const Ready, generation: u64, capacity: action_domain.Capacity) bool {
+        return ready.through == generation and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
+    }
+
     pub fn answers(ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
         return .{
             .call = if (capacity) |open| ready.set.pickAction(openLanes(open)) else null,

@@ -1,5 +1,6 @@
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
+
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
@@ -367,8 +368,72 @@ test "revoking a sender runs main's statements, with no transaction, and a missi
     try std.testing.expect(!storage.isFenced());
 }
 
-fn admitOneBash(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecutionInput) !protocol.Bounded(protocol.max_session_bytes) {
-    return admitOneBashAfter(storage, tmp, input, false);
+test "direct Bash admission rolls back with model settlement and retries once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try tests.configureTestSessionWithMode(&storage, "launch", "bypass");
+    try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
+    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const capacity = action_domain.Capacity.fromFree(1, false);
+    _ = try storage.dispatchWork(false, capacity);
+    try std.testing.expect(storage.identities().ready.trusted());
+    var input: ActionExecutionInput = undefined;
+    try std.testing.expectError(error.InjectedOutputCommitFailure, tests.settleLaunchCall(&storage, &tmp, binding, capacity, .{ .output_commit = true }, &input, false));
+    try std.testing.expect(storage.isFenced());
+    try storage.close();
+    try testingStore(&storage, &tmp, std.testing.io);
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
+    try std.testing.expect(try storage.admitNextBash(capacity, 1234, .{}, &input) == null);
+    _ = try storage.dispatchWork(false, capacity);
+    const admission = (try tests.settleLaunchCall(&storage, &tmp, binding, capacity, .{}, &input, false)).?;
+    try std.testing.expectEqualDeep(admission.permit.binding, input.binding);
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
+}
+
+test "direct Bash settlement defers while an inbox stop awaits application" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const source = try tests.configureTestSessionWithMode(&storage, "source", "bypass");
+    const target = try tests.configureTestSessionWithMode(&storage, "target", "bypass");
+    try submitTestMessage(&storage, &tmp, "input", "message", target.slice(), "run");
+    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES(1,?1,?2,'stop',1)", .{ target.slice(), source.slice() });
+    const capacity = action_domain.Capacity.fromFree(1, false);
+    _ = try storage.dispatchWork(false, capacity);
+    try std.testing.expect(storage.identities().ready.trusted());
+    var input: ActionExecutionInput = undefined;
+    try std.testing.expect(try tests.settleLaunchCall(&storage, &tmp, binding, capacity, .{}, &input, false) == null);
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=0 AND sender_handle IS NULL", .{}));
+}
+
+test "direct Bash settlement leaves an earlier ready Bash first" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const first = try tests.configureTestSessionWithMode(&storage, "first", "bypass");
+    const second = try tests.configureTestSessionWithMode(&storage, "second", "bypass");
+    const capacity = action_domain.Capacity.fromFree(1, false);
+    var input: ActionExecutionInput = undefined;
+    try submitTestMessage(&storage, &tmp, "first-input", "first-message", first.slice(), "run");
+    const earlier = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expect(try tests.settleLaunchCall(&storage, &tmp, earlier, .fromFree(0, false), .{}, &input, false) == null);
+    try submitTestMessage(&storage, &tmp, "second-input", "second-message", second.slice(), "run");
+    const later = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expect((try storage.dispatchWork(false, capacity)).bash);
+    try std.testing.expect(storage.identities().ready.trusted());
+    try std.testing.expect(try tests.settleLaunchCall(&storage, &tmp, later, capacity, .{}, &input, false) == null);
+    for ([_][]const u8{ first.slice(), second.slice() }) |session| {
+        _ = (try storage.admitNextBash(capacity, 1234, .{}, &input)).?;
+        try std.testing.expectEqualStrings(session, input.session.slice());
+    }
 }
 
 fn admitOneBashAfter(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecutionInput, message_first: bool) !protocol.Bounded(protocol.max_session_bytes) {
@@ -396,6 +461,11 @@ fn admitOneBashAfter(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionEx
 }
 
 test "a Bash launch trusts its admission's facts until a stop may have reached its Session or the change ring forgot" {
+    try checkBashHandoff(false);
+    try checkBashHandoff(true);
+}
+
+fn checkBashHandoff(direct: bool) !void {
     const Between = enum { nothing, session_stop, action_stop, ring_forgot, fenced };
     inline for (.{ Between.nothing, Between.session_stop, Between.action_stop, Between.ring_forgot, Between.fenced }) |between| {
         var tmp = std.testing.tmpDir(.{});
@@ -404,7 +474,14 @@ test "a Bash launch trusts its admission's facts until a stop may have reached i
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         var input: ActionExecutionInput = undefined;
-        const allocated = try admitOneBash(&storage, &tmp, &input);
+        const allocated = if (direct) blk: {
+            const target = try tests.configureTestSessionWithMode(&storage, "direct", "bypass");
+            try submitTestMessage(&storage, &tmp, "direct-input", "direct-message", target.slice(), "run");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            _ = try storage.dispatchWork(false, .fromFree(1, false));
+            _ = (try tests.settleLaunchCall(&storage, &tmp, binding, .fromFree(1, false), .{}, &input, false)).?;
+            break :blk target;
+        } else try admitOneBashAfter(&storage, &tmp, &input, false);
         const session = allocated.slice();
         const admitted = input.runner.bash.watch.?;
         switch (between) {

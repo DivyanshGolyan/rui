@@ -745,6 +745,9 @@ const settle_facts = rsql.Read(.{
         "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
         history_import.importOpenSql("s") ++ " AS importing," ++
         "s.permission_mode,s.revision," ++
+        "CASE WHEN ?2 THEN (SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=s.session_ref AND permission.revision=s.revision) ELSE '' END AS workspace," ++
+        "CASE WHEN ?2 THEN coalesce((SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref),0) ELSE 0 END AS message_cutoff," ++
+        "CASE WHEN ?2 THEN " ++ rules.render(action_domain.sessionStopped(rules.of("s.session_ref", .{}), rules.of("source_stop.selected_turn_id=o.turn_id", .{}))) ++ " ELSE 0 END AS stopped," ++
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
         "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
@@ -753,7 +756,7 @@ const settle_facts = rsql.Read(.{
         "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "LEFT JOIN tool_set offered ON offered.tool_set_id=o.tool_set_id " ++
         "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
-    .Args = struct { operation_id: u64 },
+    .Args = struct { operation_id: u64, offered: bool },
     .Row = struct {
         turn_id: i64 = undefined,
         attempt_ordinal: i64 = undefined,
@@ -770,6 +773,9 @@ const settle_facts = rsql.Read(.{
         importing: bool = false,
         permission_mode: bool = false,
         revision: rsql.Positive = undefined,
+        workspace: *BashWorkspace,
+        message_cutoff: u64 = 0,
+        stopped: bool = false,
         entry_base: u64 = 0,
         imported_call: bool = false,
         compaction_instructions: bool = false,
@@ -891,7 +897,10 @@ const insert_page = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub const OutputPages = struct {
+const BashWorkspace = Bounded(@import("../../workspace_path.zig").max_bytes);
+pub const SettlementScratch = union { workspace: BashWorkspace, output: OutputPages };
+
+const OutputPages = struct {
     first: ?EncodedPage = null,
     pending: [packed_parts.capacity]packed_parts.Part = undefined,
     count: usize = 0,
@@ -982,9 +991,9 @@ const insert_entry = rsql.Write(.{
 });
 
 const insert_action = rsql.Write(.{
-    .sql = "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,bash_timeout_override_ms,resolution_code,decided_at,approval_position) " ++
-        "VALUES(?1,?2,?3,@session(?4),1,?5,?6,?7,NULL,CASE WHEN ?6=1 THEN @now END,?8)",
-    .Args = struct { action_id: u64, operation_id: u64, call_ordinal: u64, session: rsql.SessionHead, revision: u64, authorized: bool, timeout_ms: ?u64, approval_position: ?u64 },
+    .sql = "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,bash_timeout_override_ms,decided_at,approval_position,attempt_ordinal,attempt_at,attempt_timeout_ms,sender_handle) " ++
+        "VALUES(?1,?2,?3,@session(?4),1,?5,?6,?7,CASE WHEN ?6=1 THEN @now END,?8,CASE WHEN ?9 IS NULL THEN 0 ELSE 1 END,CASE WHEN ?9 IS NOT NULL THEN @now END,?9,?10)",
+    .Args = struct { action_id: u64, operation_id: u64, call_ordinal: u64, session: rsql.SessionHead, revision: u64, authorized: bool, timeout_ms: ?u64, approval_position: ?u64, attempt_timeout_ms: ?u64, sender_handle: ?[]const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -1202,8 +1211,8 @@ pub const Batch = struct {
         };
     }
 
-    fn settleFacts(batch: *Batch) settle_facts.Row {
-        return .{ .tool_detail = &batch.tool_detail, .call_model = &batch.call_model, .context = &batch.context };
+    fn settleFacts(batch: *Batch, workspace: *BashWorkspace) settle_facts.Row {
+        return .{ .workspace = workspace, .tool_detail = &batch.tool_detail, .call_model = &batch.call_model, .context = &batch.context };
     }
 
     fn find(batch: *Batch, value: *const content_domain.Import) ?*Identity {
@@ -1487,10 +1496,11 @@ pub const SettleSuccess = struct {
         output: *const ValidatedOutput,
         faults: Faults,
         batch: *Batch,
-        pages: *OutputPages,
+        scratch: *SettlementScratch,
         imported: ?*const ImportedItem = null,
+        bash: ?action_domain.BashOffer = null,
     };
-    pub const Result = void;
+    pub const Result = ?action_domain.ActionAttemptAdmission;
     pub const Ordinary = store_core.Ordinary.model_success;
     pub const Guards = store_core.Ordinary.model_success;
     pub const Declined = error{};
@@ -1512,13 +1522,21 @@ pub const SettleSuccess = struct {
         return t.finish(r);
     }
 
-    pub fn committed(_: *const SettleSuccess) Result {}
+    pub fn committed(t: *const SettleSuccess) Result {
+        return if (t.settlement.started) t.settlement.bash.?.admission() else null;
+    }
 
     noinline fn queueFacts(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
         const batch = t.input.batch;
         const operation_id = t.input.binding.operation_id;
-        t.facts = batch.settleFacts();
-        r.readInto(settle_facts, .{ .operation_id = operation_id }, &t.facts, &t.found);
+        t.input.scratch.* = .{ .workspace = .{} };
+        t.facts = batch.settleFacts(&t.input.scratch.workspace);
+        if (t.input.output.call_count != 1 or t.input.imported != null) t.input.bash = null;
+        if (t.input.bash) |offer| {
+            offer.out.runner = .{ .bash = .{ .workspace = .{} } };
+            t.facts.workspace = &offer.out.runner.bash.workspace;
+        }
+        r.readInto(settle_facts, .{ .operation_id = operation_id, .offered = t.input.bash != null }, &t.facts, &t.found);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
         collectItems(batch, t.input.output, t.input.io, 0, false, null, &t.oversized.cut);
@@ -1549,8 +1567,11 @@ pub const SettleSuccess = struct {
         const positions = try r.positions(row.session);
         t.input_waiting = positions.claim.inputWaiting() orelse return error.CorruptStore;
         const first_item_position = try positions.take(output.item_count);
+        t.input.scratch.* = .{ .output = .{} };
         t.settlement = .{
-            .pages = t.input.pages,
+            .bash = if (row.turn_open and !row.compaction and !row.imported_call and !row.stopped) t.input.bash else null,
+            .message_cutoff = row.message_cutoff,
+            .pages = &t.input.scratch.output,
             .io = io,
             .binding = binding,
             .output = output,
@@ -1656,6 +1677,9 @@ const ItemProgress = struct {
 const ContentRow = struct { id: u64, fresh: bool };
 
 const Settlement = struct {
+    bash: ?action_domain.BashOffer = null,
+    message_cutoff: u64 = 0,
+    started: bool = false,
     pages: *OutputPages,
     io: std.Io,
     binding: AttemptBinding,
@@ -1969,6 +1993,17 @@ const Settlement = struct {
         s.positions.event(.{ .call_recorded = .{ .operation = s.binding.operation_id, .rejected = call.settled.rejection() != null } });
         const action = call.settled.accepted() orelse return;
         const action_id = try a.identity(.action_id);
+        const runner = call.facts.tool.?.runner();
+        const offer = if (action.authorized and runner == .bash) s.bash else null;
+        if (offer) |bash| {
+            const arguments = FieldCertificate.read(&call.field_metadata, @backingInt(tool_proposal.Field.arguments));
+            try bash.prepare(s.io, .{
+                .turn_id = s.binding.turn_id,
+                .parent_operation_id = s.binding.operation_id,
+                .action_id = action_id,
+            }, s.session, .{ .length = arguments.length, .digest = arguments.digest }, action.timeout_ms, s.message_cutoff);
+            s.started = true;
+        }
         a.write(insert_action, .{
             .action_id = action_id,
             .operation_id = s.binding.operation_id,
@@ -1978,8 +2013,10 @@ const Settlement = struct {
             .authorized = action.authorized,
             .timeout_ms = action.timeout_ms,
             .approval_position = action.approval_position,
+            .attempt_timeout_ms = if (offer) |bash| bash.out.timeout_ms else null,
+            .sender_handle = if (offer) |bash| bash.out.sender_handle.slice() else null,
         });
-        s.positions.actionBound(s.binding.operation_id, action_id, call.facts.tool.?.runner(), action.authorized);
+        s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
         if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
     }
