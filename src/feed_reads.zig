@@ -261,9 +261,10 @@ pub fn Policy(comptime Cursor: type) type {
         };
 
         pub fn nextRead(state: State, prefetch: Prefetch) ?Read {
-            if (state.opening == .waiting) return if (state.opening_before != null) .fill_above else .opening;
-            if (state.now_ns >= state.scan_due_ns) return .scan;
+            if (state.opening == .waiting and state.opening_before == null) return .opening;
+            if (state.opening != .waiting and state.now_ns >= state.scan_due_ns) return .scan;
             if (state.action_named and !state.choice_open and !state.submission) return .permission;
+            if (state.opening == .waiting) return .fill_above;
             if (!state.geometry_ready) return null;
             const demand = if (state.selection_held or !state.fills.allows(state)) null else state.demand();
             if (state.need == .viewport) if (demand) |side| return switch (side) {
@@ -978,5 +979,21 @@ test "a sparse tail stops on missing or nondecreasing edges and retries only the
         try std.testing.expectEqual(48, opening.receive(.fill_above, retry, false, false, 17, 32).replace);
         try std.testing.expectEqual(.ready, opening.presentation());
         try std.testing.expect(!opening.retry());
+    }
+}
+
+test "a sparse tail schedules known permissions before continuing even without geometry" {
+    const P = Policy(u64);
+    for (std.enums.values(Presentation)) |phase| {
+        for ([_]bool{ false, true }) |geometry| {
+            var state: P.State = .{ .opening = phase, .opening_before = if (phase == .waiting) 33 else null, .geometry_ready = geometry, .at_end = true, .now_ns = 0, .scan_due_ns = 1, .action_named = true };
+            const expected_read: ?Read = if (phase == .waiting) .fill_above else null;
+            try std.testing.expectEqual(Read.permission, P.nextRead(state, .defer_margin).?);
+            state.choice_open = true;
+            try std.testing.expectEqual(expected_read, P.nextRead(state, .defer_margin));
+            state.choice_open = false;
+            state.submission = true;
+            try std.testing.expectEqual(expected_read, P.nextRead(state, .defer_margin));
+        }
     }
 }
