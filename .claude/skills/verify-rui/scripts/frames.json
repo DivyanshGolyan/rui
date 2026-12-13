@@ -7792,7 +7792,7 @@
         {
           "wait": "Batch job"
         },
-        {"mouse": {"at": "Batch job", "do": "wheel-down"}},
+        {"mouse": {"at": [6, 3], "do": "wheel-down"}},
         {
           "wait": "Settings"
         }
