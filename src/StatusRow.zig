@@ -31,7 +31,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const said = self.bar.left;
     const keyed = self.key.label.len != 0 and std.mem.endsWith(u8, said.words, self.key.label);
     const words = if (keyed) said.words[0 .. said.words.len - self.key.label.len] else said.words;
-    const column = Chip.print(surface, self.method, Chip.print(surface, self.method, 0, 0, said.sign(), tone, left_end), 0, words, tone, left_end);
+    const text_ctx = ctx.withWidthMethod(self.method);
+    const column = Chip.print(surface, text_ctx, Chip.print(surface, text_ctx, 0, 0, said.sign(), tone, left_end), 0, words, tone, left_end);
     if (keyed and column < left_end) {
         self.key.style = tone;
         self.key.hover = Hover.underlined(tone);

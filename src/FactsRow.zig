@@ -29,7 +29,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
     children[0] = .{ .origin = .{ .row = 0, .col = 1 }, .surface = try self.back.widget().draw(ctx.withConstraints(.{}, .{ .width = 1, .height = 1 })) };
     surface.children = children;
-    _ = Chip.print(surface, self.method, text_column, 0, self.text, self.style, surface.size.width);
+    _ = Chip.print(surface, ctx.withWidthMethod(self.method), text_column, 0, self.text, self.style, surface.size.width);
     return surface;
 }
 

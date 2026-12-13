@@ -67,15 +67,15 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var style = if (control.tint == .hover) self.hover else self.style;
     if (control.underline) style.ul_style = .single;
     @memset(surface.buffer, .{ .style = style });
-    _ = print(surface, self.method, 0, 0, self.label, style, size.width);
+    _ = print(surface, ctx.withWidthMethod(self.method), 0, 0, self.label, style, size.width);
     return surface;
 }
 
-pub fn print(surface: vxfw.Surface, method: vaxis.gwidth.Method, column: u16, row: u16, text: []const u8, style: vaxis.Style, end: u16) u16 {
+pub fn print(surface: vxfw.Surface, ctx: vxfw.DrawContext, column: u16, row: u16, text: []const u8, style: vaxis.Style, end: u16) u16 {
     const limit = @min(end, surface.size.width);
     if (row >= surface.size.height or column >= limit) return column;
     var screen: vaxis.Screen = undefined;
-    const window = surface.window(&screen, method);
+    const window = surface.window(ctx, &screen);
     const after = window.child(.{ .x_off = column, .y_off = row, .width = limit - column, .height = 1 }).printSegment(.{ .text = text, .style = style }, .{ .wrap = .none });
     return @min(column + after.col, limit);
 }
