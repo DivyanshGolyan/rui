@@ -28,7 +28,14 @@ live: bool = false,
 lent: bool = false,
 
 pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map, colour: bool) !void {
-    self.* = .{ .colour = colour };
+    const empty: Self = .{ .colour = false };
+    inline for (std.enums.values(std.meta.FieldEnum(Self))) |field| switch (field) {
+        .vx => {},
+        .colour => self.colour = colour,
+        .feed => self.feed.initEmpty(),
+        .browsing => self.browsing.initEmpty(.browsing),
+        else => @field(self, @tagName(field)) = @field(empty, @tagName(field)),
+    };
     self.vx = try vaxis.init(io, self.memory.allocator(), environ, .{});
     self.vx.caps.no_color = !colour;
     self.live = true;
@@ -43,10 +50,8 @@ pub fn deinit(self: *Self) void {
 }
 
 pub fn lend(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !void {
-    if (self.lent) {
-        self.deinit();
-        try self.init(io, environ, self.colour);
-    }
+    if (self.lent) self.deinit();
+    if (!self.live) try self.init(io, environ, self.colour);
     self.lent = true;
 }
 
@@ -223,6 +228,7 @@ const Memory = struct {
     used: usize = 0,
     peak: usize = 0,
     const limit = 32 * 1024 * 1024;
+    threadlocal var testing_exhausted: ?*Memory = null;
 
     fn allocator(self: *Memory) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
@@ -235,6 +241,7 @@ const Memory = struct {
 
     fn alloc(raw: *anyopaque, length: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
         const self: *Memory = @ptrCast(@alignCast(raw));
+        if (@import("builtin").is_test and testing_exhausted == self) return null;
         if (length > limit) return null;
         const amount = charge(length);
         if (amount > limit - self.used) return null;
@@ -250,6 +257,95 @@ const Memory = struct {
         std.heap.page_allocator.rawFree(bytes, alignment, address);
     }
 };
+
+test "SessionScreen loans start at the latest empty feed without a prior preview, inspection or selection" {
+    const io = std.testing.io;
+    var environ = try std.testing.environ.createMap(std.testing.allocator);
+    defer environ.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "page", .{ .read = true });
+    defer file.close(io);
+    const screen = try @import("heap_unfilled.zig").createUnfilled(std.testing.allocator, Self);
+    defer std.testing.allocator.destroy(screen);
+    @memset(std.mem.asBytes(screen), 0x53);
+    try screen.init(io, &environ, true);
+    defer screen.deinit();
+    const key: feed_window.Key = .{ .position = 1 };
+    const Loan = enum { first, reuse, retry, after_deinit };
+    for (std.enums.values(Loan)) |loan| {
+        switch (loan) {
+            .first, .reuse => {},
+            .retry => {
+                Memory.testing_exhausted = &screen.memory;
+                defer Memory.testing_exhausted = null;
+                try std.testing.expectError(error.OutOfMemory, screen.lend(io, &environ));
+                try std.testing.expect(!screen.live);
+                screen.deinit();
+                try std.testing.expectEqual(@as(usize, 0), screen.memory.used);
+            },
+            .after_deinit => screen.deinit(),
+        }
+        try screen.lend(io, &environ);
+        try std.testing.expect(screen.live);
+        try std.testing.expect(screen.anchor.following());
+        try std.testing.expectEqual(ViewKind.feed, screen.view);
+        try std.testing.expect(screen.consent == null and screen.action_view == null);
+        try std.testing.expectEqual(@as(u16, 0), screen.drawn.rows);
+        try std.testing.expectEqual(@as(u16, 1), screen.height);
+        try std.testing.expectEqual(@as(usize, 0), screen.feed.layoutEntries(screen.textLayout()).len);
+        try std.testing.expect(screen.feed.indexOf(key) == null);
+        try std.testing.expect(screen.feed.low == null and screen.feed.high == null);
+        try std.testing.expect(!screen.feed.at_start and !screen.feed.at_end);
+        try std.testing.expectEqualStrings("", screen.shownPage().text());
+        try std.testing.expect(!screen.shownPage().selectable(0));
+        try std.testing.expect(screen.shownPage().top == null and !screen.shownPage().quotes);
+        try std.testing.expect(!screen.vx.caps.no_color);
+        try screen.latest();
+        try screen.browsing.append("x");
+        try screen.prepare();
+        try std.testing.expectEqualStrings("x", screen.shownPage().text());
+        try std.testing.expectEqual(@as(Viewport.RetainedStyle, 0), screen.shownPage().styles[0]);
+        if (loan == .after_deinit) break;
+        const text: []const u8 = if (loan == .first) "old text\nsecond line\n" else "new\n";
+        screen.setWidth(.no_zwj);
+        try screen.feed.append(&.{.{ .key = key, .text = .{ .bytes = text } }});
+        try std.testing.expectEqualStrings(text, screen.feed.text(key).bytes);
+        screen.feed.settle(.backward, true, .{ .complete = true, .low = key, .high = key, .at_start = true, .at_end = true });
+        _ = screen.feed.placeTail(3);
+        screen.anchor.apply(.{ .pin = .{ .key = key } });
+        try file.setLength(io, 0);
+        try file.writePositionalAll(io, text, 0);
+        try screen.adopt(io, file, 1, false);
+        try std.testing.expect(screen.actionVisible() and screen.shownPage().quotes);
+        try std.testing.expectEqualStrings(text, screen.shownPage().text());
+        if (loan == .first) try screen.showFile(io, file, .inspection);
+        screen.measured(.{ .width = 20, .height = 2 }, .{});
+        try screen.browsing.append("\x1b[91m\x1b[");
+    }
+}
+
+test "SessionScreen keeps a usable grid on resize failure and releases it before the next loan" {
+    var environ = try std.testing.environ.createMap(std.testing.allocator);
+    defer environ.deinit();
+    const screen = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(screen);
+    try screen.init(std.testing.io, &environ, false);
+    defer screen.deinit();
+    var bytes: [256]u8 = undefined;
+    var out: std.Io.Writer.Discarding = .init(&bytes);
+    for ([_]u16{ 120, 240, 120 }) |width| {
+        try screen.lend(std.testing.io, &environ);
+        try std.testing.expect(screen.vx.caps.no_color);
+        try std.testing.expectEqual(@as(u16, 1), screen.textLayout().width);
+        const alloc = screen.memory.allocator();
+        try screen.vx.resize(alloc, &out.writer, .{ .cols = width, .rows = 40, .x_pixel = 0, .y_pixel = 0 });
+        try std.testing.expectError(error.OutOfMemory, screen.vx.resize(alloc, &out.writer, .{ .cols = 2048, .rows = 512, .x_pixel = 0, .y_pixel = 0 }));
+        try std.testing.expectEqual(width, screen.textLayout().width);
+    }
+    screen.deinit();
+    try std.testing.expectEqual(@as(usize, 0), screen.memory.used);
+}
 
 test "SessionScreen feed scrolling includes tail and latest only changes the view" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);

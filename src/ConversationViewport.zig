@@ -270,6 +270,20 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         replacements: u32 = 0,
         measured: Measured = .{},
 
+        pub const empty_feed: Self = .{ .escaped = .{}, .quotes = true };
+
+        pub fn initEmpty(self: *Self, comptime source: enum { feed, browsing }) void {
+            const empty: Self = switch (source) {
+                .feed => empty_feed,
+                .browsing => .{},
+            };
+            inline for (std.enums.values(std.meta.FieldEnum(Self))) |field| switch (field) {
+                .bytes, .styles, .control => {},
+                .measured => self.measured.count = 0,
+                else => @field(self, @tagName(field)) = @field(empty, @tagName(field)),
+            };
+        }
+
         const Measured = struct {
             const most = if (styled) limit / measured_message_bytes else 0;
             comptime {
