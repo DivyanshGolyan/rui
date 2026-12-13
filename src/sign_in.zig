@@ -14,8 +14,7 @@ pub const Attempt = enum {
     recheck,
 
     pub fn keepsSaved(self: Attempt, frozen: ?Provider) bool {
-        const provider = frozen orelse return false;
-        return self != .key and provider == .openai;
+        return self == .recheck or (self != .key and frozen == .openai);
     }
 };
 pub const Refused = struct {
@@ -563,9 +562,9 @@ test "keys act on the drawn focused control only while that draw is current, and
     }
 }
 
-test "only a retry or recheck of a connection frozen for OpenAI keeps the saved connection" {
+test "rechecks keep the saved receipt and OpenAI retries retain the frozen connection" {
     for (std.enums.values(Attempt)) |attempt| for ([_]?Provider{ null, .openai, .chatgpt, .codex }) |frozen| {
-        const keeps = (attempt == .browser or attempt == .device or attempt == .existing or attempt == .recheck) and frozen != null and frozen.? == .openai;
+        const keeps = attempt == .recheck or ((attempt == .browser or attempt == .device or attempt == .existing) and frozen == .openai);
         try std.testing.expectEqual(keeps, attempt.keepsSaved(frozen));
     };
 }

@@ -69,7 +69,6 @@ handoff: @import("sign_in_handoff.zig") = .{},
 code: core.Code = .{},
 browser: ?pages.Mapped(Browser) = null,
 attempt: core.Attempt = .existing,
-named: ?run_entry.Named = null,
 discover: @TypeOf(&host_start.discoverAnthropic) = host_start.discoverAnthropic,
 run: run_entry = .{},
 threadlocal var current: *Self = undefined;
@@ -90,7 +89,6 @@ pub fn reset(self: *Self) !void {
     self.code = .{};
     self.handoff.arm();
     self.state = .{};
-    self.named = null;
     self.run.saved = null;
     self.run.frozen = null;
     self.issue = null;
@@ -206,14 +204,10 @@ fn pasted(buffer: []u8) ?usize {
     defer self.exchange.unlock(self.init.?.io);
     return self.browser.?.value.take(buffer);
 }
-fn worker(comptime attempt: fn (*Self) anyerror!Published) ClientTask.Run {
-    return struct {
-        fn work(raw: *anyopaque, _: *ClientTask) !void {
-            const self: *Self = @ptrCast(@alignCast(raw));
-            current = self;
-            self.run.outcome = .ended(attempt(self), cancelled());
-        }
-    }.work;
+fn work(raw: *anyopaque, _: *ClientTask) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    current = self;
+    self.run.outcome = .ended(self.runAttempt(), cancelled());
 }
 fn launchSummary(self: *const Self) ?@import("host_facts.zig").Launch {
     const outcome = self.run.outcome orelse return null;
@@ -221,56 +215,13 @@ fn launchSummary(self: *const Self) ?@import("host_facts.zig").Launch {
     const activation = outcome.published.activation catch |err| return .{ .failed = host_launch.failureOf(err) };
     return if (activation.launch) |*launch| launch.summary() else null;
 }
-fn connectAnthropic(self: *Self) !Published {
-    const init_ = self.init.?;
-    const store = self.target.slice();
-    var failure: @import("start_report.zig").Failure = undefined;
-    var saved: run_entry.Named = undefined;
-    const result = if (self.attempt == .recheck) recheck: {
-        saved = self.named orelse return error.ConnectionSuperseded;
-        if (!publish()) return error.LoginInterrupted;
-        break :recheck host_start.confirmSavedConnection(init_, store, saved.check, &failure) catch |err| {
-            saved.unconfirmed = err;
-            return .{ .named = saved, .defaults = {}, .activation = error.ConnectionNotActive };
-        };
-    } else add: {
-        const key = self.form.?.value.key.text();
-        const model = self.discover(init_, key, &self.task.cancellation.stopped) catch {
-            return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
-        };
-        const existing = try host_start.inspectSavedConnections(init_, store, &failure);
-        const name = @import("connection.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
-        if (!publish()) return error.LoginInterrupted;
-        saved = .{ .check = undefined, .model = model };
-        break :add try host_start.editSavedConnection(init_, store, name, .{ .anthropic = key }, &failure);
-    };
-    switch (result) {
-        .committed => |check| {
-            saved.check = check;
-            saved.unconfirmed = null;
-        },
-        .unconfirmed => |uncertain| {
-            saved.check = uncertain.check;
-            saved.unconfirmed = uncertain.cause;
-            return .{ .named = saved, .defaults = {}, .activation = error.ConnectionNotActive };
-        },
-        .failed => |failed| return .{ .connection = .{ .failed = failed }, .defaults = {}, .activation = error.ConnectionNotActive },
-        .conflict, .reserved, .unchanged => return error.ConnectionSuperseded,
-    }
-    const provider = saved.check.name.slice();
-    const model = saved.model.slice();
-    var readiness: core.Readinesses = .{};
-    readiness.set(saved.check.name, .configured);
-    const defaults: anyerror!void = if (saved.defaults_saved) {} else if (preferences.update(init_.environ_map.get("HOME") orelse "", .{ .provider = .{ .set = provider }, .model = .{ .set = model } }, &readiness)) |_| {
-        saved.defaults_saved = true;
-    } else |err| err;
-    return .{ .named = saved, .defaults = defaults, .activation = self.activate.?(init_, .{ .store = store, .provider = provider, .model = model }, null) };
-}
 fn runAttempt(self: *Self) !Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
     const fixture = std.mem.eql(u8, init_.environ_map.get("RUI_TEST_LOGIN") orelse "", "waiting");
-    var connection: ?host_start.ConnectionSave = null;
+    var connection: ?run_entry.Publication = null;
+    const store = self.target.slice();
+    var failure: @import("start_report.zig").Failure = undefined;
     switch (self.attempt) {
         .browser => try provider_login.chatgpt(init_, .{ .provider = .chatgpt }, if (fixture) .{ .fixture = "http://127.0.0.1:1" } else .openai, show, .{ .read = pasted }, cancelled, publish),
         .device => {
@@ -281,24 +232,49 @@ fn runAttempt(self: *Self) !Published {
             }
             try provider_login.codex(init_, .{ .provider = .codex }, codex_auth.login, display, cancelled, publish);
         },
-        .key => {
-            connection = try host_start.saveConnection(init_, self.target.slice(), frozen.endpoint, frozen.key, frozen.model, publish);
+        .key => if (frozen.endpoint) |endpoint| {
+            connection = .guided(try host_start.saveConnection(init_, store, endpoint, frozen.key, frozen.model, publish));
+        } else {
+            const key = frozen.key.provided;
+            const model = self.discover(init_, key, &self.task.cancellation.stopped) catch {
+                return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
+            };
+            const existing = try host_start.inspectSavedConnections(init_, store, &failure);
+            const name = @import("connection.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
+            if (!publish()) return error.LoginInterrupted;
+            connection = try run_entry.Publication.fromNamed(try host_start.editSavedConnection(init_, store, name, .{ .anthropic = key }, &failure), model);
         },
         .existing => if (!publish()) return error.LoginInterrupted,
         .recheck => {
             if (!publish()) return error.LoginInterrupted;
-            const saved_ = self.run.savedConnection() orelse return error.ConnectionNotActive;
-            connection = try host_start.confirmConnection(init_, self.target.slice(), saved_);
+            if (self.run.namedReceipt()) |receipt| {
+                const result = host_start.confirmSavedConnection(init_, store, receipt.check, &failure) catch |err| host_start.ConnectionPublication{ .unconfirmed = .{ .check = receipt.check, .cause = err } };
+                connection = try run_entry.Publication.fromNamed(result, receipt.model);
+            } else {
+                const saved_ = self.run.savedConnection() orelse return error.ConnectionNotActive;
+                connection = .guided(try host_start.confirmConnection(init_, store, saved_));
+            }
         },
     }
     return self.activatePublished(connection);
 }
-fn activatePublished(self: *Self, connection: ?host_start.ConnectionSave) Published {
+fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
     const plan = self.run.activationPlan(&connection, frozen.provider, frozen.entry) orelse return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection };
-    const defaults: anyerror!void = if (plan.save_defaults) preferences.saveProviderAfterLogin(init_.environ_map.get("HOME") orelse "", frozen.provider) else {};
-    return .{ .defaults = defaults, .activation = self.activate.?(init_, frozen.intent, plan.intended), .connection = connection };
+    var intent = frozen.intent;
+    const home = init_.environ_map.get("HOME") orelse "";
+    var defaults: anyerror!void = {};
+    if (plan.named) |receipt| {
+        intent.provider = receipt.check.name.slice();
+        intent.model = receipt.model.slice();
+        if (plan.save_defaults) {
+            var readiness: core.Readinesses = .{};
+            readiness.set(receipt.check.name, .configured);
+            defaults = if (preferences.update(home, .{ .provider = .{ .set = intent.provider.? }, .model = .{ .set = intent.model.? } }, &readiness)) |_| {} else |err| err;
+        }
+    } else if (plan.save_defaults) defaults = preferences.saveProviderAfterLogin(home, frozen.provider.?);
+    return .{ .defaults = defaults, .activation = self.activate.?(init_, intent, plan.intended), .connection = connection };
 }
 fn closeBrowser(self: *Self) ?core.Failure {
     std.debug.assert(self.task.thread == null);
@@ -330,7 +306,7 @@ fn beginWithFault(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt, f
         _ = self.closeBrowser();
         return self.setupFailed(ctx, error.InjectedWorkerStartFailure);
     }
-    self.task.start(self.init.?.io, self, if (self.state.destination == .anthropic) worker(connectAnthropic) else worker(runAttempt)) catch |err| {
+    self.task.start(self.init.?.io, self, work) catch |err| {
         _ = self.closeBrowser();
         if (self.form) |mapped| mapped.value.wipeKey();
         return self.setupFailed(ctx, err);
@@ -373,12 +349,12 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
             return @as(?anyerror, failure.cause);
         },
         .published => |published| {
-            if (published.named) |named| if (named.unconfirmed) |err| {
-                try writer.print("Anthropic settings publication unconfirmed ({s}). Recheck before use.\n", .{@errorName(err)});
-                return err;
-            };
             if (published.connection) |connection| switch (connection) {
-                .saved => {},
+                .saved, .named => {},
+                .unconfirmed => |u| {
+                    try writer.print("Connection settings publication unconfirmed ({s}). Recheck before use.\n", .{@errorName(u.cause)});
+                    return @as(?anyerror, u.cause);
+                },
                 .uncertain => |uncertain| {
                     try writer.print("Connection settings publication unconfirmed ({s}). Retained private key ", .{@errorName(uncertain.cause)});
                     try @import("TerminalText.zig").writeShellWord(writer, uncertain.connection.key_file.slice());
@@ -438,10 +414,7 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
         },
         .published => |published| {
             const settled = published.settled(self.run.saved != null);
-            if (settled.landing.keep_connection) {
-                self.run.saved = published.connection;
-                self.named = published.named;
-            }
+            if (settled.landing.keep_connection) self.run.saved = published.receipt();
             if (settled.landing.issue) |words| self.issue = words;
             _ = self.state.step(settled.landing.input);
             if (settled.connected) |activation| if (self.on_done) |done| try done(self.userdata.?, ctx, activation);
@@ -451,20 +424,7 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
 }
 
 fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
-    if (self.state.destination == .anthropic) {
-        self.issue = null;
-        if (attempt == .recheck) return self.named != null;
-        const key = &(try self.ensureForm()).key;
-        if (key.rejected != null or !api_key.valid(key.text())) {
-            self.issue = "Enter one Anthropic API key without spaces.";
-            _ = self.state.step(.{ .invalid = .key });
-            return false;
-        }
-        self.named = null;
-        self.run.frozen = null;
-        return true;
-    }
-    const frozen: sign_in_freeze.Frozen = .{ .provider = if (self.run.frozen) |last| last.provider else null, .saved = self.run.savedConnection() != null };
+    const frozen: sign_in_freeze.Frozen = .{ .provider = if (self.run.frozen) |last| last.provider else null, .saved = self.run.frozen != null and (self.run.savedConnection() != null or self.run.namedReceipt() != null) };
     switch (sign_in_freeze.freeze(attempt, action, frozen)) {
         .nothing => return false,
         .again => {
@@ -484,6 +444,15 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
 
 fn freezeForm(self: *Self) !bool {
     const form = try self.ensureForm();
+    if (self.state.destination == .anthropic) {
+        if (form.key.rejected != null or !api_key.valid(form.key.text())) {
+            self.issue = "Enter one Anthropic API key without spaces.";
+            _ = self.state.step(.{ .invalid = .key });
+            return false;
+        }
+        self.run.frozen = .{ .entry = self.state.entry, .intent = .{ .store = self.target.slice() }, .provider = null, .model = "", .key = .{ .provided = form.key.text() } };
+        return true;
+    }
     const endpoint_edit = form.endpointEdit();
     const endpoint: ?[]const u8 = switch (endpoint_edit) {
         .unchanged => |value| value,
@@ -1292,7 +1261,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             gate.released.waitUncancelable(task.io);
             const frozen = gate.page.run.frozen.?;
             try gate.key.set(frozen.key.provided);
-            try gate.base.set(frozen.endpoint.base);
+            try gate.base.set(frozen.endpoint.?.base);
             try gate.model.set(frozen.model);
         }
     };
@@ -1889,7 +1858,7 @@ test "Sign-in API pending receipt never authorizes a later ChatGPT method" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    var page: Self = .{ .run = .{ .saved = .{ .saved = .{} } } };
+    var page: Self = .{ .run = .{ .saved = .{ .connection = .{ .saved = .{} } } } };
     try std.testing.expect(try page.freeze(.browser, .{ .method = .browser }));
     try page.begin(&ctx, .browser);
     try std.testing.expect(page.run.saved == null);
@@ -1907,7 +1876,7 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     try connection.key_file.set("/synthetic-host/.openai-owned.key");
     var page: Self = .{
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
-        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .provider = .openai, .model = "custom-model", .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } }, .saved = .{ .saved = connection } },
+        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .provider = .openai, .model = "custom-model", .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } }, .saved = .{ .connection = .{ .saved = connection } } },
     };
     try std.testing.expect(try page.freeze(.existing, .retry));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
@@ -2071,7 +2040,7 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
     page.state = .{ .page = .method, .attempt = 7, .focus = .browser };
     page.attempt = .key;
     page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .provider = .openai, .model = "old-model", .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
-    page.run.saved = .{ .saved = .{} };
+    page.run.saved = .{ .connection = .{ .saved = .{} } };
     page.run.outcome = .{ .failed = .{ .cause = error.LoginDenied } };
     page.scratch = Hooks.unavailable;
     try rig.send("\r");
@@ -2534,7 +2503,7 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.model);
         if (renamed) {
             try std.testing.expect(page.state.page == .pending);
-            try std.testing.expectEqual(cause, page.run.saved.?.uncertain.cause);
+            try std.testing.expectEqual(cause, page.run.saved.?.connection.uncertain.cause);
         } else {
             try std.testing.expect(page.state.page == .failed);
             try std.testing.expectEqual(core.Attempt.recheck, page.state.page.failed.retry);

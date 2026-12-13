@@ -16,7 +16,7 @@ pub const Frozen = struct { provider: ?Provider = null, saved: bool = false };
 
 pub fn freeze(attempt: Attempt, action: Action, frozen: Frozen) Freeze {
     if (attempt == .recheck or (attempt == .existing and action != .reuse and frozen.saved)) {
-        return if (frozen.provider == .openai and frozen.saved) .again else .nothing;
+        return if ((frozen.provider == .openai or frozen.provider == null) and frozen.saved) .again else .nothing;
     }
     if (attempt == .key) return .form;
     if (action == .reuse) return .{ .account = action.reuse };
@@ -50,10 +50,11 @@ pub fn formModel(facts: FormFacts) FormAnswer {
     return .{ .model = model };
 }
 
-test "a recheck or a retry over a saved connection runs the frozen OpenAI one again, and other attempts freeze the account they name" {
+test "a recheck or a retry over a saved connection runs the frozen connection again, and other attempts freeze the account they name" {
     const Case = struct { attempt: Attempt, action: Action = .connect, frozen: Frozen = .{}, expected: Freeze };
     const openai_saved: Frozen = .{ .provider = .openai, .saved = true };
     for ([_]Case{
+        .{ .attempt = .recheck, .frozen = .{ .saved = true }, .expected = .again },
         .{ .attempt = .recheck, .frozen = openai_saved, .expected = .again },
         .{ .attempt = .recheck, .frozen = .{ .provider = .openai }, .expected = .nothing },
         .{ .attempt = .recheck, .frozen = .{ .provider = .chatgpt, .saved = true }, .expected = .nothing },
