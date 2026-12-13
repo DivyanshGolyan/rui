@@ -333,19 +333,135 @@ pub const Store = struct {
         return &owned.tools;
     }
 
-    pub fn readHostToolSet(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
-        return self.readHostToolSetChecked(allocator) catch |err| switch (err) {
-            error.CorruptStore => fence(self, error.CorruptStore),
-            else => err,
+    pub const SavedToolHeader = struct {
+        name: []const u8,
+        remote_name: []const u8,
+        server: []const u8,
+        owner: tool_record.Owner,
+        app: tool_record.AppPolicy,
+        description_len: u64,
+        input_schema_len: u64,
+        description_unavailable: bool,
+        input_schema_unavailable: bool,
+    };
+
+    pub const SavedToolEvent = union(enum) {
+        header: SavedToolHeader,
+        text: struct { field: tool_record.Text, bytes: []const u8 },
+        digest: [32]u8,
+    };
+
+    const SavedToolPage = struct {
+        rows: [tool_set_domain.host_tool_record_batch]tool_set_domain.host_tool_records.Row,
+        prefixes: tool_set_domain.ToolPrefixes,
+        window: []u8,
+    };
+
+    pub fn visitSavedHostTools(self: *Store, allocator: std.mem.Allocator, sink: anytype, comptime emit: fn (@TypeOf(sink), SavedToolEvent) anyerror!void) !void {
+        const head = (try self.readHostToolSetSet()) orelse return;
+        try self.visitToolSet(allocator, head, sink, emit);
+    }
+
+    const SavedSetHead = @typeInfo(tool_set_domain.SavedHostToolSet).optional.child;
+
+    fn savedToolCount(self: *Store, head: SavedSetHead) !usize {
+        return std.math.cast(usize, head.member_count) orelse fence(self, error.CorruptStore);
+    }
+
+    fn visitToolSet(self: *Store, allocator: std.mem.Allocator, head: SavedSetHead, sink: anytype, comptime emit: fn (@TypeOf(sink), SavedToolEvent) anyerror!void) !void {
+        const count = try self.savedToolCount(head);
+        if (count == 0) return;
+        const page = try allocator.create(SavedToolPage);
+        defer allocator.destroy(page);
+        page.window = &.{};
+        defer allocator.free(page.window);
+        var previous: Bounded(tool_record.max_name_bytes) = .{};
+        var ordinal: usize = 0;
+        while (ordinal < count) {
+            const n = try self.readHostToolSetRecords(head.tool_set_id.get(), ordinal, &page.rows);
+            if (n != @min(count - ordinal, page.rows.len)) return fence(self, error.CorruptStore);
+            const rows = page.rows[0..n];
+            try self.readToolPrefixes(&page.prefixes, rows);
+            for (rows) |*row| {
+                if (row.ordinal != ordinal or std.mem.order(u8, previous.slice(), row.name.slice()) != .lt) return fence(self, error.CorruptStore);
+                const description = StoredToolText.of(row, .description) catch return fence(self, error.CorruptStore);
+                const schema = StoredToolText.of(row, .input_schema) catch return fence(self, error.CorruptStore);
+                const app = tool_set_domain.storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms) catch return fence(self, error.CorruptStore);
+                const record: tool_record.Record = .{ .name = row.name.slice(), .remote_name = row.remote_name.slice(), .server = row.server.slice(), .owner = row.owner, .app = app orelse .{} };
+                if (!record.validMetadata()) return fence(self, error.CorruptStore);
+                try emit(sink, .{ .header = .{
+                    .name = record.name,
+                    .remote_name = record.remote_name,
+                    .server = record.server,
+                    .owner = record.owner,
+                    .app = record.app,
+                    .description_len = description.length() catch return fence(self, error.CorruptStore),
+                    .input_schema_len = schema.length() catch return fence(self, error.CorruptStore),
+                    .description_unavailable = description == .unavailable,
+                    .input_schema_unavailable = schema == .unavailable,
+                } });
+                const identity: tool_record.RecordIdentity = .{
+                    .name = record.name,
+                    .remote_name = record.remote_name,
+                    .server = record.server,
+                    .owner = record.owner,
+                    .app = app,
+                    .description = try self.visitToolText(allocator, page, sink, emit, .description, description),
+                    .input_schema = try self.visitToolText(allocator, page, sink, emit, .input_schema, schema),
+                };
+                try emit(sink, .{ .digest = identity.digest() });
+                previous = row.name;
+                ordinal += 1;
+            }
+        }
+    }
+
+    pub fn readToolPrefixes(self: *Store, prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row) !void {
+        return self.queue().run(readToolPrefixesHeld, .{ self, prefixes, rows });
+    }
+
+    fn readToolPrefixesHeld(self: *Store, prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row) !void {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeAccess(.read, error{}) = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, prefixes.read(&access, rows));
+    }
+
+    fn visitToolText(self: *Store, allocator: std.mem.Allocator, page: *SavedToolPage, sink: anytype, comptime emit: fn (@TypeOf(sink), SavedToolEvent) anyerror!void, field: tool_record.Text, text: StoredToolText) ![32]u8 {
+        const found = switch (text) {
+            .unavailable => |bytes| {
+                if (bytes.len != 0) try emit(sink, .{ .text = .{ .field = field, .bytes = bytes } });
+                return content_string.digest(bytes);
+            },
+            .stored => |value| value,
         };
+        const length = text.length() catch return fence(self, error.CorruptStore);
+        const prefix = page.prefixes.get(found.content_id, length) catch return fence(self, error.CorruptStore);
+        const reference: content_domain.ContentReference = .{ .length = length, .digest = found.metadata.digest };
+        var check: content_domain.DigestCheck = .{};
+        if (!check.absorb(reference, 0, prefix)) return fence(self, error.CorruptStore);
+        if (prefix.len != 0) try emit(sink, .{ .text = .{ .field = field, .bytes = prefix } });
+        var offset = prefix.len;
+        if (offset < length and page.window.len == 0) page.window = try allocator.alloc(u8, content_domain.ContentReader.content_window_bytes);
+        while (offset < length) {
+            const chunk = page.window[0..@min(length - offset, page.window.len)];
+            try self.queue().run(readHostToolSetTextHeld, .{ self, found.content_id, offset, chunk });
+            if (!check.absorb(reference, offset, chunk)) return fence(self, error.CorruptStore);
+            try emit(sink, .{ .text = .{ .field = field, .bytes = chunk } });
+            offset += chunk.len;
+        }
+        return reference.digest;
+    }
+
+    pub fn readHostToolSet(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
+        const head = (try self.readHostToolSetSet()) orelse return null;
+        return try self.materializeToolSet(allocator, head);
     }
 
     pub fn readToolSet(self: *Store, allocator: std.mem.Allocator, digest: [32]u8) !SavedHostToolSet {
         const head = (try self.readToolSetHead(digest)) orelse return error.ContentNotFound;
-        return self.readToolSetChecked(allocator, head) catch |err| switch (err) {
-            error.CorruptStore => fence(self, error.CorruptStore),
-            else => err,
-        };
+        return self.materializeToolSet(allocator, head);
     }
 
     pub fn readToolSetHead(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
@@ -360,30 +476,8 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, tool_set_domain.savedToolSetOf(&access, .{ .digest = digest }));
     }
 
-    fn readHostToolSetChecked(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
-        const head = (try self.readHostToolSetSet()) orelse return null;
-        return try self.readToolSetChecked(allocator, head);
-    }
-
-    fn readToolSetChecked(self: *Store, allocator: std.mem.Allocator, head: @typeInfo(tool_set_domain.SavedHostToolSet).optional.child) !SavedHostToolSet {
-        const count = std.math.cast(usize, head.member_count) orelse return error.CorruptStore;
-        const rows = try allocator.alloc(tool_set_domain.host_tool_records.Row, count);
-        defer allocator.free(rows);
-        var filled: usize = 0;
-        while (filled < count) {
-            const read = try self.readHostToolSetRecords(head.tool_set_id.get(), filled, rows[filled..]);
-            if (read == 0) return error.CorruptStore;
-            filled += read;
-        }
-        const texts = try allocator.alloc([2]StoredToolText, count);
-        defer allocator.free(texts);
-        var text_bytes: usize = 0;
-        for (rows, texts, 0..) |*row, *text, ordinal| {
-            if (row.ordinal != ordinal) return error.CorruptStore;
-            text.* = .{ try .of(row, .description), try .of(row, .input_schema) };
-            text_bytes = std.math.add(usize, text_bytes, row.name.slice().len + row.remote_name.slice().len + row.server.slice().len) catch return error.CorruptStore;
-            for (text) |each| text_bytes = std.math.add(usize, text_bytes, try each.length()) catch return error.CorruptStore;
-        }
+    fn materializeToolSet(self: *Store, allocator: std.mem.Allocator, head: SavedSetHead) !SavedHostToolSet {
+        const count = try self.savedToolCount(head);
         var saved: SavedHostToolSet = .{
             .records = try allocator.alloc(tool_record.Record, count),
             .digests = &.{},
@@ -393,27 +487,58 @@ pub const Store = struct {
         errdefer saved.deinit(allocator);
         saved.digests = try allocator.alloc([32]u8, count);
         saved.unavailable = try allocator.alloc(SavedHostToolSet.Unavailable, count);
-        saved.texts = try allocator.alloc(u8, text_bytes);
-        var used: usize = 0;
-        for (rows, texts, saved.records, saved.digests, saved.unavailable) |*row, text, *out, *digest, *unavailable| {
-            const name = take(saved.texts, &used, row.name.slice().len);
-            @memcpy(name, row.name.slice());
-            const remote = take(saved.texts, &used, row.remote_name.slice().len);
-            @memcpy(remote, row.remote_name.slice());
-            const server = take(saved.texts, &used, row.server.slice().len);
-            @memcpy(server, row.server.slice());
-            const description = take(saved.texts, &used, try text[0].length());
-            const schema = take(saved.texts, &used, try text[1].length());
-            try self.readToolText(text[0], description);
-            try self.readToolText(text[1], schema);
-            unavailable.* = .{ .description = text[0] == .unavailable, .input_schema = text[1] == .unavailable };
-            const app = (try tool_set_domain.storedAppPolicy(row.owner, row.replay.slice(), row.restart_limit, row.wait_ms)) orelse tool_record.AppPolicy{};
-            out.* = .{ .name = name, .remote_name = remote, .owner = row.owner, .server = server, .description = description, .input_schema = schema, .app = app };
-            digest.* = tool_record.recordDigest(out);
-        }
-        if (!saved.toolSet().valid()) return error.CorruptStore;
+        var sink: Materializer = .{ .allocator = allocator, .saved = &saved, .lengths = try allocator.alloc(Materializer.Lengths, count) };
+        defer allocator.free(sink.lengths);
+        defer sink.texts.deinit(allocator);
+        try self.visitToolSet(allocator, head, &sink, Materializer.emit);
+        try sink.finish();
         return saved;
     }
+
+    const Materializer = struct {
+        const Lengths = struct { name: usize, remote: usize, server: usize, description: usize, schema: usize };
+
+        allocator: std.mem.Allocator,
+        saved: *SavedHostToolSet,
+        lengths: []Lengths,
+        texts: std.ArrayList(u8) = .empty,
+        index: usize = 0,
+
+        fn emit(self: *Materializer, event: SavedToolEvent) !void {
+            switch (event) {
+                .header => |header| {
+                    self.saved.records[self.index] = .{ .name = "", .owner = header.owner, .app = header.app };
+                    self.saved.unavailable[self.index] = .{ .description = header.description_unavailable, .input_schema = header.input_schema_unavailable };
+                    self.lengths[self.index] = .{ .name = header.name.len, .remote = header.remote_name.len, .server = header.server.len, .description = @intCast(header.description_len), .schema = @intCast(header.input_schema_len) };
+                    try self.texts.appendSlice(self.allocator, header.name);
+                    try self.texts.appendSlice(self.allocator, header.remote_name);
+                    try self.texts.appendSlice(self.allocator, header.server);
+                },
+                .text => |part| try self.texts.appendSlice(self.allocator, part.bytes),
+                .digest => |digest| {
+                    self.saved.digests[self.index] = digest;
+                    self.index += 1;
+                },
+            }
+        }
+
+        fn take(texts: []u8, used: *usize, length: usize) []u8 {
+            defer used.* += length;
+            return texts[used.*..][0..length];
+        }
+
+        fn finish(self: *Materializer) !void {
+            self.saved.texts = try self.texts.toOwnedSlice(self.allocator);
+            var used: usize = 0;
+            for (self.saved.records, self.lengths) |*record, lengths| {
+                record.name = take(self.saved.texts, &used, lengths.name);
+                record.remote_name = take(self.saved.texts, &used, lengths.remote);
+                record.server = take(self.saved.texts, &used, lengths.server);
+                record.description = take(self.saved.texts, &used, lengths.description);
+                record.input_schema = take(self.saved.texts, &used, lengths.schema);
+            }
+        }
+    };
 
     const StoredToolText = union(enum) {
         stored: content_domain.Field.Present,
@@ -433,21 +558,6 @@ pub const Store = struct {
             };
         }
     };
-
-    fn readToolText(self: *Store, text: StoredToolText, destination: []u8) !void {
-        switch (text) {
-            .stored => |found| {
-                try self.readHostToolSetText(found.content_id, destination);
-                if (!std.mem.eql(u8, &content_string.digest(destination), &found.metadata.digest)) return error.CorruptStore;
-            },
-            .unavailable => |stand_in| @memcpy(destination, stand_in),
-        }
-    }
-
-    fn take(texts: []u8, used: *usize, length: usize) []u8 {
-        defer used.* += length;
-        return texts[used.*..][0..length];
-    }
 
     pub fn readHostToolSetSet(self: *Store) !tool_set_domain.SavedHostToolSet {
         return self.queue().run(readHostToolSetSetHeld, .{self});

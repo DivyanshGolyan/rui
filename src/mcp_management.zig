@@ -100,13 +100,8 @@ pub const Manager = struct {
             try self.writeServer(arena, writer, key.slice(), server);
             if (request.operation == .get) {
                 try writer.writeAll(",\"tool_names\":[");
-                var any = false;
-                if (try self.store.readHostToolSet(arena)) |catalog| for (catalog.records) |record| {
-                    if (!server.enabled.value or !std.mem.eql(u8, record.server, key.slice())) continue;
-                    if (any) try writer.writeByte(',');
-                    any = true;
-                    try std.json.Stringify.value(record.name, .{}, writer);
-                };
+                var names: ServerNames = .{ .server = key.slice(), .enabled = server.enabled.value, .writer = writer };
+                try self.store.visitSavedHostTools(arena, &names, ServerNames.emit);
                 try writer.writeAll("],\"config\":");
                 try hs.writeMcp(server, writer);
             }
@@ -239,6 +234,24 @@ pub const Manager = struct {
     }
 };
 
+const ServerNames = struct {
+    server: []const u8,
+    enabled: bool,
+    writer: *Writer,
+    first: bool = true,
+
+    fn emit(self: *ServerNames, event: Store.SavedToolEvent) !void {
+        const header = switch (event) {
+            .header => |header| header,
+            .text, .digest => return,
+        };
+        if (!self.enabled or !std.mem.eql(u8, self.server, header.server)) return;
+        if (!self.first) try self.writer.writeByte(',');
+        try std.json.Stringify.value(header.name, .{}, self.writer);
+        self.first = false;
+    }
+};
+
 const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"" ++ protocol.mcp_manage.reply_type ++ "\",\"servers\":[";
 
 fn field(writer: *Writer, comptime key: []const u8, value: []const u8) !void {
@@ -253,6 +266,22 @@ fn refusal(allocator: Allocator, reason: []const u8) ![]const u8 {
     try field(&out.writer, "error", reason);
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
+}
+
+test "MCP management emits only enabled server names in catalog order" {
+    var bytes: [128]u8 = undefined;
+    var writer: Writer = .fixed(&bytes);
+    var names: ServerNames = .{ .writer = &writer, .server = "docs", .enabled = true };
+    var header: Store.SavedToolHeader = .{ .name = "docs__bash", .remote_name = "bash", .server = "docs", .owner = .mcp, .app = .{}, .description_len = 0, .input_schema_len = 2, .description_unavailable = false, .input_schema_unavailable = false };
+    try names.emit(.{ .header = header });
+    header.server = "other";
+    try names.emit(.{ .header = header });
+    header.server = "docs";
+    header.name = "lookup";
+    try names.emit(.{ .header = header });
+    names.enabled = false;
+    try names.emit(.{ .header = header });
+    try std.testing.expectEqualStrings("\"docs__bash\",\"lookup\"", writer.buffered());
 }
 
 test "MCP management rejects malformed edits before touching settings" {
