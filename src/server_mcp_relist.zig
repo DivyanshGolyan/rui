@@ -591,7 +591,9 @@ pub const Relist = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         const memory = arena.allocator();
-        const sources = try memory.alloc(offered.Source, self.servers.len);
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const sources = try scratch.allocator().alloc(offered.Source, self.servers.len);
         for (self.servers.slice(), sources, 0..) |server, *source, index| {
             const kept = if (next[index].arena != null) &next[index] else &self.rows[index].kept;
             source.* = .{
@@ -601,7 +603,7 @@ pub const Relist = struct {
             };
         }
         var report: offered.Report = .{};
-        const set = try offered.merge(memory, base, sources, &report);
+        const set = try offered.merge(scratch.allocator(), memory, base, sources, &report);
         for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers.entries[drop.source].name(), drop.name, drop.reason.text() });
         const owned = try memory.create(tools.HostToolSet);
         owned.* = set;
