@@ -22,9 +22,25 @@ pub const Context = struct {
     bio_method: *c.BIO_METHOD,
 
     pub fn init(trust: Trust) ContextError!Context {
+        var context = try create();
+        errdefer context.deinit();
+        try shared.loadTrust(context.ctx, trust);
+        return context;
+    }
+
+    pub fn initMysqlEncryptedOnly() ContextError!Context {
+        const context = try create();
+        c.SSL_CTX_set_verify(context.ctx, c.SSL_VERIFY_NONE, null);
+        return context;
+    }
+
+    pub fn verifiesPeer(self: *const Context) bool {
+        return c.SSL_CTX_get_verify_mode(self.ctx) != c.SSL_VERIFY_NONE;
+    }
+
+    fn create() ContextError!Context {
         const ctx = shared.newContext() orelse return error.OutOfMemory;
         errdefer c.SSL_CTX_free(ctx);
-        try shared.loadTrust(ctx, trust);
         const method = c.BIO_meth_new(c.BIO_get_new_index() | c.BIO_TYPE_SOURCE_SINK, "store wire") orelse return error.OutOfMemory;
         if (c.BIO_meth_set_write(method, bioWrite) != 1 or
             c.BIO_meth_set_read(method, bioRead) != 1 or
@@ -66,7 +82,7 @@ pub const Session = struct {
         errdefer c.SSL_free(ssl);
         const bio = c.BIO_new(context.bio_method) orelse return error.OutOfMemory;
         c.SSL_set_bio(ssl, bio, bio);
-        if (!shared.nameHost(ssl, host_z[0..host.len :0], kind, false)) return error.InvalidHost;
+        if (!shared.nameHost(ssl, host_z[0..host.len :0], kind, !context.verifiesPeer())) return error.InvalidHost;
         c.SSL_set_connect_state(ssl);
         return .{ .ssl = ssl, .bio = bio };
     }
@@ -84,7 +100,7 @@ pub const Session = struct {
         return switch (c.SSL_get_error(self.ssl, result)) {
             c.SSL_ERROR_WANT_READ => .want_read,
             c.SSL_ERROR_WANT_WRITE => .want_write,
-            else => if (c.SSL_get_verify_result(self.ssl) != c.X509_V_OK) .untrusted_peer else .failed,
+            else => if (c.SSL_get_verify_mode(self.ssl) != c.SSL_VERIFY_NONE and c.SSL_get_verify_result(self.ssl) != c.X509_V_OK) .untrusted_peer else .failed,
         };
     }
 

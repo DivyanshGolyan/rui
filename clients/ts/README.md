@@ -91,8 +91,10 @@ The Host still applies each Adapter's path restrictions: byte-capable transport 
 Omit it or use `null` for system trust; an empty string is not a reset and is refused by provider transport validation.
 Relative paths use the Host's working directory, and a file that cannot be loaded or a peer that cannot be verified fails without falling back to system trust.
 MySQL URLs have the form `mysql://USER:PASSWORD@HOST[:PORT]/DATABASE`.
-For a Unix socket, use its percent-encoded absolute path in place of HOST; TCP verifies TLS.
-For MySQL TCP URLs, the only query option is `ssl-ca=/absolute/path/to/ca.pem` (the path may be percent-encoded), which replaces system trust with that PEM bundle alone; socket URLs and verification-disabling options are refused.
+For a Unix socket, use its percent-encoded absolute path in place of HOST.
+MySQL TCP connections require TLS and verify the certificate chain and host by default. Append `?ssl-ca=/absolute/path/to/ca.pem` to trust only that PEM bundle. The path may be percent-encoded.
+
+If a managed cluster cannot present a matching certificate, `?ssl-mode=encrypted-only` still requires TLS but skips both certificate chain and host verification. An active attacker can impersonate the database and read credentials and Store data. Use this mode only if you trust the network path. Rui never retries in plaintext. Choose at most one query option. Unix socket URLs accept neither.
 The MySQL database must already contain the DDL from `rui store schema --engine mysql`.
 The client waits for its own child's readiness instance and verifies that exact instance over the socket before adopting a Host; an existing Host in a caller-supplied interface directory is never substituted.
 Readiness discovers the Host's canonical Store identity, which the client uses on subsequent requests; MySQL uses its stable opaque id, never the URL.

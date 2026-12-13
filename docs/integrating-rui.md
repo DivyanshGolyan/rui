@@ -103,7 +103,9 @@ For an application retrying the same logical write, retain and reuse that write'
 
 Supply a SQLite directory as `store.sqlite.dir`, as above, or a MySQL URL source as `store.mysql.url` with the [required schema](../clients/ts/README.md#install).
 For example, `{ store: { mysql: { url: { value: mysqlUrl } } } }` sends a literal login only through the pipe.
-For MySQL TCP URLs, the only query option is `ssl-ca=/absolute/path/to/ca.pem` (the path may be percent-encoded), which replaces system trust with that PEM bundle alone; socket URLs and verification-disabling options are refused.
+MySQL TCP connections require TLS and verify the certificate chain and host by default. Append `?ssl-ca=/absolute/path/to/ca.pem` to trust only that PEM bundle. The path may be percent-encoded.
+
+If a managed cluster cannot present a matching certificate, `?ssl-mode=encrypted-only` still requires TLS but skips both certificate chain and host verification. An active attacker can impersonate the database and read credentials and Store data. Use this mode only if you trust the network path. Rui never retries in plaintext. Choose at most one query option. Unix socket URLs accept neither.
 `Rui.connect` starts an application-owned child Host and communicates over its local socket.
 The client defaults `interface.lifetime` to `stdin`: the child lives while the application keeps that pipe open unless you explicitly choose `detached`.
 Calling `rui.close()` shuts it down, so do not close immediately after admitting work that you still want to run.

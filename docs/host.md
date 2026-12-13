@@ -77,7 +77,7 @@ Retained earlier builds are not an unconditional rollback after a Store migratio
 The target build's schema determines compatibility, not version punctuation.
 At Host startup, Rui backs up and migrates supported SQLite formats.
 MySQL schema changes are operator-owned.
-For MySQL TCP URLs, the only query option is `ssl-ca=/absolute/path/to/ca.pem` (the path may be percent-encoded), which replaces system trust with that PEM bundle alone; socket URLs and verification-disabling options are refused.
+The MySQL URL setting description is part of `openapi.json`. Its update changes the wire version for all Stores. Upgrade the Host and clients together and run `rui host restart --all` if your installer does not restart Hosts.
 If target compatibility facts are unavailable, compatibility is unknown until startup validates it.
 See [Store format and upgrades](contracts/store.md#store-format-and-upgrades) for the contract.
 
@@ -207,6 +207,10 @@ export DATABASE_URL='mysql://USER:PASSWORD@HOST:3306/DATABASE'
 rui host set --store /absolute/host-dir store.mysql.url env:DATABASE_URL
 rui --store /absolute/host-dir
 ```
+
+MySQL TCP connections require TLS and verify the certificate chain and host by default. Append `?ssl-ca=/absolute/path/to/ca.pem` to trust only that PEM bundle. The path may be percent-encoded.
+
+If a managed cluster cannot present a matching certificate, `?ssl-mode=encrypted-only` still requires TLS but skips both certificate chain and host verification. An active attacker can impersonate the database and read credentials and Store data. Use this mode only if you trust the network path. Rui never retries in plaintext. Choose at most one query option. Unix socket URLs accept neither.
 
 The Host resolves `DATABASE_URL`; clients do not read the login bytes.
 `rui host start --store /absolute/host-dir` starts it without opening the TUI; Session, request and Host commands use the same `--store /absolute/host-dir`.

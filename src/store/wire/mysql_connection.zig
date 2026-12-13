@@ -14,9 +14,11 @@ pub const batch_bytes = 4 * 1024 * 1024;
 
 const prefix_len = 5;
 
+pub const Trust = union(enum) { system, ca_file: []const u8, encrypted_only };
+
 pub const Address = union(enum) {
     unix_socket: []const u8,
-    tcp_tls: struct { host: []const u8, port: u16, trust: tls.Trust },
+    tcp_tls: struct { host: []const u8, port: u16, trust: Trust },
     tcp: struct { host: []const u8, port: u16 },
 };
 
@@ -124,13 +126,21 @@ pub const Connection = struct {
         defer if (options.password_to_wipe) |bytes| std.crypto.secureZero(u8, bytes);
         if (metered) self.meter = null;
         self.context = null;
-        if (options.address == .tcp_tls) self.context = try .init(options.address.tcp_tls.trust);
+        if (options.address == .tcp_tls) self.context = switch (options.address.tcp_tls.trust) {
+            .system => try .init(.system),
+            .ca_file => |path| try .init(.{ .ca_file = path }),
+            .encrypted_only => try .initMysqlEncryptedOnly(),
+        };
         errdefer self.forgetContext();
         try self.login(options, refusal);
     }
 
     pub fn reopen(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
-        std.debug.assert((options.address == .tcp_tls) == (self.context != null));
+        if ((options.address == .tcp_tls) != (self.context != null)) return error.TlsRefused;
+        if (self.context) |*context| {
+            const verify = options.address.tcp_tls.trust != .encrypted_only;
+            if (verify != context.verifiesPeer()) return error.TlsRefused;
+        }
         try self.login(options, refusal);
     }
 
@@ -733,6 +743,18 @@ test "a Unix socket connection sends the password, and a multi-statement query r
         \\value 1 7
         \\rows_end no_backslash_escapes
     , transcript.text.written());
+}
+
+test "mysql encrypted-only closes without sending login bytes when TLS is unavailable" {
+    const greeting = mysql.greetingWithoutTls();
+    var port: u16 = 0;
+    var peer: Peer = try .tcp(&port, &.{.{ .send = &greeting }});
+    try peer.start();
+    var transcript: Transcript = .init();
+    defer transcript.deinit();
+    const result = replay(mysql.cached_tcp, .{ .tcp_tls = .{ .host = "127.0.0.1", .port = port, .trust = .encrypted_only } }, &transcript);
+    try peer.join();
+    try std.testing.expectError(error.TlsRefused, result);
 }
 
 test "a TCP connection logs in with a cached scramble, and an error ends its query" {

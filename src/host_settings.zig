@@ -251,7 +251,7 @@ pub const Store = union(enum) {
     },
     mysql: struct {
         url: Secret(.mysql) = .{},
-        pub const doc = .{ .url = "The MySQL login URL source. TCP verifies TLS; ssl-ca names an absolute PEM path." };
+        pub const doc = .{ .url = "The MySQL login URL source. TCP requires TLS. Server authentication is on by default and can be disabled only by explicit opt-in." };
     },
     pub const doc = .{ .sqlite = "SQLite Store.", .mysql = "MySQL Store." };
 };
