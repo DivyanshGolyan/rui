@@ -1274,6 +1274,7 @@ pub const EntryPoint = enum {
     readHostToolSetSet,
     readToolSetHead,
     readHostToolSetRecords,
+    readToolPrefixes,
     readHostToolSetText,
     commandExists,
     readSkills,
@@ -1482,6 +1483,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .readHostToolSetSet = 1,
     .readToolSetHead = 1,
     .readHostToolSetRecords = 1,
+    .readToolPrefixes = 1,
     .readHostToolSetText = 0,
 });
 
