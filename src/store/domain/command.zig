@@ -289,6 +289,7 @@ pub const SubmitMessage = struct {
         .facts = .{.always},
         .replay = .{.branch},
         .lane = .{.branch},
+        .declaration_host = .{.branch},
         .model = .{.branch},
         .saved_tools = .{.branch},
         .saved_loaded = .{.branch},
@@ -354,9 +355,9 @@ pub const SubmitMessage = struct {
         switch (at) {
             .facts => return t.decide(r),
             .replay => return t.replayed(),
-            .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => {
+            .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => {
                 return t.validate(r, switch (at) {
-                    inline .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
+                    inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                     else => unreachable,
                 });
             },
@@ -408,7 +409,7 @@ pub const SubmitMessage = struct {
         }
         readMessage(r, command, message);
         if (command.configuration) |*configuration| {
-            configuration_domain.prepareConfiguration(r, "", configuration, t.creation);
+            try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools);
         } else {
             readTarget(r, command.session.slice(), &t.target);
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
@@ -424,6 +425,7 @@ pub const SubmitMessage = struct {
     noinline fn decide(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         const command = t.input.command;
         const message = t.reads();
+        if (command.configuration != null) try t.creation.checkHost();
         switch (try classify(message_admission.Rejection, &message.saved, .message, command.session.slice(), &message.digest)) {
             .fresh => {},
             .conflict => return t.done(.conflict),
@@ -531,7 +533,7 @@ pub const SubmitMessage = struct {
 
     fn rejectedReply(t: *const SubmitMessage, code: message_admission.Rejection, is_replay: bool) MessageReply {
         const input = t.submittedInput();
-        return .{ .rejected = .{ .form = std.meta.activeTag(input), .replayed = is_replay, .code = code, .missing = t.missing, .content = input.identity() } };
+        return .{ .rejected = .{ .form = std.meta.activeTag(input), .replayed = is_replay, .code = code, .message = if (t.input.command.configuration) |*config| t.creation.hostMissingTool(code, &config.tools) else null, .missing = t.missing, .content = input.identity() } };
     }
 
     fn done(t: *SubmitMessage, reply: MessageReply) transition.Next(SubmitMessage) {
@@ -996,6 +998,7 @@ pub const StartAgent = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .lane = .{.branch},
+        .declaration_host = .{.branch},
         .model = .{.branch},
         .saved_tools = .{.branch},
         .saved_loaded = .{.branch},
@@ -1055,8 +1058,8 @@ pub const StartAgent = struct {
         const at = ran orelse return t.start(r);
         switch (at) {
             .facts => return t.decide(r),
-            .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => return t.validate(r, switch (at) {
-                inline .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
+            .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => return t.validate(r, switch (at) {
+                inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                 else => unreachable,
             }),
             .app_set => return t.apply(r, .app_set),
@@ -1082,7 +1085,7 @@ pub const StartAgent = struct {
         configuration.parent.state = .value;
         try configuration.parent.value.set(t.input.caller);
         t.creation = &r.configuring().reads;
-        configuration_domain.prepareConfiguration(r, "", configuration, t.creation);
+        try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools);
         return .{ .round = .facts };
     }
 
@@ -1242,6 +1245,7 @@ pub const Configure = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .lane = .{.branch},
+        .declaration_host = .{.branch},
         .model = .{.branch},
         .saved_tools = .{.branch},
         .saved_loaded = .{.branch},
@@ -1309,8 +1313,8 @@ pub const Configure = struct {
                 if (t.state.saved.?.created and !t.receipt_found.get()) return error.CorruptStore;
                 return t.finishReplay();
             },
-            .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => return t.validate(r, switch (at) {
-                inline .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
+            .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => return t.validate(r, switch (at) {
+                inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                 else => unreachable,
             }),
             .app_set => return t.apply(r, .app_set),
@@ -1327,7 +1331,7 @@ pub const Configure = struct {
         }
     }
 
-    noinline fn start(t: *Configure, r: *transition.Round(Configure)) transition.Next(Configure) {
+    noinline fn start(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
         r.resetDeclarations();
         const command = t.input.command;
         const scratch = r.configuring();
@@ -1335,7 +1339,7 @@ pub const Configure = struct {
         t.reads = &scratch.reads;
         t.state = &scratch.command.configure;
         lookupCommand(r, command.key.slice(), &t.state.saved);
-        configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads);
+        try configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads, t.input.tools);
         if (command.session.len != 0) {
             readTarget(r, command.session.slice(), &t.target);
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
@@ -1346,6 +1350,7 @@ pub const Configure = struct {
     noinline fn decide(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
         const command = t.input.command;
         const reads = t.reads;
+        try reads.checkHost();
         const saved = &t.state.saved;
         configuration_domain.configureDigest(command, t.input.preset, saved, &t.state.digest);
         switch (try classify(configuration_admission.Rejection, saved, .configure, command.session.slice(), &t.state.digest)) {
@@ -1364,7 +1369,7 @@ pub const Configure = struct {
                 }
                 return t.finishReplay();
             },
-            .rejected => |code| return t.done(.{ .rejected = .{ .replayed = true, .code = code, .missing = try savedMissing(saved) } }),
+            .rejected => |code| return t.done(.{ .rejected = .{ .replayed = true, .code = code, .message = reads.hostMissingTool(code, &command.configuration.tools), .missing = try savedMissing(saved) } }),
         }
         const importing = if (t.target) |target| target.importing else false;
         switch (configure_gate.of(.{

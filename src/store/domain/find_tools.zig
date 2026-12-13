@@ -64,8 +64,8 @@ const LoadedNames = struct {
     names: command_input.ToolsField = .{ .state = .value },
     invalid: bool = false,
 
-    fn queue(self: *LoadedNames, r: anytype, source: u64, host: u64) void {
-        self.selection = .{ .saved = .of(&self.names) };
+    fn queue(self: *LoadedNames, r: anytype, source: u64, host: u64, digests: *tool_set.SavedSelection.Digests) void {
+        self.selection = .{ .saved = .of(&self.names, digests) };
         self.selection.saved.queueWithMcp(r, source, host);
     }
 
@@ -390,8 +390,9 @@ pub const FindTools = struct {
         t.digest = content_string.digest(t.key);
         const found = &t.facts.?;
         if (t.matches.count > 0) {
-            t.loaded.queue(r, t.configured(), t.discoverySet());
-            if (t.expansion == .separate) t.allowed.?.queue(r, t.configured(), t.discoverySet());
+            const digests: *[2]tool_set.SavedSelection.Digests = @ptrCast(t.scratch.window[0..@sizeOf([2]tool_set.SavedSelection.Digests)]);
+            t.loaded.queue(r, t.configured(), t.discoverySet(), &digests[0]);
+            if (t.expansion == .separate) t.allowed.?.queue(r, t.configured(), t.discoverySet(), &digests[1]);
             t.outcome_id = outcome_id;
             return .{ .round = .selection };
         }

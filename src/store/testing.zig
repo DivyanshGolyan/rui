@@ -261,6 +261,12 @@ pub fn sortHostToolRecords(records: []tool_defs.Record) void {
     }.lessThan);
 }
 
+pub fn hasHostTool(storage: *Store, name: []const u8) !bool {
+    var saved = (try storage.readHostToolSet(std.testing.allocator)) orelse return false;
+    defer saved.deinit(std.testing.allocator);
+    return saved.toolSet().find(name) != null;
+}
+
 pub fn testingStoreToolSet(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, host_tool_set: ?*const tool_defs.HostToolSet) !void {
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root_length = try tmp.dir.realPath(io, &root_buffer);

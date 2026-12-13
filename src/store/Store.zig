@@ -1078,8 +1078,6 @@ pub const Store = struct {
                 else => reply = .infrastructure_failure,
             }
         };
-        if (reply == .rejected and reply.rejected.replayed)
-            reply.rejected.message = configuration_domain.missingToolMessage(self.hostTools().host_tool_set, reply.rejected.code, &command.configuration.tools);
         return reply;
     }
 
@@ -1189,10 +1187,6 @@ pub const Store = struct {
         }, faults) catch {
             reply = .infrastructure_failure;
         };
-        if (reply == .rejected) {
-            if (command.configuration) |*configuration|
-                reply.rejected.message = configuration_domain.missingToolMessage(self.hostTools().host_tool_set, reply.rejected.code, &configuration.tools);
-        }
         return reply;
     }
 
@@ -2871,7 +2865,7 @@ const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_
 const accepted_settlement_growth = 20184;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != admission_scratch_bytes)
+    if (@sizeOf(command_domain.Configuring) > 28328 or scratch_bytes != admission_scratch_bytes)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -3455,7 +3449,9 @@ pub const SavedHostToolSet = struct {
 };
 
 pub const HostTools = struct {
-    host_tool_set: *const tool_record.HostToolSet,
+    verified_builtins: bool,
+    member_count: usize = tool_record.built_in_tool_set.records.len,
+    unavailable: tool_record.UnavailableServers = .{},
     set_id: u64,
 };
 
