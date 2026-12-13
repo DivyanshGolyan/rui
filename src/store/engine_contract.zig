@@ -1646,6 +1646,11 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     meter.start();
     try std.testing.expectEqual(rows.len, try replies.keep(storage.readHostToolSetRecords(saved.tool_set_id.get(), 0, &rows)));
     try meter.stop(.readHostToolSetRecords);
+    const prefixes = try std.testing.allocator.create(tool_set_domain.ToolPrefixes);
+    defer std.testing.allocator.destroy(prefixes);
+    meter.start();
+    try storage.readToolPrefixes(prefixes, &rows);
+    try meter.stop(.readToolPrefixes);
     var text: [tool_defs.bash_record.description.len]u8 = undefined;
     meter.start();
     try storage.readHostToolSetText(rows[0].description_ref.get(), &text);
