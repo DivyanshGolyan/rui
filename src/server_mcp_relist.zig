@@ -26,7 +26,8 @@ pub const Relist = struct {
     seed: u64,
     rows: []Row = &.{},
     starting: bool = false,
-    current: ?std.heap.ArenaAllocator = null,
+    current: ?Publication = null,
+    catalog_storage: Listing.Backing = if (@import("builtin").is_test) Listing.testingBacking() else undefined,
 
     io: ?std.Io = null,
     live: server_mcp_settings.Live = undefined,
@@ -204,8 +205,7 @@ pub const Relist = struct {
                     if (previous != working) self.retire(previous);
                     if (edit.force) {
                         self.retire(working);
-                        self.rows[index].kept.deinit();
-                        self.rows[index].kept = .{ .arena = .init(self.allocator) };
+                        self.rows[index].kept = .{ .source = .empty };
                     } else server.fallback = working;
                 }
                 self.servers.entries[index] = server;
@@ -269,32 +269,32 @@ pub const Relist = struct {
         self.servers.len -= 1;
         const last = self.servers.len;
         self.cancelListing(index);
-        self.rows[index].kept.deinit();
         self.rows[index] = self.rows[last];
         self.servers.entries[index] = self.servers.entries[last];
     }
 
+    const Publication = struct {
+        arena: std.heap.ArenaAllocator,
+        fallback: @import("mcp/AnswerCapture.zig").Mapping,
+        catalogs: []Listing.Catalog,
+
+        fn deinit(self: *Publication) void {
+            for (self.catalogs) |*catalog| catalog.deinit();
+            self.fallback.deinit();
+            self.arena.deinit();
+        }
+    };
+
     const Kept = struct {
-        arena: ?std.heap.ArenaAllocator = null,
-        entries: []const Listing.Entry = &.{},
+        source: union(enum) { saved, empty, listed: *Listing.Catalog } = .saved,
         left_out: u64 = 0,
 
-        fn copy(allocator: std.mem.Allocator, listed: []const Listing.Entry, left_out: u64) !Kept {
-            var arena = std.heap.ArenaAllocator.init(allocator);
-            errdefer arena.deinit();
-            const memory = arena.allocator();
-            const entries = try memory.alloc(Listing.Entry, listed.len);
-            for (listed, entries) |entry, *each| each.* = .{
-                .name = try memory.dupe(u8, entry.name),
-                .description = if (entry.description) |text| try memory.dupe(u8, text) else null,
-                .input_schema = try memory.dupe(u8, entry.input_schema),
+        fn entries(self: Kept) ?[]const Listing.Entry {
+            return switch (self.source) {
+                .saved => null,
+                .empty => &.{},
+                .listed => |catalog| catalog.entries.items,
             };
-            return .{ .arena = arena, .entries = entries, .left_out = left_out };
-        }
-
-        fn deinit(self: *Kept) void {
-            if (self.arena) |*arena| arena.deinit();
-            self.* = .{};
         }
     };
 
@@ -311,11 +311,8 @@ pub const Relist = struct {
     }
 
     pub fn deinit(self: *Relist) void {
-        for (self.rows[0..self.servers.len], 0..) |*row, index| {
-            self.cancelListing(index);
-            row.kept.deinit();
-        }
-        if (self.current) |*arena| arena.deinit();
+        for (0..self.servers.len) |index| self.cancelListing(index);
+        if (self.current) |*publication| publication.deinit();
         self.current = null;
         self.closeLive();
         self.edits.deinit(self.allocator);
@@ -416,6 +413,7 @@ pub const Relist = struct {
                 if (http_client) |client| client.wait(100) else _ = std.posix.poll(polled, 100) catch {};
             } else _ = std.posix.poll(polled, if (http_client != null) 5 else 100) catch {};
         }
+        if (stop) |cancel| if (cancel.load(.acquire)) return error.Stopped;
         try self.publish(store, saved, null);
         const now_ms = server_mcp_settings.nowMs(io);
         for (0..self.servers.len) |index| if (self.rows[index].held) self.settle(index, .listed, now_ms);
@@ -544,7 +542,7 @@ pub const Relist = struct {
             .connected => |connection| .{ .stdio = connection },
             .probing, .unavailable => return null,
         };
-        return offered.Pending.start(self.allocator, target, server.name(), server_mcp_settings.client, now_ms);
+        return offered.Pending.start(self.allocator, self.catalog_storage, target, server.name(), server_mcp_settings.client, now_ms);
     }
 
     fn settle(self: *Relist, index: usize, result: enum { listed, failed, authentication_required }, now_ms: u64) void {
@@ -580,14 +578,6 @@ pub const Relist = struct {
     }
 
     fn publish(self: *Relist, store: *store_module.Store, base: ?*const tools.HostToolSet, landed: ?usize) !void {
-        const next = try self.allocator.alloc(Kept, self.servers.len);
-        defer self.allocator.free(next);
-        @memset(next, .{});
-        errdefer for (next) |*each| each.deinit();
-        for (self.rows[0..self.servers.len], 0..) |*row, index| if (row.held or landed == index) {
-            const pending = row.pending.?;
-            next[index] = try Kept.copy(self.allocator, pending.listed(), pending.leftOut());
-        };
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         const memory = arena.allocator();
@@ -595,26 +585,36 @@ pub const Relist = struct {
         defer scratch.deinit();
         const sources = try scratch.allocator().alloc(offered.Source, self.servers.len);
         for (self.servers.slice(), sources, 0..) |server, *source, index| {
-            const kept = if (next[index].arena != null) &next[index] else &self.rows[index].kept;
+            const row = &self.rows[index];
+            const pending = if (row.held or landed == index) row.pending else null;
             source.* = .{
                 .server = server.name(),
-                .listed = if (kept.arena != null) kept.entries else null,
-                .listed_left_out = kept.left_out,
+                .listed = if (pending) |list| list.listed() else row.kept.entries(),
+                .listed_left_out = if (pending) |list| list.leftOut() else row.kept.left_out,
             };
         }
         var report: offered.Report = .{};
-        const set = try offered.merge(scratch.allocator(), memory, base, sources, &report);
+        const published = try offered.publish(scratch.allocator(), memory, base, sources, &report, self.catalog_storage);
+        errdefer published.payload.deinit();
         for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers.entries[drop.source].name(), drop.name, drop.reason.text() });
+        const catalogs = try memory.alloc(Listing.Catalog, self.servers.len);
         const owned = try memory.create(tools.HostToolSet);
-        owned.* = set;
+        owned.* = published.set;
         try store_module.opening.saveHostToolSet(store, owned);
 
-        for (next, self.rows[0..self.servers.len]) |*copy, *row| if (copy.arena != null) {
-            const kept = &row.kept;
-            kept.deinit();
-            kept.* = copy.*;
-            copy.* = .{};
-        };
+        for (self.rows[0..self.servers.len], catalogs, 0..) |*row, *catalog, index| {
+            if (row.held or landed == index) {
+                const list = row.pending.?;
+                catalog.* = list.takeCatalog();
+                row.kept.left_out = list.leftOut();
+            } else if (row.kept.source == .listed) {
+                catalog.* = row.kept.source.listed.take();
+            } else {
+                catalog.* = .init(self.allocator, self.catalog_storage);
+                continue;
+            }
+            row.kept.source = .{ .listed = catalog };
+        }
         self.lock();
         for (report.servers, 0..) |counts, index| {
             self.rows[index].view.status.tools = counts.tools;
@@ -623,7 +623,7 @@ pub const Relist = struct {
         }
         self.unlock();
         if (self.current) |*previous| previous.deinit();
-        self.current = arena;
+        self.current = .{ .arena = arena, .fallback = published.payload, .catalogs = catalogs };
     }
 };
 
@@ -882,9 +882,10 @@ test "MCP threaded status reads keep wide counts paired across catalog publicati
         errdefer for (&reader.rounds) |*round| round.published.set(std.testing.io);
         for (&reader.rounds, 0..) |*round, index| {
             const next = Reader.expected(index);
-            const kept = try Relist.Kept.copy(std.testing.allocator, entries[0..@intCast(next.tools)], next.left_out);
-            owner.rows[0].kept.deinit();
-            owner.rows[0].kept = kept;
+            var catalog = Listing.Catalog.init(std.testing.allocator, Listing.testingBacking());
+            defer catalog.deinit();
+            try catalog.entries.appendSlice(std.testing.allocator, entries[0..@intCast(next.tools)]);
+            owner.rows[0].kept = .{ .source = .{ .listed = &catalog }, .left_out = next.left_out };
             round.ready.waitUncancelable(std.testing.io);
             try owner.publish(&storage, null, null);
             round.published.set(std.testing.io);
@@ -1660,4 +1661,58 @@ test "live MCP growth refuses an unreservable edit without losing a queued addit
     defer gpa.free(moved);
     try std.testing.expectEqual(1, moved.len);
     try std.testing.expectEqual(asked[20].generation + 1, moved[0].generation);
+}
+
+test "MCP cancelling a refresh between pages releases only staged data and keeps the durable catalog" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const Script = @import("mcp/test_server.zig");
+    const poll = @import("test_poll");
+    var transport: Transport = undefined;
+    try transport.init(allocator, io, .{});
+    defer transport.deinit();
+    const staged = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"staged\",\"inputSchema\":{}}],\"nextCursor\":\"later\"}}");
+    var script: Script = .{ .reply = listReply(&.{"prior"}), .more = &.{ staged, "" }, .gate_request = 3 };
+    try script.start();
+    defer script.stop();
+    var servers = [_]Server{try oneServer(&transport, "docs", script.port)};
+    var used: std.atomic.Value(u64) = .init(0);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var owner = try Relist.init(allocator, &servers, 1);
+        defer owner.deinit();
+        owner.catalog_storage.budget.used = &used;
+        var storage: store_module.Store = undefined;
+        try store_module.testing.testingStoreToolSet(&storage, &tmp, io, null);
+        defer storage.close() catch unreachable;
+        try serviceUntilFinished(&owner, &storage, owner.ask(0));
+        const held = used.load(.acquire);
+        try std.testing.expect(held > 0);
+        const Wait = struct {
+            owner: *Relist,
+            store: *store_module.Store,
+            script: *Script,
+            failure: ?anyerror = null,
+            fn next(self: *@This()) bool {
+                _ = self.owner.service(self.store, 0, &self.failure);
+                return self.failure != null or self.script.requests.load(.acquire) == 3;
+            }
+        };
+        _ = owner.ask(0);
+        var wait: Wait = .{ .owner = &owner, .store = &storage, .script = &script };
+        try poll.waitUntil(io, poll.after(io, .fromSeconds(30)), &wait, Wait.next);
+        if (wait.failure) |err| return err;
+        try std.testing.expect(used.load(.acquire) > held);
+        owner.cancelListing(0);
+        try std.testing.expectEqual(held, used.load(.acquire));
+        var saved = (try storage.readHostToolSet(allocator)).?;
+        defer saved.deinit(allocator);
+        const durable = saved.toolSet();
+        const current = storage.hostTools().host_tool_set;
+        try std.testing.expect(current.valid());
+        try std.testing.expect(current.find("prior") != null and current.find("staged") == null);
+        try std.testing.expectEqualSlices([32]u8, current.digests, durable.digests);
+    }
+    try std.testing.expectEqual(0, used.load(.acquire));
 }

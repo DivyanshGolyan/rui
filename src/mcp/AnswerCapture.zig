@@ -8,6 +8,7 @@ pub const Storage = struct {
     directory: []const u8,
     budget: ScratchBudget,
     action: u64,
+    catalog: bool = false,
 };
 
 storage: Storage,
@@ -16,15 +17,9 @@ file: ?std.Io.File = null,
 length: u64 = 0,
 mapped: ?[]align(std.heap.page_size_min) const u8 = null,
 
-pub fn init(storage: Storage, window: []u8) AnswerCapture {
-    return .{ .storage = storage, .writer = .{ .buffer = window, .vtable = &.{ .drain = drain } } };
-}
-
-pub fn resumeFrame(storage: Storage, window: []u8, buffered: usize) AnswerCapture {
+pub fn init(storage: Storage, window: []u8, buffered: usize) AnswerCapture {
     std.debug.assert(buffered <= window.len);
-    var capture = init(storage, window);
-    capture.writer.end = buffered;
-    return capture;
+    return .{ .storage = storage, .writer = .{ .buffer = window, .end = buffered, .vtable = &.{ .drain = drain } } };
 }
 
 pub fn sink(self: *AnswerCapture) *std.Io.Writer {
@@ -32,30 +27,50 @@ pub fn sink(self: *AnswerCapture) *std.Io.Writer {
     return &self.writer;
 }
 
-pub fn receivedBytes(self: *const AnswerCapture) u64 {
-    return self.length + self.writer.end;
+pub const Progress = struct { received: u64, prefix: []const u8 };
+
+pub fn progress(self: *const AnswerCapture) Progress {
+    return .{ .received = self.length + self.writer.end, .prefix = self.prefix() };
 }
 
-pub fn takeMapped(slot: *?AnswerCapture) ?AnswerCapture {
-    const capture = slot.* orelse return null;
-    if (capture.mapped == null) return null;
-    slot.* = null;
-    return capture;
+pub const Mapping = @import("MappedCapture.zig");
+
+pub fn takeMapped(self: *AnswerCapture) ?Mapping {
+    const bytes = self.mapped orelse return null;
+    self.mapped = null;
+    self.length = 0;
+    return .{ .bytes = bytes, .budget = self.storage.budget };
+}
+
+pub fn seal(self: *AnswerCapture) !Mapping {
+    try self.writer.flush();
+    _ = try self.finish();
+    return self.takeMapped() orelse .{ .bytes = &.{}, .budget = self.storage.budget };
 }
 
 pub fn reset(self: *AnswerCapture) void {
-    if (self.mapped) |bytes| pages.unmapReadOnly(bytes);
+    if (self.takeMapped()) |mapping| mapping.deinit();
     if (self.file) |file| file.close(self.storage.io);
     self.storage.budget.release(self.length);
-    self.* = init(self.storage, self.writer.buffer);
+    self.* = init(self.storage, self.writer.buffer, 0);
 }
 
 fn open(self: *AnswerCapture) !std.Io.File {
     var name_buffer: [96]u8 = undefined;
-    const name = try @import("../named_scratch.zig").NumericName.@"mcp-answer".format(&name_buffer, self.storage.action, 1);
+    const kind: @import("../named_scratch.zig").NumericName = if (self.storage.catalog) .@"mcp-list" else .@"mcp-answer";
+    const name = try kind.format(&name_buffer, self.storage.action, 1);
     const io = self.storage.io;
+    if (@import("builtin").is_test and self.storage.directory.len == 0) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        return openIn(tmp.dir, io, name);
+    }
     var directory = try std.Io.Dir.openDirAbsolute(io, self.storage.directory, .{});
     defer directory.close(io);
+    return openIn(directory, io, name);
+}
+
+fn openIn(directory: std.Io.Dir, io: std.Io, name: []const u8) !std.Io.File {
     const file = try directory.createFile(io, name, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
     errdefer file.close(io);
     try directory.deleteFile(io, name);
@@ -90,7 +105,7 @@ fn drain(writer: *std.Io.Writer, parts: []const []const u8, splat: usize) std.Io
     return count;
 }
 
-pub fn prefix(self: *const AnswerCapture) []const u8 {
+fn prefix(self: *const AnswerCapture) []const u8 {
     if (self.mapped) |mapping| return mapping;
     if (self.length != 0) return &.{};
     return self.writer.buffered();
@@ -119,14 +134,15 @@ test "MCP scratch is charged by written bytes, preserves the prefix on exhaustio
     const root = path[0..try tmp.dir.realPath(io, &path)];
     var used: std.atomic.Value(u64) = .init(0);
     var window: [4]u8 = undefined;
-    var capture = init(.{ .io = io, .directory = root, .budget = .{ .used = &used, .limit = 8 }, .action = 1 }, &window);
+    var capture = init(.{ .io = io, .directory = root, .budget = .{ .used = &used, .limit = 8 }, .action = 1 }, &window, 0);
     defer capture.reset();
     try capture.sink().writeAll("abc");
     try std.testing.expectEqualStrings("abc", try capture.finish());
     try std.testing.expectEqual(0, used.load(.acquire));
     capture.reset();
     try capture.sink().writeAll("abcdefgh");
-    try std.testing.expectEqual(0, capture.prefix().len);
+    try std.testing.expectEqual(8, capture.progress().received);
+    try std.testing.expectEqual(0, capture.progress().prefix.len);
     try std.testing.expectEqualStrings("abcdefgh", try capture.finish());
     try std.testing.expectEqual(8, used.load(.acquire));
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "mcp-answer-1-1.tmp", .{}));

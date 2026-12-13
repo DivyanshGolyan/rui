@@ -44,22 +44,28 @@ pub fn contains(self: *const Self, rect: Rect) bool {
     return point.presses_when_set == presses_this_process and rect.contains(point.col, point.row);
 }
 
+pub fn route(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse, owner: anytype, comptime resolve: anytype, comptime dispatch: anytype) !void {
+    const hit = resolve(owner, mouse);
+    try self.update(ctx, mouse, hit != null);
+    try dispatch(owner, ctx, mouse, hit);
+}
+
 pub fn handleEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
+    switch (input) {
+        .mouse => |mouse| {
+            for (self.targets) |rect| {
+                if (rect.contains(mouse.col, mouse.row)) return self.update(ctx, mouse, true);
+            }
+            try self.update(ctx, mouse, false);
+        },
+        .mouse_leave => try self.update(ctx, null, false),
+        else => {},
+    }
+}
+
+fn update(self: *Self, ctx: *vxfw.EventContext, mouse: ?vaxis.Mouse, pointing: bool) !void {
     const previous = self.point;
-    const pointing = switch (input) {
-        .mouse => |mouse| pointing: {
-            self.point = .{ .col = mouse.col, .row = mouse.row, .presses_when_set = presses_this_process };
-            break :pointing for (self.targets) |rect| {
-                if (self.contains(rect)) break true;
-            } else false;
-        },
-        .mouse_leave => leave: {
-            self.point = null;
-            break :leave false;
-        },
-        .mouse_enter => return,
-        else => return,
-    };
+    self.point = if (mouse) |at| .{ .col = at.col, .row = at.row, .presses_when_set = presses_this_process } else null;
     if (!std.meta.eql(previous, self.point)) ctx.redraw = true;
     if (pointing != self.pointing) {
         self.pointing = pointing;

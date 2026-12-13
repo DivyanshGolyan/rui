@@ -426,7 +426,8 @@ pub fn List(comptime Target: type) type {
                     }
                 }
                 window = best;
-            } else while (window.end == self.rows.count and window.first > 0) {
+            }
+            while (window.end == self.rows.count and window.first > 0) {
                 const previous = try self.measure(&building, window.first - 1, size.height, keep_selected);
                 if (previous.end != self.rows.count) break;
                 window = previous;
@@ -1481,6 +1482,35 @@ test "List regions hover and press while whitespace stays inert" {
         if (hovered != null) try std.testing.expectEqual(vaxis.Mouse.Shape.default, events.cmds.items[events.cmds.items.len - 1].set_mouse_shape);
     };
 }
+
+test "List backfills the largest whole suffix at the end with or without a pointer anchor" {
+    const chats: [8]TestRow = @splat(Testing.mixed[4]);
+    for ([_][]const TestRow{ &chats, &Testing.mixed }) |data| for (1..data.len + 1) |count| for (2..10) |height| for ([_]bool{ false, true }) |anchored| {
+        const rows = data[0..count];
+        const last: u32 = @intCast(count - 1);
+        if (height < rows[last].lines.len) continue;
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var list: TestList = .{ .rows = .of(&rows), .aboveFn = Testing.below, .belowFn = Testing.below, .selected = last };
+        _ = try list.widget().draw(Testing.context(arena.allocator(), 2));
+        if (anchored) list.anchor = .{ .index = last, .row = @intCast(list.shown_at[last - list.shown.first].row) };
+        const surface = try list.widget().draw(Testing.context(arena.allocator(), @intCast(height)));
+        var expected: usize = 0;
+        while (expected < last) : (expected += 1) {
+            var needed: usize = 0;
+            for (rows[0..expected]) |row| if (row.target != null) {
+                needed = 1;
+                break;
+            };
+            for (rows[expected..]) |row| needed += row.lines.len;
+            if (needed <= height) break;
+        }
+        try std.testing.expectEqual(expected, list.shown.first);
+        try std.testing.expectEqual(count, list.shown.end);
+        try std.testing.expectEqual(count - expected, Testing.content(surface).children.len);
+    };
+}
+
 test "SUI-107 List anchors mixed-height rows at the nearest attainable physical offset" {
     const three: []const TestLine = &.{ &.{.{ .text = "one" }}, &.{.{ .text = "two" }}, &.{.{ .text = "three" }} };
     const rows: [10]TestRow = @splat(.{ .lines = three });

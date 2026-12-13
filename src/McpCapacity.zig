@@ -61,13 +61,22 @@ pub fn unbind(self: *Self) void {
     self.dispatch = null;
 }
 
+fn catalogDescriptors(targets: usize) usize {
+    if (targets == 0) return 0;
+    const partial_replies = targets;
+    const previous_generation = 1;
+    const page_or_generation_writer = 1;
+    const scratch_directory = 1;
+    return partial_replies + previous_generation + page_or_generation_writer + scratch_directory;
+}
+
 fn descriptors(self: *const Self) usize {
     const auth = descriptor.authenticationDescriptors(os.tag) catch unreachable;
     const children = self.counts.get(.child);
     const local = if (children == 0) 0 else children * settings.pollfds_per_child + settings.spawn_transient_fds;
-    const base = self.startup_wakes + local + self.counts.get(.auth) * auth;
     const live = self.counts.get(.http);
     const remote = live + self.counts.get(.startup_http);
+    const base = self.startup_wakes + local + self.counts.get(.auth) * auth + catalogDescriptors(children + remote);
     if (remote == 0) return base;
     const streams = settings.Population.backgroundStreams(remote);
     const refresh = if (self.refresh) auth else 0;
@@ -107,9 +116,12 @@ test "live MCP capacity follows targets, draining children and authentication jo
     try std.testing.expectEqual(0, budget.descriptors());
     try budget.acquire(.child);
     const one = custody.admissionLimit();
-    try std.testing.expectEqual(try descriptor.fitCalls(settings.pollfds_per_child + settings.spawn_transient_fds, room), one);
+    try std.testing.expectEqual(try descriptor.fitCalls(settings.pollfds_per_child + settings.spawn_transient_fds + 4, room), one);
     try budget.acquire(.child);
     try budget.acquire(.http);
+    const child_fds = 2 * settings.pollfds_per_child + settings.spawn_transient_fds;
+    const remote_fds = wake + settings.Population.backgroundStreams(1) * @import("http").max_dial_attempts;
+    try std.testing.expectEqual(child_fds + remote_fds + 6, budget.descriptors());
     const both = custody.admissionLimit();
     try std.testing.expect(both < one);
     try budget.acquire(.auth);

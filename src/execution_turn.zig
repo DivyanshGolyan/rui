@@ -330,12 +330,12 @@ pub fn run(state: *State, context: anytype) Outcome {
         .ending = context.executionEnding(),
         .held_passes = state.held_passes,
     });
-    if (end == .hold) {
+    if (end == null) {
         state.held_passes += 1;
         return outcome;
     }
     state.held_passes = 0;
-    if (!context.closePass()) return .terminate;
+    if (!context.closePass(end.?)) return .terminate;
     return outcome;
 }
 
@@ -348,27 +348,23 @@ pub const GroupFacts = struct {
     held_passes: u8,
 };
 
-pub fn groupEnd(facts: GroupFacts) enum { hold, close } {
-    if (facts.redo_pending or facts.ending or !facts.progressed) return .close;
-    return if (facts.held_passes + 1 < max_group_passes) .hold else .close;
+pub const PassEnd = @import("pass_end.zig").Reason;
+
+pub fn groupEnd(facts: GroupFacts) ?PassEnd {
+    if (facts.redo_pending) return .redo;
+    if (facts.ending) return .ending;
+    if (!facts.progressed) return .idle;
+    return if (facts.held_passes + 1 < max_group_passes) null else .cap;
 }
 
 test "a group spans passes while each makes progress, up to the cap, and closes before the loop waits, ends or redoes" {
-    const last = max_group_passes - 1;
-    const Case = struct { redo: bool = false, progressed: bool = true, ending: bool = false, held: u8 = 0, hold: bool };
-    const cases = [_]Case{
-        .{ .hold = true },
-        .{ .held = last - 1, .hold = true },
-        .{ .held = last, .hold = false },
-        .{ .progressed = false, .hold = false },
-        .{ .ending = true, .hold = false },
-        .{ .redo = true, .hold = false },
-        .{ .redo = true, .progressed = false, .ending = true, .held = last, .hold = false },
+    for ([_]bool{ false, true }) |redo| for ([_]bool{ false, true }) |ending| for ([_]bool{ false, true }) |progressed| {
+        for (0..max_group_passes) |held| {
+            const got = groupEnd(.{ .progressed = progressed, .redo_pending = redo, .ending = ending, .held_passes = @intCast(held) });
+            const expected: ?PassEnd = if (redo) .redo else if (ending) .ending else if (!progressed) .idle else if (held == max_group_passes - 1) .cap else null;
+            try std.testing.expectEqual(expected, got);
+        }
     };
-    for (cases) |case| {
-        const got = groupEnd(.{ .progressed = case.progressed, .redo_pending = case.redo, .ending = case.ending, .held_passes = case.held });
-        try std.testing.expectEqual(case.hold, got == .hold);
-    }
 }
 
 fn pass(state: *State, context: anytype) Outcome {
@@ -598,7 +594,7 @@ const Recording = struct {
         return self.ending;
     }
 
-    fn closePass(self: *Recording) bool {
+    fn closePass(self: *Recording, _: PassEnd) bool {
         self.closes += 1;
         return !self.close_fence;
     }

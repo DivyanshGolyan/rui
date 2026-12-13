@@ -8,8 +8,13 @@ on:
         type: string
         required: true
       base:
-        description: Full ancestor SHA for a matched SQLite and MySQL benchmark
+        description: Full ancestor SHA for a matched benchmark
         type: string
+      mysql_added_rtt_ms:
+        description: MySQL-only metrics with added RTT in ms (both commits must support store-metrics-prefix)
+        type: choice
+        default: 'off'
+        options: ['off', '0', '0.5', '1']
       filter:
         description: Instead of a benchmark, run this Store test substring on both engines
         type: string
@@ -34,12 +39,13 @@ jobs:
         env:
           HEAD_SHA: ${{ inputs.head }}
           BASE_SHA: ${{ inputs.base }}
+          MYSQL_ADDED_RTT_MS: ${{ inputs.mysql_added_rtt_ms }}
           STORE_FILTER: ${{ inputs.filter }}
         run: |
           set -euo pipefail
           ulimit -n 65536
           export ZIG_LOCAL_PKG_DIR="$GITHUB_WORKSPACE/zig-pkg"
-          python3 -B tests/ci/store_linux.py "$HEAD_SHA" "$BASE_SHA" "$STORE_FILTER" "$RUNNER_TEMP/store-results"
+          python3 -B tests/ci/store_linux.py "$HEAD_SHA" "$BASE_SHA" "$STORE_FILTER" "$RUNNER_TEMP/store-results" "$MYSQL_ADDED_RTT_MS"
       - name: Keep raw measurements and revision identities
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
