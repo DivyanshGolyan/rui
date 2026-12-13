@@ -1,3 +1,4 @@
+const Pending = @import("../../session_state.zig").Pending;
 const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
 const std = @import("std");
@@ -570,20 +571,8 @@ const disagreeing_continuation_in = rsql.Read(.{
     .cardinality = .each,
 });
 
-fn appliedFrontierSql(comptime session: []const u8) []const u8 {
-    return "coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1)";
-}
-
 fn lastOrdinalSql(comptime session: []const u8) []const u8 {
     return "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),0)";
-}
-
-fn pendingInstructionsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
-    return "r.session_ref=" ++ session ++ " AND r.revision>" ++ appliedFrontierSql(session) ++ " AND r.revision<=" ++ revision ++ " AND r.instructions_updated=1";
-}
-
-fn instructionsBytesSql(comptime where: []const u8) []const u8 {
-    return "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++ "WHERE " ++ where ++ ")";
 }
 
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
@@ -594,11 +583,8 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
         compaction_writer.hostWroteSql("current") ++ " AS latest_host," ++
-        "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") AS instructions," ++
-        agents_md_domain.pendingCountSql(session) ++ " AS agents_md," ++ operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
-        instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision>" ++ appliedFrontierSql(session) ++ " AND r.instructions_updated=1") ++ " AS instructions_bytes," ++
-        instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
-        agents_md_domain.pendingBytesSql(session) ++ " AS agents_md_bytes," ++
+        operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
+        session_facts.instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
         "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts," ++
         "s_state.effort_binding,s_state.effort_revision,s_state.effort_first,s_state.effort_last,s_state.effort_override," ++
         "catalog.slot IS NOT NULL AS catalog_known,catalog_fact.context_window AS catalog_context_window,catalog_fact.output_limit AS catalog_output_limit";
@@ -845,7 +831,7 @@ pub const StoredContext = struct {
 const StoredRow = struct { context: ?StoredContext.Text, changed: bool };
 
 const admission_context = rsql.Read(.{
-    .sql = "SELECT state.context," ++ changedSinceStoredBaseSql("state.session_ref", "state.context_base_position") ++ " AS changed FROM session_state state " ++
+    .sql = "SELECT state.context," ++ session_facts.changedSinceStoredBaseSql("state.session_ref", "state.context_base_position") ++ " AS changed FROM session_state state " ++
         "WHERE state.session_ref=?1 AND EXISTS(SELECT 1 FROM turn latest @index(turn_session_latest) WHERE latest.session_ref=?1)",
     .Args = struct { session: []const u8 },
     .Row = StoredRow,
@@ -884,12 +870,8 @@ const SelectedRow = struct {
     latest_codec: ?provider_name.Codec,
     latest_model: ?Bounded(model_capability.max_model_bytes),
     latest_host: bool,
-    instructions: u64,
-    agents_md: u64,
     effort_source_revision: rsql.Positive,
-    instructions_bytes: u64,
     baseline_instructions_bytes: u64,
-    agents_md_bytes: u64,
     history_entry_bytes: u64,
     history_entry_parts: u64,
     history_item_bytes: u64,
@@ -904,7 +886,6 @@ const SelectedRow = struct {
     catalog_context_window: ?u64,
     catalog_output_limit: ?u32,
     context: ?StoredContext.Text,
-    changed: bool,
     waiting_id: ?rsql.Positive,
     waiting_last: ?rsql.Positive,
     waiting_count: u64,
@@ -917,17 +898,8 @@ const no_range_sql = " AS waiting_id,NULL AS waiting_last,0 AS waiting_count,NUL
 fn selectedContextSql(comptime with: []const u8, comptime scope: []const u8, comptime waiting: []const u8) []const u8 {
     return "WITH " ++ with ++ "context_session AS (" ++ scope ++ ")" ++
         " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++
-        "s_state.context," ++ changedSinceStoredBaseSql("context.session_ref", "s_state.context_base_position") ++ " AS changed," ++ waiting ++
+        "s_state.context," ++ waiting ++
         " FROM context_session context JOIN session s ON s.session_ref=context.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref" ++ factsJoinsSql("context.session_ref");
-}
-
-fn changedSinceStoredBaseSql(comptime session: []const u8, comptime base: []const u8) []const u8 {
-    return "(" ++ base ++ "=0 OR EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
-        "AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ base ++ ") " ++
-        "OR EXISTS(SELECT 1 FROM model_output_item item @index(model_output_history) " ++
-        "CROSS JOIN model_call suffix ON suffix.operation_id=item.operation_id " ++
-        "WHERE item.session_ref=" ++ session ++ " AND suffix.session_ref=" ++ session ++ " AND suffix.purpose=0 " ++
-        "AND item.session_position>" ++ base ++ "))";
 }
 
 fn SelectedContext(comptime candidate_sql: []const u8) type {
@@ -1360,7 +1332,7 @@ const project_instructions = rsql.Write(.{
     .loop_debt = true,
     .sql = entry_columns ++ "SELECT r.session_ref," ++ lastOrdinalSql("@session(?1)") ++ "+row_number() OVER (ORDER BY r.revision)," ++
         "?3+row_number() OVER (ORDER BY r.revision)-1,2,?2,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
-        "FROM session_revision r WHERE " ++ pendingInstructionsSql("@session(?1)", "?4") ++ " ORDER BY r.revision",
+        "FROM session_revision r WHERE " ++ session_facts.pendingInstructionsSql("@session(?1)", "?4") ++ " ORDER BY r.revision",
     .Args = struct { session: rsql.SessionHead, turn_id: u64, position_base: u64, revision: u64 },
     .expect = .{ .counted = .{ .otherwise = error.InstructionSelectionFailed } },
 });
@@ -1450,7 +1422,7 @@ pub const imported_opening = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
         "(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.compaction_trigger,s.output_reservation," ++
         compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
-        "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
+        "(SELECT count(*) FROM session_revision r WHERE " ++ session_facts.pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
         "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
         "(SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
@@ -1463,7 +1435,7 @@ pub const imported_opening = rsql.Read(.{
         "WHERE m.session_ref=s.session_ref AND m.source_kind IS NOT NULL AND message.form<>0 AND " ++ queued_input_sql ++ ") AS message_parts," ++
         "(SELECT coalesce(sum(skill.byte_length),0) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
         content_domain.Field.join("skill", "k.content_id") ++ "WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skill_bytes," ++
-        instructionsBytesSql("r.session_ref=s.session_ref AND r.revision>" ++ appliedFrontierSql("s.session_ref") ++ " AND r.instructions_updated=1") ++ " AS instructions_bytes," ++
+        session_facts.instructionsBytesSql(session_facts.unappliedInstructionsSql("s.session_ref")) ++ " AS instructions_bytes," ++
         agents_md_domain.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
         "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
@@ -1550,6 +1522,12 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
     const policy = model_capability.compactionPolicy(model, configuration_domain.compactsWith(facts.codec, facts.host_compacts), if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
     return try queueOpen(r, &.{
         .session = facts.session,
+        .pending = if (binds) .{
+            .instructions = facts.instructions,
+            .instructions_bytes = facts.instructions_bytes,
+            .agents_md = facts.agents_md,
+            .agents_md_bytes = facts.agents_md_bytes,
+        } else .{},
         .turn = if (facts.open_turn) |turn| turn.get() else null,
         .first_admission = window.first,
         .cutoff = window.cutoff,
@@ -1560,14 +1538,10 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             .assistant => facts.skills,
             .head => |head| head.skills,
         },
-        .agents_md = if (binds) facts.agents_md else 0,
-        .instructions = if (binds) facts.instructions else 0,
         .weight = switch (purpose) {
             .assistant => .{ .bytes = facts.message_bytes, .parts = facts.message_parts, .skill_bytes = facts.skill_bytes },
             .head => |head| head.weight,
         },
-        .agents_md_bytes = if (binds) facts.agents_md_bytes else 0,
-        .instructions_bytes = if (binds) facts.instructions_bytes else 0,
         .operation = .{
             .revision = facts.revision.get(),
             .compaction = purpose == .head,
@@ -1593,6 +1567,7 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
 
 pub const Opening = struct {
     session: rsql.SessionHead,
+    pending: Pending,
     turn: ?u64,
     retry_start: bool = false,
     first_admission: u64,
@@ -1601,11 +1576,7 @@ pub const Opening = struct {
     bound: u64,
     project: bool,
     skills: u64,
-    agents_md: u64,
-    instructions: u64,
     weight: admission_rule.Weight,
-    agents_md_bytes: u64,
-    instructions_bytes: u64,
     operation: OperationValues,
 };
 
@@ -1660,13 +1631,13 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         r.write(continue_turn, .{ .turn_id = turn_id, .cutoff = opening.cutoff, .operation_id = operation_id, .session = session });
         positions.event(.{ .turn_continued = .{ .input_cutoff = opening.cutoff, .operation = operation_id } });
     }
-    if (opening.agents_md != 0) {
+    if (opening.pending.agents_md != 0) {
         r.writeCount(project_agents_md, .{
             .session = session,
             .turn_id = turn_id,
-            .position_base = try positions.take(opening.agents_md),
-        }, opening.agents_md);
-        positions.added(.{ .entry = .{ .bytes = opening.agents_md_bytes } });
+            .position_base = try positions.take(opening.pending.agents_md),
+        }, opening.pending.agents_md);
+        positions.added(.{ .entry = .{ .bytes = opening.pending.agents_md_bytes } });
     }
     if (opening.bound != 0) {
         r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = session, .cutoff = opening.cutoff }, opening.bound);
@@ -1682,15 +1653,16 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
         if (opening.skills != 0) r.writeCount(project_skills, .{ .session = session, .turn_id = turn_id, .first_admission = opening.first_admission }, opening.skills);
         positions.addedInput(opening.weight);
     }
-    if (opening.instructions != 0) {
+    if (opening.pending.instructions != 0) {
         r.writeCount(project_instructions, .{
             .session = session,
             .turn_id = turn_id,
-            .position_base = try positions.take(opening.instructions),
+            .position_base = try positions.take(opening.pending.instructions),
             .revision = opening.operation.revision,
-        }, opening.instructions);
-        positions.added(.{ .entry = .{ .bytes = opening.instructions_bytes } });
+        }, opening.pending.instructions);
+        positions.added(.{ .entry = .{ .bytes = opening.pending.instructions_bytes } });
     }
+    if (opening.pending.instructions != 0 or opening.pending.agents_md != 0) positions.event(.context_projected);
     const position = try positions.take(1);
     positions.opened_call = operation_id;
     const values = &opening.operation;
@@ -1854,15 +1826,12 @@ pub const AdmitModel = struct {
 
     const Admitting = struct {
         session: rsql.SessionHead,
+        pending: Pending,
         revision: u64,
         policy: model_capability.CompactionPolicy,
         reasoning_effort: ?model_capability.ReasoningEffort,
         shipped_context_window: u64,
         shipped_output_limit: u32,
-        instructions: u64,
-        agents_md: u64,
-        instructions_bytes: u64,
-        agents_md_bytes: u64,
         tool_set_id: u64,
         loaded_tool_set_id: ?u64,
         app_tool_set_id: ?u64,
@@ -1931,6 +1900,9 @@ pub const AdmitModel = struct {
         const first_admission = selection.first_admission.get();
         if (!t.facts_found.get()) return error.CorruptStore;
         const facts = &t.input.scratch.read.facts;
+        const head = t.input.entry.store.headsRead().find(&facts.session.ref) orelse return error.CorruptStore;
+        const state = head.state orelse return error.CorruptStore;
+        const pending = state.pending;
         t.input.scratch.model = facts.model;
         t.input.scratch.wire = replay_wire.wireOf(facts.provider, facts.codec);
         if (facts.session.next_position != selection.session.next_position) return error.SelectionChanged;
@@ -1962,7 +1934,7 @@ pub const AdmitModel = struct {
         var weighed: ?PressureGuard = null;
         const request = replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice());
         const stored = try StoredContext.decode(if (facts.context) |*text| text.slice() else null);
-        if (try takeContext(&compaction, &stored.row(facts.changed, request), request, session_ref)) |coverage| {
+        if (try takeContext(&compaction, &stored.row(!state.at_base, request), request, session_ref)) |coverage| {
             purpose = turn_policy.nextPurpose(compaction);
             const prepared = t.input.preparation;
             switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), t.input.pressure, .{
@@ -2012,7 +1984,7 @@ pub const AdmitModel = struct {
                         .frontier = coverage.frontier,
                         .snapshot = if (stored.usage) |*usage| usage.totals else null,
                     }, .{
-                        .bytes = selection.message_bytes + selection.skill_bytes + facts.agents_md_bytes + facts.instructions_bytes +
+                        .bytes = selection.message_bytes + selection.skill_bytes + pending.agents_md_bytes + pending.instructions_bytes +
                             (if (coverage.covered == 0) facts.baseline_instructions_bytes else 0),
                         .parts = selection.message_parts,
                     })) {
@@ -2024,6 +1996,7 @@ pub const AdmitModel = struct {
             }
         }
         t.admitting = .{
+            .pending = if (purpose == .compaction) .{} else pending,
             .session = facts.session,
             .revision = facts.revision.get(),
             .policy = policy,
@@ -2037,10 +2010,6 @@ pub const AdmitModel = struct {
                 .context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
                 .output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
             },
-            .instructions = if (purpose == .compaction) 0 else facts.instructions,
-            .agents_md = if (purpose == .compaction) 0 else facts.agents_md,
-            .instructions_bytes = if (purpose == .compaction) 0 else facts.instructions_bytes,
-            .agents_md_bytes = if (purpose == .compaction) 0 else facts.agents_md_bytes,
             .tool_set_id = facts.tool_set_id.get(),
             .loaded_tool_set_id = if (facts.loaded_tool_set_id) |id| id.get() else null,
             .app_tool_set_id = if (facts.app_tool_set_id) |id| id.get() else null,
@@ -2097,6 +2066,7 @@ pub const AdmitModel = struct {
         };
         const opened = try queueOpen(r, &.{
             .session = admitting.session,
+            .pending = admitting.pending,
             .turn = if (selection.turn_id) |existing| existing.get() else null,
             .retry_start = selection.session_retry and first_admission == selection.cutoff.get(),
             .first_admission = first_admission,
@@ -2105,11 +2075,7 @@ pub const AdmitModel = struct {
             .bound = selected,
             .project = !selection.session_retry,
             .skills = selection.skills,
-            .agents_md = admitting.agents_md,
-            .instructions = admitting.instructions,
             .weight = .{ .bytes = selection.message_bytes, .parts = selection.message_parts, .skill_bytes = selection.skill_bytes },
-            .agents_md_bytes = admitting.agents_md_bytes,
-            .instructions_bytes = admitting.instructions_bytes,
             .operation = .{
                 .revision = admitting.revision,
                 .compaction = admitting.compaction,

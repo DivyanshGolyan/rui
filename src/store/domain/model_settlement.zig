@@ -42,6 +42,7 @@ const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
 const historical_domain = @import("historical.zig");
 const history_floor_domain = @import("history_floor.zig");
+const session_facts = @import("session_facts.zig");
 const model_admission_domain = @import("model_admission.zig");
 const StoredContext = model_admission_domain.StoredContext;
 const replay_wire = @import("replay_wire.zig");
@@ -748,6 +749,7 @@ const settle_facts = rsql.Read(.{
         "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
         "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
         "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
+        "CASE WHEN o.purpose=1 THEN NOT " ++ session_facts.changedSinceStoredBaseSql("o.session_ref", "o.admission_position") ++ " ELSE 0 END AS unchanged," ++
         "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts " ++
         "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         "LEFT JOIN tool_set offered ON offered.tool_set_id=o.tool_set_id " ++
@@ -777,6 +779,7 @@ const settle_facts = rsql.Read(.{
         call_codec: ?provider_name.Codec = null,
         call_model: *Bounded(model_capability.max_model_bytes),
         context: *StoredContext.Text,
+        unchanged: bool = false,
         history_entry_bytes: u64 = 0,
         history_entry_parts: u64 = 0,
         history_item_bytes: u64 = 0,
@@ -1586,8 +1589,13 @@ pub const SettleSuccess = struct {
             .attempt_ordinal = binding.attempt_ordinal,
             .session = row.session,
         });
+        if (output_fact == .compacted) {
+            s.positions.event(.{ .compacted = .{ .unchanged = row.unchanged } });
+        } else if (output.item_count != 0) {
+            s.positions.event(.context_advanced);
+        }
         const last_item = if (output.item_count == 0) row.admission_position.get() else s.first_item_position + output.item_count - 1;
-        const context = try settledContext(row, s.purpose, turn_policy.Resolution.of(output_fact), usage, last_item, if (output.item_count == 0) null else seenTotals(row, s.positions.history));
+        const context = try settledContext(row, output_fact, usage, last_item, if (output.item_count == 0) null else seenTotals(row, s.positions.history));
         const batch = t.input.batch;
         batch.context = context.encode();
         s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else 0);
@@ -1615,7 +1623,7 @@ fn seenTotals(row: *const settle_facts.Row, added: history_totals.Totals) histor
     };
 }
 
-fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, resolution: turn_policy.Resolution, usage: ?output_format.Usage, last_item: u64, totals: ?history_totals.Totals) error{CorruptStore}!StoredContext {
+fn settledContext(row: *const settle_facts.Row, output_fact: turn_policy.OutputFact, usage: ?output_format.Usage, last_item: u64, totals: ?history_totals.Totals) error{CorruptStore}!StoredContext {
     var context = try StoredContext.decode(row.context.slice());
     const call: StoredContext.Binding = .{
         .provider = row.call_provider orelse return error.CorruptStore,
@@ -1625,7 +1633,7 @@ fn settledContext(row: *const settle_facts.Row, purpose: ModelOperationKind, res
     const floor = if (row.floor) |value| value.get() else 0;
     const admission = row.admission_position.get();
     context.usage = .{ .counts = usage, .position = last_item, .result = admission, .floor = floor, .binding = call, .base = context.base, .totals = totals };
-    if (purpose == .compaction and resolution == .compacted) context.base = .{ .position = admission, .floor = floor, .binding = call, .host = compaction_writer.hostWrote(row.imported_call, row.call_codec, row.compaction_instructions) };
+    if (output_fact == .compacted) context.base = .{ .position = admission, .floor = floor, .binding = call, .host = compaction_writer.hostWrote(row.imported_call, row.call_codec, row.compaction_instructions) };
     return context;
 }
 

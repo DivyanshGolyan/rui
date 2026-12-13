@@ -1520,6 +1520,9 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
     });
     writeCompactionChoice(a, head, reads.compaction_choice_before, reads.compaction_choice_after);
     try accept(reads, head, session);
+    if (applied.revision > 1 and applied.instructions_updated) {
+        (try a.positions(head)).event(.{ .instructions_added = reads.instructions.length });
+    }
     return .{ .accepted = applied };
 }
 
