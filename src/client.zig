@@ -109,6 +109,35 @@ pub const Requests = struct {
         if (self.cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
     }
 
+    const HostInfoReply = union(enum) { current: protocol_reply.CommandReply, foreign: protocol.Bounded(8) };
+
+    fn hostInfoAt(self: Requests, fd: std.posix.fd_t, store: []const u8, mode: HostObservationMode, reply_buffer: *ReplyBuffer, until: i128) !HostInfoReply {
+        var body: protocol.FixedJsonBuffer(protocol.max_host_info_request_bytes) = .{};
+        try body.appendShape(protocol.host_info_request, .{store});
+        var header_buffer: [512]u8 = undefined;
+        const header = try requestHead(&header_buffer, .{ .route = "/v1/host-info", .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
+        try writeAllRequest(self, fd, header, until);
+        const envelope = try self.finishHostInfo(fd, body.slice(), until);
+        if (!envelope.wire_matches and mode == .strict) return error.WrongWireVersion;
+        const head = envelope.head;
+        if (head.kind != .command_json) return error.InvalidResponse;
+        if (!envelope.wire_matches and head.status != 200 and head.status != 400) return error.InvalidHostInfo;
+        const reply = try readCommandBodyUntil(self, fd, head, reply_buffer, .{}, until);
+        if (envelope.wire_matches) return .{ .current = reply };
+        if (!hostProtocolMismatch(envelope, reply.body, store)) return error.InvalidHostInfo;
+        return .{ .foreign = envelope.wire };
+    }
+
+    fn finishHostInfo(self: Requests, fd: std.posix.fd_t, body: []const u8, until: i128) !ResponseEnvelope {
+        writeAllRequest(self, fd, body, until) catch |err| {
+            if (err != error.WriteFailed) return err;
+            const early = readResponseEnvelopeUntil(self, fd, .{}, until, parseResponseEnvelope) catch return err;
+            if (early.wire_matches or early.wire.len == 0 or early.head.status != 400 or early.head.kind != .command_json) return err;
+            return early;
+        };
+        return readResponseEnvelopeUntil(self, fd, .{}, until, parseResponseEnvelope);
+    }
+
     pub fn sendCaptured(self: Requests, captured: *CapturedRecord, environment: Environment, reply_buffer: *ReplyBuffer) Stepped(MutationSendError, protocol_reply.MutationReply) {
         reply_buffer.len = 0;
         self.check() catch |err| return .fail(null, err);
@@ -1355,16 +1384,10 @@ fn readHostControlAt(io: std.Io, paths: *const platform.Paths, deadline: ?i128, 
     defer closeSocket(io, fd);
     const pid = try @import("host_identity.zig").peer(fd);
     var reply_buffer: ReplyBuffer = .{};
-    const envelope = try hostInfoEnvelope(requests, fd, paths.store_identity.slice(), until);
-    if (!envelope.wire_matches and mode == .strict) return error.WrongWireVersion;
-    const head = envelope.head;
-    if (head.kind != .command_json) return error.InvalidResponse;
-    if (!envelope.wire_matches and head.status != 200 and head.status != 400) return error.InvalidHostInfo;
-    const reply = try readCommandBodyUntil(requests, fd, head, &reply_buffer, .{}, until);
-    if (!envelope.wire_matches) {
-        if (!hostProtocolMismatch(envelope, reply.body, paths.store_identity.slice())) return error.InvalidHostInfo;
-        return .{ .incompatible = .{ .pid = pid, .wire = envelope.wire } };
-    }
+    const reply = switch (try requests.hostInfoAt(fd, paths.store_identity.slice(), mode, &reply_buffer, until)) {
+        .current => |current| current,
+        .foreign => |wire| return .{ .incompatible = .{ .pid = pid, .wire = wire } },
+    };
     if (reply.status != 200) return error.InvalidHostInfo;
     return .{ .compatible = .{
         .info = (try protocol_reply.parseHostInfo(reply.body, paths.store_identity.slice())).ready,
@@ -1390,25 +1413,6 @@ fn hostProtocolMismatch(envelope: ResponseEnvelope, body: []const u8, store: []c
             std.mem.eql(u8, decoded.code orelse return false, "WrongWireVersion"),
         else => false,
     };
-}
-
-fn hostInfoEnvelope(requests: Requests, fd: std.posix.fd_t, store: []const u8, until: i128) !ResponseEnvelope {
-    var body: protocol.FixedJsonBuffer(protocol.max_host_info_request_bytes) = .{};
-    try body.appendShape(protocol.host_info_request, .{store});
-    var header_buffer: [512]u8 = undefined;
-    const header = try requestHead(&header_buffer, .{ .route = "/v1/host-info", .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
-    try writeAllRequest(requests, fd, header, until);
-    return finishHostInfoRequest(requests, fd, body.slice(), until);
-}
-
-fn finishHostInfoRequest(requests: Requests, fd: std.posix.fd_t, body: []const u8, until: i128) !ResponseEnvelope {
-    writeAllRequest(requests, fd, body, until) catch |err| {
-        if (err != error.WriteFailed) return err;
-        const early = readResponseEnvelopeUntil(requests, fd, .{}, until, parseResponseEnvelope) catch return err;
-        if (early.wire_matches or early.wire.len == 0 or early.head.status != 400 or early.head.kind != .command_json) return err;
-        return early;
-    };
-    return readResponseEnvelopeUntil(requests, fd, .{}, until, parseResponseEnvelope);
 }
 
 test "upgrade lifecycle control equates a Host by process, instance and store, not by wire" {
@@ -1879,22 +1883,16 @@ test "SQLite Host lock evidence preserves free held and failed probes" {
 }
 
 fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) protocol_reply.HostStatus {
-    return probeHostInfo(io, paths, hostObservationDeadline(io, deadline)) catch |err| hostInfoFailure(err);
-}
-
-fn probeHostInfo(io: std.Io, paths: *const platform.Paths, until: i128) !protocol_reply.HostStatus {
     const unknown = paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice());
     const store: ?[]const u8 = if (unknown) null else paths.store_identity.slice();
-    var reply_buffer: ReplyBuffer = .{};
     const requests: Requests = .{ .io = io };
-    const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
-    const fd = try connectRequest(requests, address, until);
+    const until = hostObservationDeadline(io, deadline);
+    const address = std.Io.net.UnixAddress.init(paths.socket.slice()) catch |err| return hostInfoFailure(err);
+    const fd = connectRequest(requests, address, until) catch |err| return hostInfoFailure(err);
     defer closeSocket(io, fd);
-    const envelope = try hostInfoEnvelope(requests, fd, store orelse "", until);
-    if (!envelope.wire_matches) return error.WrongWireVersion;
-    if (envelope.head.kind != .command_json) return error.InvalidResponse;
-    const reply = try readCommandBodyUntil(requests, fd, envelope.head, &reply_buffer, .{}, until);
-    return hostInfoStatus(reply.status, reply.body, store);
+    var reply_buffer: ReplyBuffer = .{};
+    const result = requests.hostInfoAt(fd, store orelse "", .strict, &reply_buffer, until) catch |err| return hostInfoFailure(err);
+    return hostInfoStatus(result.current.status, result.current.body, store);
 }
 
 fn hostInfoFailure(err: anyerror) protocol_reply.HostStatus {
@@ -4307,7 +4305,8 @@ test "upgrade Host observation encoder sends exactly the current read-only reque
     defer closeTestDescriptor(sockets[1]);
     const until = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + std.time.ns_per_s;
     try writeAll(sockets[1], empty_test_response);
-    _ = try hostInfoEnvelope(.{ .io = io }, sockets[0], "/one\"quoted", until);
+    var reply_buffer: ReplyBuffer = .{};
+    _ = try (Requests{ .io = io }).hostInfoAt(sockets[0], "/one\"quoted", .strict, &reply_buffer, until);
     const wire = protocol.wire_version;
     var body_buffer: [128]u8 = undefined;
     const body = try std.fmt.bufPrint(&body_buffer, "{{\"version\":\"{s}\",\"kind\":\"host_info\",\"store\":\"/one\\\"quoted\"}}", .{wire});
@@ -4341,7 +4340,7 @@ test "upgrade Host observation preserves only a foreign rejection when the peer 
             var buffer: [256]u8 = undefined;
             try writeAll(sockets[1], try std.fmt.bufPrint(&buffer, "HTTP/1.1 {d} Reply\r\nContent-Type: application/json\r\nContent-Length: 0\r\nX-Rui-Wire-Version: {s}\r\n\r\n", .{ row.status, row.wire }));
         }
-        const result = finishHostInfoRequest(requests, sockets[0], "{}", hostObservationDeadline(requests.io, null));
+        const result = requests.finishHostInfo(sockets[0], "{}", hostObservationDeadline(requests.io, null));
         if (row.rejected) {
             try std.testing.expectEqualStrings(row.wire, (try result).wire.slice());
         } else try std.testing.expectError(error.WriteFailed, result);
