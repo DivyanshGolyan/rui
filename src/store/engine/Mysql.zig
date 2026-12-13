@@ -455,7 +455,7 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
         }
     }
     try self.appendControls();
-    if (comptime metrics.enabled and S.kind == .write and std.mem.startsWith(u8, S.text, "INSERT INTO model_call(")) self.state.group.calls += 1;
+    if (comptime metrics.enabled and S.kind == .write) self.state.group.bind(S.text);
     const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
     const n = try literal.length(S.mysql, S.Args, args, bound);
     if (n + 1 > self.state.connection.batchRoom()) {
@@ -680,15 +680,14 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
         self.state.pass_failure = null;
         try self.discardBatch();
     } else try self.check();
+    if (metrics.enabled) self.state.group.control(which);
     switch (which) {
         .begin => {
-            if (metrics.enabled) self.state.group = .{};
             self.state.begin = .pending;
             self.state.last_error = .{};
             return;
         },
         .savepoint => {
-            if (metrics.enabled) self.state.group.saved = self.state.group.calls;
             self.state.joined = self.state.joined.after(.join);
             return;
         },
@@ -701,7 +700,6 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
             return;
         },
         .rollback_to => {
-            if (metrics.enabled) self.state.group.calls = self.state.group.saved;
             const wrote = self.state.joined == .sent;
             self.state.joined = self.state.joined.after(.leave);
             if (!wrote) return;
@@ -740,7 +738,7 @@ pub fn queueCommit(self: *Mysql) Failure!void {
     writeSave(self.state) catch return error.BindFailed;
     self.state.fence_result = self.state.prefix_results + 1;
     self.state.prefix_results += 2;
-    if (metrics.enabled) self.state.group.with_writes = false;
+    if (metrics.enabled) self.state.group.sending(.separate);
     self.state.commit_result = self.state.prefix_results;
     self.state.committing = true;
     if (is_test) self.state.testing_shape.controls += 1;
@@ -761,7 +759,7 @@ pub fn appendCommit(self: *Mysql) bool {
     if (s.begin == .none or s.begin == .pending or fence_bytes + 8 > s.connection.batchRoom()) return false;
     writeSave(s) catch return false;
     s.committing = true;
-    if (metrics.enabled) s.group.with_writes = true;
+    if (metrics.enabled) s.group.sending(.with_writes);
     s.inline_commit = .buffered;
     return true;
 }
