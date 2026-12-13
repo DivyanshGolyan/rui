@@ -82,8 +82,7 @@ def whole_stream_shape(length):
                     assert payload[:1] == b"x"
                     database.execute("UPDATE content SET payload=? WHERE content_id=?", (b"y" + payload[1:], answer))
                 else:
-                    answer = database.execute("SELECT content_id FROM conversation_entry WHERE entry_kind=1").fetchone()[0]
-                    database.execute("UPDATE content SET digest=? WHERE content_id=?", (b"\xff" * 32, answer))
+                    corrupt_empty_message_digest(database)
             process, fields = start_host(store, provider)
             head, body = request(fields["socket"], store, "/v1/activity-content", "activity_content", session, **identity)
             if length <= 4096:
@@ -101,3 +100,21 @@ def whole_stream_shape(length):
             print(f"whole stream {length} bytes: exact escape-heavy framing and digest no-false-success witness passed")
         finally:
             dispose_endpoint(process, endpoint, worker, 5)
+
+
+def corrupt_empty_message_digest(database):
+    admission, original, key = database.execute(
+        "SELECT a.admission_id,a.content_id,a.command_key FROM admission a "
+        "JOIN conversation_entry e ON e.source_admission_id=a.admission_id WHERE e.entry_kind=1"
+    ).fetchone()
+    damaged = database.execute(
+        "UPDATE store SET content_id_mark=content_id_mark+1 RETURNING content_id_mark"
+    ).fetchone()[0]
+    database.execute(
+        "INSERT INTO content(content_id,digest,byte_length,private,payload,form) "
+        "SELECT ?,?,byte_length,private,payload,form FROM content WHERE content_id=?",
+        (damaged, b"\xff" * 32, original),
+    )
+    database.execute("UPDATE command SET primary_content_id=? WHERE command_key=?", (damaged, key))
+    database.execute("UPDATE admission SET content_id=? WHERE admission_id=?", (damaged, admission))
+    database.execute("UPDATE conversation_entry SET content_id=? WHERE source_admission_id=?", (damaged, admission))

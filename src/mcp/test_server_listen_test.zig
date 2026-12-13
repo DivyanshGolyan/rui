@@ -71,7 +71,7 @@ test "EXR-78 a held subscriptions/listen stream gets a pushed list change while 
 
 fn subscribe(at: Transport.Server, id: u64, bytes: *[1024]u8, stream: *Exchange) !void {
     var writer: std.Io.Writer = .fixed(bytes);
-    try stream.init(at, try post.writeListen(&writer, at.bearer_token, .{ .name = "rui", .version = "test" }, id));
+    try stream.init(at, try post.writeListen(&writer, at.bearer_token, .{ .name = "rui", .version = "test" }, id), null);
 }
 
 fn expectConnectionEnd(exchange: *Exchange) !void {
