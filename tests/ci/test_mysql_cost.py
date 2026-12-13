@@ -1,0 +1,112 @@
+import sqlite3
+import unittest
+from unittest.mock import Mock
+
+import mysql_cost
+
+
+class MysqlCostTest(unittest.TestCase):
+    database = 'rui_loop_cost_test'
+
+    def setUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.db.create_function('CONNECTION_ID', 0, lambda: 99)
+        self.db.executescript("""
+            ATTACH ':memory:' AS performance_schema;
+            CREATE TABLE performance_schema.threads (thread_id, type, processlist_db, processlist_id);
+            INSERT INTO threads VALUES
+                (1, 'FOREGROUND', 'rui_loop_cost_test', 10),
+                (2, 'FOREGROUND', 'rui_loop_cost_test', 11),
+                (3, 'FOREGROUND', 'rui_loop_cost_test', 99),
+                (4, 'FOREGROUND', 'another', 12),
+                (5, 'BACKGROUND', 'rui_loop_cost_test', 13);
+            CREATE TABLE performance_schema.status_by_thread (thread_id, variable_name, variable_value);
+            INSERT INTO status_by_thread SELECT thread_id, 'Bytes_received', 100 FROM threads;
+            INSERT INTO status_by_thread SELECT thread_id, 'Bytes_sent', 60 FROM threads;
+            INSERT INTO status_by_thread SELECT thread_id, 'Questions', 25 FROM threads;
+            CREATE TABLE performance_schema.events_stages_summary_by_thread_by_event_name
+                (thread_id, event_name, sum_timer_wait);
+            INSERT INTO events_stages_summary_by_thread_by_event_name
+                SELECT thread_id, 'stage/sql/executing', 90000000000000000 FROM threads;
+            INSERT INTO events_stages_summary_by_thread_by_event_name VALUES
+                (1, 'stage/sql/starting', 0), (1, 'stage/sql/optimizing', 0),
+                (2, 'stage/sql/waiting for handler commit', 0), (2, 'stage/sql/unknown', 0);
+        """)
+
+    def sql(self, query):
+        return '\n'.join('\t'.join(map(str, row)) for row in self.db.execute(query))
+
+    def test_aggregate_only_host_traffic_and_count_each_stage_once(self):
+        before = mysql_cost.snapshot(self)
+        self.db.executescript("""
+            UPDATE status_by_thread SET variable_value = variable_value +
+                CASE variable_name WHEN 'Bytes_received' THEN 45 ELSE 8 END;
+            UPDATE events_stages_summary_by_thread_by_event_name SET sum_timer_wait = sum_timer_wait +
+                CASE event_name WHEN 'stage/sql/executing' THEN 125000000
+                                WHEN 'stage/sql/waiting for handler commit' THEN 4000000000
+                                WHEN 'stage/sql/unknown' THEN 123 ELSE 500000000 END;
+        """)
+        self.assertEqual(mysql_cost.delta(before, mysql_cost.snapshot(self)), {
+            'stage_parse_optimize_ms': 1, 'stage_execute_ms': 0.25, 'stage_commit_wait_ms': 4,
+            'stage_other_ms': 0.000000123, 'protocol_bytes_received': 90, 'protocol_bytes_sent': 16,
+        })
+
+    def test_reject_incomplete_sample(self):
+        self.db.execute('DELETE FROM status_by_thread WHERE thread_id=1')
+        with self.assertRaisesRegex(RuntimeError, 'Missing'):
+            mysql_cost.snapshot(self)
+        self.db.execute('DELETE FROM threads')
+        with self.assertRaisesRegex(RuntimeError, 'No live'):
+            mysql_cost.snapshot(self)
+
+    def test_reject_reset_even_when_another_thread_masks_it(self):
+        before = mysql_cost.snapshot(self)
+        self.db.execute('UPDATE status_by_thread SET variable_value = CASE thread_id WHEN 1 THEN 0 ELSE 300 END')
+        with self.assertRaisesRegex(RuntimeError, 'reset'):
+            mysql_cost.delta(before, mysql_cost.snapshot(self))
+
+    def test_reject_disconnected_host(self):
+        before = mysql_cost.snapshot(self)
+        self.db.execute('DELETE FROM threads WHERE thread_id=1')
+        with self.assertRaisesRegex(RuntimeError, 'connections changed'):
+            mysql_cost.delta(before, mysql_cost.snapshot(self))
+
+    def test_invalid_row_does_not_leak_values(self):
+        mysql = Mock(database=self.database)
+        mysql.sql.return_value = '1\tBytes_received\tprivate'
+        with self.assertRaisesRegex(RuntimeError, '^Invalid MySQL counter row$'):
+            mysql_cost.snapshot(mysql)
+
+
+class WireCostTest(unittest.TestCase):
+    def test_counter_snapshot_excludes_setup_and_keeps_zero_call_groups(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            record = root / '77.mysql'
+            record.write_bytes(struct.pack('=73Q', 1, *([2] * 72)))
+            before = mysql_cost.read_wire(root, 77)
+            counts = [41, 401, 10, 6, 5, 2_000_000, 6, 3, 1] + [0] * 63
+            record.write_bytes(struct.pack('=73Q', 1, *(n + 2 for n in counts)))
+            after = mysql_cost.read_wire(root, 77)
+            cost = mysql_cost.wire_delta(before, after, 5, 10)
+            self.assertEqual(cost['query_ms'], 2)
+            row = mysql_cost.per_call(cost, 5)
+            self.assertEqual(row['round_trips_per_call'], 8.2)
+            self.assertEqual(row['sql_bytes_per_call'], 80.2)
+            self.assertEqual(row['calls_per_pass_p50'], 0)
+            self.assertEqual(row['calls_per_pass_p95'], 2)
+            record.write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, 'size'):
+                mysql_cost.read_wire(root, 77)
+
+    def test_rejects_counter_reset_overflow_and_unreconciled_totals(self):
+        counts = [41, 401, 10, 6, 5, 2_000_000, 6, 3, 1] + [0] * 63
+        for index, value in ((0, -1), (1, 0), (2, 11), (3, 11), (4, 7), (6, 5), (71, 1)):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                changed = counts.copy()
+                changed[index] = value
+                mysql_cost.wire_delta([0] * 72, changed, 5, 10)

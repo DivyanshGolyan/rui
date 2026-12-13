@@ -1,4 +1,5 @@
 const std = @import("std");
+const metrics = @import("../mysql_metrics.zig");
 const socket_os = @import("os").socket;
 pub const mysql = @import("mysql.zig");
 pub const tls = @import("tls.zig");
@@ -75,6 +76,7 @@ pub const Connection = struct {
     login_sent: bool,
     write_error: ?Error,
     queries: u64,
+    meter: if (metrics.enabled or @import("builtin").is_test) ?metrics.Meter else void,
     inbox: [mysql.receive_buffer_min]u8,
     in_start: usize,
     in_end: usize,
@@ -99,6 +101,7 @@ pub const Connection = struct {
 
     pub fn open(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
         defer if (options.password_to_wipe) |bytes| std.crypto.secureZero(u8, bytes);
+        if (metrics.enabled or @import("builtin").is_test) self.meter = null;
         self.context = null;
         if (options.address == .tcp_tls) self.context = try .init(options.address.tcp_tls.trust);
         errdefer self.forgetContext();
@@ -184,6 +187,9 @@ pub const Connection = struct {
                 },
                 .start_tls => |n| try self.startTls(n),
                 else => {
+                    if (metrics.enabled or @import("builtin").is_test) {
+                        if (self.client.isReady()) if (self.meter) |*meter| meter.finish();
+                    }
                     switch (readAnswer(event, self.settings_due)) {
                         .deliver => return event,
                         .settings_done => {
@@ -267,6 +273,13 @@ pub const Connection = struct {
         return &self.writer;
     }
 
+    fn recordQuery(self: *Connection, sql_bytes: usize) void {
+        self.queries += 1;
+        if (metrics.enabled or @import("builtin").is_test) {
+            if (self.meter) |*meter| meter.begin(sql_bytes);
+        }
+    }
+
     pub fn sendBatch(self: *Connection) Error!void {
         self.sent_mark = self.writer.end;
         if (self.lost) return error.ConnectionLost;
@@ -275,7 +288,7 @@ pub const Connection = struct {
         const end = self.writer.end;
         self.writer.end = 0;
         self.send_buffer[0..prefix_len].* = self.client.query(end - prefix_len) catch unreachable;
-        self.queries += 1;
+        self.recordQuery(end - prefix_len);
         self.settings_due = self.head != prefix_len;
         try self.transmit(self.send_buffer[0..end]);
     }
@@ -285,7 +298,7 @@ pub const Connection = struct {
         std.debug.assert(self.isReady() and self.writer.end == 0);
         const len = self.messageSettings().len + text_len;
         self.send_buffer[0..prefix_len].* = try self.client.query(len);
-        self.queries += 1;
+        self.recordQuery(len);
         self.startMessage();
         self.settings_due = self.head != prefix_len;
         self.stream_left = prefix_len + len;
@@ -890,6 +903,8 @@ test "a statement longer than the send buffer streams behind its length, and a b
     const driven: anyerror!void = drive: {
         openCached(connection, path, 10_000) catch |err| break :drive err;
         defer connection.close();
+        var counters: metrics.Counters = .{};
+        connection.meter = .{ .counters = &counters, .io = std.testing.io };
         connection.query(long[prefix_len..]) catch |err| break :drive err;
         transcript.untilReady(connection) catch |err| break :drive err;
         const w = connection.batch();
@@ -903,6 +918,9 @@ test "a statement longer than the send buffer streams behind its length, and a b
         std.testing.expectEqualStrings("SET @b=2", tail) catch |err| break :drive err;
         transcript.untilReady(connection) catch |err| break :drive err;
         std.testing.expectEqual(2, connection.queries) catch |err| break :drive err;
+        std.testing.expect(connection.meter.?.started == null) catch |err| break :drive err;
+        std.testing.expectEqual(2, counters.round_trips) catch |err| break :drive err;
+        std.testing.expectEqual(long_len + batch_text.len, counters.sql_bytes) catch |err| break :drive err;
         break :drive {};
     };
     try peer.join();
