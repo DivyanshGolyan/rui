@@ -814,6 +814,85 @@ test "a list in flight keeps its generation: an ask made mid-list waits for the 
     try std.testing.expect(storage.hostTools().host_tool_set.find("beta") != null);
 }
 
+test "MCP threaded status reads keep wide counts paired across catalog publications" {
+    const Reader = struct {
+        const Pair = offered.Report.Counts;
+        const Round = struct { ready: std.Io.Event = .unset, published: std.Io.Event = .unset };
+        const initial: Pair = .{ .tools = 0x1_0000_0003, .left_out = 0x2_0000_0004 };
+
+        owner: *Relist,
+        rounds: [32]Round = @splat(.{}),
+        coherent: bool = true,
+
+        fn expected(index: usize) Pair {
+            return if (index % 2 == 0)
+                .{ .tools = 1, .left_out = 0x3_0000_0005 }
+            else
+                .{ .tools = 2, .left_out = 0x4_0000_0006 };
+        }
+
+        fn check(self: *@This(), before: Pair, after: Pair) void {
+            const snapshot = self.owner.inspectServer("docs") orelse {
+                self.coherent = false;
+                return;
+            };
+            const pair: Pair = .{ .tools = snapshot.tools, .left_out = snapshot.left_out };
+            if (!std.meta.eql(pair, before) and !std.meta.eql(pair, after)) self.coherent = false;
+        }
+
+        fn run(self: *@This()) void {
+            var previous = initial;
+            for (&self.rounds, 0..) |*round, index| {
+                const next = expected(index);
+                self.check(previous, previous);
+                round.ready.set(std.testing.io);
+                while (true) {
+                    self.check(previous, next);
+                    if (round.published.isSet()) break;
+                    std.Thread.yield() catch {};
+                }
+                round.published.waitUncancelable(std.testing.io);
+                self.check(next, next);
+                previous = next;
+            }
+        }
+    };
+
+    var servers = [_]Server{.{ .background_after_ms = null }};
+    try servers[0].label.set("docs");
+    var connections: Connections = .{ .host_directory = "/" };
+    var owner = try Relist.init(std.testing.allocator, &servers, 1);
+    owner.enableLive(std.testing.io, &connections);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try store_module.testing.testingStoreToolSet(&storage, &tmp, std.testing.io, null);
+    defer storage.close() catch unreachable;
+    const entries = [_]Listing.Entry{
+        .{ .name = "catalog_alpha", .description = null, .input_schema = "{}" },
+        .{ .name = "catalog_beta", .description = null, .input_schema = "{}" },
+    };
+    owner.rows[0].view.status.tools = Reader.initial.tools;
+    owner.rows[0].view.status.left_out = Reader.initial.left_out;
+    var reader: Reader = .{ .owner = &owner };
+    const thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    {
+        defer thread.join();
+        errdefer for (&reader.rounds) |*round| round.published.set(std.testing.io);
+        for (&reader.rounds, 0..) |*round, index| {
+            const next = Reader.expected(index);
+            const kept = try Relist.Kept.copy(std.testing.allocator, entries[0..@intCast(next.tools)], next.left_out);
+            owner.rows[0].kept.deinit();
+            owner.rows[0].kept = kept;
+            round.ready.waitUncancelable(std.testing.io);
+            try owner.publish(&storage, null, null);
+            round.published.set(std.testing.io);
+        }
+    }
+    try std.testing.expect(reader.coherent);
+}
+
 test "published status follows each list and keeps its tool count through a failed list" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
