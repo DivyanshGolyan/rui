@@ -32,6 +32,7 @@ pub const Request = struct {
                 .credential = if (edit.patch.credential) |credential| try cloneCredential(a, credential) else null,
                 .dialect = edit.patch.dialect,
             } } },
+            .anthropic => |key| .{ .anthropic = try a.dupe(u8, key) },
             .remove => change,
         };
         return request;
@@ -192,4 +193,12 @@ test "Connection edit job keeps captured text and confirms uncertainty once with
             .io_error => try std.testing.expectEqual(error.AccessDenied, result.unconfirmed.readback.failed.cause),
         }
     }
+}
+
+test "Anthropic preset edit owns the pasted key after the form clears" {
+    var key = "synthetic-key".*;
+    const request = try Request.capture(std.testing.allocator, connection.Name.parse("anthropic-2").?, .{ .anthropic = &key });
+    defer request.destroy(std.testing.allocator);
+    @memset(&key, 0);
+    try std.testing.expectEqualStrings("synthetic-key", request.change.?.anthropic);
 }

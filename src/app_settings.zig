@@ -246,8 +246,8 @@ fn signIn(self: *Self, ctx: *vxfw.EventContext, entry: @import("sign_in.zig").En
     };
 }
 
-pub fn addNamed(self: *Self) void {
-    self.editorAction(.add);
+pub fn addNamed(self: *Self, choice: @import("sign_in.zig").Named) void {
+    self.editorAction(.{ .add = choice });
 }
 
 pub fn signedIn(self: *Self) void {
@@ -259,7 +259,7 @@ pub fn signedIn(self: *Self) void {
 fn pressButton(self: *Self, ctx: *vxfw.EventContext, button: Button) !void {
     if (button.bit() & self.drawn.live == 0) return;
     switch (button) {
-        .add => if (self.backend.?.sign_in != null) try self.signIn(ctx, .{ .add = .{ .named = self.backend.?.edit_connections != null } }) else self.addNamed(),
+        .add => if (self.backend.?.sign_in != null) try self.signIn(ctx, .{ .add = .{ .named = self.backend.?.edit_connections != null } }) else self.addNamed(.custom),
         .restart => self.askRestart(),
     }
 }
@@ -675,13 +675,13 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
     self.connection_notice = switch (result) {
         .answered => |answer| switch (answer) {
             .committed => switch (kind) {
-                .add => "Connection saved.",
+                .add, .anthropic => "Connection saved.",
                 .edit => "Changes saved.",
                 .remove => "Removal saved. Chats stay readable.",
             },
             .unchanged => "No changes to save.",
-            .conflict => if (kind == .add) "That name is taken. Change the name and save again." else "Connection changed. Reopen it to edit.",
-            .reserved => "That name is taken. Change the name and save again.",
+            .conflict => if (kind == .anthropic) "Name taken. Reopen Add connection to try again." else if (kind == .add) "That name is taken. Change the name and save again." else "Connection changed. Reopen it to edit.",
+            .reserved => if (kind == .anthropic) "Name reserved. Reopen Add connection to try again." else "That name is taken. Change the name and save again.",
             .failed => "Could not save. Exit Rui for private key cleanup instructions.",
             .unconfirmed => "Save could not be confirmed. Review settings.",
         },
@@ -812,13 +812,16 @@ fn cancelConnection(raw: *anyopaque) void {
     self.requests.close_editor = true;
 }
 
-const EditorAction = enum { add, edit };
+const EditorAction = union(enum) { add: @import("sign_in.zig").Named, edit };
 
 fn editorAction(self: *Self, action: EditorAction) void {
     const backend = self.backend orelse return;
     const edit = backend.edit_connections orelse return;
     if (self.requests.connection_edit or self.requests.detail != null) return;
-    if (action == .add) return self.openConnectionEditor(.add);
+    if (action == .add) return self.openConnectionEditor(switch (action.add) {
+        .custom => .add,
+        .anthropic => .anthropic,
+    });
     if (self.shown.pickedEntry() >= self.drawn.saved.len) return;
     const saved = self.drawn.saved[self.shown.pickedEntry()] orelse return;
     if (saved.credential == .sign_in) return;

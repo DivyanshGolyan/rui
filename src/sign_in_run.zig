@@ -16,7 +16,14 @@ pub const Activation = struct {
 pub const Frozen = struct { entry: core.Entry = .onboarding, intent: selection.Intent, provider: core.Provider, model: []const u8, key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit };
 pub const Host = union(landing.Host) { failed: anyerror, pending: Activation, active: Activation };
 pub const Settled = struct { landing: landing.Landing, connected: ?Activation };
+pub const Named = struct {
+    check: host_start.PublicationCheck,
+    model: protocol.Bounded(protocol.max_model_bytes),
+    unconfirmed: ?anyerror = null,
+    defaults_saved: bool = false,
+};
 pub const Published = struct {
+    named: ?Named = null,
     defaults: anyerror!void,
     activation: anyerror!Activation,
     connection: ?host_start.ConnectionSave = null,
@@ -43,7 +50,7 @@ pub const Published = struct {
 
     fn landed(self: *const Published, saved: bool) landing.Facts {
         return .{
-            .connection = if (self.connection) |connection| switch (connection) {
+            .connection = if (self.named) |named| if (named.unconfirmed != null) .uncertain else .saved else if (self.connection) |connection| switch (connection) {
                 .saved => .saved,
                 .uncertain => .uncertain,
                 .failed => |failure| if (failure.cleanup == null) .failed else .failed_uncleaned,

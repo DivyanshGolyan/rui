@@ -55,7 +55,7 @@ scratch: ?*const fn (std.process.Init) anyerror!std.Io.File = null,
 receipts: Receipts = .{},
 userdata: ?*anyopaque = null,
 on_done: ?*const fn (*anyopaque, *vxfw.EventContext, Activation) anyerror!void = null,
-on_custom: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
+on_named: ?*const fn (*anyopaque, *vxfw.EventContext, core.Named) anyerror!void = null,
 on_close: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
 caps: *const Caps = &default_caps,
 form: ?pages.Mapped(Form) = null,
@@ -69,6 +69,8 @@ handoff: @import("sign_in_handoff.zig") = .{},
 code: core.Code = .{},
 browser: ?pages.Mapped(Browser) = null,
 attempt: core.Attempt = .existing,
+named: ?run_entry.Named = null,
+discover: @TypeOf(&host_start.discoverAnthropic) = host_start.discoverAnthropic,
 run: run_entry = .{},
 threadlocal var current: *Self = undefined;
 
@@ -88,6 +90,7 @@ pub fn reset(self: *Self) !void {
     self.code = .{};
     self.handoff.arm();
     self.state = .{};
+    self.named = null;
     self.run.saved = null;
     self.run.frozen = null;
     self.issue = null;
@@ -104,7 +107,7 @@ const FormFault = enum { inspect, map };
 fn ensureFormWithFault(self: *Self, fault: ?FormFault) !*Form {
     if (self.form) |mapped| return mapped.value;
     if (fault == .inspect) return error.InjectedConnectionInspectFailure;
-    const original = try host_start.formStart(self.init, self.target.slice());
+    const original: host_start.ConnectionInfo = if (self.state.destination == .anthropic) .{} else try host_start.formStart(self.init, self.target.slice());
     if (fault == .map) return error.InjectedFormMapFailure;
     const mapped = try pages.Mapped(Form).map();
     mapped.value.init(original, self.selectors.model);
@@ -120,6 +123,7 @@ fn closeForm(self: *Self) void {
 
 pub fn cancel(self: *Self) void {
     self.handoff.cancel();
+    self.task.cancel();
 }
 pub fn stop(self: *Self) !void {
     self.cancel();
@@ -202,16 +206,65 @@ fn pasted(buffer: []u8) ?usize {
     defer self.exchange.unlock(self.init.?.io);
     return self.browser.?.value.take(buffer);
 }
-fn work(raw: *anyopaque, _: *ClientTask) !void {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    current = self;
-    self.run.outcome = .ended(self.runAttempt(), cancelled());
+fn worker(comptime attempt: fn (*Self) anyerror!Published) ClientTask.Run {
+    return struct {
+        fn work(raw: *anyopaque, _: *ClientTask) !void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            current = self;
+            self.run.outcome = .ended(attempt(self), cancelled());
+        }
+    }.work;
 }
 fn launchSummary(self: *const Self) ?@import("host_facts.zig").Launch {
     const outcome = self.run.outcome orelse return null;
     if (outcome != .published) return null;
     const activation = outcome.published.activation catch |err| return .{ .failed = host_launch.failureOf(err) };
     return if (activation.launch) |*launch| launch.summary() else null;
+}
+fn connectAnthropic(self: *Self) !Published {
+    const init_ = self.init.?;
+    const store = self.target.slice();
+    var failure: @import("start_report.zig").Failure = undefined;
+    var saved: run_entry.Named = undefined;
+    const result = if (self.attempt == .recheck) recheck: {
+        saved = self.named orelse return error.ConnectionSuperseded;
+        if (!publish()) return error.LoginInterrupted;
+        break :recheck host_start.confirmSavedConnection(init_, store, saved.check, &failure) catch |err| {
+            saved.unconfirmed = err;
+            return .{ .named = saved, .defaults = {}, .activation = error.ConnectionNotActive };
+        };
+    } else add: {
+        const key = self.form.?.value.key.text();
+        const model = self.discover(init_, key, &self.task.cancellation.stopped) catch {
+            return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
+        };
+        const existing = try host_start.inspectSavedConnections(init_, store, &failure);
+        const name = @import("connection.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
+        if (!publish()) return error.LoginInterrupted;
+        saved = .{ .check = undefined, .model = model };
+        break :add try host_start.editSavedConnection(init_, store, name, .{ .anthropic = key }, &failure);
+    };
+    switch (result) {
+        .committed => |check| {
+            saved.check = check;
+            saved.unconfirmed = null;
+        },
+        .unconfirmed => |uncertain| {
+            saved.check = uncertain.check;
+            saved.unconfirmed = uncertain.cause;
+            return .{ .named = saved, .defaults = {}, .activation = error.ConnectionNotActive };
+        },
+        .failed => |failed| return .{ .connection = .{ .failed = failed }, .defaults = {}, .activation = error.ConnectionNotActive },
+        .conflict, .reserved, .unchanged => return error.ConnectionSuperseded,
+    }
+    const provider = saved.check.name.slice();
+    const model = saved.model.slice();
+    var readiness: core.Readinesses = .{};
+    readiness.set(saved.check.name, .configured);
+    const defaults: anyerror!void = if (saved.defaults_saved) {} else if (preferences.update(init_.environ_map.get("HOME") orelse "", .{ .provider = .{ .set = provider }, .model = .{ .set = model } }, &readiness)) |_| {
+        saved.defaults_saved = true;
+    } else |err| err;
+    return .{ .named = saved, .defaults = defaults, .activation = self.activate.?(init_, .{ .store = store, .provider = provider, .model = model }, null) };
 }
 fn runAttempt(self: *Self) !Published {
     const init_ = self.init.?;
@@ -277,7 +330,7 @@ fn beginWithFault(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt, f
         _ = self.closeBrowser();
         return self.setupFailed(ctx, error.InjectedWorkerStartFailure);
     }
-    self.task.start(self.init.?.io, self, work) catch |err| {
+    self.task.start(self.init.?.io, self, if (self.state.destination == .anthropic) worker(connectAnthropic) else worker(runAttempt)) catch |err| {
         _ = self.closeBrowser();
         if (self.form) |mapped| mapped.value.wipeKey();
         return self.setupFailed(ctx, err);
@@ -301,6 +354,7 @@ fn advance(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn failedKind(self: *const Self, failure: @FieldType(Outcome, "failed")) core.Failure {
     return switch (failure.cause) {
+        error.AnthropicListingFailed => .anthropic_listing,
         error.Reported => failure.shown orelse .login,
         error.LoginExpired => .expired,
         error.LoginDenied => .denied,
@@ -319,6 +373,10 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
             return @as(?anyerror, failure.cause);
         },
         .published => |published| {
+            if (published.named) |named| if (named.unconfirmed) |err| {
+                try writer.print("Anthropic settings publication unconfirmed ({s}). Recheck before use.\n", .{@errorName(err)});
+                return err;
+            };
             if (published.connection) |connection| switch (connection) {
                 .saved => {},
                 .uncertain => |uncertain| {
@@ -380,7 +438,10 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
         },
         .published => |published| {
             const settled = published.settled(self.run.saved != null);
-            if (settled.landing.keep_connection) self.run.saved = published.connection;
+            if (settled.landing.keep_connection) {
+                self.run.saved = published.connection;
+                self.named = published.named;
+            }
             if (settled.landing.issue) |words| self.issue = words;
             _ = self.state.step(settled.landing.input);
             if (settled.connected) |activation| if (self.on_done) |done| try done(self.userdata.?, ctx, activation);
@@ -390,6 +451,19 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
 }
 
 fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
+    if (self.state.destination == .anthropic) {
+        self.issue = null;
+        if (attempt == .recheck) return self.named != null;
+        const key = &(try self.ensureForm()).key;
+        if (key.rejected != null or !api_key.valid(key.text())) {
+            self.issue = "Enter one Anthropic API key without spaces.";
+            _ = self.state.step(.{ .invalid = .key });
+            return false;
+        }
+        self.named = null;
+        self.run.frozen = null;
+        return true;
+    }
     const frozen: sign_in_freeze.Frozen = .{ .provider = if (self.run.frozen) |last| last.provider else null, .saved = self.run.savedConnection() != null };
     switch (sign_in_freeze.freeze(attempt, action, frozen)) {
         .nothing => return false,
@@ -450,12 +524,13 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
     if (!self.layout.drawn.shown().current(self.state)) return;
     var next = self.state;
     const effect = next.step(.{ .activate = .{ .attempt = self.layout.drawn.attempt, .page = self.layout.drawn.page, .action = action } });
+    const replace_form = (next.destination == .anthropic) != (self.state.destination == .anthropic);
     const plan: core.Activation = .of(effect, .{
         .leaves = self.state.current(),
         .reaches = next.current(),
         .worker = self.task.thread != null,
         .publishing = self.handoff.publishing(),
-        .form = self.form != null,
+        .form = self.form != null and !replace_form,
     });
     if (plan.refuse_cancel) {
         self.issue = "Finishing publication. Its saved result cannot be cancelled.";
@@ -475,6 +550,7 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
             return;
         }
     }
+    if (replace_form) self.closeForm();
     self.state = next;
     if (plan.wipe_key) if (self.form) |mapped| mapped.value.wipeKey();
     if (plan.open_form) {
@@ -501,7 +577,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effect: core.Effect) !void {
             self.cancel();
             if (self.task.thread == null) _ = self.state.step(.cancelled);
         },
-        .custom => try self.on_custom.?(self.userdata.?, ctx),
+        .named => |choice| try self.on_named.?(self.userdata.?, ctx, choice),
         .close => {
             if (self.form) |mapped| mapped.value.wipeKey();
             if (self.on_close) |close| try close(self.userdata.?, ctx);
@@ -744,7 +820,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     const title: []const u8 = switch (self.state.current()) {
         .account => if (self.state.entry == .onboarding) "Welcome to Rui" else "Add connection",
         .method => "ChatGPT account",
-        .api => "Connect with an API key",
+        .api => if (self.state.destination == .anthropic) "Connect to Anthropic" else "Connect with an API key",
         .browser => "Continue in your browser",
         .device => "Use a device code",
         .stopping => "Stopping sign-in",
@@ -763,6 +839,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
         .account => {
             try append(&rows, a, "ChatGPT", "Use your subscription", .chatgpt, .{ .choose = .subscription });
             try append(&rows, a, "OpenAI API key", "Pay by usage", .api_key, .{ .choose = .api_key });
+            if (std.mem.indexOfScalar(core.Control, self.state.controls(), .anthropic) != null) try append(&rows, a, "Anthropic", "API key for api.anthropic.com", .anthropic, .{ .choose = .anthropic });
             if (std.mem.indexOfScalar(core.Control, self.state.controls(), .custom) != null) try append(&rows, a, "Custom connection", if (self.state.entry == .onboarding) "Use a Responses API URL" else "Name a provider", .custom, .{ .choose = .custom });
         },
         .method => {
@@ -778,9 +855,13 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             if (self.form) |mapped| {
                 const form = mapped.value;
                 const field_width = Panel.valueWidth(room) -| 1;
-                try appendEditor(&rows, ctx, form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
-                try appendEditor(&rows, ctx, form.label(.key), &form.key, .key, field_width, if (form.keepsSource()) "Existing source (type to replace)" else "Paste your API key");
-                try appendEditor(&rows, ctx, form.label(.model), &form.model, .model, field_width, "Required for custom services");
+                if (self.state.destination == .anthropic) {
+                    try appendEditor(&rows, ctx, "API key", &form.key, .key, field_width, "Paste your Anthropic API key");
+                } else {
+                    try appendEditor(&rows, ctx, form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
+                    try appendEditor(&rows, ctx, form.label(.key), &form.key, .key, field_width, if (form.keepsSource()) "Existing source (type to replace)" else "Paste your API key");
+                    try appendEditor(&rows, ctx, form.label(.model), &form.model, .model, field_width, "Required for custom services");
+                }
                 try button(&buttons, a, "Connect", .connect, .connect);
             }
         },
@@ -867,7 +948,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
                     .add => "Each method replaces its shared login.",
                     .onboarding => "Sets the default for new chats.",
                 },
-                .api => if (self.state.entry == .onboarding) "Sets the default for new chats." else "Updates OpenAI for this Store.",
+                .api => if (self.state.destination == .anthropic) "Use the first model listed by api.anthropic.com for new chats." else if (self.state.entry == .onboarding) "Sets the default for new chats." else "Updates OpenAI for this Store.",
                 else => null,
             },
             .unicode = self.caps.drawsUnicode(),
@@ -1396,11 +1477,11 @@ test "Sign-in choices subtitle footer and action buttons keep separate drawn key
         try page.target.set("/synthetic store");
         const account = try testingDraw(&page, ctx.alloc, width, 30);
         const text = try testingText(account, ctx.alloc);
-        try std.testing.expectEqual(@as(usize, 4), page.layout.drawn.hits.len);
+        try std.testing.expectEqual(@as(usize, 5), page.layout.drawn.hits.len);
         try std.testing.expect(std.mem.indexOf(u8, text, "Choose account") == null and std.mem.indexOf(u8, text, "Navigation") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Sign in to begin.") != null and std.mem.indexOf(u8, text, "Tab / Shift-Tab") == null);
         try std.testing.expectEqual(@as(usize, 1), account.children[0].surface.children.len);
-        const leave_hit = page.layout.drawn.hits[3];
+        const leave_hit = page.layout.drawn.hits[4];
         try std.testing.expect(leave_hit.action == .back and leave_hit.row > page.layout.drawn.hits[1].row + 1);
         try std.testing.expectEqualStrings("e", account.children[1].surface.readCell(@intCast(leave_hit.start - account.children[1].origin.col), @intCast(leave_hit.row - account.children[1].origin.row)).char.grapheme);
         try std.testing.expect(std.mem.indexOf(u8, text, "Close") == null);
@@ -2387,7 +2468,7 @@ test "Sign-in stale blank key cannot activate a superseded connection, and retry
     try std.testing.expect(first == .saved);
     const assignment = try host_start.connectionAssignment(page.init.?, rig.arena.allocator(), store, &first.saved);
     try std.testing.expect(std.mem.indexOf(u8, assignment, "first-key") == null);
-    try rig.send("\t\t\r");
+    try rig.send("\t\t\t\r");
     try std.testing.expect(page.state.page == .api and page.form.?.value.original.reusable());
     const endpoint = first.saved.endpoint.slice();
     const other = try host_start.saveConnection(page.init.?, store, .{ .unchanged = endpoint }, .{ .provided = "second-key" }, "custom-model", Hooks.yes);
@@ -2486,4 +2567,95 @@ test "Sign-in unknown API settings reach typed form failure instead of a guessed
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
     try std.testing.expectError(error.SettingsInvalid, page.stopTo(&report.writer));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "SettingsInvalid"));
+}
+
+test "Anthropic onboarding masks and cancels a key, retries a refused listing and rechecks the same named connection" {
+    const Fixture = struct {
+        fn discover(_: std.process.Init, key: []const u8, _: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
+            if (!std.mem.eql(u8, key, "fixture-key")) return error.NoModels;
+            var model: protocol.Bounded(protocol.max_model_bytes) = .{};
+            try model.set("claude-fixture");
+            return model;
+        }
+        var calls: usize = 0;
+        fn activate(_: std.process.Init, intent: selection.Intent, connection: ?*const host_start.Connection) !Activation {
+            try std.testing.expectEqual(null, connection);
+            try std.testing.expectEqualStrings("anthropic", intent.provider.?);
+            try std.testing.expectEqualStrings("claude-fixture", intent.model.?);
+            calls += 1;
+            if (calls == 1) return error.HostLaunchFailed;
+            var answer: Activation = .{ .binding = .{}, .store = .{} };
+            try answer.binding.provider.set(intent.provider.?);
+            try answer.binding.model.set(intent.model.?);
+            try answer.store.set(intent.store.?);
+            return answer;
+        }
+    };
+    var rig: BrowserRig = undefined;
+    try rig.open();
+    defer rig.close();
+    const page = &rig.page;
+    const home = rig.env.get("HOME").?;
+    const store = try std.fs.path.join(rig.arena.allocator(), &.{ home, "selected" });
+    try page.target.set(store);
+    page.discover = Fixture.discover;
+    page.activate = Fixture.activate;
+    Fixture.calls = 0;
+    try rig.send("\t\t\rdiscard-me");
+    const text = try testingText(try testingDraw(page, rig.arena.allocator(), 90, 28), rig.arena.allocator());
+    for ([_][]const u8{ "discard-me", "Base URL", "Model ID", "Request format" }) |hidden| try std.testing.expect(std.mem.indexOf(u8, text, hidden) == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "**********") != null);
+    try rig.send("\x1b");
+    try std.testing.expect(page.state.focus == .anthropic and page.form.?.value.key.text().len == 0);
+    try rig.send("\r\r\r");
+    try std.testing.expect(page.state.focus == .key and page.issue != null);
+    try rig.send("refused\r\r");
+    try rig.wait(testingCompleted);
+    try page.advance(&rig.ctx);
+    try std.testing.expect(page.state.page.failed.failure == .anthropic_listing);
+    try std.testing.expectEqual(0, (try preferences.load(home)).provider.len);
+    var failure: @import("start_report.zig").Failure = undefined;
+    try std.testing.expectEqual(0, (try host_start.inspectSavedConnections(page.init.?, store, &failure)).len);
+    try rig.send("\r\x1b[200~fixture-key\x1b[201~\r\r");
+    try rig.wait(testingCompleted);
+    try page.advance(&rig.ctx);
+    try std.testing.expect(page.state.page == .pending);
+    const revision = (try preferences.load(home)).defaults_revision;
+    try rig.send("\r");
+    try rig.wait(testingCompleted);
+    try page.advance(&rig.ctx);
+    try std.testing.expect(page.state.page == .connected);
+    try std.testing.expectEqual(revision, (try preferences.load(home)).defaults_revision);
+    try std.testing.expectEqual(2, Fixture.calls);
+    const reopened = try preferences.load(home);
+    try std.testing.expect(reopened.provider.eql("anthropic") and reopened.model.eql("claude-fixture"));
+    try std.testing.expectEqual(1, (try host_start.inspectSavedConnections(page.init.?, store, &failure)).len);
+    var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
+    try std.testing.expectError(error.AnthropicListingFailed, page.stopTo(&report.writer));
+    try std.testing.expect(std.mem.indexOf(u8, report.written(), "fixture-key") == null);
+}
+
+test "Anthropic onboarding cancels an in-flight listing before any publication" {
+    const Fixture = struct {
+        fn discover(init_: std.process.Init, _: []const u8, stopped: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
+            const poll = @import("test_poll");
+            try poll.waitUntil(init_.io, poll.after(init_.io, .fromSeconds(10)), stopped, poll.isSet);
+            return error.Cancelled;
+        }
+    };
+    var rig: BrowserRig = undefined;
+    try rig.open();
+    defer rig.close();
+    rig.page.discover = Fixture.discover;
+    const home = rig.env.get("HOME").?;
+    try rig.page.target.set(try std.fs.path.join(rig.arena.allocator(), &.{ home, "new-store" }));
+    try rig.send("\t\t\rfixture-key\r\r");
+    try std.testing.expect(rig.page.state.page == .saving);
+    try rig.send("\x1b");
+    try rig.wait(testingCompleted);
+    try rig.page.advance(&rig.ctx);
+    try std.testing.expect(rig.page.state.page == .account);
+    try std.testing.expectEqual(0, rig.page.form.?.value.key.text().len);
+    try std.testing.expectEqual(0, (try preferences.load(home)).provider.len);
+    try std.testing.expectError(error.FileNotFound, rig.tmp.dir.openDir(std.testing.io, "new-store", .{}));
 }

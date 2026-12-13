@@ -1,11 +1,11 @@
 const std = @import("std");
 pub const Provider = @import("provider_name.zig").Provider;
 pub const Readinesses = @import("provider_selection.zig").Readinesses;
-pub const Account = enum { subscription, api_key, custom };
+pub const Account = enum { subscription, api_key, anthropic, custom };
 pub const Method = enum { browser, device };
-pub const ApiDestination = enum { builtin, custom };
+pub const ApiDestination = enum { builtin, custom, anthropic };
 pub const Field = enum { base, key, model };
-pub const Control = enum { chatgpt, api_key, custom, browser, device, reuse, base, key, model, connect, link, callback, copy_code, open_page, copy_url, switch_method, back, retry, recheck, pause_command, start_command, close };
+pub const Control = enum { chatgpt, api_key, anthropic, custom, browser, device, reuse, base, key, model, connect, link, callback, copy_code, open_page, copy_url, switch_method, back, retry, recheck, pause_command, start_command, close };
 pub const Attempt = enum {
     browser,
     device,
@@ -29,6 +29,7 @@ pub const Refused = struct {
 pub const Failure = enum {
     expired,
     denied,
+    anthropic_listing,
     unreachable_service,
     answer,
     plan,
@@ -55,6 +56,7 @@ pub const Failure = enum {
         return switch (self) {
             .expired => "ChatGPT sign-in expired. Retry or choose another method.",
             .denied => "ChatGPT sign-in denied.",
+            .anthropic_listing => "Couldn't list Anthropic models. Check your API key and network, then retry.",
             .unreachable_service => "Couldn't reach ChatGPT.",
             .answer => "Sign-in answer not valid.",
             .plan => "Plan use not allowed.",
@@ -167,7 +169,8 @@ pub const Paste = union(enum) {
         };
     }
 };
-pub const Effect = union(enum) { none, start: Attempt, cancel, custom, close, copy: Code, copy_text: []const u8, open: Link, callback };
+pub const Named = enum { custom, anthropic };
+pub const Effect = union(enum) { none, start: Attempt, cancel, named: Named, close, copy: Code, copy_text: []const u8, open: Link, callback };
 pub const Activation = struct {
     refuse_cancel: bool,
     stage_receipt: bool,
@@ -251,9 +254,9 @@ pub const State = struct {
 
     pub fn controls(self: State) []const Control {
         return switch (self.page) {
-            .account => if (self.entry == .add and !self.entry.add.named) &.{ .chatgpt, .api_key } else &.{ .chatgpt, .api_key, .custom },
+            .account => if (self.entry == .add and !self.entry.add.named) &.{ .chatgpt, .api_key } else &.{ .chatgpt, .api_key, .anthropic, .custom },
             .method => self.controlsForMethod(),
-            .api => &.{ .base, .key, .model, .connect },
+            .api => if (self.destination == .anthropic) &.{ .key, .connect } else &.{ .base, .key, .model, .connect },
             .browser => &.{ .link, .callback, .open_page, .copy_url, .switch_method },
             .device => &.{ .link, .copy_code, .open_page, .switch_method },
             .stopping, .saving, .connected => &.{},
@@ -324,17 +327,20 @@ pub const State = struct {
                 switch (drawn.action) {
                     .choose => |account| if (self.page == .account) {
                         switch (account) {
-                            .subscription => self.show(.method, .browser),
+                            .subscription => {
+                                self.destination = .builtin;
+                                self.show(.method, .browser);
+                            },
                             .api_key => {
                                 self.destination = .builtin;
                                 self.show(.api, .key);
                             },
-                            .custom => switch (self.entry) {
+                            .custom, .anthropic => switch (self.entry) {
                                 .onboarding => {
-                                    self.destination = .custom;
-                                    self.show(.api, .base);
+                                    self.destination = if (account == .anthropic) .anthropic else .custom;
+                                    self.show(.api, if (account == .anthropic) .key else .base);
                                 },
-                                .add => |add| if (add.named) return .custom,
+                                .add => |add| if (add.named) return .{ .named = if (account == .anthropic) .anthropic else .custom },
                                 .again => {},
                             },
                         }
@@ -365,8 +371,8 @@ pub const State = struct {
                     .recheck => if (self.page == .pending) return self.start(.recheck),
                     .back, .close => switch (self.page) {
                         .account, .connected => return .close,
-                        .pending => if (drawn.action == .close) return .close else self.show(.account, .chatgpt),
-                        .method, .api, .failed => if (self.entry == .again) return .close else self.show(.account, .chatgpt),
+                        .pending => if (drawn.action == .close) return .close else self.show(.account, if (self.destination == .anthropic) .anthropic else .chatgpt),
+                        .method, .api, .failed => if (self.entry == .again) return .close else self.show(.account, if (self.destination == .anthropic) .anthropic else .chatgpt),
                         .browser, .device, .saving => {
                             const destination: Destination = if (drawn.action == .close) .close else if (self.page == .saving and (self.page.saving == .key or self.page.saving == .recheck)) .account else .method;
                             self.show(.{ .stopping = destination }, null);
@@ -474,7 +480,7 @@ test "Sign-in published failures retry existing credentials before either OAuth 
         const expected: Attempt = switch (failure) {
             .defaults, .host, .defaults_and_host, .uncertain => .existing,
             .superseded => .key,
-            .expired, .denied, .unreachable_service, .answer, .plan, .host_id, .login, .settings => if (page == .browser) .browser else .device,
+            .expired, .denied, .anthropic_listing, .unreachable_service, .answer, .plan, .host_id, .login, .settings => if (page == .browser) .browser else .device,
         };
         try std.testing.expect(state.page == .failed);
         try std.testing.expectEqual(expected, state.page.failed.retry);
@@ -595,7 +601,9 @@ test "Sign-in offers the named editor only for a writable Settings connection an
     for ([_]bool{ false, true }) |named| {
         var add: State = .init(.{ .add = .{ .named = named } });
         try std.testing.expectEqual(named, std.mem.indexOfScalar(Control, add.controls(), .custom) != null);
-        try std.testing.expectEqual(if (named) Effect.custom else Effect.none, std.meta.activeTag(act(&add, .{ .choose = .custom })));
+        try std.testing.expectEqual(if (named) Effect{ .named = .custom } else Effect.none, act(&add, .{ .choose = .custom }));
+        try std.testing.expectEqual(named, std.mem.indexOfScalar(Control, add.controls(), .anthropic) != null);
+        try std.testing.expectEqual(if (named) Effect{ .named = .anthropic } else Effect.none, act(&add, .{ .choose = .anthropic }));
     }
 }
 

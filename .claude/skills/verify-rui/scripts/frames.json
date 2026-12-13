@@ -2388,6 +2388,7 @@
         "Welcome to Rui",
         "ChatGPT",
         "OpenAI API key",
+        "Anthropic",
         "Custom connection",
         "esc",
         "Sign in to begin"
@@ -2529,13 +2530,28 @@
       ]
     },
     {
+      "name": "first-run-anthropic",
+      "note": "Enter a masked Anthropic key without submitting it.",
+      "open": "overview",
+      "first_run": true,
+      "steps": [
+        {"wait": "Anthropic"},
+        {"keys": ["Down", "Down", "Enter"]},
+        {"wait": "Connect to Anthropic"},
+        {"text": "fixturekey"},
+        {"wait": "**********"}
+      ],
+      "expect": ["Connect to Anthropic", "API key", "**********"],
+      "absent": ["fixturekey", "Base URL", "Request format", "Model ID"]
+    },
+    {
       "name": "first-run-custom",
       "note": "Custom connection starts in Base URL on first run",
       "open": "overview",
       "first_run": true,
       "steps": [
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Enter"]},
         {"wait": "Base URL"},
         {"text": "fixture.invalid"},
         {"wait": "fixture.invalid"}
@@ -2833,7 +2849,7 @@
     },
     {
       "name": "settings-signin",
-      "note": "Open the Add connection chooser from Settings and inspect all three choices",
+      "note": "Open the Add connection chooser from Settings and inspect all four choices",
       "open": "overview",
       "steps": [
         {"wait": "Chats  Archived"},
@@ -2851,6 +2867,7 @@
         "Add connection",
         "ChatGPT",
         "OpenAI API key",
+        "Anthropic",
         "Custom connection",
         "esc"
       ],
@@ -6120,6 +6137,28 @@
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
+      "name": "settings-connections-anthropic",
+      "note": "Enter a masked Anthropic key without submitting it.",
+      "open": "Fix retry deadline",
+      "needs": ["start", "keys", "settings-connections"],
+      "steps": [
+        {"keys": ["Left", "End", "Enter"]},
+        {"wait": "Notifications"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "Restart Host"},
+        {"wait": "Add connection"},
+        {"mouse": {"at": "Add connection", "do": "click"}},
+        {"wait": "Anthropic"},
+        {"keys": ["Down", "Down", "Enter"]},
+        {"wait": "Add Anthropic"},
+        {"text": "fixturekey"},
+        {"wait": "**********"}
+      ],
+      "expect": ["Add Anthropic", "API key", "**********"],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"],
+      "absent": ["fixturekey", "Base URL", "Request format", "Model ID"]
+    },
+    {
       "name": "settings-connections-editor",
       "note": "The custom endpoint editor asks for a name, endpoint and supported authentication without a search or candidate test.",
       "open": "Fix retry deadline",
@@ -6132,7 +6171,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Enter"]},
         {"wait": "Add custom endpoint"}
       ],
       "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Save connection", "Test connection"],
@@ -6152,7 +6191,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Enter"]},
         {"wait": "Add custom endpoint"},
         {"keys": ["Tab", "Tab", "Enter"]},
         {"wait": "Environment variable"}
@@ -6173,7 +6212,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Enter"]},
         {"wait": "Add custom endpoint"},
         {"mouse": {"at": "Open Responses", "do": "click"}},
         {"wait": "OpenAI Chat Completions"}
@@ -6194,7 +6233,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Enter"]},
         {"wait": "Add custom endpoint"},
         {"text": "PTY Gateway"},
         {"keys": ["Tab"]},

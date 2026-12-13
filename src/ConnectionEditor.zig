@@ -61,6 +61,7 @@ pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend
     self.label = .initLocked(&self.label_bank, .pastes_only);
     self.url = .initLocked(&self.url_bank, .pastes_only);
     self.wipeSource();
+    if (screen == .anthropic) self.panel.place(@backingInt(Field.source));
     if (self.form.screen.target()) |target| {
         self.panel.place(if (screen == .remove) self.fields.len else @backingInt(Field.label));
         if (screen == .edit) {
@@ -107,6 +108,7 @@ fn wipeSource(self: *Self) void {
 
 fn editor(self: *Self, field: Field) ?*Editor {
     if (self.form.submitted or self.form.screen == .remove) return null;
+    if (self.form.screen == .anthropic and field != .source) return null;
     return switch (field) {
         .label => &self.label,
         .url => &self.url,
@@ -277,6 +279,10 @@ fn perform(self: *Self, action: Submission) !void {
         }
     };
     const name = if (self.form.screen.target()) |target| target.name else connection.Name.fromLabel(self.labelValue(), self.backend, freeName) orelse {
+        if (self.form.screen == .anthropic) {
+            self.issue = "No available Anthropic connection name.";
+            return;
+        }
         self.panel.select(@backingInt(Field.label));
         self.issue = "Give the connection a name with a letter from a to z.";
         return;
@@ -293,6 +299,15 @@ fn perform(self: *Self, action: Submission) !void {
     const label = self.labelValue();
     const url = self.url.text();
     const change: host.ConnectionChange = switch (self.form.screen) {
+        .anthropic => blk: {
+            const key = credential.?.pasted_key;
+            if (!@import("api_key.zig").valid(key)) {
+                self.panel.select(@backingInt(Field.source));
+                self.issue = "Enter a valid Anthropic API key.";
+                return;
+            }
+            break :blk .{ .anthropic = key };
+        },
         .add => .{ .add = .{ .label = label, .base_url = url, .credential = credential.?, .dialect = self.form.dialectChange().? } },
         .edit => |saved| .{ .edit = .{ .expected = saved.target.revision, .patch = .{
             .label = if (saved.target.label.eql(label)) null else label,
@@ -330,6 +345,7 @@ fn perform(self: *Self, action: Submission) !void {
 }
 
 fn labelValue(self: *const Self) []const u8 {
+    if (self.form.screen == .anthropic) return "Anthropic";
     const edited = self.label.text();
     if (self.form.screen == .remove or (self.label_kept_outside_editor and edited.len == 0)) return self.form.screen.target().?.label.slice();
     return edited;
@@ -357,7 +373,7 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
     const path = switch (self.form.screen) {
         .add => (self.form.format orelse return null).family().defaultPath(),
         .edit => if (self.form.screen.edit.request_path) |*path| path.slice() else return null,
-        .remove => return null,
+        .anthropic, .remove => return null,
     };
     const keyless = switch (self.form.authentication) {
         .keyless => true,
@@ -378,7 +394,7 @@ fn offeredActions(self: *const Self) []const Action {
     if (self.form.submitted) return &.{};
     const with_check = self.backend.check != null;
     return switch (self.form.screen) {
-        .add => if (with_check) &.{ .save, .check } else &.{.save},
+        .add, .anthropic => if (with_check) &.{ .save, .check } else &.{.save},
         .edit => if (with_check) &.{ .save, .check, .ask_removal } else &.{ .save, .ask_removal },
         .remove => &.{ .cancel_removal, .remove },
     };
@@ -386,7 +402,7 @@ fn offeredActions(self: *const Self) []const Action {
 
 fn actionWord(self: *const Self, action: Action) []const u8 {
     return switch (action) {
-        .save => if (self.form.screen == .add) "Save connection" else "Save changes",
+        .save => if (self.form.screen.target() == null) "Save connection" else "Save changes",
         .check => if (self.form.check == .pending) "Testing…" else "Test connection",
         .ask_removal => "Remove",
         .cancel_removal => "Cancel",
@@ -399,11 +415,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.drawn_actions = null;
     const width = Panel.valueWidth(ctx.max.size().width);
     const removing = self.form.screen == .remove;
+    const preset = self.form.screen == .anthropic;
+    const configurable = !removing and !preset;
     const source_label = self.form.authentication.sourceLabel();
     self.fields = .{
-        .{ .label = "Name", .value = self.labelValue(), .selectable = !removing },
-        .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
-        .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = !removing },
+        .{ .label = "Name", .value = self.labelValue(), .selectable = !removing, .visible = !preset },
+        if (preset) .{ .label = "Destination", .value = "api.anthropic.com", .selectable = false } else .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
+        .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = configurable },
         .{ .label = source_label orelse "Key source", .value = "", .visible = !removing, .selectable = source_label != null, .quiet = source_label == null },
         .{ .label = "Request format", .value = if (self.form.format) |format| RequestFormat.labels[@backingInt(format)] else "", .visible = self.form.format != null },
     };
@@ -437,7 +455,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .show_title = false,
         .status = status orelse "",
         .overlay_choices = true,
-        .reserve_rows = if (removing) 0 else @intCast(3 + Authentication.labels.len - first_choice + 1),
+        .reserve_rows = if (!configurable) 0 else @intCast(3 + Authentication.labels.len - first_choice + 1),
         .action_gap = 1,
         .top_rule = false,
         .unicode = self.look.unicode,
@@ -462,6 +480,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 pub fn title(self: *const Self) []const u8 {
     return switch (self.form.screen) {
         .add => "Add custom endpoint",
+        .anthropic => "Add Anthropic",
         .edit => "Edit connection",
         .remove => "Remove connection?",
     };
@@ -1005,4 +1024,30 @@ test "Connection editor ignores a system shortcut in a text field and still take
     try drive.send(.{ .key_press = .{ .codepoint = 'e', .text = "e" } });
     try std.testing.expectEqualStrings("e", drive.editor.label.text());
     try std.testing.expectEqual(@as(?[]const u8, null), drive.editor.issue);
+}
+
+test "Connection editor Anthropic asks only for a masked API key and tests the same connection it saves" {
+    var fixture: TestBackend = .{ .want_name = "anthropic-2", .taken = &.{"anthropic"}, .want = .{ .anthropic = "example-key" } };
+    var drive = try TestDriver.init(.anthropic, &fixture);
+    defer drive.deinit();
+    drive.editor.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+    const first = try drive.frame(46, 30);
+    try std.testing.expectEqual(@as(?u16, first.cursor.?.row), drive.editor.panel.fieldRow(@backingInt(Field.source)));
+    _ = try TestDriver.clickOn(first, "api.anthropic.com");
+    _ = try TestDriver.clickOn(first, "API key");
+    for ([_][]const u8{ "Name", "Base URL", "Authentication", "Request format" }) |hidden| {
+        try std.testing.expectError(error.ControlNotDrawn, TestDriver.clickOn(first, hidden));
+    }
+    try drive.row("Test connection");
+    try std.testing.expectEqual(@as(usize, 0), fixture.checks);
+    try std.testing.expect(try drive.previewDraws(46, "Enter a valid Anthropic API key."));
+    try drive.paste("example-key\n");
+    try std.testing.expect(try drive.previewDraws(46, "***********"));
+    try std.testing.expect(!try drive.previewDraws(140, "example-key"));
+    try drive.row("Test connection");
+    try std.testing.expectEqual(@as(usize, 1), fixture.checks);
+    drive.editor.checked("Model list available.");
+    try drive.row("Save connection");
+    try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+    try std.testing.expectEqualStrings("", drive.editor.source.text());
 }

@@ -1,6 +1,6 @@
 # Sign-in and first run
 
-**Welcome to Rui** offers **ChatGPT**, **OpenAI API key** and **Custom connection**. ChatGPT offers browser and device-code methods. OpenAI API key focuses the masked key field. Custom connection focuses **Base URL** on first run.
+**Welcome to Rui** offers **ChatGPT**, **OpenAI API key**, **Anthropic** and **Custom connection**. ChatGPT offers browser and device-code methods. OpenAI API key focuses the masked key field. Custom connection focuses **Base URL** on first run.
 
 First run sets the initial connection for new chats. In Settings, **Add connection** offers the same choices, with **Custom connection** opening the named endpoint editor. Both **Add connection** and **Sign in again** preserve existing defaults.
 
@@ -14,9 +14,9 @@ Run `rui` without local credentials, or open **Settings › Connections › Add 
 
 ## Driving it with verify-rui
 
-Run `$V frames FULLSHA --only first-run,first-run-browser,first-run-codex,first-run-key,first-run-custom,settings-signin`.
+Run `$V frames FULLSHA --only first-run,first-run-browser,first-run-codex,first-run-key,first-run-anthropic,first-run-custom,settings-signin`.
 
-Frame states: `first-run`, `first-run-browser`, `first-run-codex`, `first-run-key`, `first-run-custom`, `signin-paste-refused-night`, `settings-signin`
+Frame states: `first-run`, `first-run-browser`, `first-run-codex`, `first-run-key`, `first-run-anthropic`, `first-run-custom`, `signin-paste-refused-night`, `settings-signin`
 
 These recipes run in a separate terminal without local credentials. `RUI_TEST_LOGIN=waiting` keeps browser sign-in on the loopback fixture and device sign-in waiting for cancellation. Steps for each frame live in frames.json.
 

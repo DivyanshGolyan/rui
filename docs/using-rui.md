@@ -5,7 +5,8 @@ For a first conversation, see Start a conversation.
 
 ## Sign in
 
-On first run, choose **ChatGPT**, **OpenAI API key** or **Custom connection** on the **Welcome to Rui** screen. This sets your initial connection for new chats.
+On first run, choose **ChatGPT**, **OpenAI API key**, **Anthropic** or **Custom connection** on the **Welcome to Rui** screen. This sets your initial connection for new chats.
+Choose **Anthropic**, paste your API key in the masked field and select **Connect**. Rui lists models at `api.anthropic.com` and uses the first available model for new chats. Choose another model in the model picker. If listing fails, Rui leaves the key unsaved.
 Choose **OpenAI API key** to start in the masked key field. For a custom Responses API, choose **Custom connection** to start in **Base URL**, then enter your key and model ID.
 For ChatGPT, choose browser or device-code sign-in, then press Enter.
 Browser sign-in shows a link and an explicit Open browser action; if the browser cannot reach back, paste the address it ends on or change to the device-code method.
@@ -16,6 +17,7 @@ The [Host guide](host.md#run-in-the-foreground) covers signing in from scripts.
 ## Connections and usage
 
 Open **Settings › Connections › Add connection** to choose a provider. Signing in with a built-in method replaces that method’s shared login. Saving an OpenAI key updates the OpenAI connection for this Store.
+Choose **Anthropic**, paste the key and select **Save connection**. Restart the Host when prompted to activate the connection. Existing chats keep their original connection and model. **Test connection** sends a small model request that may incur a charge.
 Choose **Custom connection** here to name and configure an endpoint. **Add connection** and **Sign in again** both preserve your existing defaults.
 
 Open **Settings › Connections** to check usage and reset times.

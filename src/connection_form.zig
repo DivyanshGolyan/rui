@@ -11,6 +11,7 @@ pub const Target = struct {
 
 pub const Screen = union(enum) {
     add,
+    anthropic,
     edit: struct {
         target: Target,
         base_url: Bounded(endpoint_bytes),
@@ -22,7 +23,7 @@ pub const Screen = union(enum) {
 
     pub fn target(self: *const Screen) ?*const Target {
         return switch (self.*) {
-            .add => null,
+            .add, .anthropic => null,
             .edit => &self.edit.target,
             .remove => &self.remove,
         };
@@ -130,11 +131,15 @@ pub const State = struct {
     pub fn opened(screen: Screen) State {
         return .{
             .screen = screen,
-            .authentication = if (screen == .add) .keyless else .keep,
+            .authentication = switch (screen) {
+                .add => .keyless,
+                .anthropic => .pasted_key,
+                .edit, .remove => .keep,
+            },
             .format = switch (screen) {
                 .add => .open_responses,
                 .edit => |saved| if (saved.dialect) |dialect| RequestFormat.of(dialect) else null,
-                .remove => null,
+                .anthropic, .remove => null,
             },
         };
     }
@@ -142,6 +147,7 @@ pub const State = struct {
     pub fn choices(self: *const State) Choices {
         return switch (self.screen) {
             .add, .remove => every_format,
+            .anthropic => .of(&.{}),
             .edit => |saved| switch (connection.codecFamily(saved.dialect orelse return every_format)) {
                 inline else => |family| familyFormats(family),
             },
@@ -153,7 +159,7 @@ pub const State = struct {
         return switch (self.screen) {
             .add => format.dialect(),
             .edit => |saved| if (RequestFormat.of(saved.dialect.?) == format) null else format.dialect(),
-            .remove => null,
+            .anthropic, .remove => null,
         };
     }
 
@@ -239,4 +245,14 @@ test "a connection test settles once, and only a pending one is cancelled" {
         try std.testing.expectEqual(case.cancel, state.updateCheck(case.event));
         try std.testing.expectEqualDeep(case.to, state.check);
     }
+}
+
+test "Anthropic preset starts with a masked API key and offers no request format" {
+    const state: State = .opened(.anthropic);
+    try std.testing.expect(state.screen.target() == null);
+    try std.testing.expectEqual(Authentication.pasted_key, state.authentication);
+    try std.testing.expect(state.authentication.masked());
+    try std.testing.expect(state.format == null);
+    try std.testing.expectEqual(0, state.choices().formats.len);
+    try std.testing.expect(state.dialectChange() == null);
 }
