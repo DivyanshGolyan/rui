@@ -64,6 +64,14 @@ pub const stopping: Line = line: {
 };
 
 pub fn ofWork(words: *[max_words_bytes]u8, work: *const session_work.Work, now_ms: u64) ?Line {
+    if (work.replay_status) |status| if (status != .compaction_unavailable) {
+        return .{
+            .mark = "!",
+            .tone = .attention,
+            .words = status.label(),
+            .clock = .{ .elapsed = now_ms / ms_per_s -| work.state.since() },
+        };
+    };
     return of(words, &work.state, work.operation, now_ms);
 }
 
@@ -282,4 +290,28 @@ test "a fitted line never takes more than its width and keeps the clock while wo
     const stopped = fit(&buffer, stopping, 80, .unicode, .unicode);
     try std.testing.expectEqualStrings("Stopping", stopped.words.kept);
     try std.testing.expectEqualStrings("…", stopped.clock);
+}
+
+test "replay status describes the Session across fresh pending work and automatic retries" {
+    var words: [max_words_bytes]u8 = undefined;
+    const states = [_]WorkState{
+        .{ .finished = .{ .since = 1 } },
+        .{ .pending = .{ .since = 2 } },
+        .{ .retrying = .{ .since = 1, .due_at_ms = 2000, .cause = .{}, .attempt = 1 } },
+        .{ .working = .{ .since = 2 } },
+    };
+    for (states) |state| {
+        var work: session_work.Work = .{ .state = state, .operation = 23 };
+        const normal = ofWork(&words, &work, 3000);
+        for (std.enums.values(session_work.ReplayStatus)) |status| {
+            work.replay_status = status;
+            const shown = ofWork(&words, &work, 3000);
+            if (status == .compaction_unavailable) {
+                try std.testing.expectEqualDeep(normal, shown);
+            } else {
+                try std.testing.expectEqualStrings(status.label(), shown.?.words);
+                try std.testing.expectEqual(Tone.attention, shown.?.tone);
+            }
+        }
+    }
 }

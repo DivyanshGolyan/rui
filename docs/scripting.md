@@ -12,6 +12,12 @@ Output follows three rules:
 
 ## Upgrade the standalone client
 
+Update the CLI, Host and SDK together when the wire version changes, including the addition of `work.replay_status`.
+Before sending a mutation, run `rui host status --store PATH` with the same CLI and check for `ready`. If it reports `incompatible`, align the client and Host versions first.
+A wire mismatch prevents admission and leaves no accepted receipt. A recorded command can still report `reply_unconfirmed`, which alone does not establish whether the Host accepted it.
+Resolve uncertain requests with the matching build before upgrading. Keep the original record and key if recovery reports a wire mismatch.
+Once the CLI and Host match, check `rui request inspect --store PATH --key KEY` against the original Store. If accepted, use the saved result. If absent, use `rui request recover` with the original record and a client and Host matching its wire version. Do not replace an uncertain request with a new key or resend queued Messages.
+
 `rui upgrade --check` inspects the latest published stable release without installing or starting a Host.
 `rui upgrade` installs it and conditionally restarts an already-running supported Host for the selected Store, interrupting work across that Store's Sessions.
 If no Host is running it only installs; installation and activation have separate outcomes, and unsupported or application-owned launches are not blindly stopped.
@@ -53,6 +59,14 @@ printf '%s' 'Investigate the error path' | rui session start --store "$STORE" --
 The child inherits the parent's provider, Workspace and saved Bash environment. Do not pass `--connection` or `--workspace`, even with the parent's values. The child's tools must be within the parent's configured allowed tools, and an asking parent cannot have a bypass child. Other omitted settings use CLI creation defaults. If the ordinary default provider differs from the parent, set `--compaction-trigger` explicitly to choose the desired threshold.
 
 `session start` still admits the first Message in the same transaction. Its receipt reports `configuration.provider` as null and includes `configuration.parent`, because the provider comes from the parent. `session configure --parent` creates the child without a Message. A parent cannot be added to an existing Session. Recovering a captured request keeps the original child and does not replace its inherited environment.
+
+### Change settings on an existing Session
+
+When you change the connection, model or reasoning effort with `session configure`, Rui can reject the change if it affects persistent reasoning on `codex`.
+Both rejections leave the settings and queued Messages unchanged. Reusing the same command key returns the saved rejection.
+
+- `selection_busy` means provider compaction is in progress. Wait for it to finish, then retry with a new command key.
+- `incompatible_history` means the requested settings cannot replay this Session's history. Keep the current settings or start a new Session with the requested settings.
 
 ## Send Messages and read results
 
@@ -214,6 +228,22 @@ When you change either filter, discard the old rows and token and start a fresh 
 The token is opaque and does not survive a Host restart.
 A retry falling due changes no row, so compare `due_at_ms` with the clock yourself.
 To watch one Session, use `rui session inspect --session ID` rather than a listing.
+
+## Check why a reply is waiting
+
+Run `rui session inspect --session ID` and read `work.replay_status` together with `pending_messages`, `work.turn` and `work.operation`. A null status means the Host reports no replay issue. It does not promise immediate admission.
+
+| `work.replay_status` | What to do |
+| --- | --- |
+| `incompatible_history` | The requested reply cannot use this history. Start a new Session for other work. |
+| `unverified_history` | Retained evidence may be unavailable. Start a new Session for other work. Do not resend queued messages. |
+| `context_exhausted` | Review the output reservation and available context before trying to continue. |
+| `compaction_unavailable` | Automatic compaction is unavailable for this history. Replies may continue while there is room. |
+| `overflow` | An already submitted request exceeded capacity and recovery is blocked. Check the active operation before repeating any work. |
+
+A replay hold can apply to fresh input after the last reported Operation finished. Changing Session settings cannot retarget an automatic retry.
+
+Queued messages remain in order and may run when the issue clears. Stop excludes queued messages. Starting another Session with selected context leaves the original queue intact, so check for duplicate work if it resumes.
 
 ## Archive a Session
 

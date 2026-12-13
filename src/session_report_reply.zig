@@ -54,6 +54,7 @@ pub fn Reply(comptime Capture: type) type {
                 values.output_reservation_override,
                 values.reasoning_effort,
                 values.reasoning_effort_override,
+                values.reasoning_efforts,
                 values.revision,
             });
             try reply.appendTools(values.tools);
@@ -476,6 +477,7 @@ pub const CurrentJson = struct {
             ",\"output_reservation_override\":",   H.optional_id,
             ",\"reasoning_effort\":",              H{ .optional_tag = model_capability.ReasoningEffort },
             ",\"reasoning_effort_override\":",     H{ .optional_tag = model_capability.ReasoningEffort },
+            ",\"reasoning_efforts\":",             H{ .tag_set = model_capability.ReasoningEffort },
             ",\"revision\":\"",                    H.decimal,
             "\",\"tools\":",
         };

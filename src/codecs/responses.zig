@@ -2859,3 +2859,74 @@ pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []co
     try std.json.Stringify.value(model, .{}, writer);
     try writer.writeAll("}}\n\n");
 }
+
+pub const ReplayPolicy = struct {
+    pub const Decision = enum { allowed, incompatible_history, incompatible_compaction, unverified_history };
+    pub const limit = 1024;
+    pub const kind = codec_abi.OutputKind.reasoning_deadline;
+    pub const target = .persistent;
+    base: enum { absent, ordinary, activated } = .absent,
+
+    pub fn observe(self: *ReplayPolicy, selected: anytype, bag: ?[]const u8) bool {
+        if (bag) |bytes| {
+            if (selected != target or !activated(bytes)) return false;
+            self.base = .activated;
+        } else {
+            if (selected == target) return false;
+            self.base = .ordinary;
+        }
+        return true;
+    }
+
+    pub fn active(self: ReplayPolicy) bool {
+        return self.base == .activated;
+    }
+
+    pub fn witness(requested: anytype, compact: bool) struct { matches: bool, without_base: bool } {
+        return .{ .matches = requested == target, .without_base = compact and requested != target };
+    }
+
+    pub fn changesTools(self: ReplayPolicy, requested: anytype) bool {
+        return self.active() != (requested == target);
+    }
+
+    pub fn decide(self: ReplayPolicy, changed: bool, requested: anytype, compact: bool) Decision {
+        if (self.base != .absent and (changed or self.changesTools(requested))) return .incompatible_history;
+        if (compact and (changed or requested == target)) return .incompatible_compaction;
+        return .allowed;
+    }
+
+    pub fn activated(bag: []const u8) bool {
+        if (bag.len > limit) return false;
+        var document: [limit + 2]u8 = undefined;
+        const bytes = std.fmt.bufPrint(&document, "{{{s}}}", .{bag}) catch return false;
+        var scratch: [4096]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const fields = std.json.parseFromSliceLeaky(struct { reason: []const u8, deadline: []const u8 }, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return false;
+        return std.mem.eql(u8, fields.reason, "activated") and validDeadline(fields.deadline);
+    }
+
+    fn validDeadline(s: []const u8) bool {
+        if (s.len < 20 or s.len > 30 or s[s.len - 1] != 'Z') return false;
+        for ("0000-00-00T00:00:00", s[0..19]) |expected, c| {
+            if (if (expected == '0') !std.ascii.isDigit(c) else expected != c) return false;
+        }
+        if (s.len > 20) {
+            if (s.len == 21 or s[19] != '.') return false;
+            for (s[20 .. s.len - 1]) |c| if (!std.ascii.isDigit(c)) return false;
+        }
+        const year = std.fmt.parseInt(u16, s[0..4], 10) catch return false;
+        const month = pair(s[5..7]);
+        const day = pair(s[8..10]);
+        const max_day: u8 = switch (month) {
+            1, 3, 5, 7, 8, 10, 12 => 31,
+            4, 6, 9, 11 => 30,
+            2 => if (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) 29 else 28,
+            else => return false,
+        };
+        return day > 0 and day <= max_day and pair(s[11..13]) < 24 and pair(s[14..16]) < 60 and pair(s[17..19]) < 60;
+    }
+    fn pair(s: *const [2]u8) u8 {
+        return (s[0] - '0') * 10 + (s[1] - '0');
+    }
+};

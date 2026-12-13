@@ -2388,7 +2388,7 @@
         "Welcome to Rui",
         "ChatGPT",
         "OpenAI API key",
-        "Anthropic",
+        "Anthropic API key",
         "Custom connection",
         "esc",
         "Sign in to begin"
@@ -2535,7 +2535,7 @@
       "open": "overview",
       "first_run": true,
       "steps": [
-        {"wait": "Anthropic"},
+        {"wait": "Anthropic API key"},
         {"keys": ["Down", "Down", "Enter"]},
         {"wait": "Connect to Anthropic"},
         {"text": "fixturekey"},
@@ -2867,7 +2867,7 @@
         "Add connection",
         "ChatGPT",
         "OpenAI API key",
-        "Anthropic",
+        "Anthropic API key",
         "Custom connection",
         "esc"
       ],
@@ -6148,7 +6148,7 @@
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
-        {"wait": "Anthropic"},
+        {"wait": "Anthropic API key"},
         {"keys": ["Down", "Down", "Enter"]},
         {"wait": "Add Anthropic"},
         {"text": "fixturekey"},

@@ -149,6 +149,51 @@ test "Session list pages accepted creation order with exact workspace and fixed 
     }.run);
 }
 
+test "replay status refreshes list, Activity, inspection and Message without a history write" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "replay-config");
+            const id = session.slice()[0..change_ring.id_bytes].*;
+            try submitTestMessage(&storage, &tmp, "input", "replay-message", &id, "next");
+            const workspace = try store_testing.queryU64(&storage, "SELECT workspace_key FROM session", .{});
+            var listing = try TestingListing.read(&storage, &tmp, .{});
+            var observed: store_core.Observed = undefined;
+            try storage.observeCommand("replay-message", null, &observed);
+            const original = try store_core.activityPageForTesting(&storage, .{ .session = session });
+            for (std.enums.values(Store.ReplayStatus)) |status| {
+                const token = observed.full.token.?;
+                try storage.queue().run(Store.setReplayStatusForTestingHeld, .{ &storage, &id, workspace, status });
+                listing = try TestingListing.read(&storage, &tmp, .{ .since = listing.since });
+                try std.testing.expectEqual(protocol.ListDelta.changed, listing.delta);
+                try listing.expectReferences(&.{id});
+                var listed = try testingListRow(&storage, &tmp, &id);
+                defer listed.deinit();
+                const field = listed.get(&.{ "work", "replay_status" });
+                try std.testing.expectEqualStrings(@tagName(status), field.string);
+                try storage.observeCommand("replay-message", token, &observed);
+                try std.testing.expectEqual(status, observed.full.observation.kind.message.?.work.?.replay_status.?);
+                const page = try store_core.activityPageForTesting(&storage, .{ .session = session });
+                try std.testing.expectEqual(original.end, page.end);
+                try std.testing.expectEqual(status, page.work.work.replay_status.?);
+                const bytes = try shared_fixtures.testingSessionReport(&storage, &tmp, &id, 1024 * 1024);
+                defer std.testing.allocator.free(bytes);
+                var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+                defer report.deinit();
+                try std.testing.expectEqualStrings("1", report.value.object.get("pending_messages").?.string);
+                const shown = report.value.object.get("work").?.object.get("replay_status").?;
+                try std.testing.expectEqualStrings(@tagName(status), shown.string);
+                try storage.queue().run(Store.setReplayStatusForTestingHeld, .{ &storage, &id, workspace, status });
+                try std.testing.expectEqual(listing.since.generation, storage.commitGeneration());
+            }
+        }
+    }.run);
+}
+
 test "SUI-58 host_retry_work_version" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

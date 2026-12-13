@@ -950,10 +950,23 @@ test "a model admission freezes an offer the Host's tool set no longer holds, an
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             var configure = try completeConfiguration("stale-offer-one", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
             configure.configuration.tools = try .of(&.{ "read_page", "write_page" });
+            configure.configuration.compaction_trigger.state = .value;
+            try configure.configuration.compaction_trigger.value.set("1000");
+            configure.configuration.output_reservation.state = .value;
+            try configure.configuration.output_reservation.value.set("0");
             const one = (try storage.configure(&configure, .{})).accepted.session;
+            try submitTestMessage(&storage, &tmp, "stale-first", "stale-first", one.slice(), "first");
+            const initial = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const older = try store_testing.configureTestSession(&storage, "held-before-stale");
+            try submitTestMessage(&storage, &tmp, "held-input", "held-input", older.slice(), "keep queued");
             try configure.key.set("stale-offer-two");
             const two = (try storage.configure(&configure, .{})).accepted.session;
-            try submitTestMessage(&storage, &tmp, "stale-offer-input-one", "stale-offer-message-one", one.slice(), "one");
+            const text: [39]u8 = @splat('t');
+            try store_testing.submitTestMessageParts(&storage, &tmp, "stale-offer-message-one", one.slice(), &.{
+                .{ .bytes = &text },
+                .{ .bytes = @embedFile("../../codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
+            });
+            try shared_fixtures.settleCallsForTestingWithFaults(&storage, &tmp, initial, "stale-answer", &.{}, .{}, "{\"input_tokens\":990,\"output_tokens\":0}");
             try submitTestMessage(&storage, &tmp, "stale-offer-input-two", "stale-offer-message-two", two.slice(), "two");
             const offered = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{one.slice()});
             const kept = comptime testingHostToolRecords(&.{
@@ -969,7 +982,26 @@ test "a model admission freezes an offer the Host's tool set no longer holds, an
             try opening.saveHostToolSet(&storage, &withdrawn);
             const sets = try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{});
 
-            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const workspace_key = try store_testing.queryU64(&storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{older.slice()});
+            try storage.queue().run(Store.setReplayStatusForTestingHeld, .{ &storage, older.slice(), workspace_key, @as(Store.ReplayStatus, .incompatible_history) });
+            const Prep = @import("../domain/model_admission.zig").AdmissionPreparation;
+            const mapped = try @import("../../os/pages.zig").Mapped(Prep).map();
+            defer mapped.unmap();
+            const prep = mapped.value;
+            prep.init();
+            defer prep.deinit();
+            const before_weighing = storage.commitGeneration();
+            var weighed = false;
+            const first = for (0..64) |_| {
+                const step = try storage.admitModelAttemptStep(.message, .{}, null, prep);
+                try std.testing.expect(storage.replayStatusHeld(older.slice()[0..@import("../../change_ring.zig").id_bytes].*) == .incompatible_history);
+                if (step == .done) break (step.done orelse return error.MissingAdmission).permit.binding;
+                try std.testing.expectEqual(before_weighing, storage.commitGeneration());
+                weighed = weighed or prep.pendingReady();
+                try std.testing.expectEqual(sets, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
+            } else return error.AdmissionDidNotProgress;
+            try std.testing.expect(weighed);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1 AND operation_id=?2", .{ one.slice(), first.operation_id }));
             try std.testing.expectEqual(sets + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
             const frozen = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{first.operation_id});
             try std.testing.expect(frozen != offered);

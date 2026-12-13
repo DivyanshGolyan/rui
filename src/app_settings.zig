@@ -302,10 +302,16 @@ pub fn select(self: *Self, row: Row) void {
     self.panel.select(@backingInt(row));
 }
 
+fn connectionEfforts(self: *const Self, name: ?connection.Name) catalog.Efforts {
+    const read = self.backend.?.connections orelse return capability.codecEfforts(null);
+    const snapshot = read(self.backend.?.context) orelse return capability.codecEfforts(null);
+    return snapshot.facts.efforts(name orelse return capability.codecEfforts(null));
+}
+
 pub fn openStartupModel(self: *Self, selected: connection.Name) void {
     const backend = self.backend.?;
     self.select(.model);
-    self.model_choice.openStartup(.{ .context = backend.context, .read = backend.models.? }, selected);
+    self.model_choice.openStartup(.{ .context = backend.context, .read = backend.models.?, .supported = self.connectionEfforts(selected) }, selected);
 }
 
 const unavailable_rows = [_]Panel.Field{.{ .label = "", .value = "unavailable: the Host cannot be read" }};
@@ -472,13 +478,13 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
                 return;
             };
             if (backend.models) |models|
-                self.model_choice.openSource(.{ .context = backend.context, .read = models }, saved_provider, self.model())
+                self.model_choice.openSource(.{ .context = backend.context, .read = models, .supported = self.connectionEfforts(saved_provider) }, saved_provider, self.model())
             else
                 self.model_choice.open(null, saved_provider, self.model());
             if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
         .effort => {
-            self.effort_choices = .forModel(self.choiceEffort(), self.model());
+            self.effort_choices = .of(self.choiceEffort(), capability.offeredEfforts(catalog.shipped, self.connectionEfforts(self.provider()), self.model()));
             self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
         },
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
@@ -1691,6 +1697,29 @@ test "App settings page text and ground at 99x20 and 46x20" {
         const ground = widget_style.of(.{}, .{});
         try std.testing.expectEqual(ground.bg, screen.readCell(0, surface.size.height - 1).?.style.bg);
         try std.testing.expectEqual(widget_style.of(.{}, .{ .background = .selection }).bg, screen.readCell(0, 1).?.style.bg);
+    }
+}
+
+test "App settings effort choices follow the selected served connection" {
+    var fixture: Fixture = .{};
+    const name = connection.Name.parse("work").?;
+    try fixture.values.provider.set(name.slice());
+    try fixture.values.model.set("gpt-6.3-astra");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for (std.enums.values(protocol.Codec)) |codec| {
+        fixture.snapshot = .{ .facts = .{ .len = 1 }, .now = 0 };
+        fixture.snapshot.?.facts.items[0] = .{ .name = name, .route = .endpoint, .label = .{}, .reasoning_efforts = .{ .value = capability.codecEfforts(codec) } };
+        var page: Self = .{ .backend = fixture.backend() };
+        try page.refresh();
+        page.bind();
+        page.select(.effort);
+        try press(&page, &ctx, vaxis.Key.enter);
+        const offered = for (page.effort_choices.slice()) |label| {
+            if (std.mem.eql(u8, label, "persistent")) break true;
+        } else false;
+        try std.testing.expectEqual(capability.admitsReasoningEffort(catalog.shipped, codec, page.model(), .persistent), offered);
     }
 }
 

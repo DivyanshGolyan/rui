@@ -65,13 +65,22 @@ const rendered_effort_exceptions = blk: {
     break :blk bytes[0..out.buffered().len].*;
 };
 
+pub fn codecEfforts(codec: ?provider_name.Codec) catalog.Efforts {
+    var supported: catalog.Efforts = .full;
+    supported.setPresent(.persistent, if (codec) |wire| wire.reasonsPersistently() else false);
+    return supported;
+}
+
+pub fn offeredEfforts(facts: []const catalog.Entry, supported: catalog.Efforts, model: []const u8) catalog.Efforts {
+    var offered: catalog.Efforts = if (catalog.find(facts, model)) |row| row.efforts else .full;
+    offered.setPresent(.persistent, catalog.offersPersistentReasoning(model));
+    return offered.intersectWith(supported);
+}
+
 pub fn admitsReasoningEffort(facts: []const catalog.Entry, codec: ?provider_name.Codec, model: []const u8, effort: ?ReasoningEffort) bool {
-    if (effort == .persistent) {
-        if (!catalog.offersPersistentReasoning(model)) return false;
-        return if (codec) |wire| wire.reasonsPersistently() else true;
-    }
+    if (effort) |value| return offeredEfforts(facts, if (codec) |wire| codecEfforts(wire) else .full, model).contains(value);
     const row = catalog.find(facts, model) orelse return true;
-    return if (effort) |value| row.efforts.contains(value) else row.efforts.count() == 0;
+    return row.efforts.count() == 0;
 }
 
 pub fn startEffort(facts: []const catalog.Entry, codec: ?provider_name.Codec, saved: ?ReasoningEffort, model: []const u8) ?ReasoningEffort {
@@ -308,4 +317,18 @@ test "an unlisted model runs with the default context window and output limit" {
         try std.testing.expectEqual(product_defaults.unlisted_output_limit, outputLimit(selected, "gpt-5.5"));
     }
     try std.testing.expectEqual(@as(u32, 456), outputLimit(listed, "gpt-6-luna"));
+}
+
+pub fn requiresReplayAssessment(name: connection.Name, codec: provider_name.Codec, model: []const u8) bool {
+    return name.eql(provider_route.nameOf(.codex)) and codec == provider_name.Codec.hosted_replay and catalog.offersPersistentReasoning(model);
+}
+
+test "selected replay is scoped to the reviewed binding" {
+    for ([_][]const u8{ "codex", "chatgpt", "openai", "custom" }) |name| {
+        for (std.enums.values(provider_name.Codec)) |codec| {
+            const provider = connection.Name.parse(name).?;
+            try std.testing.expectEqual(std.mem.eql(u8, name, "codex") and codec == .@"openai-responses/2", requiresReplayAssessment(provider, codec, "gpt-6.3-astra"));
+            try std.testing.expect(!requiresReplayAssessment(provider, codec, "unknown"));
+        }
+    }
 }

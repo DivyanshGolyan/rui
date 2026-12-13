@@ -278,6 +278,7 @@ pub const Configuring = struct {
 };
 
 const ConfigureState = struct {
+    replay: Configure.Selection,
     saved: saved_command.Result,
     digest: [32]u8,
     answer: StoredAnswer,
@@ -1247,6 +1248,8 @@ pub const Configure = struct {
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},
+        .selection = .{.branch},
+        .history = .{.paged},
         .app_set = .{.branch},
         .app_texts = .{.branch},
         .app_records = .{.branch},
@@ -1313,6 +1316,8 @@ pub const Configure = struct {
                 inline .lane, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                 else => unreachable,
             }),
+            .selection => return t.assess(r),
+            .history => return t.selectionDecision(r, try t.state.replay.history.advance(r)),
             .app_set => return t.apply(r, .app_set),
             .app_texts => return t.apply(r, .app_texts),
             .app_records => return t.apply(r, .app_records),
@@ -1427,7 +1432,55 @@ pub const Configure = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .rejected => |code| t.refuse(r, code, null),
-            .ready => t.apply(r, null),
+            .ready => |validated| t.checkSelection(r, validated),
+        };
+    }
+
+    const Selection = union {
+        selection: struct {
+            input: replay_assessment.Input,
+            latest: latest_turn.Result = undefined,
+        },
+        history: replay_assessment.Read,
+    };
+
+    const replay_wire = @import("replay_wire.zig");
+    const replay_assessment = @import("replay_assessment.zig");
+    const latest_turn = @import("model_admission.zig").latest_turn;
+
+    noinline fn checkSelection(t: *Configure, r: *transition.Round(Configure), validated: *const configuration_domain.ValidatedConfiguration) !transition.Next(Configure) {
+        if (!validated.selection_changed) return t.apply(r, null);
+        const next = &t.reads.next;
+        const input: replay_assessment.Input = .{
+            .session = t.input.command.session.slice(),
+            .boundary = next.next_position,
+            .floor = null,
+            .binding = replay_wire.bindingOf(replay_wire.wireOf(next.provider, next.codec), next.model.slice()),
+            .codec = next.codec,
+            .effort = configuration_domain.effectiveReasoningEffort(next),
+            .purpose = .reply,
+        };
+        if (!replay_assessment.needsSelection(input)) return t.apply(r, null);
+        t.state.replay = .{ .selection = .{ .input = input } };
+        r.read(latest_turn, .{ .session = input.session }, &t.state.replay.selection.latest);
+        return .{ .round = .selection };
+    }
+
+    noinline fn assess(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
+        const input = t.state.replay.selection.input;
+        if (t.state.replay.selection.latest) |call| {
+            if (call.active and call.resolution_code == null and call.purpose == 1 and !call.host and
+                input.binding.eql(replay_wire.bindingOf(replay_wire.wireOf(call.provider, call.codec), call.model.slice())))
+                return t.refuse(r, .selection_busy, null);
+        }
+        t.state.replay = .{ .history = .{} };
+        return t.selectionDecision(r, try t.state.replay.history.start(r, input));
+    }
+
+    fn selectionDecision(t: *Configure, r: *transition.Round(Configure), decision: ?replay_assessment.Decision) !transition.Next(Configure) {
+        return switch (decision orelse return .{ .round = .history }) {
+            .allowed, .unverified_history => t.apply(r, null),
+            .incompatible_history, .incompatible_compaction => t.refuse(r, .incompatible_history, null),
         };
     }
 
@@ -3101,7 +3154,7 @@ fn messageQueue(row: *const message_observation.Row) !AcceptedMessageQueue {
 fn readMessageWork(a: *report_domain.ReadAccess, read: *report_domain.WorkRead, session_ref: []const u8, created_at: u64, state: AcceptedMessageQueue.State) !session_work.Work {
     try read.advanceFor(session_ref);
     try report_domain.readWorks(a, read[0..1]);
-    const work = try read.work(created_at, std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
+    const work = try read.observed(a.store, created_at, std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
     if (state == .processing and work.turn != state.processing.turn_id) return error.CorruptStore;
     return work;
 }

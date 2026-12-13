@@ -91,9 +91,9 @@ test("status reflects an idle Session and paused queued work", { skip }, async (
 		const session = await rui.sessions.create(spec, { idempotencyKey: "chat:status" });
 		const idle = await session.status();
 		assert.deepEqual(idle, {
-			archiveState: "active", state: "idle", since: idle.since, turn: null, operation: null, interruptTarget: null, retryOffer: null, pendingMessages: "0",
+			archiveState: "active", state: "idle", since: idle.since, turn: null, operation: null, interruptTarget: null, retryOffer: null, replayStatus: null, pendingMessages: "0",
 			canStop: false, decide: null,
-			parent: null, label: "first", model: spec.model, effort: "low", tools: ["bash"], loadedTools: ["bash"], appTools: [], permissionMode: "ask", latestOutcome: null,
+			parent: null, label: "first", model: spec.model, effort: "low", reasoningEfforts: ["low", "medium", "high", "xhigh", "max"], tools: ["bash"], loadedTools: ["bash"], appTools: [], permissionMode: "ask", latestOutcome: null,
 		});
 		assert.match(idle.since, /^[1-9][0-9]*$/);
 		await session.send("queued", { idempotencyKey: "status:message" });

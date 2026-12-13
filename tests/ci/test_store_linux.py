@@ -1,7 +1,9 @@
 import contextlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import store_linux as linux
 
@@ -47,6 +49,49 @@ class StoreLinuxTest(unittest.TestCase):
                 linux.validate(mysql | change, 'mysql')
         with self.assertRaisesRegex(ValueError, 'lost statement digests'):
             linux.validate(mysql, 'mysql', lost=1)
+
+    def test_mixed_requires_paired_mysql_metrics(self):
+        for args in [('off', 'base', 'mixed'), ('0', '', 'mixed'), ('0', 'base', 'real')]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                linux.metrics_settings(*args)
+
+    def mixed_run(self, calls):
+        return {'engine': 'mysql', 'profile': 'mixed', 'agents': 1000, 'turns': None, 'calls': calls,
+                'window': {'seconds': 90.0, 'agents': 1000, 'calls': 9000, 'calls_per_s': 100.0,
+                           'responses': {'answer': 2000, 'bash': 7000}, 'turnaround_ms': {'bash': {'n': 7000}}}, 'loop_cpu_s': 1,
+                'server': {'cpu_ms': 10, 'statements': 20}, 'commits': 1,
+                'mysql_cost': {'round_trips': 30, 'sql_bytes': 40}}
+
+    def test_mixed_requires_a_complete_window_and_live_counters(self):
+        run = self.mixed_run(9000)
+        linux.validate(run, 'mysql', workload='mixed')
+        for change in ({'turns': 2}, {'agents': 999}, {'profile': 'bench'}, {'calls': 8999}, {'window': {}},
+                       {'commits': 0}, {'loop_cpu_s': 0}, {'server': {'cpu_ms': 1, 'statements': 0}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                linux.validate(run | change, 'mysql', workload='mixed')
+        for change in ({'seconds': 89}, {'calls': 0}, {'calls': 1.5}, {'calls_per_s': 0}, {'agents': 0},
+                       {'calls_per_s': 99}, {'responses': {}}, {'turnaround_ms': {}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                linux.validate(run | {'window': run['window'] | change}, 'mysql', workload='mixed')
+        with self.assertRaises(ValueError):
+            linux.validate(run, 'mysql', lost=1, workload='mixed')
+
+    def test_cross_connection_overlaps_account_for_excluded_samples(self):
+        run = self.mixed_run(9000)
+        run['window']['turnaround_ms']['bash']['n'] -= 1
+        run['window']['flush_overlaps'] = {'bash': 1}
+        linux.validate(run, 'mysql', workload='mixed')
+        for incorrect in ({}, {'skill': 1}, {'bash': 2}):
+            run['window']['flush_overlaps'] = incorrect
+            with self.assertRaises(ValueError):
+                linux.validate(run, 'mysql', workload='mixed')
+
+    def test_accelerated_workload_accepts_different_verified_totals(self):
+        for total in (9100, 9200):
+            run = self.mixed_run(total) | {'profile': 'mixed-2x'}
+            linux.validate(run, 'mysql', workload='mixed-2x')
+            with self.assertRaises(ValueError):
+                linux.validate(run, 'mysql', workload='mixed')
 
     def test_metrics_require_a_pair_and_a_supported_added_rtt(self):
         for choice, base in [('0', ''), ('2', 'base'), ('', 'base')]:

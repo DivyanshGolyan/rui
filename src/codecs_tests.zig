@@ -534,3 +534,54 @@ test "a summary request asks for the summary after the history and forbids calls
         try std.testing.expect(std.mem.indexOf(u8, bytes, "compaction") == null);
     }
 }
+
+test "selected replay detects first-turn persistent history without any explicit effort update or base" {
+    const seed = codecs.initialCarry(.@"openai-responses/2", .persistent);
+    var carry = seed;
+    var encoder = codecs.resumeFrom(seed);
+    var buffer: [2048]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try encodeForTesting(&encoder, &carry, &.{
+        .{ .item = .history_start },
+        .{ .item = .{ .message = .user }, .handles = &.{"first"} },
+        .{ .item = .{ .operation = .persistent } },
+        .{ .item = .{ .output_open = .{ .kind = .reasoning_deadline, .phase = .unphased, .omit_reasoning_text = false } } },
+        .{ .item = .output_close, .handles = &.{"\"reason\":\"activated\",\"deadline\":\"2026-12-14T00:00:00Z\""} },
+    }, &writer);
+    for (0..3) |_| {
+        try std.testing.expectEqual(.incompatible_compaction, (codecs.ReplayPolicy{}).decide(false, carry.@"openai-responses/2".effort, true));
+        try std.testing.expectEqual(.allowed, (codecs.ReplayPolicy{}).decide(false, carry.@"openai-responses/2".effort, false));
+        encoder = codecs.resumeFrom(carry);
+        try encodeForTesting(&encoder, &carry, &.{ .{ .item = .{ .message = .user }, .handles = &.{"later"} }, .{ .item = .{ .operation = .persistent } } }, &writer);
+    }
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.buffered(), "configuration_update"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.buffered(), "\"deadline\":\"24h\""));
+}
+
+test "selected replay requires proof of activation on the selected base" {
+    const Effort = ?codec_abi.Effort;
+    const active: Effort = .persistent;
+    const medium: Effort = .medium;
+    const good = "\"reason\":\"activated\",\"deadline\":\"2026-12-13T01:41:46.123456789Z\"";
+    for ([_]?[]const u8{
+        null,                                                              "",                                                               "\"reason\":\"activated\"",                                       "\"deadline\":\"2026-12-13T01:41:46Z\"",
+        "\"reason\":\"turn_start\",\"deadline\":\"2026-12-13T01:41:46Z\"", "\"reason\":\"activated\",\"deadline\":\"2026-02-29T01:41:46Z\"", "\"reason\":\"activated\",\"deadline\":\"2026-12-13T24:41:46Z\"", good ++ ",\"reason\":\"activated\"",
+        good ++ "}",                                                       good ++ ",\"deadline\":null",
+    }) |bad| {
+        var policy: codecs.ReplayPolicy = .{};
+        try std.testing.expect(!policy.observe(active, bad));
+    }
+    var policy: codecs.ReplayPolicy = .{};
+    try std.testing.expect(!policy.observe(medium, good));
+    try std.testing.expect(policy.observe(active, good));
+    try std.testing.expectEqual(.allowed, policy.decide(false, active, false));
+    try std.testing.expectEqual(.incompatible_history, policy.decide(false, medium, false));
+    try std.testing.expectEqual(.incompatible_history, policy.decide(true, active, false));
+    try std.testing.expect(policy.observe(medium, null));
+    try std.testing.expectEqual(.incompatible_history, policy.decide(false, active, false));
+    try std.testing.expectEqual(.incompatible_history, policy.decide(true, medium, false));
+    try std.testing.expectEqual(.allowed, policy.decide(false, medium, true));
+    policy = .{};
+    try std.testing.expectEqual(.incompatible_compaction, policy.decide(true, medium, true));
+    try std.testing.expectEqual(.allowed, policy.decide(true, medium, false));
+}

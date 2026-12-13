@@ -31,6 +31,7 @@ pub const Positions = struct {
     effort: union(enum) { keep, set: effort_facts.Known, forget } = .keep,
     opened_call: u64 = 0,
     messaged: bool = false,
+    settings: ?@import("../change_ring.zig").Settings = null,
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
     context: ?struct { text: []const u8, base_position: u64 } = null,
@@ -56,6 +57,19 @@ pub const Positions = struct {
         };
         const before = self.owed_written orelse session_state.owed(folded.stored) orelse return null;
         return .{ .before = before, .after = session_state.owed(folded.state) orelse return null };
+    }
+
+    fn retryRetired(self: *const Positions) bool {
+        const folded = switch (self.claim) {
+            .folded => |*states| states,
+            .derived, .forgotten, .unread_moved => return true,
+            .unread, .underived => return false,
+        };
+        const before = session_state.openOf(folded.stored).call_id;
+        if (before == 0) return false;
+        if (before != session_state.openOf(folded.state).call_id) return true;
+        const current = folded.state.turn.?.facts;
+        return current.selected or current.current.?.attempt_ordinal != folded.stored.turn.?.facts.current.?.attempt_ordinal;
     }
 
     pub fn messageAdmitted(self: *Positions) void {
@@ -704,7 +718,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
             rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
             for (a.claims[0..a.claimed]) |*claim| {
-                a.store.touched.mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
+                a.store.touched.mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged, .settings = claim.settings, .retry_retired = claim.retryRetired() });
                 if (a.heads_read) |heads| switch (claim.claim.write()) {
                     .set => |state| heads.wrote(&claim.head.ref, state, claim.bound.handed(state.unattempted, if (state.turn) |turn| turn.facts else null)),
                     .keep, .unknown => {},

@@ -2042,3 +2042,110 @@ test "a created Session is offered read_image only where its connection's tool r
         }
     }.run);
 }
+
+test "configuration preserves settings on persistent replay conflict and saves compaction waits" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |conflicting_deadline| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+                var create = try completeConfiguration("history-create", "", workspace, "gpt-6.3-astra");
+                create.configuration.reasoning_effort.state = .value;
+                try create.configuration.reasoning_effort.value.set("high");
+                const session = (try storage.configure(&create, .{})).accepted.session;
+                try store_testing.submitTestMessage(&storage, &tmp, "history-input", "input", session.slice(), "original");
+                const reply = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                var update: wire_request.ConfigureCommand = .{ .session = session };
+                try update.key.set("history-during-reply");
+                update.configuration.reasoning_effort.state = .value;
+                try update.configuration.reasoning_effort.value.set("persistent");
+                try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+                try update.key.set("history-restore");
+                try update.configuration.reasoning_effort.value.set("high");
+                try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+                try storage.settleModelAttemptFailure(reply, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+                const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try store_testing.submitTestMessage(&storage, &tmp, "history-queued", "history-queued", session.slice(), "leave pending");
+                const pending_sql = "SELECT admission_id FROM admission WHERE session_ref=?1 AND command_key='history-queued' AND turn_id IS NULL";
+                const pending = try store_testing.queryU64(&storage, pending_sql, .{session.slice()});
+                try update.key.set("history-switch");
+                try update.configuration.reasoning_effort.value.set("persistent");
+                const waiting = try storage.configure(&update, .{});
+                try std.testing.expectEqual(protocol.ConfigurationRejection.selection_busy, waiting.rejected.code);
+                var label: wire_request.ConfigureCommand = .{ .session = session };
+                try label.key.set("history-label");
+                label.configuration.label.state = .value;
+                try label.configuration.label.value.set("working");
+                try std.testing.expectEqual(@as(u64, 4), (try storage.configure(&label, .{})).accepted.revision);
+                try store_testing.settleCompactionForTesting(&storage, &tmp, compact, if (conflicting_deadline) &.{ .compaction, .reasoning_deadline } else &.{.compaction});
+                const replay = try storage.configure(&update, .{});
+                try std.testing.expect(replay.rejected.replayed);
+                try std.testing.expectEqual(protocol.ConfigurationRejection.selection_busy, replay.rejected.code);
+                try update.key.set("history-after-settlement");
+                if (conflicting_deadline) {
+                    try std.testing.expectEqual(@as(u64, 5), (try storage.configure(&update, .{})).accepted.revision);
+                    continue;
+                }
+                const refused = try storage.configure(&update, .{});
+                try std.testing.expectEqual(protocol.ConfigurationRejection.incompatible_history, refused.rejected.code);
+                try std.testing.expect(!refused.rejected.replayed);
+                try std.testing.expect((try storage.configure(&update, .{})).rejected.replayed);
+                const after = try storage.inspectSessionForTesting(session.slice());
+                try std.testing.expectEqual(@as(u64, 4), after.revision);
+                try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .high), after.reasoning_effort);
+                try std.testing.expectEqual(@as(u64, 1), after.pending_messages);
+                try std.testing.expectEqual(pending, try store_testing.queryU64(&storage, pending_sql, .{session.slice()}));
+            }
+        }
+    }.run);
+}
+
+test "selected replay detects a failed switch and reversion only on the same binding" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |same| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var path: [protocol.max_workspace_bytes]u8 = undefined;
+                var create = try completeConfiguration("pair-create", "", try canonicalCwd(std.testing.io, &path), "gpt-6.3-astra");
+                create.configuration.reasoning_effort.state = .value;
+                try create.configuration.reasoning_effort.value.set("medium");
+                const session = (try storage.configure(&create, .{})).accepted.session;
+                try store_testing.submitTestMessage(&storage, &tmp, "pair-base", "base", session.slice(), "base");
+                const initial = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(initial, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+                const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try store_testing.settleCompactionForTesting(&storage, &tmp, compact, &.{.compaction});
+                const answer = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try store_testing.settleAnswerTestTurn(&storage, &tmp, answer, "pair-answer", &.{.{ .encoded = "ok", .decoded = "ok" }});
+                var change: wire_request.ConfigureCommand = .{ .session = session };
+                change.configuration.reasoning_effort.state = .value;
+                var first: u64 = 0;
+                for ([_][]const u8{ "high", "medium" }, [_][]const u8{ "up", "back" }, [_][]const u8{ "first-call", "second-call" }) |effort, key, msg| {
+                    try change.key.set(key);
+                    try change.configuration.reasoning_effort.value.set(effort);
+                    try std.testing.expect(try storage.configure(&change, .{}) == .accepted);
+                    try store_testing.submitTestMessage(&storage, &tmp, msg, msg, session.slice(), msg);
+                    const failed = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    if (first == 0) first = failed.operation_id;
+                    try storage.settleModelAttemptFailure(failed, .{ .uncorrelated = "provider_http_400" }, .ordinary, .{});
+                }
+                try store_testing.exec(&storage, "UPDATE model_call SET reasoning_effort='persistent' WHERE operation_id=?1", .{first});
+                try store_testing.exec(&storage, "UPDATE session_revision SET reasoning_effort='persistent' WHERE session_ref=?1 AND revision=2", .{session.slice()});
+                if (!same) try store_testing.setRevisionProviderForTesting(&storage, session.slice(), 2, "openai");
+                try change.key.set("ordinary-change");
+                try change.configuration.reasoning_effort.value.set("high");
+                const result = try storage.configure(&change, .{});
+                if (same) try std.testing.expectEqual(protocol.ConfigurationRejection.incompatible_history, result.rejected.code) else try std.testing.expect(result == .accepted);
+            }
+        }
+    }.run);
+}

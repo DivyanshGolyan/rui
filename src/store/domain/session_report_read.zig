@@ -334,6 +334,7 @@ fn runCurrent(a: *EdgeReadAccess) !void {
 }
 
 const CurrentFacts = struct {
+    model: @import("model_facts.zig").Model = .{},
     archive: archive_state.Result = null,
     instructions: content_domain.content_field.Result = null,
     output_schema: content_domain.content_field.Result = null,
@@ -395,7 +396,7 @@ noinline fn readCurrent(a: *EdgeReadAccess, session_ref: []const u8, profile: cl
     try runCurrentReads(a, session_ref, facts, pressure);
     const counted = try facts.counts.judge();
     const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange;
-    const values = try currentValues(session_ref, current, policy, facts, counted, now_ms);
+    const values = try currentValues(a.store, session_ref, current, policy, facts, counted, now_ms);
     try watched.call("current", .{ profile, &values });
     const all = std.math.maxInt(u64);
     try readLists(a, watched, .{
@@ -421,6 +422,7 @@ fn queueCurrent(a: *EdgeReadAccess, session_ref: []const u8, current: *const Cur
     if (current.output_schema_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.output_schema);
     if (current.compaction_instructions_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.compaction_instructions);
     if (current.metadata_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.metadata);
+    facts.model.read(a, current.model.slice());
     a.read(archive_state, .{ .session = session_ref }, &facts.archive);
     facts.counts.queue(a);
     _ = facts.compaction.queue(a);
@@ -454,7 +456,7 @@ fn runCurrentReads(a: *EdgeReadAccess, session_ref: []const u8, facts: *CurrentF
     }
 }
 
-fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, policy: model_capability.CompactionPolicy, facts: *CurrentFacts, counted: report_domain.SessionCounts.Counted, now_ms: u64) !session_report.Current {
+fn currentValues(store: *const store_core.Store, session_ref: []const u8, current: *const CurrentConfiguration, policy: model_capability.CompactionPolicy, facts: *CurrentFacts, counted: report_domain.SessionCounts.Counted, now_ms: u64) !session_report.Current {
     const outcome = facts.work.outcome();
 
     if (!facts.tools_found.get()) return error.CorruptStore;
@@ -466,7 +468,7 @@ fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, 
         try report_domain.sortedToolNames(if (names.row.loaded_names) |*joined| joined.slice() else null, &names.loaded);
     const declared = if (!facts.tools.app_found.get() or names.app_row.set_id == null) &.{} else try report_domain.sortedToolNames(if (names.app_row.names) |*joined| joined.slice() else null, &names.app);
     const permission_mode = try configuration_domain.permissionMode(current.permission_mode);
-    const work = try facts.work.work(current.created_at, now_ms);
+    const work = try facts.work.observed(store, current.created_at, now_ms);
     const first_message = if (facts.first_row) |*found| try report_domain.firstMessage(found) else null;
     const selected = if (facts.active.row) |*row| &row.command_key else if (facts.queued.row) |*row| &row.command_key else null;
     return .{
@@ -482,6 +484,7 @@ fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, 
         .output_reservation_override = current.output_reservation,
         .reasoning_effort = configuration_domain.effectiveReasoningEffort(current),
         .reasoning_effort_override = current.reasoning_effort,
+        .reasoning_efforts = model_capability.offeredEfforts(facts.model.facts(), model_capability.codecEfforts(current.codec), current.model.slice()),
         .revision = current.revision,
         .tools = tools,
         .loaded_tools = loaded_tools,

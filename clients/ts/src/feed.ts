@@ -9,7 +9,15 @@ import { ENDING_SIGN } from "./turn-endings.ts";
 import type { components } from "./wire.ts";
 
 type Schemas = components["schemas"];
-export function servedWork(work: Pick<Schemas["SessionWork"], "actions">): ServedWork {
+const replayStatuses = {
+	incompatible_history: true,
+	unverified_history: true,
+	context_exhausted: true,
+	compaction_unavailable: true,
+	overflow: true,
+} satisfies Record<NonNullable<ServedWork["replayStatus"]>, true>;
+
+export function servedWork(work: Pick<Schemas["SessionWork"], "actions" | "replay_status">): ServedWork {
 	if (!work || !work.actions ||
 		typeof work.actions.stop !== "boolean" || !("interrupt" in work.actions) || !("decide" in work.actions) ||
 		(work.actions.decide !== null && typeof work.actions.decide !== "string") ||
@@ -17,13 +25,17 @@ export function servedWork(work: Pick<Schemas["SessionWork"], "actions">): Serve
 			typeof work.actions.interrupt.turn !== "string" || typeof work.actions.interrupt.operation !== "string"))) {
 		throw new Error("Invalid work reply: missing served facts");
 	}
+	const replayStatus = work.replay_status ?? null;
+	if (replayStatus !== null && (typeof replayStatus !== "string" || !Object.hasOwn(replayStatuses, replayStatus))) {
+		throw new Error("Invalid work reply: invalid replay status");
+	}
 	const retryOffer = work.actions.retry_offer;
 	if (retryOffer !== undefined && retryOffer !== null &&
 		(typeof retryOffer !== "string" || !retryOffer.length || retryOffer[0] === "0" || /[^0-9]/u.test(retryOffer) ||
 			retryOffer.length > 20 || (retryOffer.length === 20 && retryOffer > "18446744073709551615"))) {
 		throw new Error("Invalid work reply: invalid retry offer");
 	}
-	return { canStop: work.actions.stop, decide: work.actions.decide,
+	return { replayStatus, canStop: work.actions.stop, decide: work.actions.decide,
 		interruptTarget: work.actions.interrupt, retryOffer: retryOffer ?? null };
 }
 

@@ -1,6 +1,6 @@
 # Sign-in and first run
 
-**Welcome to Rui** offers **ChatGPT**, **OpenAI API key**, **Anthropic** and **Custom connection**. ChatGPT offers browser and device-code methods. OpenAI API key focuses the masked key field. Custom connection focuses **Base URL** on first run.
+**Welcome to Rui** offers **ChatGPT**, **OpenAI API key**, **Anthropic API key** and **Custom connection**. ChatGPT offers browser and device-code methods. OpenAI API key focuses the masked key field. Custom connection focuses **Base URL** on first run.
 
 First run sets the initial connection for new chats. In Settings, **Add connection** offers the same choices, with **Custom connection** opening the named endpoint editor. Both **Add connection** and **Sign in again** preserve existing defaults.
 

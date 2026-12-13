@@ -38,6 +38,18 @@ Do not add a selected Operation or completion flag to a stop, a stop identifier,
 Stopping active Bash is best-effort process-group interruption.
 Edit, when built, can stop without changes before mutation; afterward Rui retains custody for safe execution, observation and cleanup, with no rollback promise.
 
+### When retained history prevents admission
+
+A saved preference can become incompatible with the history selected for the next request.
+Before starting a model call, Rui must check that selection against the requested settings, including after a restart or a change in compaction needs.
+If the connection cannot apply those settings or Rui cannot verify the required history, leave pending messages in order with their original identities and show the reason.
+A change to the settings or retained history gives the same input another chance at admission. Rui must preserve the requested effort until the user changes it.
+
+A scheduled retry must pass the same check using its frozen request. A blocked retry keeps its attempt number and leaves queued messages untouched. Changing the Session’s preference cannot change the frozen request.
+
+If compaction is unavailable, an ordinary request can proceed only while compatible and within the available context, including the output reservation.
+Keep the warning visible across an ordinary reply while pressure persists. Distinguish a queued request that cannot fit from a Turn already awaiting recovery after provider overflow.
+
 ### Failing and continuing a Turn
 
 A definitive inability to continue fails a Turn only after no unresolved Operation or effect, actionable permission or missing terminal outcome can change its meaning.

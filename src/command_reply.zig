@@ -646,7 +646,8 @@ fn parseNode(comptime tree: anytype, comptime index: usize, comptime universe: a
     inline for (fields, 0..) |child, i| {
         const field_name = comptime tree.nodes[child].name;
         if (!seen[i]) {
-            if (comptime ignored(Policy, tree.nodes[child].path)) {
+            const path = comptime tree.nodes[child].path;
+            if (comptime ignored(Policy, path) or (@hasDecl(Policy, "missingAsNull") and Policy.missingAsNull(path))) {
                 @field(value, field_name) = null;
             } else if (state.allow_missing and deferMissing(Policy, tree.nodes[child].path)) {
                 state.missing_fields = true;

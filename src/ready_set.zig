@@ -42,7 +42,27 @@ pub const Readiness = struct {
 pub const Pick = struct { session: Id, key: u64 };
 pub const ActionPick = struct { session: Id, key: u64, lane: Lane, gone: bool };
 
+pub const ReplayStatus = @import("session_work.zig").ReplayStatus;
+
+pub const Window = struct {
+    model: @import("bounded.zig").Bounded(@import("model_catalog.zig").max_model_bytes),
+    tokens: u64,
+};
+
+pub const ReplayNotice = struct {
+    window: ?Window = null,
+    frozen: bool = false,
+    status: ReplayStatus,
+    workspace: u64,
+    generation: u64,
+};
+
+fn blocks(status: ReplayStatus) bool {
+    return status != .compaction_unavailable;
+}
+
 pub const ReadySet = struct {
+    replay: std.AutoHashMapUnmanaged(Id, ReplayNotice) = .empty,
     slots: Vec(Slot) = .{},
     free: Vec(u32) = .{},
     sessions: Vec(SessionSlot) = .{},
@@ -55,6 +75,7 @@ pub const ReadySet = struct {
     pub const empty: ReadySet = .{};
 
     pub fn deinit(set: *ReadySet, gpa: std.mem.Allocator) void {
+        set.replay.deinit(gpa);
         set.deinitSlots(gpa);
         set.retrying_ids.deinit(gpa);
         set.retry_waiting_ids.deinit(gpa);
@@ -130,12 +151,91 @@ pub const ReadySet = struct {
         set.retry_waiting_ids.len = 0;
     }
 
+    pub fn replayStatus(set: *const ReadySet, id: Id) ?ReplayStatus {
+        return if (set.replay.get(id)) |notice| notice.status else null;
+    }
+
+    pub const Eviction = struct { id: Id, workspace: u64 };
+
+    pub fn putReplay(set: *ReadySet, id: Id, notice: ReplayNotice, limit: usize) ?Eviction {
+        var evicted: ?Eviction = null;
+        if (!blocks(notice.status) and set.replay.count() >= limit) {
+            var count: usize = 0;
+            var earliest: u64 = std.math.maxInt(u64);
+            var oldest: Eviction = undefined;
+            var entries = set.replay.iterator();
+            while (entries.next()) |entry| {
+                const previous = entry.value_ptr.*;
+                if (blocks(previous.status)) continue;
+                if (count == 0 or previous.generation < earliest) {
+                    earliest = previous.generation;
+                    oldest = .{ .id = entry.key_ptr.*, .workspace = previous.workspace };
+                }
+                count += 1;
+            }
+            if (count >= limit) {
+                _ = set.replay.remove(oldest.id);
+                evicted = oldest;
+            }
+        }
+        set.replay.putAssumeCapacity(id, notice);
+        return evicted;
+    }
+
+    pub fn blocked(set: *const ReadySet, id: Id) bool {
+        return if (set.replayStatus(id)) |status| blocks(status) else false;
+    }
+
+    pub fn hasReplayBlocks(set: *const ReadySet) bool {
+        var values = set.replay.valueIterator();
+        while (values.next()) |notice| if (blocks(notice.status)) return true;
+        return false;
+    }
+
+    pub fn catalogChanged(set: *ReadySet, entries: []const @import("model_catalog.zig").Entry) change_ring.Touched {
+        var affected: change_ring.Touched = .{};
+        var notices = set.replay.iterator();
+        while (notices.next()) |entry| {
+            const window = &(entry.value_ptr.window orelse continue);
+            const next: u64 = for (entries) |fact| {
+                if (window.model.eql(fact.id)) break fact.context_window orelse @import("product_defaults.zig").unlisted_context_window;
+            } else @import("product_defaults.zig").unlisted_context_window;
+            if (window.tokens == next) continue;
+            affected.touch(entry.key_ptr, entry.value_ptr.workspace);
+            set.replay.removeByPtr(entry.key_ptr);
+        }
+        return affected;
+    }
+
+    pub fn invalidateReplay(set: *ReadySet, touched: *const change_ring.Touched) bool {
+        const count = set.replay.count();
+        if (count == 0) return false;
+        if (touched.everything) {
+            set.replay.clearRetainingCapacity();
+        } else {
+            for (touched.listed(), 0..) |entry, index| {
+                const notice = set.replay.getPtr(entry.session) orelse continue;
+                if (notice.frozen) {
+                    if (!touched.retry_retired.isSet(index)) continue;
+                } else if (touched.configured.isSet(index)) {
+                    if (!touched.replay_changed.isSet(index) and !touched.messaged.isSet(index)) continue;
+                } else if (!blocks(notice.status)) continue;
+                _ = set.replay.remove(entry.session);
+            }
+        }
+        return set.replay.count() != count;
+    }
+
     pub fn pickModel(set: *const ReadySet, kind: ModelKind, admitted: Providers) ?Pick {
         var best: ?Entry = null;
         for (0..max_providers) |bucket| {
             if (!admitted.isSet(bucket)) continue;
             const items = set.models[@backingInt(kind)][bucket].slice();
-            if (items.len > 0) best = lesser(best, items[0]);
+            for (items) |item| {
+                if (set.blocked(set.slots.items[item.slot].session)) continue;
+                best = lesser(best, item);
+                break;
+            }
         }
         const found = best orelse return null;
         return .{ .session = set.slots.items[found.slot].session, .key = found.key };
@@ -165,12 +265,18 @@ pub const ReadySet = struct {
         return .{ .session = slot.session, .key = found.key, .lane = best_lane, .gone = action.gone };
     }
 
+    fn anyEligible(set: *const ReadySet, ids: []const Id) bool {
+        if (ids.len > set.replay.count()) return true;
+        for (ids) |id| if (!set.blocked(id)) return true;
+        return false;
+    }
+
     pub fn retrying(set: *const ReadySet) bool {
-        return set.retrying_ids.len > 0;
+        return set.anyEligible(set.retrying_ids.slice());
     }
 
     pub fn retryWaiting(set: *const ReadySet) bool {
-        return set.retry_waiting_ids.len > 0;
+        return set.anyEligible(set.retry_waiting_ids.slice());
     }
 
     pub fn len(set: *const ReadySet) usize {
@@ -664,4 +770,72 @@ test "ready_set keeps no Slot for retry bits and gives back what a busy spell gr
     try std.testing.expectEqual(@as(usize, 0), set.slots.items.len);
     try std.testing.expect(set.retrying() and !set.retryWaiting());
     try std.testing.expectEqual(@as(usize, busy), set.len());
+}
+
+test "native replay exclusion skips every held head and restores only changed sessions" {
+    const allocator = std.testing.allocator;
+    var set: ReadySet = .empty;
+    defer set.deinit(allocator);
+    var providers: Providers = .empty;
+    providers.set(0);
+    providers.set(1);
+    const keys = [_]u64{ 1, 2, 4, 3 };
+    for (keys, 0..) |key, index| {
+        try set.apply(allocator, sessionId(index), .{ .provider = if (index == 3) 1 else 0, .message = key, .open_turn_message = key, .continuation = key });
+    }
+    try set.replay.put(allocator, sessionId(0), .{ .status = .incompatible_history, .workspace = 1, .generation = 0 });
+    try set.replay.put(allocator, sessionId(1), .{ .status = .unverified_history, .workspace = 1, .generation = 1 });
+    try set.replay.put(allocator, sessionId(2), .{ .status = .compaction_unavailable, .workspace = 1, .generation = 2 });
+    for (std.enums.values(ModelKind)) |kind| try std.testing.expectEqual(sessionId(3), set.pickModel(kind, providers).?.session);
+    providers.unset(1);
+    try std.testing.expectEqual(sessionId(2), set.pickModel(.message, providers).?.session);
+    var changed: change_ring.Touched = .{};
+    changed.touch(&sessionId(1), 1);
+    changed.mark(null, .{ .controlled = true });
+    try std.testing.expect(set.invalidateReplay(&changed));
+    try std.testing.expect(set.replayStatus(sessionId(0)) == .incompatible_history);
+    try std.testing.expect(set.replayStatus(sessionId(2)) == .compaction_unavailable);
+    try std.testing.expectEqual(sessionId(1), set.pickModel(.message, providers).?.session);
+    var ordinary: change_ring.Touched = .{};
+    ordinary.touch(&sessionId(2), 1);
+    try std.testing.expect(!set.invalidateReplay(&ordinary));
+    ordinary.mark(&sessionId(2), .{ .settings = .initOne(.model) });
+    try std.testing.expect(set.invalidateReplay(&ordinary));
+    try std.testing.expect(set.replay.get(sessionId(2)) == null);
+    changed.everything = true;
+    try std.testing.expect(set.invalidateReplay(&changed));
+    try std.testing.expectEqual(sessionId(0), set.pickModel(.message, providers).?.session);
+}
+
+test "native replay exclusion evicts the oldest warning without releasing a blocked head" {
+    const allocator = std.testing.allocator;
+    var set: ReadySet = .empty;
+    defer set.deinit(allocator);
+    try set.replay.ensureUnusedCapacity(allocator, 4);
+    for (0..4) |i| {
+        const evicted = set.putReplay(sessionId(i), .{ .status = if (i == 0) .incompatible_history else .compaction_unavailable, .workspace = i + 10, .generation = i }, 2);
+        if (i == 3) {
+            try std.testing.expectEqual(sessionId(1), evicted.?.id);
+            try std.testing.expectEqual(@as(u64, 11), evicted.?.workspace);
+        } else try std.testing.expect(evicted == null);
+    }
+    try std.testing.expect(set.replayStatus(sessionId(0)) == .incompatible_history);
+    try std.testing.expect(set.replayStatus(sessionId(1)) == null);
+    try std.testing.expect(set.replayStatus(sessionId(3)) == .compaction_unavailable);
+}
+
+test "native replay exclusion retires the frozen request even alongside a message and settings change" {
+    var set: ReadySet = .empty;
+    defer set.deinit(std.testing.allocator);
+    const id = sessionId(0);
+    try set.replay.put(std.testing.allocator, id, .{ .frozen = true, .status = .incompatible_history, .workspace = 1, .generation = 1 });
+    var changed: change_ring.Touched = .{};
+    changed.touch(&id, 1);
+    changed.mark(&id, .{ .messaged = true });
+    try std.testing.expect(!set.invalidateReplay(&changed));
+    changed.mark(&id, .{ .settings = .initOne(.model) });
+    try std.testing.expect(!set.invalidateReplay(&changed));
+    changed.mark(&id, .{ .retry_retired = true });
+    try std.testing.expect(set.invalidateReplay(&changed));
+    try std.testing.expect(set.replayStatus(id) == null);
 }

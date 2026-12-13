@@ -32,6 +32,8 @@ pub const Rejection = enum {
     workspace_is_immutable,
     connection_is_immutable,
     connection_wire_differs,
+    incompatible_history,
+    selection_busy,
     model_is_immutable,
     revision_exhausted,
     skills_unavailable,
