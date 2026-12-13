@@ -219,7 +219,7 @@ pub const Window = struct {
         }
     };
 
-    document: Document = .{ .escaped = .{}, .quotes = true },
+    document: Document = Document.empty_feed,
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,
@@ -234,6 +234,15 @@ pub const Window = struct {
     targets: [entry_capacity]Target = undefined,
     target_count: usize = 0,
     line_rows: [byte_capacity]u32 = undefined,
+
+    pub fn initEmpty(self: *Window) void {
+        const empty: Window = .{};
+        inline for (std.enums.values(std.meta.FieldEnum(Window))) |field| switch (field) {
+            .document => self.document.initEmpty(.feed),
+            .entries, .dimensions, .tail_lines, .targets, .line_rows => {},
+            else => @field(self, @tagName(field)) = @field(empty, @tagName(field)),
+        };
+    }
 
     pub const Error = error{WindowFull};
 
@@ -1882,7 +1891,8 @@ test "feed_window variable length splices move text and styles together atomical
 }
 
 test "feed_window worst case newline scratch exact row cap empty edits and wide ordinals" {
-    var window: Window = .{};
+    var window: Window = undefined;
+    window.initEmpty();
     try window.prepend(&.{});
     try window.append(&.{});
     window.trim(0, 0);
@@ -1905,6 +1915,10 @@ test "feed_window worst case newline scratch exact row cap empty edits and wide 
     try window.append(&.{});
     try testing.expectEqualDeep(@as(?Key, .{ .position = 1 }), window.low);
     try testing.expectEqualDeep(@as(?Key, .{ .position = 9 }), window.high);
+    window.initEmpty();
+    try window.append(&.{testEntry(1, "new")});
+    try testing.expectEqualStrings("new\n", window.text(.{ .position = 1 }).bytes);
+    try testing.expectEqual(@as(u64, 1), totalRows(window.heights(test_layout)));
 }
 
 test "feed_window preserves every Document foreground slot through prepend replace and trim" {
@@ -2010,6 +2024,10 @@ test "feed_window target capacity admits whole entries atomically across trim re
     try window.prepend(&.{.{ .key = .{ .position = 1 }, .text = Text.fromDocument(&prepared), .messages = &targets }});
     try testing.expectEqual(@as(usize, 512), window.target_count);
     try testing.expectEqual(@as(u64, 9000), window.messageAt(.{ .key = .{ .position = 1 }, .offset = 0 }).?.position);
+    window.initEmpty();
+    try testing.expect(!window.openTools().rows.has(next.key));
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = Text.fromDocument(&prepared) }});
+    try testing.expect(window.messageAt(.{ .key = .{ .position = 1 }, .offset = 0 }) == null);
 }
 
 test "feed_window rows answer positionAtWith for every screen row from every first row" {

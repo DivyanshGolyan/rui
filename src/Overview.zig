@@ -429,7 +429,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     defer self.destroy();
     self.openImageStore();
     try self.restoreRelaunch();
-    const screen = try init.gpa.create(SessionScreen);
+    const screen = try @import("heap_unfilled.zig").createUnfilled(init.gpa, SessionScreen);
     defer init.gpa.destroy(screen);
     const prepared: anyerror!void = prepare: {
         self.scratch = hooks.scratch(init) catch |err| break :prepare err;
