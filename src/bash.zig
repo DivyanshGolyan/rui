@@ -252,6 +252,35 @@ pub const Scratch = struct {
     budget: ScratchBudget,
 };
 
+pub const CleanupFailure = struct {
+    err: anyerror,
+    operation: enum { unlink, ftruncate },
+    name: protocol.Bounded(96),
+
+    pub fn describe(self: *const CleanupFailure, buffer: *[144]u8) []const u8 {
+        const reason = if (self.err == error.NoSpaceLeft) "Disk full (ENOSPC)" else @errorName(self.err);
+        return std.fmt.bufPrint(buffer, "{s} {s} scratch/{s}", .{ reason, @tagName(self.operation), self.name.slice() }) catch reason;
+    }
+};
+
+fn cleanupResult(errno: std.posix.E) !void {
+    return switch (errno) {
+        .SUCCESS => {},
+        .NOSPC => error.NoSpaceLeft,
+        .NOENT => error.FileNotFound,
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
+        .BUSY, .TXTBSY => error.FileBusy,
+        .IO => error.InputOutput,
+        .ISDIR => error.IsDir,
+        .ROFS => error.ReadOnlyFileSystem,
+        .NOMEM => error.SystemResources,
+        .FBIG => error.FileTooBig,
+        .INVAL => error.NonResizable,
+        else => error.Unexpected,
+    };
+}
+
 const OwnedFile = struct {
     file: ?std.Io.File,
     readonly: ?std.Io.File = null,
@@ -278,25 +307,44 @@ const OwnedFile = struct {
             (self.cleanup_fault == .gated and faultGateActive(scratch.io, scratch.path));
     }
 
-    fn cleanup(self: *OwnedFile, scratch: Scratch) !void {
-        const io = scratch.io;
-        if (self.unlinked) {
-            if (self.published) return;
-            try self.file.?.setLength(io, 0);
-            self.close(io);
-            self.settle(scratch, .deleted);
-            return;
-        }
-        self.close(io);
-        if (self.published) return;
-        if (self.injectedCleanupFault(scratch)) return error.InjectedBashCleanupFailure;
-        var directory = try std.Io.Dir.cwd().openDir(io, scratch.path, .{});
-        defer directory.close(io);
-        directory.deleteFile(io, self.name.slice()) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
+    fn reclaim(self: *OwnedFile, scratch: Scratch, first: *?CleanupFailure) void {
+        self.cleanup(scratch) catch |err| {
+            if (first.* == null) first.* = .{ .err = err, .operation = if (self.unlinked) .ftruncate else .unlink, .name = self.name };
         };
+    }
+
+    fn cleanup(self: *OwnedFile, scratch: Scratch) !void {
+        if (self.published) return;
+        if (!self.unlinked) self.close(scratch.io);
+        if (self.injectedCleanupFault(scratch)) {
+            if (self.cleanup_fault == .gated) return cleanupResult(.NOSPC);
+            return error.InjectedBashCleanupFailure;
+        }
+        if (self.unlinked) {
+            while (true) {
+                const errno = std.posix.errno(std.c.ftruncate(self.file.?.handle, 0));
+                if (errno == .INTR) continue;
+                try cleanupResult(errno);
+                break;
+            }
+            self.close(scratch.io);
+        } else {
+            var directory = try std.Io.Dir.cwd().openDir(scratch.io, scratch.path, .{});
+            defer directory.close(scratch.io);
+            try self.unlink(directory);
+        }
         self.settle(scratch, .deleted);
+    }
+
+    fn unlink(self: *const OwnedFile, directory: std.Io.Dir) !void {
+        var buffer: [97]u8 = undefined;
+        const name = std.fmt.bufPrintSentinel(&buffer, "{s}", .{self.name.slice()}, 0) catch unreachable;
+        while (true) {
+            const errno = std.posix.errno(std.c.unlinkat(directory.handle, name, 0));
+            if (errno == .INTR) continue;
+            if (errno == .NOENT) return;
+            return cleanupResult(errno);
+        }
     }
 
     const Disposition = enum { deleted, adopted };
@@ -345,7 +393,7 @@ pub const Prepared = struct {
 
     pub fn cleanup(self: *Prepared) !void {
         self.releaseLaunchInputs();
-        return cleanupOwnedFiles(self.scratch, &.{ &self.stdout_capture, &self.stderr_capture, &self.stdin_capture });
+        if (cleanupOwnedFiles(self.scratch, &.{ &self.stdout_capture, &self.stderr_capture, &self.stdin_capture })) |failure| return failure.err;
     }
 
     pub fn takeCleanup(self: *Prepared) PreparedCleanup {
@@ -430,6 +478,10 @@ pub const PreparedCleanup = struct {
     stdin_capture: ?OwnedFile = null,
 
     pub fn cleanup(self: *PreparedCleanup, scratch: Scratch) !void {
+        if (self.reclaim(scratch)) |failure| return failure.err;
+    }
+
+    pub fn reclaim(self: *PreparedCleanup, scratch: Scratch) ?CleanupFailure {
         return cleanupOwnedFiles(scratch, &.{ &self.stdout_capture, &self.stderr_capture, &self.stdin_capture });
     }
 
@@ -446,18 +498,15 @@ pub const PreparationFailure = struct {
 fn cleanupOwnedFiles(
     scratch: Scratch,
     slots: []const *?OwnedFile,
-) !void {
-    var first_error: ?anyerror = null;
+) ?CleanupFailure {
+    var first: ?CleanupFailure = null;
     for (slots) |slot| {
         if (slot.*) |*file| {
-            file.cleanup(scratch) catch |err| {
-                if (first_error == null) first_error = err;
-                continue;
-            };
-            slot.* = null;
+            file.reclaim(scratch, &first);
+            if (file.published) slot.* = null;
         }
     }
-    if (first_error) |err| return err;
+    return first;
 }
 
 const ObservationSource = union(enum) {
@@ -650,19 +699,16 @@ pub const Execution = struct {
     }
 
     pub fn reclaim(self: *Execution, scratch: Scratch, retention: *output_retention.Queue) !void {
-        std.debug.assert(self.retired());
-        var first_error: ?anyerror = null;
-        cleanupOwnedFiles(scratch, &.{&self.stdin_capture}) catch |err| {
-            first_error = err;
-        };
         _ = retention;
-        self.stdout_capture.cleanup(scratch) catch |err| {
-            first_error = first_error orelse err;
-        };
-        self.stderr_capture.cleanup(scratch) catch |err| if (first_error == null) {
-            first_error = err;
-        };
-        if (first_error) |err| return err;
+        if (self.reclaimCaptures(scratch)) |failure| return failure.err;
+    }
+
+    pub fn reclaimCaptures(self: *Execution, scratch: Scratch) ?CleanupFailure {
+        std.debug.assert(self.retired());
+        var first = cleanupOwnedFiles(scratch, &.{&self.stdin_capture});
+        self.stdout_capture.reclaim(scratch, &first);
+        self.stderr_capture.reclaim(scratch, &first);
+        return first;
     }
 
     fn recordSignal(self: *Execution, result: BashLifecycle.SignalResult) void {
@@ -1031,7 +1077,7 @@ pub const Preparation = struct {
 
     fn ensureInput(self: *Preparation) !void {
         if (self.cleanup.stdin_capture != null) return;
-        self.cleanup.stdin_capture = try createOwnedFile(self.scratch, .@"bash-stdin", self.action_id, attempt.action_attempt_ordinal, .none);
+        self.cleanup.stdin_capture = try createOwnedFile(self.scratch, .@"bash-stdin", self.action_id, attempt.action_attempt_ordinal, cleanupFault(self.faults));
         const input = &self.cleanup.stdin_capture.?;
         const io = self.scratch.io;
         var directory = try std.Io.Dir.cwd().openDir(io, self.scratch.path, .{});
@@ -1628,6 +1674,13 @@ test "cleanup ownership transfers consume their source" {
     try std.testing.expect(cleanup.stdout_capture == null);
     try std.testing.expect(cleanup.stderr_capture == null);
     try std.testing.expectEqual(baseline, used.load(.acquire));
+}
+
+test "retained cleanup identifies volume exhaustion only for ENOSPC" {
+    try cleanupResult(.SUCCESS);
+    try std.testing.expectError(error.NoSpaceLeft, cleanupResult(.NOSPC));
+    try std.testing.expectError(error.Unexpected, cleanupResult(.BADF));
+    try std.testing.expectError(error.ReadOnlyFileSystem, cleanupResult(.ROFS));
 }
 
 test "Bash input reclamation truncates escaped readers before releasing scratch" {

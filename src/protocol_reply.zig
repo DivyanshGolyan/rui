@@ -310,6 +310,7 @@ pub const HostStatus = union(enum) {
     },
     unavailable,
     owned_unavailable,
+    fenced: @import("host_fence.zig").Status,
     incompatible,
     access_failure,
 };

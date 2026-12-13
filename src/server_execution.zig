@@ -2737,10 +2737,10 @@ fn finishBashPreparationFailure(run: *Run, slot: *ExecutionSlot, failure: *bash.
     } else if (!canonical_failure) {
         settleActionFailure(slot, .storage_failed, "Bash preparation failed.");
     }
-    failure.cleanup.cleanup(bashScratch(run)) catch |cleanup_err| {
-        retainBashPreparedCleanup(run, slot, failure.cleanup, cleanup_err);
+    if (failure.cleanup.reclaim(bashScratch(run))) |failed| {
+        retainBashPreparedCleanup(run, slot, failure.cleanup, failed);
         return;
-    };
+    }
     if (canonical_failure or run.shared.store.isFenced()) {
         run.shared.lifecycle.fenceDispatch("Bash canonical preparation", failure.cause);
     }
@@ -2753,10 +2753,10 @@ fn discardBashResources(
     resources: bash.PreparedCleanup,
 ) void {
     var cleanup = resources;
-    cleanup.cleanup(bashScratch(run)) catch |err| {
-        retainBashPreparedCleanup(run, slot, cleanup, err);
+    if (cleanup.reclaim(bashScratch(run))) |failed| {
+        retainBashPreparedCleanup(run, slot, cleanup, failed);
         return;
-    };
+    }
     finishCustodyNow(run, slot);
 }
 
@@ -2884,10 +2884,10 @@ fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
                 run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
                 var cleanup = takeBashPreparing(slot, workspace);
                 settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
-                cleanup.cleanup(bashScratch(run)) catch |cleanup_err| {
-                    retainBashPreparedCleanup(run, slot, cleanup, cleanup_err);
+                if (cleanup.reclaim(bashScratch(run))) |failed| {
+                    retainBashPreparedCleanup(run, slot, cleanup, failed);
                     continue;
-                };
+                }
                 finishCustodyNow(run, slot);
             },
             .bash => |*active| {
@@ -2993,13 +2993,13 @@ fn reclaimBash(run: *Run, slot: *ExecutionSlot, now: std.Io.Clock.Timestamp) boo
         closed.reclaim_at = retry_at;
         return false;
     }
-    active.execution.reclaim(bashScratch(run), run.shared.retention) catch |err| {
+    if (active.execution.reclaimCaptures(bashScratch(run))) |failed| {
         const first_failure = !closed.reclaim_failed;
         closed.reclaim_failed = true;
         closed.reclaim_at = retry_at;
-        if (first_failure) run.shared.lifecycle.retainDispatchFence("Bash resource reclamation", err);
+        if (first_failure) retainBashFailure(run, "Bash resource reclamation", failed);
         return first_failure;
-    };
+    }
     const binding = active.attempt.binding;
     const closing = closed.closing;
     moveSlot(run, slot, .free, {});
@@ -3008,13 +3008,18 @@ fn reclaimBash(run: *Run, slot: *ExecutionSlot, now: std.Io.Clock.Timestamp) boo
     return true;
 }
 
+fn retainBashFailure(run: *Run, phase: []const u8, failure: bash.CleanupFailure) void {
+    var buffer: [144]u8 = undefined;
+    run.shared.lifecycle.retainFailure(phase, failure.err, failure.describe(&buffer));
+}
+
 fn retainBashPreparedCleanup(
     run: *Run,
     slot: *ExecutionSlot,
     cleanup: bash.PreparedCleanup,
-    err: anyerror,
+    failure: bash.CleanupFailure,
 ) void {
-    run.shared.lifecycle.retainDispatchFence("Bash preparation cleanup", err);
+    retainBashFailure(run, "Bash preparation cleanup", failure);
     const closing = slot.bash_preparing.attempt.close();
     const work = &run.bash_work.usable()[closing.token.index];
     work.* = .{ .prepared_cleanup = cleanup };

@@ -99,7 +99,7 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
         .read => |read| switch (read) {
             .status => seen.status = switch (client.hostStatus(io, directory)) {
                 .unavailable => .unavailable,
-                .owned_unavailable => .owned_unavailable,
+                .fenced, .owned_unavailable => .owned_unavailable,
                 .access_failure => .access_failure,
                 .incompatible => .incompatible,
                 .ready => .ready,
@@ -456,7 +456,7 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
                 break :own switch (own) {
                     .ready => |*ready| .{ .ready = .{ .instance = ready.instance, .store = ready.store.slice() } },
                     .incompatible => .incompatible,
-                    .unavailable, .owned_unavailable, .access_failure => .unavailable,
+                    .fenced, .unavailable, .owned_unavailable, .access_failure => .unavailable,
                 };
             },
             .final => probe.final = if (client.observeUpgradePeer(allocator, init.io, directory, until)) |peer| final: {

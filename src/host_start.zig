@@ -3431,6 +3431,10 @@ fn preflight(init: std.process.Init, typed: Spawn, ops: Ops, settings: *hs.Setti
     };
     const status: HostStatus = if (resolved) |*paths| ops.observe(ops.context, io, paths, null) else .unavailable;
     switch (launchDecision(status, selection)) {
+        .fenced => |refusal| {
+            launchFailure(result, .setup, error.StoreAlreadyOwned, null);
+            result.outcome.failed.detail = .{ .refusal = refusal };
+        },
         .launch => return .launch,
         .ready => |ready| launchReady(result, ready, &resolved.?, true),
         .failure => |failure| launchFailure(result, failure.kind, failure.err, null),
@@ -3441,6 +3445,7 @@ fn preflight(init: std.process.Init, typed: Spawn, ops: Ops, settings: *hs.Setti
 const HostStatus = @import("protocol_reply.zig").HostStatus;
 
 const LaunchDecision = union(enum) {
+    fenced: start_report.Failure,
     launch,
     ready: @import("protocol_reply.zig").HostInfoFacts,
     failure: struct { kind: HostLaunchResult.Cause.Kind, err: anyerror },
@@ -3449,6 +3454,7 @@ const LaunchDecision = union(enum) {
 fn launchDecision(status: HostStatus, selection: std.meta.Tag(platform.ClientSelection)) LaunchDecision {
     return switch (status) {
         .ready => |ready| .{ .ready = ready },
+        .fenced => |fence| .{ .fenced = fence.refusal() },
         .incompatible => .{ .failure = .{ .kind = .incompatible, .err = error.IncompatibleHost } },
         .access_failure => .{ .failure = .{ .kind = .store_access, .err = error.StoreAccessFailed } },
         .unavailable, .owned_unavailable => switch (selection) {
@@ -3663,7 +3669,7 @@ fn observedOf(status: @import("protocol_reply.zig").HostStatus) launch_readiness
         .ready => .ready,
         .incompatible => .incompatible,
         .access_failure => .access_failure,
-        .unavailable, .owned_unavailable => .unavailable,
+        .fenced, .unavailable, .owned_unavailable => .unavailable,
     };
 }
 

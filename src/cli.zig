@@ -409,7 +409,7 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     const report_host: defaults_report.Host = if (available_store) |*paths| switch (client.hostStatusAt(init.io, paths, null)) {
         .ready => |current| .{ .ready = current.capabilities },
         .unavailable => .unavailable,
-        .owned_unavailable => .owned_unavailable,
+        .fenced, .owned_unavailable => .owned_unavailable,
         .incompatible => .incompatible,
         .access_failure => .access_failure,
     } else .store_unavailable;
@@ -1164,6 +1164,16 @@ fn writeHostStatus(io: std.Io, status: protocol_reply.HostStatus, diagnostics_di
     const writer = output.init(io, .stdout);
     try writer.print("{{\"version\":\"{s}\",\"type\":\"host_status\",\"status\":\"{s}\"", .{ protocol.wire_version, @tagName(status) });
     switch (status) {
+        .fenced => |fence| {
+            try writer.writeAll(",\"store\":");
+            try std.json.Stringify.value(fence.store.slice(), .{}, writer);
+            try writer.print(",\"instance\":\"{s}\",\"phase\":", .{&std.fmt.bytesToHex(fence.instance, .lower)});
+            try std.json.Stringify.value(fence.cause.phase.slice(), .{}, writer);
+            try writer.writeAll(",\"detail\":");
+            try std.json.Stringify.value(fence.cause.detail.slice(), .{}, writer);
+            try writer.writeAll(",\"next\":");
+            try std.json.Stringify.value(fence.cause.next(), .{}, writer);
+        },
         .ready => |ready| {
             try writer.writeAll(",\"store\":");
             try std.json.Stringify.value(ready.store.slice(), .{}, writer);
@@ -1338,6 +1348,7 @@ fn writeToolsNotice(writer: *std.Io.Writer, outcomes: []const client.ToolResult)
 fn pauseHost(io: std.Io, selected: []const u8, explicit_instance: ?protocol.InstanceId, drain_seconds: ?u32) !void {
     const target = explicit_instance orelse switch (client.hostStatus(io, selected)) {
         .ready => |ready| ready.instance,
+        .fenced => |fence| fence.instance,
         .unavailable, .owned_unavailable => {
             stderr.diagnostic("rui: no ready Host identity to pause. Ownership or completion is unconfirmed; inspect rui host status.\n", .{});
             return error.HostStopUnconfirmed;

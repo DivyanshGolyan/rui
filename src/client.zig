@@ -922,7 +922,7 @@ pub fn restartSeen(io: std.Io, paths: *const platform.Paths, status: protocol_re
     return switch (status) {
         .ready => .up,
         .unavailable => .{ .stopped = platform.StoreLease.lastStopAt(io, paths) },
-        .owned_unavailable, .incompatible, .access_failure => .held,
+        .fenced, .owned_unavailable, .incompatible, .access_failure => .held,
     };
 }
 
@@ -1889,6 +1889,9 @@ fn hostInfoFailure(err: anyerror) protocol_reply.HostStatus {
 }
 
 fn hostInfoStatus(status: u16, body: []const u8, store: ?[]const u8) protocol_reply.HostStatus {
+    if (status == 503) {
+        if (@import("host_fence.zig").parse(body, store)) |fence| return .{ .fenced = fence };
+    }
     if (status != 200) return if (host_away.unavailable(status, body) != null) .owned_unavailable else .incompatible;
     const expected = store orelse learned: {
         var memory: [protocol.max_host_info_response_bytes * 2]u8 = undefined;
@@ -1915,6 +1918,27 @@ test "a failed host-info exchange reads as an access failure, an incompatible Ho
         .{ .err = error.FileNotFound, .want = .owned_unavailable },
         .{ .err = error.Timeout, .want = .owned_unavailable },
     }) |row| try std.testing.expectEqual(row.want, std.meta.activeTag(hostInfoFailure(row.err)));
+}
+
+test "retained cleanup discovery trusts only a matching Store and a complete fenced reply" {
+    const fence = @import("host_fence.zig");
+    const store = "0123456789abcdef0123456789abcdef";
+    const instance: protocol.InstanceId = @splat(0xbc);
+    var bytes: [fence.max_bytes]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try fence.render(.{ .writer = &writer }, store, instance, .init("cleanup", "Unexpected"));
+    const body = writer.buffered();
+    for ([_]?[]const u8{ store, null }) |expected| {
+        const status = hostInfoStatus(503, body, expected);
+        try std.testing.expect(status == .fenced);
+        try std.testing.expectEqual(instance, status.fenced.instance);
+        try std.testing.expect(status.fenced.store.eql(store));
+        try std.testing.expect(status.fenced.cause.detail.eql("Unexpected"));
+        try std.testing.expect(std.mem.indexOf(u8, status.fenced.cause.next(), "disk") == null);
+    }
+    try std.testing.expect(hostInfoStatus(503, body, "different") == .incompatible);
+    try std.testing.expect(hostInfoStatus(200, body, store) == .incompatible);
+    try std.testing.expect(hostInfoStatus(503, body[0 .. body.len - 1], store) == .incompatible);
 }
 
 test "a host-info reply is ready only on 200 for the Store asked about, or for a valid Store the Host names" {
@@ -1949,6 +1973,7 @@ test "a host-info reply is ready only on 200 for the Store asked about, or for a
 pub fn resolveMysqlIdentity(io: std.Io, paths: *platform.Paths) !void {
     switch (hostStatusAt(io, paths, null)) {
         .ready => |ready| paths.store_identity = ready.store,
+        .fenced => |fence| paths.store_identity = fence.store,
         .unavailable, .owned_unavailable => return error.FileNotFound,
         .incompatible => return error.WrongWireVersion,
         .access_failure => return error.AccessDenied,
