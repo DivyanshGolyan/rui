@@ -124,6 +124,7 @@ test {
     _ = @import("access.zig");
     _ = @import("queue.zig");
     _ = @import("syncer.zig");
+    _ = @import("ticket_timing.zig");
 }
 
 pub fn testSettings(view: *TestingPage) !HistoricalSettings {

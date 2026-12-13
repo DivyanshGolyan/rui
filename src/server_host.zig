@@ -931,22 +931,29 @@ pub const Probes = struct {
         if (self.hooks.phase_trace) self.writeActionTrace(phase, binding, null);
     }
 
-    pub fn traceTicketReady(self: *Probes, binding: store_module.ActionAttemptBinding, at: u64) void {
-        self.writeActionTrace("bash_ticket_ready", binding, at);
+    pub fn traceTicketReady(self: *Probes, binding: store_module.ActionAttemptBinding, timing: store_module.TicketTiming) void {
+        self.writeActionTrace("bash_ticket_ready", binding, timing);
     }
 
-    noinline fn writeActionTrace(self: *Probes, phase: []const u8, binding: store_module.ActionAttemptBinding, at: ?u64) void {
+    noinline fn writeActionTrace(self: *Probes, phase: []const u8, binding: store_module.ActionAttemptBinding, timing: ?store_module.TicketTiming) void {
         var publication = self.beginObservation(phase, null);
         defer if (publication) |*value| value.finish();
         var trace: protocol.DiagnosticBuffer = .{};
         trace.append("{\"rui_test_phase\":") catch return;
         trace.appendJsonString(phase) catch return;
-        trace.appendFmt(",\"at_ns\":\"{d}\",\"turn\":\"{d}\",\"operation\":\"{d}\",\"action\":\"{d}\"}}", .{
-            at orelse nowNs(self.io),
+        trace.appendFmt(",\"at_ns\":\"{d}\",\"turn\":\"{d}\",\"operation\":\"{d}\",\"action\":\"{d}\"", .{
+            if (timing) |value| value.ready_ns else nowNs(self.io),
             binding.turn_id,
             binding.parent_operation_id,
             binding.action_id,
         }) catch return;
+        if (timing) |value| {
+            if (value.group) |group| {
+                inline for (comptime std.meta.fieldNames(@TypeOf(group))) |field|
+                    trace.appendFmt(",\"" ++ field ++ "\":\"{d}\"", .{@field(group, field)}) catch return;
+            }
+        }
+        trace.append("}") catch return;
         self.writeTrace(&trace, &publication);
     }
 

@@ -648,7 +648,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 rows = mysql.sql(f"SELECT response_id,operation_id FROM {mysql.database}.model_call")
                 operations = {rid: int(op) for rid, op in (row.split('\t') for row in rows.splitlines())}
                 serving.close()
-                run['bash_timing'] = bash_timing.checked(host.rui_observations.records, window, operations)
+                run['bash_timing'] = bash_timing.checked(host.rui_observations.records, window, operations, require_group=True)
         return run
 
 

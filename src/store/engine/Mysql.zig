@@ -1,5 +1,6 @@
 const std = @import("std");
 const write_batch = @import("../write_batch.zig");
+const timing = @import("../ticket_timing.zig");
 const metrics = @import("mysql_metrics.zig");
 const engine = @import("../engine.zig");
 const Store = @import("../Store.zig");
@@ -32,6 +33,7 @@ state: *State,
 
 pub const State = struct {
     connection: wire.Connection,
+    ticket_probe: if (metrics.enabled) timing.Probe else void = if (metrics.enabled) .{} else {},
     counters: if (metrics.enabled) *metrics.Counters else void = undefined,
     group: if (track_groups) metrics.Group else void = if (track_groups) .{} else {},
     testing_metrics: if (is_test) metrics.Counters else void = if (is_test) .{} else {},
@@ -526,6 +528,7 @@ fn sendPass(self: *Mysql) Failure!void {
     }
     if (!self.state.long_query and self.state.connection.batchLen() != 0) {
         self.state.countGroupBytes(self.state.connection.batchLen());
+        if (metrics.enabled and self.state.commit_result != 0) self.state.ticket_probe.mark(self.state.io, .commit_sent_ns);
         self.state.connection.sendBatch() catch return self.lost();
         if (self.state.inline_commit == .buffered) self.state.inline_commit = .sent;
         if (is_test and self.state.inline_commit == .sent and self.state.testing_drop == .after_commit) {
@@ -544,7 +547,9 @@ fn sendPass(self: *Mysql) Failure!void {
             _ = self.state.connection.next() catch {};
             self.state.connection.disconnect();
         }
+        if (metrics.enabled and commit) self.state.ticket_probe.mark(self.state.io, .commit_reply_ns);
         if (fence) try self.stepFence() else _ = try self.stepWrite();
+        if (metrics.enabled and commit) self.state.ticket_probe.mark(self.state.io, .commit_ack_ns);
         self.state.prefix_results -= 1;
         self.state.fence_result -|= 1;
         self.state.commit_result -|= 1;
@@ -690,6 +695,7 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
     if (track_groups) self.state.group.control(which);
     switch (which) {
         .begin => {
+            if (metrics.enabled) self.state.ticket_probe.begin(self.state.io);
             self.state.begin = .pending;
             self.state.last_error = .{};
             return;
@@ -734,7 +740,22 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
     if (which == .rollback) self.state.endTransaction();
 }
 
+pub fn noteTicketAsk(self: *Mysql) void {
+    if (metrics.enabled) {
+        const s = self.state;
+        s.ticket_probe.ask(s.io, s.counters.query_ns, s.counters.round_trips);
+    }
+}
+
+pub fn ticketGroup(self: *Mysql) ?timing.Group {
+    return if (metrics.enabled) self.state.ticket_probe.group else null;
+}
+
 pub fn queueCommit(self: *Mysql) Failure!void {
+    if (metrics.enabled) {
+        const s = self.state;
+        s.ticket_probe.request(s.io, s.counters.query_ns, s.counters.round_trips);
+    }
     try self.check();
     std.debug.assert(self.state.begin != .none and self.state.commit_result == 0);
     if (self.state.long_query or self.state.connection.batchLen() != 0) {

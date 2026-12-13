@@ -105,6 +105,7 @@ const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
 const Syncer = @import("syncer.zig").Syncer;
 pub const Ticket = @import("syncer.zig").Ticket;
+pub const TicketTiming = @import("ticket_timing.zig").Publication;
 pub const TicketState = enum {
     durable,
     pending,
@@ -849,7 +850,7 @@ pub const Store = struct {
     }
 
     fn landGroupTickets(self: *Store) void {
-        self.syncer().landAsked();
+        self.syncer().landGroup(if (self.engine == .mysql) self.engine.mysql.ticketGroup() else null);
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
@@ -2520,12 +2521,19 @@ pub const Store = struct {
     }
 
     pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
-        return self.queue().run(durableTicketHeld, .{self});
+        return self.durableTicketWithTiming(false);
     }
 
-    fn durableTicketHeld(self: *Store) error{StoreFenced}!Ticket {
+    pub fn durableTicketWithTiming(self: *Store, timed: bool) error{StoreFenced}!Ticket {
+        return self.queue().run(durableTicketHeld, .{ self, timed });
+    }
+
+    fn durableTicketHeld(self: *Store, timed: bool) error{StoreFenced}!Ticket {
         if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
-        if (write_batch.outlived(self.batch) and self.queue().defers()) return self.syncer().askUncommitted(self.commitGeneration());
+        if (write_batch.outlived(self.batch) and self.queue().defers()) {
+            if (timed and self.engine == .mysql) self.engine.mysql.noteTicketAsk();
+            return self.syncer().askUncommitted(self.commitGeneration());
+        }
         return self.requestDurable(.queue_observation) orelse error.StoreFenced;
     }
 
@@ -2537,8 +2545,8 @@ pub const Store = struct {
         return self.ticketStateWithTiming(ticket, null);
     }
 
-    pub fn ticketStateWithTiming(self: *Store, ticket: Ticket, ready_ns: ?*?u64) TicketState {
-        return switch (self.syncer().stateWithTiming(ticket, ready_ns)) {
+    pub fn ticketStateWithTiming(self: *Store, ticket: Ticket, publication: ?*?TicketTiming) TicketState {
+        return switch (self.syncer().stateWithTiming(ticket, publication)) {
             .given_up => .redone,
             .durable => .durable,
             .pending => if (self.isFenced()) .lost else .pending,

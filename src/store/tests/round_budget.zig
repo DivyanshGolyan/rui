@@ -131,6 +131,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../pass_plan.zig"),
         @embedFile("../queue.zig"),
         @embedFile("../syncer.zig"),
+        @embedFile("../ticket_timing.zig"),
         @embedFile("../round_order.zig"),
         @embedFile("../row_value.zig"),
         @embedFile("../schema_catalog.zig"),

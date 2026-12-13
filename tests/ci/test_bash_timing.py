@@ -136,6 +136,56 @@ class BashTiming(unittest.TestCase):
                     lines + [event(2, 'bash_parked', 900)]):
             self.assertIsNone(summarize(bad, self.window, self.ids)['selection'])
 
+    def test_group_wait_weights_only_parked_time_and_preserves_full_intervals(self):
+        self.ids = {'warm': 1, 'fast': 2, 'slow': 3}
+        self.window.all_bash.update(self.ids)
+        lines = [event(1, 'bash_direct', 990), event(1, 'model_settlement_committed', 990),
+                 event(1, 'bash_prepare_start', 991), event(1, 'bash_prepared', 992),
+                 event(1, 'bash_durable', 1010), event(1, 'bash_handoff_committed', 1011)]
+        for op, start in [(2, 1020), (3, 1040)]:
+            lines += [event(op, 'bash_no_credit', 999), event(op, 'model_settlement_committed', 999),
+                      *phases(op, start - 3)[1:]]
+        fields = dict(group_open_ns='980000000', ticket_asked_ns='990000000',
+                      commit_requested_ns='1001000000', commit_sent_ns='1002000000',
+                      commit_reply_ns='1005000000', commit_ack_ns='1007000000',
+                      other_query_ns='4000000', other_queries='3')
+        def selection(park, marks):
+            extra = [event(1, 'bash_parked', park), event(1, 'bash_ticket_ready', 1008, **marks)]
+            return summarize(lines + extra, self.window, self.ids)['selection']
+        for park, expected in [(995, [.002, .002, .006, .004, .002]), (1004, [0, 0, .002, .004, .002]),
+                               (1009, [0] * 5)]:
+            result = selection(park, fields)
+            group = result['group']
+            self.assertEqual((group['expected'], group['valid']), (1, 1))
+            self.assertEqual(group['other_queries']['mean'], 3)
+            self.assertEqual({k: v['mean'] for k, v in group['ms'].items()}, dict(
+                open_to_ask=10, ask_to_request=11, request_to_send=1, send_to_reply=3,
+                reply_to_ack=2, ack_to_ready=1, other_query=4))
+            self.assertEqual(list(group['pending_seconds'].values()), expected)
+            self.assertAlmostEqual(sum(expected), result['parked_seconds']['before_ready'])
+        for key in fields:
+            self.assertIsNone(selection(995, {k: v for k, v in fields.items() if k != key}))
+        for invalid in [dict(group_open_ns='0'), dict(ticket_asked_ns='996000000'),
+                        dict(commit_reply_ns='1001000000'), dict(commit_ack_ns='1009000000'),
+                        dict(other_queries='-1'), dict(other_query_ns='12000000'), dict(group_open_ns=None)]:
+            self.assertIsNone(selection(995, fields | invalid))
+
+    def test_group_coverage_is_optional_for_sqlite(self):
+        self.ids = {'launch': 1}
+        self.window.all_bash.add('launch')
+        lines = [event(1, 'model_admitted', 1000, requested_ns=1, acquired_ns=2, released_ns=3)]
+        lines += [event(1, phase, at) for phase, at in (
+            ('preparation_started', 1001), ('preparation_advance_started', 1002),
+            ('preparation_advance_completed', 1003), ('preparation_completed', 1004),
+            ('model_preparation_released', 1005),
+            ('bash_direct', 1100), ('bash_parked', 1107), ('bash_ticket_ready', 1109))]
+        lines += phases(1, 1100)
+        lines.append(event(1, 'provider_completion_removed', 1099, queued_after=0))
+        group = checked(lines, self.window, self.ids)['selection']['group']
+        self.assertEqual((group['expected'], group['valid']), (1, 0))
+        with self.assertRaisesRegex(ValueError, 'group'):
+            checked(lines, self.window, self.ids, require_group=True)
+
     def test_empty_stderr(self):
         self.call(1, 1100)
         result = summarize([], self.window, self.ids)
