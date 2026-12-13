@@ -42,10 +42,36 @@ pub fn takeMapped(self: *AnswerCapture) ?Mapping {
     return .{ .bytes = bytes, .budget = self.storage.budget };
 }
 
-pub fn seal(self: *AnswerCapture) !Mapping {
+pub const SealedFile = Mapping.SealedFile;
+
+pub fn seal(self: *AnswerCapture, comptime as: enum { mapped, file }) !switch (as) {
+    .mapped => Mapping,
+    .file => SealedFile,
+} {
+    return switch (as) {
+        .mapped => self.sealMapped(),
+        .file => self.sealFile(),
+    };
+}
+
+fn sealMapped(self: *AnswerCapture) !Mapping {
     try self.writer.flush();
     _ = try self.finish();
     return self.takeMapped() orelse .{ .bytes = &.{}, .budget = self.storage.budget };
+}
+
+fn sealFile(self: *AnswerCapture) !SealedFile {
+    std.debug.assert(self.mapped == null);
+    try self.writer.flush();
+    const owned: SealedFile = .{ .io = self.storage.io, .budget = self.storage.budget, .file = self.file, .length = self.length };
+    if (owned.file) |file| try self.checkLength(file);
+    self.file = null;
+    self.length = 0;
+    return owned;
+}
+
+fn checkLength(self: *const AnswerCapture, file: std.Io.File) !void {
+    if (try file.length(self.storage.io) != self.length) return error.BadCaptureLength;
 }
 
 pub fn reset(self: *AnswerCapture) void {

@@ -250,15 +250,108 @@ fn hashField(hash: *std.crypto.hash.sha2.Sha256, value: []const u8) void {
     hash.update(value);
 }
 
+pub const UnavailableServers = struct {
+    labels: Bounded(HostToolSet.max_refusal_message_bytes) = .{},
+    first: usize = 0,
+    count: usize = 0,
+    overflow: bool = false,
+
+    pub fn add(self: *UnavailableServers, label: []const u8) void {
+        self.count += 1;
+        if (self.overflow) return;
+        const before = self.labels.slice().len;
+        const offset = before + @as(usize, if (before == 0) 0 else 2);
+        if (offset + label.len > self.labels.bytes.len) {
+            self.overflow = true;
+            return;
+        }
+        if (before == 0) self.first = label.len else @memcpy(self.labels.bytes[before..offset], ", ");
+        @memcpy(self.labels.bytes[offset..][0..label.len], label);
+        self.labels.len = @intCast(offset + label.len);
+    }
+
+    fn write(self: *const UnavailableServers, out: *std.Io.Writer) !void {
+        if (self.count == 0) return;
+        if (self.count == 1) return out.print("; MCP server {s} is unavailable and may provide it", .{self.labels.slice()});
+        try out.writeAll("; MCP servers ");
+        const suffix = " are unavailable and may provide it";
+        if (self.overflow or self.labels.slice().len + suffix.len > out.unusedCapacityLen()) {
+            try out.print("{s} and {d} others", .{ self.labels.slice()[0..self.first], self.count - 1 });
+        } else try out.writeAll(self.labels.slice());
+        try out.writeAll(suffix);
+    }
+};
+
+pub const RequestedNames = struct {
+    const Match = struct { owner: Owner, digest: [32]u8 };
+    const Slot = packed struct {
+        offset: std.math.IntFittingRange(0, tool_name.max_names_bytes),
+        tag: std.math.IntFittingRange(0, @typeInfo(Owner).@"enum".field_names.len) = 0,
+    };
+    bytes: []const u8 = "",
+    count: usize = 0,
+    slots: [max_tools]Slot = undefined,
+    digests: [max_tools][32]u8 = undefined,
+
+    pub fn init(self: *RequestedNames, bytes: []const u8) void {
+        self.count = 0;
+        self.extend(bytes);
+    }
+
+    pub fn extend(self: *RequestedNames, bytes: []const u8) void {
+        var offset: usize = if (self.count == 0) 0 else self.bytes.len + 1;
+        self.bytes = bytes;
+        while (offset < bytes.len) {
+            self.slots[self.count] = .{ .offset = @intCast(offset) };
+            self.count += 1;
+            offset = (std.mem.indexOfScalarPos(u8, bytes, offset, ' ') orelse bytes.len) + 1;
+        }
+    }
+
+    fn position(self: *const RequestedNames, name: []const u8) ?usize {
+        var lo: usize = 0;
+        var hi = self.count;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const end = if (mid + 1 == self.count) self.bytes.len else self.slots[mid + 1].offset - 1;
+            switch (std.mem.order(u8, self.bytes[self.slots[mid].offset..end], name)) {
+                .eq => return mid,
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
+
+    pub fn covers(self: *const RequestedNames, name: []const u8) bool {
+        return self.position(name) != null;
+    }
+
+    pub fn save(self: *RequestedNames, name: []const u8, owner: Owner, digest: [32]u8) !void {
+        const i = self.position(name) orelse return error.CorruptStore;
+        if (self.slots[i].tag != 0) return error.CorruptStore;
+        self.slots[i].tag = 1 + @backingInt(owner);
+        self.digests[i] = digest;
+    }
+
+    fn match(self: *const RequestedNames, name: []const u8) ?Match {
+        const i = self.position(name) orelse return null;
+        if (self.slots[i].tag == 0) return null;
+        return .{ .owner = @fromBackingInt(@intCast(self.slots[i].tag - 1)), .digest = self.digests[i] };
+    }
+};
+
 pub const HostToolSet = struct {
+    requested: ?*const RequestedNames = null,
     records: []const Record,
     digests: []const [32]u8,
 
     configured_servers: []const []const u8 = &.{},
+    unavailable: ?*const UnavailableServers = null,
     apps: []const Record = &.{},
     app_digests: []const [32]u8 = &.{},
 
-    pub const Resolution = union(enum) { found: usize, app: usize, unknown_tool, mcp_server_unavailable };
+    pub const Resolution = union(enum) { found: usize, matched: RequestedNames.Match, app: usize, unknown_tool, mcp_server_unavailable };
     pub const max_refusal_message_bytes = 768;
 
     pub const MissingTool = struct {
@@ -280,30 +373,29 @@ pub const HostToolSet = struct {
 
     fn describeMissingTool(self: *const HostToolSet, name: []const u8, out: *std.Io.Writer) !void {
         try out.print("spec.tools: {s} is not a known tool", .{name});
+        if (self.unavailable) |known| return known.write(out);
+        const summary = self.unavailableServers();
+        try summary.write(out);
+    }
+
+    pub fn unavailableServers(self: *const HostToolSet) UnavailableServers {
+        var result: UnavailableServers = .{};
         var empty = self.emptyServers();
-        const first = empty.next() orelse return;
-        const second = empty.next() orelse return out.print("; MCP server {s} is unavailable and may provide it", .{first});
-        try out.print("; MCP servers {s}", .{first});
-        const after_first = out.end;
-        const suffix = " are unavailable and may provide it";
-        var others: usize = 0;
-        var next: ?[]const u8 = second;
-        while (next) |server| : (next = empty.next()) {
-            others += 1;
-            if (out.unusedCapacityLen() < ", ".len + server.len + suffix.len) {
-                while (empty.next() != null) others += 1;
-                out.end = after_first;
-                try out.print(" and {d} others", .{others});
-                break;
-            }
-            try out.print(", {s}", .{server});
-        }
-        try out.writeAll(suffix);
+        while (empty.next()) |label| result.add(label);
+        return result;
+    }
+
+    pub fn hasHost(self: *const HostToolSet, name: []const u8) bool {
+        if (self.find(name) != null) return true;
+        const queried = self.requested orelse return false;
+        return queried.match(name) != null;
     }
 
     pub fn resolve(self: *const HostToolSet, name: []const u8) Resolution {
         if (self.find(name)) |index| return .{ .found = index };
+        if (self.requested) |queried| if (queried.match(name)) |hit| return .{ .matched = hit };
         if (self.findApp(name)) |index| return .{ .app = index };
+        if (self.unavailable) |known| return if (known.count == 0) .unknown_tool else .mcp_server_unavailable;
         var empty = self.emptyServers();
         if (empty.next() != null) return .mcp_server_unavailable;
         return .unknown_tool;
@@ -1027,6 +1119,19 @@ test "MCP missing tools reports late servers and keeps long refusals within the 
     try detail.write(&writer);
     try writer.writeAll(" (mcp_server_unavailable). Nothing was started.");
     try std.testing.expectEqualStrings("spec.tools: " ++ tool ++ " is not a known tool; MCP servers " ++ @as([max_server_bytes]u8, @splat('a')) ++ " and 19 others are unavailable and may provide it (mcp_server_unavailable). Nothing was started.", writer.buffered());
+}
+
+test "MCP missing tools retain ordered empty labels only while they fit the requested name" {
+    const long = &@as([max_name_bytes]u8, @splat('z'));
+    var summary: UnavailableServers = .{};
+    summary.add("first");
+    summary.add("second");
+    const set: HostToolSet = .{ .records = &.{}, .digests = &.{}, .unavailable = &summary };
+    const short = set.missingTool(long);
+    try std.testing.expectEqualStrings("spec.tools: " ++ long ++ " is not a known tool; MCP servers first, second are unavailable and may provide it", short.text.slice());
+    for (0..1000) |_| summary.add(long);
+    const many = set.missingTool(long);
+    try std.testing.expectEqualStrings("spec.tools: " ++ long ++ " is not a known tool; MCP servers first and 1001 others are unavailable and may provide it", many.text.slice());
 }
 
 test "MCP missing tools tool set resolution covers every empty-server combination" {

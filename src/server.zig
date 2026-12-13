@@ -931,12 +931,61 @@ fn hostNeeds(observation: descriptor_limit.Observation, line_capacity: usize, se
     };
 }
 
+const SavedCatalog = struct {
+    const Capture = @import("mcp/AnswerCapture.zig");
+    const Size = struct { description: usize, schema: usize };
+
+    arena: std.mem.Allocator,
+    spool: Capture,
+    stop: ?*const std.atomic.Value(bool),
+    records: std.ArrayList(tools.Record) = .empty,
+    sizes: std.ArrayList(Size) = .empty,
+    digests: std.ArrayList([32]u8) = .empty,
+    keep: bool = false,
+
+    fn emit(self: *SavedCatalog, event: store_module.Store.SavedToolEvent) !void {
+        if (self.stop) |flag| if (flag.load(.acquire)) return error.EffectAwareShutdown;
+        switch (event) {
+            .header => |header| try self.beginRecord(header),
+            .text => |part| if (self.keep) try self.spool.sink().writeAll(part.bytes),
+            .digest => |digest| if (self.keep) try self.digests.append(self.arena, digest),
+        }
+    }
+
+    fn beginRecord(self: *SavedCatalog, header: store_module.Store.SavedToolHeader) !void {
+        self.keep = header.owner == .mcp;
+        if (!self.keep) return;
+        try self.records.append(self.arena, .{
+            .owner = header.owner,
+            .name = try self.arena.dupe(u8, header.name),
+            .remote_name = try self.arena.dupe(u8, header.remote_name),
+            .server = try self.arena.dupe(u8, header.server),
+        });
+        try self.sizes.append(self.arena, .{ .description = @intCast(header.description_len), .schema = @intCast(header.input_schema_len) });
+    }
+
+    fn restore(self: *SavedCatalog) !tools.HostToolSet {
+        var bytes = try self.spool.finish();
+        for (self.records.items, self.sizes.items) |*record, size| {
+            record.description = bytes[0..size.description];
+            bytes = bytes[size.description..];
+            record.input_schema = bytes[0..size.schema];
+            bytes = bytes[size.schema..];
+        }
+        std.debug.assert(bytes.len == 0);
+        return .{ .records = self.records.items, .digests = self.digests.items };
+    }
+};
+
 noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?*const std.atomic.Value(bool)) !void {
     var arena: std.heap.ArenaAllocator = .init(scratch);
     defer arena.deinit();
-    var saved = try storage.readHostToolSet(arena.allocator());
-    const kept: ?tools.HostToolSet = if (saved) |*found| found.toolSet() else null;
-    relist_owner.startup(io, storage, if (kept) |*value| value else null, stop) catch |err| switch (err) {
+    var window: [8192]u8 = undefined;
+    var sink: SavedCatalog = .{ .arena = arena.allocator(), .spool = .init(relist_owner.catalog_storage, &window, 0), .stop = stop };
+    defer sink.spool.reset();
+    try storage.visitSavedHostTools(scratch, &sink, SavedCatalog.emit);
+    const saved = try sink.restore();
+    relist_owner.startup(io, storage, &saved, stop) catch |err| switch (err) {
         error.Stopped => return error.EffectAwareShutdown,
         else => |other| return other,
     };
@@ -4355,7 +4404,9 @@ test "Host startup offers a clashing MCP tool under its prefix and keeps a large
         var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
         try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
-        const offered = storage.hostTools().host_tool_set;
+        var snapshot_tools = (try storage.readHostToolSet(std.testing.allocator)).?;
+        defer snapshot_tools.deinit(std.testing.allocator);
+        const offered = snapshot_tools.toolSet();
         if (large) {
             try std.testing.expectEqual(built_ins + listed_count, offered.records.len);
             try std.testing.expectEqual(@as(u64, 0), owner.status(0).left_out);
@@ -4366,6 +4417,56 @@ test "Host startup offers a clashing MCP tool under its prefix and keeps a large
             try std.testing.expectEqual(@as(u64, 0), owner.status(0).left_out);
         }
     }
+}
+
+test "Host startup recovers the last full MCP catalog when a later page fails after restart" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const Script = @import("mcp/test_server.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var transport: @import("mcp/Transport.zig") = undefined;
+    try transport.init(allocator, io, .{});
+    defer transport.deinit();
+    var body: std.Io.Writer.Allocating = .init(allocator);
+    defer body.deinit();
+    try body.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"saved\",\"description\":\"");
+    try body.writer.splatByteAll('s', 524289);
+    try body.writer.writeAll("\",\"inputSchema\":{}}]}}");
+    const full = try std.fmt.allocPrint(allocator, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.written().len, body.written() });
+    defer allocator.free(full);
+    const partial = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"partial\",\"inputSchema\":{}}],\"nextCursor\":\"more\"}}");
+    const down = "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    var used: std.atomic.Value(u64) = .init(0);
+    for ([_]bool{ false, true }) |restart| {
+        try std.testing.expectEqual(0, used.load(.acquire));
+        var script: Script = if (restart) .{ .reply = partial, .more = &.{down} } else .{ .reply = full };
+        try script.start();
+        defer script.stop();
+        var server: server_mcp_settings.Server = .{ .background_after_ms = null };
+        try server.label.set("docs");
+        var url: [128]u8 = undefined;
+        try server.transport.http.url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{script.port}));
+        try server.attach(&transport);
+        var servers = [_]server_mcp_settings.Server{server};
+        var owner = try server_mcp_relist.Relist.init(allocator, &servers, 1);
+        defer owner.deinit();
+        owner.catalog_storage.budget.used = &used;
+        var storage: store_module.Store = undefined;
+        try store_module.testing.testingStoreToolSet(&storage, &tmp, io, null);
+        defer storage.close() catch unreachable;
+        try offerMcpTools(io, allocator, &storage, &owner, null);
+        var snapshot_tools = (try storage.readHostToolSet(std.testing.allocator)).?;
+        defer snapshot_tools.deinit(std.testing.allocator);
+        const set = snapshot_tools.toolSet();
+        try std.testing.expect(set.valid());
+        try std.testing.expect(set.find("partial") == null);
+        const text = set.records[set.find("saved") orelse return error.MissingSavedTool].description;
+        try std.testing.expectEqual(524289, text.len);
+        try std.testing.expect(std.mem.allEqual(u8, text, 's'));
+        try std.testing.expectEqual(@as(usize, if (restart) 2 else 1), script.requests.load(.acquire));
+    }
+    try std.testing.expectEqual(0, used.load(.acquire));
 }
 
 test "Host startup projects MCP offers after a changed listing and restart" {
@@ -4453,7 +4554,9 @@ test "startup publishes every first list in one merge, so a tool moving between 
         var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
         defer owner.deinit();
         try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
-        const set = storage.hostTools().host_tool_set;
+        var snapshot_tools = (try storage.readHostToolSet(std.testing.allocator)).?;
+        defer snapshot_tools.deinit(std.testing.allocator);
+        const set = snapshot_tools.toolSet();
         try std.testing.expectEqualStrings(search_owner, set.records[set.find("search").?].server);
     }
 }
@@ -4483,7 +4586,7 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &servers, 1);
     defer owner.deinit();
     try offerMcpTools(std.testing.io, std.testing.allocator, &storage, &owner, null);
-    try std.testing.expect(storage.hostTools().host_tool_set.find("remote_lookup") == null);
+    try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "remote_lookup")));
     try std.testing.expectEqual(relist.Last.failed, owner.rows[0].slot.last);
 
     const description = "remote page";
@@ -4499,7 +4602,7 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     try std.testing.expectEqual(@as(?anyerror, null), publish_failure);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, &storage, retry_at));
     try std.testing.expectEqual(relist.Last.listed, owner.rows[0].slot.last);
-    try std.testing.expect(storage.hostTools().host_tool_set.find("remote_lookup") != null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "remote_lookup")));
 
     var session: protocol.Bounded(protocol.max_session_bytes) = .{};
     var cwd: [protocol.max_workspace_bytes]u8 = undefined;

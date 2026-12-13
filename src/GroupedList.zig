@@ -16,6 +16,7 @@ pub const Region = overview_view.Region;
 pub const Row = struct {
     segments: []const Segment,
     heading: bool = false,
+    date: bool = false,
     target: ?Target = null,
     alternate_target: ?Target = null,
     regions: []const Region = &.{},
@@ -118,7 +119,7 @@ const Frame = struct {
             dest.* = .{ .start = region.start +| RowInset.left, .end = region.end +| RowInset.left, .target = region.target };
         }
         const lines = try arena.dupe(List.Line, &.{segments});
-        return .{ .lines = lines, .target = built.target, .alternate_target = built.alternate_target, .regions = regions };
+        return .{ .lines = lines, .group_start = built.date, .target = built.target, .alternate_target = built.alternate_target, .regions = regions };
     }
 };
 
@@ -231,6 +232,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     const tail_rows = if (self.props.tail) |tail| @min(tail.rows, size.height) else 0;
     const room = size.height - tail_rows;
+    self.inner.group_spacing = if (room > 6) 1 else 0;
     const tail = if (self.props.tail) |pinned| try pinned.widget.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = tail_rows })) else null;
     const frame = try self.inner.drawWithScroll(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }));
     var surface = frame.surface;
@@ -943,5 +945,47 @@ test "SUI-194 a grouped list uses the inputs it was last given and drops a selec
             if (span.target) |target| if (std.meta.eql(target, hovered)) break span.row;
         } else return error.TestExpectedEqual;
         if (forget) try std.testing.expect(physical != original) else try std.testing.expectEqual(original, physical);
+    }
+}
+
+test "GroupedList dates stay with chats and leave inert gaps only between groups at regular heights" {
+    const date: Row = .{ .segments = &.{.{ .text = "Today", .style = .{} }}, .heading = true, .date = true };
+    const rows: []const Row = &.{
+        .{ .segments = &.{.{ .text = "Pinned", .style = .{} }}, .target = .{ .open = numbered(0) } },
+        date,
+        .{ .segments = &.{.{ .text = "First", .style = .{} }}, .target = .{ .open = numbered(1) } },
+        date,
+        .{ .segments = &.{.{ .text = "Second", .style = .{} }}, .target = .{ .open = numbered(2) } },
+        date,
+        .{ .segments = &.{.{ .text = "Last", .style = .{} }}, .target = .{ .open = numbered(3) } },
+    };
+    var presses: Pressed = .{};
+    var list: Self = .{ .props = .{ .rows = .of(&rows), .on_press = presses.press(), .sidebar = true } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 30, .height = 9 }, .cell_size = .{} };
+    _ = try list.widget().draw(ctx);
+    try std.testing.expectEqual(5, list.shown.end);
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    for ([_]i16{ 1, 2, 4, 5, 7, 8 }) |row| try list.widget().handleEvent(&events, leftPress(0, row));
+    try std.testing.expectEqual(0, presses.count);
+    try list.widget().handleEvent(&events, leftPress(0, 6));
+    try std.testing.expectEqualStrings(&numbered(2), &presses.targets[0].open);
+    list.forgetPosition();
+    for ([_]u16{ 6, 1, 2, 7, 8, 10 }) |height| {
+        ctx.max.height = height;
+        for ([_]u32{ 6, 4, 2, 0 }) |selected| {
+            list.props.selected = selected;
+            _ = try list.widget().draw(ctx);
+            try std.testing.expect(list.shown.first <= selected and selected < list.shown.end);
+            try std.testing.expect(list.shown_at[list.shown_at.len - 1].target != null);
+            var y: i17 = 0;
+            for (list.shown_at, 0..) |span, i| {
+                if (i > 0 and height > 6 and span.target == null) y += 1;
+                try std.testing.expectEqual(y, span.row);
+                y += 1;
+            }
+        }
     }
 }

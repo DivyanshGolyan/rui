@@ -66,7 +66,7 @@ pub fn missingToolMessage(host_tool_set: *const tool_defs.HostToolSet, code: any
     var names = tools.iterator();
     while (names.next()) |name| {
         switch (host_tool_set.resolve(name)) {
-            .found, .app => {},
+            .found, .matched, .app => {},
             .unknown_tool, .mcp_server_unavailable => return host_tool_set.missingTool(name),
         }
     }
@@ -419,6 +419,10 @@ fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads) 
         .tools = NameSelection.init(&reads.saved_tools, null),
         .loaded = NameSelection.init(&reads.saved_loaded, null),
     };
+    if (reads.configuration.tools.state == .omitted) {
+        reads.host.borrow(&reads.saved_tools);
+        reads.parent_names.tools.host = &reads.host;
+    }
     reads.parent_names.tools.queue(a, .{ .parent = reference });
     reads.parent_names.loaded.queue(a, .{ .parent = reference, .loaded = true });
 }
@@ -512,6 +516,7 @@ pub const ConfigurationReads = struct {
     missing: ?required_settings.Missing = null,
     apps: tool_set.AppSet = .{},
     lane: tool_set.LaneApps = .{},
+    host: tool_set.RequestedHost = undefined,
     lane_tools: tool_defs.HostToolSet = .{ .records = &.{}, .digests = &.{} },
     parent_apps: Bounded(tool_set.max_app_names_bytes) = .{},
     fresh: struct { row: fresh_selection_read.Row = undefined, found: store_access.Found = .missing, checked: bool = false } = .{},
@@ -539,6 +544,14 @@ pub const ConfigurationReads = struct {
         if (served.route(provider.slice()) != .unserved) return null;
         for (served.configured) |*entry| if (entry.value.name.eql(provider)) return .{ .unavailable = provider };
         return .{ .unknown = provider };
+    }
+
+    pub fn checkHost(reads: *const ConfigurationReads) !void {
+        _ = try reads.host.checked();
+    }
+
+    pub fn hostMissingTool(reads: *const ConfigurationReads, code: anytype, requested: *const command_input.ToolsField) ?tool_defs.HostToolSet.MissingTool {
+        return missingToolMessage(reads.host.checked() catch unreachable, code, requested);
     }
 
     pub fn missingTool(reads: *const ConfigurationReads, code: anytype) ?tool_defs.HostToolSet.MissingTool {
@@ -781,10 +794,11 @@ fn newReference(io: std.Io, reference: *[session_id.bytes]u8) !void {
     for (reference) |*byte| byte.* = session_id.alphabet[byte.* & 31];
 }
 
-pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configuration: *const content_custody.Configuration, reads: *ConfigurationReads) void {
+pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configuration: *const content_custody.Configuration, reads: *ConfigurationReads, host: *const store_core.HostTools) !void {
     reads.* = .{ .next = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } } };
     const creating = session.len == 0;
     reads.configuration.init(configuration);
+    reads.host.prepare(a, host, &configuration.tools);
     if (!creating) readSaved(a, session, &reads.next, &reads.found);
     if (creating and configuration.parent.state == .value) prepareParent(a, configuration.parent.value.slice(), reads);
     const instructions: ?*content_domain.Import = if (configuration.instructions.state == .value) requested: {
@@ -811,15 +825,19 @@ pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configurat
 
 const selected_names = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT tool.name FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
+    .sql = "SELECT tool.name,ht.tool_record_id IS NOT NULL AS available,coalesce(ht.remote_name,'') AS remote_name,coalesce(ht.owner,'rui') AS owner,coalesce(ht.server,'') AS server,coalesce(ht.replay,'') AS replay,coalesce(ht.restart_limit,0) AS restart_limit,coalesce(ht.wait_ms,0) AS wait_ms,hd.digest AS description,hs.digest AS input_schema " ++
+        "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
+        "LEFT JOIN tool_record ht ON ht.tool_record_id=(SELECT m.tool_record_id FROM tool_set_member m JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?4 AND t.name=tool.name) " ++
+        content_domain.Field.join("hd", "ht.description_content_id") ++ content_domain.Field.join("hs", "ht.input_schema_content_id") ++
         "WHERE member.tool_set_id=coalesce(?1,(SELECT CASE WHEN ?3=1 THEN coalesce(loaded_tool_set_id,tool_set_id) ELSE tool_set_id END FROM session WHERE session_ref=?2 AND archive_seq IS NULL)) " ++
         "AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++ " ORDER BY tool.name",
-    .Args = struct { set: ?u64 = null, parent: ?[]const u8 = null, loaded: bool = false },
-    .Row = struct { name: Bounded(tool_defs.max_name_bytes) },
+    .Args = struct { set: ?u64 = null, parent: ?[]const u8 = null, loaded: bool = false, host: u64 = 0 },
+    .Row = struct { name: Bounded(tool_defs.max_name_bytes), available: bool, remote_name: Bounded(tool_defs.max_name_bytes), owner: tool_defs.Owner, server: Bounded(tool_defs.max_server_bytes), replay: Bounded(6), restart_limit: u64, wait_ms: u64, description: ?[32]u8, input_schema: ?[32]u8 },
     .cardinality = .each,
 });
 
 const NameSelection = struct {
+    host: ?*tool_set.RequestedHost = null,
     names: *command_input.ToolsField,
     filter: ?*const command_input.ToolsField = null,
     invalid: bool = false,
@@ -830,19 +848,25 @@ const NameSelection = struct {
     }
 
     fn queue(self: *NameSelection, a: anytype, args: selected_names.Args) void {
-        a.readEach(selected_names, args, tool_name.max_tools + 1, self);
+        var bound = args;
+        if (self.host) |host| bound.host = host.id;
+        a.readEach(selected_names, bound, tool_name.max_tools + 1, self);
     }
 
     pub fn visit(self: *NameSelection, row: *const selected_names.Row) bool {
-        return self.keep(row.name.slice());
+        if (!self.keep(row.name.slice())) return false;
+        if (self.host) |host| host.appendSaved(self.names, row) catch return self.fail();
+        return true;
+    }
+
+    fn fail(self: *NameSelection) bool {
+        self.invalid = true;
+        return false;
     }
 
     fn keep(self: *NameSelection, name: []const u8) bool {
         if (self.filter) |filter| if (!filter.contains(name)) return true;
-        self.names.append(name) catch {
-            self.invalid = true;
-            return false;
-        };
+        self.names.append(name) catch return self.fail();
         return true;
     }
 };
@@ -866,6 +890,10 @@ fn loadedTools(a: anytype, request: *const Request, reads: *ConfigurationReads) 
         return loadedNames(a, request, reads);
     }
     v.names = NameSelection.init(&reads.saved_tools, null);
+    if (switching) {
+        reads.host.borrow(&reads.saved_tools);
+        v.names.host = &reads.host;
+    }
     v.names.queue(a, .{ .set = reads.next.tool_set_id });
     return .{ .round = .saved_tools };
 }
@@ -898,7 +926,8 @@ fn selectLoaded(a: anytype, request: *const Request, reads: *ConfigurationReads)
         tool_set.lookupSelection(a, &reads.loaded_tools.?);
         return .{ .round = .loaded };
     }
-    request.saved.* = .{ .names = v.loaded };
+    reads.lane_tools.requested = null;
+    request.saved.* = reads.host.savedSelection(v.loaded);
     request.saved.queue(a, reads.next.tool_set_id);
     return .{ .round = .loaded_source };
 }
@@ -931,7 +960,7 @@ pub const Request = struct {
     receipt: ?*command_reply.CreationConfiguration = null,
 };
 
-pub const ValidationRound = enum { lane, model, saved_tools, saved_loaded, loaded_source, loaded };
+pub const ValidationRound = enum { lane, declaration_host, model, saved_tools, saved_loaded, loaded_source, loaded };
 
 pub const Validation = union(enum) {
     round: ValidationRound,
@@ -949,12 +978,15 @@ const Validating = struct {
 };
 
 pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationReads, ran: ?ValidationRound) !Validation {
+    try reads.checkHost();
     const at = ran orelse return validateRequest(a, request, reads);
     switch (at) {
         .lane => return validateLane(a, request, reads),
+        .declaration_host => return afterDeclaration(a, request, reads, reads.step.validating.basis),
         .model => return validateModel(a, request, reads),
         .saved_tools => {
             try savedNames(reads);
+            if (reads.switching) reads.lane_tools = try reads.host.withApps(reads.lane_tools.apps, reads.lane_tools.app_digests);
             if (reads.switching) if (configuration_admission.toolsRejection(&reads.lane_tools, request.served, connection.Name.parse(reads.configuration.provider.value.slice()).?, &reads.saved_tools)) |rejection| return .{ .rejected = rejection };
             if (reads.configuration.loaded_tools.state != .value) return finishValidation(request, reads);
             reads.step.validating.tools = &reads.saved_tools;
@@ -1010,7 +1042,7 @@ fn declareAppTools(request: *const Request, reads: *ConfigurationReads) !?config
         },
         .declared => |declared| declared,
     };
-    for (declaration.records) |*record| if (request.tools.host_tool_set.find(record.name) != null) return .app_tool_host_clash;
+    for (declaration.records) |*record| if ((try reads.host.checked()).hasHost(record.name)) return .app_tool_host_clash;
     reads.apps.declaration = declaration;
     return null;
 }
@@ -1059,16 +1091,16 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
         if (reads.parent_names.tools.invalid or reads.parent_names.loaded.invalid) return error.CorruptStore;
         if (configuration.tools.state == .omitted) configuration.tools = &reads.saved_tools;
     }
-    if (!namesLaneTool(request.tools.host_tool_set, configuration.tools)) return validateLane(a, request, reads);
+    if (!namesLaneTool(try reads.host.checked(), configuration.tools)) return validateLane(a, request, reads);
     const app_lane: ?[]const u8 = if (next.app_lane) |*ref| ref.slice() else null;
-    if (configure_shape.laneToCheck(creating, reads.parent_lane.slice(), app_lane)) |ref| reads.lane.queue(a, ref);
+    if (configure_shape.laneToCheck(creating, reads.parent_lane.slice(), app_lane)) |ref| reads.lane.queue(a, ref, request.tools.set_id);
     return .{ .round = .lane };
 }
 
 fn namesLaneTool(host_tool_set: *const tool_defs.HostToolSet, tools: *const @FieldType(content_custody.Configuration, "tools")) bool {
     if (tools.state != .value) return false;
     var names = tools.iterator();
-    while (names.next()) |name| if (host_tool_set.find(name) == null) return true;
+    while (names.next()) |name| if (!host_tool_set.hasHost(name)) return true;
     return false;
 }
 
@@ -1093,8 +1125,21 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
         .basis => |basis| basis,
     };
     if (request.configuration.app_tools.state == .value) if (try declareAppTools(request, reads)) |code| return .{ .rejected = code };
+    if (reads.apps.declaration) |*declared| if (reads.host.checkDeclaration(a, declared.records)) {
+        reads.step = .{ .validating = undefined };
+        reads.step.validating.basis = basis;
+        return .{ .round = .declaration_host };
+    };
+    return afterDeclaration(a, request, reads, basis);
+}
+
+fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationReads, basis: configuration_admission.Basis) !Validation {
+    if (reads.host.clash) return .{ .rejected = .app_tool_host_clash };
+    const configuration = &reads.configuration;
+    const creating = request.session.len == 0;
+    const next = &reads.next;
     if (request.configuration.metadata.state == .value) if (try metadataRejection(request)) |code| return .{ .rejected = code };
-    reads.lane_tools = if (reads.apps.declaration) |*declaration| declaredLaneTools(request.tools.host_tool_set, declaration) else reads.lane.view(request.tools.host_tool_set);
+    reads.lane_tools = if (reads.apps.declaration) |*declaration| declaredLaneTools(try reads.host.checked(), declaration) else reads.lane.view(try reads.host.checked());
     parentApps(reads);
     if (creating and reads.inherits_parent) {
         if (configuration.loaded_tools.state == .omitted) {
@@ -1135,7 +1180,8 @@ fn declaredLaneTools(host: *const tool_defs.HostToolSet, declaration: *const app
     return .{
         .records = host.records,
         .digests = host.digests,
-        .configured_servers = host.configured_servers,
+        .requested = host.requested,
+        .unavailable = host.unavailable,
         .apps = declaration.records,
         .app_digests = declaration.digests,
     };

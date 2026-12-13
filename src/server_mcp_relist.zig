@@ -2,6 +2,7 @@ const std = @import("std");
 const hs = @import("host_settings.zig");
 const relist = @import("mcp/relist.zig");
 const offered = @import("mcp/offered.zig");
+const Backing = @import("mcp/RelistBacking.zig");
 const Listing = @import("mcp/Listing.zig");
 const Transport = @import("mcp/Transport.zig");
 const tools = @import("tools.zig");
@@ -26,7 +27,7 @@ pub const Relist = struct {
     seed: u64,
     rows: []Row = &.{},
     starting: bool = false,
-    current: ?Publication = null,
+    current: ?Backing = null,
     catalog_storage: Listing.Backing = if (@import("builtin").is_test) Listing.testingBacking() else undefined,
 
     io: ?std.Io = null,
@@ -216,7 +217,7 @@ pub const Relist = struct {
             }
             self.edits.clearRetainingCapacity();
         }
-        if (changed) try self.publish(store, store.hostTools().host_tool_set, null);
+        if (changed) try self.publish(store, null, null);
         self.drain(now_ms, .serving);
         return changed;
     }
@@ -273,27 +274,15 @@ pub const Relist = struct {
         self.servers.entries[index] = self.servers.entries[last];
     }
 
-    const Publication = struct {
-        arena: std.heap.ArenaAllocator,
-        fallback: @import("mcp/AnswerCapture.zig").Mapping,
-        catalogs: []Listing.Catalog,
-
-        fn deinit(self: *Publication) void {
-            for (self.catalogs) |*catalog| catalog.deinit();
-            self.fallback.deinit();
-            self.arena.deinit();
-        }
-    };
-
     const Kept = struct {
-        source: union(enum) { saved, empty, listed: *Listing.Catalog } = .saved,
+        source: union(enum) { saved, empty, listed: Backing.Range } = .saved,
         left_out: u64 = 0,
 
-        fn entries(self: Kept) ?[]const Listing.Entry {
+        fn entries(self: Kept, allocator: std.mem.Allocator, view: Backing.View) !?[]const Listing.Entry {
             return switch (self.source) {
                 .saved => null,
                 .empty => &.{},
-                .listed => |catalog| catalog.entries.items,
+                .listed => |range| try view.read(allocator, range),
             };
         }
     };
@@ -494,7 +483,7 @@ pub const Relist = struct {
                         row.held = true;
                         continue;
                     }
-                    self.publish(store, store.hostTools().host_tool_set, index) catch |err| {
+                    self.publish(store, null, index) catch |err| {
                         failure.* = err;
                         self.settle(index, .failed, now_ms);
                         return progress;
@@ -577,44 +566,43 @@ pub const Relist = struct {
         stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers.entries[index].name()});
     }
 
-    fn publish(self: *Relist, store: *store_module.Store, base: ?*const tools.HostToolSet, landed: ?usize) !void {
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        errdefer arena.deinit();
-        const memory = arena.allocator();
+    noinline fn publish(self: *Relist, store: *store_module.Store, base: ?*const tools.HostToolSet, landed: ?usize) !void {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
+        const view: Backing.View = if (self.current) |old| try old.view() else .{};
+        defer view.deinit();
         const sources = try scratch.allocator().alloc(offered.Source, self.servers.len);
         for (self.servers.slice(), sources, 0..) |server, *source, index| {
             const row = &self.rows[index];
             const pending = if (row.held or landed == index) row.pending else null;
             source.* = .{
                 .server = server.name(),
-                .listed = if (pending) |list| list.listed() else row.kept.entries(),
+                .listed = if (pending) |list| list.listed() else try row.kept.entries(scratch.allocator(), view),
                 .listed_left_out = if (pending) |list| list.leftOut() else row.kept.left_out,
             };
         }
         var report: offered.Report = .{};
-        const published = try offered.publish(scratch.allocator(), memory, base, sources, &report, self.catalog_storage);
-        errdefer published.payload.deinit();
+        const published = try offered.publish(scratch.allocator(), scratch.allocator(), base, sources, &report);
         for (report.drops) |drop| stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.servers.entries[drop.source].name(), drop.name, drop.reason.text() });
-        const catalogs = try memory.alloc(Listing.Catalog, self.servers.len);
-        const owned = try memory.create(tools.HostToolSet);
-        owned.* = published.set;
-        try store_module.opening.saveHostToolSet(store, owned);
-
-        for (self.rows[0..self.servers.len], catalogs, 0..) |*row, *catalog, index| {
-            if (row.held or landed == index) {
-                const list = row.pending.?;
-                catalog.* = list.takeCatalog();
-                row.kept.left_out = list.leftOut();
-            } else if (row.kept.source == .listed) {
-                catalog.* = row.kept.source.listed.take();
-            } else {
-                catalog.* = .init(self.allocator, self.catalog_storage);
-                continue;
+        var window: [8192]u8 = undefined;
+        var builder = Backing.Builder.init(self.catalog_storage, &window);
+        defer builder.deinit();
+        const next = try scratch.allocator().alloc(Kept, sources.len);
+        for (sources, next) |source, *kept| {
+            var restored: std.ArrayList(Listing.Entry) = .empty;
+            if (source.listed == null and base != null) {
+                for (published.records) |*record| {
+                    if (record.owner != .mcp or !std.mem.eql(u8, record.server, source.server)) continue;
+                    try restored.append(scratch.allocator(), .{ .name = record.remoteName(), .description = record.description, .input_schema = record.input_schema });
+                }
             }
-            row.kept.source = .{ .listed = catalog };
+            const entries = source.listed orelse restored.items;
+            kept.* = .{ .left_out = source.listed_left_out, .source = if (entries.len == 0) .empty else .{ .listed = try builder.append(entries) } };
         }
+        const backing = try builder.finish();
+        errdefer backing.deinit();
+        try store_module.opening.saveHostToolSet(store, &published);
+        for (self.rows[0..self.servers.len], next) |*row, kept| row.kept = kept;
         self.lock();
         for (report.servers, 0..) |counts, index| {
             self.rows[index].view.status.tools = counts.tools;
@@ -623,7 +611,7 @@ pub const Relist = struct {
         }
         self.unlock();
         if (self.current) |*previous| previous.deinit();
-        self.current = .{ .arena = arena, .fallback = published.payload, .catalogs = catalogs };
+        self.current = backing;
     }
 };
 
@@ -683,11 +671,14 @@ test "a re-list of one server decides every server's names from the lists now in
     _ = owner.ask(0);
     _ = owner.ask(1);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expectEqualStrings("docs", storage.hostTools().host_tool_set.records[storage.hostTools().host_tool_set.find("search").?].server);
+    var observed = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer observed.deinit();
+    const initial = (try storage.readHostToolSet(observed.allocator())).?.toolSet();
+    try std.testing.expectEqualStrings("docs", initial.records[initial.find("search").?].server);
 
     _ = owner.ask(1);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    var set = storage.hostTools().host_tool_set;
+    var set = (try storage.readHostToolSet(observed.allocator())).?.toolSet();
     try std.testing.expectEqual(@as(?usize, null), set.find("search"));
     try std.testing.expectEqualStrings("docs", set.records[set.find("docs__search").?].server);
     try std.testing.expectEqualStrings("notes", set.records[set.find("notes__search").?].server);
@@ -697,7 +688,7 @@ test "a re-list of one server decides every server's names from the lists now in
     owner.rows[0].kept.left_out = std.math.maxInt(u32);
     _ = owner.ask(1);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    set = storage.hostTools().host_tool_set;
+    set = (try storage.readHostToolSet(observed.allocator())).?.toolSet();
     try std.testing.expectEqual(0, owner.status(0).tools);
     try std.testing.expectEqual(4_294_967_296, owner.status(0).left_out);
     try std.testing.expectEqual(4_294_967_296, owner.inspectServer("docs").?.left_out);
@@ -705,7 +696,7 @@ test "a re-list of one server decides every server's names from the lists now in
 
     _ = owner.ask(1);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    set = storage.hostTools().host_tool_set;
+    set = (try storage.readHostToolSet(observed.allocator())).?.toolSet();
     try std.testing.expectEqualStrings("docs", set.records[set.find("search").?].server);
     try std.testing.expectEqual(@as(?usize, null), set.find("docs__search"));
     try std.testing.expectEqual(1, owner.status(0).tools);
@@ -749,8 +740,8 @@ test "re-list folds asks made during a list into one more list" {
     try std.testing.expectEqual(@as(u64, 3), owner.rows[0].slot.finished);
     try std.testing.expectEqual(@as(?anyerror, null), failure);
     try std.testing.expectEqual(@as(usize, 2), script.requests.load(.acquire));
-    try std.testing.expect(storage.hostTools().host_tool_set.find("beta") != null);
-    try std.testing.expect(storage.hostTools().host_tool_set.find("alpha") == null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta")));
+    try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "alpha")));
 }
 
 test "a list in flight keeps its generation: an ask made mid-list waits for the next list" {
@@ -811,7 +802,7 @@ test "a list in flight keeps its generation: an ask made mid-list waits for the 
     try std.testing.expectEqual(@as(?anyerror, null), reaching.failure);
     try std.testing.expectEqual(@as(u64, 2), owner.status(0).finished);
     try std.testing.expectEqual(@as(usize, 2), script.requests.load(.acquire));
-    try std.testing.expect(storage.hostTools().host_tool_set.find("beta") != null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta")));
 }
 
 test "MCP threaded status reads keep wide counts paired across catalog publications" {
@@ -882,12 +873,14 @@ test "MCP threaded status reads keep wide counts paired across catalog publicati
         errdefer for (&reader.rounds) |*round| round.published.set(std.testing.io);
         for (&reader.rounds, 0..) |*round, index| {
             const next = Reader.expected(index);
-            var catalog = Listing.Catalog.init(std.testing.allocator, Listing.testingBacking());
-            defer catalog.deinit();
-            try catalog.entries.appendSlice(std.testing.allocator, entries[0..@intCast(next.tools)]);
-            owner.rows[0].kept = .{ .source = .{ .listed = &catalog }, .left_out = next.left_out };
+            var records: [entries.len]tools.Record = undefined;
+            for (&records, entries) |*record, entry| record.* = .{ .name = entry.name, .owner = .mcp, .server = "docs", .input_schema = entry.input_schema };
+            var digests: [entries.len][32]u8 = undefined;
+            for (&records, &digests) |*record, *digest| digest.* = tools.recordDigest(record);
+            const saved: tools.HostToolSet = .{ .records = records[0..@intCast(next.tools)], .digests = digests[0..@intCast(next.tools)] };
+            owner.rows[0].kept = .{ .left_out = next.left_out };
             round.ready.waitUncancelable(std.testing.io);
-            try owner.publish(&storage, null, null);
+            try owner.publish(&storage, &saved, null);
             round.published.set(std.testing.io);
         }
     }
@@ -932,13 +925,13 @@ test "published status follows each list and keeps its tool count through a fail
     const second = owner.ask(0);
     try serviceUntilFinishedQuietly(&owner, &storage, second);
     try std.testing.expectEqual(relist.Status{ .state = .waiting, .last = .failed, .finished = 2, .tools = 1, .left_out = 0 }, owner.status(0));
-    try std.testing.expect(storage.hostTools().host_tool_set.find("alpha") != null);
-    try std.testing.expect(storage.hostTools().host_tool_set.find("unpublished") == null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "alpha")));
+    try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "unpublished")));
 
     const third = owner.ask(0);
     try serviceUntilFinished(&owner, &storage, third);
     try std.testing.expectEqual(relist.Status{ .state = .idle, .last = .listed, .finished = 3, .tools = 2, .left_out = 0 }, owner.status(0));
-    try std.testing.expect(storage.hostTools().host_tool_set.find("beta") != null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta")));
 }
 
 fn serviceUntilFinishedQuietly(owner: *Relist, storage: *store_module.Store, generation: u64) !void {
@@ -1011,7 +1004,7 @@ test "EXR-70 a list with a ttlMs re-lists once the clock passes its deadline, no
 
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, deadline));
     try std.testing.expectEqual(@as(usize, 2), script.requests.load(.acquire));
-    try std.testing.expect(storage.hostTools().host_tool_set.find("search") != null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "search")));
 }
 
 test "EXR-70 a list without a ttlMs never re-lists by time" {
@@ -1064,7 +1057,7 @@ test "EXR-70 startup sets the deadline of a list that lands before the Host serv
     try owner.startup(io, &storage, null, null);
     try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
     try std.testing.expect(owner.wakeAt() != null);
-    try std.testing.expect(storage.hostTools().host_tool_set.find("search") != null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "search")));
 }
 
 test "EXR-70 each ttl cycle of one list draws its own jitter" {
@@ -1166,7 +1159,7 @@ fn listenUntil(owner: *Relist, storage: *store_module.Store, now_ms: u64, script
             if (drive.script.requests.load(.acquire) != drive.want.requests) return false;
             if (drive.want.opens) |opens| if (drive.listening.opens.load(.acquire) != opens) return false;
             if (drive.want.state) |state| if (drive.owner.rows[0].listen.line.state != state) return false;
-            if (drive.want.tool) |tool| if (drive.storage.hostTools().host_tool_set.find(tool) == null) return false;
+            if (drive.want.tool) |tool| if (!(store_module.testing.hasHostTool(drive.storage, tool) catch unreachable)) return false;
             return true;
         }
     };
@@ -1495,7 +1488,9 @@ test "live MCP from empty startup keeps a working target on failed replacement a
         try std.testing.expectEqual(.connecting, owner.inspectServer("docs").?.status);
         try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
         const snapshot = owner.inspectServer("docs").?;
-        const set = storage.hostTools().host_tool_set;
+        var snapshot_tools = (try storage.readHostToolSet(std.testing.allocator)).?;
+        defer snapshot_tools.deinit(std.testing.allocator);
+        const set = snapshot_tools.toolSet();
         try std.testing.expectEqual(1, snapshot.tools);
         try std.testing.expectEqual(i != 2, set.find("before") != null);
         try std.testing.expectEqual(i == 2, set.find("after") != null);
@@ -1515,7 +1510,7 @@ test "live MCP from empty startup keeps a working target on failed replacement a
     try std.testing.expect(owner.inspectServer("docs") == null);
     try std.testing.expect(connections.find("docs") == null);
     try std.testing.expectEqual(records.len, custody.admissionLimit());
-    try std.testing.expect(storage.hostTools().host_tool_set.find("after") == null);
+    try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "after")));
     try std.testing.expectEqualStrings("docs", asked[0].server.slice());
 }
 
@@ -1558,7 +1553,7 @@ test "live MCP stdio removal retires the child and preserves a second server's l
     child.args.entries = &args;
     try owner.reconcile(settings, "local", false);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expect(storage.hostTools().host_tool_set.find("local_tool") != null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "local_tool")));
     const Script = @import("mcp/test_server.zig");
     var web: Script = .{ .reply = listReply(&.{"web_tool"}), .more = &.{listReply(&.{"web_again"})} };
     try web.start();
@@ -1567,15 +1562,15 @@ test "live MCP stdio removal retires the child and preserves a second server's l
     try hs.assign(settings, gpa, "tools.mcp.web.url", try std.fmt.bufPrint(&buffer, "http://127.0.0.1:{d}/mcp", .{web.port}), checks, &failure);
     try owner.reconcile(settings, "web", false);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expect(storage.hostTools().host_tool_set.find("web_tool") != null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "web_tool")));
     const asked = try owner.askAll(gpa, "web");
     defer gpa.free(asked);
     try std.testing.expectEqual(1, asked.len);
     settings.deinit();
     try owner.reconcile(settings, "local", false);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expect(storage.hostTools().host_tool_set.find("local_tool") == null);
-    try std.testing.expect(storage.hostTools().host_tool_set.find("web_again") != null);
+    try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "local_tool")));
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "web_again")));
     const poll = @import("test_poll");
     try poll.waitUntil(io, poll.after(io, .fromSeconds(5)), &owner, struct {
         fn reaped(live: *Relist) bool {
@@ -1709,10 +1704,10 @@ test "MCP cancelling a refresh between pages releases only staged data and keeps
         var saved = (try storage.readHostToolSet(allocator)).?;
         defer saved.deinit(allocator);
         const durable = saved.toolSet();
-        const current = storage.hostTools().host_tool_set;
+        const current = durable;
         try std.testing.expect(current.valid());
         try std.testing.expect(current.find("prior") != null and current.find("staged") == null);
-        try std.testing.expectEqualSlices([32]u8, current.digests, durable.digests);
+        try std.testing.expectEqual(1, owner.inspectServer("docs").?.tools);
     }
     try std.testing.expectEqual(0, used.load(.acquire));
 }

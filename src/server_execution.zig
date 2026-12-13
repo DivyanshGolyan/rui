@@ -7148,8 +7148,8 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     try std.testing.expect(!storage.isFenced());
 
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expect(storage.hostTools().host_tool_set.find("beta") != null);
-    try std.testing.expect(storage.hostTools().host_tool_set.find("gamma") == null);
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta")));
+    try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "gamma")));
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try testing.settleItemsForTesting(&storage, &tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
     var search_cwd: [protocol.max_workspace_bytes]u8 = undefined;
@@ -7861,7 +7861,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
 
     try owner.startup(io, &storage, null, null);
-    try std.testing.expect(storage.hostTools().host_tool_set.find("beta") == null);
+    try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "beta")));
 
     const Drive = struct {
         run: *Run,
@@ -7872,7 +7872,7 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
         fn reached(drive: *@This()) bool {
             _ = serviceRelist(drive.run);
             if (drive.listening.opens.load(.acquire) < 1) return false;
-            if (drive.target) |name| return drive.storage.hostTools().host_tool_set.find(name) != null;
+            if (drive.target) |name| return store_module.testing.hasHostTool(drive.storage, name) catch unreachable;
             return false;
         }
     };

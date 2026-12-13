@@ -153,6 +153,7 @@ test {
     _ = @import("mcp/Listing.zig");
     _ = @import("mcp/offered.zig");
     _ = @import("mcp/relist.zig");
+    _ = @import("mcp/RelistBacking.zig");
     _ = @import("mcp/Request.zig");
     _ = @import("mcp/test_server.zig");
     _ = @import("mcp/test_server_listen_test.zig");
