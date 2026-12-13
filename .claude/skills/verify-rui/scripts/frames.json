@@ -2535,7 +2535,7 @@
       "first_run": true,
       "steps": [
         {"wait": "Custom connection"},
-        {"mouse": {"at": "Custom connection", "do": "click"}},
+        {"keys": ["Up", "Enter"]},
         {"wait": "Base URL"},
         {"text": "fixture.invalid"},
         {"wait": "fixture.invalid"}
@@ -6132,7 +6132,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Custom connection"},
-        {"mouse": {"at": "Custom connection", "do": "click"}},
+        {"keys": ["Up", "Enter"]},
         {"wait": "Add custom endpoint"}
       ],
       "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Save connection", "Test connection"],

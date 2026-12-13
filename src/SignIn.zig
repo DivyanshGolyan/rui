@@ -612,7 +612,7 @@ fn keyEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, key: vaxis.
     const shown = self.layout.drawn.shown();
     const focus: sign_in_keys.Focus = .{
         .field = shown.activeField(self.state, self.task.thread != null),
-        .action = shown.focusedAction(self.state),
+        .action = self.layout.drawn.keyboardAction(self.state),
         .copy = self.layout.drawn.copy,
         .done = self.state.leavesOnEnter(),
     };
@@ -923,7 +923,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
                 const linked = @import("ConversationViewport.zig").linkedSegment(rows.items[target_.index].value, look.ground, action.open);
                 for (@min(Panel.value_column, Panel.valueEnd(width))..Panel.valueEnd(width)) |col| child.buffer[@as(usize, target_.row) * width + col].link = linked.link;
             }
-            try hits.append(a, .{ .row = @intCast(origin.row + target_.row), .start = @intCast(origin.col + target_.start), .end = @intCast(origin.col + target_.end), .action = action });
+            try hits.append(a, .{ .row = @intCast(origin.row + target_.row), .start = @intCast(origin.col + target_.start), .end = @intCast(origin.col + target_.end), .control = if (field) rows.items[target_.index].control else null, .action = action });
         }
     }
     if (height <= 2) {
@@ -2499,5 +2499,32 @@ test "Sign-in provider names remain complete in both choosers at narrow and wide
         const surface = try testingDraw(&page, arena.allocator(), width, 30);
         const text = try testingText(surface, arena.allocator());
         for ([_][]const u8{ "ChatGPT  ", "OpenAI API key  ", "Custom connection  " }) |label| try std.testing.expect(std.mem.indexOf(u8, text, label) != null);
+    };
+}
+
+test "Sign-in keyboard can choose a visible provider before the highlight redraws" {
+    const Owner = struct {
+        opened: bool = false,
+        fn custom(raw: *anyopaque, _: *vxfw.EventContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.opened = true;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]core.Entry{ .onboarding, .{ .add = .{ .named = true } } }) |entry| for ([_]u16{ 40, 140 }) |width| {
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        var owner: Owner = .{};
+        var page: Self = .{ .state = .init(entry), .userdata = &owner, .on_custom = Owner.custom };
+        defer page.closeForm();
+        _ = try testingDraw(&page, ctx.alloc, width, 30);
+        const moves = std.mem.indexOfScalar(core.Control, page.state.controls(), .custom).?;
+        for (0..moves) |_| try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        if (entry == .add) {
+            try std.testing.expect(owner.opened);
+        } else {
+            try std.testing.expect(page.state.current() == .api and page.state.destination == .custom);
+        }
     };
 }
