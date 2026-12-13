@@ -36,6 +36,7 @@ pub const View = struct {
     queued: ?queued_line.Waiting = null,
     local_queued: ?queued_line.Waiting = null,
     queued_note: ?Say = null,
+    replay_status: ?@import("session_work.zig").ReplayStatus = null,
     method: vaxis.gwidth.Method = .unicode,
     script: glyphs.Script = .unicode,
     styles: Styles = .{},
@@ -111,10 +112,11 @@ const Plan = struct {
     queued: bool,
     local_queued: bool,
     queued_note_rows: usize,
+    replay_rows: usize = 0,
     bubble_height: usize = bubble_rows,
 
     fn rows(self: Plan) usize {
-        return self.group.rows + @intFromBool(self.work_row) + bubbles(self) + self.queued_note_rows;
+        return self.group.rows + @intFromBool(self.work_row) + bubbles(self) + self.queued_note_rows + self.replay_rows;
     }
 
     fn bubbles(self: Plan) usize {
@@ -140,8 +142,7 @@ fn noteLead(self: *const Self, note: Say) usize {
     return session_line.cells(note.sign(), self.view.method);
 }
 
-fn noteRows(self: *const Self, width: usize) ?usize {
-    const note = self.view.queued_note orelse return 0;
+fn noteRows(self: *const Self, width: usize, note: Say) ?usize {
     const room = width -| noteIndent(width);
     var remaining = note.words;
     var count: usize = 0;
@@ -173,10 +174,13 @@ fn callGroup(self: *const Self, call: usize, room: usize) Group {
 fn plan(self: *const Self, height: usize, width: usize) Plan {
     const call = self.tailCall();
     var result: Plan = .{ .call = call, .work_row = self.view.work != null and call == null, .queued = self.view.queued != null, .local_queued = self.view.local_queued != null, .queued_note_rows = 0 };
-    const note_rows = if (result.queued or result.local_queued) self.noteRows(width) orelse 0 else 0;
+    const note = if (result.queued or result.local_queued) self.view.queued_note else null;
+    const note_rows = if (note) |local| self.noteRows(width, local) orelse 0 else 0;
+    const replay_rows = if (self.view.replay_status) |status| self.noteRows(width, .attention(status.guidance())) orelse 0 else 0;
     const tail = @as(usize, @intFromBool(call != null or result.work_row));
-    if (tail + result.bubbles() + note_rows > height) result.bubble_height = 1;
-    if (call) |index| result.group = self.callGroup(index, height -| result.bubbles());
+    if (tail + result.bubbles() + note_rows + replay_rows > height) result.bubble_height = 1;
+    if (replay_rows <= height -| result.bubbles() -| tail) result.replay_rows = replay_rows;
+    if (call) |index| result.group = self.callGroup(index, height -| result.bubbles() -| result.replay_rows);
     result.queued_note_rows = if (note_rows <= height -| result.rows()) note_rows else 0;
     return result;
 }
@@ -243,8 +247,12 @@ fn draw(raw: *anyopaque, frame: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
         defer index += @intCast(kept.bubble_height);
         try self.drawBubble(ctx, surface, waiting, @as(i32, index) - skip, kept.bubble_height);
     };
-    if (kept.queued_note_rows != 0) {
-        const note = self.view.queued_note.?;
+    const notes = [_]?Say{
+        if (kept.queued_note_rows != 0) self.view.queued_note else null,
+        if (kept.replay_rows != 0) .attention(self.view.replay_status.?.guidance()) else null,
+    };
+    for (notes) |maybe| {
+        const note = maybe orelse continue;
         var remaining = note.words;
         const indent: u16 = @intCast(noteIndent(width));
         var first = true;
@@ -533,6 +541,40 @@ fn separateQueueDomain() !void {
     try std.testing.expect(!block.noteVisible());
 }
 
+fn replayStatusDomain() !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var block: Self = .{};
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 8 }, .cell_size = .{} };
+    for (std.enums.values(@import("session_work.zig").ReplayStatus)) |status| {
+        for ([_]bool{ false, true }) |queued| {
+            block.present(.{ .replay_status = status, .queued = if (queued) .{ .line = "next", .count = 2 } else null });
+            const shown = try block.widget().draw(ctx);
+            try std.testing.expect(!block.noteVisible());
+            const guidance = try rowText(shown, shown.size.height - 1);
+            try std.testing.expect(std.mem.endsWith(u8, guidance, status.guidance()));
+            if (status == .incompatible_history or status == .unverified_history) {
+                try std.testing.expect(std.mem.endsWith(u8, guidance, "Do not resend queued messages. Start a new Session for other work."));
+                try std.testing.expect(std.mem.indexOf(u8, guidance, "connection") == null);
+            }
+            block.view.local_queued = .{ .line = "local", .count = 1 };
+            block.view.queued_note = .quiet("Rejected · /discard");
+            const both = try block.widget().draw(ctx);
+            try std.testing.expect(block.noteVisible());
+            try std.testing.expect(std.mem.endsWith(u8, try rowText(both, both.size.height - 2), "/discard"));
+            try std.testing.expect(std.mem.endsWith(u8, try rowText(both, both.size.height - 1), status.guidance()));
+            var tight = ctx;
+            tight.max.height = if (queued) 3 else 2;
+            const limited = try block.widget().draw(tight);
+            try std.testing.expect(!block.noteVisible());
+            try std.testing.expect(std.mem.endsWith(u8, try rowText(limited, limited.size.height - 1), status.guidance()));
+        }
+    }
+    block.present(.{});
+    const clear = try block.widget().draw(ctx);
+    try std.testing.expectEqual(0, clear.size.height);
+}
+
 fn wideClusterDomain() !void {
     const cases = .{
         .{ "ok 🧑‍🧑‍🧑‍🧑‍🧑", .unicode, "ok 🧑‍🧑‍🧑‍🧑‍🧑" },
@@ -647,4 +689,5 @@ pub fn testActivityDomain() !void {
     try narrowTailDomain();
     try queuedRecoveryDomain();
     try separateQueueDomain();
+    try replayStatusDomain();
 }

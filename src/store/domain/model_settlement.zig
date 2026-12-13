@@ -287,7 +287,11 @@ pub const AttemptSession = struct {
     found: attempt_session.Result = undefined,
 
     pub fn queue(read: *AttemptSession, r: anytype, binding: AttemptBinding) void {
-        r.read(attempt_session, .{ .operation_id = binding.operation_id }, &read.found);
+        read.queueOperation(r, binding.operation_id);
+    }
+
+    pub fn queueOperation(read: *AttemptSession, r: anytype, operation_id: u64) void {
+        r.read(attempt_session, .{ .operation_id = operation_id }, &read.found);
     }
 
     pub fn session(read: *const AttemptSession, binding: AttemptBinding) !rsql.SessionHead {

@@ -916,6 +916,7 @@ pub const targetRejection = configure_shape.targetRejection;
 pub const ValidatedConfiguration = struct {
     content_actions: @FieldType(ConfigurationUpdatePlan, "update"),
     before: ?Settings,
+    selection_changed: bool,
 };
 
 pub const Request = struct {
@@ -1230,6 +1231,7 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
     const next = &reads.next;
     const created = !reads.found.get();
     const current_configuration: ?*const CurrentConfiguration = if (reads.found.get()) next else null;
+    const prior_effort = effectiveReasoningEffort(next);
     reads.validated.before = if (created) null else .of(next);
     const content_actions = switch (planConfigurationUpdate(
         current_configuration,
@@ -1246,6 +1248,10 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
 
     if (!request.served.allowsModel(next.provider.slice(), next.model.slice())) return .{ .rejected = .model_not_allowed };
 
+    reads.validated.selection_changed = if (reads.validated.before) |*before|
+        reads.switching or !before.model.eql(next.model.slice()) or prior_effort != effectiveReasoningEffort(next)
+    else
+        false;
     reads.validated.content_actions = content_actions;
     return .{ .ready = &reads.validated };
 }
@@ -1579,7 +1585,11 @@ pub noinline fn queueConfiguredCommand(
 ) !void {
     try command_domain.queueCommand(a, key, kind, applied.session.slice(), digest, primary_content_id, secondary_content_id, answer, .{});
     const changed_fields = applied.changedFields();
-    const change_position = if (changed_fields != null) try (try a.positions(applied.head)).take(1) else null;
+    const change_position = if (changed_fields != null) position: {
+        const positions = try a.positions(applied.head);
+        positions.settings = applied.changes;
+        break :position try positions.take(1);
+    } else null;
     a.write(insert_revision, .{
         .session = applied.head,
         .command_key = key,

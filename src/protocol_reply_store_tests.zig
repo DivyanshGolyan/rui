@@ -69,6 +69,53 @@ fn settingsField(comptime entry: anytype) []const u8 {
     return if (comptime std.mem.eql(u8, entry.field, "provider")) "connection" else entry.field;
 }
 
+test "Session reasoning efforts in raw and client reports follow the selected catalog and saved codec" {
+    const catalog = @import("model_catalog.zig");
+    const capability = @import("model_capability.zig");
+    const io = std.testing.io;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const workspace = try store.testingCanonicalCwd(io, &workspace_buffer);
+    const selected = [_]catalog.Entry{.{ .id = "gpt-5.5", .context_window = null, .efforts = .init(.{ .low = true, .max = true }), .openai_listed = true }};
+    for ([_]protocol.Provider{ .codex, .chatgpt }) |provider| for ([_][]const u8{ "gpt-5.5", "gpt-6.3-astra" }) |model| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var storage: store.Store = undefined;
+        try store.testing.testingSqliteStore(&storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        var command = try store.testingCompleteConfiguration("reported-efforts", "", workspace, model);
+        try command.configuration.provider.value.set(@tagName(provider));
+        command.configuration.reasoning_effort.state = .value;
+        try command.configuration.reasoning_effort.value.set("low");
+        const created = try storage.configure(&command, .{});
+        try std.testing.expect(created == .accepted);
+        const session = created.accepted.session.slice();
+        for ([_]bool{ false, true }) |saved| {
+            if (saved) try storage.saveModelFacts(&selected, null);
+            const facts: []const catalog.Entry = if (saved) &selected else catalog.shipped;
+            const report = try store.testingSessionReportWithProfile(&storage, &tmp, session, 128 * 1024, .current);
+            defer std.testing.allocator.free(report);
+            var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, report, .{});
+            defer parsed.deinit();
+            const raw = parsed.value.object.get("session").?.object.get("reasoning_efforts").?.array.items;
+            const file = try tmp.dir.createFile(io, "efforts-report", .{ .read = true });
+            defer file.close(io);
+            try file.writeStreamingAll(io, report);
+            const decoded = try protocol_reply.CurrentReply.decode(io, file, session, .{ .report = .{ .bytes = report.len } });
+            var count: usize = 0;
+            for (std.enums.values(protocol.ReasoningEffort)) |effort| {
+                const admitted = capability.admitsReasoningEffort(facts, provider.facts().codec, model, effort);
+                try std.testing.expectEqual(admitted, decoded.current.settings.reasoning_efforts.value.contains(effort));
+                if (admitted) {
+                    try std.testing.expect(count < raw.len);
+                    try std.testing.expectEqualStrings(@tagName(effort), raw[count].string);
+                    count += 1;
+                }
+            }
+            try std.testing.expectEqual(count, raw.len);
+        }
+    };
+}
+
 test "Session settings Current report and typed Settings round trip every setting" {
     const settings = @import("session_settings.zig");
     const reply = protocol_reply;

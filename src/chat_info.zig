@@ -62,6 +62,7 @@ pub const Backend = struct {
     copy_last_answer: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
     models: *const fn (*anyopaque) ModelChoice.Snapshot,
     ask_models: *const fn (*anyopaque) void,
+    connection_efforts: ?*const fn (*anyopaque, connection.Name) catalog.Efforts = null,
     choose_draft: ?*const fn (*anyopaque, DraftEdit) anyerror!void = null,
 };
 
@@ -299,9 +300,9 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
     _ = info_rows.step(&self.rows, .{ .cleared = row });
     switch (row) {
         0 => {
-            const model = if (draft) |choice| choice.model else self.read.session.model.slice();
             const shown = if (draft) |choice| choice.effort else if (self.rows.standalone != null or self.read.session.effort_override) self.read.session.effort else null;
-            self.effort_choices = .forModel(shown, model);
+            const offered = if (draft) |choice| capability.offeredEfforts(catalog.shipped, choice.supported, choice.model) else self.read.session.supported;
+            self.effort_choices = .of(shown, offered);
             self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
         },
         1 => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.read.session.permission)),
@@ -339,7 +340,8 @@ fn openModel(self: *Self, draft: ?DraftChoice) void {
     self.backend.ask_models(self.backend.context);
     const provider = if (draft) |choice| choice.connection else self.read.session.provider;
     const model = if (draft) |choice| choice.model else self.read.session.model.slice();
-    self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models }, provider, model);
+    const supported = if (draft) |choice| choice.supported else if (self.backend.connection_efforts) |read| read(self.backend.context, provider) else capability.codecEfforts(null);
+    self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models, .supported = supported }, provider, model);
     if (!self.model_choice.isActive()) self.note(model_row, " · models unavailable");
 }
 
@@ -700,6 +702,7 @@ const Fixture = struct {
         self.session.effort_override = true;
         self.session.tools = @import("command_input.zig").ToolsField.of(&.{ "bash", "skill", "web_search" }) catch unreachable;
         self.session.model.set("gpt-6.1-sol") catch unreachable;
+        self.session.supported = capability.offeredEfforts(catalog.shipped, .full, self.session.model.slice());
         self.session.compaction_trigger = 244_800;
         self.session.context_estimate = 18;
     }
@@ -809,6 +812,28 @@ test "Chat info draws standalone ground and facts at 99 and 46 columns" {
     }
     for (0..10) |width| for (0..8) |height| {
         _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = @intCast(height) }, .cell_size = .{} });
+    };
+}
+
+test "Chat info effort choices use the saved Session binding or the draft connection" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for (std.enums.values(@import("provider_name.zig").Codec)) |codec| for ([_]bool{ false, true }) |draft| {
+        var fixture: Fixture = .{};
+        fixture.init();
+        const model = "gpt-6.3-astra";
+        try fixture.session.model.set(model);
+        fixture.session.supported = if (draft) .empty else capability.offeredEfforts(catalog.shipped, capability.codecEfforts(codec), model);
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
+        if (draft) page.props.draft = .{ .model = model, .connection = fixture.session.provider, .served = .of(&.{fixture.session.provider}), .effort = null, .supported = capability.codecEfforts(codec) };
+        page.refresh();
+        page.panel.cursor.selected = 0;
+        try press(&page, &ctx, vaxis.Key.enter);
+        const offered = for (page.effort_choices.slice()) |label| {
+            if (std.mem.eql(u8, label, "persistent")) break true;
+        } else false;
+        try std.testing.expectEqual(capability.admitsReasoningEffort(catalog.shipped, codec, model, .persistent), offered);
     };
 }
 
@@ -1911,6 +1936,7 @@ test "Chat info standalone effort checks the actual Session effort without chang
         var fixture: Fixture = .{};
         fixture.init();
         try fixture.session.model.set("azure/gpt-5-pro");
+        fixture.session.supported = capability.offeredEfforts(catalog.shipped, .full, fixture.session.model.slice());
         fixture.session.effort = effort;
         fixture.session.effort_override = explicit;
         var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
@@ -2011,6 +2037,7 @@ test "Chat info standalone failure retry preserves field-only presentation and t
     var fixture: Fixture = .{};
     fixture.init();
     try fixture.session.model.set("azure/gpt-5-pro");
+    fixture.session.supported = capability.offeredEfforts(catalog.shipped, .full, fixture.session.model.slice());
     fixture.session.effort = .high;
     fixture.session.effort_override = false;
     var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };

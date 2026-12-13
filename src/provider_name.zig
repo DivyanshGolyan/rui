@@ -46,6 +46,8 @@ pub const Codec = enum {
     @"open-responses/1",
     @"openai-chat-completions/1",
 
+    pub const hosted_replay: Codec = .@"openai-responses/2";
+
     // OpenAI: persistent reasoning starts only from a configuration_update input item, which the ChatGPT plan
     // endpoint behind version three refuses (#1323).
     pub fn reasonsPersistently(self: Codec) bool {

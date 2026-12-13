@@ -66,7 +66,11 @@ A Host summary replays on any later model or connection, because it is plain tex
 User Messages have no token-admission quota and are never silently split or truncated.
 There is no separate compaction-attempt limit, aggregate Turn request allowance or whole-Turn deadline.
 
-Inspection's `context_estimate` is null unless the next call's purpose depends on it, and when shown it reaches the trigger exactly when a call admitted now compacts.
+Inspection's `context_estimate` is null unless the next call's purpose depends on it. Reaching the trigger requests compaction when the selected replay supports it.
+If provider compaction cannot replay the history, Rui warns the user and checks whether an ordinary reply fits the context window with the output reservation. The reply must independently pass replay validation. If it cannot fit, the Host holds the pending Messages. A provider overflow after projection leaves the current Turn unresolved when recovery cannot compact it.
+Rui never replaces provider compaction with a readable summary automatically.
+
+On the Codex device-code route, provider compaction cannot carry tool updates, and replay after a provider base cannot introduce them. This includes a clock added on the first persistent Operation. A retained activation in the selected base lets persistent reasoning continue without another clock addition. The adapter checks the activation reason and deadline in the retained item. It never renews the deadline by inferring activation from the item kind.
 No built-in instruction version is stored, so the pressure estimate cannot tell old wording after a binary upgrade.
 
 A model change applies from the next Turn, and a running reply finishes on its model.

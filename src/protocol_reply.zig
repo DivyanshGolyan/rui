@@ -84,7 +84,7 @@ pub const ActivityPage = struct {
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
-        const Work = struct { creator: ?JsonString(protocol.session_id_bytes), read_version: JsonString(protocol.SinceToken.max_bytes), state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions, revision: JsonString(20), workspace: JsonString(protocol.max_workspace_bytes) };
+        const Work = struct { creator: ?JsonString(protocol.session_id_bytes), read_version: JsonString(protocol.SinceToken.max_bytes), state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions, replay_status: ?JsonEnum(protocol.session_work.ReplayStatus) = null, revision: JsonString(20), workspace: JsonString(protocol.max_workspace_bytes) };
         const Queued = struct { count: JsonString(20), oldest_position: JsonString(20), newest_admission: JsonString(20), newest_position: JsonString(20), newest_content: ?JsonAvailableContent };
         const Wire = struct { version: JsonString(8), type: JsonString(32), delta: JsonEnum(enum { full }), since: ?JsonString(SessionToken.max_bytes), end: JsonString(20), direction: JsonEnum(@FieldType(ActivityCursor, "direction")), items: Items, more: bool, aggregates: ?struct { as_of: JsonString(20), call_activity: struct { total: JsonString(20), entries: Calls }, queued: Queued }, work: Work };
         var storage: [2 * activity_reply.max_page_bytes]u8 = undefined;
@@ -263,6 +263,7 @@ pub const ActivityPage = struct {
         const work = &facts.work;
         work.state = wire.work.state.value;
         work.actions = try readWorkActions(wire.work.actions);
+        work.replay_status = if (wire.work.replay_status) |status| status.value else null;
         inline for (.{ &work.turn, &work.operation, &work.first_action }, .{ wire.work.turn, wire.work.operation, wire.work.first_action }) |fact, value| {
             fact.* = if (value) |text| try id(text, false) else null;
         }
@@ -426,7 +427,7 @@ fn connectionFacts(list: anytype) !protocol.Connections {
             .secondary = try usageWindow(wire.secondary),
         } else null;
         const account: ?protocol.AccountEmail = if (item.account) |text| try accountEmail(text) else null;
-        out.items[out.len] = .{ .name = name, .label = label, .route = item.route, .account = account, .usage = usage };
+        out.items[out.len] = .{ .name = name, .label = label, .route = item.route, .reasoning_efforts = item.reasoning_efforts, .account = account, .usage = usage };
         out.len += 1;
     }
     return out;
@@ -981,6 +982,7 @@ pub const Current = struct {
         output_reservation_override: ?ReportCount,
         reasoning_effort: ?JsonEnum(protocol.ReasoningEffort),
         reasoning_effort_override: ?JsonEnum(protocol.ReasoningEffort),
+        reasoning_efforts: protocol.ReasoningEffortsJson = .{},
         label: ?JsonString(protocol.max_label_bytes),
         compaction_instructions: ?JsonAvailableContent = null,
         metadata: ?JsonAvailableContent = null,
@@ -996,6 +998,7 @@ pub const Current = struct {
         operation: ?ReportId,
         first_action: ?ReportId,
         actions: JsonWorkActions,
+        replay_status: ?JsonEnum(protocol.session_work.ReplayStatus) = null,
         latest_outcome: ?struct { code: JsonString(protocol.max_code_bytes), content: ?JsonAvailableContent },
 
         pub fn jsonStringify(self: Work, jw: anytype) !void {
@@ -1485,7 +1488,7 @@ pub const SessionListPage = struct {
                 revision: JsonString(20),
                 end: JsonString(20),
                 first_message: ?JsonFirstMessage,
-                work: struct { state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions },
+                work: struct { state: JsonWorkState, turn: ?JsonString(20), operation: ?JsonString(20), first_action: ?JsonString(20), actions: JsonWorkActions, replay_status: ?JsonEnum(protocol.session_work.ReplayStatus) = null },
                 peers: struct { from_person_at: ?JsonString(20) },
             };
             const wire = try std.json.innerParse(RowWire, allocator, source, options);
@@ -1524,6 +1527,7 @@ pub const SessionListPage = struct {
                     .operation = if (wire.work.operation) |operation| try ActivityPage.id(operation, false) else null,
                     .first_action = if (wire.work.first_action) |action| try ActivityPage.id(action, false) else null,
                     .actions = try readWorkActions(wire.work.actions),
+                    .replay_status = if (wire.work.replay_status) |status| status.value else null,
                 },
                 .peers = .{ .from_person_at = if (wire.peers.from_person_at) |at| try ActivityPage.id(at, false) else null },
             };
@@ -1786,7 +1790,7 @@ pub const CommandObservation = struct {
     queue: ?struct { admission: u64, admitted_at: u64 } = null,
     binding: ?struct { turn: u64, operation: u64, attempt: u64 } = null,
     result: ?struct { status: enum { completed, failed, cancelled }, code: ?protocol.Bounded(protocol.max_code_bytes), text: ?TextAnswer } = null,
-    work: ?struct { state: protocol.WorkState, first_action: ?u64, actions: @import("session_work.zig").Actions } = null,
+    work: ?struct { state: protocol.WorkState, first_action: ?u64, actions: @import("session_work.zig").Actions, replay_status: ?protocol.session_work.ReplayStatus = null } = null,
     recovery: ?Recovery = null,
     selection: ?struct { turn: ?u64, admission_cutoff: u64 } = null,
     archived: ?bool = null,
@@ -1854,13 +1858,8 @@ pub const CommandObservation = struct {
             try writer.writeByte('}');
         }
         if (self.work) |work| {
-            try writer.writeAll(",\"work\":{\"state\":");
-            try (protocol.WorkStateJson{ .state = work.state }).writeJson(writer);
-            try writer.writeAll(",\"first_action\":");
-            if (work.first_action) |action| try writer.print("\"{d}\"", .{action}) else try writer.writeAll("null");
-            try writer.writeAll(",\"actions\":");
-            try (protocol.WorkActionsJson{ .value = work.actions }).writeJson(writer);
-            try writer.writeByte('}');
+            const wire: protocol.SessionWork = .{ .state = work.state, .first_action = work.first_action, .actions = work.actions, .replay_status = work.replay_status };
+            try protocol.writeShape(writer, protocol.command_observation_reply.work, .{ protocol.WorkStateJson{ .state = work.state }, work.first_action } ++ wire.extraArgs());
         }
         if (self.recovery) |*recovery| {
             try writer.writeAll(",\"recovery\":");
@@ -1920,7 +1919,11 @@ pub const CommandObservation = struct {
         inline for (shapes) |shape| {
             candidate: {
                 fixed.reset();
-                const Decoder = @import("command_reply.zig").DecoderWithJson(shape, universe, JsonTypes);
+                const Decoder = @import("command_reply.zig").DecoderWithPolicy(shape, universe, JsonTypes, struct {
+                    pub fn missingAsNull(comptime path: []const u8) bool {
+                        return std.mem.eql(u8, path, ".observation.work.replay_status");
+                    }
+                });
                 const wire = Decoder.parse(fixed.allocator(), reply.body) catch break :candidate;
                 return decodeObservation(wire, key);
             }
@@ -1966,7 +1969,12 @@ pub const CommandObservation = struct {
             .code = if (@hasField(@TypeOf(facts.result), "code")) facts.result.code.value else null,
             .text = if (@hasField(@TypeOf(facts.result), "text")) try textAnswer(facts.result.text.value) else null,
         };
-        if (comptime @hasField(Facts, "work")) observed.work = .{ .state = facts.work.state.value, .first_action = if (facts.work.first_action) |action| try decimalId(action, false) else null, .actions = try readWorkActions(facts.work.actions) };
+        if (comptime @hasField(Facts, "work")) observed.work = .{
+            .state = facts.work.state.value,
+            .first_action = if (facts.work.first_action) |action| try decimalId(action, false) else null,
+            .actions = try readWorkActions(facts.work.actions),
+            .replay_status = if (facts.work.replay_status) |value| std.meta.stringToEnum(protocol.session_work.ReplayStatus, value.slice()) orelse return error.InvalidObservation else null,
+        };
         if (comptime @hasField(Facts, "recovery")) {
             var recovery: Recovery = .{ .more = facts.recovery.more };
             for (facts.recovery.unknown_outcomes.slice()) |row| {
@@ -2501,14 +2509,15 @@ test "canonical presentation typed ingress owns escaped labels and closed facts"
     }
 }
 
-test "activity page preserves its work" {
+test "activity page preserves its work and replay status" {
     var facts: protocol.ActivityFacts = .{ .end = 4, .aggregates = .{ .as_of = 4 }, .work = .{
         .revision = 1,
         .work = .{ .state = .{ .finished = .{ .since = 2 } }, .turn = 1, .operation = 1 },
     } };
     try facts.work.workspace.set("/work");
     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
-    {
+    for (std.enums.values(protocol.session_work.ReplayStatus)) |status| {
+        facts.work.work.replay_status = status;
         var out = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&out, &facts);
         const parsed = try ActivityPage.parse(out.buffered(), .{});
@@ -3368,10 +3377,10 @@ test "canonical failure classifier bounds deep wide and escaped maximum replies"
 const testing_list_facts = "],\"delta\":\"full\",\"since\":\"abababababababababababababababab.42\",\"next\":";
 const testing_row_facts = ",\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null" ++ testing_row_details;
 const testing_row_details = ",\"parent\":null,\"creator\":null,\"label\":null,\"created_at\":\"1\",\"state_change_at\":\"1\",\"subtree_state_change_at\":\"1\",\"descendant_count\":\"0\",\"descendant_needs_you_count\":\"0\",\"revision\":\"1\",\"end\":\"0\",\"first_message\":null," ++
-    "\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}},\"peers\":{\"from_person_at\":null}";
+    "\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"replay_status\":null},\"peers\":{\"from_person_at\":null}";
 const testing_started_row_facts = ",\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null,\"parent\":null,\"creator\":null,\"label\":\"Review PR 412\",\"created_at\":\"1792925000\",\"state_change_at\":\"1792925300\",\"subtree_state_change_at\":\"1792925400\",\"descendant_count\":\"2\",\"descendant_needs_you_count\":\"1\",\"revision\":\"1\",\"end\":\"9\"," ++
     "\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":null,\"content\":{\"type\":\"text\",\"bytes\":\"5\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}}," ++
-    "\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1792925300\"},\"turn\":\"2\",\"operation\":\"6\",\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}},\"peers\":{\"from_person_at\":\"1792925001\"}";
+    "\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1792925300\"},\"turn\":\"2\",\"operation\":\"6\",\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"replay_status\":null},\"peers\":{\"from_person_at\":\"1792925001\"}";
 
 fn listValidationCase0() !void {
     const io = std.testing.io;
@@ -3382,7 +3391,7 @@ fn listValidationCase0() !void {
     const digest = @as([64]u8, @splat('a'));
     const facts = "\"read_version\":\"00000000000000000000000000000000.0\",\"archive_state\":\"active\",\"pin_order\":null,\"parent\":\"p33rs1\",\"creator\":\"cr3at0\",\"label\":\"Review \\u0050R\",\"created_at\":\"1792925000\",\"state_change_at\":\"1792925300\",\"subtree_state_change_at\":\"1792925400\",\"descendant_count\":\"2\",\"descendant_needs_you_count\":\"1\",\"revision\":\"3\",\"end\":\"9\"," ++
         "\"first_message\":{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1792925001\",\"sender\":{\"session\":\"p33rs1\"},\"content\":{\"type\":\"text\",\"bytes\":\"5\",\"sha256\":\"" ++ digest ++ "\"}}," ++
-        "\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1792925300\",\"call\":\"0\",\"description\":\"Run the tests\",\"running\":\"1\",\"approvals\":\"0\"},\"turn\":\"2\",\"operation\":\"6\",\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":{\"turn\":\"2\",\"operation\":\"6\"},\"decide\":null,\"retry_offer\":null}}," ++
+        "\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1792925300\",\"call\":\"0\",\"description\":\"Run the tests\",\"running\":\"1\",\"approvals\":\"0\"},\"turn\":\"2\",\"operation\":\"6\",\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":{\"turn\":\"2\",\"operation\":\"6\"},\"decide\":null,\"retry_offer\":null},\"replay_status\":null}," ++
         "\"peers\":{\"from_person_at\":\"1792925200\"}";
     const wire = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[{\"reference\":\"k7m2q\\u0078\",\"archive_seq\":null,\"workspace\":\"/w\\nµ\",\"connection\":\"codex\",\"model\":\"m\\\"\",\"tools\":[\"bash\"],\"permission_mode\":\"ask\"," ++
         facts ++ ",\"extra\":[null,{\"discard\":true}]}" ++ testing_list_facts ++ "null,\"extra\":1}";
@@ -3840,7 +3849,8 @@ fn listValidationCase2() !void {
 const testing_observation_input = ",\"input\":{\"type\":\"text\",\"bytes\":\"11\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}";
 const testing_observation_parts_head = ",\"input\":{\"type\":\"parts\",\"bytes\":\"11\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"";
 const testing_observation_queue = ",\"queue\":{\"admission\":\"23\",\"admitted_at\":\"1762329000\"}";
-const testing_observation_work = ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1762329010\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}";
+const testing_observation_work_prefix = ",\"work\":{\"state\":{\"kind\":\"working\",\"since\":\"1762329010\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"replay_status\":";
+const testing_observation_work = testing_observation_work_prefix ++ "null}";
 const testing_observation_binding = ",\"binding\":{\"turn\":\"37\",\"operation\":\"41\",\"attempt\":\"0\"}";
 const testing_observation_prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"command_observation\",\"key\":\"k\",\"delta\":\"full\",\"since\":null,\"observation\":";
 const testing_observation_message = "{\"status\":\"accepted\",\"kind\":\"message\",\"target\":\"k7m2qx\"";
@@ -3857,11 +3867,11 @@ test "an observation reads a deleted input and a deleted answer as unavailable (
 test "ADM-27 keyed observation preserves input identity across states" {
     const address = try MessageAddress.init("/store", "k7m2qx", "k");
     inline for (.{
-        .{ "queued", "", ",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"1762329000\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
-        .{ "processing", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"0\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
-        .{ "waiting_for_permission", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
-        .{ "waiting_for_permission", "", ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
-        .{ "waiting_for_permission", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}" },
+        .{ "queued", "", ",\"work\":{\"state\":{\"kind\":\"pending\",\"since\":\"1762329000\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"replay_status\":null}" },
+        .{ "processing", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"bash\",\"since\":\"1762329010\",\"call\":\"0\",\"description\":\"Run tests\",\"running\":\"1\",\"approvals\":\"0\"},\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"replay_status\":null}" },
+        .{ "waiting_for_permission", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"replay_status\":null}" },
+        .{ "waiting_for_permission", "", ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":\"57\",\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"replay_status\":null}" },
+        .{ "waiting_for_permission", testing_observation_binding, ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"replay_status\":null}" },
         .{ "completed", testing_observation_binding, ",\"result\":{\"status\":\"completed\",\"text\":{\"type\":\"text\",\"bytes\":\"11\",\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"}}" },
         .{ "failed", testing_observation_binding, ",\"result\":{\"status\":\"failed\",\"code\":\"provider_http_422\"}" },
         .{ "cancelled", testing_observation_binding, ",\"result\":{\"status\":\"cancelled\",\"code\":\"cancelled\"}" },
@@ -3903,6 +3913,20 @@ test "ADM-27 keyed observation preserves input identity across states" {
         const body = testing_observation_prefix ++ rejection ++ input ++ "}}";
         try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = body }, "k"));
     }
+}
+
+test "keyed observation preserves replay status in CLI output and rejects unknown reasons" {
+    const prefix = testing_observation_message ++ ",\"state\":\"processing\"" ++ testing_observation_input ++ testing_observation_queue ++ testing_observation_binding ++ testing_observation_work_prefix ++ "\"";
+    inline for (std.enums.values(protocol.session_work.ReplayStatus)) |status| {
+        const expected = prefix ++ @tagName(status) ++ "\"}}";
+        const parsed = try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ expected ++ "}" }, "k");
+        try std.testing.expectEqual(status, parsed.work.?.replay_status.?);
+        var buffer: [protocol.command_observation_reply.max_bytes]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try parsed.writeJson(&writer);
+        try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "\"replay_status\":\"" ++ @tagName(status) ++ "\"}}"));
+    }
+    try std.testing.expectError(error.InvalidObservation, CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ prefix ++ "unknown\"}}}" }, "k"));
 }
 
 test "keyed observation omits work beside a saved outcome and requires it while live" {
@@ -4139,7 +4163,7 @@ test "keyed observation rejects malformed consequential fields before outcome in
 test "keyed observation retains superseded approval work without a decision" {
     inline for (.{ "", testing_observation_binding }) |binding| {
         const facts = testing_observation_message ++ ",\"state\":\"waiting_for_permission\"" ++ testing_observation_input ++ testing_observation_queue ++ binding ++
-            ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":null,\"retry_offer\":null}}}";
+            ",\"work\":{\"state\":{\"kind\":\"approval\",\"since\":\"1762329010\"},\"first_action\":null,\"actions\":{\"stop\":true,\"interrupt\":null,\"decide\":null,\"retry_offer\":null},\"replay_status\":null}}";
         const observed = try CommandObservation.parse(.{ .status = 200, .body = testing_observation_prefix ++ facts ++ "}" }, "k");
         try std.testing.expectEqual(.waiting_for_permission, observed.state.?);
         try std.testing.expect(observed.work.?.first_action == null and observed.work.?.actions.decide == null);
@@ -4620,6 +4644,7 @@ test "Current reads every field and list the Host writes and writes each back un
         .output_reservation_override = 100,
         .reasoning_effort = .high,
         .reasoning_effort_override = .high,
+        .reasoning_efforts = .full,
         .revision = 17,
         .tools = &.{"bash"},
         .loaded_tools = &.{"bash"},
@@ -4682,6 +4707,7 @@ test "Current reads every field and list the Host writes and writes each back un
     defer file.close(io);
     try file.writePositionalAll(io, host, 0);
     const decoded = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = host.len } });
+    try std.testing.expect(decoded.current.settings.reasoning_efforts.value.eql(current.reasoning_efforts));
     var cli: std.Io.Writer.Allocating = .init(gpa);
     defer cli.deinit();
     try decoded.writeJson(io, file, &cli.writer);
@@ -5468,6 +5494,7 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
     try response.render(host_reply.renderHostInfo, .{info});
     const facts = (try parseHostInfo(response.slice(), "/sqlite")).ready;
     const reported = facts.capabilities.connections.slice();
+    for (entries) |entry| try std.testing.expect(facts.capabilities.connections.efforts(entry.name).eql(@import("model_capability.zig").codecEfforts(entry.codec)));
     try std.testing.expectEqual(@as(u64, 1795745356), reported[0].usage.?.observed_at);
     try std.testing.expectEqual(@as(f64, 25.5), reported[0].usage.?.primary.?.used_percent);
     try std.testing.expectEqual(@as(u64, 10080), reported[0].usage.?.primary.?.minutes);

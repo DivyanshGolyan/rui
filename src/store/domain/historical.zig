@@ -176,6 +176,7 @@ pub const Declaration = struct {
 };
 
 pub const HistoricalOutput = struct {
+    from_base: bool = false,
     kind: OutputItemKind,
     phase: output_format.NeutralPhase,
     omit_reasoning_text: bool,
@@ -1169,15 +1170,18 @@ pub const RecordSeal = struct {
     pub fn committed(_: *const RecordSeal) Result {}
 };
 
-const selected_base_sql = "CASE WHEN state.context_base_position=0 THEN NULL " ++
-    "ELSE coalesce(" ++
-    "(SELECT saved.operation_id FROM model_call saved @index(model_call_admission) " ++
-    "WHERE saved.session_ref=o.session_ref AND saved.admission_position=state.context_base_position " ++
-    "AND saved.admission_position<o.admission_position AND saved.purpose=1 AND " ++
-    store_schema.resolutionIs("saved.resolution_code", .compacted) ++ " LIMIT 1)," ++
-    compaction_writer.newestBaseSql("o.session_ref", "o.admission_position") ++ ") END";
+pub const selected_base_sql = selectedBaseSql("o.session_ref", "o.admission_position");
 
-const anchor_sql = "(SELECT CASE WHEN count(*)=1 AND count(bag.content_id)=1 THEN min(anchor.session_position) END " ++
+pub fn selectedBaseSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
+    return "CASE WHEN state.context_base_position=0 THEN NULL ELSE coalesce(" ++
+        "(SELECT saved.operation_id FROM model_call saved @index(model_call_admission) " ++
+        "WHERE saved.session_ref=" ++ session ++ " AND saved.admission_position=state.context_base_position " ++
+        "AND saved.admission_position<" ++ boundary ++ " AND saved.purpose=1 AND " ++
+        store_schema.resolutionIs("saved.resolution_code", .compacted) ++ " LIMIT 1)," ++
+        compaction_writer.newestBaseSql(session, boundary) ++ ") END";
+}
+
+pub const anchor_sql = "(SELECT CASE WHEN count(*)=1 AND count(bag.content_id)=1 THEN min(anchor.session_position) END " ++
     "FROM model_output_item anchor @index(model_output_compaction_anchor) " ++
     content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)") ++
     "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base") ++ ")";
@@ -1247,6 +1251,15 @@ const output_boundary = rsql.Read(.{
     .cardinality = .each,
 });
 
+pub fn selectRecipe(request: replay_binding.Binding, row: anytype, own_floor: u64) error{CorruptStore}!replay_recipe.Recipe {
+    return replay_recipe.Recipe.select(request, if (row.operation_id != null) .{
+        .position = row.frontier,
+        .floor = if (row.base_floor) |floor| floor.get() else 0,
+        .binding = try replay_wire.optionalBinding(row.base_provider, row.base_codec, if (row.base_model) |*model| model.slice() else null),
+        .writer = if (row.base_host) .host else .provider,
+    } else null, own_floor);
+}
+
 fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.Binding) error{CorruptStore}!void {
     view.compound_inputs = row.compound_inputs;
     view.output_boundary = row.admission_position.get();
@@ -1255,12 +1268,7 @@ fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.
     view.output_frontier = row.frontier;
     view.anchor = if (row.anchor_position) |position| position.get() else null;
     if (view.selected_base != 0 and view.anchor == null) return error.CorruptStore;
-    const recipe = replay_recipe.Recipe.select(request, if (row.operation_id != null) .{
-        .position = row.frontier,
-        .floor = if (row.base_floor) |floor| floor.get() else 0,
-        .binding = try replay_wire.optionalBinding(row.base_provider, row.base_codec, if (row.base_model) |*model| model.slice() else null),
-        .writer = if (row.base_host) .host else .provider,
-    } else null, if (row.own_floor) |floor| floor.get() else 0);
+    const recipe = try selectRecipe(request, row, if (row.own_floor) |floor| floor.get() else 0);
     const compatible = (view.selected_base != 0) == (recipe.frontier != 0);
     if (!compatible) {
         view.selected_base = 0;
@@ -2029,6 +2037,7 @@ fn outputAt(view: *RequestPage, position: u64) error{CorruptStore}!HistoricalOut
     return .{
         .kind = kind,
         .phase = phase,
+        .from_base = row.operation_id.get() == view.selected_base,
         .omit_reasoning_text = row.replay_omits_reasoning_text,
         .bag = bag,
         .call = call,

@@ -286,7 +286,7 @@ pub fn renderHostInfo(response: protocol.JsonOut, info: HostInfo) !void {
         const fact: ?*const protocol.UsageFact = if (index < info.facts.len) &info.facts[index] else null;
         const reading: ?protocol.UsageReadingJson = if (fact) |known| if (known.reading) |value| .{ .value = value } else null else null;
         const account: ?protocol.AccountEmailJson = if (fact) |known| if (known.account.slice().len != 0) .{ .value = known.account.slice() } else null else null;
-        try response.appendShape(shape.connection_entry, .{ entry.name.slice(), entry.label.slice(), entry.route, account, reading });
+        try response.appendShape(shape.connection_entry, .{ entry.name.slice(), entry.label.slice(), entry.route, @import("model_capability.zig").codecEfforts(entry.codec), account, reading });
     }
     try response.append(shape.connections_tail);
 }
@@ -661,7 +661,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     facts.work = .{
         .creator = .{ .bytes = @splat(1), .len = protocol.session_id_bytes },
         .read_version = .{ .instance = @splat(255), .generation = std.math.maxInt(u64) },
-        .work = .{ .state = longest_state, .turn = max, .operation = max, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
+        .work = .{ .state = longest_state, .replay_status = Worst.tag(protocol.session_work.ReplayStatus), .turn = max, .operation = max, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
         .revision = max,
     };
     @memset(facts.work.workspace.bytes[0..protocol.max_workspace_bytes], 0x01);

@@ -4,6 +4,8 @@ pub const capacity = 4096;
 pub const id_bytes = 6;
 pub const Id = [id_bytes]u8;
 
+pub const Settings = std.EnumSet(@import("session_settings.zig").SessionField);
+
 pub const Touched = struct {
     pub const max = 4;
 
@@ -11,6 +13,9 @@ pub const Touched = struct {
     count: u8 = 0,
     messaged: std.bit_set.Integer(max) = .empty,
     controlled: std.bit_set.Integer(max) = .empty,
+    configured: std.bit_set.Integer(max) = .empty,
+    replay_changed: std.bit_set.Integer(max) = .empty,
+    retry_retired: std.bit_set.Integer(max) = .empty,
     controlled_all: bool = false,
     everything: bool = false,
 
@@ -39,6 +44,8 @@ pub const Touched = struct {
 
     pub fn same(self: *const Touched, other: *const Touched) bool {
         if (self.everything != other.everything or self.count != other.count or !self.messaged.eql(other.messaged)) return false;
+        if (!self.configured.eql(other.configured) or !self.replay_changed.eql(other.replay_changed)) return false;
+        if (!self.retry_retired.eql(other.retry_retired)) return false;
         if (self.controlled_all != other.controlled_all or !self.controlled.eql(other.controlled)) return false;
         for (self.listed(), other.listed()) |a, b| if (!std.meta.eql(a, b)) return false;
         return true;
@@ -53,14 +60,23 @@ pub const Touched = struct {
         self.* = .{ .everything = true };
     }
 
-    pub const Marks = struct { actions: ?bool = null, moved: bool = false, messaged: bool = false, controlled: bool = false };
+    pub const Marks = struct { retry_retired: bool = false, settings: ?Settings = null, actions: ?bool = null, moved: bool = false, messaged: bool = false, controlled: bool = false };
 
     pub fn mark(self: *Touched, id: ?*const Id, marks: Marks) void {
         if (id == null and marks.controlled) self.controlled_all = true;
         for (self.entries[0..self.count], 0..) |*entry, index| {
             if (id) |session| if (!std.mem.eql(u8, &entry.session, session)) continue;
             if (marks.actions) |known| entry.actions = if (known) .some else .none;
+            if (marks.settings) |fields| {
+                self.configured.set(index);
+                var relevant = fields;
+                relevant.remove(.label);
+                relevant.remove(.metadata);
+                relevant.remove(.permission_mode);
+                if (relevant.count() != 0) self.replay_changed.set(index);
+            }
             entry.moved = entry.moved or marks.moved;
+            if (marks.retry_retired) self.retry_retired.set(index);
             if (marks.messaged) self.messaged.set(index);
             if (marks.controlled) self.controlled.set(index);
         }

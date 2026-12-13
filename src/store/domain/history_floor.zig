@@ -157,29 +157,58 @@ const result_parts = rsql.Read(.{
     .cardinality = .{ .at_most = 16 },
 });
 
-const base_floor_read = rsql.Read(.{
+const historical = @import("historical.zig");
+const operation_effort = @import("operation_effort.zig");
+const selected_request: replay_wire.Side = .{ .provider = "?3", .codec = "?4", .model = "?5" };
+const same_base = compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), selected_request);
+const selected_floor = replay_recipe.Recipe.floorSql(same_base, "base.history_floor", "?6");
+const selected_anchor = replay_recipe.Recipe.anchorSql(same_base, historical.anchor_sql);
+const change_in_suffix = "EXISTS(SELECT 1 FROM model_call earlier @index(model_call_admission) " ++
+    "JOIN session_revision producer ON producer.session_ref=earlier.session_ref AND producer.revision=earlier.settings_revision " ++
+    "WHERE earlier.session_ref=?1 AND earlier.admission_position<?2 " ++
+    "AND earlier.admission_position>" ++ selected_floor ++ " AND earlier.admission_position>=" ++ selected_anchor ++ " " ++
+    "AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("producer"), selected_request) ++ " " ++
+    "AND @same(" ++ operation_effort.effectiveSql("earlier") ++ ",?7)<>?8)";
+
+pub const base_floor_read = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT base.history_floor," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWroteSql("base") ++ " AS host FROM model_call base @index(model_call_compaction_bases) " ++
-        "JOIN session_revision r ON r.session_ref=base.session_ref AND r.revision=base.settings_revision " ++
-        "WHERE base.session_ref=?1 AND base.purpose=1 AND " ++
-        store_schema.resolutionIs("base.resolution_code", .compacted) ++ " AND base.admission_position<?2 ORDER BY base.admission_position DESC LIMIT 1",
-    .Args = struct { session: []const u8, boundary: u64 },
-    .Row = struct { history_floor: ?rsql.Positive, provider: connection.Name, codec: provider_name.Codec, model: Bounded(model_capability.max_model_bytes), host: bool },
-    .cardinality = .optional,
+    .sql = "SELECT base.operation_id,coalesce(base.admission_position,0) AS frontier,base.history_floor AS base_floor," ++
+        compaction_writer.hostWroteSql("base") ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++
+        ",CASE WHEN ?7 IS NOT NULL AND base.operation_id IS NOT NULL THEN " ++ historical.anchor_sql ++ " END AS anchor_position," ++
+        "CASE WHEN ?7 IS NOT NULL THEN " ++ operation_effort.effectiveSql("base") ++ " END AS base_effort," ++
+        "CASE WHEN ?7 IS NOT NULL AND (?9=1 OR (base.operation_id IS NOT NULL AND NOT " ++ compaction_writer.hostWroteSql("base") ++ " AND " ++ same_base ++ ")) THEN " ++ change_in_suffix ++ " ELSE 0 END AS changed " ++
+        "FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref " ++
+        "LEFT JOIN model_call base ON base.operation_id=CASE WHEN ?7 IS NOT NULL THEN " ++ historical.selectedBaseSql("s.session_ref", "?2") ++ " ELSE " ++ compaction_writer.newestBaseSql("s.session_ref", "?2") ++ " END " ++
+        "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8, boundary: u64, provider: ?[]const u8, codec: ?provider_name.Codec, model: ?[]const u8, floor: ?u64, target: ?model_capability.ReasoningEffort, matches: bool, inspect_suffix: bool },
+    .Row = struct {
+        operation_id: ?rsql.Positive,
+        frontier: u64,
+        base_floor: ?rsql.Positive,
+        base_host: bool,
+        base_provider: ?connection.Name,
+        base_codec: ?provider_name.Codec,
+        base_model: ?Bounded(model_capability.max_model_bytes),
+        anchor_position: ?rsql.Positive,
+        base_effort: ?model_capability.ReasoningEffort,
+        changed: bool,
+    },
+    .cardinality = .one,
 });
 
 pub const InheritedFloor = struct {
     found: base_floor_read.Result = undefined,
 
     pub fn queue(read: *InheritedFloor, a: anytype, session: []const u8, boundary: u64) void {
-        a.read(base_floor_read, .{ .session = session, .boundary = boundary }, &read.found);
+        a.read(base_floor_read, .{ .session = session, .boundary = boundary, .provider = null, .codec = null, .model = null, .floor = null, .target = null, .matches = false, .inspect_suffix = false }, &read.found);
     }
 
     pub fn floor(read: *const InheritedFloor, request: replay_binding.Binding) ?u64 {
-        const row = read.found orelse return null;
-        const producer = replay_wire.bindingOf(replay_wire.wireOf(row.provider, row.codec), row.model.slice());
-        if (!replay_recipe.Base.replays(if (row.host) .host else .provider, producer, request)) return null;
-        return if (row.history_floor) |found| found.get() else null;
+        const row = &read.found;
+        if (row.operation_id == null) return null;
+        const producer = replay_wire.bindingOf(replay_wire.wireOf(row.base_provider.?, row.base_codec.?), row.base_model.?.slice());
+        if (!replay_recipe.Base.replays(if (row.base_host) .host else .provider, producer, request)) return null;
+        return if (row.base_floor) |found| found.get() else null;
     }
 };
 

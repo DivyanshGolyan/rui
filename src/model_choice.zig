@@ -27,6 +27,7 @@ pub const Snapshot = struct {
     limited: connection_names.NameSet = .{},
 };
 pub const Source = struct {
+    supported: catalog.Efforts = @import("model_capability.zig").codecEfforts(null),
     context: *anyopaque,
     read: *const fn (*anyopaque) Snapshot,
 };
@@ -134,6 +135,7 @@ fn openSourceWith(self: *Self, source: Source, provider: connection.Name, curren
     const snapshot = source.read(source.context);
     self.openWith(snapshot.menu, provider, current, accept_typed);
     self.source = source;
+    self.state.supported = source.supported;
     self.revision = snapshot.revision;
 }
 

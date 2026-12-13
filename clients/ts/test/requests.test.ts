@@ -51,7 +51,7 @@ function report(work: CurrentReport["work"], parent: string | null = null): Curr
 			instructions: { type: "text", bytes: "0", sha256: "0".repeat(64) }, output_schema: null, compaction_instructions: null, metadata: null,
 			compaction_trigger: "100000", context_estimate: null, output_reservation: "0",
 			compaction_trigger_override: null, output_reservation_override: null,
-			reasoning_effort: "high", reasoning_effort_override: null,
+			reasoning_effort: "high", reasoning_effort_override: null, reasoning_efforts: ["medium", "high"],
 		},
 		pending_messages: "9007199254740993", work,
 		peers: { from_person_at: null }, first_message: null, selected_message: null,
@@ -73,7 +73,7 @@ function messageWorkTypeContract(work: PendingMessageWork): void {
 void messageWorkTypeContract;
 
 const idleWork: CurrentReport["work"] = {
-	state: { kind: "idle", since: "9007199254740993" }, turn: null, operation: null, first_action: null, actions: { stop: false, interrupt: null, decide: null, retry_offer: null }, latest_outcome: null,
+	state: { kind: "idle", since: "9007199254740993" }, turn: null, operation: null, first_action: null, replay_status: null, actions: { stop: false, interrupt: null, decide: null, retry_offer: null }, latest_outcome: null,
 };
 
 test("status requests the Current profile and maps reported facts and parent losslessly", async () => {
@@ -89,9 +89,26 @@ test("status requests the Current profile and maps reported facts and parent los
 			},
 		};
 		assert.deepEqual(await new Session(link, 'session"\n').status(), {
-			archiveState, state: "idle", since: "9007199254740993", turn: null, operation: null, canStop: false, decide: null, interruptTarget: null, retryOffer: null, pendingMessages: "9007199254740993",
-			parent, label: "Review", model: "model-a", effort: "high", tools: ["bash"], loadedTools: ["bash"], appTools: [], permissionMode: "ask", latestOutcome,
+			archiveState, state: "idle", since: "9007199254740993", turn: null, operation: null, canStop: false, decide: null, interruptTarget: null, retryOffer: null, replayStatus: null, pendingMessages: "9007199254740993",
+			parent, label: "Review", model: "model-a", effort: "high", reasoningEfforts: ["medium", "high"], tools: ["bash"], loadedTools: ["bash"], appTools: [], permissionMode: "ask", latestOutcome,
 		});
+	}
+});
+
+test("status preserves the Host's reasoning efforts for the selected model and connection", async () => {
+	const routes = [
+		{ model: "gpt-6.1-sol", connection: "openai", reasoning_efforts: ["low", "high"] },
+		{ model: "gpt-6.3-astra", connection: "chatgpt", reasoning_efforts: ["high", "max"] },
+		{ model: "gpt-6.3-astra", connection: "openai", reasoning_efforts: ["high", "persistent"] },
+		{ model: "gpt-6.3-astra", connection: "openai", reasoning_efforts: [] },
+	] satisfies Pick<CurrentReport["session"], "model" | "connection" | "reasoning_efforts">[];
+	for (const route of routes) {
+		const current = report(idleWork);
+		const link: Link = { async exchange() {
+			return Buffer.from(JSON.stringify({ ...current, session: { ...current.session, ...route } }));
+		} };
+		const status = await new Session(link, current.session.reference).status();
+		assert.deepEqual(status.reasoningEfforts, route.reasoning_efforts, `${route.connection}/${route.model}`);
 	}
 });
 
@@ -476,6 +493,52 @@ async function servedCase2() {
 		await assert.rejects(session.listActivity().next(), /missing served facts/);
 	}
 }
+
+test("Session status and list expose a held automatic retry with zero pending Messages", async () => {
+	const work: CurrentReport["work"] = {
+		...idleWork,
+		state: { kind: "pending", since: "419" },
+		turn: "7", operation: "23", replay_status: "unverified_history",
+		actions: { ...idleWork.actions, stop: true },
+	};
+	const link: Link = { async exchange(path) {
+		return Buffer.from(JSON.stringify(path === "/v1/inspect-session"
+			? { ...report(work), pending_messages: "0" }
+			: { sessions: [{ reference: "abc123", work }], next: null }));
+	} };
+	const status = await new Session(link, "abc123").status();
+	assert.equal(status.pendingMessages, "0");
+	assert.equal(status.turn, "7");
+	assert.equal(status.operation, "23");
+	const [summary] = await new Sessions(link).list();
+	assert.ok(summary);
+	for (const result of [status, summary]) {
+		assert.equal(result.state, "pending");
+		assert.equal(result.replayStatus, "unverified_history");
+		assert.equal(result.retryOffer, null);
+		assert.equal(result.canStop, true);
+	}
+});
+
+test("Session status and list preserve replay status and reject invalid reasons", async () => {
+	let reason: unknown;
+	const link: Link = { async exchange(path) {
+		const work = { ...idleWork, replay_status: reason };
+		return Buffer.from(JSON.stringify(path === "/v1/inspect-session"
+			? { ...report(idleWork), work }
+			: { sessions: [{ reference: "abc123", work }], next: null }));
+	} };
+	const session = new Session(link, "abc123");
+	const sessions = new Sessions(link);
+	for (reason of [undefined, null, "incompatible_history", "unverified_history", "context_exhausted", "compaction_unavailable", "overflow"]) {
+		assert.equal((await session.status()).replayStatus, reason ?? null);
+		assert.equal((await sessions.list())[0]?.replayStatus, reason ?? null);
+	}
+	for (reason of [0, "", "unknown", "constructor", ["overflow"]]) {
+		await assert.rejects(session.status(), /invalid replay status/);
+		await assert.rejects(sessions.list(), /invalid replay status/);
+	}
+});
 
 test("Session status and list preserve an opaque retry offer and handle its absence", async () => {
 	let offer: unknown;

@@ -31,6 +31,9 @@ There is no per-Message effort override, automatic downgrade or model substituti
 `persistent` is an effort, not a catalog fact: `model_catalog.persistent_reasoning_ids` names the models that accept it, and only codecs that carry it (`openai-responses/1` and `/2`; the ChatGPT plan endpoint behind `/3` refuses the item that starts it) admit it.
 On the wire it is never a `reasoning.effort` value: the request's top level carries no effort, and a `configuration_update` input item at the Operation that starts it turns persistent reasoning on with the clock tool; the Operation that leaves it writes the next effort and removes the clock.
 
+Rui checks a proposed model, connection or effort change against the selected history before saving it. A definite conflict leaves the settings unchanged. If a matching provider compaction is still producing the base, retry the change after it finishes with a new command key.
+The Host checks the actual selection again before projecting pending Messages. A conflict or unverifiable activation holds that work with a visible reason. The saved settings and queued Messages remain intact. This decision supplies no evidence of a provider refusal.
+
 There is no Turn-wide configuration copy, temporary override layer, cross-call lock or historical revision precondition.
 A later message failure does not roll back configuration.
 This boundary does not define when action permission policy changes take effect; authorization owns that.

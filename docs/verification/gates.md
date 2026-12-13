@@ -108,6 +108,12 @@ gh workflow run store-linux.yml --ref main -f head="$HEAD_SHA" -f base="$BASE_SH
 
 The filtered check requires a passing live MySQL conformance case alongside SQLite. For a comparison, both ReleaseSafe builds finish before either runs. The workflow revision’s `loop_cost.py` measures both binaries with 8,000 calls on SQLite and again on durable MySQL with TLS. Download `store-results` for the revisions, raw measurements and comparisons. Compare only within a job. These diagnostics do not replace PR admission.
 
+### Timed mixed workload
+
+Add `-f workload=mixed -f mysql_added_rtt_ms=0.5` to a paired dispatch. The trusted driver configures 1,000 Sessions, staggers their first requests and keeps submitting turns. A seeded schedule varies response size, streaming duration, turn length and tool calls (Bash, skill and transcript reads). The same schedule with `workload=mixed-2x` halves generated delays to offer more than 100 calls per second before Host overhead. It uses generated data, not saved conversations. The initial history is empty. This does not simulate peer traffic, background jobs or context compaction.
+
+After 60 seconds of warmup, `window` counts synthetic model responses flushed in 90 seconds. `turnaround_ms` measures from a tool response flush until the next full model request arrives, including tool work and transport. A follow-up can reach another connection before the sending thread returns from its flush. `flush_overlaps` counts these by tool instead of including an invalid duration in the percentiles. Look at `bash` separately from `bash_wait`, which includes deliberate sleeps. Check `provider_late_ms` for a delayed load generator. At cutoff, outstanding tool follow-ups receive a final answer. The driver checks response IDs and outcomes against MySQL. CPU, SQL and commit counters include warmup and drain, not Session configuration. The workload varies with completion speed, so the comparison reports differences without applying fixed-work regression thresholds.
+
 ### MySQL latency diagnostic
 
 For a MySQL-only comparison, add `-f mysql_added_rtt_ms=0`, `0.5` or `1` to the paired dispatch. Both revisions must support `-Dstore-metrics-prefix`. Use the same revision twice to check the setup. The default `off` keeps the ordinary two-engine comparison.

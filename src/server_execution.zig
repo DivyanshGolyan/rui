@@ -3137,14 +3137,21 @@ fn admitRetryAttempt(
 ) execution_turn.Admission {
     if (!coverNextCall(run)) return .retry_later;
     const token = run.custody.reserve() orelse return .no_work;
-    var admission = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
+    const progress = run.shared.store.tryAdmitNextModelRetryStep(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
         run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("retry Attempt admission", err);
         return .retry_later;
-    } orelse {
-        run.custody.releaseUnused(token) catch unreachable;
-        scanned.* = true;
-        return .no_work;
+    };
+    var admission = switch (progress) {
+        .progress => {
+            run.custody.releaseUnused(token) catch unreachable;
+            return .progress;
+        },
+        .done => |found| found orelse {
+            run.custody.releaseUnused(token) catch unreachable;
+            scanned.* = true;
+            return .no_work;
+        },
     };
     return beginAdmittedAttempt(run, token, &admission.permit, preparation, false);
 }
@@ -5667,6 +5674,219 @@ test "execution slots agree with custody across the complete population" {
     try checkSlotCustodyAgreement(&current, &custody, null);
     try custody.detach(reused);
     try custody.cleanupComplete(reused);
+}
+
+test "native replay exclusion yields to a same-provider peer" {
+    try testNativeReplayExclusion(true, false);
+}
+
+test "native replay exclusion waits without reassessing unchanged history" {
+    try testNativeReplayExclusion(false, false);
+}
+
+test "native replay exclusion preserves a frozen automatic retry and yields to its peer" {
+    try testNativeReplayExclusion(true, true);
+}
+
+test "native replay exclusion waits without consuming a frozen automatic retry" {
+    try testNativeReplayExclusion(false, true);
+}
+
+fn testNativeReplayExclusion(with_peer: bool, retry: bool) !void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var storage: store_module.Store = undefined;
+    try store_module.testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const cwd = try store_module.testingCanonicalCwd(std.testing.io, &workspace_buffer);
+    var create = try store_module.testingCompleteConfiguration("blocked-create", "", cwd, "gpt-6.3-astra");
+    create.configuration.reasoning_effort.state = .value;
+    try create.configuration.reasoning_effort.value.set("medium");
+    const blocked = (try storage.configure(&create, .{})).accepted.session;
+    try store_module.testingSubmitMessage(&storage, &tmp, "original", "original", blocked.slice(), "first");
+    const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+    const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try store_module.settleCompactionForTesting(&storage, &tmp, compact, &.{.compaction});
+    const reply = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    if (retry) try storage.settleModelAttemptFailure(reply, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = @splat(60_000) } }, .{}) else try store_module.testing.settleAnswerTestTurn(&storage, &tmp, reply, "answer", &.{.{ .encoded = "ok", .decoded = "ok" }});
+    var update: wire_request.ConfigureCommand = .{ .session = blocked };
+    try update.key.set("save-switch");
+    update.configuration.reasoning_effort.state = .value;
+    try update.configuration.reasoning_effort.value.set("high");
+    const revision = (try storage.configure(&update, .{})).accepted.revision;
+    try store_module.testingSubmitMessage(&storage, &tmp, "oldest", "oldest", blocked.slice(), "keep this");
+    const pending_sql = "SELECT admission_id FROM admission WHERE session_ref=?1 AND command_key='oldest' AND turn_id IS NULL";
+    const pending = try store_module.testing.queryU64(&storage, pending_sql, .{blocked.slice()});
+    if (retry) {
+        try store_module.testing.exec(&storage, "UPDATE model_call SET reasoning_effort='persistent',effort_update=1,retry_due_at_ms=1 WHERE operation_id=?1", .{reply.operation_id});
+    } else {
+        try store_module.testing.exec(&storage, "UPDATE session_revision SET reasoning_effort='persistent' WHERE session_ref=?1 AND revision=?2", .{ blocked.slice(), revision });
+        try store_module.testing.exec(&storage, "UPDATE session SET reasoning_effort='persistent' WHERE session_ref=?1", .{blocked.slice()});
+    }
+    const peer = try store_module.testing.configureTestSession(&storage, "peer-create");
+    if (with_peer) try store_module.testingSubmitMessage(&storage, &tmp, "peer", "peer", peer.slice(), "run this");
+    if (with_peer and retry) {
+        const other = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try storage.settleModelAttemptFailure(other, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = @splat(60_000) } }, .{});
+        try store_module.testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{other.operation_id});
+    }
+    try storage.close();
+    try store_module.testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    var paths: platform.Paths = .{};
+    try paths.scratch.set(root);
+    var lease = platform.StoreLease{
+        .io = std.testing.io,
+        .paths = paths,
+        .store_dir = undefined,
+        .lock_file = undefined,
+    };
+    var records: [1]execution.CustodyRecord = @splat(.{});
+    var served: providers.Providers = .{};
+    try served.table.set(provider_route.nameOf(.codex), .{ .endpoint = "http://127.0.0.1:1/responses", .credential = .none });
+    var host = Fixture{
+        .providers = &served,
+        .limits = .{ .request_preparation_byte_allowance = 1, .request_preparation_item_allowance = 1 },
+        .io = std.testing.io,
+        .allocator = std.testing.allocator,
+        .lease = &lease,
+        .store = &storage,
+    };
+    var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &host.scratch_used, .limit = 1024 * 1024 }, &.{});
+    defer retention.cleanupAll();
+    host.retention = &retention;
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, &lease);
+    host.lifecycle.connectDispatchWake(&storage);
+    defer storage.commitWake().store(null, .release);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
+    run.scratch_budget = .{ .used = &host.scratch_used, .limit = 1024 * 1024 };
+    const mapped = try pages.Mapped(Workspace).map();
+    defer mapped.unmap();
+    const workspace = mapped.value;
+    workspace.turn_state = .{};
+    workspace.model_admission.init();
+    defer workspace.model_admission.deinit();
+    var slots_entries: [1]SlotTable.Entry = undefined;
+    run.slots = testSlots(&slots_entries, &.{.free});
+    var work: [1]BashWork = undefined;
+    run.bash_work = .fixed(&work);
+    var places: [1]bash_paths.Places = undefined;
+    run.bash_places = .fixed(&places);
+    var memo_entries: [1]model_adapter.HistoryMemos.Entry = undefined;
+    run.history_memos = .of(&memo_entries, "");
+    defer run.history_memos.deinit(std.testing.io);
+    defer if (run.slots.at(0).* == .model_preparing) {
+        workspace.model_preparation.cancel();
+        finishCustodyNow(&run, run.slots.at(0));
+    };
+    var measurement: lifecycle_measurement.Measurement = .{};
+    var mcp: server_mcp.Calls = .{};
+    var native = NativeTurn{
+        .run = &run,
+        .reactor = null,
+        .workspace = workspace,
+        .measurement = &measurement,
+        .mcp = &mcp,
+        .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 },
+        .fenced = false,
+    };
+
+    const blocked_id = blocked.slice()[0..@import("change_ring.zig").id_bytes].*;
+    const generation = storage.commitGeneration();
+    var before_notice = generation;
+    var waits: usize = 0;
+    var immediate: usize = 0;
+    for (0..5) |pass| {
+        host.lifecycle.resetDispatchWake();
+        storage.passAlone(true);
+        switch (execution_turn.run(&workspace.turn_state, &native)) {
+            .terminate => return error.UnexpectedTermination,
+            .continue_immediately => immediate += 1,
+            .wait => |kind| {
+                try std.testing.expectEqual(execution_turn.Wait.idle, kind);
+                waits += 1;
+            },
+        }
+        if (pass == 0 and retry) {
+            const deadlines = workspace.turn_state.retry_deadlines orelse return error.MissingRetryCrossing;
+            try std.testing.expectEqual(generation + 1, deadlines.generation);
+            before_notice = deadlines.generation;
+        }
+        if (pass == 0) {
+            try std.testing.expect(storage.replayStatusHeld(blocked_id) == .incompatible_history);
+            try std.testing.expectEqual(before_notice + 1, storage.commitGeneration());
+        }
+        if (retry and with_peer and pass == 0) {
+            try store_module.testingSubmitMessage(&storage, &tmp, "later", "later", blocked.slice(), "also keep this");
+            try std.testing.expect(storage.replayStatusHeld(blocked_id) == .incompatible_history);
+            try std.testing.expectEqual(@as(u64, 2), (try storage.inspectSessionForTesting(blocked.slice())).pending_messages);
+        }
+        if (run.slots.at(0).* == .model_preparing) break;
+    }
+    const prepared = run.slots.at(0).* == .model_preparing;
+    try std.testing.expect(!native.fenced and !storage.isFenced());
+    try std.testing.expectEqual(store_module.Store.ReplayStatus.incompatible_history, storage.replayStatusHeld(blocked.slice()[0..@import("change_ring.zig").id_bytes].*).?);
+    try std.testing.expectEqual(pending, try store_module.testing.queryU64(&storage, pending_sql, .{blocked.slice()}));
+    try std.testing.expectEqual(revision, (try storage.inspectSessionForTesting(blocked.slice())).revision);
+    if (retry) try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND attempt_ordinal=1 AND retry_due_at_ms=1 AND resolution_code IS NULL", .{reply.operation_id}));
+    if (with_peer) {
+        try std.testing.expect(prepared);
+        if (retry) try std.testing.expectEqual(@as(u64, 2), run.slots.at(0).model_preparing.binding.attempt_ordinal);
+        try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2", .{ run.slots.at(0).model_preparing.binding.operation_id, peer.slice() }));
+        if (retry) {
+            var stop: protocol.SessionStopCommand = .{ .session = blocked };
+            try stop.key.set("retire-frozen");
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try std.testing.expect(storage.replayStatusHeld(blocked_id) == null);
+        }
+        return;
+    }
+    try std.testing.expectEqual(@as(usize, 1), immediate);
+    try std.testing.expectEqual(@as(usize, 4), waits);
+    try std.testing.expectEqual(before_notice + 1, storage.commitGeneration());
+    const ready = &storage.identities().ready;
+    const before_rebuild = ready.rebuilds;
+    ready.distrust();
+    for (0..2) |_| try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+    try std.testing.expect(ready.trusted());
+    try std.testing.expectEqual(before_rebuild + 1, ready.rebuilds);
+    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+    const raw = try native.scanWork(false, native.dispatchCapacity());
+    _ = try store_module.testing.configureTestSession(&storage, "unrelated-change");
+    const other_generation = storage.commitGeneration();
+    try std.testing.expect(execution_turn.run(&workspace.turn_state, &native) == .wait);
+    try std.testing.expectEqual(other_generation, storage.commitGeneration());
+    if (retry) {
+        try std.testing.expect(!raw.retry and !raw.retry_waiting);
+        var due: ?u64 = null;
+        try std.testing.expect(try storage.tryAdmitNextModelRetry(.empty(), .{}, &due) == null);
+        try std.testing.expect(due == null);
+        try std.testing.expectEqual(other_generation, storage.commitGeneration());
+        return;
+    }
+    host.lifecycle.resetDispatchWake();
+    try update.key.set("change-to-high");
+    try update.configuration.reasoning_effort.value.set("high");
+    try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
+    const woke = host.lifecycle.dispatchWakeIsSet();
+    try std.testing.expect(woke and !raw.message);
+    try std.testing.expect(storage.replayStatusHeld(blocked.slice()[0..@import("change_ring.zig").id_bytes].*) == null);
+    try std.testing.expect(execution_turn.run(&workspace.turn_state, &native) == .continue_immediately);
+    try std.testing.expect(run.slots.at(0).* == .model_preparing);
+    const binding = run.slots.at(0).model_preparing.binding;
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2 AND reasoning_effort='high'", .{ binding.operation_id, blocked.slice() }));
+    try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE source_admission_id=?1", .{pending}));
+    const delivered_id = try store_module.testing.queryU64(&storage, "SELECT content_id FROM conversation_entry WHERE source_admission_id=?1", .{pending});
+    const delivered = try store_module.testingContentReference(&storage, delivered_id);
+    try std.testing.expectEqual(@as(u64, "keep this".len), delivered.length);
+    try std.testing.expectEqual(protocol.contentDigest("keep this"), delivered.digest);
 }
 
 test "compound admission preflight releases transient custody and cancels its readers" {

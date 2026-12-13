@@ -2,6 +2,7 @@ const Pending = @import("../../session_state.zig").Pending;
 const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
 const std = @import("std");
+const replay_assessment = @import("replay_assessment.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
 const replay_binding = @import("../../replay_binding.zig");
 const replay_wire = @import("replay_wire.zig");
@@ -22,6 +23,7 @@ const turn_policy = @import("../../turn_policy.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const rsql = @import("../rsql.zig");
+const ready_set = @import("../../ready_set.zig");
 const change_ring = @import("../../change_ring.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_access = @import("../access.zig");
@@ -268,11 +270,16 @@ pub const Probe = if (@import("builtin").is_test) struct {
 } else struct {};
 
 pub const retry_admission_page_rows: usize = 101;
+fn retryDueSql(comptime now: []const u8) []const u8 {
+    return "o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " AND o.retry_due_at_ms<=" ++ now;
+}
 const retry_admission_select_text = std.fmt.comptimePrint(
-    "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms," ++ rsql.session_head_columns ++ " " ++
+    "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms,o.admission_position,o.history_floor,o.purpose," ++
+        compaction_writer.hostWroteSql("o") ++ " AS host," ++ operation_effort.effectiveSql("o") ++ " AS effort," ++
+        replay_wire.operationBindingSql("frozen") ++ "," ++ rsql.session_head_columns ++ " " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " " ++
-        "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
+        "JOIN session_revision frozen ON frozen.session_ref=o.session_ref AND frozen.revision=o.settings_revision " ++
+        "WHERE " ++ retryDueSql("?1") ++ " AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
         " ORDER BY o.operation_id LIMIT {d}",
     .{retry_admission_page_rows},
 );
@@ -283,7 +290,7 @@ pub const AttemptAdmission = struct {
     request_started: bool = false,
 };
 
-const latest_turn = rsql.Read(.{
+pub const latest_turn = rsql.Read(.{
     .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWroteSql("current") ++ " AS host " ++
         "FROM turn latest @index(turn_session_latest) LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
@@ -1170,6 +1177,7 @@ pub const PartsPressure = struct {
 };
 
 pub const AdmissionPreparation = struct {
+    rescan: bool = false,
     kind: ?ModelAdmissionKind = null,
     phase: enum { idle, candidate, weighing, ready } = .idle,
     read: PartsPressure.Read = undefined,
@@ -1182,6 +1190,7 @@ pub const AdmissionPreparation = struct {
     floor_operation: u64 = 0,
 
     pub fn init(self: *AdmissionPreparation) void {
+        self.rescan = false;
         self.kind = null;
         self.phase = .idle;
         self.floor = null;
@@ -1774,6 +1783,7 @@ pub const AdmitModel = struct {
         .floor_page = .{ .paged, error.CorruptStore },
         .dropped = .{ .branch, error.CorruptStore },
         .inherited = .{ .branch, error.CorruptStore },
+        .replay = .{ .paged, error.CorruptStore },
         .offer_project = .{.branch},
         .offer_lookup = .{.branch},
         .offer_intern = .{.branch},
@@ -1785,6 +1795,7 @@ pub const AdmitModel = struct {
         entry: *const store_core.Entry,
         kind: ModelAdmissionKind,
         pressure: Pressure,
+        check: Check,
         preparation: *AdmissionPreparation,
         faults: Faults,
         start: ?Starting,
@@ -1806,6 +1817,7 @@ pub const AdmitModel = struct {
             facts: SelectedRow,
             floor: history_floor_domain.FloorSearch,
             inherited: history_floor_domain.InheritedFloor,
+            replay: replay_assessment.Read,
             offer: tool_offer.Freeze,
         },
     };
@@ -1823,6 +1835,10 @@ pub const AdmitModel = struct {
     binding: AttemptBinding = undefined,
     opened: bool = false,
     missed: bool = false,
+    replay_outcome: union(enum) { proceed, recheck: Check, blocked: Store.ReplayStatus } = .proceed,
+    probing_window: bool = false,
+
+    pub const Check = enum { initial, configured, capacity };
 
     const Admitting = struct {
         session: rsql.SessionHead,
@@ -1837,10 +1853,21 @@ pub const AdmitModel = struct {
         app_tool_set_id: ?u64,
         offer_stale: bool,
         compaction: bool,
+        codec: provider_name.Codec,
+        host_compacts: bool,
+        overflow: bool,
         weighed: ?PressureGuard,
         effort: effort_facts.Plan,
         limits: Limits,
     };
+
+    pub fn window(t: *const AdmitModel) ready_set.Window {
+        return .{ .model = t.input.scratch.model, .tokens = t.admitting.limits.context_window };
+    }
+
+    pub fn selectedSession(t: *const AdmitModel) rsql.SessionHead {
+        return t.admitting.session;
+    }
 
     pub fn step(t: *AdmitModel, r: *transition.Round(AdmitModel), ran: ?rounds.At) !transition.Next(AdmitModel) {
         const at = ran orelse {
@@ -1874,6 +1901,7 @@ pub const AdmitModel = struct {
                 t.floor = t.input.scratch.read.inherited.floor(replay_wire.bindingOf(t.input.scratch.wire, t.input.scratch.model.slice()));
                 return t.freeze(r);
             },
+            .replay => return t.assessed(r, try t.input.scratch.read.replay.advance(r)),
             .offer_project => {
                 try t.input.scratch.read.offer.intern(r);
                 return .{ .round = .offer_lookup };
@@ -1908,8 +1936,18 @@ pub const AdmitModel = struct {
         if (facts.session.next_position != selection.session.next_position) return error.SelectionChanged;
         const compacts = configuration_domain.compactsWith(facts.codec, facts.host_compacts);
         const policy = model_capability.compactionPolicy(facts.model.slice(), compacts, if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
+        const limits: Limits = if (facts.catalog_known) .{
+            .context_window = facts.catalog_context_window orelse product_defaults.unlisted_context_window,
+            .output_limit = facts.catalog_output_limit orelse product_defaults.unlisted_output_limit,
+        } else .{
+            .context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
+            .output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
+        };
+        t.probing_window = t.input.check == .initial and !facts.host_compacts and
+            (policy.compaction_trigger orelse 0) > limits.context_window and
+            model_capability.requiresReplayAssessment(facts.provider, facts.codec, facts.model.slice());
         var compaction: turn_policy.CompactionFacts = .{
-            .trigger = policy.compaction_trigger,
+            .trigger = if (t.input.check == .capacity or t.probing_window) limits.context_window else policy.compaction_trigger,
             .compacts = compacts,
             .context_changed = false,
             .usage_tokens = null,
@@ -2003,21 +2041,19 @@ pub const AdmitModel = struct {
             .reasoning_effort = configuration_domain.effectiveReasoningEffort(facts),
             .shipped_context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
             .shipped_output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
-            .limits = if (facts.catalog_known) .{
-                .context_window = facts.catalog_context_window orelse product_defaults.unlisted_context_window,
-                .output_limit = facts.catalog_output_limit orelse product_defaults.unlisted_output_limit,
-            } else .{
-                .context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
-                .output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
-            },
+            .limits = limits,
             .tool_set_id = facts.tool_set_id.get(),
             .loaded_tool_set_id = if (facts.loaded_tool_set_id) |id| id.get() else null,
             .app_tool_set_id = if (facts.app_tool_set_id) |id| id.get() else null,
             .offer_stale = facts.offer_stale,
             .compaction = purpose == .compaction,
+            .codec = facts.codec,
+            .host_compacts = facts.host_compacts,
+            .overflow = if (compaction.previous) |prior| prior.turn_active and prior.context_overflow else false,
             .weighed = weighed,
             .effort = effortPlan(facts),
         };
+        if (t.input.check == .capacity and purpose == .compaction) return t.block(.context_exhausted);
         switch (compaction_floor.of(purpose, compaction.previous)) {
             .deepen => {
                 const latest = (facts.latest_operation orelse return error.CorruptStore).get();
@@ -2028,6 +2064,7 @@ pub const AdmitModel = struct {
                 return .{ .round = .floor_facts };
             },
             .inherit => {
+                if (replay_assessment.needsSelection(t.replayInput())) return t.freeze(r);
                 t.input.scratch.read = .{ .inherited = .{} };
                 t.input.scratch.read.inherited.queue(r, session_ref, selection.session.next_position.get());
                 return .{ .round = .inherited };
@@ -2036,7 +2073,53 @@ pub const AdmitModel = struct {
         }
     }
 
+    fn block(t: *AdmitModel, status: Store.ReplayStatus) transition.Next(AdmitModel) {
+        t.replay_outcome = .{ .blocked = status };
+        return .{ .done = null };
+    }
+
+    fn replayInput(t: *const AdmitModel) replay_assessment.Input {
+        const admitting = &t.admitting;
+        return .{
+            .session = &admitting.session.ref,
+            .boundary = admitting.session.next_position.get(),
+            .floor = t.floor,
+            .binding = replay_wire.bindingOf(t.input.scratch.wire, t.input.scratch.model.slice()),
+            .codec = admitting.codec,
+            .effort = admitting.reasoning_effort,
+            .purpose = if (!admitting.compaction) .reply else if (admitting.host_compacts) .summary else .provider_compaction,
+        };
+    }
+
     fn freeze(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
+        const input = t.replayInput();
+        if (!replay_assessment.needsSelection(input)) return t.freezeOffer(r);
+        t.input.scratch.read = .{ .replay = .{} };
+        return t.assessed(r, try t.input.scratch.read.replay.start(r, input));
+    }
+
+    fn assessed(t: *AdmitModel, r: *transition.Round(AdmitModel), decision: ?replay_assessment.Decision) !transition.Next(AdmitModel) {
+        const verdict = decision orelse return .{ .round = .replay };
+        switch (verdict) {
+            .allowed => {
+                if (t.admitting.compaction) t.floor = t.input.scratch.read.replay.selected_floor;
+                if (!t.probing_window or !t.admitting.compaction or t.admitting.overflow) return t.freezeOffer(r);
+                t.replay_outcome = .{ .recheck = .configured };
+                return .{ .done = null };
+            },
+            .incompatible_history => return t.block(.incompatible_history),
+            .unverified_history => return t.block(.unverified_history),
+            .incompatible_compaction => {
+                if (!t.admitting.compaction) return error.CorruptStore;
+                if (t.admitting.overflow) return t.block(.overflow);
+                if (t.probing_window) return t.block(.context_exhausted);
+                t.replay_outcome = .{ .recheck = .capacity };
+                return .{ .done = null };
+            },
+        }
+    }
+
+    fn freezeOffer(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
         const admitting = &t.admitting;
         if (tool_offer.Freeze.unchanged(admitting.tool_set_id, admitting.loaded_tool_set_id, admitting.offer_stale)) |offer| {
             t.offer = offer;
@@ -2184,9 +2267,99 @@ const due_retries = rsql.Read(.{
     .loop_debt = true,
     .sql = retry_admission_select_text,
     .Args = struct { now_ms: u64, after: u64 },
-    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: u64, session: rsql.SessionHead },
+    .Row = struct {
+        turn_id: rsql.Positive,
+        operation_id: rsql.Positive,
+        attempt_ordinal: rsql.Positive,
+        retry_due_at_ms: u64,
+        admission_position: rsql.Positive,
+        history_floor: ?rsql.Positive,
+        purpose: u1,
+        host: bool,
+        effort: ?model_capability.ReasoningEffort,
+        provider: connection.Name,
+        codec: provider_name.Codec,
+        model: Bounded(model_capability.max_model_bytes),
+        session: rsql.SessionHead,
+    },
     .cardinality = .each,
 });
+
+const retry_call = rsql.Read(.{
+    .sql = "SELECT o.turn_id,o.operation_id,o.attempt_ordinal,o.retry_due_at_ms,o.admission_position,o.history_floor,o.purpose," ++
+        "o.import_ordinal IS NOT NULL AS imported,o.settings_revision,o.effort_source_revision,o.reasoning_effort,o.previous_reasoning_effort " ++
+        "FROM model_call o WHERE o.operation_id=?1 AND " ++ retryDueSql("?2"),
+    .Args = struct { operation: u64, now_ms: u64 },
+    .Row = struct {
+        turn_id: rsql.Positive,
+        operation_id: rsql.Positive,
+        attempt_ordinal: rsql.Positive,
+        retry_due_at_ms: u64,
+        admission_position: rsql.Positive,
+        history_floor: ?rsql.Positive,
+        purpose: u1,
+        imported: bool,
+        settings_revision: rsql.Positive,
+        effort_source_revision: rsql.Positive,
+        reasoning_effort: ?model_capability.ReasoningEffort,
+        previous_reasoning_effort: ?model_capability.ReasoningEffort,
+    },
+    .cardinality = .optional,
+});
+
+const retry_revision = rsql.Read(.{
+    .sql = "SELECT " ++ replay_wire.operationBindingSql("frozen") ++ ",frozen.compaction_instructions_content_id IS NOT NULL AS instructions " ++
+        "FROM session_revision frozen WHERE frozen.session_ref=?1 AND frozen.revision=?2",
+    .Args = struct { session: []const u8, revision: u64 },
+    .Row = struct { provider: connection.Name, codec: provider_name.Codec, model: Bounded(model_capability.max_model_bytes), instructions: bool },
+    .cardinality = .optional,
+});
+
+const retry_refusal = rsql.Read(.{
+    .sql = "SELECT refusal.refused_operation_id FROM session_revision refusal WHERE " ++ operation_effort.refusalMatchSql("?1", "?2", "?3"),
+    .Args = struct { session: []const u8, revision: u64, operation: u64 },
+    .Row = struct { refused_operation_id: rsql.Positive },
+    .cardinality = .optional,
+});
+
+const RetryPoint = struct {
+    call: retry_call.Result = null,
+    head: model_settlement_domain.AttemptSession = .{},
+    revision: retry_revision.Result = null,
+    refusal: retry_refusal.Result = null,
+    session: rsql.SessionHead = undefined,
+
+    fn queueFrozen(point: *RetryPoint, r: anytype, input: AdmitRetry.Input) !bool {
+        const call = point.call orelse return false;
+        point.session = try point.head.session(.{ .operation_id = call.operation_id.get(), .turn_id = call.turn_id.get(), .attempt_ordinal = call.attempt_ordinal.get() });
+        const ref = &point.session.ref;
+        const head = input.heads.committed(ref) orelse return false;
+        if (head.importing or !input.gate.admits(head.provider.?.slice())) return false;
+        r.read(retry_revision, .{ .session = ref, .revision = call.settings_revision.get() }, &point.revision);
+        r.read(retry_refusal, .{ .session = ref, .revision = call.effort_source_revision.get(), .operation = call.operation_id.get() }, &point.refusal);
+        return true;
+    }
+
+    fn visit(point: *const RetryPoint, choice: *RetryChoice) void {
+        const frozen = point.revision orelse return;
+        const call = point.call.?;
+        _ = choice.visit(&.{
+            .turn_id = call.turn_id,
+            .operation_id = call.operation_id,
+            .attempt_ordinal = call.attempt_ordinal,
+            .retry_due_at_ms = call.retry_due_at_ms,
+            .admission_position = call.admission_position,
+            .history_floor = call.history_floor,
+            .purpose = call.purpose,
+            .host = compaction_writer.hostWrote(call.imported, frozen.codec, frozen.instructions),
+            .effort = if (point.refusal != null) call.previous_reasoning_effort else call.reasoning_effort,
+            .provider = frozen.provider,
+            .codec = frozen.codec,
+            .model = frozen.model,
+            .session = point.session,
+        });
+    }
+};
 
 const next_scheduled_retry = rsql.Read(.{
     .loop_debt = true,
@@ -2210,12 +2383,14 @@ const retry_attempt = rsql.Write(.{
 });
 
 const RetryChoice = struct {
+    ready: *const ready_set.ReadySet = &ready_set.ReadySet.empty,
     active: ActiveOperationFilter,
     now_ms: u64,
     scanned: u64 = 0,
     page_rows: u64 = 0,
     after: u64 = 0,
     chosen: ?due_retries.Row = null,
+    active_gap: bool = false,
     corrupt: bool = false,
 
     pub fn visit(choice: *RetryChoice, row: *const due_retries.Row) bool {
@@ -2226,16 +2401,20 @@ const RetryChoice = struct {
         choice.scanned += 1;
         choice.page_rows += 1;
         choice.after = row.operation_id.get();
-        if (choice.active.contains(row.operation_id.get())) return true;
+        if (choice.ready.blocked(row.session.ref)) return true;
+        if (choice.active.contains(row.operation_id.get())) {
+            choice.active_gap = true;
+            return true;
+        }
         choice.chosen = row.*;
         return false;
     }
 
-    const Next = union(enum) { page, none, chosen: due_retries.Row };
+    const Next = union(enum) { page, none, chosen: *const due_retries.Row };
 
     fn next(choice: *const RetryChoice, limit: u64) error{CorruptStore}!Next {
         if (choice.corrupt) return error.CorruptStore;
-        if (choice.chosen) |row| return .{ .chosen = row };
+        if (choice.chosen) |*row| return .{ .chosen = row };
         if (choice.scanned < limit and choice.page_rows >= retry_admission_page_rows) return .page;
         return .none;
     }
@@ -2245,49 +2424,136 @@ pub const AdmitRetry = struct {
     pub const rounds = transition.rounds(.{
         .first_page = .{ .always, error.RetrySelectionFailed },
         .next_page = .{ .paged, error.RetrySelectionFailed },
+        .replay = .{ .paged, error.RetrySelectionFailed },
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { io: std.Io, active: ActiveOperationFilter, scheduled: ?*?u64 };
-    pub const Result = ?AttemptAdmission;
+    pub const Cursor = struct {
+        after: u64,
+        observed: u64,
+        next_due: ?u64,
+
+        fn startAfter(cursor: Cursor, now_ms: u64) u64 {
+            if (now_ms < cursor.observed) return 0;
+            if (cursor.next_due) |due| if (now_ms >= due) return 0;
+            return cursor.after;
+        }
+    };
+    pub const Page = struct {
+        ids: [retry_admission_page_rows]u64 = undefined,
+        count: usize = 0,
+        index: usize = 0,
+
+        pub fn visit(page: *Page, row: *const due_retries.Row) bool {
+            page.ids[page.count] = row.operation_id.get();
+            page.count += 1;
+            return page.count < page.ids.len;
+        }
+    };
+    pub const Input = struct { io: std.Io, active: ActiveOperationFilter, scheduled: ?*?u64, ready: *const ready_set.ReadySet, scratch: *Scratch, cursor: ?Cursor, ids: *Page, heads: *const rsql.HeadsRead, gate: connection_pause.Gate };
+    pub const Scratch = struct { choice: RetryChoice, point: RetryPoint = .{}, replay: replay_assessment.Read = .{} };
+    pub const Result = union(enum) { done: ?AttemptAdmission, blocked: struct { notice: Store.ReplayNotice, cursor: ?Cursor } };
     pub const Ordinary = store_core.Ordinary.none;
     pub const Declined = error{RetryNoLongerDue};
     pub const Guards = Declined;
 
     input: Input,
     limit: u64 = 0,
-    choice: RetryChoice = undefined,
-    chosen: due_retries.Row = undefined,
     next_scheduled: next_scheduled_retry.Result = null,
+    selection: enum { ordinary, ids, point, frozen, exhausted } = .ordinary,
 
     pub fn step(t: *AdmitRetry, r: *transition.Round(AdmitRetry), ran: ?rounds.At) !transition.Next(AdmitRetry) {
         const page = ran orelse {
             const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(t.input.io)) orelse return error.IntegerOutOfRange;
-            t.limit = try std.math.add(u64, t.input.active.maximum_exclusions, 1);
-            t.choice = .{ .active = t.input.active, .now_ms = now_ms };
-            t.queuePage(r);
+            t.limit = try std.math.add(u64, t.input.active.maximum_exclusions, @as(u64, t.input.ready.replay.count()) + 1);
+            t.input.scratch.* = .{ .choice = .{ .active = t.input.active, .now_ms = now_ms, .ready = t.input.ready } };
+            if (t.input.cursor) |cursor| t.input.scratch.choice.after = cursor.startAfter(now_ms);
+            if (t.input.scratch.choice.after == 0) {
+                t.input.ids.count = 0;
+                t.input.ids.index = 0;
+                t.queuePage(r);
+            } else if (t.input.ids.index < t.input.ids.count) {
+                t.queuePoint(r);
+            } else if (t.input.ids.count != 0 and t.input.ids.count < retry_admission_page_rows) {
+                t.selection = .exhausted;
+            } else {
+                t.selection = .ids;
+                t.input.ids.* = .{};
+                r.readEach(due_retries, .{ .now_ms = now_ms, .after = t.input.scratch.choice.after }, retry_admission_page_rows, t.input.ids);
+            }
             if (t.input.scheduled != null) r.read(next_scheduled_retry, .{ .now_ms = now_ms }, &t.next_scheduled);
             return .{ .round = .first_page };
         };
+        if (page == .replay) return t.assessed(r, try t.input.scratch.replay.advance(r));
         if (page == .first_page) if (t.input.scheduled) |out| {
             out.* = if (t.next_scheduled) |row| row.retry_due_at_ms else null;
         };
-        const chosen = switch (try t.choice.next(t.limit)) {
+        switch (t.selection) {
+            .ordinary => {},
+            .exhausted => return .{ .done = .{ .done = null } },
+            .ids => {
+                if (t.input.ids.count == 0) return .{ .done = .{ .done = null } };
+                t.queuePoint(r);
+                return .{ .round = .next_page };
+            },
+            .point, .frozen => {
+                const point = &t.input.scratch.point;
+                if (t.selection == .point and try point.queueFrozen(r, t.input)) {
+                    t.selection = .frozen;
+                    return .{ .round = .next_page };
+                }
+                const choice = &t.input.scratch.choice;
+                if (t.selection == .frozen) point.visit(choice);
+                if (choice.corrupt) return error.CorruptStore;
+                if (choice.chosen == null) {
+                    choice.* = .{ .active = t.input.active, .now_ms = choice.now_ms, .ready = t.input.ready };
+                    t.input.ids.* = .{};
+                    t.selection = .ordinary;
+                    t.queuePage(r);
+                    return .{ .round = .next_page };
+                }
+            },
+        }
+        const frozen = switch (try t.input.scratch.choice.next(t.limit)) {
             .page => {
                 t.queuePage(r);
                 return .{ .round = .next_page };
             },
-            .none => return .{ .done = null },
+            .none => return .{ .done = .{ .done = null } },
             .chosen => |row| row,
         };
-        t.chosen = chosen;
+        return t.assessed(r, try t.input.scratch.replay.start(r, .{
+            .session = &frozen.session.ref,
+            .boundary = frozen.admission_position.get(),
+            .floor = if (frozen.history_floor) |floor| floor.get() else null,
+            .binding = replay_wire.bindingOf(replay_wire.wireOf(frozen.provider, frozen.codec), frozen.model.slice()),
+            .codec = frozen.codec,
+            .effort = frozen.effort,
+            .purpose = if (frozen.purpose == 0) .reply else if (frozen.host) .summary else .provider_compaction,
+        }));
+    }
+
+    fn assessed(t: *AdmitRetry, r: *transition.Round(AdmitRetry), decision: ?replay_assessment.Decision) !transition.Next(AdmitRetry) {
+        const chosen = &t.input.scratch.choice.chosen.?;
+        const verdict = decision orelse return .{ .round = .replay };
+        if (verdict != .allowed) return .{ .done = .{ .blocked = .{
+            .notice = .{
+                .session = chosen.session,
+                .status = if (verdict == .unverified_history) .unverified_history else .incompatible_history,
+            },
+            .cursor = if (t.input.scheduled != null and !t.input.scratch.choice.active_gap) .{
+                .after = chosen.operation_id.get(),
+                .observed = t.input.scratch.choice.now_ms,
+                .next_due = if (t.next_scheduled) |row| row.retry_due_at_ms else null,
+            } else null,
+        } } };
         r.write(retry_attempt, .{
             .operation_id = chosen.operation_id.get(),
             .replacement = chosen.attempt_ordinal.get() + 1,
             .turn_id = chosen.turn_id.get(),
             .attempt_ordinal = chosen.attempt_ordinal.get(),
-            .now_ms = t.choice.now_ms,
+            .now_ms = t.input.scratch.choice.now_ms,
             .session = chosen.session,
         });
         (try r.positions(chosen.session)).event(.{ .attempt_started = .{ .operation = chosen.operation_id.get(), .attempt_ordinal = chosen.attempt_ordinal.get() + 1 } });
@@ -2295,22 +2561,32 @@ pub const AdmitRetry = struct {
         return .commit;
     }
 
+    fn queuePoint(t: *AdmitRetry, r: *transition.Round(AdmitRetry)) void {
+        const ids = t.input.ids;
+        t.selection = .point;
+        const op = ids.ids[ids.index];
+        const point = &t.input.scratch.point;
+        r.read(retry_call, .{ .operation = op, .now_ms = t.input.scratch.choice.now_ms }, &point.call);
+        point.head.queueOperation(r, op);
+        ids.index += 1;
+    }
+
     fn queuePage(t: *AdmitRetry, r: *transition.Round(AdmitRetry)) void {
-        t.choice.page_rows = 0;
-        r.readEach(due_retries, .{ .now_ms = t.choice.now_ms, .after = t.choice.after }, t.limit - t.choice.scanned, &t.choice);
+        t.input.scratch.choice.page_rows = 0;
+        r.readEach(due_retries, .{ .now_ms = t.input.scratch.choice.now_ms, .after = t.input.scratch.choice.after }, t.limit - t.input.scratch.choice.scanned, &t.input.scratch.choice);
     }
 
     pub fn committed(t: *const AdmitRetry) Result {
-        const chosen = t.chosen;
-        return .{ .permit = .{ .binding = .{
+        const chosen = &t.input.scratch.choice.chosen.?;
+        return .{ .done = .{ .permit = .{ .binding = .{
             .turn_id = chosen.turn_id.get(),
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = chosen.attempt_ordinal.get() + 1,
-        } } };
+        } } } };
     }
 
     pub fn declined(_: *const AdmitRetry, _: Declined) Result {
-        return null;
+        return .{ .done = null };
     }
 };
 
@@ -2540,4 +2816,13 @@ test "a pressure row weighs only eligible content that is present in parts form,
             try std.testing.expectEqual(want, if (found) |present| present.metadata.byte_length else null);
         } else |err| try std.testing.expectError(err, got);
     }
+}
+
+test "native replay exclusion retry cursor restarts at a crossing or clock rollback" {
+    const cursor: AdmitRetry.Cursor = .{ .after = 42, .observed = 20, .next_due = 30 };
+    try std.testing.expectEqual(@as(u64, 0), cursor.startAfter(19));
+    try std.testing.expectEqual(@as(u64, 42), cursor.startAfter(20));
+    try std.testing.expectEqual(@as(u64, 42), cursor.startAfter(29));
+    try std.testing.expectEqual(@as(u64, 0), cursor.startAfter(30));
+    try std.testing.expectEqual(@as(u64, 0), cursor.startAfter(31));
 }

@@ -24,6 +24,18 @@ The four-kind order adds fixed-size discovery policy, not per-Session workers, t
 Replace discovery algorithms only for a demonstrated need, preserving canonical authority, one-shot dispatch, safe custody reuse, eligibility and these guarantees.
 Any index or hint needs an owner, population bound, failure behavior and release point.
 
+A model request blocked by its selected history yields to the next eligible request, including one on the same connection.
+Discovery and admission must agree on eligibility even when rebuilding readiness. A new block warrants one more scan, then the Host can sleep if no eligible work remains.
+A change that can affect the decision wakes dispatch. Unrelated work can wake the Host without requiring another assessment of unchanged history.
+
+A capacity block depends on the current model window. Refreshing that window must wake affected Sessions even when no new message arrives. Preserve the saved compaction trigger if the window shrinks below it. A label change or a catalog update for another model leaves the block in place.
+
+The Store may retain one transient decision per affected Session. A block lasts only while its pending work and supporting facts remain valid.
+Informational warnings may survive reply settlement. Bound their population by the Session change ring capacity and refresh observers when the oldest warning is evicted.
+Only a new pressure assessment can restore an evicted warning. Evicting a warning cannot release blocked work.
+Release preparation and execution capacity while blocked. A cold Host must reconstruct eligibility from the Store before admitting the work.
+If readiness cannot be rebuilt, surface the read or allocation failure rather than treating an unchecked request as eligible or the queue as empty.
+
 #### Memory ownership and configured bounds
 
 ##### Resident-memory invariant

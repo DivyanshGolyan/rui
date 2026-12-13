@@ -95,7 +95,31 @@ pub const AccountEmailJson = struct {
     }
 };
 
+pub const ReasoningEffortsJson = struct {
+    value: @import("model_catalog.zig").Efforts = model_capability.codecEfforts(null),
+    pub const capacity = std.enums.values(ReasoningEffort).len;
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !ReasoningEffortsJson {
+        const field = @import("wire_field.zig");
+        const list = try field.JsonArray(field.JsonEnum(ReasoningEffort), capacity).jsonParse(allocator, source, options);
+        var result: ReasoningEffortsJson = .{ .value = .empty };
+        for (list.slice(), 0..) |item, index| {
+            if (index > 0 and @backingInt(list.values[index - 1].value) >= @backingInt(item.value)) return error.InvalidEnumTag;
+            result.value.insert(item.value);
+        }
+        return result;
+    }
+
+    pub fn jsonStringify(self: ReasoningEffortsJson, jw: anytype) !void {
+        try jw.beginArray();
+        var values = self.value.iterator();
+        while (values.next()) |effort| try jw.write(@tagName(effort));
+        try jw.endArray();
+    }
+};
+
 pub const ConnectionFact = struct {
+    reasoning_efforts: ReasoningEffortsJson = .{},
     name: connection.Name,
     label: provider_route.Label,
     route: Route,
@@ -114,7 +138,7 @@ pub fn connectionsOfRoutes(routes: std.enums.EnumFieldStruct(Provider, Route, nu
         const route: Route = @field(routes, field);
         if (route != .unserved) {
             const built_in = provider_route.builtIn(std.meta.stringToEnum(Provider, field).?, route);
-            out.items[out.len] = .{ .name = built_in.name, .label = built_in.label, .route = route };
+            out.items[out.len] = .{ .name = built_in.name, .label = built_in.label, .route = route, .reasoning_efforts = .{ .value = model_capability.codecEfforts(built_in.codec) } };
             out.len += 1;
         }
     }
@@ -127,6 +151,11 @@ pub const Connections = struct {
 
     pub fn slice(self: *const Connections) []const ConnectionFact {
         return self.items[0..self.len];
+    }
+
+    pub fn efforts(self: *const Connections, name: connection.Name) @import("model_catalog.zig").Efforts {
+        for (self.slice()) |fact| if (fact.name.eql(name)) return fact.reasoning_efforts.value;
+        return model_capability.codecEfforts(null);
     }
 
     pub fn route(self: *const Connections, name: []const u8) Route {
@@ -148,6 +177,8 @@ pub const Connections = struct {
             try jws.write(fact.label.slice());
             try jws.objectField("route");
             try jws.write(@tagName(fact.route));
+            try jws.objectField("reasoning_efforts");
+            try jws.write(fact.reasoning_efforts);
             try jws.endObject();
         }
         try jws.endArray();
@@ -381,6 +412,7 @@ pub const HostInfo = struct {
             name: []const u8,
             label: []const u8,
             route: Route,
+            reasoning_efforts: ReasoningEffortsJson = .{},
             account: ?[]const u8 = null,
             usage: ?struct {
                 observed_at: []const u8,
@@ -598,27 +630,28 @@ pub const SessionWork = struct {
     operation: ?u64 = null,
     first_action: ?u64 = null,
     actions: session_work.Actions = .{},
+    replay_status: ?session_work.ReplayStatus = null,
 
-    pub const extra_fields = .{ ",\"actions\":", Hole{ .json = WorkActionsJson } };
+    pub const extra_fields = .{ ",\"actions\":", Hole{ .json = WorkActionsJson }, ",\"replay_status\":", Hole{ .optional_tag = session_work.ReplayStatus } };
     pub const fields = .{ "\"state\":", Hole{ .json = WorkStateJson }, ",\"turn\":", Hole.optional_id, ",\"operation\":", Hole.optional_id, ",\"first_action\":", Hole.optional_id } ++ extra_fields;
     pub const json_shape = .{"{"} ++ fields ++ .{"}"};
     pub const max_json_bytes = shapeBytes(json_shape);
 
     pub fn fromCore(work: session_work.Work) SessionWork {
-        return .{ .state = work.state, .turn = work.turn, .operation = work.operation, .first_action = work.first_action, .actions = work.actions };
+        return .{ .state = work.state, .turn = work.turn, .operation = work.operation, .first_action = work.first_action, .actions = work.actions, .replay_status = work.replay_status };
     }
 
     pub fn core(self: SessionWork) session_work.Work {
-        return .{ .state = self.state, .turn = self.turn, .operation = self.operation, .first_action = self.first_action, .actions = self.actions };
+        return .{ .state = self.state, .turn = self.turn, .operation = self.operation, .first_action = self.first_action, .actions = self.actions, .replay_status = self.replay_status };
     }
 
-    pub fn extraArgs(self: *const SessionWork) struct { WorkActionsJson } {
-        return .{.{ .value = self.actions }};
+    pub fn extraArgs(self: *const SessionWork) struct { WorkActionsJson, ?session_work.ReplayStatus } {
+        return .{ .{ .value = self.actions }, self.replay_status };
     }
 
-    pub fn args(self: *const SessionWork) struct { WorkStateJson, ?u64, ?u64, ?u64, WorkActionsJson } {
+    pub fn args(self: *const SessionWork) struct { WorkStateJson, ?u64, ?u64, ?u64, WorkActionsJson, ?session_work.ReplayStatus } {
         const extra = self.extraArgs();
-        return .{ .{ .state = self.state }, self.turn, self.operation, self.first_action, extra[0] };
+        return .{ .{ .state = self.state }, self.turn, self.operation, self.first_action, extra[0], extra[1] };
     }
 
     pub fn writeJson(self: *const SessionWork, out: *std.Io.Writer) !void {
@@ -3216,7 +3249,7 @@ pub const host_info_reply = struct {
     pub const doublewrite = .{ ",\"innodb_doublewrite\":", Hole{ .string = 32 } };
     pub const settings_digest = .{ ",\"settings_digest\":\"", Hole{ .hex = 32 }, "\"" };
     pub const connections_head = ",\"capabilities\":{\"bash\":true,\"connections\":[";
-    pub const connection_entry = .{ "{\"name\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"label\":", Hole{ .string = @import("connection.zig").max_label_bytes }, ",\"route\":\"", Hole{ .tag = Route }, "\",\"account\":", Hole{ .optional_json = AccountEmailJson }, ",\"usage\":", Hole{ .optional_json = UsageReadingJson }, "}" };
+    pub const connection_entry = .{ "{\"name\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"label\":", Hole{ .string = @import("connection.zig").max_label_bytes }, ",\"route\":\"", Hole{ .tag = Route }, "\",\"reasoning_efforts\":", Hole{ .tag_set = ReasoningEffort }, ",\"account\":", Hole{ .optional_json = AccountEmailJson }, ",\"usage\":", Hole{ .optional_json = UsageReadingJson }, "}" };
     pub const connections_tail = "]}}";
     pub const max_bytes = shapeBytes(head) + shapeBytes(doublewrite) + shapeBytes(settings_digest) + shapeBytes(.{connections_head}) +
         provider_route.max_served * shapeBytes(connection_entry) + (provider_route.max_served - 1) + shapeBytes(.{connections_tail});

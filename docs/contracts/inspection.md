@@ -89,7 +89,11 @@ The Host serves the work state and the actions, nothing else about the work.
 A reader outside Zig derives what the state asks of the person from `actions.decide`, `state.kind` and, for `bash`, `approvals`.
 `src/store/domain/session_obligation.zig` alone reconciles tree obligations, so no reader scans attached Sessions or re-derives publication eligibility.
 An `allow_once` decision and a Bash launch claim no position: a decision is ordered against a resolution by time, and `bash` dates from its earliest launch time.
-**`pending`** means eligible, not admitted; whether Active Capacity is why it waits is not a Store fact.
+**`pending`** describes outstanding work before admission. Read `work.replay_status` alongside `work.state` to check replay eligibility.
+Session inspection, live list rows, Activity and live Message observations carry the same nullable reason.
+`incompatible_history`, `unverified_history` and `context_exhausted` hold replay before dispatch. `overflow` identifies blocked recovery after a projected request exceeded capacity. `compaction_unavailable` warns that automatic compaction is unavailable while replies may still fit.
+A change of reason, including a return to `null`, updates the Session's work version even without a history write. The reason creates no Activity entry, operation or outcome.
+Use `pending_messages` on inspection for the unselected count and `work.turn` and `work.operation` for existing work. A reason alone does not establish that any input remains queued.
 A retry falling due changes the Host's work version without a Store commit: affected Sessions enter the change ring even when execution capacity is full, and a past-due retry reads as `pending`.
 While pending, a Message's `work.state` keeps the full value, and `first_action` may name an actionable sibling while Bash runs.
 The Message observation is Store-owned, not a global cross-owner snapshot.

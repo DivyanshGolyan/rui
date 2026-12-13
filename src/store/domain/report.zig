@@ -1022,6 +1022,13 @@ pub const WorkRead = struct {
         return .{ .code = w.code.slice(), .content_id = w.outcome_content_id };
     }
 
+    pub fn observed(w: *const WorkRead, store: *const Store, created_at: u64, now_ms: u64) error{CorruptStore}!session_work.Work {
+        if (w.session.len != change_ring.id_bytes) return error.CorruptStore;
+        var value = try w.work(created_at, now_ms);
+        value.replay_status = store.replayStatusHeld(w.session[0..change_ring.id_bytes].*);
+        return value;
+    }
+
     pub fn work(w: *const WorkRead, created_at: u64, now_ms: u64) error{CorruptStore}!session_work.Work {
         std.debug.assert(w.stage == .done);
         var inputs = w.inputs;

@@ -811,7 +811,7 @@ noinline fn readRowSettings(a: anytype, rows: []const ShownRow, settings: []List
     const read_version: change_ring.Token = .{ .instance = a.store.instance, .generation = a.store.commitGeneration() };
     for (settings[0..rows.len], 0..) |*row, index| {
         var sorted: [tool_name.max_tools][]const u8 = undefined;
-        var values = try rowValues(rows, rollups, index, now_ms, row, &sorted);
+        var values = try rowValues(a.store, rows, rollups, index, now_ms, row, &sorted);
         values.read_version = read_version;
         try visitor.row(&values);
     }
@@ -851,11 +851,11 @@ fn stateChangeAt(facts: ClockFacts, read: *const WorkRead, work: @import("../../
     return clock;
 }
 
-fn rowValues(rows: []const ShownRow, rollups: []const Rollup, index: usize, now_ms: u64, row: *ListRow, sorted: *[tool_name.max_tools][]const u8) !session_list.Row {
+fn rowValues(store: *const store_core.Store, rows: []const ShownRow, rollups: []const Rollup, index: usize, now_ms: u64, row: *ListRow, sorted: *[tool_name.max_tools][]const u8) !session_list.Row {
     if (index == rows.len or !std.mem.eql(u8, row.session_ref.slice(), rows[index].reference)) return error.CorruptStore;
     const names = try report_domain.sortedToolNames(if (row.tools) |*tools| tools.slice() else null, sorted);
     row.label = saved_label.labelWords(row.label);
-    const work = try rows[index].work.work(row.created_at.get(), now_ms);
+    const work = try rows[index].work.observed(store, row.created_at.get(), now_ms);
     if ((if (row.first_awaiting_action) |id| id.get() else null) != work.first_action) return error.CorruptStore;
     const permission_mode = try configuration_domain.permissionMode(row.permission_mode);
     const first_message = try report_domain.firstMessage(row);

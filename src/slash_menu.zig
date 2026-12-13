@@ -500,19 +500,35 @@ test "slash_menu caret moves retain only the same word's drawn authority" {
     try std.testing.expect(held.menu.accepting(held.source, .enter) == null);
 }
 
+test "slash_menu retires drawn effort picks when the same model changes binding eligibility" {
+    const capability = @import("model_capability.zig");
+    var held: MenuTest = undefined;
+    held.init(.none);
+    held.source = held.draft("/effort ", "/effort ".len, 7);
+    held.source.draft.context = .{ .model = "gpt-6.3-astra", .supported = capability.codecEfforts(.@"openai-responses/2") };
+    held.draw(true);
+    const drawn = held.menu.drawnPick().?;
+    held.source.draft.context.supported = capability.codecEfforts(.@"openai-responses/3");
+    try std.testing.expect(held.menu.accepting(held.source, .enter) == null);
+    try std.testing.expect(held.menu.accepting(held.source, .{ .pick = drawn }) == null);
+    held.draw(true);
+    try std.testing.expect(held.menu.accepting(held.source, .enter) != null);
+    try std.testing.expect(held.menu.accepting(held.source, .{ .pick = drawn }) == null);
+}
+
 test "slash_menu effort model changes are new hidden lists until drawn" {
     const models = [_][]const u8{ "unlisted-model", "gpt-5.5", "gpt-4o" };
     for (models) |before| for (models) |after| {
         var held: MenuTest = undefined;
         held.init(.none);
         held.source = held.draft("/effort ", "/effort ".len, 7);
-        held.source.draft.context.model = before;
+        held.source.draft.context = .{ .model = before, .supported = @import("model_capability.zig").offeredEfforts(@import("model_catalog.zig").shipped, .full, before) };
         held.draw(true);
         held.menu.shown.?.highlight = held.menu.shown.?.list.count - 1;
         held.draw(true);
         const drawn = held.menu.drawnPick().?;
         try std.testing.expectEqualStrings("default", held.menu.shown.?.list.entries[drawn.index].word);
-        held.source.draft.context.model = after;
+        held.source.draft.context = .{ .model = after, .supported = @import("model_capability.zig").offeredEfforts(@import("model_catalog.zig").shipped, .full, after) };
         const same = std.mem.eql(u8, before, after);
         try std.testing.expectEqual(same, held.menu.accepting(held.source, .enter) != null);
         try std.testing.expectEqual(same, held.menu.accepting(held.source, .{ .pick = drawn }) != null);
@@ -624,7 +640,7 @@ test "slash_menu every caret and skill preview preserves rows whenever drawn aut
                     .held => held.load(&entries),
                 }
                 held.source = held.draft(draft, from, 7);
-                held.source.draft.context.model = "gpt-5.5";
+                held.source.draft.context = .{ .model = "gpt-5.5", .supported = .initOne(.high) };
                 const before = switch (held.menu.frame(held.source) orelse continue) {
                     .waiting => continue,
                     .ranked => |shown| shown,

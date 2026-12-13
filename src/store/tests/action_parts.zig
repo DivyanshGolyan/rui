@@ -343,8 +343,23 @@ test "Action settlement reports whether stop replaced text and parts" {
                 const session_stop = stop == 1 or stop == 3;
                 if (direct) {
                     const source = (try storage.nextCoreWork(.fromFree(2, true))).?.action;
+                    const ring = @import("../../change_ring.zig");
+                    try configure.key.set("other-session");
+                    const other = (try storage.configure(&configure, .{})).accepted.session;
+                    const id = other.slice()[0..ring.id_bytes].*;
+                    const workspace_key = try testing.queryU64(&storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{other.slice()});
+                    const status: core.Store.ReplayStatus = if (parts) .compaction_unavailable else .incompatible_history;
+                    try storage.queue().run(core.Store.setReplayStatusForTestingHeld, .{ &storage, other.slice(), workspace_key, status });
+                    const before = storage.commitGeneration();
                     const stopped = try storage.stopAction(source.binding, binding.action_id, .{});
                     try std.testing.expect(stopped == .selected);
+                    const after = storage.commitGeneration();
+                    try std.testing.expect(after > before);
+                    try std.testing.expect(storage.replayStatusHeld(id) == status);
+                    const changes = storage.lockChanges();
+                    defer storage.unlockChanges();
+                    try std.testing.expect(!changes.mayHave(&id, before, after, .change, null));
+                    try std.testing.expect(changes.mayHave(session.slice()[0..ring.id_bytes], before, after, .change, null));
                 }
                 if (session_stop) {
                     var command = try shared.completeSessionStop("kept-stop", session.slice());

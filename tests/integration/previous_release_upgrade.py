@@ -351,8 +351,46 @@ def stop_detached(dialect, binary, store):
         wait_for(status, "Store ownership release", deadline=deadline, ready=lambda observed: observed[0] == "unavailable")
 
 
+def check_wire_pair(previous, candidate):
+    for host, foreign in ((previous, candidate), (candidate, previous)):
+        with tempfile.TemporaryDirectory(prefix="rui-wire-") as directory:
+            root = canonical_fixture_root(directory)
+            store = root / "store"
+            env = {"PATH": os.environ["PATH"], "HOME": str(root), "RUI_CODEX_CREDENTIAL_FILE": str(root / "absent")}
+            process, _ = start_ready_process([host, "host", "serve", "--store", store, "--set", "providers.codex={}"], env=env)
+            try:
+                def invoke(binary, *command, success=True):
+                    result = subprocess.run([binary, *command, "--store", store], cwd=root, env=env,
+                                            capture_output=True, text=True, timeout=10)
+                    assert (result.returncode == 0) == success, result
+                    return json.loads(result.stdout) if success else result
+
+                ready = invoke(host, "host", "status")
+                assert ready["status"] == "ready", ready
+                refused = json.loads(invoke(foreign, "host", "status", success=False).stdout)
+                assert refused["status"] == "incompatible", refused
+                command = ["session", "configure", "--key", "wire-test", "--workspace", root, "--connection", "codex",
+                           "--model", "gpt-6-sol", "--tools", "none", "--permission-mode", "ask"]
+                failed = invoke(foreign, *command, "--record", root / "foreign.json", success=False)
+                assert failed.returncode == 4 and not failed.stdout, failed
+                assert "[reply_unconfirmed]" in failed.stderr and "request recover" in failed.stderr, failed
+                assert (root / "foreign.json").is_file()
+                assert invoke(host, "request", "inspect", "--key", "wire-test")["observation"]["status"] == "absent"
+                assert invoke(host, "session", "list")["sessions"] == []
+                accepted = invoke(host, *command, "--record", root / "matched.json")["answer"]
+                assert accepted["status"] == "accepted" and not accepted["replayed"], accepted
+                report = invoke(host, "session", "inspect", "--session", accepted["session"])
+                assert report["session"]["reference"] == accepted["session"], report
+                assert invoke(host, "host", "status")["instance"] == ready["instance"]
+                print(f"Host {ready['version']} rejected {foreign} before admission and accepted its matching client")
+            finally:
+                stop_process(process)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wire-pair", action="store_true",
+                        help="compare two executables with different wire versions using temporary Hosts")
     parser.add_argument("--running-host", action="store_true",
                         help="previous is an unpacked release; leave its Host running during release/install.sh")
     parser.add_argument("--plain-start", action="store_true",
@@ -367,6 +405,11 @@ def main():
     if args.plain_start and not args.running_host:
         parser.error("--plain-start requires --running-host")
     previous, candidate = args.previous.resolve(), args.candidate.resolve()
+    if args.wire_pair:
+        if args.running_host or args.candidate_release or args.previous_source_build:
+            parser.error("--wire-pair takes only two executables")
+        check_wire_pair(previous, candidate)
+        return
     if args.previous_source_build and (args.running_host or previous == candidate):
         parser.error("--previous-source-build requires a distinct historical source checkout")
     previous_format = candidate_format = preinstall_main_file_format = None

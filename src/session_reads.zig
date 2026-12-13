@@ -66,6 +66,7 @@ pub fn takeStatus(taken: *status_page.Session, current: *const protocol_reply.Cu
     taken.provider = @import("connection.zig").Name.parse(settings.connection.value.slice()) orelse return error.InvalidSession;
     try taken.model.set(settings.model.slice());
     taken.effort = if (settings.reasoning_effort) |effort| effort.value else null;
+    taken.supported = settings.reasoning_efforts.value;
     taken.effort_override = settings.reasoning_effort_override != null;
     taken.permission = switch (settings.permission_mode.value) {
         .ask => .ask,
@@ -130,6 +131,7 @@ fn takeLine(line: *?Line, current: *const protocol_reply.Current, moment: Moment
         .folder = if (first == null) plain(protocol.max_workspace_bytes, settings.workspace.slice()) else null,
         .model = plain(protocol.max_model_bytes, settings.model.slice()),
         .provider = @import("connection.zig").Name.parse(settings.connection.value.slice()),
+        .supported = settings.reasoning_efforts.value,
         .effort = if (settings.reasoning_effort) |effort| effort.value else null,
         .context = session_line.Context.of(if (estimate) |tokens| tokens.value else null, if (trigger) |limit| limit.value else null),
         .archive_state = current.archive_state,
@@ -1263,7 +1265,7 @@ test "session_reads the Session line takes archive and other facts from Current 
     }) |case| {
         for ([_]protocol.SessionArchiveState{ .active, .archiving, .archived }) |archive| {
             var bytes: [4096]u8 = undefined;
-            const report = try std.fmt.bufPrint(&bytes, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt\\u0001x\",\"revision\":\"3\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"{s}\",\"instructions\":" ++ reference_format ++ ",\"output_schema\":null,\"reasoning_effort\":{s},\"reasoning_effort_override\":null,\"compaction_trigger\":{s},\"context_estimate\":{s},\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":{s},\"created_at\":\"1\"}},\"archive_state\":\"{s}\",\"pending_messages\":\"0\",\"work\":{{\"state\":{{\"kind\":\"idle\",\"since\":\"1\"}},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{{\"stop\":false,\"interrupt\":null,\"decide\":null}},\"latest_outcome\":null}},\"peers\":{{\"from_person_at\":null}},\"first_message\":{s},\"selected_message\":null,\"recent_messages\":[],\"actions\":{{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]}},\"rejected_calls\":{{\"count\":\"0\",\"items\":[]}},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}}}", .{ case.mode, case.effort, case.trigger, case.estimate, case.label, @tagName(archive), case.first });
+            const report = try std.fmt.bufPrint(&bytes, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt\\u0001x\",\"revision\":\"3\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"{s}\",\"instructions\":" ++ reference_format ++ ",\"output_schema\":null,\"reasoning_efforts\":[\"high\",\"persistent\"],\"reasoning_effort\":{s},\"reasoning_effort_override\":null,\"compaction_trigger\":{s},\"context_estimate\":{s},\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":{s},\"created_at\":\"1\"}},\"archive_state\":\"{s}\",\"pending_messages\":\"0\",\"work\":{{\"state\":{{\"kind\":\"idle\",\"since\":\"1\"}},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{{\"stop\":false,\"interrupt\":null,\"decide\":null}},\"latest_outcome\":null}},\"peers\":{{\"from_person_at\":null}},\"first_message\":{s},\"selected_message\":null,\"recent_messages\":[],\"actions\":{{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]}},\"rejected_calls\":{{\"count\":\"0\",\"items\":[]}},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}}}", .{ case.mode, case.effort, case.trigger, case.estimate, case.label, @tagName(archive), case.first });
             try file.setLength(io, 0);
             try file.writePositionalAll(io, report, 0);
             const reply = protocol_reply.CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } }) catch |err| {
@@ -1271,6 +1273,10 @@ test "session_reads the Session line takes archive and other facts from Current 
                 return err;
             };
             takeLine(&line, &reply.current, moment);
+            var status: status_page.Session = undefined;
+            try takeStatus(&status, &reply.current);
+            try std.testing.expect(status.supported.eql(.init(.{ .high = true, .persistent = true })));
+            try std.testing.expect(line.?.route().supported.eql(status.supported));
             try std.testing.expectEqual(archive, line.?.archive_state);
             try std.testing.expect(!lineStale(line.?.read, &page));
             const facts = line.?.facts("/home/u").?;
@@ -3516,4 +3522,27 @@ test "session_reads a row that can go to pieces keeps every summary: past its ma
             try std.testing.expect(std.mem.indexOf(u8, text, "omitted") == null);
         }
     }
+}
+
+test "a sparse tail reaches the feed before visible history through backward Activity" {
+    var tail: [16]FakeHost.Tail = undefined;
+    for (&tail, 0..) |*row, i| {
+        var message = FakeHost.message(316 + i).admission;
+        message.origin = .{ .action = 19 };
+        row.* = .{ .value = .{ .received = message } };
+    }
+    var host: FakeHost = .{ .history = 315, .history_users = true, .tail = &tail, .end = 331, .held = true };
+    var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 331 } } };
+    try host.read(&job);
+    try std.testing.expectEqual(0, job.result.row_count);
+    try std.testing.expect(!job.result.at_start and job.result.at_end);
+    try std.testing.expectEqual(316, job.result.low.?.position);
+    try std.testing.expectEqual(331, job.result.high.?.position);
+    const low = job.result.low;
+    job.request.feed_page = .{ .direction = .backward, .kinds = .visible, .from = low, .started_from = low };
+    job.request.feed_read = .fill_above;
+    job.result = .{};
+    try host.read(&job);
+    try std.testing.expect(job.result.row_count > 0);
+    try std.testing.expectEqual(315, job.result.shownRows()[job.result.row_count - 1].key.position);
 }
