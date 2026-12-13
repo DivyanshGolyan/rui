@@ -768,6 +768,37 @@ pub fn actionContent(a: anytype, session_ref: []const u8, action_id: u64, field:
     return .{ .length = reference.length, .digest = reference.digest };
 }
 
+pub fn validateTimeout(timeout_ms: u64) error{InvalidActionTimeout}!void {
+    if (timeout_ms == 0 or timeout_ms > std.math.maxInt(i64)) return error.InvalidActionTimeout;
+}
+
+pub const BashOffer = struct {
+    timeout_ms: u64,
+    out: *ActionExecutionInput,
+    generation: u64,
+
+    pub fn workspace(offer: BashOffer) *Bounded(workspace_path.max_bytes) {
+        offer.out.runner = .{ .bash = .{ .workspace = .{} } };
+        return &offer.out.runner.bash.workspace;
+    }
+
+    pub fn prepare(offer: BashOffer, io: std.Io, binding: ActionAttemptBinding, session: rsql.SessionHead, arguments: ContentReference, override: ?u64, cutoff: u64) !void {
+        const out = offer.out;
+        var random: [16]u8 = undefined;
+        try std.Io.randomSecure(io, &random);
+        out.binding = binding;
+        try out.session.set(&session.ref);
+        try out.sender_handle.set(&std.fmt.bytesToHex(random, .lower));
+        out.arguments = arguments;
+        out.timeout_ms = override orelse offer.timeout_ms;
+        out.runner.bash.watch = .{ .cutoff = cutoff, .session = session.ref, .generation = offer.generation };
+    }
+
+    pub fn admission(offer: BashOffer) ActionAttemptAdmission {
+        return .{ .permit = .{ .binding = offer.out.binding } };
+    }
+};
+
 pub const AdmitNextBash = struct {
     pub const rounds = transition.rounds(.{ .candidate = .{.always} });
     pub const round_budget = 2;
@@ -782,8 +813,6 @@ pub const AdmitNextBash = struct {
     input: Input,
     row: BashReadyRow = undefined,
     found: store_access.Found = .pending,
-    sender_handle: [32]u8 = undefined,
-    arguments: ContentReference = undefined,
     missed: bool = false,
 
     pub fn step(t: *AdmitNextBash, r: *transition.Round(AdmitNextBash), ran: ?rounds.At) !transition.Next(AdmitNextBash) {
@@ -791,8 +820,7 @@ pub const AdmitNextBash = struct {
             const work = t.input.capacity.workInput();
             const picked = if (t.input.picks) |picks| picks.call else null;
             if (t.input.picks != null and picked == null) return .{ .done = null };
-            t.input.out.runner = .{ .bash = .{ .workspace = .{} } };
-            t.row.workspace = &t.input.out.runner.bash.workspace;
+            t.row.workspace = t.offer().workspace();
             if (picked) |action_id|
                 r.readInto(ready_bash_at, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open, .action_id = action_id }, &t.row, &t.found)
             else
@@ -805,39 +833,27 @@ pub const AdmitNextBash = struct {
         const found = &t.row;
         const fields = try reads_domain.certifiedFields(found);
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
-        t.arguments = .{ .length = arguments.length, .digest = arguments.digest };
-        var random: [16]u8 = undefined;
-        try std.Io.randomSecure(t.input.io, &random);
-        t.sender_handle = std.fmt.bytesToHex(random, .lower);
+        try t.offer().prepare(t.input.io, .{
+            .turn_id = found.turn_id.get(),
+            .parent_operation_id = found.parent_operation_id.get(),
+            .action_id = found.action_id.get(),
+        }, found.session, .{ .length = arguments.length, .digest = arguments.digest }, rsql.Positive.optional(found.bash_timeout_override_ms), found.message_cutoff);
         try queueAttempt(r, .{
             .action_id = found.action_id.get(),
-            .timeout_ms = t.timeoutMs(),
-            .sender_handle = &t.sender_handle,
+            .timeout_ms = t.input.out.timeout_ms,
+            .sender_handle = t.input.out.sender_handle.slice(),
             .session = found.session,
         });
         if (r.faults().attempt_before_commit) return error.InjectedAttemptCommitFailure;
         return .commit;
     }
 
-    fn timeoutMs(t: *const AdmitNextBash) u64 {
-        return if (t.row.bash_timeout_override_ms) |override| override.get() else t.input.timeout_ms;
+    fn offer(t: *const AdmitNextBash) BashOffer {
+        return .{ .out = t.input.out, .generation = t.input.generation, .timeout_ms = t.input.timeout_ms };
     }
 
     pub fn committed(t: *const AdmitNextBash) Result {
-        const found = &t.row;
-        const binding: ActionAttemptBinding = .{
-            .turn_id = found.turn_id.get(),
-            .parent_operation_id = found.parent_operation_id.get(),
-            .action_id = found.action_id.get(),
-        };
-        const out = t.input.out;
-        out.binding = binding;
-        out.session.set(&found.session.ref) catch unreachable;
-        out.sender_handle.set(&t.sender_handle) catch unreachable;
-        out.arguments = t.arguments;
-        out.timeout_ms = t.timeoutMs();
-        out.runner.bash.watch = .{ .cutoff = found.message_cutoff, .session = found.session.ref, .generation = t.input.generation };
-        return .{ .permit = .{ .binding = binding } };
+        return t.offer().admission();
     }
 };
 

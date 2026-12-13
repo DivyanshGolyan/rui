@@ -87,12 +87,38 @@ pub fn admitNextBash(parts: Parts, capacity: execution.DispatchCapacity, timeout
     return attach(parts, token, labels, parts.store.admitNextBash(capacity, timeout_ms, parts.probes.storeFaults(.attempt_admission), input));
 }
 
+pub fn settleForBash(
+    parts: Parts,
+    binding: store.AttemptBinding,
+    output: *const store.ValidatedOutput,
+    faults: store.Faults,
+    capacity: execution.DispatchCapacity,
+    timeout_ms: u64,
+    labels: Labels,
+    input: *store.ActionExecutionInput,
+) !?Attempt {
+    const token = parts.custody.reserve() orelse {
+        try parts.store.settleModelSuccess(binding, output, faults);
+        return null;
+    };
+    errdefer parts.custody.releaseUnused(token) catch unreachable;
+    const admitted = try parts.store.settleModelSuccessForBash(binding, output, faults, capacity, timeout_ms, input);
+    return switch (attachResult(parts, token, labels, admitted)) {
+        .attempt => |attempt| attempt,
+        .declined => null,
+    };
+}
+
 fn attach(parts: Parts, token: execution.CustodyToken, labels: Labels, admitted: anytype) Admission {
-    var admission = (admitted catch |err| {
+    return attachResult(parts, token, labels, admitted catch |err| {
         parts.custody.releaseUnused(token) catch unreachable;
         parts.lifecycle.fenceDispatch(labels.admission, err);
         return .{ .declined = .refused };
-    }) orelse {
+    });
+}
+
+fn attachResult(parts: Parts, token: execution.CustodyToken, labels: Labels, admitted: anytype) Admission {
+    var admission = admitted orelse {
         parts.custody.releaseUnused(token) catch unreachable;
         return .{ .declined = .none };
     };

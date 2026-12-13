@@ -331,7 +331,7 @@ pub fn settleCallsForTestingWithFaults(
     faults: Faults,
     usage_json: ?[]const u8,
 ) !void {
-    return settleCalls(storage, tmp, binding, file_prefix, calls, faults, usage_json, null);
+    _ = try settleCalls(storage, tmp, binding, file_prefix, calls, faults, usage_json, null, null);
 }
 
 pub fn settleImportedCallsForTesting(
@@ -342,7 +342,19 @@ pub fn settleImportedCallsForTesting(
     calls: []const TestingCall,
     item: @import("domain/model_settlement.zig").ImportedItem,
 ) !void {
-    return settleCalls(storage, tmp, binding, file_prefix, calls, .{}, null, item);
+    _ = try settleCalls(storage, tmp, binding, file_prefix, calls, .{}, null, item, null);
+}
+
+const TestingLaunch = struct { capacity: action_domain.Capacity, input: *action_domain.ActionExecutionInput };
+
+pub const launch_arguments = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":5678}";
+
+pub fn settleLaunchCall(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, capacity: action_domain.Capacity, faults: Faults, input: *action_domain.ActionExecutionInput, pair: bool) !?action_domain.ActionAttemptAdmission {
+    const calls = [_]TestingCall{
+        .{ .item_id = "launch-item", .name = "bash", .encoded_call_id = "launch-call", .decoded_call_id = "launch-call", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}", .decoded_arguments = launch_arguments },
+        .{ .item_id = "other-item", .name = "bash", .encoded_call_id = "other-call", .decoded_call_id = "other-call", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}" },
+    };
+    return settleCalls(storage, tmp, binding, "launch", calls[0..if (pair) @as(usize, 2) else 1], faults, null, null, .{ .capacity = capacity, .input = input });
 }
 
 fn settleCalls(
@@ -354,7 +366,8 @@ fn settleCalls(
     faults: Faults,
     usage_json: ?[]const u8,
     imported: ?@import("domain/model_settlement.zig").ImportedItem,
-) !void {
+    launch: ?TestingLaunch,
+) !?action_domain.ActionAttemptAdmission {
     var capacity: usize = if (usage_json) |bytes| bytes.len else 0;
     for (calls) |call| capacity += 128 + 6 * (call.item_id.len + call.name.len) +
         call.encoded_call_id.len + call.encoded_arguments.len;
@@ -421,8 +434,9 @@ fn settleCalls(
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
     };
-    if (imported) |item| return storage.settleImportedOperation(binding, &output, item, faults);
-    try storage.settleModelSuccess(binding, &output, faults);
+    if (launch) |offer| return storage.settleModelSuccessForBash(binding, &output, faults, offer.capacity, 1234, offer.input);
+    if (imported) |item| try storage.settleImportedOperation(binding, &output, item, faults) else try storage.settleModelSuccess(binding, &output, faults);
+    return null;
 }
 
 pub fn settleTwoActionsForTesting(
@@ -1342,6 +1356,7 @@ pub const EntryPoint = enum {
     advanceHistoryFloor,
     recoverOneExhaustedModelAttempt,
     settleModelSuccess,
+    settleModelSuccessForBash,
     openContentIdentity,
     readOwnedContent,
     readHistoricalSettings,
@@ -1441,6 +1456,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .advanceHistoryFloor = 1,
     .recoverOneExhaustedModelAttempt = 1,
     .settleModelSuccess = 2,
+    .settleModelSuccessForBash = 2,
     .openContentIdentity = 1,
     .readOwnedContent = 0,
     .readHistoricalSettings = 1,
