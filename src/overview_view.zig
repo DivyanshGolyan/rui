@@ -4640,6 +4640,7 @@ pub const Target = Click;
 pub const Line = struct {
     segments: []const Segment,
     heading: bool = false,
+    date: bool = false,
     target: ?Target = null,
     alternate: ?Target = null,
     regions: []const Region = &.{},
@@ -4768,8 +4769,8 @@ pub const Lines = struct {
         var built: Spans = .of(arena, caps, width);
         built.begin();
         if (entry == .heading) {
-            _ = try built.put(3, Headings.labels[entry.heading], width -| 4, .{ .colour = .quiet });
-            return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
+            _ = try built.put(1, Headings.labels[entry.heading], width -| 2, .{ .colour = .quiet });
+            return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true, .date = true };
         }
         if (entry == .loading_older) {
             _ = try built.put(1, "Loading older chats…", width -| 2, .{ .colour = .quiet });
@@ -13895,8 +13896,8 @@ test "sidebar dates keep family counts, headings, focus and visible positions to
     try std.testing.expectEqual(@as(usize, 8), Lines.count(&state));
     for ([_][]const u8{ "Today", "Yesterday", "Previous 7 days", "Earlier" }, 0..) |name, i| {
         const header = (try Lines.at(alloc, &state, 2 * i, 34, .{}, 0)).?;
-        try std.testing.expect(header.heading and header.target == null);
-        try std.testing.expectEqualStrings(name, std.mem.trim(u8, try segmentText(alloc, header.segments), " "));
+        try std.testing.expect(header.date and header.heading and header.target == null);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(alloc, " {s}", .{name}), std.mem.trimEnd(u8, try segmentText(alloc, header.segments), " "));
         const chat = (try Lines.at(alloc, &state, 2 * i + 1, 34, .{}, 0)).?;
         try std.testing.expectEqual(2 * i + 1, lineOfReference(&state, chat.target.?.open).?);
         try std.testing.expectEqual(4 - i, Lines.sessionsFrom(&state, 2 * i));

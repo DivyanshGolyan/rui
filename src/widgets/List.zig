@@ -18,6 +18,7 @@ pub fn List(comptime Target: type) type {
         };
         pub const Row = struct {
             lines: []const Line,
+            group_start: bool = false,
             target: ?Target = null,
             alternate_target: ?Target = null,
             regions: []const Region = &.{},
@@ -98,6 +99,7 @@ pub fn List(comptime Target: type) type {
         looks: Looks = .{},
         indicator_style: ?vaxis.Style = null,
         indicator_align: @FieldType(vxfw.RichText, "text_align") = .left,
+        group_spacing: u16 = 0,
         aboveFn: ?*const fn (count: u32, arena: std.mem.Allocator) std.mem.Allocator.Error!Line = null,
         belowFn: ?*const fn (count: u32, arena: std.mem.Allocator) std.mem.Allocator.Error!Line = null,
         list: vxfw.ListView = .{ .children = .{ .slice = &.{} }, .draw_cursor = false },
@@ -189,6 +191,19 @@ pub fn List(comptime Target: type) type {
                 return .{ .userdata = self, .drawFn = drawRow };
             }
 
+            fn height(self: *const Lazy) u16 {
+                return @intCast(self.row.?.lines.len);
+            }
+
+            fn gap(self: *const Lazy, first: u32) u16 {
+                return if (self.index != first and self.row.?.group_start) self.owner.group_spacing else 0;
+            }
+
+            fn minimum(self: *const Lazy, building: *Building) std.mem.Allocator.Error!u32 {
+                if (!self.row.?.group_start) return self.height();
+                return @as(u32, self.height()) + try building.height(self.index + 1);
+            }
+
             fn look(self: *const Lazy, hovered: bool) lit.Look {
                 const cursor: lit.Cursor = if (self.owner.selected != self.index) .none else if (self.owner.kept) .kept else .enter;
                 return lit.row(.{ .live = .{ .cursor = cursor, .hovered = hovered } });
@@ -208,7 +223,9 @@ pub fn List(comptime Target: type) type {
                         }
                         copy.* = segments;
                     }
-                    self.row = .{ .lines = lines, .target = row.target, .alternate_target = row.alternate_target, .regions = try arena.dupe(Region, row.regions) };
+                    self.row = row;
+                    self.row.?.lines = lines;
+                    self.row.?.regions = try arena.dupe(Region, row.regions);
                 }
             }
 
@@ -266,15 +283,16 @@ pub fn List(comptime Target: type) type {
             }
 
             fn height(self: *Building, index: u32) std.mem.Allocator.Error!u16 {
-                return @intCast((try self.at(index)).row.?.lines.len);
+                return (try self.at(index)).height();
             }
 
             fn fit(self: *Building, first: u32, room: u16) std.mem.Allocator.Error!Window {
                 var window: Window = .{ .first = first, .end = first };
                 while (window.end < self.owner.rows.count and window.height < room) {
-                    const rows = try self.height(window.end);
-                    if (rows > room - window.height) break;
-                    window.height += rows;
+                    const row = try self.at(window.end);
+                    const space = row.gap(first);
+                    if (space + try row.minimum(self) > room - window.height) break;
+                    window.height += space + row.height();
                     window.end += 1;
                 }
                 return window;
@@ -311,9 +329,13 @@ pub fn List(comptime Target: type) type {
             return edges.lineFn(edges.userdata, side, range, counts, arena);
         }
 
-        fn measure(self: *const Self, building: *Building, first: u32, height: u16, keep_selected: bool) std.mem.Allocator.Error!Window {
-            const minimum = try building.height(if (keep_selected) self.selected.? else first);
-            const marker_room = height -| minimum;
+        fn measure(self: *const Self, building: *Building, start: u32, height: u16, keep_selected: bool) std.mem.Allocator.Error!Window {
+            var leading = try building.at(start);
+            if (leading.row.?.group_start and try leading.minimum(building) > height) leading = try building.at(start + 1);
+            const first = leading.index;
+            const minimum = try leading.minimum(building);
+            const needed = if (keep_selected) @max(minimum, try building.height(self.selected.?)) else minimum;
+            const marker_room = height -| needed;
             var above: u16 = 0;
             var below: u16 = 0;
             var window = try building.fit(first, height);
@@ -403,12 +425,18 @@ pub fn List(comptime Target: type) type {
                 while (true) {
                     const measured = try self.measure(&building, candidate, size.height, false);
                     var position: u32 = measured.above;
-                    if (candidate <= anchor.index) {
-                        for (candidate..anchor.index) |index| position += try building.height(@intCast(index));
+                    if (anchor.index >= measured.end) {
+                        position = std.math.maxInt(u32);
+                    } else if (measured.first <= anchor.index) {
+                        for (measured.first..anchor.index) |index| {
+                            const row = try building.at(@intCast(index));
+                            position += row.gap(measured.first);
+                            position += row.height();
+                        }
                     } else {
                         position = 0;
                     }
-                    const distance: u32 = if (candidate > anchor.index) std.math.maxInt(u32) else if (position > anchor.row) position - anchor.row else anchor.row - position;
+                    const distance: u32 = if (candidate > anchor.index or anchor.index >= measured.end) std.math.maxInt(u32) else if (position > anchor.row) position - anchor.row else anchor.row - position;
                     if (distance < best_distance) {
                         best = measured;
                         best_distance = distance;
@@ -429,7 +457,7 @@ pub fn List(comptime Target: type) type {
             }
             while (window.end == self.rows.count and window.first > 0) {
                 const previous = try self.measure(&building, window.first - 1, size.height, keep_selected);
-                if (previous.end != self.rows.count) break;
+                if (previous.first == window.first or previous.end != self.rows.count) break;
                 window = previous;
             }
             self.list.scroll = .{ .top = window.first, .has_more = window.end < self.rows.count };
@@ -442,6 +470,7 @@ pub fn List(comptime Target: type) type {
             var y: u16 = 0;
             for (content, spans, window.first..) |*child, *span, index| {
                 const row = try building.at(@intCast(index));
+                y += row.gap(window.first);
                 const target = row.row.?.target;
                 const regions = row.row.?.regions;
                 const rect: Hover.Rect = .{ .row = y + above_rows, .width = size.width, .height = @intCast(row.row.?.lines.len) };
@@ -1481,6 +1510,24 @@ test "List regions hover and press while whitespace stays inert" {
         try std.testing.expect(!list.hover.pointing and list.hover.point == null);
         if (hovered != null) try std.testing.expectEqual(vaxis.Mouse.Shape.default, events.cmds.items[events.cmds.items.len - 1].set_mouse_shape);
     };
+}
+
+test "List counts hidden chats across group gaps and keeps an anchored chat visible above the marker" {
+    const date: TestRow = .{ .lines = &.{&.{.{ .text = "Date" }}}, .group_start = true };
+    const chat = Testing.mixed[4];
+    const rows: []const TestRow = &.{ chat, date, chat, date, chat, date, chat };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var list: TestList = .{ .rows = .of(&rows), .group_spacing = 1, .aboveFn = Testing.below, .belowFn = Testing.below };
+    const ctx = Testing.context(arena.allocator(), 7);
+    const surface = try list.widget().draw(ctx);
+    const marker = surface.children[surface.children.len - 1];
+    try std.testing.expectEqual(4, marker.origin.row);
+    try std.testing.expectEqualStrings("2", marker.surface.readCell(6, 0).char.grapheme);
+    list.anchor = .{ .index = 4, .row = 6 };
+    _ = try list.widget().draw(ctx);
+    try std.testing.expect(list.shown.first <= 4 and list.shown.end > 4);
+    try std.testing.expectEqual(1, list.shown_at[0].row);
 }
 
 test "List backfills the largest whole suffix at the end with or without a pointer anchor" {
