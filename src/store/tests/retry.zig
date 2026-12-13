@@ -120,3 +120,100 @@ test "native replay exclusion retry prefix yields to earlier newly due or no lon
         }
     }.run);
 }
+
+test "a full page of frozen retry holds goes idle and admits a late peer" {
+    try store_testing.forEachEngine(struct {
+        const Shape = @import("../tests.zig").RoundMeter.QueryShape;
+        const Id = @import("../../change_ring.zig").Id;
+        const held = 102;
+
+        fn report(case: *const store_testing.Case, storage: *Store, phase: []const u8, before: Shape) !void {
+            if (case.rerun) return;
+            const after = Shape.snapshot(storage);
+            try after.checkForward(before);
+            const delta = after.since(before);
+            if (case.engine == .mysql) try std.testing.expectEqual(delta.expected(), delta.queries);
+            std.debug.print("retry holds={d} engine={s} phase={s} mysql_messages={d} access_passes={d} identity={d} content={d} controls={d} prefix_only={d}\n", .{
+                held, @tagName(case.engine), phase, delta.queries, delta.access_passes, delta.identity_passes, delta.content_queries, delta.controls, delta.prefix_only,
+            });
+        }
+
+        fn seed(storage: *Store, tmp: *std.testing.TmpDir, index: usize) !Id {
+            var key: [64]u8 = undefined;
+            var workspace: [@import("../../protocol.zig").max_workspace_bytes]u8 = undefined;
+            var command = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key, "create-{d}", .{index}), "", try store_testing.canonicalCwd(std.testing.io, &workspace), "gpt-6.3-astra");
+            command.configuration.reasoning_effort.state = .value;
+            try command.configuration.reasoning_effort.value.set("medium");
+            const session = (try storage.configure(&command, .{})).accepted.session;
+            const input = try std.fmt.bufPrint(&key, "input-{d}", .{index});
+            try submitTestMessage(storage, tmp, input, input, session.slice(), "compact first");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+            const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.settleCompactionForTesting(storage, tmp, compact, &.{.compaction});
+            const frozen = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(frozen, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = @splat(3600000) } }, .{});
+            return session.slice()[0..@sizeOf(Id)].*;
+        }
+
+        fn active(context: *const anyopaque, operation: u64) bool {
+            const id: *const u64 = @ptrCast(@alignCast(context));
+            return id.* == operation;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var ids: [held]Id = undefined;
+            {
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                for (&ids, 0..) |*id, index| id.* = try seed(&storage, &tmp, index);
+                try store_testing.exec(&storage, "UPDATE model_call SET reasoning_effort='persistent',effort_update=1,retry_due_at_ms=1 WHERE resolution_code IS NULL AND retry_due_at_ms>0", .{});
+            }
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const generation = storage.commitGeneration();
+            const cold = Shape.snapshot(&storage);
+            try std.testing.expect((try storage.dispatchWork(false, .fromFree(1, true))).retry);
+            try report(case, &storage, "reopen-survey", cold);
+            var due: ?u64 = null;
+            const first = Shape.snapshot(&storage);
+            for (ids, 0..) |id, index| {
+                try std.testing.expect(try storage.tryAdmitNextModelRetryStep(.empty(), .{}, &due) == .progress);
+                try std.testing.expect(storage.replayStatusHeld(id) == .incompatible_history);
+                try std.testing.expectEqual(generation + index + 1, storage.commitGeneration());
+                try std.testing.expect(due == null);
+                if (index == 0) try report(case, &storage, "first-hold", first);
+            }
+            try report(case, &storage, "all-holds", first);
+            const quiesce = Shape.snapshot(&storage);
+            try std.testing.expect(!(try storage.dispatchWork(false, .fromFree(1, true))).retry);
+            try report(case, &storage, "quiesce", quiesce);
+            const idle_generation = storage.commitGeneration();
+            const idle = Shape.snapshot(&storage);
+            for (0..20) |_| try std.testing.expect(!(try storage.dispatchWork(false, .fromFree(1, true))).retry);
+            try report(case, &storage, "20-explicit-surveys", idle);
+            try std.testing.expectEqual(idle_generation, storage.commitGeneration());
+            for (ids) |id| try std.testing.expect(storage.replayStatusHeld(id) == .incompatible_history);
+
+            const peer = try configureTestSession(&storage, "peer-create");
+            try submitTestMessage(&storage, &tmp, "peer", "peer", peer.slice(), "ready");
+            const later = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try storage.settleModelAttemptFailure(later, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = @splat(60000) } }, .{});
+            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{later.operation_id});
+            const exclude: ActiveOperationFilter = .{ .context = &later.operation_id, .containsFn = active, .maximum_exclusions = 1 };
+            const excluded = Shape.snapshot(&storage);
+            try std.testing.expect((try storage.tryAdmitNextModelRetry(exclude, .{}, &due)) == null);
+            try report(case, &storage, "active-peer", excluded);
+            const ready = Shape.snapshot(&storage);
+            const admitted = (try storage.tryAdmitNextModelRetry(.empty(), .{}, &due)).?.permit.binding;
+            try report(case, &storage, "ready-peer", ready);
+            try std.testing.expectEqual(later.operation_id, admitted.operation_id);
+            try std.testing.expectEqual(later.turn_id, admitted.turn_id);
+            try std.testing.expectEqual(@as(u64, 2), admitted.attempt_ordinal);
+            try std.testing.expectEqual(@as(u64, held), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code IS NULL AND attempt_ordinal=1 AND retry_due_at_ms=1 AND reasoning_effort='persistent'", .{}));
+        }
+    }.run);
+}
