@@ -1,0 +1,99 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-image-viewer",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-image-viewer",
+        "size": "140x40",
+        "files": {
+          "png": "chat-image-viewer@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da670f3442b4f2b2c3d8b9727483e4cdd404ae56",
+        "note": "a click on a draft image's tile opens it big over the cleared screen; the right arrow shows the next held image",
+        "cells_sha256": "7d84859582abe71f8e72476e7868c37f469f4cc2a92785d069bd63f6120dfe6c"
+      }
+    },
+    {
+      "name": "chat-history-images",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-history-images",
+        "size": "140x40",
+        "files": {
+          "png": "chat-history-images@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da670f3442b4f2b2c3d8b9727483e4cdd404ae56",
+        "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+        "cells_sha256": "e86097fe9c8cc92a440e56318543b88a2b1e3104c47815340f27882ac95fd321"
+      }
+    },
+    {
+      "name": "chat-history-images",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-history-images",
+        "size": "46x30",
+        "files": {
+          "png": "chat-history-images@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da670f3442b4f2b2c3d8b9727483e4cdd404ae56",
+        "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+        "cells_sha256": "5db3db2de3e711bc2cca52668a2ba807e622b0dacf012c57bf37cfaa1feb6eba"
+      }
+    },
+    {
+      "name": "chat-image-tiles-keys",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-image-tiles-keys",
+        "size": "140x40",
+        "files": {
+          "png": "chat-image-tiles-keys@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da670f3442b4f2b2c3d8b9727483e4cdd404ae56",
+        "note": "the caret on the first line of a draft with three pasted images: Up selects the last tile, which draws its line and strong \u2715 and the key hint in the foot",
+        "cells_sha256": "b033b951691306cf966de701d3cc156ee4e7da2e44749ce54af4690f95a92138"
+      }
+    },
+    {
+      "name": "chat-image-tiles-keys",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-image-tiles-keys",
+        "size": "46x30",
+        "files": {
+          "png": "chat-image-tiles-keys@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "da670f3442b4f2b2c3d8b9727483e4cdd404ae56",
+        "note": "the caret on the first line of a draft with three pasted images: Up selects the last tile, which draws its line and strong \u2715 and the key hint in the foot",
+        "cells_sha256": "6aa91f57c4e3ab8aa2157679723609e2e23ba06dc26ca17177ddae8bcea6af08"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
