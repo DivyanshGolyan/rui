@@ -6149,7 +6149,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Anthropic API key"},
-        {"mouse": {"at": "Anthropic API key", "do": "click"}},
+        {"keys": ["Down", "Down", "Enter"]},
         {"wait": "Add Anthropic"},
         {"text": "fixturekey"},
         {"wait": "**********"}

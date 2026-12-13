@@ -294,7 +294,16 @@ pub fn closeSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .close_sign_in);
 }
 
+pub fn addNamedConnection(self: *Self, ctx: *vxfw.EventContext, choice: @import("sign_in.zig").Named) !void {
+    try self.closeSignIn(ctx);
+    self.settings_page.addNamed(choice);
+}
+
 pub fn signedIn(self: *Self, ctx: *vxfw.EventContext) !void {
+    if (self.input.settingsOpen()) {
+        self.settings_page.signedIn();
+        return self.closeSignIn(ctx);
+    }
     self.recordFrame(.none);
     try self.navigate(ctx, .signed_in);
 }

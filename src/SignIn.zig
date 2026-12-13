@@ -105,7 +105,7 @@ const FormFault = enum { inspect, map };
 fn ensureFormWithFault(self: *Self, fault: ?FormFault) !*Form {
     if (self.form) |mapped| return mapped.value;
     if (fault == .inspect) return error.InjectedConnectionInspectFailure;
-    const original: host_start.ConnectionInfo = if (self.state.destination == .anthropic) .{} else try host_start.formStart(self.init, self.target.slice());
+    const original: host_start.ConnectionInfo = if (self.state.isAnthropic()) .{} else try host_start.formStart(self.init, self.target.slice());
     if (fault == .map) return error.InjectedFormMapFailure;
     const mapped = try pages.Mapped(Form).map();
     mapped.value.init(original, self.selectors.model);
@@ -236,11 +236,11 @@ fn runAttempt(self: *Self) !Published {
             connection = .guided(try host_start.saveConnection(init_, store, endpoint, frozen.key, frozen.model, publish));
         } else {
             const key = frozen.key.provided;
-            const model = self.discover(init_, key, &self.task.cancellation.stopped) catch {
+            const model = self.discover(init_, key, &self.task.requests().cancellation.?.stopped) catch {
                 return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
             };
             const existing = try host_start.inspectSavedConnections(init_, store, &failure);
-            const name = @import("connection.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
+            const name = @import("connection_name.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
             if (!publish()) return error.LoginInterrupted;
             connection = try run_entry.Publication.fromNamed(try host_start.editSavedConnection(init_, store, name, .{ .anthropic = key }, &failure), model);
         },
@@ -261,17 +261,19 @@ fn runAttempt(self: *Self) !Published {
 fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
-    const plan = self.run.activationPlan(&connection, frozen.provider, frozen.entry) orelse return .{ .defaults = null, .activation = error.ConnectionNotActive, .connection = connection };
+    const plan = self.run.activationPlan(&connection, frozen.provider, frozen.set_default) orelse return .{ .defaults = null, .activation = error.ConnectionNotActive, .connection = connection };
     var intent = frozen.intent;
     const home = init_.environ_map.get("HOME") orelse "";
     var defaults: ?(anyerror!void) = null;
     if (plan.named) |receipt| {
-        intent.provider = receipt.check.name.slice();
-        intent.model = receipt.model.slice();
+        const provider = receipt.check.name.slice();
+        const model = receipt.model.slice();
+        intent.provider = provider;
+        intent.model = model;
         if (plan.save_defaults) {
             var readiness: core.Readinesses = .{};
             readiness.set(receipt.check.name, .configured);
-            defaults = if (preferences.update(home, .{ .provider = .{ .set = intent.provider.? }, .model = .{ .set = intent.model.? } }, &readiness)) |_| {} else |err| err;
+            defaults = if (preferences.update(home, .{ .provider = .{ .set = provider }, .model = .{ .set = model } }, &readiness)) |_| {} else |err| err;
         }
     } else if (plan.save_defaults) defaults = preferences.saveProviderAfterLogin(home, frozen.provider.?);
     return .{ .defaults = defaults, .activation = self.activate.?(init_, intent, plan.intended), .connection = connection };
@@ -434,7 +436,7 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
         .account => |provider| {
             var intent = self.selectors;
             intent.provider = intent.provider orelse @tagName(provider);
-            self.run.frozen = .{ .entry = self.state.entry, .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+            self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
         },
         .form => if (!try self.freezeForm()) return false,
     }
@@ -444,13 +446,13 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
 
 fn freezeForm(self: *Self) !bool {
     const form = try self.ensureForm();
-    if (self.state.destination == .anthropic) {
+    if (self.state.isAnthropic()) {
         if (form.key.rejected != null or !api_key.valid(form.key.text())) {
             self.issue = "Enter one Anthropic API key without spaces.";
             _ = self.state.step(.{ .invalid = .key });
             return false;
         }
-        self.run.frozen = .{ .entry = self.state.entry, .intent = .{ .store = self.target.slice() }, .provider = null, .model = "", .key = .{ .provided = form.key.text() } };
+        self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = .{ .store = self.target.slice() }, .provider = null, .model = "", .key = .{ .provided = form.key.text() } };
         return true;
     }
     const endpoint_edit = form.endpointEdit();
@@ -479,7 +481,7 @@ fn freezeForm(self: *Self) !bool {
     if (self.target.slice().len != 0) intent.store = self.target.slice();
     intent.provider = "openai";
     intent.model = model;
-    self.run.frozen = .{ .entry = self.state.entry, .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
+    self.run.frozen = .{ .set_default = self.state.setsDefault(), .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
     return true;
 }
 fn initAllocator(self: *Self) std.mem.Allocator {
@@ -493,7 +495,7 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
     if (!self.layout.drawn.shown().current(self.state)) return;
     var next = self.state;
     const effect = next.step(.{ .activate = .{ .attempt = self.layout.drawn.attempt, .page = self.layout.drawn.page, .action = action } });
-    const replace_form = (next.destination == .anthropic) != (self.state.destination == .anthropic);
+    const replace_form = next.isAnthropic() != self.state.isAnthropic();
     const plan: core.Activation = .of(effect, .{
         .leaves = self.state.current(),
         .reaches = next.current(),
@@ -531,8 +533,8 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
         };
         self.issue = null;
     }
-    if (self.state.current() == .api and (action == .choose or plan.open_form)) {
-        self.form.?.value.chooseEndpoint(self.state.destination);
+    if (self.state.endpointForForm(action, plan.open_form)) |destination| {
+        self.form.?.value.chooseEndpoint(destination);
     }
     try self.apply(ctx, effect);
     ctx.consumeAndRedraw();
@@ -789,9 +791,9 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     const account_column = 3 + "Custom connection".len + 2;
     const compact = Panel.valueEnd(room) < account_column + "Use your subscription".len;
     const title: []const u8 = switch (self.state.current()) {
-        .account => if (self.state.entry == .onboarding) "Welcome to Rui" else "Add connection",
+        .account => if (self.state.setsDefault()) "Welcome to Rui" else "Add connection",
         .method => "ChatGPT account",
-        .api => if (self.state.destination == .anthropic) "Connect to Anthropic" else "Connect with an API key",
+        .api => if (self.state.isAnthropic()) "Connect to Anthropic" else "Connect with an API key",
         .browser => "Continue in your browser",
         .device => "Use a device code",
         .stopping => "Stopping sign-in",
@@ -810,23 +812,23 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
         .account => {
             try append(&rows, a, "ChatGPT", if (compact) "Your plan" else "Use your subscription", .chatgpt, .{ .choose = .subscription });
             try append(&rows, a, "OpenAI API key", if (compact) "Metered" else "Pay by usage", .api_key, .{ .choose = .api_key });
-            if (std.mem.indexOfScalar(core.Control, self.state.controls(), .anthropic) != null) try append(&rows, a, "Anthropic API key", if (compact) "Claude" else "Use Claude", .anthropic, .{ .choose = .anthropic });
-            if (std.mem.indexOfScalar(core.Control, self.state.controls(), .custom) != null) try append(&rows, a, "Custom connection", if (self.state.entry == .onboarding) (if (compact) "Base URL" else "Responses API URL") else if (compact) "Named API" else "Name a provider", .custom, .{ .choose = .custom });
+            if (self.state.offers(.anthropic)) try append(&rows, a, "Anthropic API key", if (compact) "Claude" else "Use Claude", .anthropic, .{ .choose = .anthropic });
+            if (self.state.offers(.custom)) try append(&rows, a, "Custom connection", if (self.state.setsDefault()) (if (compact) "Base URL" else "Responses API URL") else if (compact) "Named API" else "Name a provider", .custom, .{ .choose = .custom });
         },
         .method => {
-            if (self.state.entry != .again or self.state.entry.again == .browser) try append(&rows, a, "Browser", "Recommended on this computer.", .browser, .{ .method = .browser });
-            if (self.state.entry != .again or self.state.entry.again == .device) try append(&rows, a, "Device code", "For SSH or another device.", .device, .{ .method = .device });
-            if (self.state.entry != .again) {
+            if (self.state.offers(.browser)) try append(&rows, a, "Browser", if (compact) "This computer" else "Recommended on this computer.", .browser, .{ .method = .browser });
+            if (self.state.offers(.device)) try append(&rows, a, "Device code", if (compact) "SSH or remote" else "For SSH or another device.", .device, .{ .method = .device });
+            if (self.state.offers(.reuse)) {
                 const readiness = seen.readiness;
                 const usable: ?core.Provider = if (readiness.get(provider_route.nameOf(.chatgpt)).usable()) .chatgpt else if (readiness.get(provider_route.nameOf(.codex)).usable()) .codex else null;
-                try append(&rows, a, "Use saved login", if (usable != null) "Reuse this account's local sign-in" else "No usable saved ChatGPT sign-in", .reuse, if (usable) |provider| .{ .reuse = provider } else null);
+                try append(&rows, a, "Use saved login", if (usable != null) (if (compact) "Local login" else "Reuse this account's local sign-in") else if (compact) "Unavailable" else "No usable saved ChatGPT sign-in", .reuse, if (usable) |provider| .{ .reuse = provider } else null);
             }
         },
         .api => {
             if (self.form) |mapped| {
                 const form = mapped.value;
                 const field_width = Panel.valueWidth(room) -| 1;
-                if (self.state.destination == .anthropic) {
+                if (self.state.isAnthropic()) {
                     try appendEditor(&rows, ctx, "API key", &form.key, .key, field_width, "Paste your Anthropic API key");
                 } else {
                     try appendEditor(&rows, ctx, form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
@@ -845,7 +847,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Paste callback", if (browser_typed != 0) mask else if (browser_stray) "Not the sign-in address. Paste again." else if (browser_checking) glyphs.text(self.caps.drawsUnicode(), "Checking address…") else "Paste final browser address, then enter", .callback, .callback);
             try button(&buttons, a, "Open browser", .open_page, if (browser_link.len != 0) .{ .open = browser_link } else null);
             try button(&buttons, a, "Copy URL", .copy_url, if (browser_link.len != 0) .{ .copy_url = browser_link } else null);
-            try button(&buttons, a, if (self.state.entry == .again) "Cancel" else "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (!self.state.canSwitchMethod()) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .device => {
             try appendWrapped(&rows, ctx, "Open URL", device_link, .link, .{ .open = device_link }, room);
@@ -853,7 +855,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try append(&rows, a, "Code", if (code.slice().len != 0) try a.dupe(u8, code.slice()) else glyphs.text(self.caps.drawsUnicode(), "Waiting for code…"), null, null);
             try button(&buttons, a, "Copy code", .copy_code, if (code.slice().len != 0) .{ .copy = code } else null);
             try button(&buttons, a, "Open browser", .open_page, .{ .open = device_link });
-            try button(&buttons, a, if (self.state.entry == .again) "Cancel" else "Change method", .switch_method, .switch_method);
+            try button(&buttons, a, if (!self.state.canSwitchMethod()) "Cancel" else "Change method", .switch_method, .switch_method);
         },
         .stopping => try append(&rows, a, "Please wait", glyphs.text(self.caps.drawsUnicode(), "Ending the sign-in…"), null, null),
         .saving => {
@@ -912,16 +914,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     var panel: Panel = .{
         .props = .{
             .title = title,
-            .subtitle = switch (self.state.current()) {
-                .account => if (self.state.entry == .onboarding) "Sign in to begin. Your sign-in never enters a chat." else "Keeps your default for new chats.",
-                .method => switch (self.state.entry) {
-                    .again => |method| if (method == .browser) "Replaces the browser login across Stores." else "Replaces the device login across Stores.",
-                    .add => "Each method replaces its shared login.",
-                    .onboarding => "Sets the default for new chats.",
-                },
-                .api => if (self.state.destination == .anthropic) "Use the first model listed by api.anthropic.com for new chats." else if (self.state.entry == .onboarding) "Sets the default for new chats." else "Updates OpenAI for this Store.",
-                else => null,
-            },
+            .subtitle = self.state.subtitle(),
             .unicode = self.caps.drawsUnicode(),
             .fields = fields,
             .actions = labels,
@@ -1177,7 +1170,7 @@ test "Sign-in guided fields keep edits focus caret masking and paste authority" 
     }
 }
 
-test "Sign-in keyboard activation and editing require the committed focused control" {
+test "Sign-in accepts a visible provider immediately but editing requires committed focus" {
     const Input = struct {
         fn send(page: *Self, ctx: *vxfw.EventContext, bytes: []const u8) !void {
             var events: @import("testing/app_events.zig").Events = .init(bytes);
@@ -1192,10 +1185,7 @@ test "Sign-in keyboard activation and editing require the committed focused cont
         defer page.closeForm();
         _ = try testingDraw(&page, ctx.alloc, 90, 28);
         try Input.send(&page, &ctx, "\t\r");
-        try std.testing.expect(page.state.page == .account and page.task.thread == null);
-        _ = try testingDraw(&page, ctx.alloc, 90, 28);
-        try Input.send(&page, &ctx, "\r");
-        try std.testing.expect(page.state.page == .api);
+        try std.testing.expect(page.state.page == .api and page.task.thread == null);
     }
     {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -2668,4 +2658,15 @@ test "Sign-in keyboard can choose a visible provider before the highlight redraw
             try std.testing.expect(page.state.current() == .api and page.state.destination == @field(core.ApiDestination, @tagName(choice)));
         }
     };
+}
+
+test "Sign-in method descriptions fit narrow terminals" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u16{ 40, 46 }) |width| {
+        var page: Self = .{ .state = .{ .page = .method, .focus = .browser } };
+        const surface = try testingDraw(&page, arena.allocator(), width, 30);
+        const text = try testingText(surface, arena.allocator());
+        for ([_][]const u8{ "This computer", "SSH or remote", "Unavailable" }) |description| try std.testing.expect(std.mem.indexOf(u8, text, description) != null);
+    }
 }

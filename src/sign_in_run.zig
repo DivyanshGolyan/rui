@@ -13,7 +13,7 @@ pub const Activation = struct {
     launch: ?host_launch.Result = null,
     pending: bool = false,
 };
-pub const Frozen = struct { entry: core.Entry = .onboarding, intent: selection.Intent, provider: ?core.Provider, model: []const u8, key: host_start.ConnectionKey, endpoint: ?host_start.EndpointEdit = null };
+pub const Frozen = struct { set_default: bool = true, intent: selection.Intent, provider: ?core.Provider, model: []const u8, key: host_start.ConnectionKey, endpoint: ?host_start.EndpointEdit = null };
 pub const Host = union(landing.Host) { failed: anyerror, pending: Activation, active: Activation };
 pub const Settled = struct { landing: landing.Landing, connected: ?Activation };
 pub const Named = struct {
@@ -134,11 +134,11 @@ pub fn namedReceipt(self: *const @This()) ?*const Named {
     };
 }
 
-pub fn activationPlan(self: *const @This(), connection: *const ?Publication, provider: ?core.Provider, entry: core.Entry) ?Activate {
-    const save_defaults = entry == .onboarding and provider != .openai;
+pub fn activationPlan(self: *const @This(), connection: *const ?Publication, provider: ?core.Provider, set_default: bool) ?Activate {
+    const save_defaults = set_default and provider != .openai;
     if (connection.*) |*saved_| return switch (saved_.*) {
         .uncertain, .unconfirmed, .failed => null,
-        .named => |*receipt| .{ .named = receipt, .intended = null, .save_defaults = entry == .onboarding and (self.saved == null or self.saved.?.needsDefaults()) },
+        .named => |*receipt| .{ .named = receipt, .intended = null, .save_defaults = set_default and (self.saved == null or self.saved.?.needsDefaults()) },
         .saved => |*published| .{ .save_defaults = save_defaults, .intended = published },
     };
     if (provider == null) return null;
@@ -179,7 +179,7 @@ test "a published sign-in activates its saved connection, an OpenAI sign-in reus
         .{ .run = &fresh, .connection = null, .provider = .codex, .want = .none, .save_defaults = true },
     };
     for (&rows) |*row| for ([_]core.Entry{ .onboarding, .{ .add = .{ .named = true } }, .{ .again = .browser }, .{ .again = .device } }) |entry| {
-        const plan = row.run.activationPlan(&row.connection, row.provider, entry);
+        const plan = row.run.activationPlan(&row.connection, row.provider, core.State.init(entry).setsDefault());
         if (row.want == .inactive) {
             try std.testing.expectEqual(null, plan);
             continue;
@@ -268,15 +268,15 @@ test "named sign-in activates only confirmed publications and rechecks without r
     const failed: ?Publication = try Publication.fromNamed(.{ .failed = .{ .cause = error.AccessDenied } }, model);
     const pending: ?Publication = try Publication.fromNamed(.{ .unconfirmed = .{ .check = check, .cause = error.InputOutput } }, model);
     const committed: ?Publication = try Publication.fromNamed(.{ .committed = check }, model);
-    try std.testing.expect(run.activationPlan(&failed, null, .onboarding) == null);
-    try std.testing.expect(run.activationPlan(&pending, null, .onboarding) == null);
+    try std.testing.expect(run.activationPlan(&failed, null, true) == null);
+    try std.testing.expect(run.activationPlan(&pending, null, true) == null);
     try std.testing.expect(Outcome.ended(error.LoginInterrupted, true) == .cancelled);
     const outcome = Outcome.ended(.{ .connection = pending, .defaults = null, .activation = error.ConnectionNotActive }, true);
     try std.testing.expect(outcome.published.settled(false).landing.keep_connection);
     run.saved = outcome.published.receipt(null);
     try std.testing.expectEqualStrings("claude-local", run.namedReceipt().?.model.slice());
-    try std.testing.expect(run.activationPlan(&committed, null, .onboarding).?.save_defaults);
-    try std.testing.expect(!run.activationPlan(&committed, null, .{ .add = .{ .named = true } }).?.save_defaults);
+    try std.testing.expect(run.activationPlan(&committed, null, true).?.save_defaults);
+    try std.testing.expect(!run.activationPlan(&committed, null, false).?.save_defaults);
     const active: Activation = .{ .binding = .{}, .store = .{} };
     const waiting: Activation = .{ .binding = .{}, .store = .{}, .pending = true };
     for ([_]?Publication{ committed, pending }) |publication| {
@@ -290,7 +290,7 @@ test "named sign-in activates only confirmed publications and rechecks without r
                 try std.testing.expectEqual(publication.? == .named and recheck.host() == .active, settled.connected != null);
                 run.saved = recheck.receipt(run.saved);
                 try std.testing.expectEqual(defaults, run.saved.?.defaults);
-                try std.testing.expectEqual(retry, run.activationPlan(&committed, null, .onboarding).?.save_defaults);
+                try std.testing.expectEqual(retry, run.activationPlan(&committed, null, true).?.save_defaults);
             }
         }
     }
