@@ -197,7 +197,7 @@ fn run(case: Case) !void {
         const work = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?;
         try expectHere(@src(), work == .mcp);
         try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, active.admit(parts, .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, host.mcp_servers, work.mcp));
-        if (case == .image or case == .image_exhausted) action_binding = active.entries[0].?.attempt.binding;
+        if (case == .image or case == .image_exhausted) action_binding = active.entries.items[0].attempt.binding;
         if (case != .down) {
             const input = try allocator.create(store.ActionExecutionInput);
             defer allocator.destroy(input);
@@ -223,7 +223,7 @@ fn run(case: Case) !void {
         const context: Context = .{ .active = &active, .parts = parts, .servers = host.mcp_servers, .results = .{ .allocator = host.allocator, .io = host.io, .retention = host.retention }, .script = script };
         if (case == .image_stop_race) {
             try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), context, Context.sent);
-            const stopped_binding = active.entries[0].?.attempt.binding;
+            const stopped_binding = active.entries.items[0].attempt.binding;
             var stop: protocol.SessionStopCommand = .{};
             try stop.key.set("mcp-image-stop");
             stop.session = session;
@@ -458,7 +458,7 @@ const task_done = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"
 const task_asks = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"taskId\":\"t-1\",\"status\":\"input_required\",\"ttlMs\":600000}}");
 const task_proxy_error = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 9\r\n\r\n<h1>503\n";
 const task_cancelled = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}");
-const TaskCase = enum { completed, live_remove, unreadable_poll, restart, replaced, readded, stop, question, server_gone };
+const TaskCase = enum { completed, live_remove, unreadable_poll, restart, replaced, readded, stop, stop_poll, expire_poll, question, server_gone };
 
 test "live MCP removal keeps an admitted call and its later task on the retiring server" {
     try runTask(.live_remove);
@@ -483,6 +483,11 @@ test "live MCP recovery never polls a replacement under the same name" {
 
 test "Host MCP Session stop settles a held task and asks the server to cancel it" {
     try runTask(.stop);
+}
+
+test "Host MCP task releases an outstanding poll on Session stop or task expiry" {
+    try runTask(.stop_poll);
+    try runTask(.expire_poll);
 }
 
 test "Host MCP task that asks a question settles outcome unknown and is cancelled" {
@@ -522,10 +527,12 @@ fn runTask(case: TaskCase) !void {
 
     const script = try allocator.create(Script);
     defer allocator.destroy(script);
-    script.* = .{ .reply = task_created, .more = switch (case) {
+    script.* = .{ .reply = task_created, .gate_request = if (case == .stop_poll or case == .expire_poll) 2 else 0, .more = switch (case) {
         .completed, .live_remove, .restart => &.{task_done},
         .unreadable_poll => &.{ task_proxy_error, task_done },
         .stop => &.{task_cancelled},
+        .stop_poll => &.{ task_done, task_cancelled },
+        .expire_poll => &.{task_done},
         .question => &.{ task_asks, task_cancelled },
         .server_gone, .replaced, .readded => &.{},
     } };
@@ -586,14 +593,18 @@ fn runTask(case: TaskCase) !void {
             _ = self.active.service(self.parts, self.results, self.servers);
             return !self.active.any() and self.active.tasks.any();
         }
+        fn polling(self: @This()) bool {
+            _ = self.active.service(self.parts, self.results, self.servers);
+            return self.script.requests.load(.acquire) == 2;
+        }
         fn done(self: @This()) bool {
             _ = self.active.service(self.parts, self.results, self.servers);
             return !self.active.any() and !self.active.tasks.any() and self.script.requests.load(.acquire) == self.requests;
         }
     };
     const requests: usize = switch (case) {
-        .completed, .live_remove, .restart, .stop => 2,
-        .question, .unreadable_poll => 3,
+        .completed, .live_remove, .restart, .stop, .expire_poll => 2,
+        .question, .unreadable_poll, .stop_poll => 3,
         .server_gone, .replaced, .readded => 1,
     };
     var drive: Drive = .{ .active = &active, .parts = parts, .results = results, .servers = host.mcp_servers, .script = script, .requests = requests };
@@ -602,6 +613,13 @@ fn runTask(case: TaskCase) !void {
     const sql = store.testing.sqlite_only;
     try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE task_handed_at IS NOT NULL", .{}));
     try std.testing.expectEqual(@as(u64, 0), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
+    if (case == .stop_poll or case == .expire_poll) {
+        const entry = active.tasks.held.items[0];
+        entry.due_ms = 0;
+        try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(5)), drive, Drive.polling);
+        try std.testing.expectEqual(1, execution_state.custody.occupied());
+        if (case == .expire_poll) entry.ttl_ms = 0 else entry.due_ms = 0;
+    }
     var recovered: [1]mcp.Server = undefined;
     var replacement_url: [128]u8 = undefined;
     switch (case) {
@@ -632,7 +650,7 @@ fn runTask(case: TaskCase) !void {
             try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
             try expectHere(@src(), !try storage.recoverOneUncertainAction(.empty()));
         },
-        .stop => {
+        .stop, .stop_poll => {
             var stop: protocol.SessionStopCommand = .{};
             try stop.key.set("mcp-task-stop");
             stop.session = session;
@@ -642,7 +660,7 @@ fn runTask(case: TaskCase) !void {
             active.shutdown(results);
             drive.servers = .{};
         },
-        .completed, .live_remove, .unreadable_poll, .question => {},
+        .completed, .live_remove, .unreadable_poll, .question, .expire_poll => {},
     }
     if (case == .live_remove) try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, storage, 0));
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), drive, Drive.done);
@@ -655,21 +673,22 @@ fn runTask(case: TaskCase) !void {
     defer parsed.deinit();
     const last = parsed.value.object;
     try std.testing.expectEqualStrings(switch (case) {
-        .completed, .live_remove, .unreadable_poll, .restart => "tasks/get",
-        .stop, .question => "tasks/cancel",
+        .completed, .live_remove, .unreadable_poll, .restart, .expire_poll => "tasks/get",
+        .stop, .stop_poll, .question => "tasks/cancel",
         .server_gone, .replaced, .readded => "tools/call",
     }, last.get("method").?.string);
     if (requests > 1) try std.testing.expectEqualStrings("t-1", last.get("params").?.object.get("taskId").?.string);
     const code = switch (case) {
         .completed, .live_remove, .unreadable_poll, .restart => "succeeded",
-        .stop, .question, .server_gone, .replaced, .readded => "indeterminate",
+        .stop, .stop_poll, .question, .server_gone, .replaced, .readded, .expire_poll => "indeterminate",
     };
     try std.testing.expectEqual(@as(u64, 1), try sql.queryU64(storage, "SELECT count(*) FROM action_operation WHERE resolution_code=?1", .{code}));
     const report = try store.testingSessionReportWithProfile(storage, &tmp, session.slice(), 1024 * 1024, .full);
     defer allocator.free(report);
     try expectHere(@src(), std.mem.indexOf(u8, report, switch (case) {
         .completed, .live_remove, .unreadable_poll, .restart => "task payload",
-        .stop => "stopped",
+        .stop, .stop_poll => "stopped",
+        .expire_poll => "time to live",
         .question => "asked a question",
         .server_gone, .replaced, .readded => "no longer configured",
     }) != null);

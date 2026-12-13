@@ -10,8 +10,9 @@ const output_retention = @import("../output_retention.zig");
 const pages = @import("../os/pages.zig");
 const Allocator = std.mem.Allocator;
 const Running = @This();
+const AnswerCapture = @import("AnswerCapture.zig");
 
-pub const max_answer_bytes = result_text.max_answer_bytes;
+pub const window_bytes = @import("http").read_buffer_bytes;
 const request_margin = 32 * 1024;
 
 pub const Target = union(enum) { http: Transport.Server, stdio: *Connection };
@@ -27,6 +28,7 @@ pub const Request = union(enum) {
 };
 
 pub const Input = struct {
+    storage: ?AnswerCapture.Storage = null,
     target: Target,
     client: post.Client,
     request: Request,
@@ -58,9 +60,10 @@ const State = union(enum) {
 
 channel: union(enum) { http: Call, stdio: Ticket } = undefined,
 received: ?Connection.OwnedReply = null,
+capture: ?AnswerCapture = null,
 gpa: Allocator,
-scratch: []u8,
 request: []u8,
+request_credit: ?@import("../ScratchBudget.zig").Credit = null,
 answer: []u8,
 server_name: []const u8,
 timeout_ms: u64,
@@ -78,7 +81,6 @@ pub const Step = union(enum) { waiting, progress, ended: Ended };
 pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{OutOfMemory}!void {
     self.* = .{
         .gpa = gpa,
-        .scratch = &.{},
         .request = &.{},
         .answer = &.{},
         .server_name = input.server_name,
@@ -93,11 +95,13 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
 }
 
 fn open(self: *Running, input: Input) error{OutOfMemory}!void {
+    var scratch: []u8 = &.{};
+    defer self.gpa.free(scratch);
     const prepared: ?Call.Prepared = switch (input.request) {
         .task => null,
         .call => |call| prepared: {
-            self.scratch = try self.gpa.alloc(u8, call.arguments.len);
-            break :prepared Call.prepare(.{ .name = call.name, .input_schema = call.input_schema, .arguments = call.arguments, .caller = call.caller }, self.scratch) catch |err| {
+            scratch = try self.gpa.alloc(u8, call.arguments.len);
+            break :prepared Call.prepare(.{ .name = call.name, .input_schema = call.input_schema, .arguments = call.arguments, .caller = call.caller }, scratch) catch |err| {
                 self.transition(.{ .init_failed = err });
                 return;
             };
@@ -105,10 +109,18 @@ fn open(self: *Running, input: Input) error{OutOfMemory}!void {
     };
     switch (input.target) {
         .http => |server| {
-            try self.allocateHttp(switch (input.request) {
+            const payload_bytes = switch (input.request) {
                 .call => |call| call.arguments.len,
                 .task => |task| task.task_id.len,
-            });
+            };
+            if (input.storage) |owner| {
+                self.request_credit = .init(owner.budget);
+                if (payload_bytes > window_bytes and !self.request_credit.?.reserve(payload_bytes)) {
+                    self.transition(.{ .init_failed = error.ScratchCapacityExceeded });
+                    return;
+                }
+            }
+            try self.allocateHttp(input.storage, payload_bytes);
             self.channel = .{ .http = undefined };
             const http = &self.channel.http;
             const begun = switch (input.request) {
@@ -119,13 +131,15 @@ fn open(self: *Running, input: Input) error{OutOfMemory}!void {
                 self.transition(.{ .init_failed = err });
                 return;
             };
+            http.description = null;
+            if (self.capture) |*capture| http.current.capture = capture;
         },
         .stdio => |connection| {
             const request: Connection.Request = switch (input.request) {
                 .call => .{ .call = .{ .name = prepared.?.call.name, .arguments = prepared.?.call.arguments, .caller = prepared.?.call.caller } },
                 .task => |task| .{ .task = task },
             };
-            const ticket = connection.queue(request) catch |err| {
+            const ticket = connection.queueWithStorage(request, input.storage) catch |err| {
                 self.transition(.{ .init_failed = err });
                 return;
             };
@@ -135,10 +149,11 @@ fn open(self: *Running, input: Input) error{OutOfMemory}!void {
     self.transition(.init_ok);
 }
 
-fn allocateHttp(self: *Running, payload_bytes: usize) error{OutOfMemory}!void {
+fn allocateHttp(self: *Running, storage: ?AnswerCapture.Storage, payload_bytes: usize) error{OutOfMemory}!void {
     const request_bytes = std.math.add(usize, payload_bytes, request_margin) catch return error.OutOfMemory;
     self.request = try self.gpa.alloc(u8, request_bytes);
-    self.answer = pages.mapZeroed(u8, max_answer_bytes) catch return error.OutOfMemory;
+    self.answer = pages.mapZeroed(u8, window_bytes) catch return error.OutOfMemory;
+    if (storage) |owner| self.capture = .init(owner, self.answer);
 }
 
 fn transition(self: *Running, event: State.Event) void {
@@ -154,12 +169,13 @@ pub fn deinit(self: *Running) void {
     self.transition(.dropped);
     if (self.received) |*owned| owned.deinit();
     self.received = null;
+    if (self.capture) |*capture| capture.reset();
+    self.capture = null;
     pages.unmapZeroed(self.answer);
     self.gpa.free(self.request);
-    self.gpa.free(self.scratch);
+    if (self.request_credit) |*credit| credit.releaseUnused();
     self.answer = &.{};
     self.request = &.{};
-    self.scratch = &.{};
 }
 
 pub fn holdsRequest(self: *const Running) bool {
@@ -384,7 +400,7 @@ test "Running resolves socket replies and a peer closing after the request" {
         const ended = try drive(running);
         try std.testing.expectEqual(case.code, result_text.classify(ended.ended));
         try std.testing.expectEqualStrings("test", ended.server_name);
-        try std.testing.expectEqual(@as(usize, max_answer_bytes), running.answer.len);
+        try std.testing.expectEqual(@as(usize, window_bytes), running.answer.len);
         try std.testing.expectEqual(null, running.poll(1));
         try std.testing.expect(!running.holdsRequest());
     }
@@ -476,7 +492,7 @@ test "Running deadline cancels a sent call and the holding peer observes close" 
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &sent, Sent.check);
     try std.testing.expectEqual(result_text.Code.indeterminate, result_text.classify(running.poll(running.deadlineMs()).?.ended));
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &script.connection_closed, test_poll.isSet);
-    try std.testing.expectEqual(@as(usize, max_answer_bytes), running.answer.len);
+    try std.testing.expectEqual(@as(usize, window_bytes), running.answer.len);
     running.deinit();
     try std.testing.expectEqual(@as(usize, 0), running.answer.len);
 }
@@ -500,7 +516,7 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
     defer freeTransport(transport);
     const running = try gpa.create(Running);
     defer gpa.destroy(running);
-    const response = try gpa.alloc(u8, max_answer_bytes + 1024);
+    const response = try gpa.alloc(u8, window_bytes + 1024);
     defer gpa.free(response);
     const Case = struct { prefix: []const u8, code: result_text.Code, status: u16 = 200 };
     for ([_]bool{ false, true }) |sse| {
@@ -516,7 +532,7 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
             .{ .prefix = "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32602,\"message\":\"bad\",\"data\":\"", .code = .failed },
         }) |case| {
             var wire: std.Io.Writer = .fixed(response);
-            const body_len = max_answer_bytes + 1;
+            const body_len = window_bytes + 1;
             try wire.print("HTTP/1.1 {d} Test\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n", .{ case.status, if (sse) "text/event-stream" else "application/json", body_len + @as(usize, if (sse) 6 else 0) });
             if (sse) try wire.writeAll("data: ");
             try wire.writeAll(case.prefix);
@@ -534,9 +550,37 @@ test "Running oversized JSON and SSE answers preserve borrowed evidence until re
             };
             try std.testing.expect(std.mem.indexOf(u8, answer.bytes, case.prefix) != null);
             try std.testing.expect(answer.bytes.len > result_text.excerpt_bytes);
-            try std.testing.expectEqual(@as(usize, max_answer_bytes), running.answer.len);
+            try std.testing.expectEqual(@as(usize, window_bytes), running.answer.len);
             try std.testing.expect(!running.holdsRequest());
             try std.testing.expectEqual(null, running.poll(1));
         }
     }
+}
+
+test "MCP large HTTP requests cannot overdraw shared scratch and return it on shutdown" {
+    const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    const payload = try gpa.alloc(u8, window_bytes + 1);
+    defer gpa.free(payload);
+    @memset(payload, 'x');
+    const arguments = try std.fmt.allocPrint(gpa, "{{\"q\":\"{s}\"}}", .{payload});
+    defer gpa.free(arguments);
+    var used: std.atomic.Value(u64) = .init(0);
+    var input = testInput(transport, 1);
+    input.storage = .{ .io = std.testing.io, .directory = "", .budget = .{ .used = &used, .limit = arguments.len }, .action = 1 };
+    input.request.call.arguments = arguments;
+    {
+        var first: Running = undefined;
+        try first.start(gpa, input, 0);
+        defer first.deinit();
+        try std.testing.expect(first.holdsRequest());
+        try std.testing.expectEqual(arguments.len, used.load(.acquire));
+        var second: Running = undefined;
+        try second.start(gpa, input, 0);
+        defer second.deinit();
+        try std.testing.expectEqual(error.ScratchCapacityExceeded, second.step(0, .observe).ended.answer.ended.not_sent);
+        try std.testing.expectEqual(arguments.len, used.load(.acquire));
+    }
+    try std.testing.expectEqual(0, used.load(.acquire));
 }

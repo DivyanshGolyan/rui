@@ -6,6 +6,8 @@ const stdio_answer = @import("stdio_answer.zig");
 const process = @import("stdio_process.zig");
 const Allocator = std.mem.Allocator;
 const Connection = @This();
+const AnswerCapture = @import("AnswerCapture.zig");
+const ScratchBudget = @import("../ScratchBudget.zig");
 
 pub const Options = struct {
     generation: u64,
@@ -47,21 +49,23 @@ pub const FrameExtent = enum { complete, truncated, oversized };
 pub const OwnedReply = struct {
     allocator: Allocator,
     id: u64,
-    bytes: []u8,
+    bytes: []const u8,
     extent: FrameExtent,
+    capture: ?AnswerCapture = null,
+    charge: ?ScratchBudget = null,
 
     pub fn answer(self: *const OwnedReply) reply.Answer {
         return .{ .bytes = self.bytes, .id = self.id, .extent = if (self.extent == .complete) .complete else .cut };
     }
 
     pub fn deinit(self: *OwnedReply) void {
-        self.allocator.free(self.bytes);
+        if (self.capture) |*capture| capture.reset() else self.allocator.free(self.bytes);
+        if (self.charge) |budget| budget.release(self.bytes.len);
         self.* = undefined;
     }
 };
 
-pub const max_frame_bytes = @import("result_text.zig").max_answer_bytes;
-const max_requests = 32;
+pub const max_frame_bytes = 4 * 1024 * 1024;
 const max_request_id = (1 << 53) - 1;
 const max_owned_bytes = 2 * max_frame_bytes;
 const io_chunk = 4096;
@@ -71,6 +75,7 @@ const probe_timeout_ms = 10_000;
 const Kind = stdio_answer.Kind;
 const Frame = struct {
     allocation: []u8,
+    budget: ?ScratchBudget,
     len: usize,
     offset: usize = 0,
 };
@@ -79,10 +84,11 @@ const Exchange = struct {
     kind: Kind,
     wait: union(enum) { outgoing: Frame, awaiting, completed: Completion },
     notices: Notices = .{},
+    storage: ?AnswerCapture.Storage = null,
 
     const Change = union(enum) { sent, lost: Failure, answered: OwnedReply };
 
-    fn transition(self: *Exchange, change: Change) ?[]u8 {
+    fn transition(self: *Exchange, change: Change) ?Frame {
         const previous = self.wait;
         const delivery: Delivery = switch (previous) {
             .completed => return null,
@@ -94,7 +100,7 @@ const Exchange = struct {
             .lost => |why| .{ .completed = .{ .lost = .{ .delivery = delivery, .reason = why } } },
             .answered => |answer| .{ .completed = .{ .reply = answer } },
         };
-        return if (previous == .outgoing) previous.outgoing.allocation else null;
+        return if (previous == .outgoing) previous.outgoing else null;
     }
 };
 
@@ -120,22 +126,29 @@ const Notices = struct {
 };
 
 const Cancels = struct {
-    ids: [max_requests]u64 = undefined,
+    ids: std.ArrayList(u64) = .empty,
     head: usize = 0,
-    count: usize = 0,
     offset: usize = 0,
 
-    fn push(self: *Cancels, id: u64) bool {
-        if (self.count == self.ids.len) return false;
-        self.ids[(self.head + self.count) % self.ids.len] = id;
-        self.count += 1;
+    fn push(self: *Cancels, allocator: Allocator, id: u64, limit: usize) bool {
+        if (self.ids.items.len - self.head >= limit) return false;
+        if (self.ids.items.len == self.ids.capacity and self.head != 0) {
+            const remaining = self.ids.items[self.head..];
+            @memmove(self.ids.items[0..remaining.len], remaining);
+            self.ids.items.len = remaining.len;
+            self.head = 0;
+        }
+        self.ids.append(allocator, id) catch return false;
         return true;
     }
 
     fn pop(self: *Cancels) void {
-        self.head = (self.head + 1) % self.ids.len;
-        self.count -= 1;
+        self.head += 1;
         self.offset = 0;
+        if (self.head == self.ids.items.len) {
+            self.ids.clearRetainingCapacity();
+            self.head = 0;
+        }
     }
 };
 
@@ -146,10 +159,12 @@ client: message.Client,
 probe_due_ms: u64,
 status: State,
 next_id: u64,
-exchanges: [max_requests]?Exchange,
+exchanges: std.ArrayList(?Exchange),
 cancels: Cancels,
 owned_bytes: usize,
 inbound: std.ArrayList(u8),
+capture: ?AnswerCapture,
+skipping: bool,
 partial: ?struct {
     activity: Activity,
     owner: ?reply.FrameOwner = null,
@@ -170,25 +185,29 @@ pub fn start(gpa: Allocator, options: Options, now_ms: u64) !*Connection {
     self.probe_due_ms = now_ms +| probe_timeout_ms;
     self.status = .probing;
     self.next_id = 1;
-    @memset(&self.exchanges, null);
+    self.exchanges = .empty;
+    try self.exchanges.append(gpa, null);
+    errdefer self.exchanges.deinit(gpa);
     self.cancels = .{};
     self.owned_bytes = 0;
     self.inbound = .empty;
     self.partial = null;
+    self.capture = null;
+    self.skipping = false;
     self.diagnostic_len = 0;
     const probe: message.Discover = .{ .client = self.client, .id = self.next_id };
-    const frame = try self.encode(probe);
-    errdefer self.release(frame.allocation);
+    const frame = try self.encode(null, probe);
+    errdefer self.release(frame.allocation, frame.budget);
     self.child = try .start(.{ .argv = options.argv, .envp = options.envp, .cwd = options.cwd }, now_ms);
-    _ = self.insert(&self.exchanges[0], .discover, frame);
+    _ = self.insert(&self.exchanges.items[0], .discover, frame);
     return self;
 }
 
 pub fn deinit(self: *Connection) void {
     self.child.deinit();
-    for (&self.exchanges) |*slot| {
+    for (self.exchanges.items) |*slot| {
         if (slot.*) |*exchange| switch (exchange.wait) {
-            .outgoing => |frame| self.release(frame.allocation),
+            .outgoing => |frame| self.release(frame.allocation, frame.budget),
             .completed => |*completion| switch (completion.*) {
                 .reply => |*owned| owned.deinit(),
                 .lost => {},
@@ -196,6 +215,9 @@ pub fn deinit(self: *Connection) void {
             .awaiting => {},
         };
     }
+    self.exchanges.deinit(self.gpa);
+    self.cancels.ids.deinit(self.gpa);
+    self.clearFrame();
     self.inbound.deinit(self.gpa);
     self.gpa.free(self.client.name);
     self.gpa.free(self.client.version);
@@ -208,12 +230,20 @@ pub fn state(self: *const Connection) State {
 
 pub const Activity = struct { started_ms: u64, updated_ms: u64 };
 
+fn partialOwner(self: *Connection) reply.FrameOwner {
+    const frame = &self.partial.?;
+    if (frame.owner == null) frame.owner = reply.frameOwner(self.inbound.items);
+    return frame.owner.?;
+}
+
 pub fn partialReply(self: *Connection, ticket: Ticket) ?Activity {
     const frame = if (self.partial) |*partial| partial else return null;
     const slot = self.fromTicket(ticket) orelse return null;
     if (slot.*.?.wait != .awaiting) return null;
-    if (frame.owner == null) frame.owner = reply.frameOwner(self.inbound.items);
-    return switch (frame.owner.?) {
+    if (self.capture) |*capture| {
+        if (slot.*.?.storage == null and capture.receivedBytes() > max_frame_bytes) return null;
+    }
+    return switch (self.partialOwner()) {
         .request => |id| if (id == ticket.id) frame.activity else null,
         .other => null,
         .unknown => frame.activity,
@@ -229,7 +259,7 @@ pub fn isReaped(self: *const Connection) bool {
 }
 
 pub fn hasTickets(self: *const Connection) bool {
-    for (self.exchanges) |slot| if (slot) |exchange| {
+    for (self.exchanges.items) |slot| if (slot) |exchange| {
         if (exchange.kind != .discover) return true;
     };
     return false;
@@ -245,22 +275,29 @@ pub fn pollfds(self: *const Connection) [3]std.posix.pollfd {
 }
 
 pub fn queue(self: *Connection, request: Request) !Ticket {
+    return self.queueWithStorage(request, null);
+}
+
+pub fn queueWithStorage(self: *Connection, request: Request, storage: ?AnswerCapture.Storage) !Ticket {
     if (self.status != .ready or !self.child.acceptsWrites()) return error.ConnectionNotReady;
     if (self.next_id > max_request_id) return error.RequestIdsExhausted;
-    const slot = for (&self.exchanges) |*entry| {
+    const slot = for (self.exchanges.items) |*entry| {
         if (entry.* == null) break entry;
-    } else return error.QueueFull;
+    } else grow: {
+        try self.exchanges.append(self.gpa, null);
+        break :grow &self.exchanges.items[self.exchanges.items.len - 1];
+    };
     const id = self.next_id;
-    return switch (request) {
-        .list => |cursor| self.insert(slot, .list, try self.encode(message.List{ .client = self.client, .id = id, .cursor = cursor })),
-        .subscribe_tools => self.insert(slot, .subscribe_tools, try self.encode(message.Listen{ .client = self.client, .id = id })),
-        .task => |task| self.insert(slot, .task, try self.encode(message.Task{ .client = self.client, .id = id, .method = task.method, .task_id = task.task_id })),
+    const ticket = switch (request) {
+        .list => |cursor| self.insert(slot, .list, try self.encode(storage, message.List{ .client = self.client, .id = id, .cursor = cursor })),
+        .subscribe_tools => self.insert(slot, .subscribe_tools, try self.encode(storage, message.Listen{ .client = self.client, .id = id })),
+        .task => |task| self.insert(slot, .task, try self.encode(storage, message.Task{ .client = self.client, .id = id, .method = task.method, .task_id = task.task_id })),
         .call => |call| call: {
-            if (call.arguments.len > max_frame_bytes) return error.FrameTooLarge;
+            if (storage == null and call.arguments.len > max_frame_bytes) return error.FrameTooLarge;
             const args = std.mem.trim(u8, call.arguments, " \t\r\n");
             try document.check(args);
             if (document.kind(args) != .object) return error.InvalidArguments;
-            break :call self.insert(slot, .call, try self.encode(message.Call{
+            break :call self.insert(slot, .call, try self.encode(storage, message.Call{
                 .client = self.client,
                 .id = id,
                 .name = call.name,
@@ -269,19 +306,22 @@ pub fn queue(self: *Connection, request: Request) !Ticket {
             }));
         },
     };
+    slot.*.?.storage = storage;
+    return ticket;
 }
 
-fn encode(self: *Connection, body: anytype) !Frame {
+fn encode(self: *Connection, storage: ?AnswerCapture.Storage, body: anytype) !Frame {
     const len = body.length();
-    if (len > max_frame_bytes) return error.FrameTooLarge;
-    const allocated = try self.reserve(len + 1);
-    errdefer self.release(allocated);
+    if (storage == null and len > max_frame_bytes) return error.FrameTooLarge;
+    const budget = if (storage) |owner| owner.budget else null;
+    const allocated = try self.reserve(len + 1, budget);
+    errdefer self.release(allocated, budget);
     var writer: std.Io.Writer = .fixed(allocated);
     try body.write(&writer);
     const count = compactLine(allocated[0..len]);
     if (std.mem.indexOfAny(u8, allocated[0..count], "\r\n") != null) return error.InvalidFrame;
     allocated[count] = '\n';
-    return .{ .allocation = allocated, .len = count + 1 };
+    return .{ .allocation = allocated, .budget = budget, .len = count + 1 };
 }
 
 fn compactLine(bytes: []u8) usize {
@@ -311,20 +351,25 @@ fn insert(self: *Connection, slot: *?Exchange, kind: Kind, frame: Frame) Ticket 
     return .{ .generation = self.generation, .id = id };
 }
 
-fn reserve(self: *Connection, count: usize) ![]u8 {
+fn reserve(self: *Connection, count: usize, budget: ?ScratchBudget) ![]u8 {
+    if (budget) |shared| {
+        if (!shared.allocate(count)) return error.QueueFull;
+        errdefer shared.release(count);
+        return try self.gpa.alloc(u8, count);
+    }
     if (count > max_owned_bytes - self.owned_bytes) return error.QueueFull;
     const bytes = try self.gpa.alloc(u8, count);
     self.owned_bytes += count;
     return bytes;
 }
 
-fn release(self: *Connection, bytes: []u8) void {
-    self.owned_bytes -= bytes.len;
+fn release(self: *Connection, bytes: []u8, budget: ?ScratchBudget) void {
+    if (budget) |shared| shared.release(bytes.len) else self.owned_bytes -= bytes.len;
     self.gpa.free(bytes);
 }
 
 fn slotFor(self: *Connection, id: u64) ?*?Exchange {
-    for (&self.exchanges) |*slot| if (slot.*) |exchange| {
+    for (self.exchanges.items) |*slot| if (slot.*) |exchange| {
         if (exchange.id == id) return slot;
     };
     return null;
@@ -339,12 +384,12 @@ const Output = union(enum) { cancel, exchange: usize };
 fn nextWrite(self: *const Connection) ?Output {
     if (!self.child.acceptsWrites()) return null;
     var oldest: ?usize = null;
-    for (&self.exchanges, 0..) |*slot, index| if (slot.*) |*exchange| {
+    for (self.exchanges.items, 0..) |*slot, index| if (slot.*) |*exchange| {
         if (exchange.wait != .outgoing) continue;
         if (exchange.wait.outgoing.offset > 0) return .{ .exchange = index };
-        if (oldest == null or exchange.id < self.exchanges[oldest.?].?.id) oldest = index;
+        if (oldest == null or exchange.id < self.exchanges.items[oldest.?].?.id) oldest = index;
     };
-    if (self.cancels.count != 0) return .cancel;
+    if (self.cancels.ids.items.len != 0) return .cancel;
     return .{ .exchange = oldest orelse return null };
 }
 
@@ -352,7 +397,7 @@ pub fn mayAdvanceCall(self: *const Connection, ticket: Ticket) bool {
     if (ticket.generation != self.generation) return false;
     return switch (self.nextWrite() orelse return false) {
         .cancel => false,
-        .exchange => |index| self.exchanges[index].?.kind == .call and self.exchanges[index].?.id == ticket.id,
+        .exchange => |index| self.exchanges.items[index].?.kind == .call and self.exchanges.items[index].?.id == ticket.id,
     };
 }
 
@@ -388,7 +433,7 @@ fn writeExchange(self: *Connection, exchange: *Exchange, now_ms: u64) WriteProgr
 fn writeCancel(self: *Connection, now_ms: u64) void {
     var bytes: [128]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&bytes);
-    message.writeCancellation(&writer, self.cancels.ids[self.cancels.head]) catch unreachable;
+    message.writeCancellation(&writer, self.cancels.ids.items[self.cancels.head]) catch unreachable;
     writer.writeByte('\n') catch unreachable;
     switch (self.child.write(writer.buffered()[self.cancels.offset..])) {
         .bytes => |count| self.cancels.offset += count,
@@ -403,8 +448,12 @@ pub fn take(self: *Connection, ticket: Ticket) ?Completion {
     const exchange = &slot.*.?;
     if (exchange.wait != .completed) return null;
     const completion = exchange.wait.completed;
-    if (completion == .reply) self.owned_bytes -= completion.reply.bytes.len;
+    if (completion == .reply and completion.reply.capture == null and completion.reply.charge == null) self.owned_bytes -= completion.reply.bytes.len;
     slot.* = null;
+    if (self.partial != null and self.discardPartialAfter(ticket.id)) {
+        self.clearFrame();
+        self.skipping = true;
+    }
     return completion;
 }
 
@@ -429,7 +478,7 @@ pub fn cancel(self: *Connection, ticket: Ticket, now_ms: u64) void {
         },
         .awaiting => {
             self.lose(exchange, .cancelled);
-            if (!self.cancels.push(ticket.id)) self.retire(.buffer_full, now_ms);
+            if (!self.cancels.push(self.gpa, ticket.id, self.exchanges.items.len)) self.retire(.buffer_full, now_ms);
         },
     }
 }
@@ -439,7 +488,7 @@ fn lose(self: *Connection, exchange: *Exchange, why: Failure) void {
 }
 
 fn finishExchange(self: *Connection, exchange: *Exchange, change: Exchange.Change) void {
-    if (exchange.transition(change)) |allocation| self.release(allocation);
+    if (exchange.transition(change)) |frame| self.release(frame.allocation, frame.budget);
 }
 
 pub fn shutdown(self: *Connection, now_ms: u64) void {
@@ -455,9 +504,11 @@ fn transition(self: *Connection, next: State, now_ms: u64) void {
     self.status = next;
     if (next != .closed) return;
     self.child.service(.{ .retire = now_ms });
+    self.cancels.ids.deinit(self.gpa);
     self.cancels = .{};
+    self.clearFrame();
     self.inbound.clearAndFree(self.gpa);
-    for (&self.exchanges) |*slot| if (slot.*) |*exchange| {
+    for (self.exchanges.items) |*slot| if (slot.*) |*exchange| {
         self.lose(exchange, next.closed);
         if (exchange.kind == .discover) slot.* = null;
     };
@@ -473,7 +524,7 @@ pub fn step(self: *Connection, now_ms: u64) void {
     switch (self.nextWrite() orelse return) {
         .cancel => self.writeCancel(now_ms),
         .exchange => |index| {
-            const exchange = &self.exchanges[index].?;
+            const exchange = &self.exchanges.items[index].?;
             if (exchange.kind != .call) _ = self.writeExchange(exchange, now_ms);
         },
     }
@@ -504,45 +555,84 @@ fn readOutput(self: *Connection, now_ms: u64) void {
     };
 }
 
+fn discardPartialAfter(self: *Connection, removed_id: u64) bool {
+    const owner = self.partialOwner();
+    if (owner == .request and owner.request == removed_id) return true;
+    if (self.capture == null) return false;
+    for (self.exchanges.items) |slot| if (slot) |exchange| {
+        if (exchange.wait == .awaiting) return false;
+    };
+    return true;
+}
+
+fn frameStorage(self: *const Connection) ?AnswerCapture.Storage {
+    for (self.exchanges.items) |slot| if (slot) |exchange| {
+        if (exchange.storage) |storage| return storage;
+    };
+    return null;
+}
+
+fn clearFrame(self: *Connection) void {
+    self.partial = null;
+    if (self.capture) |*capture| capture.reset();
+    self.capture = null;
+    self.inbound.clearRetainingCapacity();
+}
+
+fn appendFrame(self: *Connection, part: []const u8) !void {
+    const window = @import("http").read_buffer_bytes;
+    const needed = self.inbound.items.len + part.len;
+    if (self.capture == null and needed > window) {
+        if (self.frameStorage()) |storage| {
+            const capacity = @max(window, self.inbound.items.len);
+            try self.inbound.ensureTotalCapacityPrecise(self.gpa, capacity);
+            if (self.partial != null) _ = self.partialOwner();
+            self.capture = .resumeFrame(storage, self.inbound.allocatedSlice()[0..capacity], self.inbound.items.len);
+        }
+    }
+    if (self.capture) |*capture| return capture.sink().writeAll(part);
+    const kept = part[0..@min(part.len, max_frame_bytes - self.inbound.items.len)];
+    if (needed > self.inbound.capacity) {
+        const capacity = @min(max_frame_bytes, @max(needed, 2 * self.inbound.capacity));
+        try self.inbound.ensureTotalCapacityPrecise(self.gpa, capacity);
+    }
+    self.inbound.appendSliceAssumeCapacity(kept);
+    if (kept.len != part.len) return error.FrameTooLarge;
+}
+
 fn readLines(self: *Connection, bytes: []const u8, now_ms: u64) bool {
     var remaining = bytes;
     while (remaining.len > 0) {
         const lf = std.mem.indexOfScalar(u8, remaining, '\n');
-        const part = remaining[0 .. lf orelse remaining.len];
-        const kept = part[0..@min(part.len, max_frame_bytes - self.inbound.items.len)];
-        const needed = self.inbound.items.len + kept.len;
-        if (needed > self.inbound.capacity) {
-            const capacity = @min(max_frame_bytes, @max(needed, 2 * self.inbound.capacity));
-            self.inbound.ensureTotalCapacityPrecise(self.gpa, capacity) catch {
-                self.retire(.buffer_full, now_ms);
-                return false;
-            };
-        }
-        self.inbound.appendSliceAssumeCapacity(kept);
-        if (part.len != kept.len) {
-            self.endRead(.frame_too_large, now_ms);
+        if (!self.skipping) self.appendFrame(remaining[0 .. lf orelse remaining.len]) catch |err| {
+            self.endRead(if (err == error.FrameTooLarge or err == error.WriteFailed) .frame_too_large else .buffer_full, now_ms);
             return false;
-        }
+        };
         const newline = lf orelse {
+            if (self.skipping) return true;
             if (self.partial) |*frame| {
                 frame.activity.updated_ms = now_ms;
-                if (frame.owner) |owner| if (owner == .unknown) {
-                    frame.owner = null;
-                };
-            } else self.partial = .{ .activity = .{ .started_ms = now_ms, .updated_ms = now_ms } };
+                if (self.capture == null and frame.owner != null and frame.owner.? == .unknown) frame.owner = null;
+            } else self.partial = .{ .activity = .{ .started_ms = now_ms, .updated_ms = now_ms }, .owner = if (self.capture == null) null else .unknown };
             return true;
         };
-        self.partial = null;
-        self.route(self.inbound.items, now_ms);
-        if (self.status == .closed) return false;
-        self.inbound.clearRetainingCapacity();
+        if (!self.skipping) {
+            const frame = if (self.capture) |*capture| capture.finish() catch {
+                self.endRead(.frame_too_large, now_ms);
+                return false;
+            } else self.inbound.items;
+            self.route(frame, now_ms);
+            if (self.status == .closed) return false;
+            self.clearFrame();
+        }
+        self.skipping = false;
         remaining = remaining[newline + 1 ..];
     }
     return true;
 }
 
 fn endRead(self: *Connection, why: Failure, now_ms: u64) void {
-    const bytes = self.inbound.items;
+    const bytes = if (self.capture) |*capture| capture.finish() catch capture.prefix() else self.inbound.items;
     if (reply.stdioPrefixId(bytes)) |id| if (self.slotFor(id)) |slot| {
         const exchange = &slot.*.?;
         if (exchange.kind == .call and exchange.wait == .awaiting) _ = self.keepReply(exchange, bytes, if (why == .frame_too_large) .oversized else .truncated);
@@ -558,6 +648,7 @@ fn route(self: *Connection, bytes: []const u8, now_ms: u64) void {
             const slot = self.slotFor(response.id) orelse return;
             const exchange = &slot.*.?;
             if (exchange.wait != .awaiting) return;
+            if (exchange.storage == null and bytes.len > max_frame_bytes) return self.lose(exchange, .frame_too_large);
             switch (stdio_answer.of(exchange.kind, response.id, response.content)) {
                 .ready => {
                     self.transition(.ready, now_ms);
@@ -569,7 +660,9 @@ fn route(self: *Connection, bytes: []const u8, now_ms: u64) void {
                     .malformed => .probe_malformed,
                 }, now_ms),
                 .invalid => self.lose(exchange, .invalid_frame),
-                .keep => if (!self.keepReply(exchange, bytes, .complete)) self.retire(.buffer_full, now_ms),
+                .keep => if (!self.keepReply(exchange, bytes, .complete)) {
+                    if (exchange.storage != null) self.lose(exchange, .buffer_full) else self.retire(.buffer_full, now_ms);
+                },
             }
         },
         .acknowledged => |ack| self.keepNotice(ack.id, .{ .acknowledged = ack.tools }, now_ms),
@@ -593,12 +686,18 @@ fn subscriber(self: *Connection, id: u64) ?*Exchange {
 }
 
 fn keepReply(self: *Connection, exchange: *Exchange, bytes: []const u8, extent: FrameExtent) bool {
-    const copy = self.reserve(bytes.len) catch return false;
+    if (exchange.storage != null) if (AnswerCapture.takeMapped(&self.capture)) |capture| {
+        self.finishExchange(exchange, .{ .answered = .{ .allocator = self.gpa, .id = exchange.id, .bytes = bytes, .extent = extent, .capture = capture } });
+        return true;
+    };
+    const budget = if (exchange.storage) |storage| storage.budget else null;
+    const copy = self.reserve(bytes.len, budget) catch return false;
     @memcpy(copy, bytes);
     self.finishExchange(exchange, .{ .answered = .{
         .allocator = self.gpa,
         .id = exchange.id,
         .bytes = copy,
+        .charge = budget,
         .extent = extent,
     } });
     return true;

@@ -63,8 +63,13 @@ authenticate_len: ?u16,
 head_given: bool,
 given: usize,
 sent: bool,
+consume: ?Consumer,
+next_ready: ?*Exchange = null,
+queued: bool = false,
 
-pub fn init(self: *Exchange, server: Transport.Server, request: @import("post.zig").Request) error{ OutOfMemory, InvalidRequest }!void {
+const Consumer = *const fn (*Exchange, []const u8) void;
+
+pub fn init(self: *Exchange, server: Transport.Server, request: @import("post.zig").Request, consume: ?Consumer) error{ OutOfMemory, InvalidRequest }!void {
     self.* = .{
         .transport = server.transport,
         .stream = .idle,
@@ -78,6 +83,7 @@ pub fn init(self: *Exchange, server: Transport.Server, request: @import("post.zi
         .head_given = false,
         .given = 0,
         .sent = false,
+        .consume = consume,
     };
     var fields: [headers.max_fields]http.Field = undefined;
     for (request.head.slice(), fields[0..request.head.len]) |field, *out| out.* = .{ .name = field.name, .value = field.value, .sensitive = field.sensitive };
@@ -111,13 +117,34 @@ fn ofStream(stream: *http.Stream) *Exchange {
 
 fn drive(transport: *Transport) void {
     var routes: Routes = .{};
+    defer routes.drain();
     transport.client.drive(&routes) catch return;
     while (transport.client.nextFinished()) |stream| ofStream(stream).collected = true;
 }
 
 const Routes = struct {
-    pub fn observe(_: *Routes, stream: *http.Stream, event: http.Event) http.Verdict {
-        return ofStream(stream).observe(event);
+    ready: ?*Exchange = null,
+
+    pub fn observe(self: *Routes, stream: *http.Stream, event: http.Event) http.Verdict {
+        const exchange = ofStream(stream);
+        if (event == .body and exchange.consume != null and !exchange.queued) {
+            exchange.next_ready = self.ready;
+            exchange.queued = true;
+            self.ready = exchange;
+        }
+        return exchange.observe(event);
+    }
+
+    fn drain(self: *Routes) void {
+        while (self.ready) |exchange| {
+            self.ready = exchange.next_ready;
+            exchange.next_ready = null;
+            exchange.queued = false;
+            const held: usize = @intCast(exchange.stream.responseLength());
+            if (held == 0) continue;
+            exchange.consume.?(exchange, exchange.memory[0..held]);
+            exchange.transport.client.take(&exchange.stream, held);
+        }
     }
 };
 
@@ -165,6 +192,16 @@ fn challengeOf(self: *Exchange) ?challenge.Challenge {
     return challenge.bearer(value, self.memory[sink_bytes + authenticate_bytes ..]) catch null;
 }
 
+pub fn takeHead(self: *Exchange) ?Head {
+    if (self.status == 0 or self.head_given) return null;
+    self.head_given = true;
+    return .{
+        .status = self.status,
+        .content_type = if (self.content_type_len) |length| self.content_type[0..length] else null,
+        .challenge = self.challengeOf(),
+    };
+}
+
 pub fn advance(self: *Exchange) Error!Event {
     if (self.state == .done) return .end;
     if (self.given != 0) {
@@ -176,14 +213,7 @@ pub fn advance(self: *Exchange) Error!Event {
         self.state = self.state.next(.launched);
     }
     drive(self.transport);
-    if (self.status != 0 and !self.head_given) {
-        self.head_given = true;
-        return .{ .head = .{
-            .status = self.status,
-            .content_type = if (self.content_type_len) |length| self.content_type[0..length] else null,
-            .challenge = self.challengeOf(),
-        } };
-    }
+    if (self.takeHead()) |head| return .{ .head = head };
     const held: usize = @intCast(self.stream.responseLength());
     if (held != 0) {
         self.given = held;

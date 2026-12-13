@@ -21,6 +21,20 @@ const pollDelayMs = task_poll.delayMs;
 const expired = task_poll.expired;
 const Want = task_poll.Want;
 
+const execution = @import("execution.zig");
+
+const Request = struct {
+    running: Running,
+    custody: *execution.CustodyPool,
+    token: execution.CustodyToken,
+
+    fn destroy(self: *Request, allocator: std.mem.Allocator) void {
+        self.running.deinit();
+        self.custody.releaseUnused(self.token) catch unreachable;
+        allocator.destroy(self);
+    }
+};
+
 const Held = struct {
     target: ?*server_settings.Server = null,
     binding: store.ActionAttemptBinding,
@@ -30,7 +44,7 @@ const Held = struct {
     delay_ms: u64,
     due_ms: u64,
     want: Want,
-    running: ?*Running = null,
+    request: ?*Request = null,
 };
 
 pub const Handed = struct {
@@ -45,6 +59,30 @@ pub const Tasks = struct {
 
     pub fn any(self: *const Tasks) bool {
         return self.held.items.len != 0;
+    }
+
+    pub fn inFlight(self: *const Tasks) bool {
+        for (self.held.items) |entry| if (entry.request != null) return true;
+        return false;
+    }
+
+    pub fn holdsToken(self: *const Tasks, token: execution.CustodyToken) bool {
+        for (self.held.items) |entry| if (entry.request) |request| {
+            if (std.meta.eql(request.token, token)) return true;
+        };
+        return false;
+    }
+
+    pub fn checkCustody(self: *const Tasks, custody: *execution.CustodyPool) !usize {
+        var count: usize = 0;
+        for (self.held.items, 0..) |entry, i| if (entry.request) |request| {
+            try custody.checkReserved(request.token);
+            for (self.held.items[i + 1 ..]) |other| if (other.request) |later| {
+                if (std.meta.eql(request.token, later.token)) return error.DuplicateExecutionToken;
+            };
+            count += 1;
+        };
+        return count;
     }
 
     pub fn adopt(self: *Tasks, results: tool_result.Results, handed: Handed) void {
@@ -120,26 +158,16 @@ pub const Tasks = struct {
             self.loaded = true;
         }
         var progress = false;
-        var running_count: usize = 0;
-        for (self.held.items) |entry| running_count += @intFromBool(entry.running != null);
         var index = self.held.items.len;
         while (index > 0) {
             index -= 1;
             const entry = self.held.items[index];
             const now = server_settings.nowMs(results.io);
-            const next = if (entry.running) |running| step(entry, running, parts, results, now) else start: {
-                if (now < entry.due_ms or running_count == task_poll.max_running) continue;
-                const outcome = begin(entry, parts, results, now);
-                running_count += @intFromBool(entry.running != null);
-                break :start outcome;
-            };
+            const next = serviceEntry(entry, parts, results, now);
             if (next == .wait) continue;
             progress = true;
             if (next == .keep) continue;
-            if (entry.running) |running| {
-                running.deinit();
-                results.allocator.destroy(running);
-            }
+            if (entry.request) |request| request.destroy(results.allocator);
             if (entry.target) |server| server.release();
             results.allocator.destroy(self.held.swapRemove(index));
         }
@@ -148,10 +176,7 @@ pub const Tasks = struct {
 
     pub fn shutdown(self: *Tasks, results: tool_result.Results) void {
         for (self.held.items) |entry| {
-            if (entry.running) |running| {
-                running.deinit();
-                results.allocator.destroy(running);
-            }
+            if (entry.request) |request| request.destroy(results.allocator);
             if (entry.target) |server| server.release();
             results.allocator.destroy(entry);
         }
@@ -171,18 +196,33 @@ fn settleText(parts: action_attempt.Parts, entry: *const Held, body: []const u8)
     _ = held.settle(.{ .text = .{ .code = .indeterminate, .text = body } });
 }
 
-fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64) Next {
-    if (entry.want == .poll) {
+fn serviceEntry(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64) Next {
+    const elapsed = expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io));
+    if (entry.want == .poll and (elapsed or now >= entry.due_ms)) {
         var held = settler(parts, entry);
-        switch (held.stopped()) {
+        const stopped = switch (held.stopped()) {
             .fenced => return .wait,
-            .stopped => return abandon(entry, parts, text.stopped, now),
-            .running => if (expired(entry.handed_at_s, entry.ttl_ms, unixMs(results.io))) {
-                settleText(parts, entry, text.expired);
-                return .drop;
-            },
+            .stopped => true,
+            .running => false,
+        };
+        if (stopped or elapsed) {
+            if (entry.request) |request| {
+                _ = request.running.step(now, .stop);
+                request.destroy(results.allocator);
+                entry.request = null;
+            }
+            if (stopped) return abandon(entry, parts, text.stopped, now);
+            settleText(parts, entry, text.expired);
+            return .drop;
         }
+        if (entry.request != null) entry.due_ms = now +| entry.delay_ms;
     }
+    if (entry.request) |request| return step(entry, request, parts, results, now);
+    if (now < entry.due_ms) return .wait;
+    return begin(entry, parts, results, now);
+}
+
+fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results, now: u64) Next {
     const config = entry.target orelse {
         if (entry.want == .poll) settleText(parts, entry, text.server_gone);
         return .drop;
@@ -192,8 +232,13 @@ fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results
         .connected => |connection| .{ .stdio = connection },
         .probing, .unavailable => return unsent(entry, now),
     };
-    const running = results.allocator.create(Running) catch return unsent(entry, now);
-    running.start(results.allocator, .{
+    parts.custody.growWhenFull() catch return unsent(entry, now);
+    const token = parts.custody.reserve() orelse return .wait;
+    defer if (entry.request == null) parts.custody.releaseUnused(token) catch unreachable;
+    const request = results.allocator.create(Request) catch return unsent(entry, now);
+    request.* = .{ .custody = parts.custody, .token = token, .running = undefined };
+    request.running.start(results.allocator, .{
+        .storage = .{ .io = results.io, .directory = results.retention.scratch_path, .budget = results.retention.sharedBudget(), .action = entry.binding.action_id },
         .target = target,
         .client = server_settings.client,
         .request = .{ .task = .{ .method = if (entry.want == .poll) .get else .cancel, .task_id = entry.task_id.slice() } },
@@ -201,10 +246,11 @@ fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results
         .server_name = config.name(),
         .timeout_ms = config.timeout_ms,
     }, now) catch {
-        results.allocator.destroy(running);
+        results.allocator.destroy(request);
         return unsent(entry, now);
     };
-    entry.running = running;
+    entry.request = request;
+    entry.due_ms = now +| entry.delay_ms;
     return .keep;
 }
 
@@ -224,16 +270,15 @@ fn retry(entry: *Held, now: u64) Next {
     return .keep;
 }
 
-fn step(entry: *Held, running: *Running, parts: action_attempt.Parts, results: tool_result.Results, now: u64) Next {
-    const ended = switch (running.step(now, .observe)) {
+fn step(entry: *Held, request: *Request, parts: action_attempt.Parts, results: tool_result.Results, now: u64) Next {
+    const ended = switch (request.running.step(now, .observe)) {
         .waiting => return .wait,
         .progress => return .keep,
         .ended => |ended| ended,
     };
     defer {
-        running.deinit();
-        results.allocator.destroy(running);
-        entry.running = null;
+        request.destroy(results.allocator);
+        entry.request = null;
     }
     const ending: ?result_text.Ending = switch (ended) {
         .answer => |answer| answer.ended,
@@ -298,4 +343,31 @@ test "a held task keeps its address while other tasks join and leave" {
     try std.testing.expectEqual(borrowed.ptr, first.task_id.slice().ptr);
     try std.testing.expectEqualStrings("t-0", borrowed);
     try std.testing.expectEqual(@as(usize, 59), tasks.held.items.len);
+}
+
+test "MCP task cancellation shares custody with other work and releases all requests on shutdown" {
+    const allocator = std.testing.allocator;
+    var transport: @import("mcp/Transport.zig") = undefined;
+    try transport.init(allocator, std.testing.io, .{});
+    defer transport.deinit();
+    var target = try server_settings.Server.testingHttp(&transport, "docs", "http://127.0.0.1:1/mcp", "", 1_000);
+    var used: std.atomic.Value(u64) = .init(0);
+    var retention = @import("output_retention.zig").Queue.initialize(std.testing.io, "", .{ .used = &used, .limit = 1024 * 1024 }, &.{});
+    const results: tool_result.Results = .{ .allocator = allocator, .io = std.testing.io, .retention = &retention };
+    const capacity = 18;
+    var custody = try execution.CustodyPool.growing(capacity);
+    defer custody.deinit();
+    try custody.growWhenFull();
+    const other = custody.reserve().?;
+    const parts: action_attempt.Parts = .{ .custody = &custody, .store = undefined, .lifecycle = undefined, .probes = undefined, .background_after_ms = null };
+    var tasks: Tasks = .{ .loaded = true };
+    defer tasks.shutdown(results);
+    for (0..capacity) |index| tasks.cancel(results, .{ .target = &target, .binding = .{ .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "task", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    try std.testing.expect(tasks.service(parts, results, .{}));
+    try std.testing.expectEqual(capacity - 1, try tasks.checkCustody(&custody));
+    try std.testing.expect(custody.reserve() == null);
+    tasks.shutdown(results);
+    try custody.checkReserved(other);
+    try custody.releaseUnused(other);
+    try std.testing.expectEqual(0, custody.occupied());
 }

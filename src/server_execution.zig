@@ -1358,7 +1358,7 @@ const NativeTurn = struct {
     }
 
     pub fn dispatchCapacity(self: *const NativeTurn) DispatchCapacity {
-        var capacity = self.run.custody.dispatchCapacity(!self.mcp.full());
+        var capacity = self.run.custody.dispatchCapacity(true);
         capacity.bash_open = capacity.bash_open and self.bashPreparationOpen();
         return capacity;
     }
@@ -7414,10 +7414,10 @@ test "aggregate custody reconciles MCP and slots and rejects tokens shared acros
     const action_token = custody.reserve().?;
     var action_permit: store_module.ActionDispatchPermit = .{ .binding = .{ .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } };
     const action_binding = try custody.attach(action_token, &action_permit);
-    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding }, .arena = .init(std.testing.allocator) };
-    defer active.arena.deinit();
+    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding } };
     var mcp: server_mcp.Calls = .{};
-    mcp.entries[0] = &active;
+    defer mcp.entries.deinit(std.testing.allocator);
+    try mcp.entries.append(std.testing.allocator, &active);
     try checkSlotCustodyAgreement(&slots, &custody, &mcp);
     try custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
     try std.testing.expectError(error.DispatchPermitConsumed, custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
@@ -7426,17 +7426,17 @@ test "aggregate custody reconciles MCP and slots and rejects tokens shared acros
     active.attempt.token = model_token;
     try std.testing.expectError(error.DuplicateExecutionToken, checkSlotCustodyAgreement(&slots, &custody, &mcp));
     active.attempt.token = action_token;
-    mcp.entries[1] = &active;
+    try mcp.entries.append(std.testing.allocator, &active);
     try std.testing.expectError(error.DuplicateExecutionToken, checkSlotCustodyAgreement(&slots, &custody, &mcp));
-    mcp.entries[1] = null;
+    _ = mcp.entries.pop();
     active.attempt.binding.action_id += 1;
     try std.testing.expectError(error.ForeignLaunchAuthority, checkSlotCustodyAgreement(&slots, &custody, &mcp));
     active.attempt.binding = action_binding;
-    mcp.entries[0] = null;
+    _ = mcp.entries.pop();
     try std.testing.expectError(error.OrphanedExecutionCustody, checkSlotCustodyAgreement(&slots, &custody, &mcp));
-    mcp.entries[0] = &active;
+    try mcp.entries.append(std.testing.allocator, &active);
     try checkSlotCustodyAgreement(&slots, &custody, &mcp);
-    mcp.entries[0] = null;
+    _ = mcp.entries.pop();
     try custody.detach(action_token);
     try custody.cleanupComplete(action_token);
     try checkSlotCustodyAgreement(&slots, &custody, &mcp);
