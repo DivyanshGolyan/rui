@@ -839,7 +839,7 @@ const settings_only = historicalSettings(false);
 fn settingsOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalSettings) !void {
     var read: SettingsRead = .init(view, out, &a.store.selector);
     read.queue(a);
-    try store_access.runAs(a, error.CorruptStore);
+    try store_access.runAs(a, error.OperationReadFailed);
     if (read.standing == null) {
         _ = try model_settlement_domain.attemptKind(a, view.binding);
         return error.CorruptStore;
