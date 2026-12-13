@@ -949,7 +949,7 @@ pub const Probes = struct {
         }) catch return;
         if (timing) |value| {
             if (value.group) |group| {
-                inline for (std.meta.fieldNames(@TypeOf(group))) |field|
+                inline for (comptime std.meta.fieldNames(@TypeOf(group))) |field|
                     trace.appendFmt(",\"" ++ field ++ "\":\"{d}\"", .{@field(group, field)}) catch return;
             }
         }
