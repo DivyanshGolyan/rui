@@ -261,10 +261,10 @@ fn runAttempt(self: *Self) !Published {
 fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
-    const plan = self.run.activationPlan(&connection, frozen.provider, frozen.entry) orelse return .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = connection };
+    const plan = self.run.activationPlan(&connection, frozen.provider, frozen.entry) orelse return .{ .defaults = null, .activation = error.ConnectionNotActive, .connection = connection };
     var intent = frozen.intent;
     const home = init_.environ_map.get("HOME") orelse "";
-    var defaults: anyerror!void = {};
+    var defaults: ?(anyerror!void) = null;
     if (plan.named) |receipt| {
         intent.provider = receipt.check.name.slice();
         intent.model = receipt.model.slice();
@@ -366,7 +366,7 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
                     return @as(?anyerror, failure.cause);
                 },
             };
-            const default_error: ?anyerror = if (published.defaults) |_| null else |err| err;
+            const default_error = published.defaultError();
             if (default_error) |err| try writer.print("Default not saved ({s}).\n", .{@errorName(err)});
             if (published.activation) |*activation| {
                 if (activation.launch) |*launch| try host_launch.writeDiagnostics(launch, writer, 0);
@@ -414,7 +414,7 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
         },
         .published => |published| {
             const settled = published.settled(self.run.saved != null);
-            if (settled.landing.keep_connection) self.run.saved = published.receipt();
+            if (settled.landing.keep_connection) self.run.saved = published.receipt(self.run.saved);
             if (settled.landing.issue) |words| self.issue = words;
             _ = self.state.step(settled.landing.input);
             if (settled.connected) |activation| if (self.on_done) |done| try done(self.userdata.?, ctx, activation);

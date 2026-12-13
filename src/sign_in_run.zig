@@ -44,21 +44,27 @@ pub const Publication = union(enum) {
 };
 const Receipt = struct {
     connection: Publication,
-    defaults: anyerror!void = {},
+    defaults: ?(anyerror!void) = null,
 
     fn needsDefaults(self: *const Receipt) bool {
-        if (self.connection != .named) return true;
-        self.defaults catch return true;
+        const result = self.defaults orelse return true;
+        result catch return true;
         return false;
     }
 };
 pub const Published = struct {
-    defaults: anyerror!void,
+    defaults: ?(anyerror!void),
     activation: anyerror!Activation,
     connection: ?Publication = null,
 
-    pub fn receipt(self: *const Published) Receipt {
-        return .{ .connection = self.connection.?, .defaults = self.defaults };
+    pub fn receipt(self: *const Published, previous: ?Receipt) Receipt {
+        return .{ .connection = self.connection.?, .defaults = self.defaults orelse if (previous) |last| last.defaults else null };
+    }
+
+    pub fn defaultError(self: *const Published) ?anyerror {
+        const result = self.defaults orelse return null;
+        result catch |err| return err;
+        return null;
     }
 
     pub fn host(self: *const Published) Host {
@@ -88,7 +94,7 @@ pub const Published = struct {
                 .uncertain, .unconfirmed => .uncertain,
                 .failed => |failure| if (failure.cleanup == null) .failed else .failed_uncleaned,
             } else null,
-            .default_failed = if (self.defaults) |_| false else |_| true,
+            .default_failed = self.defaultError() != null,
             .host = std.meta.activeTag(self.host()),
             .saved = saved,
         };
@@ -265,14 +271,27 @@ test "named sign-in activates only confirmed publications and rechecks without r
     try std.testing.expect(run.activationPlan(&failed, null, .onboarding) == null);
     try std.testing.expect(run.activationPlan(&pending, null, .onboarding) == null);
     try std.testing.expect(Outcome.ended(error.LoginInterrupted, true) == .cancelled);
-    const outcome = Outcome.ended(.{ .connection = pending, .defaults = {}, .activation = error.ConnectionNotActive }, true);
+    const outcome = Outcome.ended(.{ .connection = pending, .defaults = null, .activation = error.ConnectionNotActive }, true);
     try std.testing.expect(outcome.published.settled(false).landing.keep_connection);
-    run.saved = outcome.published.receipt();
+    run.saved = outcome.published.receipt(null);
     try std.testing.expectEqualStrings("claude-local", run.namedReceipt().?.model.slice());
     try std.testing.expect(run.activationPlan(&committed, null, .onboarding).?.save_defaults);
     try std.testing.expect(!run.activationPlan(&committed, null, .{ .add = .{ .named = true } }).?.save_defaults);
-    run.saved = .{ .connection = committed.?, .defaults = error.AccessDenied };
-    try std.testing.expect(run.activationPlan(&committed, null, .onboarding).?.save_defaults);
-    run.saved = .{ .connection = committed.? };
-    try std.testing.expect(!run.activationPlan(&committed, null, .onboarding).?.save_defaults);
+    const active: Activation = .{ .binding = .{}, .store = .{} };
+    const waiting: Activation = .{ .binding = .{}, .store = .{}, .pending = true };
+    for ([_]?Publication{ committed, pending }) |publication| {
+        for ([_]?(anyerror!void){ null, {}, error.AccessDenied }, [_]bool{ true, false, true }) |defaults, retry| {
+            for ([_]anyerror!Activation{ error.ConnectionNotActive, waiting, active }) |activation| {
+                const first: Published = .{ .connection = committed, .defaults = defaults, .activation = activation };
+                run.saved = first.receipt(null);
+                const recheck: Published = .{ .connection = publication, .defaults = null, .activation = activation };
+                const settled = recheck.settled(true);
+                try std.testing.expect(settled.landing.keep_connection);
+                try std.testing.expectEqual(publication.? == .named and recheck.host() == .active, settled.connected != null);
+                run.saved = recheck.receipt(run.saved);
+                try std.testing.expectEqual(defaults, run.saved.?.defaults);
+                try std.testing.expectEqual(retry, run.activationPlan(&committed, null, .onboarding).?.save_defaults);
+            }
+        }
+    }
 }
