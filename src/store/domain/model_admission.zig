@@ -571,24 +571,8 @@ const disagreeing_continuation_in = rsql.Read(.{
     .cardinality = .each,
 });
 
-fn appliedFrontierSql(comptime session: []const u8) []const u8 {
-    return "coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1)";
-}
-
 fn lastOrdinalSql(comptime session: []const u8) []const u8 {
     return "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),0)";
-}
-
-pub fn unappliedInstructionsSql(comptime session: []const u8) []const u8 {
-    return "r.session_ref=" ++ session ++ " AND r.revision>" ++ appliedFrontierSql(session) ++ " AND r.instructions_updated=1";
-}
-
-pub fn pendingInstructionsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
-    return unappliedInstructionsSql(session) ++ " AND r.revision<=" ++ revision;
-}
-
-pub fn instructionsBytesSql(comptime where: []const u8) []const u8 {
-    return "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++ "WHERE " ++ where ++ ")";
 }
 
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
@@ -600,7 +584,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
         compaction_writer.hostWroteSql("current") ++ " AS latest_host," ++
         operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
-        instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
+        session_facts.instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
         "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts," ++
         "s_state.effort_binding,s_state.effort_revision,s_state.effort_first,s_state.effort_last,s_state.effort_override," ++
         "catalog.slot IS NOT NULL AS catalog_known,catalog_fact.context_window AS catalog_context_window,catalog_fact.output_limit AS catalog_output_limit";
@@ -847,7 +831,7 @@ pub const StoredContext = struct {
 const StoredRow = struct { context: ?StoredContext.Text, changed: bool };
 
 const admission_context = rsql.Read(.{
-    .sql = "SELECT state.context," ++ changedSinceStoredBaseSql("state.session_ref", "state.context_base_position") ++ " AS changed FROM session_state state " ++
+    .sql = "SELECT state.context," ++ session_facts.changedSinceStoredBaseSql("state.session_ref", "state.context_base_position") ++ " AS changed FROM session_state state " ++
         "WHERE state.session_ref=?1 AND EXISTS(SELECT 1 FROM turn latest @index(turn_session_latest) WHERE latest.session_ref=?1)",
     .Args = struct { session: []const u8 },
     .Row = StoredRow,
@@ -916,15 +900,6 @@ fn selectedContextSql(comptime with: []const u8, comptime scope: []const u8, com
         " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++
         "s_state.context," ++ waiting ++
         " FROM context_session context JOIN session s ON s.session_ref=context.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref" ++ factsJoinsSql("context.session_ref");
-}
-
-pub fn changedSinceStoredBaseSql(comptime session: []const u8, comptime base: []const u8) []const u8 {
-    return "(" ++ base ++ "=0 OR EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
-        "AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ base ++ ") " ++
-        "OR EXISTS(SELECT 1 FROM model_output_item item @index(model_output_history) " ++
-        "CROSS JOIN model_call suffix ON suffix.operation_id=item.operation_id " ++
-        "WHERE item.session_ref=" ++ session ++ " AND suffix.session_ref=" ++ session ++ " AND suffix.purpose=0 " ++
-        "AND item.session_position>" ++ base ++ "))";
 }
 
 fn SelectedContext(comptime candidate_sql: []const u8) type {
@@ -1357,7 +1332,7 @@ const project_instructions = rsql.Write(.{
     .loop_debt = true,
     .sql = entry_columns ++ "SELECT r.session_ref," ++ lastOrdinalSql("@session(?1)") ++ "+row_number() OVER (ORDER BY r.revision)," ++
         "?3+row_number() OVER (ORDER BY r.revision)-1,2,?2,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
-        "FROM session_revision r WHERE " ++ pendingInstructionsSql("@session(?1)", "?4") ++ " ORDER BY r.revision",
+        "FROM session_revision r WHERE " ++ session_facts.pendingInstructionsSql("@session(?1)", "?4") ++ " ORDER BY r.revision",
     .Args = struct { session: rsql.SessionHead, turn_id: u64, position_base: u64, revision: u64 },
     .expect = .{ .counted = .{ .otherwise = error.InstructionSelectionFailed } },
 });
@@ -1447,7 +1422,7 @@ pub const imported_opening = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
         "(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.compaction_trigger,s.output_reservation," ++
         compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
-        "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
+        "(SELECT count(*) FROM session_revision r WHERE " ++ session_facts.pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
         "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
         "(SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
@@ -1460,7 +1435,7 @@ pub const imported_opening = rsql.Read(.{
         "WHERE m.session_ref=s.session_ref AND m.source_kind IS NOT NULL AND message.form<>0 AND " ++ queued_input_sql ++ ") AS message_parts," ++
         "(SELECT coalesce(sum(skill.byte_length),0) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
         content_domain.Field.join("skill", "k.content_id") ++ "WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skill_bytes," ++
-        instructionsBytesSql(unappliedInstructionsSql("s.session_ref")) ++ " AS instructions_bytes," ++
+        session_facts.instructionsBytesSql(session_facts.unappliedInstructionsSql("s.session_ref")) ++ " AS instructions_bytes," ++
         agents_md_domain.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
         "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
