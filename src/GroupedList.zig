@@ -668,7 +668,10 @@ fn anchorStationaryCase() !void {
         before[2],
     };
     var fixture: Fixture = .{ .rows = &before };
+    var presses: Pressed = .{};
     var list: Self = .{ .props = .{
+        .on_press = presses.press(),
+        .sidebar = true,
         .rows = .{ .userdata = &fixture, .count = before.len, .rowFn = Fixture.at, .findFn = Fixture.find },
         .edges = .{ .userdata = &fixture, .lineFn = Fixture.edge },
     } };
@@ -678,6 +681,7 @@ fn anchorStationaryCase() !void {
     _ = try list.widget().draw(ctx);
     const original = list.shown_at[1].row;
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    defer events.cmds.deinit(events.alloc);
     try list.widget().handleEvent(&events, .{ .mouse = .{ .col = 1, .row = @intCast(original), .button = .none, .type = .motion, .mods = .{} } });
     fixture.rows = &after;
     list.props.rows.count = after.len;
@@ -686,6 +690,14 @@ fn anchorStationaryCase() !void {
         if (span.target) |target| if (std.meta.eql(target, hovered)) break span.row;
     } else return error.TestExpectedEqual;
     try std.testing.expectEqual(original, physical);
+    const taller = ctx.withConstraints(.{}, .{ .width = 20, .height = after.len });
+    for (0..2) |_| {
+        const surface = try list.widget().draw(taller);
+        try std.testing.expectEqual(after.len, surface.children.len);
+        for (after, list.shown_at) |row, span| try std.testing.expectEqualDeep(row.target, span.target);
+    }
+    for (0..after.len) |y| try list.widget().handleEvent(&events, leftPress(3, @intCast(y)));
+    try std.testing.expectEqualDeep(@as([]const Target, &.{ other, hovered, extra }), @as([]const Target, presses.targets[0..presses.count]));
     try list.widget().handleEvent(&events, .mouse_leave);
     try std.testing.expect(list.anchor == null);
 }
