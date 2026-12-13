@@ -2,6 +2,7 @@ const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const named_scratch = @import("../../named_scratch.zig");
 const output_decode = @import("../../output_decode.zig");
+const packed_parts = @import("../../packed_parts.zig");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
@@ -475,35 +476,59 @@ const OversizedItem = struct {
         }, .{});
     }
 
+    fn contentId(storage: *Store, bytes: []const u8, private: bool) !u64 {
+        return store_testing.queryU64(storage, "SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3", .{ store_testing.Blob{ .bytes = &protocol.contentDigest(bytes) }, bytes.len, @intFromBool(private) });
+    }
+
     fn expectSaved(output: *const OversizedItem, storage: *Store, operation: u64) !void {
-        var part_rows: usize = 0;
+        var overflow: usize = 0;
         var messages: usize = 0;
         for (output.items, 0..) |item, ordinal| {
-            switch (item) {
-                .reasoning => |count| for (0..count) |index| {
-                    var buffer: [16]u8 = undefined;
-                    const own = text(index, &buffer);
-                    try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part p JOIN content c ON c.content_id=p.text_content_id JOIN content b ON b.content_id=p.extras_content_id " ++
-                        "WHERE p.operation_id=?1 AND p.item_ordinal=?2 AND p.part_ordinal=?3 AND p.part_kind=3 AND p.text_length IS NULL AND c.digest=?4 AND c.byte_length=?5 AND c.private=0 AND b.byte_length=0 AND b.private=1", .{ operation, ordinal, index, store_testing.Blob{ .bytes = &protocol.contentDigest(own) }, own.len }));
-                },
-                .message => |message| for (0..message.parts) |index| {
-                    var buffer: [16]u8 = undefined;
-                    var bag_buffer: [16]u8 = undefined;
-                    const bag = try std.fmt.bufPrint(&bag_buffer, "\"n\":{d}", .{index});
-                    try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part p JOIN content b ON b.content_id=p.extras_content_id " ++
-                        "WHERE p.operation_id=?1 AND p.item_ordinal=?2 AND p.part_ordinal=?3 AND p.part_kind=1 AND p.text_length=?4 AND p.text_content_id IS NULL AND b.digest=?5 AND b.byte_length=?6 AND b.private=1", .{ operation, ordinal, index, messageText(index, message.blank, &buffer).len, store_testing.Blob{ .bytes = &protocol.contentDigest(bag) }, bag.len }));
-                },
-                .done => try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part p JOIN content b ON b.content_id=p.extras_content_id " ++
-                    "WHERE p.operation_id=?1 AND p.item_ordinal=?2 AND p.part_ordinal=0 AND p.part_kind=1 AND p.text_length=4 AND p.text_content_id IS NULL AND b.byte_length=0 AND b.private=1", .{ operation, ordinal })),
-                .find_in_page, .failed_search => {},
-            }
             const part_count: usize = switch (item) {
                 .reasoning => |count| count,
                 .message => |message| message.parts,
                 .done => 1,
                 .find_in_page, .failed_search => 0,
             };
-            part_rows += part_count;
+            const count = if (item == .find_in_page or item == .failed_search) 1 else part_count;
+            const empty_bag = if (item == .reasoning or item == .done) try contentId(storage, "", true) else 0;
+            var summaries: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer summaries.deinit(std.testing.allocator);
+            var page: [packed_parts.capacity]packed_parts.Part = undefined;
+            var expected_bytes: usize = 0;
+            for (0..count) |index| {
+                var buffer: [16]u8 = undefined;
+                const slot = index % page.len;
+                page[slot] = switch (item) {
+                    .reasoning => blk: {
+                        const summary = text(index, &buffer);
+                        expected_bytes += summary.len;
+                        const id = try contentId(storage, summary, false);
+                        try summaries.put(std.testing.allocator, id, {});
+                        break :blk .{ .ordinal = index, .array = 2, .kind = 3, .text_content_id = id, .extras_content_id = empty_bag };
+                    },
+                    .message => |message| blk: {
+                        const length = messageText(index, message.blank, &buffer).len;
+                        const bag = try std.fmt.bufPrint(&buffer, "\"n\":{d}", .{index});
+                        expected_bytes += length + bag.len;
+                        break :blk .{ .ordinal = index, .array = 1, .kind = 1, .text_length = length, .extras_content_id = try contentId(storage, bag, true) };
+                    },
+                    .done => .{ .ordinal = 0, .array = 1, .kind = 1, .text_length = 4, .extras_content_id = empty_bag },
+                    .find_in_page, .failed_search => .{ .ordinal = 0, .array = 3, .kind = 0, .extras_content_id = try contentId(storage, if (item == .find_in_page) "ziglang.org" else "zig", false) },
+                };
+                if (slot + 1 != page.len and index + 1 != count) continue;
+                var bytes: [packed_parts.max_bytes]u8 = undefined;
+                const expected = try packed_parts.encode(packed_parts.pageIndex(index), page[0 .. slot + 1], &bytes);
+                if (index < page.len) {
+                    try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM conversation_entry WHERE source_operation_id=?1 AND source_item_ordinal=?2 AND item_parts=?3", .{ operation, ordinal, expected }));
+                } else {
+                    overflow += 1;
+                    try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_page WHERE operation_id=?1 AND item_ordinal=?2 AND first_ordinal=?3 AND item_parts=?4", .{ operation, ordinal, index - slot, expected }));
+                }
+            }
+            if (item == .done) expected_bytes = 4;
+            try std.testing.expectEqual(expected_bytes, try store_testing.queryU64(storage, "SELECT item_part_bytes FROM conversation_entry WHERE source_operation_id=?1 AND source_item_ordinal=?2", .{ operation, ordinal }));
+            if (item == .reasoning and count == parts) try std.testing.expectEqual(parts - 2, summaries.count());
             switch (item) {
                 .reasoning => try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content b ON b.content_id=i.extras_content_id " ++
                     "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.part_count=?3 AND i.message_content_id IS NULL AND i.hosted_action IS NULL AND b.private=1", .{ operation, ordinal, part_count })),
@@ -515,9 +540,6 @@ const OversizedItem = struct {
                         @as(u64, if (item == .find_in_page) 3 else 1),
                         @intFromBool(item == .failed_search),
                     }));
-                    const target_digest = protocol.contentDigest(if (item == .find_in_page) "ziglang.org" else "zig");
-                    try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part t JOIN content c ON c.content_id=t.extras_content_id " ++
-                        "WHERE t.part_array=3 AND t.operation_id=?1 AND t.item_ordinal=?2 AND t.part_ordinal=0 AND c.private=0 AND c.digest=?3", .{ operation, ordinal, store_testing.Blob{ .bytes = &target_digest } }));
                     const pattern_digest = protocol.contentDigest("Io");
                     try std.testing.expectEqual(@as(u64, if (item == .find_in_page) 1 else 0), try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.hosted_pattern_content_id " ++
                         "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND c.private=0 AND c.digest=?3", .{ operation, ordinal, store_testing.Blob{ .bytes = &pattern_digest } }));
@@ -544,7 +566,8 @@ const OversizedItem = struct {
                 },
             }
         }
-        try std.testing.expectEqual(part_rows, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part WHERE operation_id=?1 AND part_array<>3", .{operation}));
+        try std.testing.expectEqual(0, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_part WHERE operation_id=?1", .{operation}));
+        try std.testing.expectEqual(overflow, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_page WHERE operation_id=?1", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND " ++
             "session_position-item_ordinal=(SELECT min(session_position) FROM model_output_item WHERE operation_id=?1)", .{operation}));
         try std.testing.expectEqual(output.items.len, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1", .{operation}));
@@ -585,24 +608,17 @@ test "an item with more content than a batch holds saves each part's own text, a
             try item.settle(&storage, &tmp, binding, null);
             if (!case.rerun) try std.testing.expectEqual(4, storage.testing_content_work.rounds - rounds);
             const operation = binding.operation_id;
+            try item.expectSaved(&storage, operation);
             for (0..OversizedItem.parts) |index| {
                 var buffer: [16]u8 = undefined;
                 const text = OversizedItem.text(index, &buffer);
                 const digest = protocol.contentDigest(text);
-                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part p JOIN content c ON c.content_id=p.text_content_id " ++
-                    "WHERE p.operation_id=?1 AND p.item_ordinal=0 AND p.part_ordinal=?2 AND p.part_kind=3 AND p.text_length IS NULL AND c.digest=?3 AND c.byte_length=?4 AND c.private=0", .{ operation, index, store_testing.Blob{ .bytes = &digest }, text.len }));
                 var reader: ContentReader = undefined;
                 reader.open(try content_domain.openContentIdentity(&storage, .{ .digest = digest, .length = text.len }, false));
                 defer reader.close();
                 var bytes: [16]u8 = undefined;
                 try std.testing.expectEqualStrings(text, bytes[0..try reader.read(0, &bytes)]);
             }
-            try std.testing.expectEqual(OversizedItem.parts - 2, try store_testing.queryU64(&storage, "SELECT count(DISTINCT text_content_id) FROM model_output_part WHERE operation_id=?1 AND item_ordinal=0", .{operation}));
-            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(DISTINCT extras_content_id) FROM model_output_part WHERE operation_id=?1 AND item_ordinal=0", .{operation}));
-            try std.testing.expectEqual(OversizedItem.parts + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part WHERE operation_id=?1", .{operation}));
-            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.extras_content_id " ++
-                "WHERE i.operation_id=?1 AND i.item_ordinal=0 AND i.part_count=?2 AND i.message_content_id IS NULL AND c.private=1", .{ operation, OversizedItem.parts }));
-            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1", .{operation}));
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN model_output_item i ON i.operation_id=e.source_operation_id AND i.item_ordinal=e.source_item_ordinal " ++
                 "WHERE e.source_operation_id=?1 AND e.source_item_ordinal=1 AND i.session_position=e.session_position", .{operation}));
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NOT NULL AND output_item_count=2", .{operation}));
@@ -631,6 +647,8 @@ test "an item with more content than a batch holds saves nothing when a part aft
             try std.testing.expect(storage.isFenced());
             try std.testing.expectEqual(contents, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_part", .{}));
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_page", .{}));
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE source_operation_id=?1 AND item_parts IS NOT NULL", .{binding.operation_id}));
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE call_ordinal IS NOT NULL", .{}));
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL", .{binding.operation_id}));
         }

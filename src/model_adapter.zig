@@ -5972,7 +5972,9 @@ test "historical accepted assistant output a database team deleted or moved read
         .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal=1; " ++
             "UPDATE session_state SET next_position=next_position+100", .failure = null },
         .{ .fault = "UPDATE model_output_item SET session_position=session_position+100 WHERE item_ordinal IN (0,1); " ++
-            "UPDATE model_output_item SET session_position=session_position-99-2*item_ordinal WHERE item_ordinal IN (0,1)", .failure = null },
+            "UPDATE model_output_item SET session_position=session_position-99-2*item_ordinal WHERE item_ordinal IN (0,1); " ++
+            "UPDATE conversation_entry SET session_position=session_position+100 WHERE source_item_ordinal IN (0,1); " ++
+            "UPDATE conversation_entry SET session_position=session_position-99-2*source_item_ordinal WHERE source_item_ordinal IN (0,1)", .failure = null },
         .{ .fault = "UPDATE model_output_item SET attempt_ordinal=attempt_ordinal+1" },
         .{ .fault = "UPDATE model_output_item SET session_ref='f0re1g'", .failure = null },
         .{ .fault = "UPDATE content SET payload=zeroblob(byte_length) WHERE private=1", .failure = error.CorruptStore },

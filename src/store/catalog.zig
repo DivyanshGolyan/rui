@@ -777,6 +777,8 @@ const written_tables = blk: {
                 .{ .name = "call_name_content_id", .type = .int, .nullable = true },
                 .{ .name = "call_id_content_id", .type = .int, .nullable = true },
                 .{ .name = "call_arguments_content_id", .type = .int, .nullable = true },
+                .{ .name = "item_parts", .type = .{ .text = .{ .min = 2, .max = 4096 } }, .nullable = true, .after_stamps = true },
+                .{ .name = "item_part_bytes", .type = .int, .nullable = true, .range = .{ .min = 0 }, .after_stamps = true },
             },
             .primary_key = &.{ "session_ref", "session_position" },
             .uniques = &.{ &.{"source_admission_id"}, &.{ "session_ref", "source_revision" }, &.{ "source_skill_admission_id", "source_skill_position" }, &.{ "session_ref", "source_capture_sequence" } },
@@ -887,6 +889,17 @@ const written_tables = blk: {
             .checks = &.{
                 r.of("(text_length IS NOT NULL)=(part_kind IN (1,2)) AND (text_content_id IS NOT NULL)=(part_kind IN (3,4))", .{}),
             },
+            .without_rowid = true,
+        },
+        .{
+            .name = "model_output_page",
+            .columns = &.{
+                .{ .name = "operation_id", .type = .int },
+                .{ .name = "item_ordinal", .type = .int },
+                .{ .name = "first_ordinal", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "item_parts", .type = .{ .text = .{ .min = 2, .max = 4096 } } },
+            },
+            .primary_key = &.{ "operation_id", "item_ordinal", "first_ordinal" },
             .without_rowid = true,
         },
         .{

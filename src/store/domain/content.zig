@@ -32,6 +32,26 @@ pub fn publicIdsOf(comptime digest: []const u8, comptime byte_length: []const u8
     return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=" ++ byte_length ++ " AND private=0)";
 }
 
+pub fn emptyPrivateId(comptime digest: []const u8) []const u8 {
+    return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=0 AND private=1 AND form=0)";
+}
+
+pub fn IdBatch(comptime count: usize) type {
+    @setEvalBranchQuota(100_000);
+    var names: [count][]const u8 = undefined;
+    var ids: []const u8 = "";
+    for (&names, 1..) |*name, i| {
+        name.* = std.fmt.comptimePrint("id{d}", .{i});
+        ids = ids ++ (if (i == 1) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{i});
+    }
+    const fields = names;
+    const parameters = ids;
+    return struct {
+        pub const Args = @Struct(.auto, null, &fields, &@as([count]type, @splat(u64)), &@splat(.{}));
+        pub const from = " FROM content c WHERE c.content_id IN (" ++ parameters ++ ")";
+    };
+}
+
 pub const Field = union(enum) {
     present: Present,
     unavailable,
