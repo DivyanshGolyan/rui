@@ -777,6 +777,11 @@ pub const BashOffer = struct {
     out: *ActionExecutionInput,
     generation: u64,
 
+    pub fn workspace(offer: BashOffer) *Bounded(workspace_path.max_bytes) {
+        offer.out.runner = .{ .bash = .{ .workspace = .{} } };
+        return &offer.out.runner.bash.workspace;
+    }
+
     pub fn prepare(offer: BashOffer, io: std.Io, binding: ActionAttemptBinding, session: rsql.SessionHead, arguments: ContentReference, override: ?u64, cutoff: u64) !void {
         const out = offer.out;
         var random: [16]u8 = undefined;
@@ -815,8 +820,7 @@ pub const AdmitNextBash = struct {
             const work = t.input.capacity.workInput();
             const picked = if (t.input.picks) |picks| picks.call else null;
             if (t.input.picks != null and picked == null) return .{ .done = null };
-            t.input.out.runner = .{ .bash = .{ .workspace = .{} } };
-            t.row.workspace = &t.input.out.runner.bash.workspace;
+            t.row.workspace = t.offer().workspace();
             if (picked) |action_id|
                 r.readInto(ready_bash_at, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open, .action_id = action_id }, &t.row, &t.found)
             else

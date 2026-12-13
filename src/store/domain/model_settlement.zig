@@ -1533,10 +1533,7 @@ pub const SettleSuccess = struct {
         t.input.scratch.* = .{ .workspace = .{} };
         t.facts = batch.settleFacts(&t.input.scratch.workspace);
         if (t.input.output.call_count != 1 or t.input.imported != null) t.input.bash = null;
-        if (t.input.bash) |offer| {
-            offer.out.runner = .{ .bash = .{ .workspace = .{} } };
-            t.facts.workspace = &offer.out.runner.bash.workspace;
-        }
+        if (t.input.bash) |offer| t.facts.workspace = offer.workspace();
         r.readInto(settle_facts, .{ .operation_id = operation_id, .offered = t.input.bash != null }, &t.facts, &t.found);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
