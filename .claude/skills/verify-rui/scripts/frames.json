@@ -2536,7 +2536,7 @@
       "first_run": true,
       "steps": [
         {"wait": "Anthropic API key"},
-        {"keys": ["Down", "Down", "Enter"]},
+        {"mouse": {"at": "Anthropic API key", "do": "click"}},
         {"wait": "Connect to Anthropic"},
         {"text": "fixturekey"},
         {"wait": "**********"}
@@ -2551,7 +2551,7 @@
       "first_run": true,
       "steps": [
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Down", "Enter"]},
+        {"mouse": {"at": "Custom connection", "do": "click"}},
         {"wait": "Base URL"},
         {"text": "fixture.invalid"},
         {"wait": "fixture.invalid"}
@@ -6149,7 +6149,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Anthropic API key"},
-        {"keys": ["Down", "Down", "Enter"]},
+        {"mouse": {"at": "Anthropic API key", "do": "click"}},
         {"wait": "Add Anthropic"},
         {"text": "fixturekey"},
         {"wait": "**********"}
@@ -6171,7 +6171,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Down", "Enter"]},
+        {"mouse": {"at": "Custom connection", "do": "click"}},
         {"wait": "Add custom endpoint"}
       ],
       "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Save connection", "Test connection"],
@@ -6191,7 +6191,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Down", "Enter"]},
+        {"mouse": {"at": "Custom connection", "do": "click"}},
         {"wait": "Add custom endpoint"},
         {"keys": ["Tab", "Tab", "Enter"]},
         {"wait": "Environment variable"}
@@ -6212,7 +6212,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Down", "Enter"]},
+        {"mouse": {"at": "Custom connection", "do": "click"}},
         {"wait": "Add custom endpoint"},
         {"mouse": {"at": "Open Responses", "do": "click"}},
         {"wait": "OpenAI Chat Completions"}
@@ -6233,7 +6233,7 @@
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
         {"wait": "Custom connection"},
-        {"keys": ["Down", "Down", "Down", "Enter"]},
+        {"mouse": {"at": "Custom connection", "do": "click"}},
         {"wait": "Add custom endpoint"},
         {"text": "PTY Gateway"},
         {"keys": ["Tab"]},
