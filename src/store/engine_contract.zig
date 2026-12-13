@@ -2784,7 +2784,7 @@ fn sh2_store_mysql_live_a_survey_lost_after() !void {
             try storage.queue().write(mt.insertHeld, .{ &storage, id });
             try std.testing.expect(storage.engine.mysql.inTransaction());
             state.testing_drop = .after_commit_answer;
-            try std.testing.expectError(error.StoreFenced, storage.closePass());
+            try std.testing.expectError(error.StoreFenced, storage.closePass(.idle));
         } else {
             state.testing_drop = .after_commit_answer;
             if (storage.queue().write(mt.insertHeld, .{ &storage, id })) |_| return error.TestUnexpectedResult else |_| {}
@@ -3126,7 +3126,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
     var root: [protocol.max_store_bytes]u8 = undefined;
     const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
     const batches = case.engine == .mysql;
-    const Closer = enum { pass_boundary, durability_ticket, settle, waiting_writer };
+    const Closer = enum { pass_boundary, cap, ending, redo, durability_ticket, settle, waiting_writer };
     var configured: usize = 0;
     for (std.meta.tags(Closer)) |closer| {
         if (!batches and closer == .waiting_writer) continue;
@@ -3143,8 +3143,20 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
             }
             const cause: write_batch.CommitCause = switch (closer) {
                 .pass_boundary => blk: {
-                    try storage.closePass();
-                    break :blk .pass_end;
+                    try storage.closePass(.idle);
+                    break :blk .pass_idle;
+                },
+                .cap => blk: {
+                    try storage.closePass(.cap);
+                    break :blk .pass_cap;
+                },
+                .ending => blk: {
+                    try storage.closePass(.ending);
+                    break :blk .pass_ending;
+                },
+                .redo => blk: {
+                    try storage.closePass(.redo);
+                    break :blk .pass_redo;
                 },
                 .durability_ticket => blk: {
                     const ticket = try storage.durableTicket();
