@@ -66,6 +66,19 @@ class StoreLinuxTest(unittest.TestCase):
                 'server': {'cpu_ms': 10, 'statements': 20}, 'commits': 1,
                 'mysql_cost': {'round_trips': 30, 'sql_bytes': 40}}
 
+    def test_isolation_requires_one_session_and_only_no_delay_bash_turns(self):
+        profile = linux.mixed_workload.ISOLATED
+        run = self.mixed_run(9000) | {'profile': profile, 'agents': 1}
+        window = run['window']
+        window.update(agents=1, responses={'answer': 4500, 'bash': 4500}, turnaround_ms={'bash': {'n': 4500}})
+        linux.validate(run, 'mysql', workload=profile)
+        for change in ({'agents': 1000}, {'window': window | {'agents': 2}},
+                       {'window': window | {'responses': {'answer': 9000}, 'turnaround_ms': {}}},
+                       {'window': window | {'responses': {'answer': 4500, 'bash_wait': 4500},
+                                             'turnaround_ms': {'bash_wait': {'n': 4500}}}}):
+            with self.assertRaises(ValueError):
+                linux.validate(run | change, 'mysql', workload=profile)
+
     def test_mixed_requires_a_complete_window_and_live_counters(self):
         run = self.mixed_run(9000)
         linux.validate(run, 'mysql', workload='mixed')

@@ -8,6 +8,12 @@ WARMUP = 60
 SECONDS = 90
 PACE = {'mixed': 1, 'mixed-2x': 2}
 PACE.update({f'{name}-trace': speed for name, speed in PACE.items()})
+ISOLATED = 'isolated-trace'
+TIMED = (*PACE, ISOLATED)
+
+
+def agents_for(profile):
+    return 1 if profile == ISOLATED else 1000
 
 
 class Call(NamedTuple):
@@ -69,9 +75,21 @@ def schedule(agent, speed=1):
             yield item.paced(speed)
 
 
+def isolated():
+    yield 0
+    while True:
+        yield Call(.05, .25, 256, 'bash', 0, 1024)
+        yield Call(.05, .25, 256, None, 0, 0)
+
+
 class Window:
-    def __init__(self, agents, speed=1):
-        self.plans = [schedule(agent, speed) for agent in range(agents)]
+    def __init__(self, agents, *, profile='mixed'):
+        if profile == ISOLATED:
+            if agents != agents_for(profile):
+                raise ValueError('isolated trace requires one Session')
+            self.plans = [isolated()]
+        else:
+            self.plans = [schedule(agent, PACE[profile]) for agent in range(agents)]
         self.offsets = [next(plan) for plan in self.plans]
         self.expected = {}
         self.responses = 0
