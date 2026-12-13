@@ -70,8 +70,8 @@ pub const session_facts = rsql.Read(.{
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last,coalesce(queued.skills,0) AS queued_skills," ++
         "coalesce(queued.message_bytes,0) AS message_bytes,coalesce(queued.message_parts,0) AS message_parts,coalesce(queued.skill_bytes,0) AS skill_bytes," ++
         "NOT " ++ model_admission.changedSinceStoredBaseSql("s.session_ref", "coalesce(state.context_base_position,0)") ++ " AS at_base," ++
-        "(SELECT count(*) FROM session_revision r WHERE " ++ model_admission.pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
-        model_admission.instructionsBytesSql(model_admission.unappliedInstructionsSql("s.session_ref")) ++ " AS instructions_bytes," ++
+        "CASE WHEN s.revision=1 THEN 0 ELSE (SELECT count(*) FROM session_revision r WHERE " ++ model_admission.pendingInstructionsSql("s.session_ref", "s.revision") ++ ") END AS instructions," ++
+        "CASE WHEN s.revision=1 THEN 0 ELSE " ++ model_admission.instructionsBytesSql(model_admission.unappliedInstructionsSql("s.session_ref")) ++ " END AS instructions_bytes," ++
         agents_md.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
         agents_md.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
         "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++
