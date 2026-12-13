@@ -237,6 +237,7 @@ def per_call(run: dict) -> dict:
         window = run['window']
         row.pop('connection_ms_per_call', None)
         row.pop('modeled_3ms_commit_ms_per_call', None)
+        row['window_agents'] = window['agents']
         row['window_calls_per_s'] = window['calls_per_s']
         row['provider_late_ms_p95'] = window['provider_late_ms']['p95']
         for name, times in window['turnaround_ms'].items():
@@ -267,7 +268,7 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
     workloads = {workload(r) for r in base + head}
     if len(workloads) != 1:
         raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads, key=str)}")
-    mixed = base[0].get('profile') == 'mixed'
+    mixed = base[0].get('profile') in mixed_workload.PACE
     rows = [per_call(r) for r in base], [per_call(r) for r in head]
     keys = dict.fromkeys(key for side in rows for row in side for key in row)
     width = max(26, max(map(len, keys)) + 1)
@@ -505,7 +506,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         store = root / "store"
         store.mkdir(mode=0o700)
         host_cpus, workload_cpus = cpus
-        window = mixed_workload.Window(agents) if profile == 'mixed' else None
+        speed = mixed_workload.PACE.get(profile)
+        window = mixed_workload.Window(agents, speed) if speed else None
         model = Model(model_tls(root), PROFILES['bench'] if window else PROFILES[profile], window)
         cleanup.callback(model.server_close)
         env = dict(os.environ)
@@ -555,13 +557,15 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             with concurrent.futures.ThreadPoolExecutor(CLIENTS) as pool:
                 sessions = list(pool.map(configure, range(agents)))
 
+        cancelled = threading.Event()
+
         def agent(index):
             done = threading.Event()
             with model.lock:
                 model.turn_done[index] = done
             session = sessions[index] if window else configure(index)
-            if window:
-                time.sleep(max(0, started + window.offsets[index] - time.monotonic()))
+            if window and cancelled.wait(max(0, started + window.offsets[index] - time.monotonic())):
+                return
             turn = 0
             while (time.monotonic() < window.end if window else turn < turns):
                 done.clear()
@@ -585,8 +589,12 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         if window:
             window.start(started)
         with concurrent.futures.ThreadPoolExecutor(agents) as pool:
-            for future in [pool.submit(agent, i) for i in range(agents)]:
-                future.result()
+            futures = [pool.submit(agent, i) for i in range(agents)]
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    future.result()
+            finally:
+                cancelled.set()
         quiet(host.pid)
         elapsed = time.monotonic() - started
         if mysql_metrics_dir is not None:
@@ -620,7 +628,10 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                     raise ValueError("Missing MySQL stage or commit timers")
                 run["mysql_cost"] = cost
             if window:
-                window.verify(mysql.sql(f"SELECT response_id,resolution_code FROM {mysql.database}.model_call"))
+                window.verify(mysql.sql(
+                    f"SELECT m.response_id,m.resolution_code,COALESCE(a.resolution_code,'-') "
+                    f"FROM {mysql.database}.model_call m LEFT JOIN {mysql.database}.action_operation a "
+                    "ON a.parent_operation_id=m.operation_id"))
         return run
 
 
@@ -632,7 +643,7 @@ def main(argv=None):
     run.add_argument("--engine", choices=("sqlite", "mysql"), required=True)
     run.add_argument("--agents", type=int, default=1000)
     run.add_argument("--turns", type=int, default=2)
-    run.add_argument("--profile", choices=(*PROFILES, "mixed"), default="bench")
+    run.add_argument("--profile", choices=(*PROFILES, *mixed_workload.PACE), default="bench")
     run.add_argument("--mysql-metrics-dir", type=Path, help="Private counter directory for an instrumented Host and isolated MySQL server")
     run.add_argument("--mysql-url", help="Store URL without a database, e.g. mysql://root:pw@host:3306/?ssl-ca=ca.pem")
     run.add_argument("--mysql-sql", help="command that runs SQL from stdin and prints tab-separated rows")

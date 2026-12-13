@@ -298,19 +298,36 @@ class MixedWorkloadTest(unittest.TestCase):
         result = window.result()
         self.assertEqual(result['responses'], {'bash': 1})
         self.assertEqual(result['turnaround_ms']['bash']['p50'], 3000)
-        window.verify('r3\tanswer\nr2\ttool_proposals\nr1\tanswer\n')
-        for invalid in ['r1\tanswer', 'r1\tanswer\nr2\tanswer\nr3\tanswer', 'r1\tanswer\nr2\ttool_proposals\nr2\ttool_proposals']:
+        saved = 'r3\tanswer\t-\nr2\ttool_proposals\tsucceeded\nr1\tanswer\t-\n'
+        window.verify(saved)
+        for invalid in ['', saved.replace('succeeded', 'failed'), saved.replace('r3', 'r2'), saved + saved]:
             with self.assertRaises(ValueError):
                 window.verify(invalid)
 
     def test_mixed_comparison_reports_window_not_a_latency_or_regression_gate(self):
-        sample = run(profile='mixed', turns=None, window={'calls_per_s': 15, 'provider_late_ms': {'p95': 4},
+        sample = run(profile='mixed', turns=None, window={'agents': 25, 'calls_per_s': 15, 'provider_late_ms': {'p95': 4},
                                                       'turnaround_ms': {'bash': {'p50': 30}}})
         row = loop_cost.per_call(sample)
         self.assertNotIn('connection_ms_per_call', row)
         self.assertEqual(row['bash_turnaround_ms_p50'], 30)
         self.assertEqual(row['window_calls_per_s'], 15)
         self.assertFalse(loop_cost.compare([sample], [sample | {'calls': 12}]).regressed)
+
+    def test_accelerated_schedule_offers_enough_work_for_a_hundred_calls_per_second(self):
+        mixed = loop_cost.mixed_workload
+        for speed in (1, 2):
+            offered = 0
+            for agent in range(1000):
+                plan = mixed.schedule(agent, speed)
+                now = next(plan)
+                for call in plan:
+                    now += call.duration_s
+                    if now >= mixed.WARMUP + mixed.SECONDS:
+                        break
+                    offered += now >= mixed.WARMUP
+                    now += call.delay
+            self.assertLess(70 * speed, offered / mixed.SECONDS)
+            self.assertGreater(90 * speed, offered / mixed.SECONDS)
 
     def test_stream_pacing_and_immediate_drain_reply(self):
         call = loop_cost.mixed_workload.Call(1, 3, 128, None, 0, 0)

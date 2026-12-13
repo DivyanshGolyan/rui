@@ -1,4 +1,3 @@
-"""Seeded synthetic turns for the optional Store Linux pacing diagnostic."""
 import collections
 import math
 import random
@@ -7,6 +6,7 @@ from typing import NamedTuple
 
 WARMUP = 60
 SECONDS = 90
+PACE = {'mixed': 1, 'mixed-2x': 2}
 
 
 class Call(NamedTuple):
@@ -14,8 +14,11 @@ class Call(NamedTuple):
     duration_s: float
     reply_bytes: int
     tool: str | None
-    delay: int
+    delay: float
     output_bytes: int
+
+    def paced(self, speed):
+        return self._replace(first_s=self.first_s / speed, duration_s=self.duration_s / speed, delay=self.delay / speed)
 
     def delivery(self, started, now, count):
         first = started + self.first_s
@@ -31,7 +34,7 @@ class Call(NamedTuple):
             return {'kinds': ['received'], 'limit': 2}
         if self.tool == 'skill':
             return {'operation': 'invoke', 'name': 'demo'}
-        pause = f'sleep {self.delay}; ' if self.delay else ''
+        pause = f'sleep {self.delay} && ' if self.delay else ''
         return {'cmd': pause + f"printf '%0{self.output_bytes}d' 0", 'timeout_ms': None, 'description': 'Generate test output'}
 
 
@@ -48,28 +51,31 @@ def turn(rng):
         yield Call(first, duration, size, tool, delay, rng.choice([256, 1024, 2048, 8192, 16384]))
 
 
-def schedule(agent):
+def schedule(agent, speed=1):
     rng = random.Random(4055 + agent)
     history = [call for _ in range(32) for call in turn(rng)]
     remaining = rng.random() * sum(c.duration_s + c.delay for c in history)
     for index, call in enumerate(history):
         remaining -= call.duration_s + call.delay
         if remaining < 0:
-            yield -remaining
-            yield from history[index + 1:]
+            yield -remaining / speed
+            for item in history[index + 1:]:
+                yield item.paced(speed)
             break
     while True:
-        yield from turn(rng)
+        for item in turn(rng):
+            yield item.paced(speed)
 
 
 class Window:
-    def __init__(self, agents):
-        self.plans = [schedule(agent) for agent in range(agents)]
+    def __init__(self, agents, speed=1):
+        self.plans = [schedule(agent, speed) for agent in range(agents)]
         self.offsets = [next(plan) for plan in self.plans]
         self.expected = {}
         self.responses = 0
         self.last = {}
         self.gaps = collections.defaultdict(list)
+        self.participants = set()
         self.counts = collections.Counter()
         self.late_ms = []
 
@@ -83,12 +89,12 @@ class Window:
             if self.begin <= sent < self.end:
                 self.gaps[tool].append((now - sent) * 1000)
         call = Call(0, 0, 128, None, 0, 0) if now >= self.end else next(self.plans[agent])
-        self.expected[response_id] = 'tool_proposals' if call.tool else 'answer'
+        self.expected[response_id] = 'tool_proposals\tsucceeded' if call.tool else 'answer\t-'
         return call
 
     def verify(self, rows):
         outcomes = rows.splitlines()
-        if len(outcomes) != self.responses or dict(row.split('\t') for row in outcomes) != self.expected:
+        if len(outcomes) != self.responses or dict(row.split('\t', 1) for row in outcomes) != self.expected:
             raise ValueError('mixed responses disagree with saved model calls')
 
     def sent(self, agent, call, started, now):
@@ -97,6 +103,7 @@ class Window:
         if call.tool:
             self.last[agent] = kind, now
         if self.begin <= now < self.end:
+            self.participants.add(agent)
             self.counts[kind] += 1
             self.late_ms.append(1000 * (now - started - call.duration_s))
 
@@ -104,7 +111,7 @@ class Window:
         count = sum(self.counts.values())
         if not count or self.last:
             raise ValueError('empty window or unfinished tool follow-ups')
-        return {'seconds': SECONDS, 'calls': count, 'calls_per_s': count / SECONDS, 'responses': dict(self.counts),
+        return {'seconds': SECONDS, 'agents': len(self.participants), 'calls': count, 'calls_per_s': count / SECONDS, 'responses': dict(self.counts),
                 'provider_late_ms': distribution(self.late_ms),
                 'turnaround_ms': {k: distribution(v) for k, v in self.gaps.items()}}
 

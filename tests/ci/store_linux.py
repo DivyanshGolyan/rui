@@ -55,12 +55,16 @@ def validate(run, engine, lost=0, workload='bench'):
         raise ValueError('MySQL lost statement digests')
     if (run['engine'], run['profile'], run['agents']) != (engine, workload, 1000):
         raise ValueError(f'expected 1,000 agents running {workload} on {engine}')
-    if workload == 'mixed':
+    if workload in mixed_workload.PACE:
         window = run.get('window') or {}
         calls = window.get('calls')
         if (run['turns'] is not None or window.get('seconds') != mixed_workload.SECONDS
                 or type(calls) is not int or type(run['calls']) is not int or not 0 < calls <= run['calls']
-                or not window.get('calls_per_s', 0) > 0):
+                or not 0 < window.get('agents', 0) <= run['agents']
+                or window.get('calls_per_s') != calls / mixed_workload.SECONDS
+                or sum(window.get('responses', {}).values()) != calls
+                or {k: v['n'] for k, v in window['turnaround_ms'].items()}
+                != {k: v for k, v in window['responses'].items() if k != 'answer'}):
             raise ValueError(f'expected a complete {mixed_workload.SECONDS}-second mixed workload')
     elif (run['turns'], run['calls']) != (2, 8000):
         raise ValueError('expected the full 8,000-call bench workload')
@@ -71,9 +75,9 @@ def validate(run, engine, lost=0, workload='bench'):
 
 
 def metrics_settings(choice, base, workload='bench'):
-    if workload not in ('bench', 'mixed'):
+    if workload not in ('bench', *mixed_workload.PACE):
         raise ValueError('expected bench or mixed workload')
-    if workload == 'mixed' and choice == 'off':
+    if workload in mixed_workload.PACE and choice == 'off':
         raise ValueError('mixed requires MySQL metrics')
     if choice == 'off':
         return {}
@@ -152,7 +156,7 @@ def benchmark(trees, results, name, socket, password, settings, workload='bench'
                 args.extend(['--mysql-url', url, '--mysql-sql', shlex.join(client)])
             if settings:
                 args.extend(['--mysql-metrics-dir', metrics[side]])
-            if workload == 'mixed':
+            if workload in mixed_workload.PACE:
                 args.extend(['--profile', workload])
             subprocess.run(args, check=True, cwd=tree)
             lost = int(server.sql("SHOW GLOBAL STATUS LIKE 'Performance_schema_digest_lost'").split()[1]) if engine == 'mysql' else 0
@@ -180,7 +184,7 @@ def main(head, base, test, output, mysql_added_rtt_ms='off', workload='bench'):
     results = Path(output).resolve()
     results.mkdir()
     inputs = refs | settings | {'filter': test, 'driver': git('rev-parse', 'HEAD')}
-    if workload == 'mixed':
+    if workload in mixed_workload.PACE:
         inputs['workload'] = workload
     (results / 'revisions.json').write_text(json.dumps(inputs) + '\n')
     trees = {side: results.parent / f'store-{side}' for side in refs}
