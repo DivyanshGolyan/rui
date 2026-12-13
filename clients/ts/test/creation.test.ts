@@ -114,3 +114,23 @@ test("TS-8 creation_intent", async () => {
 	await checkParent();
 	await checkEmptyPreferences();
 });
+
+test("Session creation and updates accept persistent reasoning outside start_agent", async () => {
+	const sessions = new Sessions({
+		async exchange(_path, build) {
+			const { session, configuration } = JSON.parse(build("/store"));
+			assert.deepEqual(configuration, session ? { effort: "persistent" } : {
+				workspace: "/caller", model: "custom-model", effort: "persistent", preferences: { reasoning_effort: "persistent" },
+			});
+			return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+		},
+	});
+	const session = await sessions.create({
+		workspace: "/caller", model: "custom-model", effort: "persistent", preferences: { reasoningEffort: "persistent" },
+	}, { idempotencyKey: "chosen:persistent" });
+	await session.update({ effort: "persistent" });
+	// @ts-expect-error start_agent excludes persistent effort.
+	const effort: AgentSpec = { model: "custom-model", effort: "persistent" };
+	// @ts-expect-error start_agent excludes persistent preferences.
+	const preference: AgentSpec = { model: "custom-model", preferences: { reasoningEffort: "persistent" } };
+});
