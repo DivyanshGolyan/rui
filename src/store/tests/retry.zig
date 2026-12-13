@@ -49,3 +49,61 @@ test "retry settlement adds actual entropy after the provider deadline" {
         }
     }.run);
 }
+
+test "native replay exclusion retry prefix yields to earlier newly due or no longer active calls" {
+    try store_testing.forEachEngine(struct {
+        fn clockBefore(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = 31000 * std.time.ns_per_ms };
+        }
+        fn clockAt(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = 32000 * std.time.ns_per_ms };
+        }
+        fn matches(context: *const anyopaque, operation: u64) bool {
+            const id: *const u64 = @ptrCast(@alignCast(context));
+            return id.* == operation;
+        }
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |active| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const peer = try configureTestSession(&storage, "peer-create");
+                try submitTestMessage(&storage, &tmp, "peer", "peer", peer.slice(), "retry first");
+                const earlier = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(earlier, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = @splat(60000) } }, .{});
+                var workspace: [@import("../../protocol.zig").max_workspace_bytes]u8 = undefined;
+                var command = try store_testing.completeConfiguration("late-create", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "gpt-6.3-astra");
+                command.configuration.reasoning_effort.state = .value;
+                try command.configuration.reasoning_effort.value.set("medium");
+                const session = (try storage.configure(&command, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, "late", "late", session.slice(), "compact first");
+                const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+                const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try store_testing.settleCompactionForTesting(&storage, &tmp, compact, &.{.compaction});
+                const frozen = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(frozen, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = @splat(60000) } }, .{});
+                try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?2 WHERE operation_id=?1", .{ earlier.operation_id, @as(u64, if (active) 1 else 32000) });
+                try store_testing.exec(&storage, "UPDATE model_call SET reasoning_effort='persistent',effort_update=1,retry_due_at_ms=1 WHERE operation_id=?1", .{frozen.operation_id});
+                const work = try storage.dispatchWork(false, .fromFree(1, true));
+                try std.testing.expect(work.retry);
+                var vtable = std.testing.io.vtable.*;
+                vtable.now = clockBefore;
+                storage.io.vtable = &vtable;
+                defer storage.io = std.testing.io;
+                var due: ?u64 = null;
+                const filter: ActiveOperationFilter = if (active) .{ .context = &earlier.operation_id, .containsFn = matches, .maximum_exclusions = 1 } else .empty();
+                try std.testing.expect(try storage.tryAdmitNextModelRetryStep(filter, .{}, &due) == .progress);
+                try std.testing.expectEqual(!active, storage.identities().ready.retry_prefix != null);
+                if (!active) try std.testing.expectEqual(@as(?u64, 32000), due);
+                vtable.now = clockAt;
+                const next = (try storage.tryAdmitNextModelRetry(.empty(), .{}, &due)).?.permit.binding;
+                try std.testing.expectEqual(earlier.operation_id, next.operation_id);
+                try std.testing.expectEqual(@as(u64, 2), next.attempt_ordinal);
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT attempt_ordinal FROM model_call WHERE operation_id=?1", .{frozen.operation_id}));
+            }
+        }
+    }.run);
+}

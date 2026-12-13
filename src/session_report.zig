@@ -32,6 +32,7 @@ pub const Current = struct {
     output_reservation_override: ?u64,
     reasoning_effort: ?model_capability.ReasoningEffort,
     reasoning_effort_override: ?model_capability.ReasoningEffort,
+    reasoning_efforts: @import("model_catalog.zig").Efforts = model_capability.codecEfforts(null),
     revision: u64,
     tools: []const []const u8,
     loaded_tools: []const []const u8,

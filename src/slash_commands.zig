@@ -46,7 +46,7 @@ pub const Options = struct {
 
 pub const Context = struct {
     model: ?[]const u8 = null,
-    effort: ?ReasoningEffort = null,
+    supported: model_catalog.Efforts = .empty,
     archive_state: ?ArchiveState = null,
 };
 
@@ -358,8 +358,8 @@ pub const List = struct {
     }
 
     fn offerEfforts(self: *List, context: Context) void {
-        const model = context.model orelse return;
-        for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.admitsReasoningEffort(model_catalog.shipped, null, model, effort)) {
+        if (context.model == null) return;
+        for (std.enums.values(ReasoningEffort)) |effort| if (context.supported.contains(effort)) {
             self.offer(@tagName(effort), @tagName(effort));
         };
         self.offer("default", "default");
@@ -712,8 +712,15 @@ test "a command's list names the choices its word starts, and Tab puts the highl
     }
 }
 
-test "/effort offers every grammar value for an unlisted model" {
-    const list = conversation.suggest("/effort ", .{ .model = "unlisted-model", .effort = .max }).?;
+test "/effort preserves selected catalog choices even when the shipped model differs" {
+    const list = conversation.suggest("/effort ", .{ .model = "gpt-4o", .supported = .initOne(.max) }).?;
+    try std.testing.expectEqual(@as(usize, 2), list.count);
+    try std.testing.expectEqualStrings("max", list.shown()[0].word);
+    try std.testing.expectEqualStrings("default", list.shown()[1].word);
+}
+
+test "/effort offers every ordinary effort for an unlisted model" {
+    const list = conversation.suggest("/effort ", .{ .model = "unlisted-model", .supported = model_capability.offeredEfforts(&.{}, .full, "unlisted-model") }).?;
     const expected = [_][]const u8{ "none", "low", "medium", "high", "xhigh", "max", "default" };
     try std.testing.expectEqual(expected.len, list.count);
     for (expected, list.shown()) |word, entry| {
@@ -722,20 +729,21 @@ test "/effort offers every grammar value for an unlisted model" {
     }
 }
 
-test "/effort lists only the names of efforts the screen's model offers" {
-    const model = "gpt-5.5";
-    const list = conversation.suggest("/effort ", .{ .model = model, .effort = .high }).?;
-    var expected: usize = 0;
-    for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.admitsReasoningEffort(model_catalog.shipped, null, model, effort)) {
-        const entry = list.shown()[expected];
-        try std.testing.expectEqualStrings(@tagName(effort), entry.word);
-        try std.testing.expectEqualStrings("", entry.description);
-        expected += 1;
+test "/effort lists exactly the choices admitted by the selected binding plus default" {
+    for (std.enums.values(@import("provider_name.zig").Codec)) |codec| for ([_][]const u8{ "gpt-6.3-astra", "gpt-5.5", "gpt-4o", "unlisted-model" }) |id| {
+        const list = conversation.suggest("/effort ", .{ .model = id, .supported = model_capability.offeredEfforts(model_catalog.shipped, model_capability.codecEfforts(codec), id) }).?;
+        var expected: usize = 0;
+        for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.admitsReasoningEffort(model_catalog.shipped, codec, id, effort)) {
+            const entry = list.shown()[expected];
+            try std.testing.expectEqualStrings(@tagName(effort), entry.word);
+            try std.testing.expectEqualStrings("", entry.description);
+            expected += 1;
+        };
+        try std.testing.expectEqual(expected + 1, list.count);
+        try std.testing.expectEqualStrings("default", list.shown()[expected].word);
     };
-    try std.testing.expect(expected != 0);
-    try std.testing.expectEqual(expected + 1, list.count);
-    try std.testing.expectEqualStrings("default", list.shown()[expected].word);
-    try std.testing.expectEqualStrings("gh", conversation.suggest("/effort hi", .{ .model = model }).?.completion(0));
+    const model = "gpt-5.5";
+    try std.testing.expectEqualStrings("gh", conversation.suggest("/effort hi", .{ .model = model, .supported = .initOne(.high) }).?.completion(0));
     try std.testing.expectEqual(@as(usize, 0), conversation.suggest("/effort ", .{}).?.count);
     try std.testing.expect(conversation.suggest("/effort high ", .{ .model = model }) == null);
 }

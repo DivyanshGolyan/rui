@@ -276,6 +276,7 @@ pub fn openLanes(capacity: action_domain.Capacity) ready_set.Lanes {
 }
 
 pub const Ready = struct {
+    retry_prefix: ?struct { generation: u64, providers: ready_set.Providers, cursor: model_admission.AdmitRetry.Cursor } = null,
     set: ready_set.ReadySet = .empty,
     through: ?u64 = null,
     reading: Reading = .{},
@@ -345,11 +346,23 @@ pub const Ready = struct {
         ready.* = .{};
     }
 
+    pub fn reserveNotice(ready: *Ready) !void {
+        try ready.set.replay.ensureUnusedCapacity(allocator, 1);
+    }
+
     pub fn trusted(ready: *const Ready) bool {
         return ready.through != null;
     }
 
+    pub fn takeRetryPrefix(ready: *Ready, generation: u64, providers: ready_set.Providers) ?model_admission.AdmitRetry.Cursor {
+        const prefix = ready.retry_prefix orelse return null;
+        ready.retry_prefix = null;
+        if (!ready.trusted() or prefix.generation != generation or !providers.eql(prefix.providers)) return null;
+        return prefix.cursor;
+    }
+
     pub fn distrust(ready: *Ready) void {
+        ready.retry_prefix = null;
         ready.through = null;
         ready.covered = null;
     }
@@ -435,6 +448,14 @@ pub const Ready = struct {
         return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
     }
 
+    pub fn rebuildForPick(ready: *Ready, reader: anytype, served: *const provider_route.Served, generation: u64) !void {
+        std.debug.assert(!ready.trusted());
+        const queued = ready.queueRebuild(reader, served, generation);
+        try @import("../access.zig").runNamed(reader, .{}, error.TurnReadFailed);
+        if (ready.reading.filling.failure) |err| return err;
+        try ready.settle(queued, served);
+    }
+
     pub fn queueStale(ready: *Ready, reader: anytype, session: change_ring.Id) Queued {
         ready.reading.sessions[0] = session;
         ready.reading.actions[0] = .unknown;
@@ -504,7 +525,7 @@ pub const Ready = struct {
             },
             .everything => |through| {
                 ready.covered = null;
-                if (reading.filling.failed) return;
+                if (reading.filling.failure != null) return;
                 ready.through = through;
                 ready.rebuilds += 1;
             },
@@ -514,12 +535,12 @@ pub const Ready = struct {
     const Filling = struct {
         set: *ready_set.ReadySet,
         served: *const provider_route.Served,
-        failed: bool = false,
+        failure: ?std.mem.Allocator.Error = null,
 
         pub fn visit(filling: *Filling, row: *const Row) bool {
             const id = idOf(row) orelse return true;
-            filling.set.apply(allocator, id, readinessOf(row, filling.served)) catch {
-                filling.failed = true;
+            filling.set.apply(allocator, id, readinessOf(row, filling.served)) catch |err| {
+                filling.failure = err;
                 return false;
             };
             return true;
@@ -638,10 +659,11 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         }
     }
 
-    fn expectRetry(oracle: *const Oracle, retry: bool, retry_waiting: bool) !void {
-        try std.testing.expectEqual(oracle.retry != null, retry);
-        try std.testing.expectEqual(if (oracle.retry) |found| found.waiting else false, retry_waiting);
-        try std.testing.expectEqual(oracle.fresh.retrying(), retry);
+    fn expectRetry(oracle: *const Oracle, kept: *const ready_set.ReadySet, retry: bool, retry_waiting: bool) !void {
+        try std.testing.expectEqual(oracle.retry != null, oracle.fresh.retrying());
+        try std.testing.expectEqual(if (oracle.retry) |found| found.waiting else false, oracle.fresh.retryWaiting());
+        try std.testing.expectEqual(kept.retrying(), retry);
+        try std.testing.expectEqual(kept.retryWaiting(), retry_waiting);
     }
 
     fn expectMessage(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
@@ -683,17 +705,17 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 
     pub fn expect(oracle: *const Oracle, ready: *const Ready, answered: model_admission.Kept, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
-        try std.testing.expect(!oracle.filling.failed);
+        try std.testing.expect(oracle.filling.failure == null);
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, answered.message);
         try oracle.expectContinuation(&ready.set, providers, answered.continuation);
         try oracle.expectCalls(ready, gate, oracle.paused, capacity, answered);
-        try oracle.expectRetry(answered.retry, answered.retry and answered.retry_waiting);
+        try oracle.expectRetry(&ready.set, answered.retry, answered.retry and answered.retry_waiting);
         try oracle.expectKept(&ready.set);
     }
 
     pub fn expectWork(oracle: *const Oracle, ready: *const Ready, work: model_admission.DispatchWork, gate: connection_pause.Gate, capacity: action_domain.Capacity) !void {
-        try std.testing.expect(!oracle.filling.failed);
+        try std.testing.expect(oracle.filling.failure == null);
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, work.message);
         try oracle.expectContinuation(&ready.set, providers, work.tool_continuation);
@@ -708,7 +730,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
             .bash = work.bash,
         });
         if (kept.core_call) try std.testing.expect(work.core);
-        try oracle.expectRetry(work.retry, work.retry_waiting);
+        try oracle.expectRetry(&ready.set, work.retry, work.retry_waiting);
         try oracle.expectKept(&ready.set);
     }
 
@@ -969,4 +991,22 @@ test "only a settled catch-up covers its commit's changes" {
             .unsettled => 7,
         }), ready.through);
     }
+}
+
+test "native replay exclusion retry cursor is single use and scoped to trusted work and providers" {
+    var ready: Ready = .{ .through = 1 };
+    defer ready.deinit();
+    var providers: ready_set.Providers = .empty;
+    providers.set(0);
+    const prefix: @FieldType(Ready, "retry_prefix") = .{ .generation = 1, .providers = providers, .cursor = .{ .after = 42, .observed = 10, .next_due = null } };
+    ready.retry_prefix = prefix;
+    try std.testing.expectEqual(@as(u64, 42), ready.takeRetryPrefix(1, providers).?.after);
+    try std.testing.expect(ready.takeRetryPrefix(1, providers) == null);
+    ready.retry_prefix = prefix;
+    try std.testing.expect(ready.takeRetryPrefix(2, providers) == null);
+    ready.retry_prefix = prefix;
+    try std.testing.expect(ready.takeRetryPrefix(1, .empty) == null);
+    ready.retry_prefix = prefix;
+    ready.distrust();
+    try std.testing.expect(ready.takeRetryPrefix(1, providers) == null);
 }

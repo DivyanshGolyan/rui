@@ -1014,7 +1014,7 @@ pub noinline fn activityPage(a: *EdgeReadAccess, request: *const activity_read.A
     } else try runRows(a);
     try work.advance();
     try report_domain.readWorks(a, (&work)[0..1]);
-    page.work.work = try work.work(session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
+    page.work.work = try work.observed(a.store, session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
     var at: [page.items.len + 1]ItemAt = undefined;
     for (rows.slice(), at[0..rows.len]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
     var merged: ReasoningScan = .{ .items = at[0 .. limit + 1], .count = rows.len, .forward = window.direction == .forward };

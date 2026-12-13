@@ -1127,6 +1127,11 @@ fn openComposer(self: *Self, ctx: *vxfw.EventContext, composer: Composer) !void 
     try self.attachSession(ctx, null, try selected.firstCreation(&saved, store, self.options.workspace));
 }
 
+fn connectionEfforts(raw: *anyopaque, name: ConnectionName) @import("model_catalog.zig").Efforts {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return if (self.connections_seen) |*snapshot| snapshot.facts.efforts(name) else model_capability.codecEfforts(null);
+}
+
 fn servedConnections(raw: *anyopaque) connection_names.NameSet {
     const self: *Self = @ptrCast(@alignCast(raw));
     return self.state.served() orelse .{};
@@ -1275,7 +1280,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = .of(&self.root), .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = .of(&self.root), .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .connection_efforts = connectionEfforts, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });

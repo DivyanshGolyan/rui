@@ -7,6 +7,7 @@ const app_input = @import("app_input.zig");
 const capability = @import("model_capability.zig");
 
 pub const Context = struct {
+    supported: @import("model_catalog.zig").Efforts = capability.codecEfforts(null),
     query: []const u8,
     provider: connection.Name,
     current: []const u8,
@@ -17,7 +18,16 @@ pub fn row(context: Context, entry: picker.Entry) ?picker.Row {
     if (!entry.providers.contains(context.provider)) return null;
     var constrained = entry;
     constrained.providers = .of(&.{context.provider});
-    return picker.Query.parse(context.query).row(constrained, .{ .model = context.current, .provider = context.provider });
+    return picker.Query.parse(context.query).row(constrained, .{ .model = context.current, .provider = context.provider, .supported = context.supported });
+}
+
+test "model search matches effort prefixes against the selected connection" {
+    const provider = connection.Name.parse("work").?;
+    const entry: picker.Entry = .{ .id = "gpt-6.3-astra", .known = true, .catalogued = true, .providers = .of(&.{provider}) };
+    for (std.enums.values(@import("provider_name.zig").Codec)) |codec| {
+        const filtered = row(.{ .query = "persis", .provider = provider, .current = "", .supported = capability.codecEfforts(codec) }, entry);
+        try std.testing.expectEqual(capability.admitsReasoningEffort(@import("model_catalog.zig").shipped, codec, entry.id, .persistent), filtered != null);
+    }
 }
 
 pub const Place = struct {
@@ -102,6 +112,7 @@ fn edit(focused: ?usize, entries: []const picker.Entry, context: Context) Edit {
 }
 
 pub const State = struct {
+    supported: @import("model_catalog.zig").Efforts = capability.codecEfforts(null),
     active: bool = false,
     accept_typed: bool = false,
     provider: connection.Name = provider_route.nameOf(.codex),
@@ -121,7 +132,7 @@ pub const State = struct {
     }
 
     pub fn context(self: *const State, query: []const u8) Context {
-        return .{ .query = query, .provider = self.provider, .current = self.current, .accept_typed = self.accept_typed };
+        return .{ .query = query, .supported = self.supported, .provider = self.provider, .current = self.current, .accept_typed = self.accept_typed };
     }
 
     pub const Event = union(enum) {

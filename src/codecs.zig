@@ -304,3 +304,14 @@ pub fn finish(stream: *const Stream) ?codec_abi.Reason {
 test "each Responses version names the codec that selects it" {
     inline for (comptime std.enums.values(responses.Version)) |version| try std.testing.expect(module(version.codec()) == Responses(version));
 }
+
+pub const ReplayPolicy = responses.ReplayPolicy;
+
+pub fn observeSelectedOutput(carry: *Carry, bytes: []const u8) void {
+    switch (carry.*) {
+        Codec.hosted_replay => |*state| if (ReplayPolicy.activated(bytes)) {
+            state.effort = ReplayPolicy.target;
+        },
+        else => {},
+    }
+}

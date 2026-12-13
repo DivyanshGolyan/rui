@@ -191,6 +191,7 @@ pub const Listed = struct {
 
     first_action: ?u64 = null,
     actions: session_work.Actions = .{},
+    replay_status: ?session_work.ReplayStatus = null,
     first: ?First = null,
 
     from_person_at: ?u64 = null,
@@ -216,6 +217,7 @@ pub const Listed = struct {
             .turn = row.work.turn,
             .first_action = row.work.first_action,
             .actions = row.work.actions,
+            .replay_status = row.work.replay_status,
             .first = if (row.first_message) |*message| .{
                 .position = message.position,
                 .admission = message.admission,
@@ -1451,6 +1453,7 @@ pub const Row = struct {
 
     first_action: ?u64,
     actions: session_work.Actions = .{},
+    replay_status: ?session_work.ReplayStatus = null,
     first: ?First,
     from_person_at: ?u64,
     line: FirstLineRead = .unread,
@@ -1465,6 +1468,7 @@ pub const Row = struct {
             self.operation = was.operation;
             self.first_action = was.first_action;
             self.actions = was.actions;
+            self.replay_status = was.replay_status;
             self.clock_version = was.clock_version;
             self.state_change_at = was.state_change_at;
             self.subtree_state_change_at = was.subtree_state_change_at;
@@ -1507,7 +1511,7 @@ pub const Row = struct {
     }
 
     fn work(self: *const Row) session_work.Work {
-        return .{ .state = self.state, .turn = self.turn, .operation = self.operation, .first_action = self.first_action, .actions = self.actions };
+        return .{ .state = self.state, .turn = self.turn, .operation = self.operation, .first_action = self.first_action, .actions = self.actions, .replay_status = self.replay_status };
     }
 };
 
@@ -3301,6 +3305,7 @@ fn settleRow(state: *State, row: *Row, read: session_list.Snapshot) void {
     row.operation = read.work.operation;
     row.first_action = read.work.first_action;
     row.actions = read.work.actions;
+    row.replay_status = read.work.replay_status;
 }
 
 pub const max_rows = 1024;
@@ -3564,6 +3569,7 @@ fn pendingRow(state: *State, input: Listed) error{OutOfMemory}!Row {
         .turn = listed.turn,
         .first_action = listed.first_action,
         .actions = listed.actions,
+        .replay_status = listed.replay_status,
         .first = listed.first,
         .from_person_at = listed.from_person_at,
     };
@@ -4944,6 +4950,7 @@ fn markRule(state: *const State, row: *const Row) Rule {
 fn rowActivity(state: *const State, at: usize, caps: Caps) Activity {
     const row = &state.rows.items[state.order.items[at]];
     const rule = markRule(state, row);
+    if (row.replay_status) |status| if (status != .compaction_unavailable) return .none;
     if (rowMark(state, row) != .active) return .none;
     if (rule.spins and !state.walk.stale and caps.unicode and caps.depth != .none) return .spin;
     return .{ .held = rule.held.? };
@@ -5050,13 +5057,18 @@ fn rowLine(arena: Allocator, state: *const State, at: usize, width: u16, caps: C
     const keep_attention = attention_cells <= remaining -| min_title_with_suffix;
     const title_room = remaining - if (keep_attention) attention_cells else 0;
     const named = title(state, row).text;
-    const name = if (row.archive_state == .archiving) try std.fmt.allocPrint(arena, "[Archiving] {s}", .{named}) else named;
+    const name = if (row.archive_state == .archiving)
+        try std.fmt.allocPrint(arena, "[Archiving] {s}", .{named})
+    else if (row.replay_status) |status|
+        try std.fmt.allocPrint(arena, "[{s}] {s}", .{ status.label(), named })
+    else
+        named;
     const required_title = @min(title_room, if (state.sidebar != null) min_title_with_suffix else title_floor, built.measure(name));
     const age_cells = built.measure(age);
     const show_age = age_cells != 0 and title_room >= required_title + age_cells + 1;
     const name_room = if (show_age) title_room - age_cells - 1 else title_room;
     const name_style: Style = .{ .session_title = true, .colour = if (rowOpen(state, row)) .strong else .normal, .background = background, .dim = quiet };
-    const used = if (state.sidebar != null and row.archive_state != .archiving)
+    const used = if (state.sidebar != null and row.archive_state != .archiving and row.replay_status == null)
         try sidebarName(&built, start_name, name, name_room, name_style)
     else
         try built.put(start_name, name, name_room, name_style);
@@ -6704,6 +6716,26 @@ fn anySpins(state: *const State, caps: Caps) bool {
     var line: usize = 0;
     while (line < Lines.count(state)) : (line += 1) if (Lines.spins(state, line, caps)) return true;
     return false;
+}
+
+test "overview labels every replay status and refreshes on a status-only change" {
+    for (std.enums.values(session_work.ReplayStatus)) |status| {
+        var listed = session("aaaaaa", .{ .pending = ago(1) }, .{ .label = "Write the notes" });
+        listed.replay_status = status;
+        var state = try opened(&.{listed});
+        defer testRelease(&state);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const row = (try Lines.at(arena.allocator(), &state, 0, 80, .{}, 0)).?;
+        const text = try segmentText(arena.allocator(), row.segments);
+        try std.testing.expect(std.mem.indexOf(u8, text, status.label()) != null);
+        var cleared = state.rows.items[0].work();
+        cleared.replay_status = null;
+        settleRow(&state, &state.rows.items[0], .{ .read_version = testToken(2), .work = cleared });
+        const next = (try Lines.at(arena.allocator(), &state, 0, 80, .{}, 0)).?;
+        const recovered = try segmentText(arena.allocator(), next.segments);
+        try std.testing.expect(std.mem.indexOf(u8, recovered, status.label()) == null);
+    }
 }
 
 test "OVM-5 a working row spins while live, and every other active row holds its word" {

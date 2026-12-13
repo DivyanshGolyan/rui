@@ -155,6 +155,7 @@ pub const Line = struct {
     folder: ?Bounded(protocol.max_workspace_bytes) = null,
     model: Bounded(protocol.max_model_bytes) = .{},
     provider: ?connection.Name = null,
+    supported: model_catalog.Efforts = .empty,
     effort: ?protocol.ReasoningEffort = null,
     context: ?Context = null,
     archive_state: protocol.SessionArchiveState = .active,
@@ -198,8 +199,8 @@ pub const Line = struct {
         return if (self.provider) |*provider| provider else null;
     }
 
-    pub fn route(self: *const Line) struct { model: []const u8, effort: ?protocol.ReasoningEffort } {
-        return .{ .model = self.model.slice(), .effort = self.effort };
+    pub fn route(self: *const Line) struct { model: []const u8, supported: model_catalog.Efforts } {
+        return .{ .model = self.model.slice(), .supported = self.supported };
     }
 
     pub fn title(self: *const Line, hint: ?[]const u8, reference: []const u8) []const u8 {

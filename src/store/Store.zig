@@ -43,6 +43,7 @@ const model_catalog = @import("../model_catalog.zig");
 const tool_record = @import("../tool_record.zig");
 const historical_domain = @import("domain/historical.zig");
 const model_admission_domain = @import("domain/model_admission.zig");
+const ready_set = @import("../ready_set.zig");
 const readiness_domain = @import("domain/readiness.zig");
 const model_settlement_domain = @import("domain/model_settlement.zig");
 const action_read_domain = @import("domain/action_read.zig");
@@ -157,6 +158,12 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).ids;
     }
 
+    pub const ReplayStatus = @import("../session_work.zig").ReplayStatus;
+
+    pub fn replayStatusHeld(self: *const Store, id: change_ring.Id) ?ReplayStatus {
+        return self.identities().ready.set.replayStatus(id);
+    }
+
     pub fn notModified(self: *const Store, since: change_ring.Token) bool {
         return std.mem.eql(u8, &since.instance, &self.instance) and
             since.generation == self.settledGeneration() and
@@ -250,7 +257,12 @@ pub const Store = struct {
         defer if (self.batch == .none) self.engine.releaseUnusedMemory(model_facts_domain.save_statements) else {
             self.release_bulk_memory = true;
         };
-        return transition.apply(self, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
+        try transition.apply(self, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
+        const affected = self.identities().ready.set.catalogChanged(entries);
+        if (affected.count != 0 or affected.everything) {
+            self.identities().survey.kept = .none;
+            self.publishWorkChange(&affected);
+        }
     }
 
     pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator) ![]const model_catalog.Entry {
@@ -837,6 +849,7 @@ pub const Store = struct {
         values.second = 0;
         values.admitted_len = 0;
         values.survey.kept = .none;
+        values.ready.set.replay.clearRetainingCapacity();
         values.ready.distrust();
         loadIdentities(self, .full) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
@@ -1568,6 +1581,17 @@ pub const Store = struct {
         };
     }
 
+    pub fn publishReplayChangeHeld(self: *Store, session: []const u8, workspace_key: u64) void {
+        var touched: change_ring.Touched = .{};
+        touched.touch(session, workspace_key);
+        self.publishWorkChange(&touched);
+    }
+
+    fn publishWorkChange(self: *Store, touched: *const change_ring.Touched) void {
+        const generation = self.commit_generation.fetchAdd(1, .release) + 1;
+        self.recordCommit(generation, touched);
+    }
+
     pub const RetryDeadlineRead = struct { generation: u64, next: ?u64 };
 
     pub fn publishRetryCrossings(self: *Store, from: u64, now: u64) !RetryDeadlineRead {
@@ -1581,10 +1605,7 @@ pub const Store = struct {
         defer access.deinit();
         var crossings: session_list_read.RetryCrossings = .{};
         const next = try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
-        if (crossings.touchedSessions()) |touched| {
-            const generation = self.commit_generation.fetchAdd(1, .release) + 1;
-            self.recordCommit(generation, &touched);
-        }
+        if (crossings.touchedSessions()) |touched| self.publishWorkChange(&touched);
         return .{ .generation = self.commitGeneration(), .next = next };
     }
 
@@ -1677,6 +1698,10 @@ pub const Store = struct {
             preparation.deinit();
             return .{ .done = selected_attempt };
         }
+        if (preparation.rescan) {
+            preparation.deinit();
+            return .progress;
+        }
         if (preparation.pending()) return .progress;
         return .{ .done = null };
     }
@@ -1693,11 +1718,33 @@ pub const Store = struct {
         return entry.finish(error{}, read.step(&access));
     }
 
+    pub const ReplayNotice = struct { session: rsql.SessionHead, status: ReplayStatus, window: ?ready_set.Window = null };
+
+    pub fn setReplayStatusForTestingHeld(self: *Store, session: []const u8, workspace_key: u64, status: ReplayStatus) !void {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        std.debug.assert(session.len == change_ring.id_bytes);
+        try self.identities().ready.reserveNotice();
+        self.publishReplay(session[0..change_ring.id_bytes].*, workspace_key, status, null, false);
+    }
+
+    fn publishReplay(self: *Store, id: change_ring.Id, workspace_key: u64, status: ReplayStatus, window: ?ready_set.Window, frozen: bool) void {
+        const set = &self.identities().ready.set;
+        if (set.replayStatus(id) == status) return;
+        const evicted = set.putReplay(id, .{ .window = window, .frozen = frozen, .status = status, .workspace = workspace_key, .generation = self.commitGeneration() }, change_ring.capacity);
+        if (evicted) |old| self.publishReplayChangeHeld(&old.id, old.workspace);
+        self.identities().survey.kept = .none;
+        self.publishReplayChangeHeld(&id, workspace_key);
+    }
+
     noinline fn admitModelAttemptHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
-        const entry = try enter(self, .none);
-        defer entry.release();
+        var entry = try enter(self, .none);
+        var notice: ?ReplayNotice = null;
+        defer {
+            entry.release();
+            if (notice) |found| self.publishReplay(found.session.ref, found.session.workspace_key.get(), found.status, found.window, false);
+        }
         const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
-        const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation);
+        const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation, &notice);
         if (preparation.phase == .weighing) return null;
         return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
@@ -1714,11 +1761,22 @@ pub const Store = struct {
         };
     }
 
-    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    fn admitPicked(entry: *Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, notice: *?ReplayNotice) !?AttemptAdmission {
         const store = entry.store;
         const ready = &store.identities().ready;
         var refreshed = false;
+        var rebuilt = false;
         while (true) {
+            if (!ready.trusted() and ready.set.hasReplayBlocks()) {
+                if (rebuilt) {
+                    preparation.deinit();
+                    return null;
+                }
+                var access: store_access.Access(.survey, error{}) = .open(entry);
+                defer access.deinit();
+                try ready.rebuildForPick(&access, store.servedSet(), store.recordedGeneration());
+                rebuilt = true;
+            }
             const picked: ?change_ring.Id = if (ready.trusted()) pick: {
                 const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), admission_kind == .open_turn_message, null);
                 break :pick (if (admission_kind == .tool_continuation) answers.continuation else answers.message) orelse {
@@ -1726,16 +1784,10 @@ pub const Store = struct {
                     return null;
                 };
             } else null;
-            var missed = false;
-            const first = admitModelAttemptOnce(entry, admission_kind, .weighed, faults, starting, preparation, if (picked) |*id| id else null, &missed);
-            const due = if (first) |_| false else |err| err == error.CompactionDue;
-            if (due and preparation.phase == .candidate) {
-                preparation.phase = .weighing;
-                return null;
-            }
-            const outcome = if (due) admitModelAttemptOnce(entry, admission_kind, .over, faults, starting, preparation, if (picked) |*id| id else null, &missed) else first;
-            const stale = picked orelse return outcome;
-            if (!missed) return outcome;
+            const selection: ModelSelection = .{ .entry = entry, .kind = admission_kind, .faults = faults, .starting = starting, .preparation = preparation, .notice = notice };
+            const outcome = try selection.run(if (picked) |*id| id else null);
+            if (outcome != .missed) return outcome.done;
+            const stale = picked orelse return null;
             if (refreshed) {
                 ready.distrust();
                 continue;
@@ -1758,21 +1810,80 @@ pub const Store = struct {
         try ready.settle(queued, store.servedSet());
     }
 
-    noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
-        const Admit = model_admission_domain.AdmitModel;
-        var admission: Admit = .{ .input = .{
-            .entry = entry,
-            .kind = admission_kind,
-            .pressure = pressure,
-            .preparation = preparation,
-            .faults = faults,
-            .start = starting,
-            .scratch = entry.store.reportScratch(Admit.Scratch),
-            .picked = picked,
-        } };
-        defer missed.* = admission.missed;
-        return transition.run(entry, Admit, &admission, faults);
-    }
+    const ModelSelection = struct {
+        entry: *Entry,
+        kind: ModelAdmissionKind,
+        faults: Faults,
+        starting: ?model_admission_domain.AdmitModel.Starting,
+        preparation: *model_admission_domain.AdmissionPreparation,
+        notice: *?ReplayNotice,
+
+        const Outcome = union(enum) { missed, done: ?AttemptAdmission };
+
+        fn discardRolledBackPressure(self: ModelSelection, prior: change_ring.Touched) void {
+            const store = self.entry.store;
+            store.touched = prior;
+            self.entry.changes = store.engine.totalChanges();
+        }
+
+        noinline fn run(self: ModelSelection, picked: ?*const change_ring.Id) !Outcome {
+            const Admit = model_admission_domain.AdmitModel;
+            var pressure: model_admission_domain.Pressure = .weighed;
+            var check: Admit.Check = .initial;
+            var recheck: ?change_ring.Id = null;
+            while (true) {
+                var admission: Admit = .{ .input = .{
+                    .entry = self.entry,
+                    .kind = self.kind,
+                    .pressure = pressure,
+                    .check = check,
+                    .preparation = self.preparation,
+                    .faults = self.faults,
+                    .start = self.starting,
+                    .scratch = self.entry.store.reportScratch(Admit.Scratch),
+                    .picked = if (recheck) |*id| id else picked,
+                } };
+                const prior = self.entry.store.touched;
+                const result = transition.run(self.entry, Admit, &admission, self.faults) catch |err| {
+                    if (err != error.CompactionDue or pressure == .over) return err;
+                    self.discardRolledBackPressure(prior);
+                    if (self.preparation.phase == .candidate) {
+                        self.preparation.phase = .weighing;
+                        return .{ .done = null };
+                    }
+                    pressure = .over;
+                    continue;
+                };
+                if (admission.missed) return .missed;
+                switch (admission.replay_outcome) {
+                    .proceed => {
+                        if (result != null) {
+                            const session = admission.selectedSession();
+                            if (check == .capacity) {
+                                self.notice.* = .{ .session = session, .status = .compaction_unavailable, .window = admission.window() };
+                            } else {
+                                _ = self.entry.store.identities().ready.set.replay.remove(session.ref);
+                            }
+                        }
+                        return .{ .done = result };
+                    },
+                    .recheck => |next| {
+                        self.discardRolledBackPressure(prior);
+                        if (next == .capacity) try self.entry.store.identities().ready.reserveNotice();
+                        check = next;
+                        recheck = admission.selectedSession().ref;
+                        pressure = .weighed;
+                    },
+                    .blocked => |reason| {
+                        try self.entry.store.identities().ready.reserveNotice();
+                        self.notice.* = .{ .session = admission.selectedSession(), .status = reason, .window = if (reason == .context_exhausted) admission.window() else null };
+                        self.preparation.rescan = true;
+                        return .{ .done = null };
+                    },
+                }
+            }
+        }
+    };
 
     pub fn admitNextActionAttempt(
         self: *Store,
@@ -2416,6 +2527,13 @@ pub const Store = struct {
         faults: Faults,
         scheduled: ?*?u64,
     ) !?AttemptAdmission {
+        while (true) switch (try self.tryAdmitNextModelRetryStep(active, faults, scheduled)) {
+            .progress => {},
+            .done => |result| return result,
+        };
+    }
+
+    pub fn tryAdmitNextModelRetryStep(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64) !model_admission_domain.AdmissionProgress {
         return self.queue().write(tryAdmitNextModelRetryHeld, .{ self, active, faults, scheduled });
     }
 
@@ -2424,8 +2542,22 @@ pub const Store = struct {
         active: ActiveOperationFilter,
         faults: Faults,
         scheduled: ?*?u64,
-    ) !?AttemptAdmission {
-        return transition.apply(self, model_admission_domain.AdmitRetry, .{ .io = self.io, .active = active, .scheduled = scheduled }, faults);
+    ) !model_admission_domain.AdmissionProgress {
+        const ready = &self.identities().ready;
+        const Retry = model_admission_domain.AdmitRetry;
+        const providers = readiness_domain.admitted(.of(self.servedSet(), self.connectionPauses()));
+        const cursor = ready.takeRetryPrefix(self.commitGeneration(), providers);
+        const result = try transition.apply(self, Retry, .{ .io = self.io, .active = active, .scheduled = scheduled, .ready = &ready.set, .scratch = self.reportScratch(Retry.Scratch), .cursor = if (scheduled != null) cursor else null }, faults);
+        switch (result) {
+            .done => |admission| return .{ .done = admission },
+            .blocked => |blocked| {
+                const notice = blocked.notice;
+                try ready.reserveNotice();
+                self.publishReplay(notice.session.ref, notice.session.workspace_key.get(), notice.status, null, true);
+                if (blocked.cursor) |next| ready.retry_prefix = .{ .generation = self.commitGeneration(), .providers = providers, .cursor = next };
+                return .progress;
+            },
+        }
     }
 
     pub fn readRequestPage(self: *Store, page: *RequestPage) !void {
@@ -2871,7 +3003,7 @@ const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_
 const accepted_settlement_growth = 20184;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 23720 or scratch_bytes != admission_scratch_bytes)
+    if (@sizeOf(command_domain.Configuring) > 25288 or scratch_bytes != admission_scratch_bytes)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -3033,6 +3165,7 @@ pub const Entry = struct {
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             const generation = store.commit_generation.fetchAdd(1, .release) + 1;
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
+            if (store.identities().ready.set.invalidateReplay(&store.touched)) store.identities().survey.kept = .none;
             store.identities().ready.recorded(generation, &store.touched);
             store.recordCommit(generation, &store.touched);
         }

@@ -151,7 +151,36 @@ pub const Inputs = struct {
     };
 };
 
+pub const ReplayStatus = enum {
+    incompatible_history,
+    unverified_history,
+    context_exhausted,
+    compaction_unavailable,
+    overflow,
+
+    pub fn label(self: ReplayStatus) []const u8 {
+        return switch (self) {
+            .incompatible_history => "Incompatible history",
+            .unverified_history => "History unverified",
+            .context_exhausted => "Context full",
+            .compaction_unavailable => "No auto-compaction",
+            .overflow => "Reply overflow",
+        };
+    }
+
+    pub fn guidance(self: ReplayStatus) []const u8 {
+        return switch (self) {
+            .incompatible_history => "This history is incompatible with the requested reply. Do not resend queued messages. Start a new Session for other work.",
+            .unverified_history => "Rui could not verify this history. Do not resend queued messages. Start a new Session for other work.",
+            .context_exhausted => "No room for a reply. Review the output reservation. A new Session leaves this queue intact.",
+            .compaction_unavailable => "Automatic compaction is unavailable. Replies can continue while there is room.",
+            .overflow => "The provider rejected the request as too large. Recovery is blocked. Review the active Turn before starting over.",
+        };
+    }
+};
+
 pub const Work = struct {
+    replay_status: ?ReplayStatus = null,
     state: WorkState,
     turn: ?u64 = null,
     operation: ?u64 = null,

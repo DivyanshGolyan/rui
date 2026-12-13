@@ -108,6 +108,8 @@ Bash bypass mode keeps its safety warning.
 Routine capture, reserved keys, proposal fields, resize notices and repeated attention prose stay out of the transcript; unconfirmed or rejected submissions keep actionable notices.
 The client fails an image Message read when a Text part misses its certified length or digest.
 
+The conversation tail shows the current replay reason and guidance beside queued input or the active operation. A local submission notice can appear alongside the guidance. If space is tight, the footer carries the local recovery action. A stale or unavailable read keeps the last observed reason until a successful refresh.
+The overview labels affected Sessions. A change of reason refreshes both surfaces even when the transcript has no new entries. Clearing the reason removes the guidance. The automatic compaction warning allows ordinary work to remain visible.
 Tool activity's tail row never counts calls.
 A locally held submission uses the faded bubble at once and keeps its recovery or rejection notice below it.
 A Host queue not yet matched to the local key shows as a Host queue summary rather than guessing whether its newest line is the local Message.

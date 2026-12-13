@@ -116,6 +116,8 @@ export interface SessionArchiveResult {
 export type SessionPinResult = Pick<Extract<Schemas["SessionPinReply"]["answer"], { status: "accepted" }>, "pinned">;
 
 export interface ServedWork {
+	/** A replay hold or warning. With compaction_unavailable, replies may continue while they fit. */
+	replayStatus: Schemas["SessionWork"]["replay_status"];
 	canStop: boolean;
 	decide: string | null;
 	interruptTarget: InterruptTarget | null;
@@ -159,6 +161,7 @@ export interface SessionStatus extends ServedWork {
 	label: CurrentReport["session"]["label"];
 	model: CurrentReport["session"]["model"];
 	effort: CurrentReport["session"]["reasoning_effort"];
+	reasoningEfforts: CurrentReport["session"]["reasoning_efforts"];
 	/** Configured allowed tool names. */
 	tools: CurrentReport["session"]["tools"];
 	/** Loaded tool intent; an active Operation keeps its frozen model offer. */
@@ -318,6 +321,7 @@ export class Session {
 			label: reply.session.label,
 			model: reply.session.model,
 			effort: reply.session.reasoning_effort,
+			reasoningEfforts: reply.session.reasoning_efforts,
 			tools: reply.session.tools,
 			loadedTools: reply.session.loaded_tools,
 			appTools: reply.session.app_tools,

@@ -17,6 +17,7 @@ Sessions should use Message delivery and end their turn rather than hold a Bash 
 
 `request` means a submitted caller command, not a provider model request.
 A keyed result read never streams private provider items.
+`session inspect` and live Message observations expose `work.replay_status` as defined in [Inspection](inspection.md). This field explains a delay or a compaction warning without changing receipt, wait or exit semantics.
 
 #### Search Session history
 

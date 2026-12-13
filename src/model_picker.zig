@@ -86,6 +86,7 @@ pub const Shown = struct {
 pub const ReasoningEffort = model_capability.ReasoningEffort;
 
 pub const Defaults = struct {
+    supported: catalog.Efforts = model_capability.codecEfforts(null),
     model: ?[]const u8 = null,
     provider: ?connection.Name = null,
     effort: ?ReasoningEffort = null,
@@ -127,10 +128,7 @@ pub const Query = struct {
     }
 
     fn match(self: Query, entry: Entry, defaults: Defaults) ?Row {
-        var efforts: catalog.Efforts = .empty;
-        for (std.enums.values(ReasoningEffort)) |effort| {
-            if (model_capability.admitsReasoningEffort(catalog.shipped, null, entry.id, effort)) efforts.insert(effort);
-        }
+        const efforts = model_capability.offeredEfforts(catalog.shipped, defaults.supported, entry.id);
         var marked: fuzzy.Marked = .empty;
         var score: i32 = 0;
         var each = std.mem.tokenizeScalar(u8, self.words, ' ');

@@ -790,6 +790,7 @@ pub const Preparation = struct {
     request: PreparedRequest = undefined,
     handles: [codec_abi.max_handles]Handle = undefined,
     output_bag: ?store.HistoricalContent = undefined,
+    observe_bag: bool = false,
     sender: protocol.Bounded(protocol.max_session_bytes) = undefined,
     source_action: [20]u8 = undefined,
     source_action_len: usize = 0,
@@ -1195,6 +1196,7 @@ pub const Preparation = struct {
     fn outputOpenItem(self: *Preparation, entry: *const store.HistoricalEntry) !Next {
         const output = try self.page.replayOutput(entry, store.historicalRequestBinding(&self.settings)) orelse return .pending;
         self.output_bag = output.bag;
+        self.observe_bag = output.from_base and contractValue(codec_abi.OutputKind, output.kind) == codecs.ReplayPolicy.kind and model_capability.requiresReplayAssessment(self.settings.provider, self.settings.codec, self.settings.model.slice());
         var handles: u8 = 0;
         if (output.call) |call| {
             for (call, 0..) |content, index| self.handles[index] = .{ .content = content };
@@ -1593,7 +1595,14 @@ pub const Preparation = struct {
             },
             .raw => |*cursor| {
                 const source = HistoricalSource{ .reader = &self.reader };
-                if (!try cursor.advance(source, &self.writer, bytes_left)) return false;
+                const before: usize = @intCast(cursor.offset);
+                const done = try cursor.advance(source, &self.writer, bytes_left);
+                if (self.observe_bag and self.item.item == .output_close and cursor.offset <= codecs.ReplayPolicy.limit) {
+                    const end: usize = @intCast(cursor.offset);
+                    @memcpy(self.memo_window[before..end], cursor.buffer[0 .. end - before]);
+                    if (done) codecs.observeSelectedOutput(&self.carry, self.memo_window[0..end]);
+                }
+                if (!done) return false;
                 self.reader.close();
             },
             .base64 => |*cursor| {
@@ -7634,4 +7643,56 @@ test "search_sessions delivers a continuation and an exact transcript address fr
     try settleItemsForTesting(&setup, last, "index-unloaded-call", &.{"{\"type\":\"function_call\",\"id\":\"unloaded-item\",\"call_id\":\"unloaded\",\"name\":\"search_sessions\",\"arguments\":\"{}\"}"});
     try std.testing.expect(try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false }) == null);
     try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM model_output_item WHERE operation_id=?1 AND rejection_code='unknown_tool'", .{last.operation_id}));
+}
+
+test "Astra retained deadline survives legacy provider compaction and Store restart" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try configureMemoSessionModelForTesting(&setup, "gpt-6.3-astra");
+    var entries: [2]history_memo.Table.Entry = @splat(.{});
+    var memos = history_memo.Table.of(&entries, setup.root);
+    defer memos.deinit(std.testing.io);
+    for ([_][]const u8{ "medium", "medium", "persistent" }, 0..) |effort, index| {
+        var key: [32]u8 = undefined;
+        var change: wire_request.ConfigureCommand = .{};
+        change.session = session;
+        try change.key.set(try std.fmt.bufPrint(&key, "effort-{d}", .{index}));
+        change.configuration.reasoning_effort.state = .value;
+        try change.configuration.reasoning_effort.value.set(effort);
+        try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
+        const text = try std.fmt.bufPrint(&key, "astra-message-{d}", .{index});
+        try setup.submit(text, text, session.slice(), text);
+        var binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        if (index == 1) {
+            try setup.storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+            binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store.testing.exec(&setup.storage, "UPDATE model_call SET reasoning_effort='persistent',effort_update=1 WHERE operation_id=?1", .{binding.operation_id});
+            try store.settleCompactionForTesting(&setup.storage, &setup.tmp, binding, &.{ .compaction, .reasoning_deadline, .current_time_reminder });
+            try change.key.set("resume-legacy-activation");
+            try change.configuration.reasoning_effort.value.set("persistent");
+            try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
+            binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        }
+        const warm = try prepareMemoForTesting(&setup, binding, &memos, .{});
+        defer std.testing.allocator.free(warm.bytes);
+        if (index != 0) {
+            const cold = try prepareMemoForTesting(&setup, binding, null, .{});
+            defer std.testing.allocator.free(cold.bytes);
+            try std.testing.expectEqualStrings(cold.bytes, warm.bytes);
+            if (index == 2) try std.testing.expect(warm.copied > 0);
+            try std.testing.expect(try expectMemoRebuildEqual(&setup, binding, &memos, .{}) > 0);
+            var path: [platform.max_database_path_bytes]u8 = undefined;
+            const db = try std.fmt.bufPrint(&path, "{s}/store.sqlite3", .{setup.root});
+            try setup.storage.close();
+            try store.opening.open(&setup.storage, std.testing.io, db, setup.root);
+            const reopened = try prepareMemoForTesting(&setup, binding, null, .{});
+            defer std.testing.allocator.free(reopened.bytes);
+            try std.testing.expectEqualStrings(cold.bytes, reopened.bytes);
+            for ([_][]const u8{ "gpt-6.3-astra", "\"type\":\"compaction\"", "\"type\":\"reasoning_deadline\"", "2026-12-13T01:41:46Z", "\"type\":\"current_time_reminder\"", "astra-message-0", "astra-message-1" }) |token| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cold.bytes, token));
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, cold.bytes, "configuration_update"));
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, cold.bytes, "\"deadline\":\"24h\""));
+        }
+        try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, binding, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}"}, "ok");
+    }
 }

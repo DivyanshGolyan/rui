@@ -482,6 +482,7 @@ pub const AppHooks = struct {
     on_open: *const fn (*anyopaque, *vxfw.EventContext, *const [session_id.bytes]u8) anyerror!void,
     created: ?*const fn (*anyopaque, Created) anyerror!void = null,
     defaults_revision: ?*const fn (*anyopaque) anyerror!u64 = null,
+    connection_efforts: ?*const fn (*anyopaque, @import("connection.zig").Name) @import("model_catalog.zig").Efforts = null,
     connections: ?*const fn (*anyopaque) @import("connection_names.zig").NameSet = null,
     keep_prospect: ?*const fn (*anyopaque, *const FirstCreation, Input.Snapshot, []const Input.Image) anyerror!void = null,
     keep_image: ?*const fn (*anyopaque, Input.Image, []const u8) anyerror!void = null,
@@ -675,6 +676,11 @@ fn openFooterChoice(self: *Self, ctx: *vxfw.EventContext) !void {
     });
 }
 
+fn connectionEfforts(self: *const Self, name: @import("connection.zig").Name) @import("model_catalog.zig").Efforts {
+    const read = self.app_hooks.connection_efforts orelse return model_capability.codecEfforts(null);
+    return read(self.app_hooks.context, name);
+}
+
 fn servedConnections(self: *const Self) @import("connection_names.zig").NameSet {
     return if (self.app_hooks.connections) |served| served(self.app_hooks.context) else .{};
 }
@@ -694,7 +700,7 @@ fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
         const known = self.knownServed();
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending()) });
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.connectionEfforts(draft.route.connection)) });
     }
     return self.line.footer(.{ .home = self.home, .served = &served, .updating = self.panel.currentUnknown() });
 }
@@ -780,12 +786,15 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             const frontend = owner(raw);
             return if (frontend.lender.models) |read_models| read_models(frontend.lender.context) else .{};
         }
+        fn servedEfforts(raw: *anyopaque, name: @import("connection.zig").Name) @import("model_catalog.zig").Efforts {
+            return owner(raw).connectionEfforts(name);
+        }
         fn askModels(raw: *anyopaque) void {
             const frontend = owner(raw);
             if (frontend.lender.ask_models) |ask| ask(frontend.lender.context);
         }
     };
-    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .models = Backend.models, .ask_models = Backend.askModels, .choose_draft = Backend.chooseDraft };
+    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .models = Backend.models, .connection_efforts = Backend.servedEfforts, .ask_models = Backend.askModels, .choose_draft = Backend.chooseDraft };
 }
 
 pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
@@ -794,7 +803,7 @@ pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
         .copied = self.notice.showsPanelCopy(now_ms),
         .draft = if (self.prospective) |*creation| draft: {
             const known = self.knownServed();
-            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending());
+            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.connectionEfforts(creation.route.connection));
         } else null,
         .save = self.infoSaveState(),
         .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context) else null,
@@ -1748,6 +1757,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
             .queued = self.queue.waiting(presentation.durable),
             .local_queued = local_waiting,
             .queued_note = if (local_preview) message_note else null,
+            .replay_status = self.live.work.replay_status,
             .open_group = self.open_group,
             .on_group = .{ .userdata = self, .on_group = appGroup },
             .method = caps.measure(),
@@ -3281,7 +3291,7 @@ fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
 fn menuSource(self: *Self) slash_menu.Source {
     const context: slash_commands_shared.Context = .{
         .model = if (self.line.moment() != null) self.line.route().model else null,
-        .effort = if (self.line.moment() != null) self.line.route().effort else null,
+        .supported = self.line.route().supported,
         .archive_state = self.commandArchiveState(),
     };
     const draft = self.input.composition();
@@ -4759,6 +4769,23 @@ test "a deferred hint shows the title it found, and an absent one ends the hint"
             try std.testing.expect(!self.hint.owed() and self.hint.line() == null);
         }
     }
+}
+
+test "replay status survives stale and unavailable reads until a completed Activity refresh" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    self.line = .{ .read = .{ .revision = 1, .end = 1 } };
+    self.live.work.replay_status = .unverified_history;
+    self.job.request.phase = .activity;
+    self.job.request.feed_page = FeedPolicy.request(.scan, self.feedState());
+    self.job.result = .{ .work = .{ .work = .idle } };
+    try self.applyReader(.absent);
+    try std.testing.expectEqual(protocol.session_work.ReplayStatus.unverified_history, self.live.work.replay_status.?);
+    try self.applyReader(.{ .failed = .{ .err = error.ConnectionResetByPeer, .progress = .{ .phase = .activity, .rendering = false } } });
+    try std.testing.expectEqual(protocol.session_work.ReplayStatus.unverified_history, self.live.work.replay_status.?);
+    try self.applyReader(.complete);
+    try std.testing.expect(self.live.work.replay_status == null);
 }
 
 test "archive badges follow only completed server snapshots and stay distinct from work" {
@@ -11800,6 +11827,7 @@ test "App Session palette clicks follow Enter for command words options and valu
         try captureInfo(held, "Palette");
         held.self.line.read = .{ .revision = 1, .end = 1 };
         try held.self.line.model.set("gpt-5.5");
+        held.self.line.supported = .initOne(.low);
         try held.keys(case.draft);
         _ = try held.draw();
         const shown = if (held.self.menu.shown) |*shown| shown else return error.TestExpectedCommandList;

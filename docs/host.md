@@ -25,6 +25,10 @@ Rui installs no OS service and never restarts a crashed Host.
 
 ## Upgrade and activation
 
+The Host and client must agree on the wire version derived from `openapi.json`.
+The new `work.replay_status` field changes that version. Older clients talking to a newer Host and newer clients talking to an older Host both fail before command admission.
+Check `rui host status --store PATH` for `incompatible`. Upgrade the client and Host together, then run `rui host restart --all` for eligible managed Hosts. For an application-owned Host, follow the owning application's upgrade procedure.
+
 Run `rui --version` to see the selected build.
 `rui upgrade --check` inspects the latest published stable release without installing it or starting a Host.
 `rui upgrade` updates an eligible released managed installation under `~/.local` to that release.

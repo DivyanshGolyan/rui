@@ -658,11 +658,12 @@ def main():
             view = exchange("host_info", lambda: installer_view(home))
             assert view == [str(store.resolve()), "ready"], view
             selected = exchange("host_info", lambda: cli_status(home))
+            codex_efforts = ["none", "low", "medium", "high", "xhigh", "max", "persistent"]
             assert selected == {
                 "version": host_process.WIRE_VERSION, "type": "host_status", "status": "ready", "store": str(store.resolve()),
                 "instance": match.group(1), "active_capacity": "3", "intake_capacity": "100",
                 "descriptor_limit": fields["descriptor_limit"], "started_at": started_at, "custody_occupied": "0",
-                "paused": False, "capabilities": {"bash": True, "connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device"}]},
+                "paused": False, "capabilities": {"bash": True, "connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device", "reasoning_efforts": codex_efforts}]},
                 "diagnostics": f"{store.resolve()}/diagnostics",
             }, selected
             assert exchange("host_info", lambda: cli_status(home, "--store", alias)) == selected
@@ -681,7 +682,7 @@ def main():
                 "instance": match.group(1), "active_capacity": "3",
                 "intake_capacity": "100", "descriptor_limit": fields["descriptor_limit"],
                 "started_at": started_at, "custody_occupied": "0", "paused": False,
-                "capabilities": {"bash": True, "connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device", "account": None, "usage": None}]},
+                "capabilities": {"bash": True, "connections": [{"name": "codex", "label": "ChatGPT (device code)", "route": "chatgpt_device", "reasoning_efforts": codex_efforts, "account": None, "usage": None}]},
             }
             assert b'"type":"host_info"' in exchange("host_info", lambda: raw_info(stale, store.resolve(), match.group(1)), 5)
             for paused in (True, False):

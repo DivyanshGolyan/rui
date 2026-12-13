@@ -1360,7 +1360,7 @@ export interface components {
                 replayed: boolean;
                 session: string;
                 /** @enum {string} */
-                code: "invalid_session_reference" | "unknown_session" | "session_importing" | "unsupported_permission_mode" | "unknown_connection" | "invalid_model" | "model_not_allowed" | "model_capability_unavailable" | "invalid_output_schema" | "invalid_compaction_trigger" | "compact_at_too_large" | "invalid_output_reservation" | "unsupported_reasoning_effort" | "unknown_tool" | "mcp_server_unavailable" | "provider_tool_missing" | "loaded_tools_not_in_tools" | "loaded_tools_unreachable" | "invalid_label" | "missing_settings" | "settings_on_reload" | "unknown_preset" | "preset_on_update" | "parent_on_update" | "parent_provider_forbidden" | "parent_workspace_forbidden" | "tools_not_in_parent" | "permission_mode_wider_than_parent" | "invalid_workspace" | "workspace_is_immutable" | "connection_is_immutable" | "connection_wire_differs" | "model_is_immutable" | "revision_exhausted" | "skills_unavailable" | "preferences_on_update" | "invalid_app_tools" | "app_tools_too_large" | "invalid_app_tool_name" | "duplicate_app_tool_name" | "app_tool_built_in_clash" | "app_tool_host_clash" | "invalid_app_tool_policy" | "app_tools_on_child" | "invalid_metadata" | "connection_unserved";
+                code: "invalid_session_reference" | "unknown_session" | "session_importing" | "unsupported_permission_mode" | "unknown_connection" | "invalid_model" | "model_not_allowed" | "model_capability_unavailable" | "invalid_output_schema" | "invalid_compaction_trigger" | "compact_at_too_large" | "invalid_output_reservation" | "unsupported_reasoning_effort" | "unknown_tool" | "mcp_server_unavailable" | "provider_tool_missing" | "loaded_tools_not_in_tools" | "loaded_tools_unreachable" | "invalid_label" | "missing_settings" | "settings_on_reload" | "unknown_preset" | "preset_on_update" | "parent_on_update" | "parent_provider_forbidden" | "parent_workspace_forbidden" | "tools_not_in_parent" | "permission_mode_wider_than_parent" | "invalid_workspace" | "workspace_is_immutable" | "connection_is_immutable" | "connection_wire_differs" | "incompatible_history" | "selection_busy" | "model_is_immutable" | "revision_exhausted" | "skills_unavailable" | "preferences_on_update" | "invalid_app_tools" | "app_tools_too_large" | "invalid_app_tool_name" | "duplicate_app_tool_name" | "app_tool_built_in_clash" | "app_tool_host_clash" | "invalid_app_tool_policy" | "app_tools_on_child" | "invalid_metadata" | "connection_unserved";
                 message: string | null;
                 missing: ("model" | "workspace" | "connection")[] | null;
             };
@@ -1483,6 +1483,8 @@ export interface components {
             label: string;
             /** @enum {string} */
             route: "unserved" | "endpoint" | "chatgpt_device" | "key_file" | "chatgpt_plan";
+            /** @description Each at most once, in the order the enum lists them. */
+            reasoning_efforts: ("none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent")[];
             account: components["schemas"]["AccountEmail"] | null;
             usage: components["schemas"]["UsageReading"] | null;
         };
@@ -2507,6 +2509,8 @@ export interface components {
                     state: components["schemas"]["WorkStateJson"];
                     first_action: components["schemas"]["Decimal"] | null;
                     actions: components["schemas"]["WorkActionsJson"];
+                    /** @enum {unknown} */
+                    replay_status: "incompatible_history" | "unverified_history" | "context_exhausted" | "compaction_unavailable" | "overflow" | null;
                 };
             };
         } | {
@@ -2539,6 +2543,8 @@ export interface components {
                     state: components["schemas"]["WorkStateJson"];
                     first_action: components["schemas"]["Decimal"] | null;
                     actions: components["schemas"]["WorkActionsJson"];
+                    /** @enum {unknown} */
+                    replay_status: "incompatible_history" | "unverified_history" | "context_exhausted" | "compaction_unavailable" | "overflow" | null;
                 };
             };
         } | {
@@ -2571,6 +2577,8 @@ export interface components {
                     state: components["schemas"]["WorkStateJson"];
                     first_action: components["schemas"]["Decimal"] | null;
                     actions: components["schemas"]["WorkActionsJson"];
+                    /** @enum {unknown} */
+                    replay_status: "incompatible_history" | "unverified_history" | "context_exhausted" | "compaction_unavailable" | "overflow" | null;
                 };
                 recovery: components["schemas"]["MessageRecoveryJson"];
             };
@@ -2603,6 +2611,8 @@ export interface components {
                     };
                     first_action: components["schemas"]["Decimal"] | null;
                     actions: components["schemas"]["WorkActionsJson"];
+                    /** @enum {unknown} */
+                    replay_status: "incompatible_history" | "unverified_history" | "context_exhausted" | "compaction_unavailable" | "overflow" | null;
                 };
             };
         } | {
@@ -2639,6 +2649,8 @@ export interface components {
                     };
                     first_action: components["schemas"]["Decimal"] | null;
                     actions: components["schemas"]["WorkActionsJson"];
+                    /** @enum {unknown} */
+                    replay_status: "incompatible_history" | "unverified_history" | "context_exhausted" | "compaction_unavailable" | "overflow" | null;
                 };
             };
         } | {
@@ -2675,6 +2687,8 @@ export interface components {
                     };
                     first_action: components["schemas"]["Decimal"] | null;
                     actions: components["schemas"]["WorkActionsJson"];
+                    /** @enum {unknown} */
+                    replay_status: "incompatible_history" | "unverified_history" | "context_exhausted" | "compaction_unavailable" | "overflow" | null;
                 };
                 recovery: components["schemas"]["MessageRecoveryJson"];
             };
@@ -3332,6 +3346,8 @@ export interface components {
             operation: components["schemas"]["Decimal"] | null;
             first_action: components["schemas"]["Decimal"] | null;
             actions: components["schemas"]["WorkActionsJson"];
+            /** @enum {unknown} */
+            replay_status: "incompatible_history" | "unverified_history" | "context_exhausted" | "compaction_unavailable" | "overflow" | null;
             revision: components["schemas"]["Decimal"];
             workspace: string;
         };
@@ -3872,6 +3888,8 @@ export interface components {
             operation: components["schemas"]["Decimal"] | null;
             first_action: components["schemas"]["Decimal"] | null;
             actions: components["schemas"]["WorkActionsJson"];
+            /** @enum {unknown} */
+            replay_status: "incompatible_history" | "unverified_history" | "context_exhausted" | "compaction_unavailable" | "overflow" | null;
         };
         SkillSuggestionsReply: {
             version: components["schemas"]["WireVersion"];
@@ -4125,6 +4143,8 @@ export interface components {
             reasoning_effort: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
             /** @enum {unknown} */
             reasoning_effort_override: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
+            /** @description Each at most once, in the order the enum lists them. */
+            reasoning_efforts: ("none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent")[];
             revision: components["schemas"]["Decimal"];
             /** @description None repeated; the names' bytes total at most x-rui-max-bytes. Each must be a tool the Host offers. */
             tools: string[];
@@ -4186,6 +4206,8 @@ export interface components {
             operation: components["schemas"]["Decimal"] | null;
             first_action: components["schemas"]["Decimal"] | null;
             actions: components["schemas"]["WorkActionsJson"];
+            /** @enum {unknown} */
+            replay_status: "incompatible_history" | "unverified_history" | "context_exhausted" | "compaction_unavailable" | "overflow" | null;
             latest_outcome: components["schemas"]["domainreportCurrentJsonOutcome"] | null;
         };
         domainreportExecutionJson: {

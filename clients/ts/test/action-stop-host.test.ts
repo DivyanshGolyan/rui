@@ -51,7 +51,7 @@ test("stopAction reaches the native owner and recovers its original answer", { s
 		const waiting = await currentReport(rui, session.id);
 		assert.deepEqual(observation.work, {
 			state: waiting.work.state, first_action: waiting.work.first_action,
-			actions: waiting.work.actions,
+			actions: waiting.work.actions, replay_status: waiting.work.replay_status,
 		});
 		assert.equal(observation.work.state.kind, "approval");
 		assert.equal(observation.work.first_action, action);

@@ -1527,3 +1527,119 @@ test "known image costs affect uncovered context pressure" {
         }
     }.run);
 }
+
+test "native replay exclusion preserves effort under pressure and distinguishes exhaustion from overflow" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const Scenario = enum { under_limit, threshold, equal_trigger, high_trigger, compatible, too_large, overflow };
+            const answer = [_][]const u8{"{\"type\":\"message\",\"id\":\"pressure-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"};
+            for (std.enums.values(Scenario)) |scenario| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+                var create = try completeConfiguration("pressure-create", "", workspace, "gpt-6.3-astra");
+                create.configuration.reasoning_effort.state = .value;
+                try create.configuration.reasoning_effort.value.set(if (scenario == .compatible) "medium" else "persistent");
+                const shrunk = scenario == .high_trigger or scenario == .compatible;
+                const original = model_capability.contextWindow(model_catalog.shipped, "gpt-6.3-astra");
+                const window = if (shrunk) original - 1000 else original;
+                const saved_trigger: u64 = if (shrunk or scenario == .equal_trigger) original else 1000;
+                var trigger: [32]u8 = undefined;
+                try create.configuration.compaction_trigger.value.set(try std.fmt.bufPrint(&trigger, "{d}", .{saved_trigger}));
+                create.configuration.output_reservation.state = .value;
+                try create.configuration.output_reservation.value.set("0");
+                const session = (try storage.configure(&create, .{})).accepted.session;
+                try submitTestMessage(&storage, &tmp, "first", "first", session.slice(), "first");
+                const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                if (scenario == .overflow) {
+                    try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+                } else {
+                    try submitTestMessage(&storage, &tmp, "next", "next", session.slice(), "a second message which adds more than ten tokens to pressure");
+                    var buffer: [100]u8 = undefined;
+                    const tokens: u64 = switch (scenario) {
+                        .under_limit => 990,
+                        .threshold, .equal_trigger, .high_trigger, .compatible => window - 1,
+                        .too_large => 100000000,
+                        .overflow => unreachable,
+                    };
+                    const usage = try std.fmt.bufPrint(&buffer, "{{\"input_tokens\":{d},\"output_tokens\":0}}", .{tokens});
+                    try store_testing.settleItemsForTestingWithUsage(&storage, &tmp, first, &answer, "done", usage);
+                }
+                var catalog = [_]model_catalog.Entry{ .{ .id = "other", .context_window = 4000, .efforts = .{}, .openai_listed = true }, .{ .id = "gpt-6.3-astra", .context_window = @intCast(window), .efforts = .init(.{ .medium = true, .persistent = true }), .openai_listed = true } };
+                if (shrunk) try storage.saveModelFacts(catalog[1..], null);
+                const next = try storage.admitNextModelAttempt(.{});
+                const expected: Store.ReplayStatus = switch (scenario) {
+                    .compatible => {
+                        try std.testing.expectEqual(ModelOperationKind.assistant_response, try storage.modelOperationKind(next.?.permit.binding));
+                        try std.testing.expect(storage.replayStatusHeld(session.slice()[0..@import("../../change_ring.zig").id_bytes].*) == null);
+                        continue;
+                    },
+                    .under_limit => .compaction_unavailable,
+                    .threshold, .equal_trigger, .high_trigger, .too_large => .context_exhausted,
+                    .overflow => .overflow,
+                };
+                try std.testing.expectEqual(expected, storage.replayStatusHeld(session.slice()[0..@import("../../change_ring.zig").id_bytes].*).?);
+                if (scenario == .under_limit) {
+                    const binding = next.?.permit.binding;
+                    try std.testing.expectEqual(ModelOperationKind.assistant_response, try storage.modelOperationKind(binding));
+                    var page: TestingPage = undefined;
+                    page.open(&storage, binding);
+                    {
+                        defer page.close();
+                        var settings: HistoricalSettings = undefined;
+                        try page.settings(&settings);
+                        try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .persistent), settings.reasoning_effort);
+                    }
+                    try store_testing.settleItemsForTestingWithUsage(&storage, &tmp, binding, &answer, "done", "{\"input_tokens\":1100,\"output_tokens\":0}");
+                    try std.testing.expectEqual(expected, storage.replayStatusHeld(session.slice()[0..@import("../../change_ring.zig").id_bytes].*).?);
+                    try submitTestMessage(&storage, &tmp, "third", "third", session.slice(), "again");
+                    const other = try store_testing.configureTestSession(&storage, "other-pressure");
+                    const workspace_key = try store_testing.queryU64(&storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{other.slice()});
+                    try storage.queue().run(Store.setReplayStatusForTestingHeld, .{ &storage, other.slice(), workspace_key, @as(Store.ReplayStatus, .incompatible_history) });
+                    try std.testing.expect(storage.replayStatusHeld(session.slice()[0..@import("../../change_ring.zig").id_bytes].*) == expected);
+                    const before = storage.commitGeneration();
+                    const again = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try std.testing.expect(storage.replayStatusHeld(other.slice()[0..@import("../../change_ring.zig").id_bytes].*) == .incompatible_history);
+                    try std.testing.expectEqual(before + 1, storage.commitGeneration());
+                    try std.testing.expectEqual(ModelOperationKind.assistant_response, try storage.modelOperationKind(again));
+                    try std.testing.expectEqual(expected, storage.replayStatusHeld(session.slice()[0..@import("../../change_ring.zig").id_bytes].*).?);
+                    try store_testing.settleItemsForTestingWithUsage(&storage, &tmp, again, &answer, "done", "{\"input_tokens\":10,\"output_tokens\":0}");
+                    try submitTestMessage(&storage, &tmp, "fourth", "fourth", session.slice(), "room");
+                    try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
+                    try std.testing.expect(storage.replayStatusHeld(session.slice()[0..@import("../../change_ring.zig").id_bytes].*) == null);
+                } else {
+                    try std.testing.expect(next == null);
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
+                    try std.testing.expectEqual(@as(u64, if (scenario == .overflow) 0 else 1), (try storage.inspectSessionForTesting(session.slice())).pending_messages);
+                    if (scenario == .threshold or scenario == .equal_trigger or scenario == .high_trigger) {
+                        const id = session.slice()[0..@import("../../change_ring.zig").id_bytes].*;
+                        if (scenario != .high_trigger) {
+                            var label: wire_request.ConfigureCommand = .{ .session = session };
+                            try label.key.set("only-label");
+                            label.configuration.label.state = .value;
+                            try label.configuration.label.value.set("Waiting");
+                            try std.testing.expect(try storage.configure(&label, .{}) == .accepted);
+                            try std.testing.expect(storage.replayStatusHeld(id) == .context_exhausted);
+                        }
+                        try storage.saveModelFacts(&catalog, null);
+                        try std.testing.expect(storage.replayStatusHeld(id) == .context_exhausted);
+                        const before = storage.commitGeneration();
+                        try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+                        try std.testing.expectEqual(before, storage.commitGeneration());
+                        catalog[1].context_window = @intCast(window + 2000);
+                        try storage.saveModelFacts(&catalog, null);
+                        try std.testing.expect(storage.replayStatusHeld(id) == null);
+                        const resumed = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                        try std.testing.expectEqual(ModelOperationKind.assistant_response, try storage.modelOperationKind(resumed));
+                        try std.testing.expectEqual(window + 2000, try store_testing.queryU64(&storage, "SELECT context_window FROM model_call WHERE operation_id=?1", .{resumed.operation_id}));
+                        try std.testing.expectEqual(@as(u64, saved_trigger), try store_testing.queryU64(&storage, "SELECT compaction_trigger FROM model_call WHERE operation_id=?1", .{resumed.operation_id}));
+                    }
+                }
+            }
+        }
+    }.run);
+}

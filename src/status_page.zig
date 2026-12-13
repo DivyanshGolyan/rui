@@ -36,6 +36,7 @@ pub const Session = struct {
     model: Bounded(max_model_bytes),
     effort: ?ReasoningEffort,
     effort_override: bool,
+    supported: @import("model_catalog.zig").Efforts = .empty,
     permission: PermissionMode,
     tools: @import("command_input.zig").ToolsField,
     loaded_tools: @import("command_input.zig").ToolsField = .{ .state = .value },
@@ -120,6 +121,7 @@ pub fn sample(session: *Session) void {
     session.label.set("fix-safari-export") catch unreachable;
     session.workspace.set("/home/d/code/rui") catch unreachable;
     session.model.set(product_defaults.recommended_model) catch unreachable;
+    session.supported = model_capability.offeredEfforts(@import("model_catalog.zig").shipped, .full, session.model.slice());
 }
 
 test "Session inspection equality includes the archive state independently of work" {

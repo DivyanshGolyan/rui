@@ -5361,6 +5361,8 @@
                       "workspace_is_immutable",
                       "connection_is_immutable",
                       "connection_wire_differs",
+                      "incompatible_history",
+                      "selection_busy",
                       "model_is_immutable",
                       "revision_exhausted",
                       "skills_unavailable",
@@ -5963,6 +5965,23 @@
               "chatgpt_plan"
             ]
           },
+          "reasoning_efforts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "none",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "persistent"
+              ]
+            },
+            "uniqueItems": true,
+            "description": "Each at most once, in the order the enum lists them."
+          },
           "account": {
             "anyOf": [
               {
@@ -5988,6 +6007,7 @@
           "name",
           "label",
           "route",
+          "reasoning_efforts",
           "account",
           "usage"
         ],
@@ -11014,12 +11034,23 @@
                           },
                           "actions": {
                             "$ref": "#/components/schemas/WorkActionsJson"
+                          },
+                          "replay_status": {
+                            "enum": [
+                              "incompatible_history",
+                              "unverified_history",
+                              "context_exhausted",
+                              "compaction_unavailable",
+                              "overflow",
+                              null
+                            ]
                           }
                         },
                         "required": [
                           "state",
                           "first_action",
-                          "actions"
+                          "actions",
+                          "replay_status"
                         ],
                         "additionalProperties": false
                       }
@@ -11149,12 +11180,23 @@
                           },
                           "actions": {
                             "$ref": "#/components/schemas/WorkActionsJson"
+                          },
+                          "replay_status": {
+                            "enum": [
+                              "incompatible_history",
+                              "unverified_history",
+                              "context_exhausted",
+                              "compaction_unavailable",
+                              "overflow",
+                              null
+                            ]
                           }
                         },
                         "required": [
                           "state",
                           "first_action",
-                          "actions"
+                          "actions",
+                          "replay_status"
                         ],
                         "additionalProperties": false
                       }
@@ -11285,12 +11327,23 @@
                           },
                           "actions": {
                             "$ref": "#/components/schemas/WorkActionsJson"
+                          },
+                          "replay_status": {
+                            "enum": [
+                              "incompatible_history",
+                              "unverified_history",
+                              "context_exhausted",
+                              "compaction_unavailable",
+                              "overflow",
+                              null
+                            ]
                           }
                         },
                         "required": [
                           "state",
                           "first_action",
-                          "actions"
+                          "actions",
+                          "replay_status"
                         ],
                         "additionalProperties": false
                       },
@@ -11418,12 +11471,23 @@
                           },
                           "actions": {
                             "$ref": "#/components/schemas/WorkActionsJson"
+                          },
+                          "replay_status": {
+                            "enum": [
+                              "incompatible_history",
+                              "unverified_history",
+                              "context_exhausted",
+                              "compaction_unavailable",
+                              "overflow",
+                              null
+                            ]
                           }
                         },
                         "required": [
                           "state",
                           "first_action",
-                          "actions"
+                          "actions",
+                          "replay_status"
                         ],
                         "additionalProperties": false
                       }
@@ -11566,12 +11630,23 @@
                           },
                           "actions": {
                             "$ref": "#/components/schemas/WorkActionsJson"
+                          },
+                          "replay_status": {
+                            "enum": [
+                              "incompatible_history",
+                              "unverified_history",
+                              "context_exhausted",
+                              "compaction_unavailable",
+                              "overflow",
+                              null
+                            ]
                           }
                         },
                         "required": [
                           "state",
                           "first_action",
-                          "actions"
+                          "actions",
+                          "replay_status"
                         ],
                         "additionalProperties": false
                       }
@@ -11715,12 +11790,23 @@
                           },
                           "actions": {
                             "$ref": "#/components/schemas/WorkActionsJson"
+                          },
+                          "replay_status": {
+                            "enum": [
+                              "incompatible_history",
+                              "unverified_history",
+                              "context_exhausted",
+                              "compaction_unavailable",
+                              "overflow",
+                              null
+                            ]
                           }
                         },
                         "required": [
                           "state",
                           "first_action",
-                          "actions"
+                          "actions",
+                          "replay_status"
                         ],
                         "additionalProperties": false
                       },
@@ -14630,6 +14716,16 @@
           "actions": {
             "$ref": "#/components/schemas/WorkActionsJson"
           },
+          "replay_status": {
+            "enum": [
+              "incompatible_history",
+              "unverified_history",
+              "context_exhausted",
+              "compaction_unavailable",
+              "overflow",
+              null
+            ]
+          },
           "revision": {
             "$ref": "#/components/schemas/Decimal"
           },
@@ -14647,6 +14743,7 @@
           "operation",
           "first_action",
           "actions",
+          "replay_status",
           "revision",
           "workspace"
         ],
@@ -16978,6 +17075,16 @@
           },
           "actions": {
             "$ref": "#/components/schemas/WorkActionsJson"
+          },
+          "replay_status": {
+            "enum": [
+              "incompatible_history",
+              "unverified_history",
+              "context_exhausted",
+              "compaction_unavailable",
+              "overflow",
+              null
+            ]
           }
         },
         "required": [
@@ -16985,7 +17092,8 @@
           "turn",
           "operation",
           "first_action",
-          "actions"
+          "actions",
+          "replay_status"
         ],
         "additionalProperties": false
       },
@@ -18312,6 +18420,23 @@
               null
             ]
           },
+          "reasoning_efforts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "none",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "persistent"
+              ]
+            },
+            "uniqueItems": true,
+            "description": "Each at most once, in the order the enum lists them."
+          },
           "revision": {
             "$ref": "#/components/schemas/Decimal"
           },
@@ -18417,6 +18542,7 @@
           "output_reservation_override",
           "reasoning_effort",
           "reasoning_effort_override",
+          "reasoning_efforts",
           "revision",
           "tools",
           "loaded_tools",
@@ -18656,6 +18782,16 @@
           "actions": {
             "$ref": "#/components/schemas/WorkActionsJson"
           },
+          "replay_status": {
+            "enum": [
+              "incompatible_history",
+              "unverified_history",
+              "context_exhausted",
+              "compaction_unavailable",
+              "overflow",
+              null
+            ]
+          },
           "latest_outcome": {
             "anyOf": [
               {
@@ -18673,6 +18809,7 @@
           "operation",
           "first_action",
           "actions",
+          "replay_status",
           "latest_outcome"
         ],
         "additionalProperties": false
