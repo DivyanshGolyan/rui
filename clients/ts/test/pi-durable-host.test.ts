@@ -136,6 +136,7 @@ test("PID-11 a run the storage stopped mid-conversation resumes in the same Sess
 		const resumed = await importAll(rui, storage, options(root));
 
 		assert.deepEqual(resumed.failed, []);
+		assert.deepEqual(resumed.conversations.map((result) => result.scan), [{ scanned: 9, consumed: 7 }, null]);
 		assert.deepEqual(resumed.conversations.map(({ conversationId, sealed, sent, landed }) => ({ conversationId, sealed, sent, landed })), [
 			{ conversationId: 1, sealed: true, sent: 4, landed: 6 },
 			{ conversationId: 2, sealed: true, sent: 0, landed: 2 },

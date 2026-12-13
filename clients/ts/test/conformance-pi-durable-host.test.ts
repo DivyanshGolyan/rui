@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { importConversation, type PiImportOptions } from "../src/pi-durable/import.ts";
 import { PI_DURABLE_SYSTEM } from "../src/pi-durable/storage.ts";
-import type { PiSkipped } from "../src/pi-durable/transcript.ts";
+import { ENTRY_SKIPS, PART_SKIPS, type PiSkipped } from "../src/pi-durable/transcript.ts";
 import {
 	runConformance,
 	type ConformanceHost,
@@ -20,11 +20,6 @@ interface PiHistory extends SourceHistory, PiWritten {
 	readonly run: string;
 	readonly version: string;
 }
-
-const DROPPED = ["customKind", "displayOnly", "emptyItem", "unmatchedResult"] as const;
-const TRIMMED = ["reasoning", "call", "foreignImage", "contextEdits"] as const;
-const partitioned: [Exclude<keyof PiSkipped, (typeof DROPPED)[number] | (typeof TRIMMED)[number]>] extends [never] ? true : never = true;
-void partitioned;
 
 function only(skipped: PiSkipped, grain: readonly (keyof PiSkipped)[]): Record<string, number> {
 	return Object.fromEntries(grain.filter((reason) => skipped[reason] > 0).map((reason) => [reason, skipped[reason]]));
@@ -48,14 +43,15 @@ function spokeOf(kit: PiKit): ConformanceSpoke<PiHistory> {
 			};
 			const imported = await importConversation(host.rui, history.storage, history.conversationId, options);
 			assert.ok(imported !== undefined, "the release wrote the conversation the suite built");
+			assert.deepEqual(imported.scan, { scanned: history.records, consumed: imported.landed + history.merged });
 			return {
 				session: imported.session,
 				sealed: imported.sealed,
 				landed: imported.landed,
 				sent: imported.sent,
 				droppedReasoning: imported.droppedReasoning,
-				dropped: only(imported.skipped, DROPPED),
-				trimmed: only(imported.skipped, TRIMMED),
+				dropped: only(imported.skipped, ENTRY_SKIPS),
+				trimmed: only(imported.skipped, PART_SKIPS),
 			};
 		},
 	};

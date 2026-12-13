@@ -6,7 +6,7 @@ import { Rui, type ClientOptions, type HostSettings } from "../client.ts";
 import type { SessionCreate } from "../sessions.ts";
 import type { PiStorage } from "./storage.ts";
 import { importAll, type PiConversationImport, type PiImportAll } from "./import.ts";
-import { anySkipped, type PiSkipped } from "./transcript.ts";
+import { ENTRY_SKIPS, PART_SKIPS, type PiSkipped } from "./transcript.ts";
 
 /** What a plan module's default export returns: everything one import run needs. */
 export interface PiImportPlan {
@@ -86,17 +86,24 @@ export function report(run: PiImportAll): string[] {
 	const lines = run.conversations.map(describe);
 	for (const { conversationId, error } of run.failed) lines.push(`conversation ${conversationId}: not imported: ${message(error)}`);
 	const open = run.conversations.filter((imported) => !imported.sealed).length;
-	lines.push(`${run.conversations.length - open} sealed, ${open} still open, ${run.failed.length} failed${anySkipped(run.skipped) ? `, skipped ${reasons(run.skipped)}` : ""}`);
+	lines.push(`${run.conversations.length - open} sealed, ${open} still open, ${run.failed.length} failed${reasons(run.skipped)}`);
 	return lines;
 }
 
 function describe(imported: PiConversationImport): string {
-	const state = imported.sealed ? (imported.sent === 0 ? "already imported" : `imported ${imported.sent} items`) : `open at ${imported.landed} items`;
-	return `conversation ${imported.conversationId} -> session ${imported.session}: ${state}${anySkipped(imported.skipped) ? `, skipped ${reasons(imported.skipped)}` : ""}`;
+	const state = !imported.sealed ? `open at ${imported.landed} items`
+		: imported.scan === null ? "already imported" : `sent ${imported.sent} items, ${imported.landed} landed`;
+	const scan = imported.scan === null ? "no scan" : `consumed ${imported.scan.consumed} of ${imported.scan.scanned} entries`;
+	const drops = imported.droppedReasoning ? `, Host reasoning drops this run=${imported.droppedReasoning}` : "";
+	return `conversation ${imported.conversationId} -> session ${imported.session}: ${state}, ${scan}${reasons(imported.skipped)}${drops}`;
 }
 
 function reasons(skipped: PiSkipped): string {
-	return Object.entries(skipped).filter(([, count]) => count > 0).map(([reason, count]) => `${reason}=${count}`).join(" ");
+	function group(label: string, keys: readonly (keyof PiSkipped)[]): string {
+		const counts = keys.filter((key) => skipped[key] > 0).map((key) => `${key}=${skipped[key]}`);
+		return counts.length ? `, ${label} ${counts.join(" ")}` : "";
+	}
+	return group("skipped entries", ENTRY_SKIPS) + group("parts or edits", PART_SKIPS);
 }
 
 function message(error: unknown): string {

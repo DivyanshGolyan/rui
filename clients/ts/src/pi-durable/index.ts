@@ -20,7 +20,7 @@ export type {
 } from "./storage.ts";
 
 export { addSkipped, anySkipped, noneSkipped, PiTranslator, translate } from "./transcript.ts";
-export type { PiSkipped } from "./transcript.ts";
+export type { PiScan, PiSkipped } from "./transcript.ts";
 
 export {
 	importAll,

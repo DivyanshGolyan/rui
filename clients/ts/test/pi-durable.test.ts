@@ -226,6 +226,8 @@ for (const { name, entries, items, skipped } of KINDS) {
 		const translated = translate(entries);
 		assert.deepEqual(translated.items, items);
 		assert.deepEqual(fired(translated.skipped), skipped ?? {});
+		const omitted = (skipped?.customKind ?? 0) + (skipped?.displayOnly ?? 0) + (skipped?.emptyItem ?? 0) + (skipped?.unmatchedResult ?? 0);
+		assert.equal(translated.consumed, entries.length - omitted);
 	});
 }
 
@@ -245,13 +247,33 @@ test("PID-3 a conversation reads through Storage's own paged scans, ascending, w
 	});
 	const read = readConversation(storage, 7, OPTIONS);
 
+	assert.equal(read.scan, null);
 	const items: TranscriptItem[] = [];
 	for await (const item of read.items) items.push(item);
 
 	assert.deepEqual(items.map((item) => item.kind), ["user", "assistant", "user"]);
+	assert.deepEqual(read.scan, { scanned: 4, consumed: 4 });
 	assert.deepEqual(fired(read.skipped), {});
 	assert.equal(storage.calls.get(7), 2, "four entries read two at a time");
 	assert.deepEqual(new Set(storage.contexts), new Set(["the caller's context"]));
+});
+
+test("a completed scan distinguishes empty history from interrupted or inconsistent reads", async () => {
+	const storage = new FakePiStorage({ 1: [], 2: [userEntry(1, "first"), userEntry(2, "second")] });
+	const empty = readConversation(storage, 1, OPTIONS);
+	for await (const _ of empty.items) assert.fail("empty history emitted an item");
+	assert.deepEqual(empty.scan, { scanned: 0, consumed: 0 });
+
+	const partial = readConversation(storage, 2, OPTIONS);
+	for await (const _ of partial.items) break;
+	assert.equal(partial.scan, null);
+
+	const inconsistent = readConversation(storage, 2, OPTIONS);
+	inconsistent.skipped.customKind++;
+	await assert.rejects(async () => {
+		for await (const _ of inconsistent.items) continue;
+	}, /scanned 2, consumed 2, skipped 1/);
+	assert.equal(inconsistent.scan, null);
 });
 
 test("PID-4 conversations list ascending, through the same paging", async () => {
@@ -297,19 +319,19 @@ test("PID-8 --help prints the usage and runs nothing", async () => {
 test("PID-9 the run's report names each conversation, each failure and every reason", () => {
 	const run: PiImportAll = {
 		conversations: [
-			{ conversationId: 1, namespace: "maps", session: "s1", importId: "7", sealed: true, sent: 3, landed: 3, droppedReasoning: 1, skipped: { ...noneSkipped(), reasoning: 1, customKind: 2 } },
-			{ conversationId: 2, namespace: "maps", session: "s2", importId: "8", sealed: true, sent: 0, landed: 2, droppedReasoning: 0, skipped: noneSkipped() },
-			{ conversationId: 3, namespace: "maps", session: "s3", importId: "9", sealed: false, sent: 1, landed: 1, droppedReasoning: 0, skipped: noneSkipped() },
+			{ conversationId: 1, namespace: "maps", session: "s1", importId: "7", scan: { scanned: 5, consumed: 3 }, sealed: true, sent: 3, landed: 3, droppedReasoning: 1, skipped: { ...noneSkipped(), reasoning: 1, customKind: 2 } },
+			{ conversationId: 2, namespace: "maps", session: "s2", importId: "8", scan: null, sealed: true, sent: 0, landed: 2, droppedReasoning: 0, skipped: noneSkipped() },
+			{ conversationId: 3, namespace: "maps", session: "s3", importId: "9", scan: { scanned: 1, consumed: 1 }, sealed: false, sent: 1, landed: 1, droppedReasoning: 0, skipped: noneSkipped() },
 		],
 		failed: [{ conversationId: 4, error: new Error("the storage stopped") }],
 		skipped: { ...noneSkipped(), reasoning: 1, customKind: 2 },
 	};
 
 	assert.deepEqual(report(run), [
-		"conversation 1 -> session s1: imported 3 items, skipped customKind=2 reasoning=1",
-		"conversation 2 -> session s2: already imported",
-		"conversation 3 -> session s3: open at 1 items",
+		"conversation 1 -> session s1: sent 3 items, 3 landed, consumed 3 of 5 entries, skipped entries customKind=2, parts or edits reasoning=1, Host reasoning drops this run=1",
+		"conversation 2 -> session s2: already imported, no scan",
+		"conversation 3 -> session s3: open at 1 items, consumed 1 of 1 entries",
 		"conversation 4: not imported: the storage stopped",
-		"2 sealed, 1 still open, 1 failed, skipped customKind=2 reasoning=1",
+		"2 sealed, 1 still open, 1 failed, skipped entries customKind=2, parts or edits reasoning=1",
 	]);
 });
