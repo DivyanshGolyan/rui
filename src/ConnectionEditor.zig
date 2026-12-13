@@ -157,6 +157,7 @@ fn cancel(self: *Self) void {
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (input == .mouse_enter or input == .mouse_leave) return self.panel.widget().handleEvent(ctx, input);
     if (self.form.screen == .anthropic and self.form.paste != .discard) {
         const focused = (self.opening_key or self.drawn_actions != null) and self.activeEditor() == .source;
         const paste = panel_editor.KeyPaste.check(input, self.form.paste == .field, focused, &self.issue);
@@ -195,7 +196,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         self.back();
         return ctx.consumeAndRedraw();
     }
-    if (input == .mouse_leave) return self.panel.widget().handleEvent(ctx, input);
     if (self.drawn_actions == null) {
         if (self.opening_key and input == .key_press and @import("keypress.zig").classify(input.key_press) == .text) {
             _ = self.edit(.source, input, false);
@@ -1068,6 +1068,9 @@ test "Connection editor Anthropic cancels the entire paste when focus changes" {
         const text: vxfw.Event = .{ .key_press = .{ .codepoint = 'a', .text = "abc" } };
         try drive.send(text);
         _ = try drive.frame(100, 30);
+        var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = drive.arena.allocator(), .cmds = .empty };
+        try drive.editor.widget().handleEvent(&events, .mouse_leave);
+        try std.testing.expect(!events.consume_event);
         if (blur) try drive.send(.focus_out) else drive.editor.panel.place(drive.editor.fields.len);
         try drive.send(text);
         try drive.send(.paste_end);

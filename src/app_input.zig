@@ -594,7 +594,8 @@ test "Anthropic editor receives the closing marker even when only root capture r
     var state: State = .{ .layer = .settings };
     const facts: Facts = .{ .settings = .{ .connection_editor = true, .takes_key = true, .takes_paste = true } };
     for ([_]Input{ .{ .key = .{ .printable = true } }, .paste_start, .{ .key = .{ .intent = .escape } }, .paste_end }) |input| {
-        try std.testing.expectEqual(if (input == .paste_end) Effects.Route.connection_editor else Effects.Route.pass, step(&state, facts, input).route);
+        const route = step(&state, facts, input).route;
+        try std.testing.expect(if (input == .paste_end) route == .connection_editor else route == .pass);
     }
 }
 
