@@ -4,6 +4,8 @@ from itertools import pairwise
 from mixed_workload import distribution
 
 
+OFFERS = ('bash_direct', 'bash_not_single', 'bash_launch_closed', 'bash_fault', 'bash_no_credit',
+          'bash_preparation_busy', 'bash_cover_failed', 'bash_offer_declined')
 PHASES = ('model_settlement_committed', 'bash_prepare_start', 'bash_prepared',
           'bash_durable', 'bash_handoff_committed', 'bash_exit_observed',
           'bash_retired', 'bash_result_returned')
@@ -31,7 +33,7 @@ def _read(events, operations):
         try:
             phase = event['rui_test_phase']
             lost |= event.get('trace_lost') is True
-            if phase not in (*PHASES, 'bash_parked', REMOVED, *MODEL_PHASES):
+            if phase not in (*PHASES, *OFFERS, 'bash_parked', REMOVED, *MODEL_PHASES):
                 continue
             op = int(event['operation'])
             if op not in operations:
@@ -167,6 +169,46 @@ def _slot(traces, begin, end, first, last):
                 observed_fraction=fraction, fraction=None if incomplete or overlaps else fraction)
 
 
+def _selection(traces, begin, end):
+    waits = defaultdict(list)
+    changes = defaultdict(lambda: [0, 0, 0])
+    for trace in traces:
+        offers = trace.keys() & set(OFFERS)
+        if len(offers) != 1:
+            return None
+        reason = offers.pop()
+        settled, start, durable, stop = (trace.get(k) for k in (
+            'model_settlement_committed', 'bash_prepare_start', 'bash_durable', 'bash_handoff_committed'))
+        parked = trace.get('bash_parked', durable)
+        times = [trace[reason], settled, start, trace.get('bash_prepared'), parked, durable, stop]
+        if None in times or times != sorted(times):
+            return None
+        if begin <= settled < end:
+            waits[reason].append((start - settled) / 1e6)
+        for i, (left, right) in enumerate(((settled, start), (start, stop), (parked, durable))):
+            if left < end and right > begin:
+                changes[max(left, begin)][i] += 1
+                changes[min(right, end)][i] -= 1
+    pending = busy = parked = total = held = paused = peak = 0
+    cursor = begin
+    for at, (delta, slots, parks) in sorted(changes.items()):
+        area = pending * (at - cursor)
+        total += area
+        held += area * busy
+        paused += area * parked
+        pending += delta
+        busy += slots
+        parked += parks
+        if not 0 <= parked <= busy <= 1:
+            return None
+        peak = max(peak, pending)
+        cursor = at
+    return dict(settled_wait_ms={k: _distribution(v) for k, v in waits.items()},
+                mean_pending=total / (end - begin), peak_pending=peak,
+                pending_seconds=dict(parked=paused / 1e9, other_busy=(held - paused) / 1e9,
+                                     unoccupied=(total - held) / 1e9))
+
+
 def summarize(events, window, response_ids):
     begin, end = round(window.begin * 1e9), round(window.end * 1e9)
     traces, depths, admissions, lost = _read(events, set(response_ids.values()))
@@ -184,6 +226,7 @@ def summarize(events, window, response_ids):
     return {**{kind: _timings(calls) for kind, calls in groups.items()},
             'slot': _slot((traces[op] for op in slot_ops), begin, end, 'bash_prepare_start', 'bash_handoff_committed'),
             'model': _model([traces[op] for op in response_ids.values()], begin, end),
+            'selection': _selection((traces[op] for op in slot_ops), begin, end),
             'trace_lost': lost,
             'queue_expected_all': len(response_ids),
             'queue_valid_all': sum(traces[op][REMOVED] is not None for op in depths),
@@ -194,6 +237,8 @@ def checked(events, window, operations):
     result = summarize(events, window, operations)
     if result['trace_lost'] or result['queue_valid_all'] != len(operations):
         raise ValueError('Incomplete completion observations')
+    if result['selection'] is None:
+        raise ValueError('Incomplete Bash selection observations')
     model = result['model']
     if (result['slot']['fraction'] is None or model['slot']['fraction'] is None
             or not model['valid'] or model['valid'] != model['expected']):

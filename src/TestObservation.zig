@@ -193,6 +193,14 @@ fn selected(self: *Self, phase: []const u8, subject: ?[]const u8) bool {
     if (self.plan == .mixed_timing) {
         inline for (.{
             "model_settlement_committed",
+            "bash_not_single",
+            "bash_launch_closed",
+            "bash_fault",
+            "bash_no_credit",
+            "bash_preparation_busy",
+            "bash_direct",
+            "bash_offer_declined",
+            "bash_cover_failed",
             "bash_prepare_start",
             "bash_prepared",
             "bash_durable",
