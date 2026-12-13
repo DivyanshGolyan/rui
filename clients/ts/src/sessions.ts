@@ -14,6 +14,8 @@ export interface Link {
 }
 
 type Schemas = components["schemas"];
+type SessionEffort = Schemas["PreferencesShape"]["reasoning_effort"];
+type Preferences<Effort> = { reasoningEffort?: Effort; permissionMode?: "ask" | "bypass" };
 export type ActionStatus = Schemas["ReadActionReply"];
 export type ActionSelection = Extract<Schemas["ActionBackgroundReply"]["answer"], { status: "accepted" }>["action_selection"];
 
@@ -34,7 +36,7 @@ export interface AppToolSpec {
 }
 
 /** Session settings. The Host resolves omitted creation settings. */
-export interface AgentSpec {
+export interface SessionSpec {
 	/** The Session Workspace, fixed for its life. Root creation requires it; children inherit it. */
 	workspace?: string;
 	/** A served connection name. May change later only to another served connection of the same wire format. */
@@ -52,7 +54,7 @@ export interface AgentSpec {
 	outputReservation?: number | null;
 	permissionMode?: "ask" | "bypass";
 	/** Reasoning effort. `null` requests the Host default for the selected model. */
-	effort?: Schemas["AgentSpec"]["effort"];
+	effort?: SessionEffort | null;
 	/** Compact the conversation at this many tokens. `null` requests the Host default. */
 	compactAt?: number | null;
 	/** Compact by asking the model for a summary under these instructions; `null` compacts the provider's way. */
@@ -60,17 +62,20 @@ export interface AgentSpec {
 	/** The app's own flat object of strings, sent as `dev.rui/sessionMetadata` on every MCP call. An agent's child carries its parent's. */
 	metadata?: Record<string, string> | null;
 	/** Soft creation preferences, used when no stronger setting applies. */
-	preferences?: { reasoningEffort?: NonNullable<Schemas["AgentSpec"]["effort"]>; permissionMode?: "ask" | "bypass" };
+	preferences?: Preferences<NonNullable<SessionEffort>>;
 	/** A name shown in lists. `null` clears it. */
 	label?: string | null;
 	/** The app tools a lane root declares; `[]` clears them. A child Session cannot declare them. */
 	appTools?: readonly AppToolSpec[];
 }
 
-/** The same agent spec accepted by creation and connect-time presets. */
-export type SessionSpec = AgentSpec;
+/** Connect-time presets use the narrower start_agent effort choices. */
+export interface AgentSpec extends SessionSpec {
+	effort?: Schemas["AgentSpec"]["effort"];
+	preferences?: Preferences<NonNullable<Schemas["AgentSpec"]["effort"]>>;
+}
 
-type CreationSettings = (AgentSpec & { preset?: never }) | (Partial<AgentSpec> & { preset: string });
+type CreationSettings = (SessionSpec & { preset?: never }) | (Partial<SessionSpec> & { preset: string });
 
 /** Creation needs a model, directly or from a preset. Roots carry a Workspace; children inherit it. */
 export type SessionCreate = CreationSettings & (
@@ -212,7 +217,7 @@ export function agentSpec(spec: Partial<SessionSpec>): Schemas["Configuration"] 
 	};
 }
 
-function configureBody(store: string, key: string, session: string, spec: Partial<AgentSpec> & { preset?: string; parent?: string }): string {
+function configureBody(store: string, key: string, session: string, spec: Partial<SessionSpec> & { preset?: string; parent?: string }): string {
 	return JSON.stringify({
 		version: WIRE_VERSION,
 		kind: "configure",
