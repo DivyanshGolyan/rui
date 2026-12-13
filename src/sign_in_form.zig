@@ -22,10 +22,21 @@ pub const Form = struct {
         self.model = .initLocked(&self.model_bank, .pastes_only);
         self.initial_base = .{};
         const endpoint = original.endpoint.slice();
-        const base = if (std.mem.endsWith(u8, endpoint, "/responses")) endpoint[0 .. endpoint.len - "/responses".len] else endpoint;
+        const base = responseBase(endpoint);
         self.initial_base.set(base) catch unreachable;
         _ = self.base.set(base, base.len);
         if (model) |chosen| _ = self.model.set(chosen, chosen.len);
+    }
+    fn responseBase(endpoint: []const u8) []const u8 {
+        return if (std.mem.endsWith(u8, endpoint, "/responses")) endpoint[0 .. endpoint.len - "/responses".len] else endpoint;
+    }
+    pub fn chooseEndpoint(self: *Form, destination: core.ApiDestination) void {
+        const base = responseBase(host_start.openai_endpoint);
+        const next = switch (destination) {
+            .builtin => base,
+            .custom => if (self.original.custom()) self.initial_base.slice() else "",
+        };
+        self.base.restore(next, next.len, null);
     }
     pub fn editor(self: *Form, field: core.Field) *Editor {
         return switch (field) {
@@ -56,8 +67,11 @@ pub const Form = struct {
         else
             .{ .base = self.base.text() };
     }
+    pub fn keepsSource(self: *Form) bool {
+        return self.endpointEdit() == .unchanged and self.original.reusable();
+    }
     pub fn submittedKey(self: *Form) ?host_start.ConnectionKey {
-        if (self.key.text().len == 0 and self.endpointEdit() == .unchanged and self.original.reusable()) return .{ .existing = &self.original };
+        if (self.key.text().len == 0 and self.keepsSource()) return .{ .existing = &self.original };
         if (!api_key.valid(self.key.text())) return null;
         return .{ .provided = self.key.text() };
     }
@@ -98,4 +112,22 @@ test "the form submits the saved key only when nothing was typed and the endpoin
         } else .refused;
         try std.testing.expectEqual(want, got);
     };
+}
+
+test "Sign-in starts a new custom address empty and never preselects a custom destination for an OpenAI key" {
+    const custom = "https://example.test/v1";
+    const form = try std.testing.allocator.create(Form);
+    defer std.testing.allocator.destroy(form);
+    for ([_][]const u8{ host_start.openai_endpoint, custom ++ "/responses" }) |endpoint| {
+        var original: host_start.ConnectionInfo = .{ .readiness = .configured, .key_source = .{ .file = .{} } };
+        try original.endpoint.set(endpoint);
+        form.init(original, null);
+        form.chooseEndpoint(.custom);
+        const builtin = std.mem.eql(u8, endpoint, host_start.openai_endpoint);
+        try std.testing.expectEqualStrings(if (builtin) "" else custom, form.base.text());
+        _ = form.base.set(custom, custom.len);
+        form.chooseEndpoint(.builtin);
+        try std.testing.expectEqualStrings("https://api.openai.com/v1", form.base.text());
+        try std.testing.expectEqual(builtin, form.submittedKey() != null);
+    }
 }

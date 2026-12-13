@@ -486,6 +486,9 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
         };
         self.issue = null;
     }
+    if (self.state.current() == .api and (action == .choose or plan.open_form)) {
+        self.form.?.value.chooseEndpoint(self.state.destination);
+    }
     try self.apply(ctx, effect);
     ctx.consumeAndRedraw();
 }
@@ -758,7 +761,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     const device_link = "https://auth.openai.com/codex/device";
     switch (self.state.current()) {
         .account => {
-            try append(&rows, a, "ChatGPT", "Use your subscription", .chatgpt, .{ .choose = .chatgpt });
+            try append(&rows, a, "ChatGPT", "Use your subscription", .chatgpt, .{ .choose = .subscription });
             try append(&rows, a, "OpenAI API key", "Pay by usage", .api_key, .{ .choose = .api_key });
             if (std.mem.indexOfScalar(core.Control, self.state.controls(), .custom) != null) try append(&rows, a, "Custom connection", if (self.state.entry == .onboarding) "Use a Responses API URL" else "Name a provider", .custom, .{ .choose = .custom });
         },
@@ -776,7 +779,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
                 const form = mapped.value;
                 const field_width = Panel.valueWidth(room) -| 1;
                 try appendEditor(&rows, ctx, form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
-                try appendEditor(&rows, ctx, form.label(.key), &form.key, .key, field_width, if (form.original.reusable()) "Existing source (type to replace)" else "Paste your API key");
+                try appendEditor(&rows, ctx, form.label(.key), &form.key, .key, field_width, if (form.keepsSource()) "Existing source (type to replace)" else "Paste your API key");
                 try appendEditor(&rows, ctx, form.label(.model), &form.model, .model, field_width, "Required for custom services");
                 try button(&buttons, a, "Connect", .connect, .connect);
             }
@@ -864,7 +867,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
                     .add => "Each method replaces its shared login.",
                     .onboarding => "Sets the default for new chats.",
                 },
-                .api => if (self.state.entry == .onboarding) "Sets the default for new chats." else "Updates this Store’s OpenAI connection.",
+                .api => if (self.state.entry == .onboarding) "Sets the default for new chats." else "Updates OpenAI for this Store.",
                 else => null,
             },
             .unicode = self.caps.drawsUnicode(),
@@ -2384,7 +2387,7 @@ test "Sign-in stale blank key cannot activate a superseded connection, and retry
     try std.testing.expect(first == .saved);
     const assignment = try host_start.connectionAssignment(page.init.?, rig.arena.allocator(), store, &first.saved);
     try std.testing.expect(std.mem.indexOf(u8, assignment, "first-key") == null);
-    try rig.send("\t\r");
+    try rig.send("\t\t\r");
     try std.testing.expect(page.state.page == .api and page.form.?.value.original.reusable());
     const endpoint = first.saved.endpoint.slice();
     const other = try host_start.saveConnection(page.init.?, store, .{ .unchanged = endpoint }, .{ .provided = "second-key" }, "custom-model", Hooks.yes);

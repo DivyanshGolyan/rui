@@ -1,8 +1,9 @@
 const std = @import("std");
 pub const Provider = @import("provider_name.zig").Provider;
 pub const Readinesses = @import("provider_selection.zig").Readinesses;
-pub const Account = enum { chatgpt, api_key, custom };
+pub const Account = enum { subscription, api_key, custom };
 pub const Method = enum { browser, device };
+pub const ApiDestination = enum { builtin, custom };
 pub const Field = enum { base, key, model };
 pub const Control = enum { chatgpt, api_key, custom, browser, device, reuse, base, key, model, connect, link, callback, copy_code, open_page, copy_url, switch_method, back, retry, recheck, pause_command, start_command, close };
 pub const Attempt = enum {
@@ -216,6 +217,7 @@ pub const Entry = union(enum) {
 
 pub const State = struct {
     entry: Entry = .onboarding,
+    destination: ApiDestination = .builtin,
     page: Page = .account,
     attempt: u64 = 0,
     focus: ?Control = .chatgpt,
@@ -322,10 +324,16 @@ pub const State = struct {
                 switch (drawn.action) {
                     .choose => |account| if (self.page == .account) {
                         switch (account) {
-                            .chatgpt => self.show(.method, .browser),
-                            .api_key => self.show(.api, .key),
+                            .subscription => self.show(.method, .browser),
+                            .api_key => {
+                                self.destination = .builtin;
+                                self.show(.api, .key);
+                            },
                             .custom => switch (self.entry) {
-                                .onboarding => self.show(.api, .base),
+                                .onboarding => {
+                                    self.destination = .custom;
+                                    self.show(.api, .base);
+                                },
                                 .add => |add| if (add.named) return .custom,
                                 .again => {},
                             },
@@ -398,7 +406,7 @@ test "SUI-235 Sign-in paste transition over every paste state and event" {
 
 test "SUI-8 Sign-in guided cancellation settles publication" {
     var state: State = .{};
-    try std.testing.expectEqual(Effect.none, act(&state, .{ .choose = .chatgpt }));
+    try std.testing.expectEqual(Effect.none, act(&state, .{ .choose = .subscription }));
     try std.testing.expectEqual(@as(Attempt, .browser), act(&state, .{ .method = .browser }).start);
     const attempt = state.attempt;
     try std.testing.expectEqual(Effect.cancel, act(&state, .switch_method));
