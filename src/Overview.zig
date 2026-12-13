@@ -377,6 +377,7 @@ app_session: ?Left = null,
 reader_wake: vxfw.App.Wake = .{},
 confirmation: Confirmation = .{},
 follow: Follow = .{},
+visits: @import("chat_open.zig").Visits = .{},
 retired: std.ArrayList(struct { left: Left, frame: u64 }) = .empty,
 interrupted: *client.Cancellation,
 worker: ClientTask = .{},
@@ -497,9 +498,9 @@ fn initScreen(self: *Self, screen: *SessionScreen) !void {
     try screen.init(self.init.io, self.init.environ_map, !self.caps.colourless());
 }
 
-fn holdInitialPresentation(raw: *anyopaque, width: u16) bool {
+fn holdInitialPresentation(raw: *anyopaque, _: u16) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.state.initialPresentation(app_input.sideBySide(width) or self.root.session == null) == .held;
+    return self.state.initialPresentation(self.root.listVisible()) == .held;
 }
 
 fn widget(self: *Self) vxfw.Widget {
@@ -584,7 +585,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.app_sessions.scrollReport()) |scroll| try appScrolled(self, ctx, scroll.top, scroll.height);
             _ = try self.eventResult(.{ .presentation_tick = .{
                 .now_ms = self.animationMs(),
-                .list_visible = if (self.root.size.width == 0) null else app_input.sideBySide(self.root.size.width) or self.root.session == null,
+                .list_visible = if (self.root.size.width == 0) null else self.root.listVisible(),
                 .host_unavailable = hostHeld(self),
             } });
             try self.appReleaseWatch(ctx);
@@ -616,9 +617,15 @@ fn nextTitle(self: *Self) ?[]const u8 {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery: app_input.Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.root.switching != null and !delivery.pasted and input == .key_press and keypress.named(input.key_press) == .escape) {
-        return self.cancelDestination(ctx);
-    }
+    if (self.root.switching != null and !delivery.pasted and input == .key_press) if (keypress.named(input.key_press)) |key| switch (key) {
+        .escape => {
+            try self.cancelDestination(ctx);
+            self.root.visit(.{ .restoring = self.search.presentation() != null });
+            return;
+        },
+        .ctrl_r => if (!delivery.list_origin) return self.retryDestination(ctx),
+        else => {},
+    };
     switch (overview_search.route(.{
         .open = delivery.under == .main and self.search.presentation() != null,
         .owns = delivery.list_origin or self.root.session == null,
@@ -657,12 +664,42 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
     return self.search.step(.take_work).work;
 }
 
-fn landSearch(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, target: overview_search.Destination) !void {
-    if (target.activity()) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
-    try self.root.focusInput(ctx);
+fn selectDestination(self: *Self, ctx: *vxfw.EventContext, opening: view.Opening.Destination) !void {
+    if (self.app_session) |current| if (current.frontend) |frontend| {
+        if (std.mem.eql(u8, &current.session, &opening.reference)) {
+            if (opening.landing) |goal| self.visits.request(goal);
+            if (opening.landing != null and opening.landing.? == .match) try self.root.beginSwitch(self.init.gpa, self.attention.vx, current.session);
+            const visit = self.visits.accept(current.session);
+            self.root.visit(.{ .select = visit });
+            return self.bindVisit(ctx, frontend, visit);
+        }
+    };
+    try self.applyOpen(ctx, .{ .request = opening });
+}
+
+fn bindVisit(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, visit: @import("chat_open.zig").Visit) !void {
+    const binding = self.visits.bind(visit, frontend.session) orelse return;
+    frontend.cancelReveal();
+    self.root.visit(.{ .bound = binding });
+    if (visit.activity()) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
+    switch (visit.requestedFocus()) {
+        .chat => if (self.root.switching == null) try self.root.focusInput(ctx),
+        .search => try self.root.focusSearch(ctx),
+        .list => _ = try self.root.focusList(ctx),
+    }
+}
+
+fn retryDestination(self: *Self, ctx: *vxfw.EventContext) !void {
+    const previous = self.root.switching.?.handoff.view().visit orelse return;
+    const frontend = self.app_session.?.frontend.?;
+    const visit = self.visits.retry(previous);
+    self.root.visit(.{ .select = visit });
+    try self.bindVisit(ctx, frontend, visit);
 }
 
 pub fn takeSearchTarget(self: *Self) ?overview_search.Destination {
+    if (!self.root.input.onMain() or self.root.input.inPaste() or self.state.upgrading()) return null;
+    if (self.root.committed == .none and self.root.switching == null) return null;
     return self.search.step(.take_target).target;
 }
 
@@ -680,6 +717,7 @@ pub fn failSearch(self: *Self, asked: overview_search.Work) bool {
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.cancelDestination(ctx);
+    self.root.visit(.{ .restoring = false });
     const effect = self.search.step(.close);
     self.search_editor = .init(&.{});
     if (effect.focus_chat and self.root.session != null) try self.root.focusChat(ctx);
@@ -688,6 +726,7 @@ fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 fn openSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     const in_front = if (self.root.switching != null) !self.holdingList() else view.Scene.chatInFront(self.root.session != null, self.root.input.listFocused());
     try self.cancelDestination(ctx);
+    self.root.visit(.{ .restoring = true });
     if (self.search.presentation() != null) return;
     self.search_editor = .initLocked(&self.search_bytes, .line_refusals_release);
     _ = self.search.step(.{ .open = in_front });
@@ -723,7 +762,6 @@ fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bo
         .none => if (taken == .edit_key) return false,
         .append, .redraw, .refused => {},
     }
-    if (follow or outcome == .submit or (outcome == .action and outcome.action == .enter)) _ = self.stepOpen(.cancel);
     if (follow) self.app_sessions.followSelection();
     return true;
 }
@@ -757,11 +795,6 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
         };
     }
     if (self.takeSearchTarget()) |target| {
-        if (self.app_session) |current| if (current.frontend) |frontend| {
-            if (std.mem.eql(u8, &current.session, &target.chat())) {
-                return self.landSearch(ctx, frontend, target);
-            }
-        };
         var next = (try self.event(.{ .open = target.chat() })).?;
         next.open.landing = target;
         try self.appNext(ctx, next);
@@ -868,15 +901,11 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerro
     }
     if (click == .search_result) {
         const effect = self.search.step(.{ .choose = click.search_result });
-        if (effect.follow) {
-            _ = self.stepOpen(.cancel);
-            self.app_sessions.followSelection();
-        }
+        if (effect.follow) self.app_sessions.followSelection();
         ctx.redraw = true;
         return;
     }
-    const upgrade_admitted = if (self.app_session) |shown| (if (shown.frontend) |frontend| frontend.admitsUpgrade() else true) else true;
-    try self.appNext(ctx, try self.event(.{ .clicked = .{ .target = click, .upgrade_admitted = upgrade_admitted } }));
+    try self.appNext(ctx, try self.event(.{ .clicked = .{ .target = click, .upgrade_admitted = self.admitsUpgrade() } }));
     ctx.redraw = true;
 }
 
@@ -902,6 +931,10 @@ fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void
 
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     const destination = next orelse return;
+    switch (destination) {
+        .open_settings, .open_search => {},
+        .open, .focus_chat, .compose, .new_session, .choose_startup_model, .leave => _ = self.search.step(.supersede_activation),
+    }
     switch (destination) {
         .open, .focus_chat, .open_search => {},
         .open_settings, .choose_startup_model => if (self.root.switching == null) self.cancelOpen(),
@@ -941,7 +974,7 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
 
         .open => |opening| {
             try self.root.showMain(ctx);
-            try self.applyOpen(ctx, .{ .request = opening });
+            try self.selectDestination(ctx, opening);
         },
     }
 }
@@ -975,14 +1008,23 @@ fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Operation {
     if (decision.clear_return and !(change == .request and self.root.switching != null)) self.follow.return_to = null;
     switch (decision.search) {
         .keep => {},
-        .abandon => _ = self.search.step(.abandon_landing),
-        .land => |target| _ = self.search.step(.{ .landing = target }),
+        .abandon => self.visits.request(null),
+        .land => |target| self.visits.request(target),
     }
     return decision.action;
 }
 
 fn cancelDestination(self: *Self, ctx: *vxfw.EventContext) !void {
-    const origin = if (self.root.switching) |pending| pending.handoff.view().destination_on_cancel else return self.cancelOpen();
+    const held = if (self.root.switching) |pending| pending.handoff.view() else return self.cancelOpen();
+    const origin = held.destination_on_cancel;
+    if (held.resident) |resident| if (self.app_session) |current| {
+        if (std.mem.eql(u8, &resident, &current.session)) {
+            current.frontend.?.cancelReveal();
+            self.cancelOpen();
+            if (self.search.presentation() != null) return self.root.focusSearch(ctx);
+            return self.root.focusInput(ctx);
+        }
+    };
     self.follow = .{ .return_to = self.switchOrigin() };
     if (self.app_session) |left| {
         if (left.frontend) |frontend| try frontend.cancelOpening(ctx);
@@ -991,10 +1033,11 @@ fn cancelDestination(self: *Self, ctx: *vxfw.EventContext) !void {
         return self.followNext(ctx, null);
     } else self.cancelOpen();
     if (origin == .prospect) try self.openComposer(ctx, .kept);
+    if (origin == .list and self.root.switching == null and self.search.presentation() != null) try self.root.focusSearch(ctx);
 }
 
 fn holdingList(self: *const Self) bool {
-    return if (self.root.switching) |pending| pending.handoff.view().list_visible else false;
+    return self.root.holdingList();
 }
 
 fn switchOrigin(self: *Self) ?view.Reference {
@@ -1005,6 +1048,7 @@ fn switchOrigin(self: *Self) ?view.Reference {
 }
 
 fn cancelOpen(self: *Self) void {
+    self.visits.request(null);
     self.root.endSwitch();
     const action = self.stepOpen(.cancel);
     std.debug.assert(action == .none);
@@ -1014,6 +1058,10 @@ fn applyOpen(self: *Self, ctx: *vxfw.EventContext, first: view.Opening.Change) !
     var change = first;
     while (true) {
         const action = self.stepOpen(change);
+        if ((change == .request and self.root.session == null) or action == .recover) {
+            if (self.root.committed == .list) try self.root.beginSwitch(self.init.gpa, self.attention.vx, null);
+            if (self.root.switching != null) self.root.visit(.{ .select = self.visits.accept(if (action == .recover) action.recover else change.request.reference) });
+        }
         switch (action) {
             .none => return,
             .open_peer => |reference| {
@@ -1022,7 +1070,6 @@ fn applyOpen(self: *Self, ctx: *vxfw.EventContext, first: view.Opening.Change) !
             },
             .confirm_initial => |reference| change = .{ .completed = self.confirmInitial(reference) },
             .start, .recover => |reference| {
-                if (self.root.committed == .list) try self.root.beginSwitch(self.init.gpa, self.attention.vx, null);
                 if (action == .recover) try self.dropFailedOpen(ctx);
                 self.confirmation.start(self.init, self.options.store, self.hooks.confirm, reference) catch |err| {
                     change = .{ .completed = .{ .failed = err } };
@@ -1233,11 +1280,14 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });
     try self.root.openSession(ctx, child);
-    if (reference) |ref| if (self.search.step(.{ .arrived = ref }).target) |target| {
-        const action = self.stepOpen(.search_landed);
-        std.debug.assert(action == .none);
-        return self.landSearch(ctx, frontend, target);
-    };
+    if (reference) |ref| {
+        const active = if (self.root.switching) |pending| pending.handoff.view().visit else null;
+        const visit = active orelse self.visits.accept(ref);
+        if (visit.matches(ref)) {
+            if (visit.activity() != null) _ = self.stepOpen(.search_landed);
+            if (active != null or visit.activity() != null) return self.bindVisit(ctx, frontend, visit);
+        }
+    }
     if (self.search.presentation() != null and app_input.sideBySide(self.root.size.width)) try self.root.focusSearch(ctx);
 }
 
@@ -1592,7 +1642,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const footer = try ctx.arena.create(@import("widgets/Footer.zig"));
     const messages = @import("session_notice.zig");
     const status: ?@import("marks.zig").Say = if (self.holdingList())
-        (if (self.root.switching.?.handoff.view().show_rejection) messages.switch_input else .quiet(messages.opening_not_ready.words))
+        (if (try self.root.switchNotice(ctx.arena)) |words| .attention(words) else .quiet(messages.opening_not_ready.words))
     else
         view.footerNotice(&self.state);
     footer.* = .{
@@ -1640,7 +1690,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .whole = part == .whole,
         .first_run_sign_in = self.signInIsFirstRun(),
         .hides_overview = self.state.hidesOverview(),
-        .chat_open = self.root.session != null and !self.holdingList(),
+        .chat_open = part == .list,
         .list_focused = self.root.input.listFocused(),
         .on_settings_row = self.root.input.onSettingsRow(),
         .settings_chosen = self.state.selection() == .settings,
@@ -1863,11 +1913,15 @@ fn defaultsSave(self: *const Self) AppSettings.SaveState {
     return if (written) .saved else .failed;
 }
 
+fn admitsUpgrade(self: *const Self) bool {
+    if (self.root.switching != null or self.state.hasLeft()) return false;
+    const shown = self.app_session orelse return true;
+    const frontend = shown.frontend orelse return true;
+    return frontend.admitsUpgrade();
+}
+
 pub fn startUpgrade(self: *Self) !void {
-    if (self.state.hasLeft()) return error.UpgradeUnavailable;
-    if (self.app_session) |shown| if (shown.frontend) |frontend| {
-        if (!frontend.admitsUpgrade()) return error.UpgradeUnavailable;
-    };
+    if (!self.admitsUpgrade()) return error.UpgradeUnavailable;
     const next = try self.event(.start_upgrade);
     std.debug.assert(next == null);
 }
@@ -2040,6 +2094,7 @@ const EventResult = struct { next: ?Next = null, intent_admission: view.IntentAd
 fn eventResult(self: *Self, value: view.Event) !EventResult {
     const held_host = self.state.holdsHost();
     const effects = try view.step(&self.state, value);
+    if (self.state.upgrading()) _ = self.search.step(.supersede_activation);
     if (self.state.upgrading() or self.state.hasLeft()) self.cancelOpen();
     if (held_host and !self.state.holdsHost()) {
         self.host.apply(.released);
@@ -5810,6 +5865,8 @@ test "Session confirmation lands the latest search match when it replaces a pend
     const target: overview_search.Target = .{ .session = "a1b2c3".*, .position = 17, .ordinal = 2 };
     const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
     try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{row}, .next = null, .catching_up = false }));
+    var listed = try rig.shown(140, 28);
+    defer listed.deinit();
     try Gate.begin(rig, &ctx, error.SessionNotConfigured);
     _ = overview.search.step(.{ .key = .enter });
     try overview.pumpSearch(&ctx);
@@ -5922,6 +5979,9 @@ test "a Session link that no longer opens returns to the Session it left with a 
             if (std.mem.eql(u8, reference, "m3n4p5")) return error.SessionNotConfigured;
         }
     }.confirm;
+    overview.root.committed = .chat;
+    try overview.root.beginSwitch(std.testing.allocator, overview.attention.vx, "k7m2qx".*);
+    defer overview.root.endSwitch();
     try overview.followNext(&ctx, "k7m2qx".*);
     try rig.finishOpen(&ctx);
     try std.testing.expect(!ctx.quit);
@@ -6478,6 +6538,10 @@ test "App root navigation shows and focuses the main pane before every Session s
             Seen.now.conversations += 1;
             Seen.now.conversed = overview.opened;
             try overview.root.openSession(ctx, .{ .widget = @This().widget(overview), .readiness = .immediate });
+            if (overview.root.switching) |pending| {
+                const target = pending.handoff.view().visit.?;
+                overview.root.visit(.{ .bound = overview.visits.bind(target, &overview.opened).? });
+            }
         }
         fn widget(overview: *Self) vxfw.Widget {
             return .{ .userdata = overview, .eventHandler = @This().event, .drawFn = @This().draw };
@@ -9910,6 +9974,64 @@ test "SUI-138 Archived membership respects observed Host order" {
     try archivedLaterWindowCase();
 }
 
+test "Search movement keeps the accepted confirmation running" {
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    overview.ops.open = openSession;
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    defer HeldConfirmation.release.store(true, .release);
+    try overview.openSearch(&ctx);
+    try HeldConfirmation.begin(rig, &ctx, {});
+    try std.testing.expect(try overview.searchKey(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down } }, false));
+    HeldConfirmation.release.store(true, .release);
+    try rig.finishOpen(&ctx);
+    try std.testing.expect(!HeldConfirmation.observed_cancel);
+    try std.testing.expectEqualStrings("b4n8wd", overview.app_session.?.frontend.?.session);
+}
+
+test "Settings defers Search activation while New and Upgrade supersede it" {
+    const Action = enum { settings, new, upgrade };
+    for (std.enums.values(Action)) |action| for ([_]bool{ false, true }) |ready| {
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        overview.state.default = view.Default.of("codex", "gpt-6-luna");
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.openSearch(&ctx);
+        _ = overview.search.step(.{ .typed = .{ .text = "needle", .cursor = 6 } });
+        const query_work = overview.takeSearchWork().?;
+        const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 1 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
+        const page: overview_search.Page = .{ .rows = &.{row}, .next = null, .catching_up = false };
+        var origin = try rig.shown(75, 28);
+        defer origin.deinit();
+        _ = overview.search.step(.{ .key = .enter });
+        if (ready) try std.testing.expect(overview.acceptSearchPage(query_work, page));
+        switch (action) {
+            .settings => try appClick(overview, &ctx, .settings),
+            .new => try appClick(overview, &ctx, .new_session),
+            .upgrade => try overview.startUpgrade(),
+        }
+        if (action == .settings) {
+            var covered = try rig.shown(75, 28);
+            defer covered.deinit();
+            try std.testing.expect(overview.root.input.settingsOpen());
+        }
+        if (!ready) try std.testing.expect(overview.acceptSearchPage(query_work, page));
+        try std.testing.expect(overview.takeSearchTarget() == null);
+        if (action == .settings) {
+            try overview.root.showMain(&ctx);
+            try std.testing.expect(overview.takeSearchTarget() == null);
+            var uncovered = try rig.shown(75, 28);
+            defer uncovered.deinit();
+            try std.testing.expectEqualDeep(row.destination(), overview.takeSearchTarget().?);
+        }
+        try std.testing.expect(overview.search.step(.take_target).target == null);
+    };
+}
+
 test "overview search routes input, targets and invalidates closed requests" {
     const rig = try openListed();
     defer rig.close();
@@ -10177,7 +10299,8 @@ test "search opens a chat name or exact Activity and preserves a prospective com
         opened.reading.opening.on(.{ .landed = .opening });
         if (!name) {
             try std.testing.expect(opened.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
-            try std.testing.expect(opened.asks.update(.{ .reveal_settled = opened.asks.asked(.feed) }) == .show_reveal);
+            const accepted = opened.asks.update(.{ .reveal_settled = .{ .read = opened.asks.reveal.reading, .completed = opened.asks.asked(.feed) } }).show_reveal;
+            _ = opened.asks.update(.{ .installed = accepted });
         }
         var ready = try rig.shown(width, 30);
         defer ready.deinit();
@@ -10287,6 +10410,18 @@ test "navigation protects the pending origin behind Settings and during brackete
             chat.revealActivity(.{ .position = 17, .ordinal = 2 });
         }
         try std.testing.expect(root.switching != null);
+        for ([_]u16{ 75, 140 }) |width| {
+            var retained = try rig.shown(width, 30);
+            defer retained.deinit();
+            const visible = origin == .list or width >= Root.split_at;
+            errdefer std.debug.print("origin={s} phase={s} width={d}\n", .{ @tagName(origin), @tagName(phase), width });
+            try std.testing.expectEqual(visible, root.listVisible());
+            _ = try overview.event(.{ .list_presence = .{ .at_ms = test_now_s * 1000, .pointer_over = true } });
+            try std.testing.expectEqual(!visible, overview.state.pointerLeft(root.listVisible(), root.input.onMain()));
+            overview.frames.dueAt(10);
+            try std.testing.expect(!overview.wantsFrameAt(9));
+            try std.testing.expectEqual(visible, overview.wantsFrameAt(10));
+        }
         try overview.appNext(&ctx, .open_settings);
         try std.testing.expect(root.switching != null);
         try rig.finishOpen(&ctx);
@@ -10312,7 +10447,8 @@ test "navigation protects the pending origin behind Settings and during brackete
         chat.reading.opening.on(.{ .landed = .opening });
         if (phase == .reveal) {
             try std.testing.expect(chat.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
-            try std.testing.expect(chat.asks.update(.{ .reveal_settled = chat.asks.asked(.feed) }) == .show_reveal);
+            const accepted = chat.asks.update(.{ .reveal_settled = .{ .read = chat.asks.reveal.reading, .completed = chat.asks.asked(.feed) } }).show_reveal;
+            _ = chat.asks.update(.{ .installed = accepted });
         }
         var held = try rig.shown(140, 30);
         defer held.deinit();
@@ -10323,5 +10459,119 @@ test "navigation protects the pending origin behind Settings and during brackete
         try std.testing.expect(!root.input.inPaste() and root.switching == null);
         try std.testing.expectEqualStrings("", chat.input.composition().bytes);
         try std.testing.expect(chat.submission.core.intent == null);
+    };
+}
+
+test "navigation protects a draft while a historical hit in the same chat is pending" {
+    for ([_]u16{ 75, 99, 100, 140 }) |width| {
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        const reference = try fixture.resumeHistoricalEmpty();
+        const rig = fixture.rig;
+        const overview = rig.overview;
+        const chat = fixture.frontend();
+        _ = chat.input.append("LEFT");
+        var shown = try rig.shown(width, 28);
+        defer shown.deinit();
+        try std.testing.expect(try rig.press("\x13needle") == null);
+        const row: overview_search.Row = .{ .target = .{ .session = reference, .position = 17, .ordinal = 0 }, .kind = .call, .label = null, .snippet = try overview_search.Snippet.from("historicalneedle"), .archived = false };
+        try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{row}, .next = null, .catching_up = false }));
+        var results = try rig.shown(width, 28);
+        defer results.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, try results.text(), "historicalneedle") != null);
+        try std.testing.expect(try rig.press("\r") == null);
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.pumpSearch(&ctx);
+        try std.testing.expect(chat.asks.reveal == .queued);
+        var held = try rig.shown(width, 28);
+        defer held.deinit();
+        const retained = std.mem.indexOf(u8, try held.text(), "historicalneedle") != null;
+        try std.testing.expect(try rig.press("IGNORED") == null);
+        try std.testing.expect(retained);
+        try std.testing.expectEqualStrings("LEFT", chat.input.composition().bytes);
+        try std.testing.expect(chat.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
+        const before_escape = chat.asks.reveal.reading;
+        try std.testing.expect(try rig.press("\x1b") == null);
+        try std.testing.expect(chat.asks.update(.{ .reveal_settled = .{ .read = before_escape, .completed = before_escape.request } }) == .none);
+        var cancelled = try rig.shown(width, 28);
+        defer cancelled.deinit();
+        try std.testing.expect(overview.root.switching == null);
+        try std.testing.expect(chat.asks.reveal == .none);
+        try std.testing.expect(try rig.press("EDIT") == null);
+        try std.testing.expectEqualStrings("needleEDIT", overview.search.presentation().?.query);
+        try std.testing.expectEqualStrings("LEFT", chat.input.composition().bytes);
+    }
+}
+
+test "navigation restores Search after a cold reattachment and keeps typing away from the draft" {
+    for ([_]u16{ 75, 140 }) |width| for ([_]bool{ false, true }) |attached| for ([_]bool{ false, true }) |covered| {
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        const rig = fixture.rig;
+        const overview = rig.overview;
+        const origin = try fixture.resumeHistoricalEmpty();
+        const target = try EmptySessionOwner.seedHistoricalEmpty();
+        _ = fixture.frontend().input.append("LEFT");
+        var shown = try rig.shown(width, 28);
+        defer shown.deinit();
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.appNext(&ctx, .{ .open = .{ .reference = target } });
+        if (attached) try rig.finishOpen(&ctx);
+        try std.testing.expect(try rig.press("\x13") == null);
+        const restored = fixture.frontend();
+        try std.testing.expectEqualStrings(&origin, restored.session);
+        if (covered) {
+            try overview.appNext(&ctx, .open_settings);
+            var settings = try rig.shown(width, 28);
+            defer settings.deinit();
+            try std.testing.expect(overview.root.input.settingsOpen());
+            try std.testing.expect(try rig.press("\x1b") == null);
+            try std.testing.expect(overview.root.input.onMain());
+        }
+        var pending = try rig.shown(width, 28);
+        defer pending.deinit();
+        try std.testing.expect(overview.root.listVisible());
+        try std.testing.expect(try rig.press("Q") == null);
+        restored.reading.opening.on(.{ .landed = .opening });
+        var landed = try rig.shown(width, 28);
+        defer landed.deinit();
+        try std.testing.expect(overview.root.switching == null);
+        try std.testing.expect(overview.root.listVisible());
+        try std.testing.expect(try rig.press("UERY") == null);
+        try std.testing.expectEqualStrings("QUERY", overview.search.presentation().?.query);
+        try std.testing.expectEqualStrings("LEFT", restored.input.composition().bytes);
+    };
+}
+
+test "navigation upgrade entry cannot expose a pending destination" {
+    for ([_]bool{ false, true }) |settings| for ([_]bool{ false, true }) |reveal| {
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        _ = try fixture.resumeHistoricalEmpty();
+        const target = try EmptySessionOwner.seedHistoricalEmpty();
+        const rig = fixture.rig;
+        const overview = rig.overview;
+        var shown = try rig.shown(140, 28);
+        defer shown.deinit();
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.appNext(&ctx, .{ .open = .{ .reference = target } });
+        try rig.finishOpen(&ctx);
+        const chat = fixture.frontend();
+        if (reveal) {
+            chat.reading.opening.on(.{ .landed = .opening });
+            chat.revealActivity(.{ .position = 17, .ordinal = 0 });
+        }
+        try std.testing.expect(overview.root.switching != null);
+        overview.state.upgrade.release = .{ .latest = .{ .newer = .{ .schema = 999, .patch = 2 } } };
+        if (settings) {
+            try overview.appNext(&ctx, .open_settings);
+            try std.testing.expectError(error.UpgradeUnavailable, overview.startUpgrade());
+        } else try appClick(overview, &ctx, .{ .update = .{ .available = overview.state.availableUpgrade(), .run = overview.state.upgradeRun() } });
+        try std.testing.expect(!overview.upgrade_job.life.started());
+        try std.testing.expect(!overview.state.upgrading());
+        try std.testing.expect(overview.root.switching != null);
     };
 }

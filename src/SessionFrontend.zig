@@ -153,6 +153,7 @@ job: Job = .{},
 pieces: reads.Env.Pieces = .{},
 pace: FeedPolicy.Pace = .{},
 answering_read: ?host_link.Ticket = null,
+answering_reveal: ?Asks.Reading = null,
 reading: struct {
     opening: feed_reads.Opening = .{},
     fills: FeedPolicy.Fills = .{},
@@ -390,6 +391,7 @@ fn dropSkills(self: *Self) ?anyerror {
 
 fn launch(self: *Self, job: *const Job, worker: Task.Run) !void {
     std.debug.assert(self.reader.thread == null and job == &self.job);
+    self.answering_reveal = if (job.request.reveal != null) self.asks.reveal.reading else null;
     try self.reader.start(self.init.io, &self.job, worker);
 }
 
@@ -435,6 +437,10 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
 
 pub fn revealActivity(self: *Self, key: feed_window.Key) void {
     _ = self.asks.update(.{ .reveal = key });
+}
+
+pub fn cancelReveal(self: *Self) void {
+    if (self.asks.reveal != .none) self.dropOpenRequest();
 }
 
 pub fn openDraft(self: *Self, creation: FirstCreation, retained: ?session_drafts.Draft) void {
@@ -504,9 +510,18 @@ fn cancelPointerSelection(raw: *anyopaque) void {
     _ = self.cancelSelections(.selection);
 }
 
-fn presentable(raw: *anyopaque) bool {
+const Landing = @import("chat_open.zig").Landing;
+
+fn landing(raw: *anyopaque, required: ?@import("overview_search.zig").Activity) Landing {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return !self.reading.opening.owing() and (self.asks.reveal == .none or self.app_consent.asking());
+    const key: ?feed_window.Key = if (required) |hit| .{ .position = hit.position, .ordinal = hit.ordinal } else null;
+    return self.asks.landing(self.reading.opening.owing(), self.app_consent.asking(), key);
+}
+
+fn permissionSelector(raw: *anyopaque) ?Root.PermissionSelector {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (!self.app_consent.asking() or self.app_consent.focus() != .selector) return null;
+    return .{ .widget = self.app_card.widget(), .origin = .{ .row = self.app_card.choice_row orelse return null, .col = 0 } };
 }
 
 fn hiddenFrame(raw: *anyopaque) void {
@@ -568,7 +583,7 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
 pub fn attach(self: *Self, hooks: AppHooks) Root.Attachment {
     self.app_hooks = hooks;
     if (hooks.notice) |said| self.notice.update(.{ .post = said }) else self.notice.update(.withdraw);
-    hooks.root.ownSessionFocus(.{ .context = self, .changed = focusChanged, .cancel_footer_choice = cancelFooterChoice, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } });
+    hooks.root.ownSessionFocus(.{ .context = self, .changed = focusChanged, .cancel_footer_choice = cancelFooterChoice, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .permission_selector = permissionSelector, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } });
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
     if (self.prospective == null) if (hooks.drafts) |drafts| if (drafts.take(self.init.gpa, self.session)) |draft| {
         defer self.init.gpa.free(draft.snapshot.bytes);
@@ -584,7 +599,7 @@ pub fn attach(self: *Self, hooks: AppHooks) Root.Attachment {
 }
 
 fn rootAttachment(self: *Self) Root.Attachment {
-    return .{ .widget = self.widget(), .readiness = .{ .staged = presentable }, .keys = self.keyOwner() };
+    return .{ .widget = self.widget(), .readiness = .{ .staged = landing }, .keys = self.keyOwner() };
 }
 
 fn toPanel(self: *Self, event: chat_panel.Panel.Event) void {
@@ -1154,7 +1169,7 @@ fn appDecision(raw: *anyopaque, ctx: *vxfw.EventContext, decision: ConsentPolicy
     self.app_input.permission = null;
     _ = try self.beginSubmission(.{ .decision = decision });
     ctx.redraw = true;
-    try self.app_hooks.root.focusInput(ctx);
+    if (landing(self, null) == .ready) try self.app_hooks.root.focusInput(ctx);
 }
 
 fn hostHeld(self: *const Self) bool {
@@ -1570,6 +1585,15 @@ pub fn readerWake(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.screen.prepare();
 }
 
+fn permissionFocus(self: *Self) ?vxfw.Widget {
+    if (modalFocus(self) or !self.app_hooks.root.canInstall()) return null;
+    return switch (landing(self, null)) {
+        .permission => self.app_card.widget(),
+        .ready => self.app_input.composer.widget(),
+        .waiting, .unavailable => null,
+    };
+}
+
 fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed_reads.Prefetch) !void {
     const updated = try self.update(prefetch);
     if (updated.changed) ctx.redraw = true;
@@ -1577,19 +1601,17 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
     if (self.app_consent.observe(.{ .held = held, .awaited = self.live.work.awaited() })) {
         self.screen.withdrawAction();
         self.app_input.permission = null;
-        try ctx.requestFocus(self.app_input.composer.widget());
+        if (self.permissionFocus()) |widget_to_focus| try ctx.requestFocus(widget_to_focus);
         ctx.redraw = true;
     }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
         const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.screen.showFile(self.init.io, self.files.action, .action);
-        _ = self.asks.update(.permission);
         self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input().invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
-        if (!self.panel.covers(self.app_info.standaloneOpen()) and !self.app_hooks.root.input().settingsOpen())
-            try ctx.requestFocus(self.app_card.widget());
+        if (self.permissionFocus()) |widget_to_focus| try ctx.requestFocus(widget_to_focus);
         ctx.redraw = true;
     };
 }
@@ -1662,14 +1684,13 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         break :note if (self.submission.facts().pendingNote()) note else null;
     } else null;
     self.app_document.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
-    const finding = struct {
-        const line: vxfw.Text = .{ .text = "Finding message…" };
-    };
-    self.app_body.shown = if (screen.view != .feed) self.app_document.widget() else if (self.asks.interrupted) finding.line.widget() else self.app_content.widget();
+    self.app_body.shown = if (screen.view != .feed) self.app_document.widget() else self.app_content.widget();
     const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
     const keyboard = self.app_hooks.root.input().draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());
-    self.app_card.present(caps, keyboard);
+    const temporary = self.app_consent.asking() and self.app_hooks.root.temporaryPermission();
+    if (temporary and self.app_consent.focus() == .draft) _ = self.app_consent.route(.reset);
+    self.app_card.present(caps, keyboard or temporary);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.reconcileThumbnails();
     self.viewer.settle(self.input.images().len);
@@ -3196,8 +3217,9 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
         .active => {},
     }
     if (phase != .active) return .{ .phase = .waiting, .changed = changed };
-    if (try self.admit()) changed = true;
+    changed = try self.admit();
     if (self.prospective != null) return .{ .phase = .active, .changed = changed };
+    if (self.asks.reveal == .staged) return self.resumeReveal(self.asks.reveal.staged);
     var after: ?reader_policy.Tick.Step = null;
     while (reader_policy.nextStep(after, self.tickFacts())) |step| : (after = step) switch (step) {
         .cancel => self.reader.cancel(),
@@ -3205,6 +3227,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
             changed = true;
             try self.settleReader();
             self.withdrawDecided();
+            if (self.asks.reveal == .staged) return .{ .phase = .waiting, .changed = true };
         },
         .diagnose => {
             changed = true;
@@ -3660,7 +3683,7 @@ fn pageAsked(self: *const Self) reader_policy.Asked {
 
 fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
     const next = ReadSchedule.next(&self.asks, &self.input, .{ .action_view = self.screen.action_view != null }, self.feedState(), prefetch);
-    if (next) |chosen| if (chosen == .reveal and self.screen.view != .feed) try self.screen.latest();
+    if (next) |chosen| if (chosen == .reveal) try self.screen.latest();
     return next;
 }
 
@@ -3987,17 +4010,23 @@ fn answerChatRead(self: *Self, joined: Joined, end: ReadEnd) !void {
     _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
 }
 
+fn watchValid(self: *const Self, end: ReadEnd) bool {
+    const request = &self.job.request;
+    return end != .complete or request.feed_page == null or (request.phase != .activity and request.phase != .fill) or
+        std.meta.eql(request.local_message_key, self.watchedMessageKey());
+}
+
 fn settleReader(self: *Self) !void {
     const joined = self.joinReader();
     const request = &self.job.request;
     const phase = request.phase;
+    if (joined.end == .absent) return self.answerChatRead(joined, .absent);
     const fenced = self.reading.diagnostic.fenced();
     const inspection = self.readInspection();
     const plan = reader_policy.settle(.{
         .end = joined.end,
         .phase = phase,
-        .watch_valid = joined.end != .complete or request.feed_page == null or (phase != .activity and phase != .fill) or
-            std.meta.eql(request.local_message_key, self.watchedMessageKey()),
+        .watch_valid = self.watchValid(joined.end),
         .fenced = fenced,
         .transport_failed = self.reader.result.failure_origin == .host_transport,
         .host_linked = self.app_hooks.host != null,
@@ -4029,18 +4058,21 @@ fn settleReader(self: *Self) !void {
     if (plan.failure) |err| return err;
     switch (plan.then) {
         .lost => {
+            if (joined.reveal) |read| _ = self.asks.update(.{ .reveal_settled = .{ .read = read, .completed = null } });
             self.reading.diagnostic.update(.lost);
             self.inspection.update(.ended);
             self.pace.update(.poll_now);
         },
-        .reveal => |reveal| {
-            const retry_reveal = plan.retry and self.asks.reveal == .reading;
-            if (self.asks.update(.{ .reveal_settled = if (end == .complete) self.pageAsked() else null }) == .show_reveal) {
-                try self.showStaged();
-                self.landOn(self.job.result.landed, self.job.result.near);
+        .reveal => {
+            if (plan.retry) {
+                self.revealActivity(request.reveal.?);
+            } else if (end != .complete or self.job.result.landed == null or request.feed_page == null) {
+                _ = self.asks.update(.{ .reveal_settled = .{ .read = joined.reveal.?, .completed = null } });
+                self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
+            } else {
+                const effect = self.asks.update(.{ .reveal_settled = .{ .read = joined.reveal.?, .completed = self.pageAsked() } });
+                if (effect == .show_reveal) _ = try self.resumeReveal(effect.show_reveal);
             }
-            if (retry_reveal) _ = self.asks.update(.{ .reveal = request.reveal.? });
-            if (reveal.unavailable) self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
         },
         .show => |show| {
             switch (show.shows) {
@@ -4057,6 +4089,33 @@ fn settleReader(self: *Self) !void {
         },
     }
     if (plan.retry) self.pace.update(.poll_now);
+}
+
+fn failReveal(self: *Self, accepted: Asks.Acceptance) void {
+    _ = self.asks.update(.{ .installation_failed = accepted });
+    self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
+}
+
+fn resumeReveal(self: *Self, accepted: Asks.Acceptance) !reader_policy.Progress {
+    if (!self.app_hooks.root.canInstall()) return .{ .phase = .waiting, .changed = false };
+    try self.installReveal(accepted);
+    return .{ .phase = .active, .changed = true };
+}
+
+fn installReveal(self: *Self, accepted: Asks.Acceptance) !void {
+    const request = &self.job.request;
+    if (!std.meta.eql(accepted.read.key, request.reveal.?)) return self.failReveal(accepted);
+    if (!self.watchValid(.complete)) return self.revealActivity(accepted.read.key);
+    if (!reader_policy.answerShows(accepted.read.request, self.pageAsked())) return self.failReveal(accepted);
+    const key = self.job.result.landed.?;
+    if (self.job.result.near and key.order(request.reveal.?) != .lt) return self.failReveal(accepted);
+    self.showStaged() catch |err| switch (err) {
+        error.ActivityTargetMissing => return self.failReveal(accepted),
+        else => return err,
+    };
+    if (self.screen.feed.indexOf(key) == null) return self.failReveal(accepted);
+    self.landOn(key, self.job.result.near);
+    _ = self.asks.update(.{ .installed = accepted });
 }
 
 fn readInspection(self: *const Self) reader_policy.Inspection {
@@ -4081,10 +4140,10 @@ fn showStaged(self: *Self) !void {
     const window = &self.screen.feed;
     const result = &self.job.result;
     const rows = result.shownRows();
-    const landing = try FeedPolicy.land(read, page, self.job.revealed(), .{ .low = window.low, .high = window.high, .high_continues = window.highContinues() }, rows);
-    if (landing == .stale) return;
+    const placement = try FeedPolicy.land(read, page, self.job.revealed(), .{ .low = window.low, .high = window.high, .high_continues = window.highContinues() }, rows);
+    if (placement == .stale) return;
     if (read == .scan) self.unseen.update(.{ .scanned = .{ .rows = result.new_rows, .following = self.screen.anchor.following() } });
-    const stage = switch (landing) {
+    const stage = switch (placement) {
         .stale, .count_only => return,
         .stage => |stage| stage,
     };
@@ -4224,6 +4283,94 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
             trim.drop_front = 1;
         }
         window.trim(trim.drop_front, trim.drop_back);
+    }
+}
+
+test "Activity reveal publishes only installed targets and discards superseded replies before adoption" {
+    const Worker = struct {
+        fn complete(_: *anyopaque, _: *Task) !void {}
+        fn busy(_: *anyopaque, task: *Task) !void {
+            var failure: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
+            try failure.diagnostic.type.set("busy");
+            try failure.diagnostic.code.set("host_busy");
+            return task.requests().failRead(failure);
+        }
+        fn fatal(_: *anyopaque, _: *Task) !void {
+            return error.CanonicalStoreFailure;
+        }
+    };
+    const Case = enum { busy, missing, successor, predecessor, stale_success, stale_failure, stale_fatal, paste, cancel };
+    const key: feed_window.Key = .{ .position = 9, .ordinal = 2 };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case: {s}\n", .{@tagName(case)});
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        try seedFeed(held.screen, "tail\n");
+        const file = try held.tmp.dir.createFile(std.testing.io, "target", .{ .read = true });
+        defer file.close(std.testing.io);
+        self.files.inspection = file;
+        try file.writePositionalAll(std.testing.io, "target\n", 0);
+        self.revealActivity(key);
+        const target = (try self.nextRead(.allow_margin)).?.reveal;
+        const row: feed_window.Key = switch (case) {
+            .predecessor => .{ .position = 8 },
+            .successor => .{ .position = 10 },
+            else => key,
+        };
+        self.job = .{ .request = .{ .phase = .fill, .feed_read = .fill_below, .reveal = target, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+        self.job.result.rows[0] = .{ .key = row, .offset = 0, .length = 7, .tight = false };
+        self.job.result.row_count = if (case == .missing) 0 else 1;
+        self.job.result.low = row;
+        self.job.result.high = row;
+        self.job.result.landed = row;
+        self.job.result.near = case == .predecessor or case == .successor;
+        try self.launch(&self.job, switch (case) {
+            .busy, .stale_failure => Worker.busy,
+            .stale_fatal => Worker.fatal,
+            else => Worker.complete,
+        });
+        const replacement: feed_window.Key = .{ .position = 22 };
+        switch (case) {
+            .stale_success, .stale_failure, .stale_fatal => self.revealActivity(replacement),
+            .paste, .cancel => _ = held.root.input.framePaste(.reject),
+            else => {},
+        }
+        if (case == .stale_fatal) {
+            try std.testing.expectError(error.CanonicalStoreFailure, self.settleReader());
+            continue;
+        }
+        try self.settleReader();
+        if (case != .predecessor) try std.testing.expect(held.screen.feed.indexOf(.{ .position = 1 }) != null);
+        switch (case) {
+            .busy, .missing, .successor => {
+                try std.testing.expectEqual(Landing.unavailable, landing(self, null));
+                self.revealActivity(key);
+                try std.testing.expectEqualDeep(key, (try self.nextRead(.allow_margin)).?.reveal);
+            },
+            .stale_success, .stale_failure => {
+                try std.testing.expectEqual(Landing.waiting, landing(self, null));
+                try std.testing.expect(self.notice.pending() == null and self.reading.diagnostic.owing() == null);
+                try std.testing.expectEqualDeep(replacement, (try self.nextRead(.allow_margin)).?.reveal);
+            },
+            .paste, .cancel => {
+                try std.testing.expectEqual(Landing.waiting, landing(self, null));
+                if (case == .cancel) self.cancelReveal();
+                _ = held.root.input.framePaste(.finish);
+                _ = try self.update(.defer_margin);
+                try std.testing.expectEqual(Landing.ready, landing(self, null));
+                try std.testing.expectEqual(if (case == .paste) Landing.ready else Landing.unavailable, landing(self, .{ .position = 9, .ordinal = 2 }));
+                try std.testing.expectEqual(Landing.unavailable, landing(self, .{ .position = 9, .ordinal = 3 }));
+                try std.testing.expectEqual(case == .paste, held.screen.feed.indexOf(row) != null);
+            },
+            .predecessor => {
+                try std.testing.expectEqual(Landing.ready, landing(self, .{ .position = 9, .ordinal = 2 }));
+                try std.testing.expectEqual(Landing.unavailable, landing(self, .{ .position = 8, .ordinal = 0 }));
+                try std.testing.expectEqualDeep(feed_window.Window.Spot{ .key = row }, self.app_content.selectedSpot().?);
+                try std.testing.expect(self.notice.pending() != null);
+            },
+            .stale_fatal => unreachable,
+        }
     }
 }
 
@@ -4390,10 +4537,10 @@ test "Activity reveal leaves other pages but waits for a held permission" {
         held.self.revealActivity(key);
         try std.testing.expectEqualDeep(key, (try held.self.nextRead(.allow_margin)).?.reveal);
         try std.testing.expectEqual(.feed, held.screen.view);
-        try std.testing.expect(reader_policy.answerShows(held.self.asks.reveal.reading, held.self.pageAsked()));
+        try std.testing.expect(reader_policy.answerShows(held.self.asks.reveal.reading.request, held.self.pageAsked()));
         try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 4), held.self.input.composition().cursor);
-        const asked = held.self.asks.reveal.reading;
+        const asked = held.self.asks.reveal.reading.request;
         held.self.dropOpenRequest();
         try std.testing.expect(!reader_policy.answerShows(asked, held.self.pageAsked()));
     }
@@ -4403,7 +4550,10 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     const file = try held.adopt(3);
     defer file.close(std.testing.io);
     held.self.app_consent.highlight = .deny;
+    _ = held.self.app_consent.route(.printable);
     held.self.revealActivity(key);
+    try std.testing.expectEqual(ConsentPolicy.Row.draft, held.self.app_consent.focus());
+    try std.testing.expectEqual(Landing.permission, landing(&held.self, null));
     const held_read = try held.self.nextRead(.allow_margin);
     try std.testing.expect(held_read == null or held_read.? != .reveal);
     try std.testing.expect(held.self.asks.reveal == .queued);
@@ -4414,6 +4564,8 @@ test "Activity reveal leaves other pages but waits for a held permission" {
     held.self.app_consent.apply(.withdraw);
     held.self.app_input.permission = null;
     held.screen.withdrawAction();
+    try std.testing.expectEqual(Landing.waiting, landing(&held.self, null));
+    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Allow once") == null);
     try std.testing.expectEqualDeep(key, (try held.self.nextRead(.allow_margin)).?.reveal);
     try std.testing.expectEqual(.feed, held.screen.view);
     try std.testing.expectEqualStrings("kept draft", held.self.input.composition().bytes);
@@ -4430,15 +4582,20 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
     screen.feed.settle(.backward, true, .{ .complete = true, .low = screen.feed.low orelse key, .high = key, .at_start = true, .at_end = true });
 }
 
-const Joined = struct { end: ReadEnd, answers: ?host_link.Ticket = null };
+const Joined = struct { end: ReadEnd, answers: ?host_link.Ticket = null, reveal: ?Asks.Reading = null };
 
 fn joinReader(self: *Self) Joined {
     const answers = self.answering_read;
     self.answering_read = null;
+    const reveal = self.answering_reveal;
+    self.answering_reveal = null;
     if (self.reader.thread == null) return .{ .end = .absent };
     const joined = self.reader.joinRead();
     const progress: ReadEnd.Progress = .{ .phase = self.job.request.phase, .rendering = self.job.result.rendering };
     const end: ReadEnd = if (joined.outcome) |_| .complete else |err| if (err == error.Cancelled) .{ .cancelled = progress } else .{ .failed = .{ .err = err, .progress = progress } };
+    if (reveal) |read| {
+        if (!self.asks.owns(read) and (end != .failed or end.preparationFailure())) return .{ .end = .absent, .answers = answers };
+    }
     if (self.job.request.feed_read == .scan) if (self.app_hooks.thumbnails_retry) |retry| retry(self.app_hooks.context);
     if (joined.read_failure) |failure| {
         self.reading.diagnostic.update(.{ .joined = .{
@@ -4447,7 +4604,7 @@ fn joinReader(self: *Self) Joined {
             .recoverable = end.preparationFailure(),
         } });
     }
-    return .{ .end = end, .answers = answers };
+    return .{ .end = end, .answers = answers, .reveal = reveal };
 }
 
 fn presentReadDiagnostic(self: *Self) !void {
@@ -7884,6 +8041,23 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
     try self.settleReader();
     try std.testing.expectEqual(@as(usize, 1), fenced.lost);
     try std.testing.expect(self.reading.diagnostic.owing() == null);
+    const hit: feed_window.Key = .{ .position = 8, .ordinal = 2 };
+    self.revealActivity(hit);
+    self.job.request.phase = .fill;
+    self.job.request.reveal = (try self.nextRead(.allow_margin)).?.reveal;
+    try self.launch(&self.job, struct {
+        fn run(_: *anyopaque, task: *Task) !void {
+            var lost: Fault = .{ .failure = error.HostInvocationFailed, .fenced = true };
+            return Fault.run(&lost, task);
+        }
+    }.run);
+    try self.settleReader();
+    try std.testing.expectEqual(@as(usize, 2), fenced.lost);
+    try std.testing.expectEqual(Landing.unavailable, landing(self, null));
+    self.revealActivity(hit);
+    try std.testing.expectEqualDeep(hit, (try self.nextRead(.allow_margin)).?.reveal);
+    self.cancelReveal();
+    self.job.request.reveal = null;
     var fault: Fault = .{ .failure = error.AccessDenied };
     self.app_hooks.host = .{ .context = &fault, .held = Fault.held, .lost = Fault.lose, .startable = TestHost.never, .start = Fault.start, .notice = Fault.notice };
     self.job.request.phase = .activity;
@@ -9127,7 +9301,7 @@ test "SessionFrontend a feed read started before a send is retried without advan
         job.request.feed_page = FeedPolicy.request(job.request.feed_read, self.feedState());
         if (reveal) {
             job.request.reveal = .{ .position = 9 };
-            self.asks.reveal = .{ .reading = self.pageAsked() };
+            self.asks.reveal = .{ .reading = .{ .request = self.pageAsked(), .key = job.request.reveal.? } };
         }
         job.result.cursor = .{ .position = 99 };
         const stale_stop = "◌ not sent\nwaiting\n";
@@ -13064,6 +13238,30 @@ test "`& N`, the model word and the effort word share one edge view: a second cl
     try std.testing.expectEqual(cursor, self.input.composition().cursor);
 }
 
+test "navigation retains the return route but never replays a drawn permission after withdrawal" {
+    for ([_]bool{ false, true }) |typing| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        held.size = .{ .width = 75, .height = 26 };
+        const file = try held.adopt(3);
+        defer file.close(std.testing.io);
+        if (typing) _ = held.self.app_consent.route(.printable);
+        _ = try held.shownThroughRoot();
+        try std.testing.expect(held.root.committed == .transient_chat);
+        held.self.app_consent.apply(.withdraw);
+        held.self.app_input.permission = null;
+        held.screen.withdrawAction();
+        var vx: vaxis.Vaxis = undefined;
+        vx.screen_last = try .init(std.testing.allocator, 75, 26);
+        defer vx.screen_last.deinit(std.testing.allocator);
+        try held.root.beginSwitch(std.testing.allocator, &vx, "unused".*);
+        defer held.root.endSwitch();
+        const pending = held.root.switching.?;
+        try std.testing.expectEqualStrings(held.self.session, &pending.handoff.view().destination_on_cancel.chat);
+        try std.testing.expectEqual(@as(usize, 0), pending.cells.len);
+    }
+}
+
 test "navigation reveals a permission before a historical hit without exposing the unrelated tail" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -13071,11 +13269,24 @@ test "navigation reveals a permission before a historical hit without exposing t
     try seedFeed(held.screen, "Unrelated tail\n");
     held.root.committed = .list;
     try held.root.beginSwitch(std.testing.allocator, &held.screen.vx, null);
+    var visits: @import("chat_open.zig").Visits = .{};
+    visits.request(.{ .match = .{ .session = "unused".*, .position = 8, .ordinal = 0 } });
+    const visit = visits.accept("unused".*);
+    held.root.visit(.{ .select = visit });
+    held.root.visit(.{ .bound = visits.bind(visit, held.self.session).? });
     held.self.revealActivity(.{ .position = 8 });
-    try std.testing.expect(!presentable(&held.self));
+    try std.testing.expectEqual(Landing.waiting, landing(&held.self, visit.activity()));
     const file = try held.adopt(3);
     defer file.close(std.testing.io);
+    try std.testing.expectEqual(Landing.permission, landing(&held.self, visit.activity()));
+    held.self.app_consent.highlight = .deny;
+    _ = held.self.app_consent.route(.printable);
+    _ = held.self.input.append("kept");
     const card = try held.shownThroughRoot();
+    try std.testing.expect(permissionSelector(&held.self) != null);
+    try std.testing.expectEqual(ConsentPolicy.Row.selector, held.self.app_consent.focus());
+    try std.testing.expectEqual(ConsentPolicy.Choice.deny, held.self.app_consent.highlight);
+    try std.testing.expectEqualStrings("kept", held.self.input.composition().bytes);
     try std.testing.expect(std.mem.indexOf(u8, card, "Allow once") != null);
     try std.testing.expect(std.mem.indexOf(u8, card, "Unrelated tail") == null);
     try std.testing.expect(held.self.asks.reveal == .queued);
@@ -13088,6 +13299,7 @@ test "navigation reveals a permission before a historical hit without exposing t
     held.screen.withdrawAction();
     const reading = try held.shownThroughRoot();
     try std.testing.expect(std.mem.indexOf(u8, reading, "Unrelated tail") == null);
-    try std.testing.expect(std.mem.indexOf(u8, reading, "Finding message") != null);
+    try std.testing.expectEqual(Landing.waiting, landing(&held.self, visit.activity()));
+    try std.testing.expect(std.mem.indexOf(u8, reading, "Allow once") == null);
     try std.testing.expectEqualDeep(feed_window.Key{ .position = 8 }, (try held.self.nextRead(.allow_margin)).?.reveal);
 }
