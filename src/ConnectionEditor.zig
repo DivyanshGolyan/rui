@@ -157,6 +157,18 @@ fn cancel(self: *Self) void {
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.form.screen == .anthropic and self.form.paste != .discard) {
+        const focused = (self.opening_key or self.drawn_actions != null) and self.activeEditor() == .source;
+        const paste = panel_editor.KeyPaste.check(input, self.form.paste == .field, focused, &self.issue);
+        if (paste == .cancel) {
+            self.updateCheck(.invalidate);
+            self.wipeSource();
+        }
+        if (paste != .proceed) {
+            self.form.paste = .discard;
+            ctx.redraw = true;
+        }
+    }
     switch (input) {
         .tick => return,
         .paste_start => {
@@ -1045,6 +1057,26 @@ test "Connection editor Anthropic takes text and paste on opening without enabli
     try drive.paste("bc");
     try std.testing.expectEqual(@as(usize, 3), drive.editor.source.text().len);
     try std.testing.expect(!drive.editor.form.submitted);
+}
+
+test "Connection editor Anthropic cancels the entire paste when focus changes" {
+    for ([_]bool{ false, true }) |blur| {
+        var fixture: TestBackend = .{ .want = .{ .anthropic = "" } };
+        var drive = try TestDriver.init(.anthropic, &fixture);
+        defer drive.deinit();
+        try drive.send(.paste_start);
+        const text: vxfw.Event = .{ .key_press = .{ .codepoint = 'a', .text = "abc" } };
+        try drive.send(text);
+        _ = try drive.frame(100, 30);
+        if (blur) try drive.send(.focus_out) else drive.editor.panel.place(drive.editor.fields.len);
+        try drive.send(text);
+        try drive.send(.paste_end);
+        try std.testing.expectEqual(@as(usize, 0), drive.editor.source.text().len);
+        try std.testing.expect(try drive.previewDraws(100, "Paste cancelled"));
+        try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+        try drive.send(.{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+        try std.testing.expectEqual(@as(usize, 1), fixture.cancelled);
+    }
 }
 
 test "Connection editor Anthropic asks only for a masked API key and tests the same connection it saves" {

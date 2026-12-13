@@ -8105,9 +8105,9 @@ test "App settings Connections Add uses the shared chooser and returns to Connec
             continue;
         }
         try std.testing.expect(overview.root.sign_in.?.eql(overview.sign_in.widget()));
-        try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(overview.sign_in.widget()));
+        try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(page.widget()));
         try std.testing.expect(!overview.signInIsFirstRun());
-        try app_events.send(&ctx, "\x1b", overview.root.widget(), overview.sign_in.widget());
+        try app_events.send(&ctx, "\x1b", overview.root.widget(), page.widget());
         try std.testing.expect(!overview.root.input.layer.signInOpen());
         try std.testing.expect(overview.root.input.layer.settingsOpen() and !ctx.quit);
         try std.testing.expect(ctx.cmds.items[ctx.cmds.items.len - 1].request_focus.eql(page.widget()));

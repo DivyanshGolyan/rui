@@ -615,9 +615,19 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 fn pasteEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !bool {
+    if (self.state.setup().anthropic and self.state.current() == .api and self.paste != .ignore) {
+        const focused = self.layout.drawn.shown().activeField(self.state, self.task.thread != null) == .key;
+        const paste = @import("panel_editor.zig").KeyPaste.check(input, self.paste == .field, focused, &self.issue);
+        if (paste == .cancel) if (self.form) |form| form.value.wipeKey();
+        if (paste != .proceed) {
+            self.paste = .ignore;
+            ctx.redraw = true;
+        }
+    }
     switch (input) {
         .focus_out => if (self.paste == .none) return false,
         .paste_start => {
+            if (self.paste == .ignore) return true;
             self.paste = self.paste.next(.{ .paste_start = self.layout.drawn.shown().pasteTarget(self.state, self.task.thread != null) });
             if (self.paste == .field) try self.formEvent(self.paste.field, input, true);
             return true;
@@ -2647,6 +2657,24 @@ test "Sign-in Anthropic accepts immediate text and paste before the first key fi
     try page.widget().handleEvent(&ctx, text);
     try page.widget().handleEvent(&ctx, .paste_end);
     try std.testing.expectEqual(@as(usize, 2), page.form.?.value.editor(.key).text().len);
+}
+
+test "Sign-in Anthropic rejects a paste interrupted by focus loss or a changed field" {
+    for ([_]bool{ false, true }) |blur| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        var page: Self = .{ .state = .{ .page = .api, .focus = .key, .destination = .anthropic } };
+        defer page.closeForm();
+        _ = try page.ensureForm();
+        try testingSend(&page, &ctx, "\x1b[200~abc", 100, 30);
+        if (blur) try page.widget().handleEvent(&ctx, .focus_out) else page.state.focus = .connect;
+        try testingSend(&page, &ctx, "def\x1b[201~", 100, 30);
+        try std.testing.expectEqual(@as(usize, 0), page.form.?.value.key.text().len);
+        try std.testing.expect(page.paste == .none and page.task.thread == null);
+        const screen = try testingText(try testingDraw(&page, ctx.alloc, 100, 30), ctx.alloc);
+        try std.testing.expect(std.mem.indexOf(u8, screen, "Paste cancelled") != null);
+    }
 }
 
 test "Sign-in hover preserves event consumption across layout" {

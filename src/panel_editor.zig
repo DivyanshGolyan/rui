@@ -3,6 +3,24 @@ const vaxis = @import("vaxis");
 const Editor = @import("DraftEditor.zig");
 const keymap = @import("keymap.zig");
 
+pub const KeyPaste = enum {
+    proceed,
+    cancel,
+    unfocused,
+
+    pub fn check(input: vaxis.vxfw.Event, receiving: bool, focused: bool, issue: *?[]const u8) KeyPaste {
+        if (receiving and (input == .focus_out or input == .paste_start or !focused)) {
+            issue.* = "Paste cancelled. Enter the key again.";
+            return .cancel;
+        }
+        if (!focused and input == .paste_start) {
+            issue.* = "Select API key and paste again.";
+            return .unfocused;
+        }
+        return .proceed;
+    }
+};
+
 pub fn event(editor: *Editor, input: vaxis.vxfw.Event, pasting: bool, failure: *?[]const u8) Editor.KeyOutcome {
     const outcome = editor.appEvent(keymap.every, input, pasting);
     switch (outcome) {

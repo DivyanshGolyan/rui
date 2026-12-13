@@ -353,7 +353,7 @@ fn navigated(layer: Layer, page: Effects.Page) Effects {
     const top: Effects.Focus = switch (layer) {
         .main => .main,
         .settings => .settings,
-        .sign_in => .sign_in,
+        .sign_in => if (layer.settingsOpen()) .settings else .sign_in,
     };
     return .{ .page = page, .focus = top, .redraw = true };
 }
@@ -461,11 +461,7 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
         .wheel, .motion => {},
     };
     if (state.layer == .sign_in) return .{ .route = .sign_in };
-    if (state.layer == .settings and facts.settings.connection_editor) switch (input) {
-        .paste_start, .paste_end => return .{ .route = .connection_editor },
-        .key => |key| if (state.inPaste() or key.printable) return .{ .route = .connection_editor },
-        else => {},
-    };
+    if (state.layer == .settings and facts.settings.connection_editor and input == .paste_end) return .{ .route = .connection_editor };
     if (input == .key and state.layer == .settings) {
         const page = facts.settings;
         const key = input.key;
@@ -594,11 +590,11 @@ fn focusFor(target: Target, base: Effects) Focused {
     }
 }
 
-test "Anthropic connection editor owns queued text and paste during focus transfer" {
+test "Anthropic editor receives the closing marker even when only root capture runs" {
     var state: State = .{ .layer = .settings };
     const facts: Facts = .{ .settings = .{ .connection_editor = true, .takes_key = true, .takes_paste = true } };
     for ([_]Input{ .{ .key = .{ .printable = true } }, .paste_start, .{ .key = .{ .intent = .escape } }, .paste_end }) |input| {
-        try std.testing.expect(step(&state, facts, input).route == .connection_editor);
+        try std.testing.expectEqual(if (input == .paste_end) Effects.Route.connection_editor else Effects.Route.pass, step(&state, facts, input).route);
     }
 }
 
@@ -663,11 +659,11 @@ pub fn sui4RootRouting() !void {
         .{ .layers = &.{.settings}, .pages = &.{ .nested, .model_filter }, .events = &closing, .effects = .{ .page = .back, .route = .swallow, .redraw = true } },
         .{ .layers = &.{.settings}, .pages = &.{.plain}, .events = &closing, .effects = closed, .layer = .main },
         .{ .layers = &.{ .main, .settings }, .events = &.{.open_settings}, .effects = .{ .page = .close_reference, .focus = .settings, .redraw = true }, .layer = .settings },
-        .{ .layers = &signing, .events = &.{.open_settings}, .effects = .{ .page = .close_reference, .focus = .sign_in, .redraw = true }, .layer = .sign_in_over_settings },
+        .{ .layers = &signing, .events = &.{.open_settings}, .effects = .{ .page = .close_reference, .focus = .settings, .redraw = true }, .layer = .sign_in_over_settings },
         .{ .layers = &.{ .main, .settings }, .events = &.{.show_main}, .effects = main_shown, .layer = .main },
         .{ .layers = &signing, .events = &.{.show_main}, .effects = .{ .page = .reset, .focus = .sign_in, .redraw = true }, .layer = .sign_in_over_main },
         .{ .layers = &.{ .main, .sign_in_over_main }, .events = &.{.open_sign_in}, .effects = .{ .focus = .sign_in, .redraw = true }, .layer = .sign_in_over_main },
-        .{ .layers = &.{ .settings, .sign_in_over_settings }, .events = &.{.open_sign_in}, .effects = .{ .focus = .sign_in, .redraw = true }, .layer = .sign_in_over_settings },
+        .{ .layers = &.{ .settings, .sign_in_over_settings }, .events = &.{.open_sign_in}, .effects = .{ .focus = .settings, .redraw = true }, .layer = .sign_in_over_settings },
         .{ .layers = &.{ .main, .sign_in_over_main }, .events = &.{.close_sign_in}, .effects = .{ .focus = .main, .redraw = true }, .layer = .main },
         .{ .layers = &.{ .settings, .sign_in_over_settings }, .events = &.{.close_sign_in}, .effects = .{ .focus = .settings, .redraw = true }, .layer = .settings },
         .{ .events = &.{.signed_in}, .effects = main_shown, .layer = .main },
@@ -738,7 +734,7 @@ pub fn sui4RootRouting() !void {
         const tag = std.meta.activeTag(state.layer);
         if (effects.focus) |focus| try std.testing.expect(switch (focus) {
             .main, .list => tag == .main,
-            .settings => tag == .settings,
+            .settings => state.settingsOpen(),
             .sign_in => tag == .sign_in,
         });
         try std.testing.expectEqual(row.effects, effects);
@@ -751,7 +747,7 @@ pub fn sui4RootRouting() !void {
     const key: Input = .{ .key = .{ .intent = null } };
     const straddles = [_]Step{
         .{ .input = .paste_start, .effects = .{}, .layer = .settings, .pasting = true },
-        .{ .input = .open_sign_in, .effects = .{ .focus = .sign_in, .redraw = true }, .layer = .sign_in_over_settings, .pasting = true },
+        .{ .input = .open_sign_in, .effects = .{ .focus = .settings, .redraw = true }, .layer = .sign_in_over_settings, .pasting = true },
         .{ .input = key, .effects = .{ .route = .sign_in }, .layer = .sign_in_over_settings, .pasting = true },
         .{ .input = .paste_end, .effects = .{ .route = .sign_in }, .layer = .sign_in_over_settings, .pasting = false },
         .{ .input = .paste_start, .effects = .{ .route = .sign_in }, .layer = .sign_in_over_settings, .pasting = true },
