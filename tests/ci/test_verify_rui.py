@@ -1361,7 +1361,7 @@ while True:
     def test_first_run_states_are_isolated_and_validate_before_launch(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
-        for name in ("first-run", "first-run-browser", "first-run-codex", "first-run-key"):
+        for name in ("first-run", "first-run-browser", "first-run-codex", "first-run-key", "first-run-custom"):
             self.assertTrue(states[name]["first_run"])
             self.assertEqual(states[name]["open"], "overview")
         for name in ("first-run-browser", "first-run-codex"):
@@ -1542,7 +1542,7 @@ while True:
             {"keys": ["End", "Enter"]},
             {"wait": "Rui"}, {"wait": "Notifications"},
         ])
-        self.assertEqual(state["expect"], ["Rui", "Notifications", "Sign-in", "Version", "Keys"])
+        self.assertEqual(state["expect"], ["Rui", "Notifications", "Connections", "Version", "Keys"])
 
     def test_markdown_frames_show_the_compact_answer_at_both_sizes_and_colours(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -2342,7 +2342,8 @@ while True:
             '                                   Welcome to Rui\n'
             '                                     Sign in to begin. Your sign-in never enters a chat.\n'
             '                                     ChatGPT         Use your subscription\n'
-            '                                     API key         OpenAI or a custom Responses API\n'
+            '                                     OpenAI API key      Use a key\n'
+            '                                     Custom connection   Set a base URL\n'
             '                                     Close           Esc returns\n'
         )
         cases = [("", False), ("Welcome to Rui", False), (modal, True),
@@ -2350,7 +2351,7 @@ while True:
                  ("     Chats  Archived\n   Settings", True), (" + New chat\n   Settings", False),
                  (COMPOSER, True), (" › What shall we work on?", False)]
         cases.extend((modal.replace(label, ""), False) for label in
-                     ("Welcome to Rui", "ChatGPT", "API key", "Close"))
+                     ("Welcome to Rui", "ChatGPT", "OpenAI API key", "Custom connection", "Close"))
 
         def check(predicate, _description, **_kwargs):
             for text, expected in cases:
@@ -3837,7 +3838,7 @@ class UpgradeFramesTest(unittest.TestCase):
             drive(run, terminal, {"upgrade": "updating", "comparison_side": "after"}, (None, object(), "0.78.10000"))
         self.assertEqual(events, ["What shall we work on?",
                                  [{"mouse": {"at": "Settings", "do": "click"}}, {"wait": "Notifications"},
-                                  {"keys": ["Down"] * 5 + ["Enter"]}],
+                                  {"keys": ["Down"] * 4 + ["Enter"]}],
                                  " · publishing", [{"keys": ["Esc"]}, {"gone": "Notifications"}],
                                  "published release held before Host activation"])
 

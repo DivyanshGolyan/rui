@@ -22,6 +22,6 @@ The `draft-image-skill-menu` and `draft-image-skill-completed` frames show the p
 
 ## Gotchas
 
-Overview ignores printable input. `/help`, `/exit`, `/login` and `/upgrade` are unknown commands; use **Keys**, Ctrl-C, **Sign-in** and **Version** instead. Hidden `/discard` and `/recover` reserve their names even when skills have similar names. A pasted unknown leading name can be message text, so it does not prove that a typed unknown command runs.
+Overview ignores printable input. `/help`, `/exit`, `/login` and `/upgrade` are unknown commands; use **Keys**, Ctrl-C, **Settings › Connections › Add connection** and **Version** instead. Hidden `/discard` and `/recover` reserve their names even when skills have similar names. A pasted unknown leading name can be message text, so it does not prove that a typed unknown command runs.
 
 Source: [command grammar and descriptions](../../../../src/slash_commands.zig), [suggestion input](../../../../src/command_input.zig), [command and request-page handling](../../../../src/SessionFrontend.zig).

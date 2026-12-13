@@ -5,7 +5,8 @@ For a first conversation, see Start a conversation.
 
 ## Sign in
 
-The first run of `rui` asks you to choose a ChatGPT account or an API key.
+On first run, choose **ChatGPT**, **OpenAI API key** or **Custom connection** on the **Welcome to Rui** screen. This sets your initial connection for new chats.
+Choose **OpenAI API key** to start in the masked key field. For a custom Responses API, choose **Custom connection** to start in **Base URL**, then enter your key and model ID.
 For ChatGPT, choose browser or device-code sign-in, then press Enter.
 Browser sign-in shows a link and an explicit Open browser action; if the browser cannot reach back, paste the address it ends on or change to the device-code method.
 The separate `rui auth login chatgpt` command still opens a browser automatically; add `--device-code` to that command to sign in with a code instead.
@@ -14,8 +15,11 @@ The [Host guide](host.md#run-in-the-foreground) covers signing in from scripts.
 
 ## Connections and usage
 
+Open **Settings › Connections › Add connection** to connect another account or endpoint.
+Choose **Custom connection** here to name and configure an endpoint. **Add connection** and **Sign in again** both preserve your existing defaults.
+
 Open **Settings › Connections** to check usage and reset times.
-To sign out of a built-in ChatGPT sign-in, open its row and choose **Sign out**. `codex` is the device-code sign-in and `chatgpt` is the browser sign-in. Each local sign-in is shared by the Hosts that use its credential file.
+Open a ChatGPT connection to choose **Check**, **Sign in again** or **Sign out**. `codex` is the device-code sign-in and `chatgpt` is the browser sign-in. Each local sign-in is shared by the Hosts that use its credential file.
 Device-code usage appears after the connection answers a turn. Browser sign-ins report usage when a limit is hit.
 Use the chat’s **Account** row to switch connections.
 

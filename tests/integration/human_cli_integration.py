@@ -1452,7 +1452,7 @@ def provider_line_cases():
                     key_file = config / "openai.key"
                     key_before = key_file.read_bytes(), key_file.stat().st_mtime_ns
                     if choice == "ready-key":
-                        sign_in_focus(master, b"\x1b[C", "ChatGPT", "API key")
+                        sign_in_focus(master, b"\x1b[C", "ChatGPT", "OpenAI API key")
                         os.write(master, b"\r")
                         await_screen(master, "Connect with an API key")
                         sign_in_focus(master, b"\t\t", "API key", "[ Connect ]")
@@ -1473,8 +1473,8 @@ def provider_line_cases():
                     assert (key_file.read_bytes(), key_file.stat().st_mtime_ns) == key_before
                 else:
                     offered = provider_prompt(master)
-                    assert "API key" in offered and "Provider: [c]" not in offered, offered
-                    sign_in_focus(master, b"\x1b[C", "ChatGPT", "API key")
+                    assert "OpenAI API key" in offered and "Custom connection" in offered and "Provider: [c]" not in offered, offered
+                    sign_in_focus(master, b"\x1b[C", "ChatGPT", "OpenAI API key")
                     os.write(master, b"\r")
                     await_screen(master, "Connect with an API key")
                     sign_in_focus(master, b"\t\t", "API key", "[ Connect ]")
@@ -1859,7 +1859,7 @@ def main(selected="all"):
             raise
         try:
             offered = provider_prompt(master)
-            assert "Welcome to Rui" in offered and "API key" in offered, offered
+            assert "Welcome to Rui" in offered and "OpenAI API key" in offered, offered
             os.write(master, b"\x03")
             terminal_exit(deferred, master)
             assert deferred.wait(timeout=5) == 0
@@ -2174,8 +2174,8 @@ def main(selected="all"):
             col = line.index("Settings") + 1
             gesture = f"\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m".encode()
             app_settings = keyed_frame(master, gesture, lambda screen, x, y: "Notifications" in screen and "Version" in screen)
-            assert any("Sign-in" in row and "ChatGPT" in row for row in app_settings.splitlines()), app_settings
-            keys = keyed_frame(master, b"\x1b[B" * 6 + b"\r", lambda screen, x, y: "ctrl+n   new chat" in screen)
+            assert "Connections" in app_settings and "Sign-in" not in app_settings, app_settings
+            keys = keyed_frame(master, b"\x1b[B" * 5 + b"\r", lambda screen, x, y: "ctrl+n   new chat" in screen)
             for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       earlier/later message', '⇧↑↓      scroll', 'ctrl+n   new chat', 'ctrl+r   retry', '/        skills', 'ctrl+c   leave'):
                 assert expected in keys, (expected, keys)
             for key, meaning in (('tab', 'next focus'), ('⇧tab', 'previous focus'),
