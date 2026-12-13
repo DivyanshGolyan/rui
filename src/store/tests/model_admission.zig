@@ -1505,6 +1505,11 @@ test "an admission's commit reads the request's settings where its message carri
                 var plain: HistoricalSettings = undefined;
                 plain_view.open(&storage, binding);
                 defer plain_view.close();
+                try std.testing.expect(try plain_view.validateOutputsStep());
+                const fallback = try plain_view.page.coverage();
+                try std.testing.expectEqualDeep(fallback, try view.page.coverage());
+                try std.testing.expectEqualDeep(plain_view.page.current_declares, view.page.current_declares);
+                try std.testing.expectEqual(plain_view.page.compound_inputs, view.page.compound_inputs);
                 try plain_view.settings(&plain);
                 inline for (.{ "operation", "compaction_trigger", "output_reservation", "reasoning_effort", "starting_effort", "codec", "provider", "session_affinity", "tool_count" }) |field|
                     try std.testing.expectEqual(@field(plain, field), @field(settings, field));
