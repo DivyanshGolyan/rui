@@ -655,7 +655,8 @@ pub const Store = struct {
         std.debug.assert(self.queue().owned());
         self.rewindLost();
         if (!write_batch.outlived(self.batch)) return;
-        if (finishGroup(self, null, cause)) return;
+        var executor: BatchExecutor = .{ .store = self };
+        if (executor.finishGroup(null, cause)) return;
         self.rewindLost();
         return error.StoreFenced;
     }
@@ -2977,6 +2978,26 @@ const BatchExecutor = struct {
         try loadIdentities(store, store.identities().taken);
     }
 
+    fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
+        const self = executor.store;
+        const plan = write_batch.finish(self.batch, offer);
+        if (plan.result == .commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(offer, forced);
+        defer {
+            if (plan.result != .hold) {
+                self.identities().taken = .empty;
+                self.identities().second = 0;
+                self.identities().admitted_len = 0;
+            }
+            if (self.release_bulk_memory) {
+                self.release_bulk_memory = false;
+                self.engine.releaseUnusedMemory(model_facts_domain.save_statements);
+            }
+        }
+        const ok = write_batch.executeFinish(executor, plan);
+        if (ok and plan.result == .commit and self.engine.batches()) self.landGroupTickets();
+        return ok;
+    }
+
     pub fn finishCommit(executor: *BatchExecutor) !void {
         const store = executor.store;
         if (store.engine != .mysql) return store.engine.control(.commit);
@@ -3118,27 +3139,8 @@ fn startBatch(context: *anyopaque) void {
 
 fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     const self: *Store = @ptrCast(@alignCast(context));
-    return finishGroup(self, if (may_hold) self.groupFacts() else null, .retry);
-}
-
-fn finishGroup(self: *Store, offer: ?write_batch.Group, forced: CommitCause) bool {
-    const plan = write_batch.finish(self.batch, offer);
-    if (plan.result == .commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(offer, forced);
-    defer {
-        if (plan.result != .hold) {
-            self.identities().taken = .empty;
-            self.identities().second = 0;
-            self.identities().admitted_len = 0;
-        }
-        if (self.release_bulk_memory) {
-            self.release_bulk_memory = false;
-            self.engine.releaseUnusedMemory(model_facts_domain.save_statements);
-        }
-    }
     var executor: BatchExecutor = .{ .store = self };
-    const ok = write_batch.executeFinish(&executor, plan);
-    if (ok and plan.result == .commit and self.engine.batches()) self.landGroupTickets();
-    return ok;
+    return executor.finishGroup(if (may_hold) self.groupFacts() else null, .retry);
 }
 
 pub fn admitted(self: *Store, callback: Store.MessageCommitted, admission: Store.MessageAdmission) void {
