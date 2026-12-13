@@ -82,6 +82,28 @@ class CostTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "workload"):
                 loop_cost.compare([delayed], [other])
 
+    def test_compare_reports_commit_causes_only_for_fully_measured_sides(self):
+        cost = {"query_ms": 8000, "commit_ms": 100, "inline_commits": 5,
+                "round_trips": 500, "sql_bytes": 12300, "calls_per_committed_group": [25, 50, 25]}
+        legacy = run(mysql_cost=cost, commits=100, added_rtt_ms=0.5)
+
+        def measured(count):
+            causes = {"queue_observation": count, "pass_end": 100 - count}
+            return legacy | {"mysql_cost": cost | {"commit_causes": causes}}
+
+        current = [measured(20), measured(40)]
+        key = "commit_queue_observation_per_call"
+        for base, head, expected in (([legacy], current, ["n/a", "0.3", "n/a"]),
+                                     (current, [legacy], ["0.3", "n/a", "n/a"]),
+                                     ([legacy, measured(0)], current, ["n/a", "0.3", "n/a"]),
+                                     (current, [measured(0)], ["0.3", "0", "-100.0%"]),
+                                     ([legacy], [legacy], None)):
+            with self.subTest(expected=expected):
+                report = loop_cost.compare(base, head)
+                self.assertEqual(report.regressed, [])
+                rows = [line.split()[1:] for line in report.lines if line.startswith(key)]
+                self.assertEqual(rows, [] if expected is None else [expected])
+
     def test_loop_is_the_busiest_thread(self):
         self.assertEqual(loop_cost.loop_thread({"10": 0.5, "12": 3.25, "13": 1.0}), ("12", 3.25))
 

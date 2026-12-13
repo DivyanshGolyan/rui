@@ -1,3 +1,10 @@
+import struct
+
+
+_COMMIT_CAUSES = (
+    'standalone', 'unbatched', 'fenced', 'observed_write', 'waiting_writer', 'alone', 'announcement', 'byte_cap',
+    'queue_observation', 'settle', 'action_handoff', 'model_handoff', 'pass_end', 'explicit_close', 'retry',
+)
 _PARSE_OPTIMIZE = {
     'stage/sql/starting', 'stage/sql/optimizing', 'stage/sql/statistics', 'stage/sql/preparing',
 }
@@ -79,20 +86,25 @@ def delta(before, after):
 
 
 def read_wire(directory, pid):
-    import struct
-    record = struct.Struct('=73Q')
     data = (directory / f'{pid}.mysql').read_bytes()
+    if len(data) < 8:
+        raise ValueError('Unexpected size of MySQL connection counters')
+    version, = struct.unpack_from('=Q', data)
+    if version not in (1, 2):
+        raise ValueError('Unsupported MySQL counter version')
+    words = 73 if version == 1 else 73 + len(_COMMIT_CAUSES)
+    record = struct.Struct(f'={words}Q')
     if len(data) != record.size:
         raise ValueError('Unexpected size of MySQL connection counters')
-    version, *counts = record.unpack(data)
-    if version != 1:
-        raise ValueError('Unsupported MySQL counter version')
-    return counts
+    return record.unpack(data)[1:]
 
 
 def wire_delta(before, after, calls, commits):
     changes = [end - start for start, end in zip(before, after, strict=True)]
-    rounds, sql_bytes, confirmed, inline, opened, query_ns, *groups = changes
+    rounds, sql_bytes, confirmed, inline, opened, query_ns, *groups = changes[:72]
+    causes = changes[72:]
+    if causes and (len(causes) != len(_COMMIT_CAUSES) or sum(causes) != confirmed):
+        raise ValueError('MySQL commit causes do not reconcile with confirmed commits')
     if len(groups) != 66 or min(changes) < 0 or min(rounds, sql_bytes, confirmed, query_ns) == 0:
         raise ValueError('Missing or reset MySQL counters')
     if groups[-1]:
@@ -101,8 +113,11 @@ def wire_delta(before, after, calls, commits):
         raise ValueError(f'MySQL commit counts disagree: groups={sum(groups)}, confirmed={confirmed}, digests={commits}')
     if sum(size * count for size, count in enumerate(groups)) != opened or opened != calls:
         raise ValueError(f'MySQL opened {opened} calls for {calls} model responses')
-    return {'query_ms': query_ns / 1_000_000, 'round_trips': rounds, 'sql_bytes': sql_bytes, 'inline_commits': inline,
-            'calls_per_committed_group': groups[:-1]}
+    result = {'query_ms': query_ns / 1_000_000, 'round_trips': rounds, 'sql_bytes': sql_bytes, 'inline_commits': inline,
+              'calls_per_committed_group': groups[:-1]}
+    if causes:
+        result['commit_causes'] = dict(zip(_COMMIT_CAUSES, causes, strict=True))
+    return result
 
 
 def percentile(groups, percent):
@@ -117,6 +132,7 @@ def percentile(groups, percent):
 def per_call(cost, calls):
     groups = cost['calls_per_committed_group']
     return {
+        **{f'commit_{key}_per_call': round(n / calls, 4) for key, n in cost.get('commit_causes', {}).items()},
         'round_trips_per_call': round(cost['round_trips'] / calls, 3),
         'sql_bytes_per_call': round(cost['sql_bytes'] / calls, 1),
         'calls_per_pass_p50': percentile(groups, 50),

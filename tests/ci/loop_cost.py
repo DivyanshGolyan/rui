@@ -258,16 +258,20 @@ def compare(base: list, head: list, tolerance=TOLERANCE) -> Comparison:
     if len(workloads) != 1:
         raise ValueError(f"base and head runs must share one engine and workload, got {sorted(workloads, key=str)}")
     rows = [per_call(r) for r in base], [per_call(r) for r in head]
-    width = max(26, max(map(len, rows[0][0])) + 1)
+    keys = dict.fromkeys(key for side in rows for row in side for key in row)
+    width = max(26, max(map(len, keys)) + 1)
     lines = [(f"{base[0]['engine']}, {base[0].get('profile', 'bench')} profile, "
               f"{base[0]['agents']} agents x {base[0]['turns']} turns, "
              f"{len(base)} base and {len(head)} head runs (medians)"),
              f"{'measure':<{width}}{'base':>10}{'head':>10}{'change':>9}"]
     regressed = []
-    for key in rows[0][0]:
-        if key not in rows[1][0]:
+    for key in keys:
+        b, h = (statistics.median(row[key] for row in side) if all(key in row for row in side) else None
+                for side in rows)
+        if b is None or h is None:
+            values = ''.join(f"{value:>10g}" if value is not None else f"{'n/a':>10}" for value in (b, h))
+            lines.append(f"{key:<{width}}{values}{'n/a':>9}")
             continue
-        b, h = (statistics.median(row[key] for row in side) for side in rows)
         change = (h - b) / b if b else 0.0
         flag = ""
         if (key in GATED and change > tolerance) or (key in COUNTED and h > b + STATEMENT_SLACK):

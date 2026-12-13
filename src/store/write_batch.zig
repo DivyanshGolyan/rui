@@ -215,19 +215,43 @@ pub const Group = struct {
     alone: bool = false,
 };
 pub const group_bytes_cap: u64 = 4 * 1024 * 1024;
-fn groups(g: Group) bool {
-    if (!g.batches or g.fenced or g.observed or g.foreign_waiting or g.alone) return false;
-    return g.announcements == 0 and g.bytes < group_bytes_cap;
+pub const CommitCause = enum(u8) {
+    standalone,
+    unbatched,
+    fenced,
+    observed_write,
+    waiting_writer,
+    alone,
+    announcement,
+    byte_cap,
+    queue_observation,
+    settle,
+    action_handoff,
+    model_handoff,
+    pass_end,
+    explicit_close,
+    retry,
+};
+
+pub fn barrier(g: Group) ?CommitCause {
+    if (!g.batches) return .unbatched;
+    if (g.fenced) return .fenced;
+    if (g.observed) return .observed_write;
+    if (g.foreign_waiting) return .waiting_writer;
+    if (g.alone) return .alone;
+    if (g.announcements != 0) return .announcement;
+    if (g.bytes >= group_bytes_cap) return .byte_cap;
+    return null;
 }
 pub fn maybeCommitsWithWrites(s: State, engine_armed: bool) bool {
     return engine_armed and s == .first;
 }
 pub fn commitsWithWrites(s: State, engine_armed: bool, g: Group) bool {
-    return maybeCommitsWithWrites(s, engine_armed) and !g.foreign_waiting and !groups(g);
+    return maybeCommitsWithWrites(s, engine_armed) and !g.foreign_waiting and barrier(g) != null;
 }
 pub fn holds(s: State, g: Group) bool {
     return switch (s) {
-        .open => |o| !o.savepoint and groups(g),
+        .open => |o| !o.savepoint and barrier(g) == null,
         else => false,
     };
 }
@@ -853,6 +877,8 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
                 const g: Group = .{ .batches = batches, .observed = observed, .foreign_waiting = foreign, .fenced = fenced, .bytes = bytes, .announcements = announcements, .alone = alone };
                 const wants_open = batches and !observed and !foreign and !fenced and !alone and
                     announcements == 0 and bytes < group_bytes_cap;
+                const cause: ?CommitCause = if (!batches) .unbatched else if (fenced) .fenced else if (observed) .observed_write else if (foreign) .waiting_writer else if (alone) .alone else if (announcements > 0) .announcement else if (bytes >= group_bytes_cap) .byte_cap else null;
+                try std.testing.expectEqual(cause, barrier(g));
                 const want_hold = s == .open and !savepointOf(s) and wants_open;
                 const want_inline = armed and s == .first and !foreign and !wants_open;
                 std.testing.expectEqual(want_hold, holds(s, g)) catch |err| {

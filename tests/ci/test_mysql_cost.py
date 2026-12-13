@@ -108,3 +108,25 @@ class WireCostTest(unittest.TestCase):
                 changed = counts.copy()
                 changed[index] = value
                 mysql_cost.wire_delta([0] * 72, changed, 5, 10)
+
+    def test_one_reason_per_confirmed_commit_including_zero_call_groups(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            record = root / '77.mysql'
+            counts = [41, 401, 10, 6, 5, 2_000_000, 6, 3, 1] + [0] * 63
+            reasons = [0] * 15
+            reasons[3], reasons[12] = 6, 4
+            record.write_bytes(struct.pack('=88Q', 2, *counts, *reasons))
+            after = mysql_cost.read_wire(root, 77)
+            before = [0] * len(after)
+            cost = mysql_cost.wire_delta(before, after, 5, 10)
+            self.assertEqual(cost['commit_causes']['observed_write'], 6)
+            self.assertEqual(mysql_cost.per_call(cost, 5)['commit_pass_end_per_call'], 0.8)
+            for change in (-1, 1):
+                changed = list(after)
+                changed[75] += change
+                with self.assertRaisesRegex(ValueError, 'causes'):
+                    mysql_cost.wire_delta(before, changed, 5, 10)
