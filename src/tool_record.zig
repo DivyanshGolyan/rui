@@ -358,7 +358,7 @@ pub const HostToolSet = struct {
     }
 
     pub fn valid(self: *const HostToolSet) bool {
-        if (self.records.len != self.digests.len or self.records.len > max_host_tool_records) return false;
+        if (self.records.len != self.digests.len) return false;
         for (self.records, self.digests, 0..) |*each, digest, index| {
             if (!tool_name.valid(each.name) or !validServer(each) or !validRemoteName(each)) return false;
             if (each.owner == .app and !each.app.valid()) return false;
@@ -384,9 +384,6 @@ pub fn validRemoteName(each: *const Record) bool {
 }
 
 pub const prefix_separator = "__";
-
-pub const max_host_tool_records = 1024;
-pub const max_set_detail_bytes = setDetailBytes(max_host_tool_records);
 
 pub const DetailMember = struct { owner: Owner, name: []const u8 };
 

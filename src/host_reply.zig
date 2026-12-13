@@ -343,10 +343,11 @@ test "EXR-93 tools_status reports each server's listen state" {
     const states = [_]listen.State{ .off, .opening, .open, .unsupported };
     const wire = [_][]const u8{ "off", "opening", "open", "unsupported" };
     var rows: [states.len]ToolServerStatus = undefined;
-    for (&rows, states) |*row, state| row.* = .{ .server = try .from("docs"), .status = .{ .state = .idle, .last = .listed, .finished = 1, .tools = 2, .left_out = 0 }, .listen = state };
+    for (&rows, states) |*row, state| row.* = .{ .server = try .from("docs"), .status = .{ .state = .idle, .last = .listed, .finished = 1, .tools = 67_108_864, .left_out = 4_294_967_297 }, .listen = state };
     var buffer: [1024]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     try renderToolsStatus(.{ .writer = &writer }, instance, &rows);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"tools\":\"67108864\",\"left_out\":\"4294967297\"") != null);
     for (wire) |name| {
         var text: [64]u8 = undefined;
         const needle = try std.fmt.bufPrint(&text, "\"listen\":\"{s}\"", .{name});

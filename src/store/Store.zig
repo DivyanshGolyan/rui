@@ -366,7 +366,6 @@ pub const Store = struct {
 
     fn readToolSetChecked(self: *Store, allocator: std.mem.Allocator, head: @typeInfo(tool_set_domain.SavedHostToolSet).optional.child) !SavedHostToolSet {
         const count = std.math.cast(usize, head.member_count) orelse return error.CorruptStore;
-        if (count > tool_record.max_host_tool_records) return error.CorruptStore;
         const rows = try allocator.alloc(tool_set_domain.host_tool_records.Row, count);
         defer allocator.free(rows);
         var filled: usize = 0;
@@ -381,8 +380,8 @@ pub const Store = struct {
         for (rows, texts, 0..) |*row, *text, ordinal| {
             if (row.ordinal != ordinal) return error.CorruptStore;
             text.* = .{ try .of(row, .description), try .of(row, .input_schema) };
-            text_bytes += row.name.slice().len + row.remote_name.slice().len + row.server.slice().len;
-            for (text) |each| text_bytes += try each.length();
+            text_bytes = std.math.add(usize, text_bytes, row.name.slice().len + row.remote_name.slice().len + row.server.slice().len) catch return error.CorruptStore;
+            for (text) |each| text_bytes = std.math.add(usize, text_bytes, try each.length()) catch return error.CorruptStore;
         }
         var saved: SavedHostToolSet = .{
             .records = try allocator.alloc(tool_record.Record, count),

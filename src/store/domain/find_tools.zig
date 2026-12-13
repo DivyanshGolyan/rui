@@ -33,22 +33,20 @@ const host_catalog = rsql.Read(.{
 const Candidate = struct { name: Bounded(tools.max_name_bytes), description: content.Field };
 
 const Candidates = struct {
-    rows: []Candidate,
-    count: usize = 0,
-    invalid: bool = false,
+    arena: std.mem.Allocator,
+    rows: std.ArrayList(Candidate) = .empty,
+    failure: ?error{ CorruptStore, OutOfMemory } = null,
 
     pub fn visit(self: *Candidates, row: *const tool_offer.OfferedRecord) bool {
         if (row.loaded) return true;
-        if (self.count == self.rows.len) {
-            self.invalid = true;
-            return false;
-        }
         const description = content.Field.of(row, "description") catch {
-            self.invalid = true;
+            self.failure = error.CorruptStore;
             return false;
         };
-        self.rows[self.count] = .{ .name = row.name, .description = description };
-        self.count += 1;
+        self.rows.append(self.arena, .{ .name = row.name, .description = description }) catch {
+            self.failure = error.OutOfMemory;
+            return false;
+        };
         return true;
     }
 };
@@ -221,16 +219,16 @@ pub const FindTools = struct {
         t.matches.* = .{};
         if (t.input.refusal != null or t.input.words.count == 0) return t.writeResult(r);
         t.pending = try arena.create(Candidates);
-        t.pending.* = .{ .rows = try arena.alloc(Candidate, if (t.discoverySet() == 0) tool_name.max_tools else tool_set.max_discovery_records) };
+        t.pending.* = .{ .arena = arena };
         tool_offer.project(r, t.configured(), t.loadedIntent(), 0, t.discoverySet(), t.pending);
         return .{ .round = .offer };
     }
 
     noinline fn searchFirst(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
         const pending = t.pending;
-        if (pending.invalid) return error.CorruptStore;
-        t.matches.remaining = pending.count;
-        if (pending.count == 0) return t.includeLoadedFirst(r);
+        if (pending.failure) |err| return err;
+        t.matches.remaining = pending.rows.items.len;
+        if (pending.rows.items.len == 0) return t.includeLoadedFirst(r);
         t.scratch = try t.input.arena.create(SearchScratch);
         t.index = 0;
         return t.search(r);
@@ -239,8 +237,8 @@ pub const FindTools = struct {
     fn search(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
         const words = t.input.words;
         const scratch = t.scratch;
-        while (t.index < t.pending.count) : (t.index += 1) {
-            const row = &t.pending.rows[t.index];
+        while (t.index < t.pending.rows.items.len) : (t.index += 1) {
+            const row = &t.pending.rows.items[t.index];
             const named = for (words.words[0..words.count], 0..) |word, index| {
                 const matcher = &scratch.matchers[index];
                 matcher.init(word);
@@ -280,7 +278,7 @@ pub const FindTools = struct {
 
     fn match(t: *FindTools) bool {
         const matches = t.matches;
-        matches.rows[matches.count] = t.pending.rows[t.index];
+        matches.rows[matches.count] = t.pending.rows.items[t.index];
         matches.count += 1;
         matches.remaining -= 1;
         return matches.count == matches.rows.len;

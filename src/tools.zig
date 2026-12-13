@@ -16,7 +16,6 @@ pub const RecordIdentity = @import("tool_record.zig").RecordIdentity;
 pub const SetDigest = @import("tool_record.zig").SetDigest;
 pub const HostToolSet = @import("tool_record.zig").HostToolSet;
 pub const validServer = @import("tool_record.zig").validServer;
-pub const max_host_tool_records = @import("tool_record.zig").max_host_tool_records;
 pub const bash_record = @import("tool_record.zig").bash_record;
 pub const find_tools_record = @import("tool_record.zig").find_tools_record;
 pub const message_agent_record = @import("tool_record.zig").message_agent_record;
