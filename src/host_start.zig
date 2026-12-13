@@ -766,12 +766,32 @@ pub const DraftConnection = struct {
     credential_env_name: ?[]const u8,
 };
 
-pub fn prepareDraftConnection(init: std.process.Init, scratch: std.mem.Allocator, dir: []const u8, name: served_connection.Name, change: ConnectionChange, failure: *start_report.Failure) !DraftConnection {
+const NamedCandidate = struct {
+    settings: *hs.Settings,
+    entry: *const served_connection.Connections.Entry,
+    key: []const u8,
+
+    fn caFile(self: NamedCandidate) ?[]const u8 {
+        return if (self.settings.network.ca_file) |*ca| ca.slice() else null;
+    }
+
+    fn firstModel(self: NamedCandidate, init: std.process.Init, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
+        var connected: providers.Connected = .{};
+        defer connected.wipe();
+        var failure: start_report.Failure = undefined;
+        const entry = &self.entry.value;
+        try resolveConnection(init, self.settings, entry, &connected, &failure, .{ .serving = .{ .deadline = deadline, .cancel = cancel } }, self.key);
+        const served = connected.served(entry) orelse return error.SettingsInvalid;
+        return @import("connection_check.zig").firstListedModel(init.gpa, init.io, &served, self.caFile(), deadline, cancel);
+    }
+};
+
+fn prepareNamedCandidate(init: std.process.Init, scratch: std.mem.Allocator, dir: []const u8, name: served_connection.Name, change: ConnectionChange, failure: *start_report.Failure) !NamedCandidate {
     if (change == .remove) return invalid(failure, "connections", "Remove has no draft to test");
     if (!std.fs.path.isAbsolute(dir) or platform.resolveClientSelection(dir) != .directory) return error.UnsupportedHostConfiguration;
     const settings = try scratch.create(hs.Settings);
     settings.* = .{};
-    defer settings.deinit();
+    errdefer settings.deinit();
     const current = try saved(init, scratch, dir, settings, failure);
     if (settings.store != .sqlite) return error.UnsupportedHostConfiguration;
     var document: std.json.Value = .{ .object = try current.object.clone(scratch) };
@@ -794,38 +814,35 @@ pub fn prepareDraftConnection(init: std.process.Init, scratch: std.mem.Allocator
     const entry = for (settings.connections.entries) |*candidate| {
         if (candidate.value.name.eql(name)) break candidate;
     } else unreachable;
+    return .{ .settings = settings, .entry = entry, .key = key };
+}
+
+pub fn prepareDraftConnection(init: std.process.Init, scratch: std.mem.Allocator, dir: []const u8, name: served_connection.Name, change: ConnectionChange, failure: *start_report.Failure) !DraftConnection {
+    const prepared = try prepareNamedCandidate(init, scratch, dir, name, change, failure);
+    defer prepared.settings.deinit();
     var candidate_entries: std.json.Array = .init(scratch);
-    try candidate_entries.append(.{ .object = entry.document });
+    try candidate_entries.append(.{ .object = prepared.entry.document });
     var candidate: std.json.Value = .{ .object = .{} };
     try put(scratch, &candidate, "connections", .{ .array = candidate_entries });
-    if (lookup(document, "network.caFile")) |ca| try put(scratch, &candidate, "network.caFile", ca);
+    if (prepared.caFile()) |ca| try put(scratch, &candidate, "network.caFile", .{ .string = ca });
     const payload = try encoded(scratch, candidate);
     var saved_variable: [credential_location.max_variable_bytes]u8 = undefined;
-    const variable = try draft_scope.credentialVariable(entry.value.access(), key.len != 0, credential_location.connectionKeyVariable(name.slice(), &saved_variable));
+    const variable = try draft_scope.credentialVariable(prepared.entry.value.access(), prepared.key.len != 0, credential_location.connectionKeyVariable(name.slice(), &saved_variable));
     return .{
-        .input = .{ .document = payload, .pasted_key = key },
+        .input = .{ .document = payload, .pasted_key = prepared.key },
         .credential_env_name = if (variable) |named| try scratch.dupe(u8, named) else null,
     };
 }
 
-pub fn discoverAnthropic(init: std.process.Init, key: []const u8, cancel: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
-    if (!api_key.valid(key)) return error.InvalidApiKey;
-    var arena: std.heap.ArenaAllocator = .init(init.gpa);
+pub fn discoverAnthropic(init: std.process.Init, dir: []const u8, name: served_connection.Name, key: []const u8, cancel: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
+    var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
+    var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer arena.deinit();
-    const entry = switch (try served_connection.parse(arena.allocator(), anthropic_preset, checks.host_field)) {
-        .ok => |value| value,
-        .refused => return error.SettingsInvalid,
-    };
-    const settings = try arena.allocator().create(hs.Settings);
-    settings.* = .{};
-    defer settings.deinit();
-    var connected: providers.Connected = .{};
-    defer connected.wipe();
     var failure: start_report.Failure = undefined;
+    const prepared = try prepareNamedCandidate(init, arena.allocator(), dir, name, .{ .anthropic = key }, &failure);
+    defer prepared.settings.deinit();
     const deadline: std.Io.Clock.Timestamp = .fromNow(init.io, .{ .raw = .fromSeconds(20), .clock = .awake });
-    try resolveConnection(init, settings, &entry, &connected, &failure, .{ .serving = .{ .deadline = deadline, .cancel = cancel } }, key);
-    const served = connected.served(&entry) orelse return error.SettingsInvalid;
-    return @import("connection_check.zig").firstListedModel(init.gpa, init.io, &served, deadline, cancel);
+    return prepared.firstModel(init, deadline, cancel);
 }
 
 pub fn runDraftConnectionCheck(init: std.process.Init) !void {
@@ -5141,8 +5158,8 @@ test "Anthropic preset keeps the key private and preserves other accounts" {
     const key = "synthetic-second-key";
     const change: ConnectionChange = .{ .anthropic = key };
     const cancel: std.atomic.Value(bool) = .init(true);
-    try std.testing.expectError(error.InvalidApiKey, discoverAnthropic(init, "bad key", &cancel));
-    try std.testing.expectError(error.Cancelled, discoverAnthropic(init, key, &cancel));
+    try std.testing.expectError(error.InvalidApiKey, discoverAnthropic(init, dir, name, "bad key", &cancel));
+    try std.testing.expectError(error.Cancelled, discoverAnthropic(init, dir, name, key, &cancel));
     const first = try editSavedConnection(init, dir, served_connection.Name.parse("anthropic").?, .{ .anthropic = "synthetic-first-key" }, &failure);
     try std.testing.expect(first == .committed);
     const scratch = arena.allocator();
@@ -5170,4 +5187,63 @@ test "Anthropic preset keeps the key private and preserves other accounts" {
         try std.testing.expect(try api_key.read(entry.value.credential.key.source.file, &stored));
         try std.testing.expectEqualStrings(want, stored.slice());
     }
+}
+
+test "Anthropic preset discovery uses the Store CA for a GET and returns the first usable model" {
+    const Peer = @import("http").testing.Peer;
+    const ModelId = protocol.Bounded(protocol.max_model_bytes);
+    const runPeerCheck = @import("connection_check.zig").runPeerCheck;
+    const Fixture = struct {
+        init: std.process.Init,
+        candidate: NamedCandidate,
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            if (peer.streams.items.len > 1) return peer.respond(stream, 200, "{\"data\":[]}");
+            peer.respond(stream, 200,
+                \\{"data":[{"id":"not valid"},{"id":"claude-test"},{"id":"another"}]}
+            );
+        }
+
+        fn work(self: *const @This(), deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) !ModelId {
+            defer done.store(true, .release);
+            return self.candidate.firstModel(self.init, deadline, cancel);
+        }
+    };
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    const peer = try Peer.start(gpa, .{ .tls = .h2, .url_host = "localhost", .on_request = Fixture.respond });
+    defer peer.stop();
+    const scratch = arena.allocator();
+    const ca = try std.Io.Dir.cwd().realPathFileAlloc(init.io, peer.caPath(), scratch);
+    var failure: start_report.Failure = undefined;
+    try savedEdit(init, dir, "network.caFile", ca, &failure);
+    const name = served_connection.Name.parse("anthropic").?;
+    const change: ConnectionChange = .{ .anthropic = "synthetic-key" };
+    const draft = try prepareDraftConnection(init, scratch, dir, name, change, &failure);
+    const document = try parse(scratch, draft.input.document, &failure);
+    try std.testing.expectEqualStrings(ca, lookup(document, "network.caFile").?.string);
+    var prepared = try prepareNamedCandidate(init, scratch, dir, name, change, &failure);
+    defer prepared.settings.deinit();
+    var local = prepared.entry.*;
+    local.value.base_url = std.mem.cutSuffix(u8, peer.url(), "/responses").?;
+    prepared.entry = &local;
+    const fixture: Fixture = .{ .init = init, .candidate = prepared };
+    const model = try runPeerCheck(ModelId, Fixture.work, peer, &fixture);
+    try std.testing.expectEqualStrings("claude-test", model.slice());
+    try std.testing.expectEqual(1, peer.streams.items.len);
+    const listing = peer.streams.items[0];
+    try std.testing.expectEqualStrings("GET", listing.method.items);
+    try std.testing.expectEqualStrings("/v1/models?limit=1000", listing.path.items);
+    try std.testing.expectEqualStrings("", listing.authorization.items);
+    try std.testing.expectError(error.NoModels, runPeerCheck(ModelId, Fixture.work, peer, &fixture));
+    try std.testing.expectEqual(2, peer.streams.items.len);
+    try std.testing.expectEqualStrings("GET", peer.streams.items[1].method.items);
 }

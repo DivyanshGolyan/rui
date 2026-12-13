@@ -232,17 +232,18 @@ fn runAttempt(self: *Self) !Published {
             }
             try provider_login.codex(init_, .{ .provider = .codex }, codex_auth.login, display, cancelled, publish);
         },
-        .key => if (frozen.endpoint) |endpoint| {
-            connection = .guided(try host_start.saveConnection(init_, store, endpoint, frozen.key, frozen.model, publish));
-        } else {
-            const key = frozen.key.provided;
-            const model = self.discover(init_, key, &self.task.requests().cancellation.?.stopped) catch {
-                return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
-            };
-            const existing = try host_start.inspectSavedConnections(init_, store, &failure);
-            const name = @import("connection_name.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
-            if (!publish()) return error.LoginInterrupted;
-            connection = try run_entry.Publication.fromNamed(try host_start.editSavedConnection(init_, store, name, .{ .anthropic = key }, &failure), model);
+        .key => switch (frozen.setup) {
+            .guided => |guided| connection = .guided(try host_start.saveConnection(init_, store, guided.endpoint, guided.key, frozen.intent.model.?, publish)),
+            .anthropic => |key| {
+                const existing = try host_start.inspectSavedConnections(init_, store, &failure);
+                const name = @import("connection_name.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
+                const model = self.discover(init_, store, name, key, &self.task.requests().cancellation.?.stopped) catch {
+                    return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
+                };
+                if (!publish()) return error.LoginInterrupted;
+                connection = try run_entry.Publication.fromNamed(try host_start.editSavedConnection(init_, store, name, .{ .anthropic = key }, &failure), model);
+            },
+            .account, .recheck => unreachable,
         },
         .existing => if (!publish()) return error.LoginInterrupted,
         .recheck => {
@@ -261,20 +262,18 @@ fn runAttempt(self: *Self) !Published {
 fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published {
     const init_ = self.init.?;
     const frozen = self.run.frozen.?;
-    const plan = self.run.activationPlan(&connection, frozen.provider, frozen.set_default) orelse return .{ .defaults = null, .activation = error.ConnectionNotActive, .connection = connection };
-    var intent = frozen.intent;
+    const plan = self.run.activationPlan(&connection, frozen) orelse return .{ .defaults = null, .activation = error.ConnectionNotActive, .connection = connection };
     const home = init_.environ_map.get("HOME") orelse "";
-    var defaults: ?(anyerror!void) = null;
-    if (plan.named) |receipt| {
-        intent.provider = receipt.check.name.slice();
-        intent.model = receipt.model.slice();
-        if (plan.save_defaults) {
+    const defaults: ?(anyerror!void) = switch (plan.defaults) {
+        .keep => null,
+        .provider => |provider| preferences.saveProviderAfterLogin(home, provider),
+        .named => |receipt| save: {
             var readiness: core.Readinesses = .{};
             readiness.set(receipt.check.name, .configured);
-            defaults = if (preferences.update(home, receipt.defaults(), &readiness)) |_| {} else |err| err;
-        }
-    } else if (plan.save_defaults) defaults = preferences.saveProviderAfterLogin(home, frozen.provider.?);
-    return .{ .defaults = defaults, .activation = self.activate.?(init_, intent, plan.intended), .connection = connection };
+            break :save if (preferences.update(home, receipt.defaults(), &readiness)) |_| {} else |err| err;
+        },
+    };
+    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent, plan.intended), .connection = connection };
 }
 fn closeBrowser(self: *Self) ?core.Failure {
     std.debug.assert(self.task.thread == null);
@@ -293,7 +292,7 @@ fn beginWithFault(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt, f
     self.attempt = attempt;
     self.code = .{};
     std.debug.assert(self.run.outcome == null);
-    if (!attempt.keepsSaved(if (self.run.frozen) |frozen| frozen.provider else null)) self.run.saved = null;
+    if (self.run.frozen == null or !self.run.frozen.?.target().keepsSaved(attempt)) self.run.saved = null;
     self.handoff.arm();
     if (self.init == null) return;
     if (attempt == .browser) {
@@ -424,17 +423,17 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
 }
 
 fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
-    const frozen: sign_in_freeze.Frozen = .{ .provider = if (self.run.frozen) |last| last.provider else null, .saved = self.run.frozen != null and (self.run.savedConnection() != null or self.run.namedReceipt() != null) };
+    const frozen: sign_in_freeze.Frozen = .{ .target = if (self.run.frozen) |last| last.target() else null, .saved = self.run.frozen != null and (self.run.savedConnection() != null or self.run.namedReceipt() != null) };
     switch (sign_in_freeze.freeze(attempt, action, frozen)) {
         .nothing => return false,
         .again => {
-            self.run.frozen.?.key = .{ .provided = "" };
+            self.run.frozen.?.setup = .{ .recheck = frozen.target.? };
             return true;
         },
         .account => |provider| {
             var intent = self.selectors;
             intent.provider = intent.provider orelse @tagName(provider);
-            self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .provider = provider, .model = intent.model orelse @import("product_defaults.zig").recommended_model, .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+            self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .setup = .{ .account = provider } };
         },
         .form => if (!try self.freezeForm()) return false,
     }
@@ -444,15 +443,6 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
 
 fn freezeForm(self: *Self) !bool {
     const form = try self.ensureForm();
-    if (self.state.setup().anthropic) {
-        if (form.key.rejected != null or !api_key.valid(form.key.text())) {
-            self.issue = "Enter one Anthropic API key without spaces.";
-            _ = self.state.step(.{ .invalid = .key });
-            return false;
-        }
-        self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = .{ .store = self.target.slice() }, .provider = null, .model = "", .key = .{ .provided = form.key.text() } };
-        return true;
-    }
     const endpoint_edit = form.endpointEdit();
     const endpoint: ?[]const u8 = switch (endpoint_edit) {
         .unchanged => |value| value,
@@ -461,6 +451,7 @@ fn freezeForm(self: *Self) !bool {
     defer if (endpoint_edit == .base) if (endpoint) |value| self.initAllocator().free(value);
     const key = form.submittedKey();
     const model = switch (sign_in_freeze.formModel(.{
+        .anthropic = self.state.setup().anthropic,
         .refused = form.refusedField(),
         .endpoint_valid = endpoint != null,
         .custom = if (endpoint) |value| !std.mem.eql(u8, value, host_start.openai_endpoint) else false,
@@ -473,13 +464,17 @@ fn freezeForm(self: *Self) !bool {
             _ = self.state.step(.{ .invalid = invalid.field });
             return false;
         },
+        .anthropic => {
+            self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = .{ .store = self.target.slice() }, .setup = .{ .anthropic = key.?.provided } };
+            return true;
+        },
         .model => |model| model,
     };
     var intent = self.selectors;
     if (self.target.slice().len != 0) intent.store = self.target.slice();
     intent.provider = "openai";
     intent.model = model;
-    self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .provider = .openai, .model = model, .key = key.?, .endpoint = endpoint_edit };
+    self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .setup = .{ .guided = .{ .key = key.?, .endpoint = endpoint_edit } } };
     return true;
 }
 fn initAllocator(self: *Self) std.mem.Allocator {
@@ -1260,9 +1255,9 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             gate.entered.set(task.io);
             gate.released.waitUncancelable(task.io);
             const frozen = gate.page.run.frozen.?;
-            try gate.key.set(frozen.key.provided);
-            try gate.base.set(frozen.endpoint.?.base);
-            try gate.model.set(frozen.model);
+            try gate.key.set(frozen.setup.guided.key.provided);
+            try gate.base.set(frozen.setup.guided.endpoint.base);
+            try gate.model.set(frozen.intent.model.?);
         }
     };
     {
@@ -1876,16 +1871,16 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     try connection.key_file.set("/synthetic-host/.openai-owned.key");
     var page: Self = .{
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
-        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .provider = .openai, .model = "custom-model", .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } }, .saved = .{ .connection = .{ .saved = connection } } },
+        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .guided = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } }, .saved = .{ .connection = .{ .saved = connection } } },
     };
     try std.testing.expect(try page.freeze(.existing, .retry));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
     try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
     try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
-    try std.testing.expectEqualStrings("", page.run.frozen.?.key.provided);
+    try std.testing.expect(page.run.frozen.?.setup == .recheck);
     try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
     try std.testing.expect(try page.freeze(.existing, .{ .reuse = .codex }));
-    try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.provider);
+    try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.setup.account);
 }
 
 test "Connect on the API form stops at the field the sign-in core names, with its words" {
@@ -1916,7 +1911,7 @@ test "Connect on the API form stops at the field the sign-in core names, with it
                 .model => .model,
             }), page.state.focus);
             try std.testing.expectEqualStrings(step.words.?, page.issue.?);
-        } else try std.testing.expectEqualStrings(@import("product_defaults.zig").recommended_model, page.run.frozen.?.model);
+        } else try std.testing.expectEqualStrings(@import("product_defaults.zig").recommended_model, page.run.frozen.?.intent.model.?);
     }
 }
 
@@ -2039,7 +2034,7 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
     const page = &rig.page;
     page.state = .{ .page = .method, .attempt = 7, .focus = .browser };
     page.attempt = .key;
-    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .provider = .openai, .model = "old-model", .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .setup = .{ .guided = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } } } };
     page.run.saved = .{ .connection = .{ .saved = .{} } };
     page.run.outcome = .{ .failed = .{ .cause = error.LoginDenied } };
     page.scratch = Hooks.unavailable;
@@ -2048,7 +2043,7 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
     try std.testing.expect(page.receipts.kept == null);
     try std.testing.expectEqual(@as(u64, 7), page.state.attempt);
     try std.testing.expect(page.state.page == .method and page.attempt == .key and page.task.thread == null);
-    try std.testing.expectEqualStrings("old-model", page.run.frozen.?.model);
+    try std.testing.expectEqualStrings("old-model", page.run.frozen.?.intent.model.?);
     try std.testing.expect(page.run.saved != null and page.run.outcome.?.failed.cause == error.LoginDenied);
     page.scratch = testingScratch;
     try page.stageReceipt(null);
@@ -2113,7 +2108,7 @@ test "Sign-in setup map and worker start failures retain cause and permit recove
         try rig.open();
         defer rig.close();
         const page = &rig.page;
-        page.run.frozen = .{ .intent = .{}, .provider = .chatgpt, .model = "fixture-model", .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } };
+        page.run.frozen = .{ .intent = .{}, .setup = .{ .account = .chatgpt } };
         page.state = .{ .page = .browser };
         try page.beginWithFault(&rig.ctx, .browser, fault);
         const expected = if (fault == .browser_map) error.InjectedBrowserMapFailure else error.InjectedWorkerStartFailure;
@@ -2482,7 +2477,7 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try connection.key_file.set("/synthetic retained/.private.key");
         const form = try page.ensureForm();
         _ = form.model.set("custom-model", "custom-model".len);
-        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .provider = .openai, .model = form.model.text(), .key = .{ .provided = "" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } };
+        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .guided = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } };
         page.state.page = .{ .saving = .key };
         page.run.outcome = .{ .published = page.activatePublished(.{ .uncertain = .{ .connection = connection, .cause = error.DirectorySyncFailed } }) };
         try page.settle(.{ .screen = &rig.ctx });
@@ -2500,7 +2495,7 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try std.testing.expectEqual(@as(usize, 0), Hooks.activations);
         try std.testing.expect(page.form.?.value == form and page.run.savedConnection() != null);
         try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
-        try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.model);
+        try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
         if (renamed) {
             try std.testing.expect(page.state.page == .pending);
             try std.testing.expectEqual(cause, page.run.saved.?.connection.uncertain.cause);
@@ -2543,7 +2538,7 @@ test "Sign-in unknown API settings reach typed form failure instead of a guessed
 
 test "Anthropic onboarding masks and cancels a key, retries a refused listing and rechecks the same named connection" {
     const Fixture = struct {
-        fn discover(_: std.process.Init, key: []const u8, _: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
+        fn discover(_: std.process.Init, _: []const u8, _: @import("connection_name.zig").Name, key: []const u8, _: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
             if (!std.mem.eql(u8, key, "fixture-key")) return error.NoModels;
             var model: protocol.Bounded(protocol.max_model_bytes) = .{};
             try model.set("claude-fixture");
@@ -2609,7 +2604,7 @@ test "Anthropic onboarding masks and cancels a key, retries a refused listing an
 
 test "Anthropic onboarding cancels an in-flight listing before any publication" {
     const Fixture = struct {
-        fn discover(init_: std.process.Init, _: []const u8, stopped: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
+        fn discover(init_: std.process.Init, _: []const u8, _: @import("connection_name.zig").Name, _: []const u8, stopped: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
             const poll = @import("test_poll");
             try poll.waitUntil(init_.io, poll.after(init_.io, .fromSeconds(10)), stopped, poll.isSet);
             return error.Cancelled;
