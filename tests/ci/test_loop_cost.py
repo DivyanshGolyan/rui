@@ -209,7 +209,7 @@ class FailingMysql:
 class SetupFailureTest(unittest.TestCase):
     def measure(self, rui, mysql=None):
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        every = os.sched_getaffinity(0)
+        every = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
         refused = []
 
         def attempt():
@@ -228,11 +228,11 @@ class SetupFailureTest(unittest.TestCase):
 
     def test_a_refused_database_is_reported_and_dropped(self):
         mysql = FailingMysql()
-        self.assertIsInstance(self.measure("/bin/false", mysql), RuntimeError)
+        self.assertIsInstance(self.measure("/usr/bin/false", mysql), RuntimeError)
         self.assertTrue(mysql.dropped)
 
     def test_a_host_that_never_starts_is_reported(self):
-        self.measure("/bin/false")
+        self.measure("/usr/bin/false")
 
 
 if __name__ == "__main__":

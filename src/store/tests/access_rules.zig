@@ -87,6 +87,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../domain/tool_set.zig"),
         @embedFile("../domain/turn.zig"),
         @embedFile("../mysql_literal.zig"),
+        @embedFile("../mysql_metrics.zig"),
         @embedFile("../mysql_row.zig"),
         @embedFile("../rsql.zig"),
         @embedFile("../rsql_inputs.zig"),

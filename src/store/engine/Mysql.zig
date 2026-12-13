@@ -30,6 +30,7 @@ state: *State,
 
 pub const State = struct {
     connection: wire.Connection,
+    counters: if (metrics.enabled) *metrics.Counters else void = undefined,
     group: if (metrics.enabled) metrics.Group else void = if (metrics.enabled) .{} else {},
     testing_shape: if (is_test) QueryShape else void = if (is_test) .{} else {},
     served: *const provider_route.Served = &unserved,
@@ -184,9 +185,10 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
             state.connection.close();
             return err;
         };
-        state.connection.meter = .{ .counters = counters, .io = io };
+        state.counters = counters;
+        state.connection.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .io = io };
     }
-    errdefer if (metrics.enabled) state.connection.meter.?.counters.destroy();
+    errdefer if (metrics.enabled) state.counters.destroy();
     const opened = try @import("mysql_open.zig").open(&state.connection, io, .{ .database = options.database, .found_schema_version = store_options.found_schema_version }, selector);
     state.doublewrite = opened.doublewrite;
     state.store_id = opened.store_id;
@@ -266,7 +268,7 @@ pub fn close(self: *Mysql) error{StoreCloseFailed}!void {
     self.state.sink.close();
     const failed = self.state.failure != null;
     mysql_open.closeOwned(&self.state.connection);
-    if (metrics.enabled) self.state.connection.meter.?.counters.destroy();
+    if (metrics.enabled) self.state.counters.destroy();
     allocator.free(self.state.kinds);
     std.crypto.secureZero(u8, std.mem.asBytes(&self.state.login));
     allocator.destroy(self.state);
@@ -556,7 +558,7 @@ pub fn drain(self: *Mysql) Failure!void {
 fn committed(self: *Mysql) void {
     const s = self.state;
     s.committing = false;
-    if (metrics.enabled) s.group.committed(s.connection.meter.?.counters);
+    if (metrics.enabled) s.group.committed(s.counters);
     s.commit_stood = true;
     s.endTransaction();
     s.commit_seq += 1;

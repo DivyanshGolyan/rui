@@ -75,7 +75,6 @@ def configure_mysql(name, settings):
     ], text=True).split()
     if int(pid) <= 0 or sorted(os.sched_getaffinity(int(pid))) != settings['mysql_cpus']:
         raise ValueError('MySQL CPU affinity does not match the requested allocation')
-    # The full added RTT goes on replies only, inside the container's network namespace.
     tc = ['sudo', '-n', 'nsenter', f'--net={network}', 'sh', '-ec',
           'ns=$(readlink /proc/self/ns/net); '
           'test "$ns" != "$0" || { echo "Refusing host network" >&2; exit 1; }; exec tc "$@"',
@@ -83,15 +82,28 @@ def configure_mysql(name, settings):
     delay = int(settings['added_rtt_ms'] * 1000)
     subprocess.run([*tc, 'qdisc', 'add', 'dev', 'eth0', 'root', 'netem', 'delay', f'{delay}us'], check=True)
     state = json.loads(subprocess.check_output([*tc, '-j', 'qdisc', 'show', 'dev', 'eth0'], text=True))
+    print(settings, verified_netem(state, delay), flush=True)
+
+
+def verified_netem(state, delay):
     root = next((q for q in state if q['kind'] == 'netem' and q.get('root')), None)
     reported_us = root['options'].get('delay', {}).get('delay', 0) * 1_000_000 if root else None
     if reported_us is None or not abs(reported_us - delay) <= 1:
         raise ValueError(f'expected MySQL netem delay {delay}us, got {state}')
-    print(settings, root, flush=True)
+    return root
+
+
+def metric_directories(socket, sides):
+    metrics = {}
+    for side in sides:
+        directory = Path(socket).resolve().parent / f'metrics-{side}'
+        directory.mkdir(mode=0o700)
+        metrics[side] = str(directory) + '/'
+    return metrics
 
 
 def benchmark(trees, results, name, socket, password, settings):
-    metrics = {}
+    metrics = metric_directories(socket, trees) if settings else {}
     docker_args = []
     if settings:
         docker_args = ['--cpuset-cpus', ','.join(map(str, settings['mysql_cpus']))]
@@ -100,9 +112,6 @@ def benchmark(trees, results, name, socket, password, settings):
     for side, tree in trees.items():
         build = ['zig', 'build', '-j1', '-Doptimize=ReleaseSafe']
         if settings:
-            directory = Path(socket).resolve().parent / f'metrics-{side}'
-            directory.mkdir(mode=0o700)
-            metrics[side] = str(directory) + '/'
             build.append(f'-Dstore-metrics-prefix={metrics[side]}')
         subprocess.run(build, cwd=tree, check=True)
     port, ca = mysql_server.start_tls(name, socket, password, *docker_args, '--env', 'MYSQL_ROOT_HOST=%',

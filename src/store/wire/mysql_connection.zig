@@ -1,5 +1,6 @@
 const std = @import("std");
-const metrics = @import("../mysql_metrics.zig");
+pub const metrics_enabled = !@import("builtin").is_test and @import("build_options").store_metrics_prefix.len != 0;
+const metered = metrics_enabled or @import("builtin").is_test;
 const socket_os = @import("os").socket;
 pub const mysql = @import("mysql.zig");
 pub const tls = @import("tls.zig");
@@ -68,6 +69,26 @@ test "an answer swallows the settings' OK and loses the message on anything else
     for (cases) |case| try std.testing.expectEqual(case.answer, readAnswer(case.event, case.due));
 }
 
+pub const Meter = struct {
+    round_trips: *u64,
+    sql_bytes: *u64,
+    query_ns: *u64,
+    io: std.Io,
+    started: ?std.Io.Timestamp = null,
+
+    pub fn begin(self: *Meter, bytes: usize) void {
+        self.round_trips.* += 1;
+        self.sql_bytes.* += bytes;
+        self.started = std.Io.Clock.awake.now(self.io);
+    }
+
+    pub fn finish(self: *Meter) void {
+        const start = self.started orelse return;
+        self.query_ns.* += @intCast(start.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds());
+        self.started = null;
+    }
+};
+
 pub const Connection = struct {
     fd: std.c.fd_t,
     deadline_ms: u32,
@@ -76,7 +97,7 @@ pub const Connection = struct {
     login_sent: bool,
     write_error: ?Error,
     queries: u64,
-    meter: if (metrics.enabled or @import("builtin").is_test) ?metrics.Meter else void,
+    meter: if (metered) ?Meter else void,
     inbox: [mysql.receive_buffer_min]u8,
     in_start: usize,
     in_end: usize,
@@ -101,7 +122,7 @@ pub const Connection = struct {
 
     pub fn open(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
         defer if (options.password_to_wipe) |bytes| std.crypto.secureZero(u8, bytes);
-        if (metrics.enabled or @import("builtin").is_test) self.meter = null;
+        if (metered) self.meter = null;
         self.context = null;
         if (options.address == .tcp_tls) self.context = try .init(options.address.tcp_tls.trust);
         errdefer self.forgetContext();
@@ -187,7 +208,7 @@ pub const Connection = struct {
                 },
                 .start_tls => |n| try self.startTls(n),
                 else => {
-                    if (metrics.enabled or @import("builtin").is_test) {
+                    if (metered) {
                         if (self.client.isReady()) if (self.meter) |*meter| meter.finish();
                     }
                     switch (readAnswer(event, self.settings_due)) {
@@ -275,7 +296,7 @@ pub const Connection = struct {
 
     fn recordQuery(self: *Connection, sql_bytes: usize) void {
         self.queries += 1;
-        if (metrics.enabled or @import("builtin").is_test) {
+        if (metered) {
             if (self.meter) |*meter| meter.begin(sql_bytes);
         }
     }
@@ -903,8 +924,10 @@ test "a statement longer than the send buffer streams behind its length, and a b
     const driven: anyerror!void = drive: {
         openCached(connection, path, 10_000) catch |err| break :drive err;
         defer connection.close();
-        var counters: metrics.Counters = .{};
-        connection.meter = .{ .counters = &counters, .io = std.testing.io };
+        var rounds: u64 = 0;
+        var bytes: u64 = 0;
+        var ns: u64 = 0;
+        connection.meter = .{ .round_trips = &rounds, .sql_bytes = &bytes, .query_ns = &ns, .io = std.testing.io };
         connection.query(long[prefix_len..]) catch |err| break :drive err;
         transcript.untilReady(connection) catch |err| break :drive err;
         const w = connection.batch();
@@ -919,8 +942,8 @@ test "a statement longer than the send buffer streams behind its length, and a b
         transcript.untilReady(connection) catch |err| break :drive err;
         std.testing.expectEqual(2, connection.queries) catch |err| break :drive err;
         std.testing.expect(connection.meter.?.started == null) catch |err| break :drive err;
-        std.testing.expectEqual(2, counters.round_trips) catch |err| break :drive err;
-        std.testing.expectEqual(long_len + batch_text.len, counters.sql_bytes) catch |err| break :drive err;
+        std.testing.expectEqual(2, rounds) catch |err| break :drive err;
+        std.testing.expectEqual(long_len + batch_text.len, bytes) catch |err| break :drive err;
         break :drive {};
     };
     try peer.join();

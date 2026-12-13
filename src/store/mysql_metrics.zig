@@ -2,7 +2,7 @@ const std = @import("std");
 const pages = @import("../os/pages.zig");
 const prefix = @import("build_options").store_metrics_prefix;
 
-pub const enabled = prefix.len != 0 and !@import("builtin").is_test;
+pub const enabled = @import("wire/mysql_connection.zig").metrics_enabled;
 
 pub const Counters = extern struct {
     version: u64 = 1,
@@ -28,28 +28,6 @@ pub const Counters = extern struct {
 
     pub fn destroy(self: *Counters) void {
         std.posix.munmap(@alignCast(std.mem.asBytes(self)));
-    }
-
-    pub fn query(self: *Counters, bytes: usize) void {
-        self.round_trips += 1;
-        self.sql_bytes += bytes;
-    }
-};
-
-pub const Meter = struct {
-    counters: *Counters,
-    io: std.Io,
-    started: ?std.Io.Timestamp = null,
-
-    pub fn begin(self: *Meter, bytes: usize) void {
-        self.counters.query(bytes);
-        self.started = std.Io.Clock.awake.now(self.io);
-    }
-
-    pub fn finish(self: *Meter) void {
-        const start = self.started orelse return;
-        self.counters.query_ns += @intCast(start.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds());
-        self.started = null;
     }
 };
 

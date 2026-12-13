@@ -482,12 +482,14 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         args = [rui, "host", "serve", "--store", store, "--set", "providers={}",
                 "--set", f"providers.codex.endpoint=https://localhost:{model.server_address[1]}/responses",
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={root / 'cert.pem'}"]
-        os.sched_setaffinity(0, host_cpus)
+        if host_cpus is not None:
+            os.sched_setaffinity(0, host_cpus)
         try:
             host, ready = host_process.start_ready_process(args, env=env, required_fields={"execution": "enabled"},
                                                            timeout=60)
         finally:
-            os.sched_setaffinity(0, workload_cpus)
+            if workload_cpus is not None:
+                os.sched_setaffinity(0, workload_cpus)
         cleanup.callback(host_process.stop_process, host, timeout=120)
         for stream, name in ((host.stdout, "stdout"), (host.stderr, "stderr")):
             threading.Thread(target=drain, args=(stream, root / f"host.{name}"), daemon=True).start()

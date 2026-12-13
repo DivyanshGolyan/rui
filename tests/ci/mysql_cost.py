@@ -1,6 +1,3 @@
-"""MySQL 8.4 counters for the live Host connections to one private benchmark database."""
-
-
 _PARSE_OPTIMIZE = {
     'stage/sql/starting', 'stage/sql/optimizing', 'stage/sql/statistics', 'stage/sql/preparing',
 }
@@ -14,7 +11,6 @@ _BYTES = {'bytes_received': 'protocol_bytes_received', 'bytes_sent': 'protocol_b
 
 
 def enable(mysql):
-    """Enable server-wide stage timing on the dedicated benchmark server before Host startup."""
     mysql.sql("""
         UPDATE performance_schema.setup_consumers SET ENABLED='YES'
         WHERE NAME IN ('global_instrumentation', 'thread_instrumentation', 'events_stages_current');
@@ -24,7 +20,6 @@ def enable(mysql):
 
 
 def snapshot(mysql):
-    """Sample at rest. The Host must keep its connections open through both samples."""
     rows = mysql.sql(f"""
         WITH host_threads AS (
             SELECT THREAD_ID FROM performance_schema.threads
@@ -64,7 +59,6 @@ def _bucket(name):
 
 
 def delta(before, after):
-    """Sum elapsed stage times across threads. Starting approximates parsing and includes setup."""
     if before.keys() != after.keys():
         raise RuntimeError('MySQL Host connections changed during benchmark')
     stages = dict.fromkeys(('stage_parse_optimize_ms', 'stage_execute_ms', 'stage_commit_wait_ms', 'stage_other_ms'), 0)

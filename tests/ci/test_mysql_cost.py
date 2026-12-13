@@ -1,6 +1,5 @@
 import sqlite3
 import unittest
-from unittest.mock import Mock
 
 import mysql_cost
 
@@ -73,10 +72,9 @@ class MysqlCostTest(unittest.TestCase):
             mysql_cost.delta(before, mysql_cost.snapshot(self))
 
     def test_invalid_row_does_not_leak_values(self):
-        mysql = Mock(database=self.database)
-        mysql.sql.return_value = '1\tBytes_received\tprivate'
+        self.db.execute("UPDATE status_by_thread SET variable_value='private' WHERE thread_id=1")
         with self.assertRaisesRegex(RuntimeError, '^Invalid MySQL counter row$'):
-            mysql_cost.snapshot(mysql)
+            mysql_cost.snapshot(self)
 
 
 class WireCostTest(unittest.TestCase):
