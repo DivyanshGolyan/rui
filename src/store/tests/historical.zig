@@ -179,6 +179,34 @@ test "a fulfilled tool call whose tool-group row a database team deleted answers
     }.run);
 }
 
+test "historical tool-result refresh does not reuse damaged bytes with the same id and length" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            _ = try shared_fixtures.rejectedCallsForTesting(&storage, &tmp, 1);
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var view: TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            var position: u64 = 0;
+            while (try view.nextEntry(position)) |entry| {
+                position = entry.position;
+                if (entry.kind == .tool_results) break;
+            } else return error.MissingToolResultGroup;
+            try store_testing.zeroContent(&storage, "SELECT rejection_content_id FROM model_output_item WHERE call_ordinal=0");
+            const result = (try view.nextToolResult()).?;
+            var bytes: [1024]u8 = undefined;
+            var out = std.Io.Writer.fixed(&bytes);
+            try std.testing.expectError(error.CorruptStore, readTestingContent(&view, result.output.?, &out));
+            try std.testing.expect(storage.isFenced());
+        }
+    }.run);
+}
+
 test "historical tool-result EOF revalidates complete canonical coverage" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -464,7 +492,7 @@ test "the tool-group scan refuses a source with a call past its call items or on
     }.run);
 }
 
-test "tool groups arrive as history rows, and a group reads sixteen of its results a round" {
+test "complete tool groups reuse history rows and split groups read sixteen results per round" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -523,7 +551,8 @@ test "tool groups arrive as history rows, and a group reads sixteen of its resul
                     results += 1;
                 }
                 try std.testing.expectEqual(sizes[group], results);
-                try std.testing.expectEqual(@as(u16, @intCast(results / 16 + 1)), reading.taken().rounds);
+                const result_rounds = @as([9]u16, @splat(0)) ++ @as([7]u16, @splat(1)) ++ [_]u16{ 5, 1, 5 };
+                try std.testing.expectEqual(result_rounds[group], reading.taken().rounds);
                 try std.testing.expectEqual(@as(u16, 0), reading.taken().content_rounds);
                 group += 1;
             }
@@ -867,6 +896,8 @@ test "a content lookup's failed step answers CorruptStore, as on main" {
 test "complete historical tool-result traversal scales with groups and calls, in rounds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
+            _ = try measure(case, 1, 1);
+            _ = try measure(case, 1, 8);
             const baseline = try measure(case, 4, 1);
             const more_groups = try measure(case, 16, 1);
             const call_baseline = try measure(case, 4, 8);
@@ -910,7 +941,9 @@ test "complete historical tool-result traversal scales with groups and calls, in
                 position = entry.position;
                 if (entry.kind != .tool_results) continue;
                 groups_seen += 1;
+                const result_reads = TwinRounds.start(&storage);
                 while (try view.nextToolResult()) |_| results_seen += 1;
+                if (group_count == 1 and calls_per_group <= 8) try std.testing.expectEqual(@as(u16, 0), result_reads.taken());
             }
             try std.testing.expectEqual(group_count, groups_seen);
             try std.testing.expectEqual(group_count * calls_per_group, results_seen);

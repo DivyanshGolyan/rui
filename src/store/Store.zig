@@ -2835,6 +2835,10 @@ pub const Entry = struct {
     changes: i64,
     borrowed: if (@import("builtin").is_test) bool else void,
 
+    pub fn localChanges(store: *const Store) i64 {
+        return store.engine.totalChanges();
+    }
+
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {
         comptime Ordinary.produced(Expected, @TypeOf(result));
         comptime assertSmallResult(@TypeOf(result));
@@ -2926,7 +2930,7 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
     self.identities().ready.entering();
     if (@import("builtin").is_test) clearTouchOracleForTesting(self);
     if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
-    const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
+    const entry: Entry = .{ .store = self, .trace = trace, .changes = Entry.localChanges(self), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
         entry.release();
