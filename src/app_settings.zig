@@ -1008,8 +1008,11 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
         try std.fmt.allocPrint(ctx.arena, "{s}\n{s}", .{ check_note.?, sign_out_note.? })
     else
         check_note orelse sign_out_note orelse self.connection_notice orelse "";
+    const needs_room = for (info.fields) |field| {
+        if (field.visible and ctx.stringWidth(field.value) > Panel.valueWidth(ctx.max.width.?)) break true;
+    } else false;
     info.panel.present(.{
-        .field_value_column = if (ctx.max.width.? < 48) 3 + "Account".len + 1 else Panel.value_column,
+        .field_value_column = if (needs_room) 3 + "Account".len + 1 else Panel.value_column,
         .show_title = false,
         .top_rule = false,
         .action_gap = 1,
