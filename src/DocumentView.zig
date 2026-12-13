@@ -270,7 +270,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.first = self.props.document.first(shape, self.size.height);
     @memset(surface.buffer, .{ .style = self.look.style });
     var screen: vaxis.Screen = undefined;
-    const window = surface.window(&screen, self.look.method);
+    const window = surface.window(ctx.withWidthMethod(self.look.method), &screen);
     const below = if (!self.more or self.size.height < 2) 0 else self.props.document.measure(shape, self.first, std.math.maxInt(u16)).rows;
     var text = window;
     if (below > self.size.height) text.height -= 1;

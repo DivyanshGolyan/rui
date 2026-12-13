@@ -61,7 +61,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             placement.* = .{ .img_id = picture.id, .options = .{ .size = .{ .cols = shown.width, .rows = shown.height } } };
             content.writeCell(col, 0, .{ .image = placement, .style = look.ground });
         } else {
-            _ = @import("Chip.zig").print(content, .unicode, col, 0, label, look.quiet, content.size.width);
+            _ = @import("Chip.zig").print(content, ctx.withWidthMethod(.unicode), col, 0, label, look.quiet, content.size.width);
         }
     }
     return self.hold.lay(ctx, self.widget(), look, content, size, .{ .title = title, .leave = leave }, @intCast(self.props.at));

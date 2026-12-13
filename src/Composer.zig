@@ -248,7 +248,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     };
     if (boxed) @import("card_box.zig").box(surface, self.caps, self.caret);
     var screen: vaxis.Screen = undefined;
-    const window = surface.window(&screen, self.method);
+    const window = surface.window(ctx.withWidthMethod(self.method), &screen);
     const label_storage = try ctx.arena.create([64]u8);
     const label = layout.label(label_storage, shown.hidden_above, shown.hidden_below, if (self.ascii) .{ .up = "^", .down = "v", .dot = glyphs.of(false).dot } else .{ .up = "↑", .down = "↓", .dot = glyphs.of(true).dot });
     const label_cells = vaxis.gwidth.gwidth(label, self.method);

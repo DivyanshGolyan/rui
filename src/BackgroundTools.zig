@@ -69,7 +69,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const bounds = RowInset.bounds(width);
     if (bounds.width() == 0) return surface;
     var screen: vaxis.Screen = undefined;
-    const window = surface.window(&screen, self.caps.width);
+    const window = surface.window(ctx.withWidthMethod(self.caps.width), &screen);
     const selected = widget_style.of(self.caps, .{ .background = .selection });
     const selected_quiet = widget_style.of(self.caps, .{ .colour = .quiet, .background = .selection });
     for (shown[0..height], 0..) |*row, index| {

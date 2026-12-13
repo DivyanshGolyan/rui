@@ -837,7 +837,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const entries = self.laidEntries();
     const visible = self.anchor.visible(entries, self.size.height);
     var screen: vaxis.Screen = undefined;
-    const win = surface.window(&screen, self.look.method);
+    const win = surface.window(ctx.withWidthMethod(self.look.method), &screen);
     defer self.window.fitDisplayCells(screen);
     const pin_caret = try self.window.drawWithPin(visible, win, self.props.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
     if (self.props.welcome and self.window.count == 0 and self.size.height >= 2) {

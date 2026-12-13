@@ -185,8 +185,9 @@ pub fn rows(self: *const Self) u16 {
     return @intCast(self.plan(std.math.maxInt(u16), std.math.maxInt(u16)).rows());
 }
 
-fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+fn draw(raw: *anyopaque, frame: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const ctx = frame.withWidthMethod(self.view.method);
     self.call_hit = null;
     const max = ctx.max.size();
     const kept = self.plan(max.height, max.width);
@@ -216,7 +217,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const words = self.view.live.line(at, buffer, "") catch unreachable;
             const running = if (at == call) if (self.view.work) |work| work_line.clockText(clock, work.clock, .conversation, self.view.script) else "" else "";
             const look = self.style(self.view.live.style(at));
-            self.printFitted(surface, row, 0, work_line.fitWords(words, running, width, self.view.script, self.view.method), look, width);
+            self.printFitted(ctx, surface, row, 0, work_line.fitWords(words, running, width, self.view.script, self.view.method), look, width);
         }
         self.call_hit = .{ .rows = kept.group.rows -| @as(usize, skip), .operation = operation };
     }
@@ -232,10 +233,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             };
             var column: u16 = 0;
             if (fitted.mark.len != 0) {
-                column = Chip.print(surface, self.view.method, column, row, fitted.mark, if (line.tone == .attention) self.view.styles.attention else self.view.styles.quiet, width);
-                column = Chip.print(surface, self.view.method, column, row, " ", self.view.styles.normal, width);
+                column = Chip.print(surface, ctx, column, row, fitted.mark, if (line.tone == .attention) self.view.styles.attention else self.view.styles.quiet, width);
+                column = Chip.print(surface, ctx, column, row, " ", self.view.styles.normal, width);
             }
-            self.printFitted(surface, row, column, fitted, words, width);
+            self.printFitted(ctx, surface, row, column, fitted, words, width);
         }
     };
     for ([_]?queued_line.Waiting{ self.view.queued, self.view.local_queued }) |held| if (held) |waiting| {
@@ -252,8 +253,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const lead: u16 = if (first) @intCast(self.noteLead(note)) else 0;
             const length = self.notePiece(remaining, width -| indent -| lead);
             if (index >= skip) {
-                const at = if (first) Chip.print(surface, self.view.method, indent, index - skip, note.sign(), self.view.styles.quiet, width) else indent;
-                _ = Chip.print(surface, self.view.method, at, index - skip, remaining[0..length], self.view.styles.quiet, width);
+                const at = if (first) Chip.print(surface, ctx, indent, index - skip, note.sign(), self.view.styles.quiet, width) else indent;
+                _ = Chip.print(surface, ctx, at, index - skip, remaining[0..length], self.view.styles.quiet, width);
             }
             first = false;
             remaining = remaining[length..];
@@ -276,7 +277,7 @@ fn drawBubble(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, w
     const last = @min(band_top + band_rows, @as(i32, surface.size.height));
     if (first >= last) return;
     var screen: vaxis.Screen = undefined;
-    const whole = surface.window(&screen, self.view.method);
+    const whole = surface.window(ctx, &screen);
     const window = whole.child(.{ .y_off = @intCast(first), .height = @intCast(last - first) });
     const skipped: u16 = @intCast(first - band_top + @as(i32, if (height == 1) 1 else 0));
     var plain = self.view.styles.normal;
@@ -293,10 +294,10 @@ fn fill(document: *BubbleDocument, text: []const u8) !void {
     try document.prepare();
 }
 
-fn printFitted(self: *const Self, surface: vxfw.Surface, row: u16, column: u16, fitted: anytype, words: vaxis.Style, width: u16) void {
-    var at = Chip.print(surface, self.view.method, column, row, fitted.words.kept, words, width);
-    at = Chip.print(surface, self.view.method, at, row, fitted.words.mark, words, width);
-    _ = Chip.print(surface, self.view.method, at, row, fitted.clock, self.view.styles.quiet, width);
+fn printFitted(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, row: u16, column: u16, fitted: anytype, words: vaxis.Style, width: u16) void {
+    var at = Chip.print(surface, ctx, column, row, fitted.words.kept, words, width);
+    at = Chip.print(surface, ctx, at, row, fitted.words.mark, words, width);
+    _ = Chip.print(surface, ctx, at, row, fitted.clock, self.view.styles.quiet, width);
 }
 
 fn style(self: *const Self, value: session_view.Style) vaxis.Style {
