@@ -46,7 +46,6 @@ const admission_rule = @import("../../admission_rule.zig");
 const history_totals = @import("../../history_totals.zig");
 const compaction_floor = @import("../../compaction_floor.zig");
 const session_facts = @import("session_facts.zig");
-const PickedReads = session_facts.PickedReads;
 const connection_pause = @import("../../connection_pause.zig");
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const AttemptBinding = store_core.AttemptBinding;
@@ -138,10 +137,7 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
             "SELECT " ++ rsql.session_head_columns ++ ",min(m.admission_id) AS first_admission,max(m.admission_id) AS cutoff," ++
             firstQueuedAfterSql("chosen.session_ref", "chosen.batch_end") ++ " AS next_admission," ++
             "count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
-            "coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skills," ++
-            "coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) AS message_bytes," ++
-            "count(CASE WHEN m.source_kind IS NOT NULL AND message.form<>0 THEN 1 END) AS message_parts," ++
-            "coalesce(sum((SELECT sum(skill.byte_length) FROM context_capture k " ++ content_domain.Field.join("skill", "k.content_id") ++ "WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skill_bytes," ++
+            session_facts.waiting_totals_sql ++ "," ++
             "(SELECT active.turn_id FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
             "WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
@@ -219,10 +215,17 @@ const tool_continuation_selection_in = rsql.Read(.{
 
 const PickedSession = struct { session: []const u8 };
 
-fn pickedSelection(reads: *const PickedReads, heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
+fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
     const head = heads.committed(&context.session.ref) orelse return error.CorruptStore;
-    const chosen = try reads.chosen(kind, context.waiting_id, gate, head) orelse return null;
+    const queue: admission_rule.Queue = .{
+        .oldest = if (context.waiting_id) |first| .{ .admission = first.get(), .retry = context.first_retry == first } else null,
+        .second = rsql.Positive.optional(context.waiting_second),
+        .count = context.waiting_count,
+        .newest = rsql.Positive.optional(context.waiting_last) orelse 0,
+        .retry = context.first_retry != null,
+    };
+    const chosen = try session_facts.chosen(.of(kind, &queue, rsql.Positive.optional(context.waiting_id)), gate, head) orelse return null;
     return .{
         .session = context.session,
         .first_admission = .of(chosen.first_admission),
@@ -239,7 +242,6 @@ fn pickedSelection(reads: *const PickedReads, heads: *const rsql.HeadsRead, kind
 }
 
 pub const Probe = if (@import("builtin").is_test) struct {
-    plain: PickedReads = .{},
     heads: rsql.HeadsRead = .{},
     context: SelectedRow = undefined,
     context_found: store_access.Found = .pending,
@@ -255,12 +257,12 @@ pub const Probe = if (@import("builtin").is_test) struct {
         }
         try reader.run();
         reader.readHeadsFor(.{ .heads_read = &probe.heads });
-        queuePicked(reader, &probe.plain, kind, session, &probe.context, &probe.context_found);
+        queuePicked(reader, kind, session, &probe.context, &probe.context_found);
         try reader.run();
     }
 
     pub fn answers(probe: *const Probe, kind: ModelAdmissionKind, gate: connection_pause.Gate) Answers {
-        return .{ .plain = pickedSelection(&probe.plain, &probe.heads, kind, gate, &probe.context, probe.context_found) catch @panic("the picked Session's head is damaged"), .statement = probe.statement };
+        return .{ .plain = pickedSelection(&probe.heads, kind, gate, &probe.context, probe.context_found) catch @panic("the picked Session's head is damaged"), .statement = probe.statement };
     }
 } else struct {};
 
@@ -904,12 +906,18 @@ const SelectedRow = struct {
     context: ?StoredContext.Text,
     changed: bool,
     waiting_id: ?rsql.Positive,
+    waiting_last: ?rsql.Positive,
+    waiting_count: u64,
+    first_retry: ?rsql.Positive,
+    waiting_second: ?rsql.Positive,
 };
 
-fn selectedContextSql(comptime with: []const u8, comptime from: []const u8, comptime waiting: []const u8) []const u8 {
-    return "WITH " ++ with ++ "context_session AS (SELECT s.session_ref FROM session s " ++ from ++ ")" ++
+const no_range_sql = " AS waiting_id,NULL AS waiting_last,0 AS waiting_count,NULL AS first_retry,NULL AS waiting_second";
+
+fn selectedContextSql(comptime with: []const u8, comptime scope: []const u8, comptime waiting: []const u8) []const u8 {
+    return "WITH " ++ with ++ "context_session AS (" ++ scope ++ ")" ++
         " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++
-        "s_state.context," ++ changedSinceStoredBaseSql("context.session_ref", "s_state.context_base_position") ++ " AS changed," ++ waiting ++ " AS waiting_id" ++
+        "s_state.context," ++ changedSinceStoredBaseSql("context.session_ref", "s_state.context_base_position") ++ " AS changed," ++ waiting ++
         " FROM context_session context JOIN session s ON s.session_ref=context.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref" ++ factsJoinsSql("context.session_ref");
 }
 
@@ -925,7 +933,7 @@ fn changedSinceStoredBaseSql(comptime session: []const u8, comptime base: []cons
 fn SelectedContext(comptime candidate_sql: []const u8) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = selectedContextSql("admission_selection AS (" ++ candidate_sql ++ "),", "JOIN admission_selection chosen ON chosen.session_ref=s.session_ref", "NULL"),
+        .sql = selectedContextSql("admission_selection AS (" ++ candidate_sql ++ "),", "SELECT s.session_ref FROM session s JOIN admission_selection chosen ON chosen.session_ref=s.session_ref", "NULL" ++ no_range_sql),
         .Args = struct {},
         .Row = SelectedRow,
         .cardinality = .optional,
@@ -936,18 +944,26 @@ pub const selected_context_sql = selected_context.sql;
 const open_turn_context = SelectedContext(runnableCandidateSql(open_turn_eligibility_sql, ""));
 const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql);
 
-const picked_context = rsql.Read(.{
-    .loop_debt = true,
-    .sql = selectedContextSql("", "WHERE s.session_ref=?1", "CASE WHEN ?2=1 AND s_state.queue_first IS NOT NULL THEN " ++ session_facts.first_waiting_sql ++ " END"),
-    .Args = struct { session: []const u8, continuation: bool },
-    .Row = SelectedRow,
-    .cardinality = .optional,
-});
+fn PickedContext(comptime scope: []const u8, comptime waiting: []const u8) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = selectedContextSql("", scope, waiting),
+        .Args = PickedSession,
+        .Row = SelectedRow,
+        .cardinality = .optional,
+    });
+}
 
-fn queuePicked(reader: anytype, reads: *PickedReads, kind: ModelAdmissionKind, session: *const change_ring.Id, facts: *SelectedRow, found: *store_access.Found) void {
-    const continuation = kind == .tool_continuation;
-    if (!continuation) reads.queueReads(reader, session);
-    reader.readInto(picked_context, .{ .session = session, .continuation = continuation }, facts, found);
+const picked_continuation = PickedContext("SELECT s.session_ref FROM session s WHERE s.session_ref=?1", "CASE WHEN s_state.queue_first IS NOT NULL THEN " ++ session_facts.first_waiting_sql ++ " END" ++ no_range_sql);
+const picked_context = PickedContext(session_facts.waiting_range_sql, "context.waiting_id,context.waiting_last,context.waiting_count,context.first_retry," ++
+    "CASE WHEN context.first_retry=context.waiting_id THEN (SELECT min(m.admission_id) FROM admission m @index(admission_session_order) " ++
+    "WHERE m.session_ref=context.session_ref AND m.turn_id IS NULL AND m.admission_id>context.waiting_id) END AS waiting_second");
+
+fn queuePicked(reader: anytype, kind: ModelAdmissionKind, session: *const change_ring.Id, facts: *SelectedRow, found: *store_access.Found) void {
+    switch (kind) {
+        .tool_continuation => reader.readInto(picked_continuation, .{ .session = session }, facts, found),
+        .message, .open_turn_message => reader.readInto(picked_context, .{ .session = session }, facts, found),
+    }
 }
 
 const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM admission m @index(admission_session_order) " ++
@@ -1654,7 +1670,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     }
     if (opening.bound != 0) {
         r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = session, .cutoff = opening.cutoff }, opening.bound);
-        positions.event(.{ .inputs_taken = .{ .through = opening.cutoff, .next = opening.next, .skills = opening.skills } });
+        positions.event(.{ .inputs_taken = .{ .through = opening.cutoff, .next = opening.next, .skills = opening.skills, .weight = opening.weight } });
     }
     if (opening.bound != 0 and opening.project) {
         r.writeCount(project_messages, .{
@@ -1780,6 +1796,7 @@ pub const AdmitModel = struct {
             .{ open_turn_context, error.SessionReadFailed },
             .{ tool_continuation_context, error.SessionReadFailed },
             .{ picked_context, error.SessionReadFailed },
+            .{ picked_continuation, error.SessionReadFailed },
         } },
         .floor_facts = .{ .branch, error.CorruptStore },
         .floor_page = .{ .paged, error.CorruptStore },
@@ -1823,7 +1840,6 @@ pub const AdmitModel = struct {
 
     input: Input,
     found: runnable_selection.Result = undefined,
-    plain: PickedReads = .{},
     owed_stop: action_domain.OwedStopOn = null,
     facts_found: store_access.Found = undefined,
     after_prepared: waiting_after_prepared.Result = undefined,
@@ -1863,7 +1879,7 @@ pub const AdmitModel = struct {
             const facts = &t.input.scratch.read.facts;
             if (t.input.picked) |session| {
                 action_domain.queueOwedStopOn(r, t.input.entry.store.links(), session, &t.owed_stop);
-                queuePicked(r, &t.plain, t.input.kind, session, facts, &t.facts_found);
+                queuePicked(r, t.input.kind, session, facts, &t.facts_found);
             } else queueSelection(r, t.input.kind, &t.found, facts, &t.facts_found);
             const prepared = t.input.preparation;
             if (prepared.phase == .ready) r.read(waiting_after_prepared, .{ .session = &prepared.selection.session.ref, .after = prepared.selection.cutoff.get() }, &t.after_prepared);
@@ -1872,7 +1888,7 @@ pub const AdmitModel = struct {
         switch (at) {
             .select => {
                 const store = t.input.entry.store;
-                if (t.input.picked != null) t.found = if (t.owed_stop != null) null else try pickedSelection(&t.plain, store.headsRead(), t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
+                if (t.input.picked != null) t.found = if (t.owed_stop != null) null else try pickedSelection(store.headsRead(), t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
                 return t.decide(r);
             },
             .floor_facts, .floor_page => {

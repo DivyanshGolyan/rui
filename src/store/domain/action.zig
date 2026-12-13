@@ -1141,7 +1141,7 @@ pub const SettleAttempt = struct {
                 });
                 positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background, .attempted = true } });
                 if (!found.background) tool_fulfillment.placeGroup(r, positions, binding.parent_operation_id, position);
-                try t.final_input.admit(r, &found.session, binding.action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
+                try t.final_input.admit(r, &found.session, binding.action_id, content_id, saved.sized(), .{ .background = found.background, .stopped = found.stopped });
                 try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
                 try turn_domain.queueContinuation(r, binding.turn_id, found.session);
                 t.input.captures.begin(&found.session);
@@ -1246,7 +1246,7 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
     r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = position, .session = found.session, .code = if (found.direct_stop) .cancelled else otherwise });
     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = true } });
     if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
-    try final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
+    try final_input.admit(r, &found.session, action_id, content_id, sized, .{ .background = found.background, .stopped = found.stopped });
     try turn_domain.queueStopCompletion(r, completion, turn_id);
     try turn_domain.queueContinuation(r, turn_id, found.session);
 }
@@ -1418,7 +1418,7 @@ pub const ResolveSelected = struct {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const content_id = try content_domain.importBytes(r, &t.content, t.input.text);
         try queueResolution(r, .{ .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, t.input.code, content_id, t.content.sized(), .call_line, found.background);
-        try t.final_input.admit(r, &found.session, t.input.selected.action_id, content_id, .{ .background = found.background, .stopped = false });
+        try t.final_input.admit(r, &found.session, t.input.selected.action_id, content_id, t.content.sized(), .{ .background = found.background, .stopped = false });
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }

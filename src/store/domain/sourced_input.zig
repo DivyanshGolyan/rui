@@ -1,3 +1,4 @@
+const Sized = @import("../../history_totals.zig").Sized;
 const std = @import("std");
 const command_domain = @import("command.zig");
 const content_string = @import("../../content_string.zig");
@@ -6,9 +7,11 @@ const rsql = @import("../rsql.zig");
 const rules = @import("../rules/rule.zig");
 const SourceKind = @import("../../source_kind.zig").SourceKind;
 
+pub const Skills = struct { count: u64, bytes: u64 };
+
 pub const Source = union(enum) {
-    person: struct { key: []const u8, skills: u32 },
-    peer: struct { key: []const u8, session: rsql.SessionHead, skills: u32 },
+    person: struct { key: []const u8, skills: Skills },
+    peer: struct { key: []const u8, session: rsql.SessionHead, skills: Skills },
     action_final: struct { key: []const u8, action_id: u64 },
     action_value: struct { key: []const u8, action_id: u64, ordinal: u64 },
 
@@ -82,16 +85,16 @@ pub const Final = struct {
     pub const State = struct { background: bool, stopped: bool };
     key_buffer: [idempotency_key.max_bytes]u8 = undefined,
 
-    pub fn admit(final: *Final, a: anytype, session: *const rsql.SessionHead, action_id: u64, content_id: u64, state: State) !void {
+    pub fn admit(final: *Final, a: anytype, session: *const rsql.SessionHead, action_id: u64, content_id: u64, sized: Sized, state: State) !void {
         if (!state.background or state.stopped) return;
         const key = std.fmt.bufPrint(&final.key_buffer, "rui.core/action-final/{d}", .{action_id}) catch unreachable;
         const digest = content_string.digest(key);
         try command_domain.queueCommand(a, key, .message, &session.ref, &digest, content_id, null, &.{ .accepted = true }, .{});
-        _ = try queue(a, session, .{ .action_final = .{ .key = key, .action_id = action_id } }, content_id);
+        _ = try queue(a, session, .{ .action_final = .{ .key = key, .action_id = action_id } }, content_id, sized);
     }
 };
 
-pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, content_id: u64) !u64 {
+pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, content_id: u64, sized: Sized) !u64 {
     const admission_id = try a.identity(.admission_id);
     const positions = try a.positions(target.*);
     const position = try positions.take(1);
@@ -132,12 +135,12 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .sender = peer.session,
         }),
     }
-    const skills: u64 = switch (source) {
+    const skills: Skills = switch (source) {
         .person => |person_source| person_source.skills,
         .peer => |peer| peer.skills,
-        .action_final, .action_value => 0,
+        .action_final, .action_value => .{ .count = 0, .bytes = 0 },
     };
-    positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second(), .skills = skills } });
+    positions.event(.{ .input_admitted = .{ .admission = admission_id, .at = try a.second(), .skills = skills.count, .weight = .{ .bytes = sized.bytes, .parts = @intFromBool(sized.part), .skill_bytes = skills.bytes } } });
     switch (source) {
         .person, .peer => positions.messageAdmitted(),
         .action_final, .action_value => {},

@@ -137,7 +137,7 @@ pub const ExpireOne = struct {
             try action.endHeld(r, &t.final_input, action_id, held, t.completion, content_id, t.content.sized(), .indeterminate);
         } else {
             try action.queueResolution(r, .{ .action_id = action_id, .parent_operation_id = waiting.parent_operation_id.get(), .turn_id = waiting.turn_id.get() }, waiting.session, .failed, content_id, t.content.sized(), .call_line, waiting.background);
-            try t.final_input.admit(r, &waiting.session, action_id, content_id, .{ .background = waiting.background, .stopped = false });
+            try t.final_input.admit(r, &waiting.session, action_id, content_id, t.content.sized(), .{ .background = waiting.background, .stopped = false });
         }
         app_call.endWait(r, action_id, waiting.session);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
