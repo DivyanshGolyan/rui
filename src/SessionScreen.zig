@@ -228,6 +228,7 @@ const Memory = struct {
     used: usize = 0,
     peak: usize = 0,
     const limit = 32 * 1024 * 1024;
+    threadlocal var testing_exhausted: ?*Memory = null;
 
     fn allocator(self: *Memory) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
@@ -240,6 +241,7 @@ const Memory = struct {
 
     fn alloc(raw: *anyopaque, length: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
         const self: *Memory = @ptrCast(@alignCast(raw));
+        if (@import("builtin").is_test and testing_exhausted == self) return null;
         if (length > limit) return null;
         const amount = charge(length);
         if (amount > limit - self.used) return null;
@@ -270,9 +272,22 @@ test "SessionScreen loans start at the latest empty feed without a prior preview
     try screen.init(io, &environ, true);
     defer screen.deinit();
     const key: feed_window.Key = .{ .position = 1 };
-    for ([_]struct { []const u8, ViewKind }{ .{ "old text\nsecond line\n", .inspection }, .{ "new\n", .action }, .{ "", .feed } }) |case| {
-        const text, const view = case;
+    const Loan = enum { first, reuse, retry, after_deinit };
+    for (std.enums.values(Loan)) |loan| {
+        switch (loan) {
+            .first, .reuse => {},
+            .retry => {
+                Memory.testing_exhausted = &screen.memory;
+                defer Memory.testing_exhausted = null;
+                try std.testing.expectError(error.OutOfMemory, screen.lend(io, &environ));
+                try std.testing.expect(!screen.live);
+                screen.deinit();
+                try std.testing.expectEqual(@as(usize, 0), screen.memory.used);
+            },
+            .after_deinit => screen.deinit(),
+        }
         try screen.lend(io, &environ);
+        try std.testing.expect(screen.live);
         try std.testing.expect(screen.anchor.following());
         try std.testing.expectEqual(ViewKind.feed, screen.view);
         try std.testing.expect(screen.consent == null and screen.action_view == null);
@@ -291,7 +306,8 @@ test "SessionScreen loans start at the latest empty feed without a prior preview
         try screen.prepare();
         try std.testing.expectEqualStrings("x", screen.shownPage().text());
         try std.testing.expectEqual(@as(Viewport.RetainedStyle, 0), screen.shownPage().styles[0]);
-        if (view == .feed) break;
+        if (loan == .after_deinit) break;
+        const text: []const u8 = if (loan == .first) "old text\nsecond line\n" else "new\n";
         screen.setWidth(.no_zwj);
         try screen.feed.append(&.{.{ .key = key, .text = .{ .bytes = text } }});
         try std.testing.expectEqualStrings(text, screen.feed.text(key).bytes);
@@ -303,7 +319,7 @@ test "SessionScreen loans start at the latest empty feed without a prior preview
         try screen.adopt(io, file, 1, false);
         try std.testing.expect(screen.actionVisible() and screen.shownPage().quotes);
         try std.testing.expectEqualStrings(text, screen.shownPage().text());
-        if (view == .inspection) try screen.showFile(io, file, .inspection);
+        if (loan == .first) try screen.showFile(io, file, .inspection);
         screen.measured(.{ .width = 20, .height = 2 }, .{});
         try screen.browsing.append("\x1b[91m\x1b[");
     }
