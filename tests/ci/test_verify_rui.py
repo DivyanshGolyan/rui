@@ -1520,9 +1520,10 @@ while True:
         self.assertIn("enter open", narrow["absent"])
         self.assertIn("+ New chat", narrow["absent"])
         failure = self.helper["frame_row_failure"]
-        tabs = "╭──── Chats  Archived ────────────── ⌕  + ──╮\n╰──── Settings ─────────────────────── 10 MB ╯"
+        tabs = "╭──── Chats  Archived ─── ⌕ Search ─ ✚ New ──╮\n╰──── Settings ─────────────────────── 10 MB ╯"
         self.assertIsNone(failure(narrow, tabs))
-        self.assertIsNone(failure(narrow, tabs.replace("⌕", "S")))
+        self.assertIsNone(failure(narrow, "+---- Chats  Archived --- S Search - + New --+"))
+        self.assertIsNotNone(failure(narrow, "╭──── Chats  Archived ────────────── ⌕  + ──╮"))
         self.assertIsNotNone(failure(narrow, " + New chat\n     Chats  Archived\n   Settings"))
         before = {**narrow, **narrow["comparison"]["before"]}
         self.assertNotIn("+ New chat", before["absent"])

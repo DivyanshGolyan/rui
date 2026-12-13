@@ -7195,6 +7195,8 @@ fn sidebarControls() !void {
         fn open(overview: *Self, ctx: *vxfw.EventContext) !void {
             _ = try overview.event(.{ .conversation = overview.opened });
             try overview.root.openSession(ctx, .{ .widget = child.widget(), .readiness = .immediate });
+            const target = overview.root.switching.?.handoff.view().visit.?;
+            overview.root.visit(.{ .bound = overview.visits.bind(target, &overview.opened).? });
         }
     };
     const rig = try openListed();
