@@ -11541,7 +11541,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
     };
     const expected_marks = [_][]const u8{ "○", "◌", "◝", "◝", "◝", "●", "◝", " ", "×", "▪" };
     const expected_ascii = [_][]const u8{ "o", ":", "*", "*", "*", "?", "*", " ", "x", "#" };
-    for (kind_cases, 0..) |case, kind| for (ages) |age| for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |sidebar| for ([_]bool{ false, true }) |unicode_marks| {
+    for (kind_cases, 0..) |case, kind| for (ages) |age| for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |conversing| for ([_]bool{ false, true }) |unicode_marks| {
         var work = case.state;
         switch (work) {
             inline else => |*value| value.since = test_now_s - age.seconds,
@@ -11549,7 +11549,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         if (work == .retrying) work.retrying.due_at_ms = (test_now_s + 120) * 1000;
         var state = try opened(&.{session("aaaaaa", work, .{ .label = "Domain row", .yours = true })});
         defer testRelease(&state);
-        if (sidebar) state.conversing = "aaaaaa".*;
+        if (conversing) state.conversing = "aaaaaa".*;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const caps: Caps = .{ .unicode = unicode_marks };
@@ -11576,11 +11576,14 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         }
         try std.testing.expect(std.mem.indexOf(u8, text, "✓") == null);
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, text));
-        const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, true, width, caps)).segments);
-        try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, tabs, "Chats").?);
-        try std.testing.expect(std.mem.endsWith(u8, tabs, if (!sidebar and width >= 37) (if (caps.unicode) "✚ New " else "+ New ") else if (caps.unicode) "✚ " else "+ "));
-        try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, tabs));
-        try std.testing.expect(std.mem.indexOf(u8, tabs, "New chat") == null);
+        for ([_]bool{ false, true }) |sidebar| {
+            state.sidebar = if (sidebar) test_sidebar_days else null;
+            const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, true, width, caps)).segments);
+            try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, tabs, "Chats").?);
+            try std.testing.expect(std.mem.endsWith(u8, tabs, if (!sidebar and width >= 37) (if (caps.unicode) "✚ New " else "+ New ") else if (caps.unicode) "✚ " else "+ "));
+            try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, tabs));
+            try std.testing.expect(std.mem.indexOf(u8, tabs, "New chat") == null);
+        }
     };
 }
 

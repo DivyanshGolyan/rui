@@ -2,6 +2,61 @@ const std = @import("std");
 const reader_policy = @import("session_reading.zig");
 const Asked = reader_policy.Asked;
 
+pub const Visible = enum { none, list, chat };
+
+pub const Handoff = struct {
+    pub const Origin = union(enum) { list, prospect, chat: [@import("session_id.zig").bytes]u8 };
+    origin: Origin,
+    rejected: bool = false,
+    pasting: bool = false,
+
+    pub fn start(visible: Visible, from: ?[@import("session_id.zig").bytes]u8) ?Handoff {
+        return .{ .origin = switch (visible) {
+            .none => return null,
+            .list => .list,
+            .chat => if (from) |id| .{ .chat = id } else .prospect,
+        } };
+    }
+
+    pub const View = struct {
+        destination_on_cancel: Origin,
+        list_visible: bool,
+        show_rejection: bool,
+        can_publish: bool,
+    };
+
+    pub fn view(self: Handoff) View {
+        return .{
+            .destination_on_cancel = self.origin,
+            .list_visible = self.origin == .list,
+            .show_rejection = self.rejected,
+            .can_publish = !self.pasting,
+        };
+    }
+
+    pub const Input = union(enum) { paste_start, paste_end, key: ?@import("app_input.zig").Intent, pointer: bool, other };
+    pub const Effect = enum { cancel, reject, drain, ignore, list, pass };
+
+    pub fn route(self: *Handoff, input: Input) Effect {
+        switch (input) {
+            .other => return .pass,
+            .pointer => |in_list| return if (self.origin == .list) .list else if (in_list) .pass else .ignore,
+            .paste_start => self.pasting = true,
+            .paste_end => {
+                self.pasting = false;
+                return .drain;
+            },
+            .key => |intent| if (!self.pasting) if (intent) |action| switch (action) {
+                .escape => return .cancel,
+                .exit, .overview => return .pass,
+                .next, .previous => {},
+            },
+        }
+        self.rejected = true;
+        return .reject;
+    }
+};
+
 pub fn Opening(comptime Target: type, comptime Key: type) type {
     return struct {
         const Self = @This();
@@ -11,10 +66,12 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
         queued: union(enum) { none, ready: Request } = .none,
         reading: ?Request = null,
         reveal: union(enum) { none, queued: Key, reading: Asked } = .none,
+        interrupted: bool = false,
         generation: u64 = 0,
         sent: u64 = 0,
 
         pub const Event = union(enum) {
+            permission,
             dropped,
             reveal: Key,
             scrolled,
@@ -44,11 +101,13 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
                 else => false,
             };
             if (newer_ask) {
+                self.interrupted = false;
                 self.generation += 1;
                 self.queued = .none;
                 self.reveal = .none;
             }
             switch (event) {
+                .permission => self.interrupted = self.reveal != .none,
                 .dropped, .scrolled => {},
                 .message_sent => self.sent += 1,
                 .reveal => |key| self.reveal = .{ .queued = key },
@@ -73,6 +132,7 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
                 },
                 .reveal_settled => |completed| {
                     if (self.reveal != .reading) return .none;
+                    self.interrupted = false;
                     const reveal_asked = self.reveal.reading;
                     self.reveal = .none;
                     if (completed) |now| if (reader_policy.answerShows(reveal_asked, now)) return .show_reveal;

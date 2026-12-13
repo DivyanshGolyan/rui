@@ -168,7 +168,6 @@ live: struct {
 unseen: feed_reads.Unseen = .{},
 open_group: @import("activity_group.zig").OpenGroup = .{},
 asks: Asks = .{},
-interrupted_reveal: ?u64 = null,
 presence: departure.Presence = .here,
 notice: session_chrome.Board(notice_capacity) = .{},
 clear_arm: session_keys.ClearArm = .{},
@@ -1585,7 +1584,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
         if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.screen.showFile(self.init.io, self.files.action, .action);
-        if (self.asks.reveal != .none) self.interrupted_reveal = self.asks.generation;
+        _ = self.asks.update(.permission);
         self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input().invalidateClipboardDestination();
         self.app_input.permission = &self.app_card;
@@ -1666,7 +1665,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     const finding = struct {
         const line: vxfw.Text = .{ .text = "Finding message…" };
     };
-    self.app_body.shown = if (screen.view != .feed) self.app_document.widget() else if (self.asks.reveal != .none and self.interrupted_reveal == self.asks.generation) finding.line.widget() else self.app_content.widget();
+    self.app_body.shown = if (screen.view != .feed) self.app_document.widget() else if (self.asks.interrupted) finding.line.widget() else self.app_content.widget();
     const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
     const list_visible = self.app_hooks.root.listVisible();
     const keyboard = self.app_hooks.root.input().draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());

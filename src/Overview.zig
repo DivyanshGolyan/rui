@@ -598,10 +598,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 ctx.redraw = true;
             }
             if (host_facts.Changed.of(before, self.tickSeen()) or self.wantsFrame()) ctx.redraw = true;
-            const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
-            if (self.root.switching == null) if (self.title.next(open, self.state.needsYou(), .of(self.caps.drawsUnicode()))) |text| {
-                try ctx.setTitle(text);
-            };
+            if (self.nextTitle()) |text| try ctx.setTitle(text);
         },
         .key_press, .paste_start, .paste_end => try appKey(self, ctx, input, .{
             .under = if (self.root.input.settingsOpen()) .settings else .main,
@@ -611,14 +608,16 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
 }
 
+fn nextTitle(self: *Self) ?[]const u8 {
+    if (self.root.switching != null) return null;
+    const open = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
+    return self.title.next(open, self.state.needsYou(), .of(self.caps.drawsUnicode()));
+}
+
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery: app_input.Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.root.switching != null and !delivery.pasted and input == .key_press and keypress.named(input.key_press) == .escape) {
-        self.follow = .{ .return_to = self.switchOrigin() };
-        if (self.app_session) |left| if (left.frontend) |frontend| return frontend.cancelOpening(ctx);
-        if (self.follow.return_to != null) return self.followNext(ctx, null);
-        self.cancelOpen();
-        return;
+        return self.cancelDestination(ctx);
     }
     switch (overview_search.route(.{
         .open = delivery.under == .main and self.search.presentation() != null,
@@ -680,17 +679,18 @@ pub fn failSearch(self: *Self, asked: overview_search.Work) bool {
 }
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
-    self.cancelOpen();
+    try self.cancelDestination(ctx);
     const effect = self.search.step(.close);
     self.search_editor = .init(&.{});
     if (effect.focus_chat and self.root.session != null) try self.root.focusChat(ctx);
 }
 
-fn openSearch(self: *Self) void {
+fn openSearch(self: *Self, ctx: *vxfw.EventContext) !void {
+    const in_front = if (self.root.switching != null) !self.holdingList() else view.Scene.chatInFront(self.root.session != null, self.root.input.listFocused());
+    try self.cancelDestination(ctx);
     if (self.search.presentation() != null) return;
-    self.cancelOpen();
     self.search_editor = .initLocked(&self.search_bytes, .line_refusals_release);
-    _ = self.search.step(.{ .open = view.Scene.chatInFront(self.root.session != null, self.root.input.listFocused()) });
+    _ = self.search.step(.{ .open = in_front });
 }
 
 fn searchPress(input: vxfw.Event) overview_search.Press {
@@ -855,12 +855,11 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (click == .search) {
-        try self.cancelListDestination(ctx);
         const View = enum { search };
         switch (disclosure.press(View, if (self.search.presentation() != null) .search else null, .search)) {
             .close => try self.closeSearch(ctx),
             .open => {
-                self.openSearch();
+                try self.openSearch(ctx);
                 try self.root.focusSearch(ctx);
             },
         }
@@ -903,8 +902,7 @@ fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void
 
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     const destination = next orelse return;
-    if (destination == .open_search) try self.cancelListDestination(ctx);
-    if (destination != .open and destination != .focus_chat) self.cancelOpen();
+    if (destination != .open and destination != .focus_chat and destination != .open_search) self.cancelOpen();
     switch (destination) {
         .leave => {
             self.root.closePresentations();
@@ -912,7 +910,7 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
         },
         .open_settings => try self.root.openSettings(ctx),
         .open_search => {
-            self.openSearch();
+            try self.openSearch(ctx);
             try self.root.focusSearch(ctx);
         },
         .choose_startup_model => |provider| {
@@ -978,16 +976,25 @@ fn stepOpen(self: *Self, change: view.Opening.Change) view.Opening.Operation {
     return decision.action;
 }
 
-fn cancelListDestination(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (!self.root.holdingList()) return;
-    self.follow = .{};
-    if (self.app_session) |left| if (left.frontend) |frontend| return frontend.cancelOpening(ctx);
-    self.cancelOpen();
+fn cancelDestination(self: *Self, ctx: *vxfw.EventContext) !void {
+    const origin = if (self.root.switching) |pending| pending.handoff.view().destination_on_cancel else return self.cancelOpen();
+    self.follow = .{ .return_to = self.switchOrigin() };
+    if (self.app_session) |left| {
+        if (left.frontend) |frontend| try frontend.cancelOpening(ctx);
+        if (self.app_session != null) return;
+    } else if (origin == .chat) {
+        return self.followNext(ctx, null);
+    } else self.cancelOpen();
+    if (origin == .prospect) try self.openComposer(ctx, .kept);
+}
+
+fn holdingList(self: *const Self) bool {
+    return if (self.root.switching) |pending| pending.handoff.view().list_visible else false;
 }
 
 fn switchOrigin(self: *Self) ?view.Reference {
-    return switch (self.root.switching.?.origin) {
-        .list => null,
+    return switch (self.root.switching.?.handoff.view().destination_on_cancel) {
+        .list, .prospect => null,
         .chat => |reference| reference,
     };
 }
@@ -1234,7 +1241,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
     _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
     const left = &self.app_session.?;
     const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;
-    if (from == null) if (self.prospect) |*retained| {
+    if (from == null and self.follow.pending == null) if (self.prospect) |*retained| {
         _ = try self.event(.{ .prospect = .{ .left = .{ .empty = retained.empty() } } });
     };
     left.ended = outcome;
@@ -1579,8 +1586,8 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const self: *Self = @ptrCast(@alignCast(raw));
     const footer = try ctx.arena.create(@import("widgets/Footer.zig"));
     const messages = @import("session_notice.zig");
-    const status: ?@import("marks.zig").Say = if (self.root.holdingList())
-        (if (self.root.switching.?.rejected) messages.switch_input else .quiet(messages.opening_not_ready.words))
+    const status: ?@import("marks.zig").Say = if (self.holdingList())
+        (if (self.root.switching.?.handoff.view().show_rejection) messages.switch_input else .quiet(messages.opening_not_ready.words))
     else
         view.footerNotice(&self.state);
     footer.* = .{
@@ -1628,7 +1635,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .whole = part == .whole,
         .first_run_sign_in = self.signInIsFirstRun(),
         .hides_overview = self.state.hidesOverview(),
-        .chat_open = self.root.session != null and !self.root.holdingList(),
+        .chat_open = self.root.session != null and !self.holdingList(),
         .list_focused = self.root.input.listFocused(),
         .on_settings_row = self.root.input.onSettingsRow(),
         .settings_chosen = self.state.selection() == .settings,
@@ -1648,7 +1655,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .list_focused = self.root.input.listFocused() and !self.root.input.onSettingsRow(),
         .card = card != null,
         .host_line = host != null,
-        .pending_footer = self.root.holdingList(),
+        .pending_footer = self.holdingList(),
     } });
     const awake_ms = self.animationMs();
     const frame = awake_ms / view.spin_interval_ms;
@@ -1822,7 +1829,6 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
     if (!std.mem.eql(u8, self.options.store, activation.store.slice())) {
         std.debug.assert(self.worker.thread == null);
         self.root.endSwitch();
-        self.root.committed = .none;
         self.signed_in_store = activation.store;
         self.options.store = self.signed_in_store.slice();
     }
@@ -5794,7 +5800,7 @@ test "Session confirmation lands the latest search match when it replaces a pend
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     defer Gate.release.store(true, .release);
-    overview.openSearch();
+    try overview.openSearch(&ctx);
     _ = overview.search.step(.{ .typed = .{ .text = "needle", .cursor = 6 } });
     const target: overview_search.Target = .{ .session = "a1b2c3".*, .position = 17, .ordinal = 2 };
     const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
@@ -10161,6 +10167,16 @@ test "search opens a chat name or exact Activity and preserves a prospective com
         } else {
             try std.testing.expectEqualDeep(@as(?@import("feed_window.zig").Key, .{ .position = target.position, .ordinal = target.ordinal }), opened.asks.reveal.queued);
         }
+        try std.testing.expect(try rig.press("blocked") == null);
+        try std.testing.expectEqualStrings("", opened.input.composition().bytes);
+        opened.reading.opening.on(.{ .landed = .opening });
+        if (!name) {
+            try std.testing.expect(opened.asks.update(.{ .reader_idle = .{ .covered = false } }) == .reveal);
+            try std.testing.expect(opened.asks.update(.{ .reveal_settled = opened.asks.asked(.feed) }) == .show_reveal);
+        }
+        var ready = try rig.shown(width, 30);
+        defer ready.deinit();
+        try std.testing.expect(overview.root.switching == null);
         try std.testing.expect(try rig.press("hello") == null);
         try std.testing.expectEqualStrings("hello", opened.input.composition().bytes);
         try std.testing.expect(try rig.press("\x13") == null);
@@ -10202,4 +10218,38 @@ test "searching for the current chat by name returns to its input without a reve
     try std.testing.expect(try rig.press("reply") == null);
     try std.testing.expectEqualStrings("reply", fixture.frontend().input.composition().bytes);
     try std.testing.expectEqualStrings("needle", overview.search.presentation().?.query);
+}
+
+test "navigation returns to the committed composer or chat on Escape and Search before and after attachment" {
+    for ([_]bool{ false, true }) |attached| for ([_]bool{ false, true }) |draft| for ([_][]const u8{ "\x1b", "\x13" }) |gesture| {
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        const rig = fixture.rig;
+        const overview = rig.overview;
+        const source = try fixture.resumeHistoricalEmpty();
+        const target = if (draft) source else try EmptySessionOwner.seedHistoricalEmpty();
+        if (draft) {
+            try fixture.leave();
+            try std.testing.expect(try rig.clickNewSession(140, 30) == null);
+            try std.testing.expect(try rig.settle() == null);
+        }
+        _ = fixture.frontend().input.append("unsent draft");
+        fixture.frontend().input.editor().setCursor(4);
+        var shown = try rig.shown(140, 30);
+        defer shown.deinit();
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        try overview.appNext(&ctx, .{ .open = .{ .reference = target } });
+        if (attached) try rig.finishOpen(&ctx);
+        try std.testing.expect(overview.root.switching != null);
+        try std.testing.expectEqual(attached, overview.app_session != null);
+        try std.testing.expect(try rig.press(gesture) == null);
+        try std.testing.expectEqual(gesture[0] == 0x13, overview.search.presentation() != null);
+        try std.testing.expect(overview.app_session != null);
+        const restored = fixture.frontend();
+        try std.testing.expectEqual(draft, restored.isDraft());
+        if (!draft) try std.testing.expectEqualStrings(&source, restored.session);
+        try std.testing.expectEqualStrings("unsent draft", restored.input.composition().bytes);
+        try std.testing.expectEqual(@as(usize, 4), restored.input.composition().cursor);
+    };
 }
