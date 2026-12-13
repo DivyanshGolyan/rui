@@ -1,0 +1,67 @@
+[
+  {
+    "name": "narrow-launch",
+    "size": "46x30",
+    "files": {
+      "png": "narrow-launch@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b055344e12957cbbd423c82d007468c30f554c",
+    "note": "Bare narrow launch opens the full overview without an open hint",
+    "cells_sha256": "9526edf9a9391b5068f0222849034e7904bcdb2d600f129466bfcf1ac912d75e"
+  },
+  {
+    "name": "search-lands-tool",
+    "size": "140x40",
+    "files": {
+      "png": "search-lands-tool@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b055344e12957cbbd423c82d007468c30f554c",
+    "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+    "cells_sha256": "9aca30131ea81cfa13508a87812bf8f42f4654639420de1816eae3cc6697f980"
+  },
+  {
+    "name": "chat-sidebar-rows",
+    "size": "140x40",
+    "files": {
+      "png": "chat-sidebar-rows@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b055344e12957cbbd423c82d007468c30f554c",
+    "note": "51e-chat-sidebar-populated",
+    "cells_sha256": "999859859b53dcfc11f00927a6db2db9a637e5adec92df8e64b1f9dbcc336e99"
+  },
+  {
+    "name": "focus-list-A",
+    "size": "140x40",
+    "files": {
+      "png": "focus-list-A@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b055344e12957cbbd423c82d007468c30f554c",
+    "note": "Ship A: focused list row, no chat caret, quiet box edge, unchanged feed.",
+    "cells_sha256": "f0893d44476dd98dd2ed2ae798d2b394fb11c1d6f8f5ac2affe4ce873e3c7627"
+  },
+  {
+    "name": "list-to-chat",
+    "size": "140x40",
+    "files": {
+      "png": "list-to-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "f3b055344e12957cbbd423c82d007468c30f554c",
+    "note": "Right on the open row returns to its retained input, without reopening the feed.",
+    "cells_sha256": "b8d3abbd908f8dbefd13570f1fd6357dd4fdfe6ad3bd0df1002638e9bca25cc2"
+  }
+]
