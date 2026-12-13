@@ -257,5 +257,69 @@ class SetupFailureTest(unittest.TestCase):
         self.measure("/usr/bin/false")
 
 
+class MixedWorkloadTest(unittest.TestCase):
+    def test_session_plans_are_independent_of_the_order_workers_run(self):
+        mixed = loop_cost.mixed_workload
+        left, right = mixed.Window(2), mixed.Window(2)
+        self.assertEqual(left.offsets, right.offsets)
+        self.assertNotEqual(*left.offsets)
+        left.start(0)
+        right.start(0)
+        seen = set()
+        for i in range(200):
+            a = {k: left.request(k, 4, f'{k}-{i}') for k in [0, 1]}
+            b = {k: right.request(k, 4, f'{k}-{i}') for k in [1, 0]}
+            self.assertEqual(a, b)
+            for call in a.values():
+                self.assertLess(call.first_s, call.duration_s)
+                if call.tool not in seen:
+                    seen.add(call.tool)
+                    events = loop_cost.sse_events('id', call.tool is not None, BENCH, call)
+                    items = json.loads(events[-2][6:])['response']['output']
+                    if call.tool is None:
+                        self.assertEqual(len(items), 1)
+                    else:
+                        self.assertEqual(items[1]['name'], call.tool)
+                        self.assertEqual(json.loads(items[1]['arguments']), call.arguments)
+        self.assertEqual(seen, {None, 'bash', 'skill', 'read_transcript'})
+
+    def test_window_counts_flushes_and_keeps_slow_followups_crossing_cutoff(self):
+        mixed = loop_cost.mixed_workload
+        window = mixed.Window(1)
+        window.start(10)
+        window.plans[0] = iter([mixed.Call(1, 2, 20, None, 0, 0), mixed.Call(1, 2, 20, 'bash', 0, 50)])
+        window.sent(0, window.request(0, 10, 'r1'), 10, 12)
+        window.sent(0, window.request(0, window.end - 3, 'r2'), window.end - 3, window.end - 1)
+        with self.assertRaises(ValueError):
+            window.result()
+        drain = window.request(0, window.end + 2, 'r3')
+        self.assertIsNone(drain.tool)
+        window.sent(0, drain, window.end + 2, window.end + 2)
+        result = window.result()
+        self.assertEqual(result['responses'], {'bash': 1})
+        self.assertEqual(result['turnaround_ms']['bash']['p50'], 3000)
+        window.verify('r3\tanswer\nr2\ttool_proposals\nr1\tanswer\n')
+        for invalid in ['r1\tanswer', 'r1\tanswer\nr2\tanswer\nr3\tanswer', 'r1\tanswer\nr2\ttool_proposals\nr2\ttool_proposals']:
+            with self.assertRaises(ValueError):
+                window.verify(invalid)
+
+    def test_mixed_comparison_reports_window_not_a_latency_or_regression_gate(self):
+        sample = run(profile='mixed', turns=None, window={'calls_per_s': 15, 'provider_late_ms': {'p95': 4},
+                                                      'turnaround_ms': {'bash': {'p50': 30}}})
+        row = loop_cost.per_call(sample)
+        self.assertNotIn('connection_ms_per_call', row)
+        self.assertEqual(row['bash_turnaround_ms_p50'], 30)
+        self.assertEqual(row['window_calls_per_s'], 15)
+        self.assertFalse(loop_cost.compare([sample], [sample | {'calls': 12}]).regressed)
+
+    def test_stream_pacing_and_immediate_drain_reply(self):
+        call = loop_cost.mixed_workload.Call(1, 3, 128, None, 0, 0)
+        self.assertEqual(call.delivery(20, 20, 5), (0, 21))
+        self.assertEqual(call.delivery(20, 21, 5), (1, 21.5))
+        self.assertEqual(call.delivery(20, 22.9, 5), (4, 23))
+        self.assertEqual(call.delivery(20, 23, 5), (5, None))
+        self.assertEqual(call._replace(first_s=0, duration_s=0).delivery(20, 20, 5), (5, None))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import loop_cost
+import mixed_workload
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'integration'))
 import live_engines
@@ -49,10 +50,19 @@ def check_record(record):
         raise ValueError('no MySQL conformance case passed')
 
 
-def validate(run, engine, lost=0):
+def validate(run, engine, lost=0, workload='bench'):
     if lost:
         raise ValueError('MySQL lost statement digests')
-    if (run['engine'], run['profile'], run['agents'], run['turns'], run['calls']) != (engine, 'bench', 1000, 2, 8000):
+    if (run['engine'], run['profile'], run['agents']) != (engine, workload, 1000):
+        raise ValueError(f'expected 1,000 agents running {workload} on {engine}')
+    if workload == 'mixed':
+        window = run.get('window') or {}
+        calls = window.get('calls')
+        if (run['turns'] is not None or window.get('seconds') != mixed_workload.SECONDS
+                or type(calls) is not int or type(run['calls']) is not int or not 0 < calls <= run['calls']
+                or not window.get('calls_per_s', 0) > 0):
+            raise ValueError(f'expected a complete {mixed_workload.SECONDS}-second mixed workload')
+    elif (run['turns'], run['calls']) != (2, 8000):
         raise ValueError('expected the full 8,000-call bench workload')
     if run['loop_cpu_s'] <= 0:
         raise ValueError('missing loop CPU measurement')
@@ -60,13 +70,17 @@ def validate(run, engine, lost=0):
         raise ValueError('missing CPU, statement or commit measurements')
 
 
-def metrics_settings(choice, base):
+def metrics_settings(choice, base, workload='bench'):
+    if workload not in ('bench', 'mixed'):
+        raise ValueError('expected bench or mixed workload')
+    if workload == 'mixed' and choice == 'off':
+        raise ValueError('mixed requires MySQL metrics')
     if choice == 'off':
         return {}
     if not base or choice not in ('0', '0.5', '1'):
         raise ValueError('MySQL metrics require a base SHA and added RTT of 0, 0.5 or 1 ms')
-    host, workload = loop_cost.cpu_halves()
-    return {'added_rtt_ms': float(choice), 'host_cpus': sorted(host), 'mysql_cpus': sorted(workload)}
+    host, mysql = loop_cost.cpu_halves()
+    return {'added_rtt_ms': float(choice), 'host_cpus': sorted(host), 'mysql_cpus': sorted(mysql)}
 
 
 def configure_mysql(name, settings):
@@ -102,7 +116,7 @@ def metric_directories(socket, sides):
     return metrics
 
 
-def benchmark(trees, results, name, socket, password, settings):
+def benchmark(trees, results, name, socket, password, settings, workload='bench'):
     metrics = metric_directories(socket, trees) if settings else {}
     docker_args = []
     if settings:
@@ -138,6 +152,8 @@ def benchmark(trees, results, name, socket, password, settings):
                 args.extend(['--mysql-url', url, '--mysql-sql', shlex.join(client)])
             if settings:
                 args.extend(['--mysql-metrics-dir', metrics[side]])
+            if workload == 'mixed':
+                args.extend(['--profile', workload])
             subprocess.run(args, check=True, cwd=tree)
             lost = int(server.sql("SHOW GLOBAL STATUS LIKE 'Performance_schema_digest_lost'").split()[1]) if engine == 'mysql' else 0
             runs[side] = json.loads(out.read_text())
@@ -147,23 +163,25 @@ def benchmark(trees, results, name, socket, password, settings):
                 cost = runs[side].get('mysql_cost', {})
                 if min(cost.get('round_trips', 0), cost.get('sql_bytes', 0)) <= 0:
                     raise ValueError(f'{side} missing MySQL round trips or SQL bytes')
-            validate(runs[side], engine, lost)
+            validate(runs[side], engine, lost, workload)
         comparison = loop_cost.compare([runs['base']], [runs['head']])
         report = '\n'.join(comparison.lines)
         print(report)
         (results / f'{engine}.txt').write_text(report + '\n')
-        if comparison.regressed:
+        if workload == 'bench' and comparison.regressed:
             failures.append(engine)
     if failures:
         raise SystemExit('Loop cost regressed on ' + ', '.join(failures))
 
 
-def main(head, base, test, output, mysql_added_rtt_ms='off'):
+def main(head, base, test, output, mysql_added_rtt_ms='off', workload='bench'):
     refs = revisions(head, base, test)
-    settings = metrics_settings(mysql_added_rtt_ms, base)
+    settings = metrics_settings(mysql_added_rtt_ms, base, workload)
     results = Path(output).resolve()
     results.mkdir()
     inputs = refs | settings | {'filter': test, 'driver': git('rev-parse', 'HEAD')}
+    if workload == 'mixed':
+        inputs['workload'] = workload
     (results / 'revisions.json').write_text(json.dumps(inputs) + '\n')
     trees = {side: results.parent / f'store-{side}' for side in refs}
     for side, sha in refs.items():
@@ -173,7 +191,7 @@ def main(head, base, test, output, mysql_added_rtt_ms='off'):
     name = f'rui-store-{os.getpid()}'
     with mysql_server.fixture_socket(name) as socket:
         if base:
-            benchmark(trees, results, name, socket, password, settings)
+            benchmark(trees, results, name, socket, password, settings, workload)
         else:
             store_test(trees['head'], test, results, name, socket, password)
 

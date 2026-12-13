@@ -10,6 +10,11 @@ on:
       base:
         description: Full ancestor SHA for a matched benchmark
         type: string
+      workload:
+        description: Benchmark workload (mixed requires a base SHA and MySQL metrics)
+        type: choice
+        default: bench
+        options: [bench, mixed]
       mysql_added_rtt_ms:
         description: MySQL-only metrics with added RTT in ms (both commits must support store-metrics-prefix)
         type: choice
@@ -40,12 +45,13 @@ jobs:
           HEAD_SHA: ${{ inputs.head }}
           BASE_SHA: ${{ inputs.base }}
           MYSQL_ADDED_RTT_MS: ${{ inputs.mysql_added_rtt_ms }}
+          WORKLOAD: ${{ inputs.workload }}
           STORE_FILTER: ${{ inputs.filter }}
         run: |
           set -euo pipefail
           ulimit -n 65536
           export ZIG_LOCAL_PKG_DIR="$GITHUB_WORKSPACE/zig-pkg"
-          python3 -B tests/ci/store_linux.py "$HEAD_SHA" "$BASE_SHA" "$STORE_FILTER" "$RUNNER_TEMP/store-results" "$MYSQL_ADDED_RTT_MS"
+          python3 -B tests/ci/store_linux.py "$HEAD_SHA" "$BASE_SHA" "$STORE_FILTER" "$RUNNER_TEMP/store-results" "$MYSQL_ADDED_RTT_MS" "$WORKLOAD"
       - name: Keep raw measurements and revision identities
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
