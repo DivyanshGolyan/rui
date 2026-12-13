@@ -348,7 +348,12 @@ pub const Replies = struct {
     }
 
     noinline fn replyHostInfo(self: *Replies, fd: *Reply) !void {
-        if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
+        if (!self.lifecycle.launchAllowed()) {
+            const fence = @import("host_fence.zig");
+            if (self.lifecycle.retainedCause()) |cause|
+                return replyJson(fd, 503, fence.max_bytes, fence.render, .{ self.lease.paths.store_identity.slice(), self.instance, cause });
+            return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
+        }
         const entries = self.served.items();
         if (self.usage_asks.ask(@intCast(@max(std.Io.Clock.real.now(self.io).toSeconds(), 0)))) self.lifecycle.wakeDispatch();
         const allocator = server_reply.allocatorOf(fd);

@@ -2732,7 +2732,7 @@ fn hostFacts(self: *Self) HostRead {
             .paused = host.paused,
         } },
         .unavailable => .{ .stopped = platform.StoreLease.lastStop(self.init.io, self.options.store) },
-        .owned_unavailable => .unavailable,
+        .fenced, .owned_unavailable => .unavailable,
         .incompatible => .incompatible,
         .access_failure => .unreadable,
     };

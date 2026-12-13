@@ -117,6 +117,18 @@ Save or finish work before proceeding.
 This recovery command downloads the current installer over IPv4 without changing your curl configuration or system DNS.
 The installer verifies the archive's SHA-256 digest and version before publishing it.
 
+## Recover a fenced Host
+
+When `rui host status` reports `fenced`, the Host still owns the Store and blocks new work.
+The `phase` and `detail` fields identify the first retained cleanup failure, even if the diagnostic log could not be written.
+For `Disk full (ENOSPC)`, free space on the volume that holds the Store. Leave Rui's scratch files in place.
+An `ftruncate` error names the original scratch path of an already unlinked input file.
+
+The Host retries cleanup but stays fenced because another failure may also require recovery.
+Run `rui host pause` for that Store. Wait for `retirement` to say `confirmed` or `rui host status` to report `unavailable` before running `rui host start`.
+If retirement is unconfirmed, the Host may still be waiting for cleanup. Retry a pause only with the original `--instance` printed by the command.
+Inspect saved requests before resubmitting work.
+
 ## Pause the Host
 
 `host pause` shuts the Host down and interrupts all work in the selected Store:

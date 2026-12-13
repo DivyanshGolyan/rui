@@ -310,6 +310,7 @@ pub const Lifecycle = struct {
     intake_wake: ?std.posix.fd_t = null,
     launch_mutex: std.Io.Mutex = .init,
     diagnostics: ?*HostDiagnostics = null,
+    retained: ?@import("host_fence.zig").Cause = null,
     echo_fenced: bool = false,
     store_redo: ?*const std.atomic.Value(bool) = null,
 
@@ -343,14 +344,27 @@ pub const Lifecycle = struct {
     }
 
     fn fence(self: *Lifecycle, target: Phase, phase: []const u8, err: anyerror) FenceLine {
+        return self.fenceDetail(target, phase, err, @errorName(err));
+    }
+
+    pub fn retainedCause(self: *Lifecycle) ?@import("host_fence.zig").Cause {
+        self.launch_mutex.lockUncancelable(self.io);
+        defer self.launch_mutex.unlock(self.io);
+        return if (self.phase.load(.monotonic) == .fenced) self.retained else null;
+    }
+
+    fn fenceDetail(self: *Lifecycle, target: Phase, phase: []const u8, err: anyerror, detail: []const u8) FenceLine {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
         const echo = err == error.StoreFenced;
         const line = fenceLine(self.phase.load(.monotonic), target, echo, self.echo_fenced);
         if (line == .none) return .none;
-        if (line == .first) self.phase.store(target, .release);
+        if (line == .first) {
+            if (target == .fenced) self.retained = .init(phase, detail);
+            self.phase.store(target, .release);
+        }
         self.echo_fenced = echo;
-        if (self.diagnostics) |writer| writer.recordAs(@tagName(target), phase, @errorName(err));
+        if (self.diagnostics) |writer| writer.recordAs(@tagName(target), phase, detail);
         return line;
     }
 
@@ -438,9 +452,13 @@ pub const Lifecycle = struct {
     }
 
     pub fn retainDispatchFence(self: *Lifecycle, phase: []const u8, err: anyerror) void {
+        self.retainFailure(phase, err, @errorName(err));
+    }
+
+    pub fn retainFailure(self: *Lifecycle, phase: []const u8, err: anyerror, detail: []const u8) void {
         if (self.redoing()) return;
-        _ = self.fence(.fenced, phase, err);
-        stderr.print("rui: dispatch fenced after {s} failure: {s}\nNew work is blocked; retained cleanup is still owned. Inspect saved requests; do not resubmit uncertain work.\n", .{ phase, @errorName(err) });
+        if (self.fenceDetail(.fenced, phase, err, detail) == .none) return;
+        stderr.print("rui: dispatch fenced after {s} failure: {s}\nNew work is blocked; retained cleanup is still owned. Inspect saved requests; do not resubmit uncertain work.\n", .{ phase, detail });
     }
 
     pub fn wakeListener(self: *Lifecycle) void {
@@ -1532,6 +1550,27 @@ test "SH-124 Host phases only move forward and the phase readers follow them" {
             try std.testing.expectEqual(later == .ending or later == .stopping, lifecycle.executionEnding());
         }
     }
+}
+
+test "retained cleanup keeps its first cause through competing failures and unavailable diagnostics" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var writer = try HostDiagnostics.open(io, tmp.dir, HostDiagnostics.default_cap_bytes);
+    defer writer.close();
+    try writer.dir.createDir(io, "host-1.jsonl", .default_dir);
+    var lifecycle = Lifecycle.init(io, undefined, false, null, null);
+    lifecycle.attachDiagnostics(&writer);
+    lifecycle.retainDispatchFence("request scratch unlink", error.Unexpected);
+    try std.testing.expect(writer.failure != null);
+    lifecycle.retainDispatchFence("Bash resource reclamation", error.NoSpaceLeft);
+    const cause = lifecycle.retainedCause().?;
+    try std.testing.expectEqualStrings("request scratch unlink", cause.phase.slice());
+    try std.testing.expectEqualStrings("Unexpected", cause.detail.slice());
+    try std.testing.expect(!lifecycle.launchAllowed());
+    lifecycle.fenceDispatch("Store commit", error.StoreFenced);
+    try std.testing.expect(lifecycle.retainedCause() == null);
+    try std.testing.expect(lifecycle.stopping());
 }
 
 test "SH-129 a StoreFenced echo that fences first still leaves the cause its line, once" {
