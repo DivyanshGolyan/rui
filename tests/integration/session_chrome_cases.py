@@ -356,6 +356,57 @@ def search_landing_case():
             proxy.close()
         chrome.leave(master, caller)
 
+        def hold_confirmation(record):
+            if target.encode() in record:
+                captured.set()
+                return release.wait(30)
+            return True
+
+        for origin, cancel, gate in ((source, True, hold_confirmation), (source, True, hold_reveal),
+                                     (target, True, hold_reveal), (target, False, hold_reveal)):
+            body = "sourcebody" if origin == source else "recent9"
+            master, caller, _ = chrome.open(origin, lambda frame: body in frame, columns=75, height=28)
+            chrome.frame(master, b"LEFT", lambda frame: composing(frame, "LEFT"))
+            chrome.frame(master, b"\x13historicalneedle", lambda frame: "Assistant · historicalneedle" in frame)
+            captured.clear()
+            release.clear()
+            route = "/v1/inspect-session" if gate is hold_confirmation else "/v1/activity-page"
+            proxy = canonical_fixture.ReplyProxy(chrome.host, route, lambda response: response, before_forward=gate)
+            try:
+                capture = terminal_capture(master)
+                frames = []
+                capture.listener = lambda frame, *_: frames.append(frame)
+                chrome.send_while_held(master, b"\r")
+                fixture.wait_for(draining(master, captured.is_set), "compact historical selection held")
+                chrome.send_while_held(master, b"IGNORED" if cancel else b"\x1b[200~")
+                fixture.wait_for(draining(master, lambda: "Input ignored" in capture.completed or "recent9" in capture.completed), "pending input notice")
+                assert frames and all("Assistant · historicalneedle" in frame and "recent9" not in frame for frame in frames), \
+                    "compact reveal exposed the old viewport before the hit"
+                if cancel:
+                    chrome.send_while_held(master, ESCAPE)
+                    fixture.wait_for(draining(master, lambda: capture.frame.visible and "Input ignored" not in capture.completed),
+                                     "Search regained the caret")
+                release.set()
+                if not cancel:
+                    chrome.send_while_held(master, b"PASTED\x1b[201~")
+                chrome.await_release(master)
+                assert not proxy.mutations and all("IGNORED" not in frame and "PASTED" not in frame for frame in frames)
+                if origin == source:
+                    chrome.frame(master, b"EDIT", lambda frame: "historicalneedleEDIT" in frame)
+                    assert capture.frame.visible, "restored Search must own the terminal cursor"
+                elif cancel:
+                    assert all("Assistant · historicalneedle" in frame for frame in frames)
+                    restored = chrome.frame(master, ESCAPE, lambda frame: composing(frame, "LEFT"))
+                    assert "recent9" in restored and "historicalneedle" not in restored
+                else:
+                    assert "historicalneedle" in capture.completed and composing(capture.completed, "LEFT")
+                if origin == target:
+                    chrome.frame(master, b"OK", lambda frame: composing(frame, "LEFTOK"))
+            finally:
+                release.set()
+                proxy.close()
+            chrome.leave(master, caller)
+
 
 def compact_navigation_case():
     replies = [fixture.sse_answer(label, "reason-" + label, "message-" + label, label + " body")[0]

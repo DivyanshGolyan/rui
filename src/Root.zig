@@ -17,6 +17,8 @@ const focus_place = @import("focus_place.zig");
 const chat_open = @import("chat_open.zig");
 const Switch = struct {
     handoff: chat_open.Handoff,
+    projection: chat_open.Projection = .{},
+    permission_row: ?focus_place.Rect = null,
     arena: std.heap.ArenaAllocator,
     cells: []const vaxis.Cell = &.{},
     size: vxfw.Size = .{ .width = 0, .height = 0 },
@@ -50,6 +52,7 @@ const PointerRegion = struct {
     }
 };
 pub const Projection = app_input.Projection;
+pub const PermissionSelector = struct { widget: vxfw.Widget, origin: vxfw.RelativePoint };
 pub const FocusOwner = struct {
     context: *anyopaque,
     changed: *const fn (*anyopaque) void,
@@ -58,6 +61,7 @@ pub const FocusOwner = struct {
     cancel_pointer: ?*const fn (*anyopaque) void = null,
     accepts_tab: ?*const fn (*anyopaque) bool = null,
     modal: ?*const fn (*anyopaque) bool = null,
+    permission_selector: ?*const fn (*anyopaque) ?PermissionSelector = null,
     cover: ?*const fn (*anyopaque) ?vxfw.Widget = null,
     candidates: *const fn (*anyopaque, *[std.enums.values(app_input.Target).len]Candidate) Projection,
     clipboard: ?struct {
@@ -68,7 +72,7 @@ pub const FocusOwner = struct {
 
 pub const Readiness = union(enum) {
     immediate,
-    staged: *const fn (*anyopaque) bool,
+    staged: *const fn (*anyopaque, ?@import("overview_search.zig").Activity) chat_open.Landing,
 };
 
 pub const Attachment = struct {
@@ -171,7 +175,17 @@ pub const Link = struct {
 
     pub fn sessionMain(self: Link) bool {
         const shown = self.root();
-        return app_input.mainPane(shown.input, shown.session != null, app_input.sideBySide(shown.size.width)) == .session;
+        return shown.switching == null and shown.chooseLayout(.front).pane == .session;
+    }
+
+    pub fn temporaryPermission(self: Link) bool {
+        const pending = self.root().switching orelse return false;
+        return pending.projection.showing() == .permission;
+    }
+
+    pub fn canInstall(self: Link) bool {
+        const shown = self.root();
+        return shown.input.onMain() and !shown.input.inPaste() and shown.residentMatches();
     }
 
     pub fn listVisible(self: Link) bool {
@@ -192,14 +206,24 @@ pub const Link = struct {
 };
 
 pub fn listVisible(self: *const Self) bool {
-    return self.size.width > 0 and self.size.height > 0 and self.chooseLayout().showsList();
+    return self.size.width > 0 and self.size.height > 0 and self.chooseLayout(.front).showsList();
 }
 
 const Layout = app_input.Layout;
 
-fn chooseLayout(self: *const Self) Layout {
+fn chooseLayout(self: *const Self, plane: enum { front, background }) Layout {
     std.debug.assert(!self.input.signInOpen() or self.sign_in != null);
-    return app_input.layout(self.input, self.session != null, app_input.sideBySide(self.size.width));
+    const wide = app_input.sideBySide(self.size.width);
+    if (plane == .front and !self.input.onMain()) return app_input.layout(self.input, self.session != null, wide);
+    if (self.switching) |pending| switch (pending.projection.showing()) {
+        .publish => {},
+        .permission => return .{ .split = wide, .pane = .session },
+        .held => return if (self.holdingList())
+            .{ .split = false, .pane = .overview }
+        else
+            .{ .split = wide, .pane = .session },
+    };
+    return app_input.drawnLayout(self.input, self.session != null, wide);
 }
 
 fn closeMainPresentation(self: *Self) void {
@@ -271,7 +295,7 @@ pub fn closeSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 pub fn signedIn(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (self.switching == null) self.committed = .none;
+    self.recordFrame(.none);
     try self.navigate(ctx, .signed_in);
 }
 
@@ -314,7 +338,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
         }
     };
     if (effects.focus) |focus| try ctx.requestFocus(switch (focus) {
-        .main => self.session orelse self.overview,
+        .main => self.session orelse if (self.input.listCaret() and self.search != null and self.search.?.presentation() != null) self.widget() else self.overview,
         .list => self.widget(),
         .settings => self.settings_page.widget(),
         .sign_in => self.sign_in.?,
@@ -362,12 +386,14 @@ pub fn endSwitch(self: *Self) void {
 pub fn beginSwitch(self: *Self, gpa: std.mem.Allocator, vx: *vaxis.Vaxis, from: ?[@import("session_id.zig").bytes]u8) !void {
     if (self.switching != null or !self.input.onMain()) return;
     const handoff = chat_open.Handoff.start(self.committed, from) orelse return;
+    self.focus_frame = .{};
+    self.pointer_regions = @splat(null);
     self.clipboard_target = null;
     self.tickets.supersede(.clipboard_paste);
     self.switching = .{ .arena = .init(gpa), .handoff = handoff };
     errdefer self.endSwitch();
     const pending = &self.switching.?;
-    if (pending.handoff.view().list_visible) return;
+    if (self.committed != .chat) return;
     try self.captureCells(vx, pending);
 }
 
@@ -397,18 +423,52 @@ fn captureCells(self: *Self, vx: *vaxis.Vaxis, pending: *Switch) !void {
     pending.size = .{ .width = width, .height = last.height };
 }
 
-fn canPublish(self: *Self) bool {
-    if (self.switching == null or self.input.inPaste()) return false;
-    const session = self.session orelse return false;
+pub fn visit(self: *Self, change: chat_open.VisitEvent) void {
+    if (self.switching) |*pending| pending.projection.update(&pending.handoff, change);
+}
+
+fn residentMatches(self: *const Self) bool {
+    const pending = self.switching orelse return true;
+    return pending.projection.matches(pending.handoff);
+}
+
+fn landing(self: *const Self) chat_open.Landing {
+    if (self.switching == null or !self.residentMatches()) return .waiting;
+    const session = self.session orelse return .waiting;
+    const target = self.switching.?.handoff.view().visit orelse return .waiting;
+    const activity = target.activity();
     return switch (self.session_readiness) {
-        .immediate => true,
-        .staged => |ready| ready(session.userdata),
+        .immediate => if (activity == null) .ready else .unavailable,
+        .staged => |report| report(session.userdata, activity),
     };
 }
 
+pub fn holdingList(self: *const Self) bool {
+    const pending = self.switching orelse return false;
+    return pending.projection.holdsList(pending.handoff, app_input.sideBySide(self.size.width));
+}
+
+pub fn switchNotice(self: *const Self, arena: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
+    const pending = self.switching orelse return null;
+    if (pending.projection.showing() != .held) return null;
+    if (self.landing() == .unavailable) {
+        const failed = pending.handoff.view().visit orelse return null;
+        return try std.fmt.allocPrint(arena, "{s} unavailable. ctrl+r retry  Esc cancel", .{&failed.destination()});
+    }
+    return if (pending.handoff.view().show_rejection) @import("session_notice.zig").switch_rejection else null;
+}
+
 pub fn restoreSwitchFocus(self: *Self, ctx: *vxfw.EventContext) !void {
-    if (!self.canPublish()) return;
-    if (self.input.onMain() and self.input.mainFocused()) if (self.session) |session| try ctx.requestFocus(session);
+    if (!self.input.onMain() or self.input.inPaste()) return;
+    const pending = self.switching orelse return;
+    switch (self.landing()) {
+        .waiting, .unavailable => if (pending.projection.showing() != .permission) return,
+        .permission => if (pending.projection.allowed(.permission) == .permission) return else try ctx.requestFocus(self.session.?),
+        .ready => switch (pending.handoff.view().visit.?.requestedFocus()) {
+            .chat => try ctx.requestFocus(self.session.?),
+            .list, .search => try ctx.requestFocus(self.widget()),
+        },
+    }
     ctx.redraw = true;
 }
 
@@ -420,18 +480,19 @@ fn drawSwitch(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const self: *Self = @ptrCast(@alignCast(raw));
     const pending = &self.switching.?;
     const size = ctx.max.size();
+    const notice = try self.switchNotice(ctx.cell_arena);
     if (std.meta.eql(pending.size, size)) {
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.switchingPane(), size);
         @memcpy(surface.buffer, pending.cells);
-        if (pending.handoff.view().show_rejection and size.height > 0) {
-            const words = @import("session_notice.zig").switch_rejection;
+        if (notice) |words| {
+            if (size.height == 0) return surface;
             for (surface.buffer[0..size.width], 0..) |*cell, i| {
                 cell.* = .{ .char = .{ .grapheme = if (i < words.len) words[i..][0..1] else " " }, .style = .{ .reverse = true } };
             }
         }
         return surface;
     }
-    const loading: vxfw.Text = .{ .text = if (pending.handoff.view().show_rejection) @import("session_notice.zig").switch_rejection else glyphs.text(self.appCaps().drawsUnicode(), "Opening…") };
+    const loading: vxfw.Text = .{ .text = notice orelse glyphs.text(self.appCaps().drawsUnicode(), "Opening…") };
     var surface = try loading.widget().draw(ctx);
     surface.widget = self.switchingPane();
     return surface;
@@ -442,6 +503,7 @@ pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
     self.focus_frame = .{};
     self.pointer_regions = @splat(null);
     self.session = null;
+    self.visit(.unbound);
     self.session_keys = null;
     self.session_readiness = .immediate;
     self.session_focus = null;
@@ -450,12 +512,48 @@ pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
     ctx.redraw = true;
 }
 
+fn routeSwitchControl(self: *Self, ctx: *vxfw.EventContext, routed: vxfw.Event) !bool {
+    const projection = self.switching.?.projection;
+    const controls = projection.allowed(self.landing());
+    if (routed == .mouse) {
+        if (projection.showing() == .permission or self.switching.?.permission_row != null) {
+            if (self.sidebar.geometry().regionAt(routed.mouse) == .lhs) return true;
+            if (controls == .permission) if (self.switching.?.permission_row) |row| {
+                if (row.contains(routed.mouse.row, routed.mouse.col)) return true;
+            };
+            ctx.consumeEvent();
+            return true;
+        }
+        return controls == .search and self.holdingList();
+    }
+    if (routed != .key_press) return false;
+    const keypress = @import("keypress.zig");
+    const key = keypress.named(routed.key_press);
+    switch (controls) {
+        .none => return false,
+        .retry => if (key != .ctrl_r) return false,
+        .search => if (!self.input.listFocused()) return false,
+        .permission => {
+            if (key != .left and key != .right and !keypress.isEnter(routed.key_press)) return false;
+            try self.apply(ctx, .{ .route = .{ .session = .{ .under = .main, .pasted = false, .list_origin = false } } }, routed);
+            ctx.consumeAndRedraw();
+            return true;
+        },
+    }
+    try self.apply(ctx, .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .list_origin = controls == .search } } }, routed);
+    ctx.consumeAndRedraw();
+    return true;
+}
+
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.settle) |*settle| if (routed == .key_press and settle.state.take(routed.key_press.codepoint)) {
         ctx.consumeEvent();
         return;
     };
+    if (self.switching != null and self.input.onMain() and !self.input.inPaste()) {
+        if (try self.routeSwitchControl(ctx, routed)) return;
+    }
     if (self.switching != null or self.input.inPaste()) {
         const input: chat_open.Handoff.Input = switch (routed) {
             .mouse => |mouse| .{ .pointer = self.sidebar.geometry().regionAt(mouse) == .lhs },
@@ -534,7 +632,7 @@ fn mouseInput(self: *const Self, mouse: vaxis.Mouse) app_input.Input.Mouse {
             .divider => .divider,
             .rhs => .chat,
         } else null,
-        .list_pane = self.chooseLayout().pane == .overview,
+        .list_pane = self.chooseLayout(.front).pane == .overview,
     };
     return pointer.mouse();
 }
@@ -597,8 +695,8 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 fn focusOwner(self: *const Self) ?FocusOwner {
-    if (self.switching != null) return null;
-    return if (self.chooseLayout().pane == .session) self.session_focus else null;
+    if (self.switching) |pending| if (pending.projection.showing() != .publish) return null;
+    return if (self.chooseLayout(.front).pane == .session) self.session_focus else null;
 }
 
 fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
@@ -701,51 +799,134 @@ test "SUI-4 split pane focus dims only the inactive chat or sidebar" {
     try std.testing.expect(containsWidget(frame.children[0].surface, root.settings_page.widget()));
 }
 
+fn drawSplit(self: *Self, ctx: vxfw.DrawContext, pane: vxfw.Widget) std.mem.Allocator.Error!vxfw.Surface {
+    self.sidebar.lhs = self.list;
+    self.sidebar.rhs = pane;
+    self.sidebar.draggable = self.switching == null and app_input.sidebarResizeAllowed(self.input, self.facts(null));
+    const card = self.settings_page.backend != null;
+    self.sidebar.resize_lhs_edge = card;
+    self.sidebar.divider = if (card) " " else "│";
+    self.sidebar.style = if (card) @import("widget_style.zig").of(self.appCaps(), .{}) else .{};
+    const surface = try self.sidebar.widget().draw(ctx);
+    if (!self.input.onMain()) self.sidebar.hide();
+    return surface;
+}
+
+fn dimInactive(self: *Self, child: vxfw.Surface) void {
+    const permission = if (self.switching) |pending| pending.projection.showing() == .permission else false;
+    const inactive = if (permission or self.input.chatKeys()) self.list else self.session.?;
+    for (child.children) |pane_surface| if (pane_surface.surface.widget.eql(inactive)) {
+        @import("surface_dim.zig").dimSurface(pane_surface.surface, self.appCaps().colourless());
+        break;
+    };
+}
+
+fn permissionRow(self: *Self, surface: vxfw.Surface) ?focus_place.Rect {
+    const owner = self.session_focus orelse return null;
+    const selector = owner.permission_selector orelse return null;
+    const card = selector(owner.context) orelse return null;
+    var rect = focus_place.find(surface, card.widget) orelse return null;
+    if (card.origin.row < 0 or card.origin.row >= rect.height or card.origin.col < 0 or card.origin.col >= rect.width) return null;
+    rect.row += card.origin.row;
+    rect.col += card.origin.col;
+    rect.width -= card.origin.col;
+    rect.height = 1;
+    return rect;
+}
+
+fn switchSurface(self: *Self, layout: Layout, surface: vxfw.Surface) chat_open.Projection.Surface {
+    const pending = &self.switching.?;
+    if (pending.projection.showing() == .permission) {
+        if (focus_place.find(surface, self.session.?) == null) return .none;
+        pending.permission_row = self.permissionRow(surface);
+        return if (pending.permission_row != null) .permission else .none;
+    }
+    if (layout.showsList() and focus_place.find(surface, if (layout.split) self.list else self.overview) != null) {
+        if (self.input.listFocused() and self.search != null and self.search.?.presentation() != null) return .search;
+        if (self.holdingList()) return .retained;
+        if (self.input.listFocused()) return .list;
+    }
+    if (pending.projection.showing() == .held) return if (focus_place.find(surface, self.switchingPane()) != null) .retained else .none;
+    return if (layout.pane == .session and focus_place.find(surface, self.session.?) != null) .chat else .none;
+}
+
+fn commitSwitch(self: *Self, layout: Layout, surface: vxfw.Surface) void {
+    const pending = if (self.switching) |*active| active else return;
+    const shown = self.switchSurface(layout, surface);
+    if (pending.projection.drawn(pending.handoff, self.input, self.landing(), shown)) self.endSwitch();
+}
+
+fn recordFrame(self: *Self, frame: chat_open.Visible) void {
+    self.committed = if (self.switching == null) frame else switch (self.committed) {
+        .chat, .transient_chat => .transient_chat,
+        .none, .list => self.committed,
+    };
+}
+
+fn visibleSession(self: *const Self) chat_open.Visible {
+    return switch (self.session_readiness) {
+        .immediate => .chat,
+        .staged => |report| if (report(self.session.?.userdata, null) == .permission) .transient_chat else .chat,
+    };
+}
+
+fn projectVisitFocus(self: *Self) void {
+    const pending = self.switching orelse return;
+    const target = pending.handoff.view().visit orelse return;
+    if (!self.input.onMain() or self.input.inPaste()) return;
+    const publish = pending.projection.showing() == .publish;
+    const request: app_input.Input = switch (target.requestedFocus()) {
+        .chat => if (publish and !self.input.draftFocused()) .focus_input else return,
+        .search => if (pending.projection.showing() != .permission and !self.input.listFocused()) .focus_search else return,
+        .list => if (publish and !self.input.listFocused()) .focus_search else return,
+    };
+    _ = app_input.step(&self.input, self.facts(null), request);
+}
+
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
     self.size = size;
     self.sidebar.hide();
+    const before = self.input;
+    if (self.switching) |*pending| {
+        pending.projection.revoke();
+        pending.permission_row = null;
+    }
+    errdefer if (self.switching) |*pending| {
+        pending.projection.revoke();
+        self.input = before;
+        self.sidebar.hide();
+    };
     var session_shown = false;
     defer if (!session_shown) {
         if (self.session_focus) |owner| if (owner.hidden_frame) |hidden| hidden(owner.context);
     };
     if (self.presentation_hold) |hold| if (hold.held(hold.context, size.width)) {
         self.settings_page.retireFrame();
-        return try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
+        const blank = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
+        self.recordFrame(.none);
+        return blank;
     };
     const signing = self.input.signInOpen();
     const covering = !self.input.onMain();
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
-    const wide = app_input.sideBySide(size.width);
-    if (!covering and size.width != 0 and size.height != 0 and self.canPublish()) self.endSwitch();
-    const switching = self.switching != null;
-    const layout = if (self.switching) |pending| (if (pending.handoff.view().list_visible) Layout{ .split = false, .pane = .overview } else Layout{ .split = wide, .pane = .session }) else app_input.drawnLayout(self.input, self.session != null, wide);
+    if (self.switching) |*pending| {
+        if (size.width != 0 and size.height != 0) {
+            pending.projection.prepare(pending.handoff, self.input, self.landing());
+            self.projectVisitFocus();
+        }
+    }
+    const publishing = if (self.switching) |pending| pending.projection.showing() == .publish else false;
+    const switching = if (self.switching) |pending| pending.projection.showing() == .held else false;
+    const layout = self.chooseLayout(.background);
     const pane = switch (layout.pane) {
         .overview => self.overview,
         .session => if (switching) self.switchingPane() else self.session.?,
         .sign_in, .settings => unreachable,
     };
-    const child = if (layout.split) split: {
-        self.sidebar.lhs = self.list;
-        self.sidebar.rhs = pane;
-        self.sidebar.draggable = !switching and app_input.sidebarResizeAllowed(self.input, self.facts(null));
-        const card = self.settings_page.backend != null;
-        self.sidebar.resize_lhs_edge = card;
-        self.sidebar.divider = if (card) " " else "│";
-        self.sidebar.style = if (card) @import("widget_style.zig").of(self.appCaps(), .{}) else .{};
-        const surface = try self.sidebar.widget().draw(ctx);
-        if (covering) self.sidebar.hide();
-        break :split surface;
-    } else try pane.draw(ctx);
-    if (layout.split and !covering and !switching) {
-        const inactive = if (self.input.chatKeys()) self.list else self.session.?;
-        for (child.children) |pane_surface| if (pane_surface.surface.widget.eql(inactive)) {
-            @import("surface_dim.zig").dimSurface(pane_surface.surface, self.appCaps().colourless());
-            break;
-        };
-    }
-    self.projectFocus(child, layout);
+    const child = if (layout.split) try self.drawSplit(ctx, pane) else try pane.draw(ctx);
+    if (layout.split and !covering and !switching) self.dimInactive(child);
     const chat_keys = self.input.chatKeys();
     const chat_cover: ?vxfw.Widget = if (switching or covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     if (chat_cover != null) self.sidebar.hide();
@@ -755,7 +936,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         self.settings_page.retireFrame();
     }
     session_shown = !switching and !covering and chat_cover == null and layout.pane == .session and size.width != 0 and size.height != 0;
-    if (!switching) self.committed = if (session_shown) .chat else if (!covering and layout.pane == .overview and size.width != 0 and size.height != 0) .list else .none;
+    if (!covering and chat_cover == null and size.width != 0 and size.height != 0) self.commitSwitch(layout, child);
+    if (publishing) if (self.switching) |*pending| {
+        pending.projection.revoke();
+        self.input = before;
+        session_shown = false;
+    };
+    self.projectFocus(child, layout);
+    self.recordFrame(if (session_shown and self.switching == null) self.visibleSession() else if (!covering and layout.pane == .overview and size.width != 0 and size.height != 0) .list else .none);
     if (self.frame_drawn) |hook| hook.drawn(hook.context);
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret };
@@ -1856,4 +2044,142 @@ test "navigation capture releases partial snapshots and retains only inert glyph
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.exercise, .{});
+}
+
+test "navigation waits for a matching successful draw and temporarily routes only permission decisions" {
+    const Pane = struct {
+        result: chat_open.Landing = .ready,
+        fail: bool = false,
+        presses: usize = 0,
+        required: ?@import("overview_search.zig").Activity = null,
+        substitute: ?vxfw.Widget = null,
+
+        fn changed(_: *anyopaque) void {}
+        fn candidates(_: *anyopaque, _: *[std.enums.values(app_input.Target).len]Candidate) Projection {
+            return .{ .len = 0 };
+        }
+        fn selector(raw: *anyopaque) ?PermissionSelector {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .widget = self.widget(), .origin = .{ .row = 5, .col = 0 } };
+        }
+
+        fn widget(self: *@This()) vxfw.Widget {
+            return .{ .userdata = self, .drawFn = drawPane, .eventHandler = press };
+        }
+        fn report(raw: *anyopaque, activity: ?@import("overview_search.zig").Activity) chat_open.Landing {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.required = activity;
+            return self.result;
+        }
+        fn drawPane(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fail) return error.OutOfMemory;
+            return vxfw.Surface.init(ctx.cell_arena, self.substitute orelse self.widget(), ctx.max.size());
+        }
+        fn press(raw: *anyopaque, _: *vxfw.EventContext, input: vxfw.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (input == .key_press) self.presses += 1;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const ctx: vxfw.DrawContext = .{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = .{ .width = 75, .height = 26 }, .cell_size = .{} };
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+    var list: Pane = .{};
+    var chat: Pane = .{};
+    var root: Self = .{
+        .overview = list.widget(),
+        .list = list.widget(),
+        .session = chat.widget(),
+        .session_readiness = .immediate,
+        .session_focus = .{ .context = &chat, .changed = Pane.changed, .candidates = Pane.candidates, .permission_selector = Pane.selector },
+        .committed = .list,
+        .switching = .{ .handoff = chat_open.Handoff.start(.list, null).?, .arena = .init(std.testing.allocator) },
+    };
+    defer root.endSwitch();
+    var visits: chat_open.Visits = .{};
+    visits.request(.{ .match = .{ .session = "aaaaaa".*, .position = 30, .ordinal = 2 } });
+    const target = visits.accept("aaaaaa".*);
+    root.visit(.{ .select = target });
+    const stale = try root.widget().draw(ctx);
+    try std.testing.expect(stale.children[0].surface.widget.eql(list.widget()));
+    root.visit(.{ .bound = visits.bind(target, "aaaaaa").? });
+    _ = try root.widget().draw(ctx);
+    try std.testing.expect(root.holdingList() and root.landing() == .unavailable);
+    root.session_readiness = .{ .staged = Pane.report };
+    chat.result = .permission;
+    const enter: vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.enter } };
+    try root.widget().captureEvent(&events, enter);
+    const card = try root.widget().draw(ctx);
+    try std.testing.expect(card.children[0].surface.widget.eql(chat.widget()));
+    try std.testing.expectEqualDeep(target.activity(), chat.required);
+    for ([_]i16{ 4, 5, 6 }) |row| {
+        events.consume_event = false;
+        try root.widget().captureEvent(&events, .{ .mouse = .{ .row = row, .col = 5, .button = .left, .type = .press, .mods = .{} } });
+        try std.testing.expectEqual(row != 5, events.consume_event);
+    }
+    try root.widget().captureEvent(&events, .{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+    try root.widget().captureEvent(&events, enter);
+    chat.result = .waiting;
+    events.consume_event = false;
+    try root.widget().captureEvent(&events, .{ .mouse = .{ .row = 5, .col = 5, .button = .left, .type = .release, .mods = .{} } });
+    try std.testing.expect(events.consume_event);
+    try root.widget().captureEvent(&events, enter);
+    try std.testing.expectEqual(@as(usize, 1), chat.presses);
+    chat.result = .unavailable;
+    _ = try root.widget().draw(ctx);
+    try std.testing.expect(std.mem.indexOf(u8, (try root.switchNotice(alloc)).?, "aaaaaa unavailable. ctrl+r retry") != null);
+    try root.widget().captureEvent(&events, .{ .key_press = .{ .codepoint = 'r', .mods = .{ .ctrl = true } } });
+    try std.testing.expectEqual(@as(usize, 1), list.presses);
+    chat.result = .ready;
+    chat.fail = true;
+    try std.testing.expectError(error.OutOfMemory, root.widget().draw(ctx));
+    try std.testing.expect(root.holdingList() and root.committed == .list);
+    chat.fail = false;
+    chat.substitute = list.widget();
+    _ = try root.widget().draw(ctx);
+    try std.testing.expect(root.switching != null and root.committed == .list);
+    chat.substitute = null;
+    chat.result = .waiting;
+    var wide = ctx;
+    wide.max.width = 140;
+    _ = try root.widget().draw(wide);
+    try std.testing.expect(try root.focusList(&events));
+    chat.result = .ready;
+    const compact = try root.widget().draw(ctx);
+    try std.testing.expect(compact.children[0].surface.widget.eql(chat.widget()));
+    try std.testing.expect(root.switching == null and root.committed == .chat and root.input.draftFocused());
+
+    var vx: vaxis.Vaxis = undefined;
+    vx.screen_last = try .init(std.testing.allocator, 75, 26);
+    defer vx.screen_last.deinit(std.testing.allocator);
+    try root.beginSwitch(alloc, &vx, "aaaaaa".*);
+    root.visit(.{ .select = target });
+    root.visit(.{ .bound = visits.bind(target, "aaaaaa").? });
+    chat.result = .permission;
+    _ = try root.widget().draw(ctx);
+    root.endSwitch();
+    chat.result = .ready;
+    try root.beginSwitch(alloc, &vx, "aaaaaa".*);
+    try std.testing.expectEqual(@as(usize, 0), root.switching.?.cells.len);
+    root.endSwitch();
+    _ = try root.widget().draw(ctx);
+    try std.testing.expect(root.committed == .chat);
+
+    var search: @import("overview_search.zig").Search = .{};
+    _ = search.step(.{ .open = true });
+    root.search = &search;
+    root.switching = .{ .handoff = chat_open.Handoff.start(.chat, "aaaaaa".*).?, .arena = .init(std.testing.allocator) };
+    const restored = visits.accept("aaaaaa".*);
+    root.visit(.{ .select = restored });
+    root.visit(.{ .restoring = true });
+    _ = try root.widget().draw(ctx);
+    try root.widget().captureEvent(&events, .{ .key_press = .{ .codepoint = 'q', .text = "q" } });
+    try std.testing.expectEqual(@as(usize, 2), list.presses);
+    try std.testing.expectEqual(@as(usize, 1), chat.presses);
+    root.visit(.{ .bound = visits.bind(restored, "aaaaaa").? });
+    const returned = try root.widget().draw(ctx);
+    try std.testing.expect(returned.children[0].surface.widget.eql(list.widget()));
+    try std.testing.expect(root.switching == null and root.committed == .list and root.input.listFocused());
 }
