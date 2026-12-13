@@ -65,76 +65,13 @@ def check_cleanup_fence(store, operation, stream, action):
     assert "Free disk space" in status["next"] and "rui host pause" in status["next"], status
     records = [json.loads(line) for path in (store / "diagnostics").glob("host-*.jsonl")
                for line in path.read_text().splitlines()]
-    assert [(r["phase"], r["detail"]) for r in records if r["classification"] == "fenced"] == [
-        (status["phase"], status["detail"])
-    ], records
+    fences = [(r["phase"], r["detail"]) for r in records if r["classification"] == "fenced"]
+    assert fences.count((status["phase"], status["detail"])) == 1, fences
     start = subprocess.run([fixture.RUI, "host", "start", "--store", store],
                            text=True, capture_output=True, timeout=15)
     assert start.returncode != 0 and "store_locked" in start.stderr, start
     assert all(status[key] in start.stderr for key in ("phase", "detail", "next")), start
     return status
-
-
-def prove_cleanup_recovery(state):
-    for operation, stream, stdin in (("unlink", "stdout", None), ("ftruncate", "stdin", "data")):
-        name = f"cleanup-{operation}"
-        store = state / f"{name}-store"
-        marker = state / f"{name}-launches"
-        responses = []
-        add_exchange(responses, name, f"printf x >> {shlex.quote(str(marker))}; printf cleaned", stdin=stdin)
-        endpoint = fixture.SuccessEndpoint(responses)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        thread.start()
-        endpoint_url = f"http://127.0.0.1:{endpoint.server_port}/responses"
-        host = None
-        try:
-            host = fixture.start_host(store, endpoint_url, "--fault", "bash-cleanup", "--fault", "bash-fault-gated")
-            gate = store / "scratch" / "bash-fault-gate"
-            gate.write_text("blocked")
-            session = configure(state, store, f"{name}-config")
-            fixture.message(state, store, f"{name}-message", session, "execute")
-            action = fixture.wait_for(lambda: action_for(store, session), f"{name} Action")["action"]
-            allow(state, store, f"{name}-allow", session, action)
-            fixture.wait_for(lambda: resolution(store, session) == "succeeded", "saved result")
-
-            def execution():
-                return fixture.command("session", "inspect", "--store", store, "--session", session)["execution"]
-
-            fixture.wait_for(lambda: execution()["dispatch_fenced"], "cleanup-failure dispatch fence")
-            saved = result_text(store, session)
-            assert saved == "Bash succeeded. Exit code: 0.\nstdout:\ncleaned", saved
-            assert int(execution()["custody_occupied"]) > 0
-            assert list((store / "scratch").glob("bash-*-*.tmp"))
-            status = check_cleanup_fence(store, operation, stream, action)
-            stale = "0" * 32 if status["instance"] != "0" * 32 else "1" * 32
-            refused = subprocess.run([fixture.RUI, "host", "pause", "--store", store, "--instance", stale],
-                                     capture_output=True, timeout=15)
-            assert refused.returncode != 0 and b"Host instance changed" in refused.stderr, refused
-            assert host.poll() is None
-            gate.unlink()
-            fixture.wait_for(lambda: execution()["custody_occupied"] == "0", "original owner reclamation")
-            assert not list((store / "scratch").glob("bash-*-*.tmp"))
-            assert result_text(store, session) == saved
-            assert check_cleanup_fence(store, operation, stream, action) == status
-            paused = fixture.command("host", "pause", "--store", store, timeout=30)
-            assert paused["instance"] == status["instance"] and paused["retirement"] == "confirmed", paused
-            host.wait(timeout=10)
-            fixture.stop_host(host)
-            host = fixture.start_host(store, endpoint_url)
-            assert resolution(store, session) == "succeeded"
-            fixture.wait_for(lambda: fixture.completed_observation(store, f"{name}-message"), "cleanup continuation")
-            assert result_text(store, session) == saved
-            assert fixture.read_result(store, f"{name}-message") == b"continued"
-            assert marker.read_bytes() == b"x", "cleanup failure replayed the Bash command"
-            outputs = [item["output"] for request in endpoint.requests for item in json.loads(request)["input"]
-                       if item.get("type") == "function_call_output" and item.get("call_id") == f"{name}-call"]
-            assert outputs and all(output == saved for output in outputs), outputs
-        finally:
-            if host is not None:
-                fixture.stop_host(host)
-            endpoint.shutdown()
-            endpoint.server_close()
-            thread.join(timeout=5)
 
 
 def prove_spill_delivery_outcomes(state):
@@ -965,7 +902,6 @@ def main():
     prove_model_transcript_read(state)
     prove_automatic_background(state)
     prove_spill_delivery_outcomes(state)
-    prove_cleanup_recovery(state)
     prove_stdin(state)
     prove_reused_session(state)
     responses = []
@@ -1126,6 +1062,12 @@ def main():
         "head -c 2097152 /dev/zero | tr '\\0' q",
         timeout_ms=None,
     )
+    cleanup_cases = []
+    for operation, stream, stdin in (("unlink", "stdout", None), ("ftruncate", "stdin", "data")):
+        name = f"cleanup-{operation}"
+        marker = state / f"{name}-launches"
+        cleanup_cases.append((name, marker, operation, stream))
+        add_exchange(responses, name, f"printf x >> {shlex.quote(str(marker))}; printf cleaned", stdin=stdin)
     add_exchange(responses, "preparation", "printf never")
     add_exchange(responses, "spawn", "printf never")
     add_exchange(responses, "arguments", "printf never")
@@ -1999,6 +1941,74 @@ def main():
             "busy-output continuation",
         )
 
+        for name, marker, operation, stream in cleanup_cases:
+            fixture.stop_host(host)
+            host = fixture.start_host(store, endpoint_url, "--fault", "bash-cleanup", "--fault", "bash-fault-gated")
+            gate = store / "scratch" / "bash-fault-gate"
+            gate.write_text("blocked")
+            session = configure(state, store, f"{name}-config")
+            fixture.message(state, store, f"{name}-message", session, "execute")
+            action = fixture.wait_for(lambda: action_for(store, session), f"{name} Action")["action"]
+            allow(state, store, f"{name}-allow", session, action)
+            fixture.wait_for(lambda: resolution(store, session) == "succeeded", "saved result")
+
+            def execution():
+                return fixture.command("session", "inspect", "--store", store, "--session", session)["execution"]
+
+            fixture.wait_for(lambda: execution()["dispatch_fenced"], "cleanup-failure dispatch fence")
+            saved = result_text(store, session)
+            assert saved == "Bash succeeded. Exit code: 0.\nstdout:\ncleaned", saved
+            assert int(execution()["custody_occupied"]) > 0
+            assert list((store / "scratch").glob(f"bash-*-{action}-1.tmp"))
+            status = check_cleanup_fence(store, operation, stream, action)
+            stale = "0" * 32 if status["instance"] != "0" * 32 else "1" * 32
+            refused = subprocess.run([fixture.RUI, "host", "pause", "--store", store, "--instance", stale],
+                                     capture_output=True, timeout=15)
+            assert refused.returncode != 0 and b"Host instance changed" in refused.stderr, refused
+            assert host.poll() is None
+            gate.unlink()
+            fixture.wait_for(lambda: execution()["custody_occupied"] == "0", "original owner reclamation")
+            assert not list((store / "scratch").glob(f"bash-*-{action}-1.tmp"))
+            assert result_text(store, session) == saved
+            assert check_cleanup_fence(store, operation, stream, action) == status
+            paused = fixture.command("host", "pause", "--store", store, timeout=30)
+            assert paused["instance"] == status["instance"] and paused["retirement"] == "confirmed", paused
+            host.wait(timeout=10)
+            fixture.stop_host(host)
+            host = fixture.start_host(store, endpoint_url)
+            assert resolution(store, session) == "succeeded"
+            fixture.wait_for(lambda: fixture.completed_observation(store, f"{name}-message"), "cleanup continuation")
+            assert result_text(store, session) == saved
+            assert fixture.read_result(store, f"{name}-message") == b"continued"
+            assert marker.read_bytes() == b"x", "cleanup failure replayed the Bash command"
+            outputs = [item["output"] for request in endpoint.requests for item in json.loads(request)["input"]
+                       if item.get("type") == "function_call_output" and item.get("call_id") == f"{name}-call"]
+            assert outputs and all(output == saved for output in outputs), outputs
+
+        for name, fault, expected in (
+            ("preparation", "bash-preparation", "storage_failed"),
+            ("spawn", "bash-spawn", "spawn_failed"),
+            ("arguments", "bash-arguments", "spawn_failed"),
+            ("capture-read", "bash-capture-read", "storage_failed"),
+            ("capture", "bash-capture-write", "storage_failed"),
+            ("seal", "bash-seal", "storage_failed"),
+        ):
+            fixture.stop_host(host)
+            host = fixture.start_host(store, endpoint_url, "--fault", fault)
+            session = configure(state, store, f"{name}-config")
+            fixture.message(state, store, f"{name}-message", session, "execute")
+            action = fixture.wait_for(lambda: action_for(store, session), f"{name} Bash Action")
+            allow(state, store, f"{name}-allow", session, action["action"])
+            fixture.wait_for(lambda: resolution(store, session) == expected, f"{name} result")
+            if name == "arguments":
+                text = result_text(store, session)
+                assert "Bash was not started: the system refused its arguments as too large." in text, text
+                assert re.search(r"the environment is \d{7,} bytes in \d+ variables", text), text
+            fixture.wait_for(
+                lambda: fixture.completed_observation(store, f"{name}-message"),
+                f"{name} continuation",
+            )
+
         fixture.stop_host(host)
         host = fixture.start_host(
             store,
@@ -2243,7 +2253,7 @@ def main():
             "SELECT count(*),count(acceptance_position),min(acceptance_position) FROM action_operation "
             "WHERE resolution_code IS NOT NULL AND resolution_content_id IS NOT NULL",
         )[0]
-        assert settled[0] == settled[1] == 34 and settled[2] > 0, settled
+        assert settled[0] == settled[1] == 35 and settled[2] > 0, settled
         print(json.dumps({"bash_resource_samples": resource_samples}, sort_keys=True))
         completed = True
     finally:
