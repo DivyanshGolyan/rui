@@ -2592,7 +2592,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     try meter.stop(.observeCommand);
     meter.start();
     const binding = (try replies.keep(storage.admitModelAttempt(.message, .{}))).?.permit.binding;
-    try meter.stop(.admitModelAttempt);
+    try meter.stop(.admitModels);
     meter.start();
     _ = try replies.keep(storage.modelOperationKind(binding));
     try meter.stop(.checkAttempt);
@@ -3755,6 +3755,7 @@ test "SH-205 plan publishes nothing when the server loses the keyed read" {
 }
 
 test "SH-205 plan fits the Store scratch reservation" {
+    try std.testing.expectEqual(131192, @sizeOf(transition.Plan(@import("domain/model_admission.zig").AdmitModel)));
     try std.testing.expectEqual(43736, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(33400, @sizeOf(transition.Plan(TestingCohortDating)));
 }

@@ -160,31 +160,17 @@ const result_parts = rsql.Read(.{
     .cardinality = .{ .at_most = 16 },
 });
 
-const base_floor_read = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT base.history_floor," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWroteSql("base", null) ++ " AS host FROM model_call base @index(model_call_compaction_bases) " ++
+pub const inherited_columns_sql = "inherited.history_floor," ++ replay_wire.operationBindingAsSql("inherited_revision", "inherited") ++ "," ++
+    compaction_writer.hostWroteSql("inherited", "inherited_revision") ++ " AS inherited_host";
+
+pub fn inheritedJoinsSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
+    return " LEFT JOIN model_call inherited ON inherited.session_ref=" ++ session ++ " AND inherited.operation_id=(" ++
+        "SELECT base.operation_id FROM model_call base @index(model_call_compaction_bases) " ++
         "JOIN session_revision r ON r.session_ref=base.session_ref AND r.revision=base.settings_revision " ++
-        "WHERE base.session_ref=?1 AND base.purpose=1 AND " ++
-        store_schema.resolutionIs("base.resolution_code", .compacted) ++ " AND base.admission_position<?2 ORDER BY base.admission_position DESC LIMIT 1",
-    .Args = struct { session: []const u8, boundary: u64 },
-    .Row = struct { history_floor: ?rsql.Positive, provider: connection.Name, codec: provider_name.Codec, model: Bounded(model_capability.max_model_bytes), host: bool },
-    .cardinality = .optional,
-});
-
-pub const InheritedFloor = struct {
-    found: base_floor_read.Result = undefined,
-
-    pub fn queue(read: *InheritedFloor, a: anytype, session: []const u8, boundary: u64) void {
-        a.read(base_floor_read, .{ .session = session, .boundary = boundary }, &read.found);
-    }
-
-    pub fn floor(read: *const InheritedFloor, request: replay_binding.Binding) ?u64 {
-        const row = read.found orelse return null;
-        const producer = replay_wire.bindingOf(replay_wire.wireOf(row.provider, row.codec), row.model.slice());
-        if (!replay_recipe.Base.replays(if (row.host) .host else .provider, producer, request)) return null;
-        return if (row.history_floor) |found| found.get() else null;
-    }
-};
+        "WHERE base.session_ref=" ++ session ++ " AND base.purpose=1 AND " ++
+        store_schema.resolutionIs("base.resolution_code", .compacted) ++ " AND base.admission_position<" ++ boundary ++ " ORDER BY base.admission_position DESC LIMIT 1)" ++
+        " LEFT JOIN session_revision inherited_revision ON inherited_revision.session_ref=inherited.session_ref AND inherited_revision.revision=inherited.settings_revision";
+}
 
 pub const FloorSearch = struct {
     operation: u64,

@@ -1740,24 +1740,25 @@ pub const Store = struct {
     }
 
     pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
+        var out: [1]AttemptAdmission = undefined;
+        if (try self.admitModels(admission_kind, faults, start, preparation, &out) != 0) return .{ .done = out[0] };
+        return if (preparation.pending()) .progress else .{ .done = null };
+    }
+
+    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
         std.debug.assert(preparation.kind == null or preparation.kind == admission_kind);
+        if (out.len == 0) return 0;
         errdefer preparation.deinit();
         if (preparation.phase == .weighing) {
             if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-            return .progress;
+            return 0;
         }
         if (preparation.floor) |mapped| if (!mapped.value.ready) {
             _ = try self.advanceHistoryFloor(mapped.value);
-            return .progress;
+            return 0;
         };
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        const selected_attempt = try self.queue().write(admitModelAttemptWatched, .{ self, admission_kind, faults, start, preparation });
-        if (selected_attempt != null) {
-            preparation.deinit();
-            return .{ .done = selected_attempt };
-        }
-        if (preparation.pending()) return .progress;
-        return .{ .done = null };
+        return self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, start, preparation, out });
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -1772,12 +1773,15 @@ pub const Store = struct {
         return entry.finish(error{}, read.step(&access));
     }
 
-    noinline fn admitModelAttemptWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    noinline fn admitModelsWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
         if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
         defer if (faults.admission_timing) |timing| {
             timing.released_ns = Faults.AdmissionTiming.now(self.io);
         };
-        return self.watchedFrom(try self.admitModelAttemptHeld(admission_kind, faults, start, preparation));
+        const n = try self.admitModelsHeld(admission_kind, faults, start, preparation, out);
+        for (out[0..n]) |*answer| answer.* = self.watchedFrom(answer.*).?;
+        if (n != 0 or !preparation.pending()) preparation.deinit();
+        return n;
     }
 
     pub fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
@@ -1786,13 +1790,12 @@ pub const Store = struct {
         return admission;
     }
 
-    fn admitModelAttemptHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
         const entry = try enter(self, .none);
         defer entry.release();
-        const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
-        const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation);
-        if (preparation.phase == .weighing) return null;
-        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, outcome) catch |err| {
+        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
+        const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, out);
+        return entry.finishTransaction(error{FloorPreparationRequired}, faults, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
                 mapped.value.deinit();
@@ -1803,37 +1806,44 @@ pub const Store = struct {
                 preparation.floor = mapped;
             }
             preparation.kind = admission_kind;
-            return null;
+            return 0;
         };
     }
 
-    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?*model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
+        const T = model_admission_domain.AdmitModel;
         const store = entry.store;
         const ready = &store.identities().ready;
+        var inputs: [transition.cohort_max]T.Input = undefined;
+        var picks: [inputs.len]ready_set.Pick = undefined;
         var refreshed = false;
         while (true) {
-            const picked: ?change_ring.Id = if (ready.current(store.recordedGeneration())) pick: {
-                const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), admission_kind == .open_turn_message, null);
-                break :pick (if (admission_kind == .tool_continuation) answers.continuation else answers.message) orelse {
+            const gate = connection_pause.Gate.of(store.servedSet(), store.connectionPauses());
+            var survey: T.Survey = .{};
+            const cold = !ready.current(store.recordedGeneration());
+            const width = if (cold) width: {
+                inputs[0] = try survey.read(entry, admission_kind, preparation) orelse {
                     preparation.deinit();
-                    return null;
+                    return 0;
                 };
-            } else null;
-            var missed = false;
-            const first = admitModelAttemptOnce(entry, admission_kind, .weighed, faults, starting, preparation, if (picked) |*id| id else null, &missed);
-            const due = if (first) |_| false else |err| err == error.CompactionDue;
-            if (due and preparation.phase == .candidate) {
-                preparation.phase = .weighing;
-                return null;
+                break :width 1;
+            } else width: {
+                const run = ready.oldestModels(gate, admission_kind, picks[0..@min(out.len, picks.len)]);
+                if (run.len == 0) {
+                    preparation.deinit();
+                    return 0;
+                }
+                for (run, 0..) |pick, i| inputs[i] = T.input(store, admission_kind, pick.session, i, if (i == 0) preparation else null);
+                break :width run.len;
+            };
+            inputs[0].starting = starting;
+            const n = try T.admit(entry, inputs[0..width], if (cold) &survey.row else null, preparation, faults, out);
+            if (n != 0 or preparation.phase == .weighing) return n;
+            if (cold) {
+                preparation.deinit();
+                return 0;
             }
-            const outcome = if (due) admitModelAttemptOnce(entry, admission_kind, .over, faults, starting, preparation, if (picked) |*id| id else null, &missed) else first;
-            const stale = picked orelse return outcome;
-            if (!missed) return outcome;
-            if (refreshed) {
-                ready.distrust();
-                continue;
-            }
-            try refreshStale(entry, stale);
+            if (refreshed) ready.distrust() else try refreshStale(entry, inputs[0].session);
             refreshed = true;
         }
     }
@@ -1849,22 +1859,6 @@ pub const Store = struct {
             return err;
         };
         try ready.settle(queued, store.servedSet());
-    }
-
-    noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
-        const Admit = model_admission_domain.AdmitModel;
-        var admission: Admit = .{ .input = .{
-            .entry = entry,
-            .kind = admission_kind,
-            .pressure = pressure,
-            .preparation = preparation,
-            .faults = faults,
-            .start = starting,
-            .scratch = entry.store.reportScratch(Admit.Scratch),
-            .picked = picked,
-        } };
-        defer missed.* = admission.missed;
-        return transition.run(entry, Admit, &admission, faults);
     }
 
     pub fn admitNextActionAttempt(
@@ -2197,7 +2191,7 @@ pub const Store = struct {
     }
 
     fn openImportedOperationHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
-        return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
+        return transition.apply(self, import_open.OpenImported, .{ .lists = self.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
@@ -2205,7 +2199,7 @@ pub const Store = struct {
     }
 
     fn openImportedHeadHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
-        return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
+        return transition.apply(self, import_open.OpenImported, .{ .lists = self.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
     }
 
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
@@ -3099,7 +3093,7 @@ const Loss = struct {
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
-const admission_scratch_bytes = 28448;
+const admission_scratch_bytes = 131192;
 const bash_cohort_bytes = 43736;
 const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes, bash_cohort_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
@@ -3107,7 +3101,7 @@ const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_
 const accepted_settlement_growth = 20184;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 28328 or scratch_bytes != bash_cohort_bytes)
+    if (@sizeOf(command_domain.Configuring) > 28328 or scratch_bytes != admission_scratch_bytes)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }

@@ -937,6 +937,12 @@ pub const SettingsRead = struct {
         if (read.ahead) |*ahead| ahead.queue(a, view);
     }
 
+    pub fn started(read: *SettingsRead) bool {
+        if (read.view.read != null) return true;
+        read.view.close();
+        return false;
+    }
+
     pub fn followed(read: *SettingsRead) void {
         read.settle() catch return;
         read.view.keepRead(.{ .question = .{ .settings = read.out }, .answer = .settings });
