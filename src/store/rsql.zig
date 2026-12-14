@@ -2476,6 +2476,10 @@ fn equates(comptime queries: []const Query, comptime refs: []const Ref, comptime
                 const partner = resolve(queries, ref.query, other) orelse continue;
                 if (partner.query == ref.query and partner.source == ref.source) continue;
                 const source = queries[partner.query].sources[partner.source];
+                if (std.mem.eql(u8, source.table, "@keys")) {
+                    if (std.mem.eql(u8, other.name, "session")) return true;
+                    continue;
+                }
                 if (source.defined or !schema.carriesSessions(source.table)) continue;
                 if (std.mem.eql(u8, other.name, schema.sessionColumns(source.table)[0]) and tied[refIndex(refs, partner)]) return true;
             },
@@ -4943,6 +4947,8 @@ test "a cohort member writes only its own Session's rows of the tables it names,
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND o.session_ref=?2", .touches = "reads turn without tying it to one Session parameter" },
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t WHERE t.session_ref=?1 AND EXISTS (SELECT 1 FROM model_call o WHERE o.operation_id=t.operation_id)", .touches = "reads model_call without tying it to one Session parameter" },
         .{ .kind = StatementKind.read, .sql = "SELECT next_position FROM session_state WHERE next_position>?1", .touches = "reads session_state without tying it to one Session parameter" },
+        .{ .kind = StatementKind.read, .sql = "SELECT k.id,t.turn_id FROM @keys(?1) k JOIN turn t ON t.session_ref=k.session AND t.turn_id=k.id", .touches = null },
+        .{ .kind = StatementKind.read, .sql = "SELECT k.id,t.turn_id FROM @keys(?1) k JOIN turn t ON t.turn_id=k.id", .touches = "reads turn without tying it to one Session parameter" },
         .{ .kind = StatementKind.write, .sql = "UPDATE turn SET outcome_at=@now WHERE turn_id=?1 AND session_ref=@session(?2)", .touches = null },
         .{ .kind = StatementKind.write, .sql = "UPDATE action_operation SET resolved_at=@now WHERE action_id=?1 AND session_ref=@session(?2)", .touches = "writes action_operation, which writes does not name" },
         .{ .kind = StatementKind.write, .sql = "UPDATE store SET commit_seq=?1 WHERE slot=1", .touches = "writes store, which no Session owns" },
