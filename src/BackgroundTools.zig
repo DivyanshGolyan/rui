@@ -17,6 +17,7 @@ const stop_gap = 2;
 
 state: *const background_list.State,
 rows: *const background_list.Rows,
+first: usize = 0,
 caps: Caps = .{ .width = .unicode },
 stopping: ToolsStopping = .{},
 now_s: u64 = 0,
@@ -67,12 +68,15 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height });
     @memset(surface.buffer, .{ .style = plain });
     const bounds = RowInset.bounds(width);
-    if (bounds.width() == 0) return surface;
+    if (bounds.width() == 0 or height == 0) return surface;
+    const at = @min(self.state.at, shown.len - 1);
+    self.first = @min(self.first, at, shown.len - height);
+    if (at >= self.first + height) self.first = at + 1 - height;
     var screen: vaxis.Screen = undefined;
     const window = surface.window(ctx.withWidthMethod(self.caps.width), &screen);
     const selected = widget_style.of(self.caps, .{ .background = .selection });
     const selected_quiet = widget_style.of(self.caps, .{ .colour = .quiet, .background = .selection });
-    for (shown[0..height], 0..) |*row, index| {
+    for (shown[self.first..][0..height], 0..) |*row, index| {
         const y: u16 = @intCast(index);
         const look = lit.row(.{ .live = .{ .cursor = if (self.state.highlight == row.action) .enter else .none } });
         const ink = if (look == .cursor) selected else plain;
