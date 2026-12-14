@@ -321,6 +321,23 @@ class MixedWorkloadTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 window.verify(invalid)
 
+    def test_bash_overhead_subtracts_each_commands_intended_sleep(self):
+        mixed = loop_cost.mixed_workload
+        window = mixed.Window(1)
+        window.start(0)
+        window.plans[0] = iter([mixed.Call(1, 2, 20, 'bash', 25, 50), mixed.Call(1, 2, 20, 'bash', 0, 50),
+                                mixed.Call(1, 2, 20, 'skill', 0, 50), mixed.Call(1, 2, 20, None, 0, 0)])
+        now = window.begin
+        for response_id, gap in (('r1', 25.4), ('r2', 0.6), ('r3', 0.2)):
+            window.sent(0, window.request(0, now, response_id), now, now)
+            now += gap
+        window.sent(0, window.request(0, now, 'r4'), now, now)
+        result = window.result()
+        self.assertAlmostEqual(result['turnaround_ms']['bash_wait']['p50'], 25400)
+        self.assertEqual(result['bash_overhead_ms']['n'], 2)
+        self.assertAlmostEqual(result['bash_overhead_ms']['p50'], 500)
+        self.assertAlmostEqual(result['bash_overhead_ms']['p99'], 600)
+
     def test_followups_match_their_proposal_even_when_flush_reports_arrive_late(self):
         mixed = loop_cost.mixed_workload
         for late in (False, True):
@@ -353,10 +370,11 @@ class MixedWorkloadTest(unittest.TestCase):
 
     def test_mixed_comparison_reports_window_not_a_latency_or_regression_gate(self):
         sample = run(profile='mixed', turns=None, window={'agents': 25, 'calls_per_s': 15, 'provider_late_ms': {'p95': 4},
-                                                      'turnaround_ms': {'bash': {'p50': 30}}})
+                                                      'turnaround_ms': {'bash': {'p50': 30}}, 'bash_overhead_ms': {'p99': 7}})
         row = loop_cost.per_call(sample)
         self.assertNotIn('connection_ms_per_call', row)
         self.assertEqual(row['bash_turnaround_ms_p50'], 30)
+        self.assertEqual(row['bash_overhead_ms_p99'], 7)
         self.assertEqual(row['window_calls_per_s'], 15)
         self.assertFalse(loop_cost.compare([sample], [sample | {'calls': 12}]).regressed)
 

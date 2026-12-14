@@ -250,6 +250,8 @@ def per_call(run: dict) -> dict:
         row['provider_late_ms_p95'] = window['provider_late_ms']['p95']
         for name, times in window['turnaround_ms'].items():
             row.update({f'{name}_turnaround_ms_{q}': value for q, value in times.items()})
+        if window.get('bash_overhead_ms'):
+            row.update({f'bash_overhead_ms_{q}': value for q, value in window['bash_overhead_ms'].items()})
     return row
 
 
