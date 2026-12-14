@@ -395,8 +395,9 @@ pub fn noteIdentityPass(self: *Mysql) void {
 pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
     try self.check();
     const n = try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
+    const guard_bytes = if (comptime rsql.isSetWrite(S)) guard_start.len + 20 + guard_end.len + 1 else 0;
     if (self.state.long_query) return false;
-    return self.state.connection.batchLen() == 0 or n + 1 <= self.state.connection.batchRoom();
+    return self.state.connection.batchLen() == 0 or n + 1 + guard_bytes <= self.state.connection.batchRoom();
 }
 
 pub const fence_bytes = blk: {
@@ -411,7 +412,9 @@ const fence_refused: u16 = 1048;
 // MySQL: an UPDATE that matches no row (the store row deleted) is no error, so the COMMIT after it would
 // still run. ROW_COUNT() is the previous statement's count; any count but 1 hands JSON_EXTRACT an empty
 // document, error 3141, and the server runs nothing after it.
-const fence_guard = "DO JSON_EXTRACT(IF(ROW_COUNT()=1,'1',''),'$');";
+const guard_start = "DO JSON_EXTRACT(IF(ROW_COUNT()=";
+const guard_end = ",'1',''),'$')";
+const fence_guard = guard_start ++ "1" ++ guard_end ++ ";";
 const guard_refused: u16 = 3141;
 
 fn stepFenceGuard(self: *Mysql) Failure!void {
@@ -422,6 +425,45 @@ fn stepFenceGuard(self: *Mysql) Failure!void {
             if (err.code != guard_refused) return failed;
         },
         else => return error.CorruptStore,
+    }
+}
+
+pub fn bindSet(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, rows: u64) Failure!void {
+    const Guarded = struct {
+        pub const kind = S.kind;
+        pub const text = S.text;
+        pub const Args = struct { keys: []const u8, count: u64 };
+        pub const mysql: rsql.Template = blk: {
+            const parts = S.mysql.parts;
+            break :blk .{
+                .parts = parts[0 .. parts.len - 1] ++ .{ parts[parts.len - 1] ++ ";" ++ guard_start, guard_end },
+                .slots = S.mysql.slots ++ .{rsql.Slot{ .argument = 1 }},
+            };
+        };
+    };
+    return self.bind(Guarded, &.{ .keys = args.keys, .count = rows }, now);
+}
+
+test "SH-205 plan MySQL writes carry their own server count guard before the next statement" {
+    const state = try std.testing.allocator.create(State);
+    defer std.testing.allocator.destroy(state);
+    state.* = .{ .connection = undefined };
+    var mysql: Mysql = .{ .state = state };
+    const c = &state.connection;
+    c.lost = false;
+    c.client.state = .ready;
+    c.stream_left = null;
+    c.writer = .fixed(&c.send_buffer);
+    c.limitBatch(c.send_buffer.len);
+    c.useSettings("");
+    const S = rsql.SetWrite(.{ .update = .{ .table = "session_state", .column = "next_position", .increment = 2, .guard = "next_position" } });
+    for ([_]u64{ 1, 2, 16 }) |n| {
+        const start = c.batch().end;
+        try mysql.bindSet(S, &.{ .keys = "[[1,\"000001\"]]" }, 17, n);
+        const sql = c.writer.buffered()[start..];
+        var suffix: [96]u8 = undefined;
+        try std.testing.expect(std.mem.endsWith(u8, sql, try std.fmt.bufPrint(&suffix, ";DO JSON_EXTRACT(IF(ROW_COUNT()={d},'1',''),'$');", .{n})));
+        try std.testing.expectEqual(2, std.mem.countScalar(u8, sql, ';'));
     }
 }
 

@@ -365,6 +365,81 @@ pub fn Write(comptime spec: WriteSpec) type {
     return WriteFrom(statement_table, spec);
 }
 
+fn sessionKeyed(comptime table: []const u8) bool {
+    const key = schema.keys(table)[0];
+    return key.len == 1 and std.mem.eql(u8, key[0], "session_ref") and schema.sessionColumns(table).len == 1;
+}
+
+pub const SetSpec = union(enum) {
+    update: struct { table: []const u8, column: []const u8, increment: u64 = 0, guard: []const u8 },
+    content: u64,
+
+    fn statement(comptime spec: SetSpec, comptime dialect: Dialect) []const u8 {
+        return switch (spec) {
+            .update => |u| blk: {
+                if (!sessionKeyed(u.table)) @compileError("a set update needs one row per Session: " ++ u.table);
+                const column = schemaColumn(u.table, u.column) orelse @compileError("unknown set update column: " ++ u.column);
+                const guard = schemaColumn(u.table, u.guard) orelse @compileError("unknown set guard: " ++ u.guard);
+                if (std.mem.eql(u8, u.column, "session_ref") or (u.increment != 0 and column.type != .int) or guard.type != .int)
+                    @compileError("invalid set update columns: " ++ u.table);
+                const add = if (u.increment == 0) "" else std.fmt.comptimePrint("+{d}", .{u.increment});
+                break :blk "UPDATE " ++ u.table ++ " SET " ++ u.column ++ "=" ++ u.column ++ add ++
+                    " WHERE (session_ref," ++ u.guard ++ ") IN (SELECT k.session,k.id FROM @keys(?1) k)";
+            },
+            .content => |length| blk: {
+                const n = std.fmt.comptimePrint("{d}", .{length});
+                const payload = !schema.lacks(dialect, "content", "payload");
+                break :blk "INSERT INTO content(content_id,digest,byte_length,private" ++ (if (payload) ",payload" else "") ++
+                    ") SELECT k.id,unhex(k.session)," ++ n ++ ",0" ++ (if (payload) ",zeroblob(" ++ n ++ ")" else "") ++ " FROM @keys(?1) k";
+            },
+        };
+    }
+};
+
+pub fn SetWrite(comptime spec: SetSpec) type {
+    const sqlite_text = comptime stamped(.sqlite, spec.statement(.sqlite));
+    const mysql_text = comptime stamped(.mysql, spec.statement(.mysql));
+    return struct {
+        pub const kind: StatementKind = .write;
+        pub const made_from = spec;
+        pub const Args = struct { keys: []const u8 };
+        pub const expect: Expect = .{ .counted = .{ .otherwise = error.SetCountMiss } };
+        pub const text = spec.statement(.sqlite);
+        pub const target = targetOf(text);
+        pub const sql = statementText(renderStatement(sqlite_text, 1));
+        pub const mysql = typedTemplate(mysql_text, @splat(.exact));
+        pub const sqlite_uses_now = marksNow(sqlite_text);
+        pub const uses_now = sqlite_uses_now or marksNow(mysql_text);
+        pub const session_fields: []const []const u8 = &.{};
+    };
+}
+
+pub fn isSetWrite(comptime S: type) bool {
+    return @hasDecl(S, "made_from") and @TypeOf(S.made_from) == SetSpec and S == SetWrite(S.made_from);
+}
+
+pub fn checkPlanRead(comptime S: type) void {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        const parsed = accepted(.read, S.text, S.Args, S.Row, false);
+        if (parsed.queries.len != 1 or parsed.queries[0].sources.len < 2 or !std.mem.eql(u8, parsed.queries[0].sources[0].table, "@keys"))
+            @compileError("a plan reads one relation rooted at @keys: " ++ S.text);
+        const sources = parsed.queries[0].sources;
+        const ordinal = parsed.statement.select.first.results[0].value;
+        if (parsed.uses[0] != 1 or ordinal != .column or !std.mem.eql(u8, ordinal.column.table orelse "", sources[0].alias) or !std.mem.eql(u8, ordinal.column.name, "id"))
+            @compileError("a plan returns the ordinal of each key: " ++ S.text);
+        for (tokenize(S.text)) |token| {
+            if (token.is("LIMIT") or token.is("GROUP") or token.is("OVER") or token.is("DISTINCT"))
+                @compileError("a plan reads each key independently: " ++ S.text);
+        }
+        const tied = tiedRefs(parsed.queries, 1);
+        if (tied.len != sources.len - 1) @compileError("a plan reads one key list: " ++ S.text);
+        for (sources[1..], tied) |source, bound| {
+            if (!bound or !sessionKeyed(source.table)) @compileError("a plan reads at most one row per Session by key: " ++ S.text);
+        }
+    }
+}
+
 fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
     const hit = comptime tableHit(table, .read, spec.sql, spec.Args, spec.Row, spec.compound);
     const parsed: ?Parsed = comptime if (hit == null) accepted(.read, spec.sql, spec.Args, spec.Row, spec.compound) else null;
@@ -1212,7 +1287,7 @@ pub fn isStatement(comptime S: type) bool {
         if (@TypeOf(S.kind) != StatementKind) return false;
         return switch (S.kind) {
             .read => if (@TypeOf(S.made_from) == ReadSpec) S == Read(S.made_from) else @TypeOf(S.made_from) == PageSpec and S == Page(S.made_from),
-            .write => @TypeOf(S.made_from) == WriteSpec and S == Write(S.made_from),
+            .write => isSetWrite(S) or (@TypeOf(S.made_from) == WriteSpec and S == Write(S.made_from)),
         };
     }
 }
@@ -2839,6 +2914,7 @@ const functions = [_]struct { name: []const u8, arguments: ?usize, mysql: []cons
     .{ .name = "row_number", .arguments = 0, .mysql = "row_number" },
     .{ .name = "sum", .arguments = 1, .mysql = "sum" },
     .{ .name = "substr", .arguments = 3, .mysql = "SUBSTRING" },
+    .{ .name = "unhex", .arguments = 1, .mysql = "UNHEX" },
     .{ .name = "zeroblob", .arguments = 1, .mysql = "REPEAT", .leading = "X'00'," },
 };
 

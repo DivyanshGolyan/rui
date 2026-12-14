@@ -956,7 +956,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (pass_plan.flushBefore(0, max_queued, false, fits)) if (!a.flushes()) return false;
             const slot = a.reserve() orelse return false;
             slot.* = .{ .statement = statement, .run = runner, .target = target };
-            a.store.engine.bind(statement, S, args, now) catch |err| {
+            const bound = if (comptime rsql.isSetWrite(S))
+                a.store.engine.bindSet(statement, S, args, now, target.counted)
+            else
+                a.store.engine.bind(statement, S, args, now);
+            bound catch |err| {
                 a.store.engine.discard(statement);
                 a.failure = err;
                 return false;
@@ -1073,6 +1077,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
+                    if (comptime rsql.isSetWrite(S)) try a.store.engine.stepCountGuard();
                     const expected: pass_plan.Expect = switch (S.expect) {
                         .exact => |guard| .{ .exact = guard.rows },
                         .at_most => |rows| .{ .at_most = rows },

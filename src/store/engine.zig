@@ -236,6 +236,13 @@ pub const Engine = union(Kind) {
         };
     }
 
+    pub fn bindSet(e: *Engine, statement: ?Statement, comptime S: type, args: *const S.Args, now: i64, rows: u64) Failure!void {
+        switch (e.*) {
+            .sqlite => try Sqlite.bind(statement, S, args, now),
+            .mysql => |*s| try s.bindSet(S, args, now, rows),
+        }
+    }
+
     pub inline fn discard(e: *Engine, statement: ?Statement) void {
         switch (e.*) {
             .sqlite => Sqlite.discard(statement),
@@ -262,6 +269,10 @@ pub const Engine = union(Kind) {
             .sqlite => |*s| s.stepWrite(statement),
             .mysql => |*s| s.stepWrite(),
         };
+    }
+
+    pub fn stepCountGuard(e: *Engine) Failure!void {
+        if (e.* == .mysql) _ = try e.mysql.stepWrite();
     }
 
     pub inline fn endStatement(e: *Engine, statement: ?Statement) void {
