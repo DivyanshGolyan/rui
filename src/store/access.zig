@@ -35,6 +35,7 @@ pub const Positions = struct {
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
     context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
+    offer: ?struct { key: u64, set: u64 } = null,
     history: history_totals.Totals = .{},
 
     pub fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
@@ -71,7 +72,7 @@ pub const Positions = struct {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
         if (write == .unknown) return error.CorruptStore;
-        if (self.taken == 0 and write == .keep and self.effort == .keep and self.context == null and std.meta.eql(self.history, history_totals.Totals{})) return null;
+        if (self.taken == 0 and write == .keep and self.effort == .keep and self.context == null and self.offer == null and std.meta.eql(self.history, history_totals.Totals{})) return null;
         const expected = self.head.next_position.get();
         const next = expected + self.taken;
         const open: session_state.Open = if (write == .set) session_state.openOf(write.set) else .none;
@@ -102,6 +103,9 @@ pub const Positions = struct {
             .result_bytes = self.history.result,
             .result_parts = self.history.result_parts,
             .new_base = if (self.context) |context| context.new_base else 0,
+            .writes_offer = self.offer != null,
+            .offer_key = if (self.offer) |offer| offer.key else 0,
+            .offer_set = if (self.offer) |offer| offer.set else 0,
         };
     }
 
@@ -118,6 +122,10 @@ pub const Positions = struct {
 
     pub fn writeContext(self: *Positions, text: []const u8, base_position: u64, new_base: u64) void {
         self.context = .{ .text = text, .base_position = base_position, .new_base = new_base };
+    }
+
+    pub fn writeOffer(self: *Positions, stored_key: u64, stored_set: u64, key: u64, set: u64) void {
+        if (key != stored_key or set != stored_set) self.offer = .{ .key = key, .set = set };
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -214,7 +222,8 @@ const record_state = rsql.Write(.{
         "history_entry_bytes=history_entry_bytes+?19,history_entry_parts=history_entry_parts+?20,history_item_bytes=history_item_bytes+?21," ++
         "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23,queue_first=CASE WHEN ?6 THEN ?24 ELSE queue_first END," ++
         "first_parts_position=CASE WHEN first_parts_position=0 AND ?20+?23<>0 THEN ?8 ELSE first_parts_position END," ++
-        "context_base_operation=CASE WHEN ?25<>0 THEN ?25 ELSE context_base_operation END " ++
+        "context_base_operation=CASE WHEN ?25<>0 THEN ?25 ELSE context_base_operation END," ++
+        "offer_key=CASE WHEN ?26 THEN ?27 ELSE offer_key END,offer_set=CASE WHEN ?26 THEN ?28 ELSE offer_set END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -242,6 +251,9 @@ const record_state = rsql.Write(.{
         result_parts: u64,
         queue_first: ?u64,
         new_base: u64,
+        writes_offer: bool,
+        offer_key: u64,
+        offer_set: u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

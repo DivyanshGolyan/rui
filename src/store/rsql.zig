@@ -736,11 +736,11 @@ fn merged(a: Tie, b: Tie) Tie {
 
 fn ownerEquates(comptime queries: []const Query, comptime refs: []const Ref, comptime pinned: []const bool, comptime keyed: []const bool, comptime ref: Ref, comptime term: Expr, comptime seed: ?usize) Tie {
     if (term != .equality) return .{};
-    const owning = schema.owningColumn(queries[ref.query].sources[ref.source].table) orelse return .{};
+    const owning = schema.ownerColumns(queries[ref.query].sources[ref.source].table);
     const sides = term.equality.*;
     var tie: Tie = .{};
     for (sides, 0..) |side, which| {
-        if (side != .column or !std.mem.eql(u8, side.column.name, owning)) continue;
+        if (side != .column or !schema.named(owning, side.column.name)) continue;
         const named = resolve(queries, ref.query, side.column) orelse continue;
         if (named.query != ref.query or named.source != ref.source) continue;
         switch (sides[1 - which]) {
@@ -759,8 +759,7 @@ fn ownerEquates(comptime queries: []const Query, comptime refs: []const Ref, com
                     continue;
                 }
                 if (source.defined) continue;
-                const theirs = schema.owningColumn(source.table) orelse continue;
-                if (!std.mem.eql(u8, other.name, theirs)) continue;
+                if (!schema.named(schema.ownerColumns(source.table), other.name)) continue;
                 const at = refIndex(refs, partner);
                 tie.pinned = tie.pinned or pinned[at];
                 tie.keyed = tie.keyed or keyed[at];
@@ -1083,7 +1082,7 @@ pub const schema = struct {
         @compileError("schema: no table named " ++ name);
     }
 
-    fn named(comptime columns: []const []const u8, comptime column: []const u8) bool {
+    pub fn named(comptime columns: []const []const u8, comptime column: []const u8) bool {
         for (columns) |each| if (std.mem.eql(u8, each, column)) return true;
         return false;
     }
@@ -1094,7 +1093,11 @@ pub const schema = struct {
             var text: []const u8 = "";
             for (tables, owners, session_references) |table, owner, columns| {
                 text = text ++ table.name ++ " " ++ @tagName(owner);
-                for (columns) |column| text = text ++ " " ++ column;
+                const owning = owningColumn(table.name);
+                if (owning) |column| text = text ++ " " ++ column;
+                for (columns) |column| if (owning == null or !std.mem.eql(u8, column, owning.?)) {
+                    text = text ++ " " ++ column;
+                };
                 text = text ++ "\n";
             }
             return text;
@@ -1107,8 +1110,20 @@ pub const schema = struct {
 
     pub fn owningColumn(comptime table: []const u8) ?[]const u8 {
         comptime {
-            for (session_references[tableAt(table)]) |column| if (std.mem.eql(u8, column, "session_ref")) return column;
-            return null;
+            const column = tables[tableAt(table)].owner orelse "session_ref";
+            if (!named(session_references[tableAt(table)], column)) {
+                if (tables[tableAt(table)].owner != null) @compileError("schema: " ++ table ++ "'s owner " ++ column ++ " must reference a Session");
+                return null;
+            }
+            return column;
+        }
+    }
+
+    pub fn ownerColumns(comptime table: []const u8) []const []const u8 {
+        comptime {
+            const owning = owningColumn(table) orelse return &.{};
+            if (std.mem.eql(u8, owning, "session_ref") or !named(session_references[tableAt(table)], "session_ref")) return &.{owning};
+            return &.{ owning, "session_ref" };
         }
     }
 
@@ -1117,7 +1132,7 @@ pub const schema = struct {
     }
 
     pub fn carriesSessions(comptime table: []const u8) bool {
-        return comptime owningColumn(table) != null;
+        return comptime named(session_references[tableAt(table)], "session_ref");
     }
 
     pub fn lacks(comptime dialect: Dialect, comptime table: []const u8, comptime column: []const u8) bool {
@@ -1145,7 +1160,8 @@ pub const schema = struct {
     pub fn sessionColumns(comptime table: []const u8) []const []const u8 {
         comptime {
             @setEvalBranchQuota(100_000);
-            const owning = owningColumn(table) orelse return &.{};
+            if (!carriesSessions(table)) return &.{};
+            const owning = "session_ref";
             var columns: []const []const u8 = &.{owning};
             for (session_references[tableAt(table)]) |column| {
                 if (std.mem.eql(u8, column, owning)) continue;
@@ -4385,6 +4401,7 @@ test "tableDigest moves with every field of a table, a column and an index, and 
             .uniques = &.{&.{"c"}},
             .foreign_keys = &.{catalog.references("c", "u", &.{"d"})},
             .owned_through = &.{catalog.references("c", "u", &.{"d"})},
+            .owner = "c",
             .checks = &.{.{ .int = 1 }},
             .relation_checks = &.{.{ .name = "r", .rule = .{ .int = 1 } }},
             .without_rowid = true,
@@ -5543,6 +5560,25 @@ test "a table's Session columns are its owning reference and the references both
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"session_ref"}), comptime schema.sessionColumns("session"));
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{}), comptime schema.sessionColumns("session_inbox"));
     try std.testing.expect(!comptime schema.carriesSessions("action_stop"));
+}
+
+test "a command is owned by the Session it targets, and a stop's session_ref names that same Session" {
+    try std.testing.expectEqualStrings("target", comptime schema.owningColumn("command").?);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"session_ref"}), comptime schema.sessionColumns("command"));
+    const written: []const []const u8 = &.{"command"};
+    const cases = .{
+        .{ .sql = "SELECT command_seq FROM command WHERE target=?1", .refused = false },
+        .{ .sql = "SELECT command_seq FROM command WHERE session_ref=?1", .refused = false },
+        .{ .sql = "SELECT c.command_seq FROM turn t JOIN command c ON c.session_ref=t.session_ref WHERE t.session_ref=?1", .refused = false },
+        .{ .sql = "SELECT command_seq FROM command WHERE kind=?1", .refused = true },
+    };
+    inline for (cases) |case| {
+        const S = struct {
+            pub const kind = StatementKind.read;
+            pub const text = case.sql;
+        };
+        try std.testing.expectEqual(case.refused, comptime cohortError(S, written) != null);
+    }
 }
 
 test "a cohort member's write reads only its own Session's rows of written tables, never through the key list" {

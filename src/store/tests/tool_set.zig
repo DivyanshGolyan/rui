@@ -485,6 +485,7 @@ test "model admission drops a retired Rui tool from a saved selection" {
             defer storage.close() catch unreachable;
             const session = try configureMembership(&storage, &.{ "bash", "read_transcript" }, null);
             try store_testing.exec(&storage, "UPDATE tool_record SET name='read_action' WHERE owner='rui' AND name='read_transcript'", .{});
+            try store_testing.exec(&storage, "UPDATE session_state SET offer_key=0", .{});
             try expectOfferStale(&storage, session.slice(), true);
             try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "retired-message", session.slice()), &.{"bash"});
         }
