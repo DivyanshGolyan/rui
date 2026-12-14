@@ -2847,3 +2847,41 @@ test "SH-198 an app call's line is its tool's name, and arguments that are not o
         }
     }.run);
 }
+
+test "case distinct app and built in names survive an offer" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("case-root", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            create.configuration.tools = .{};
+            try create.configuration.permission_mode.value.set("bypass");
+            declareAppTools(&create.configuration, "[{\"name\":\"Bash\",\"description\":\"Test.\",\"input_schema\":{\"type\":\"object\"}}]");
+            const reply = try storage.configure(&create, .{});
+            try std.testing.expect(reply == .accepted);
+            const root = reply.accepted.session.slice();
+            const first = try admitMessage(&storage, &tmp, "case-first", root);
+            var offer: Offered = undefined;
+            try offerOf(&storage, first, &offer);
+            try std.testing.expectEqual(tool_record.Owner.app, offer.owner("Bash").?);
+            try std.testing.expectEqual(tool_record.Owner.rui, offer.owner("bash").?);
+            try std.testing.expect(offer.owner("BASH") == null);
+            var calls = [_]TestingCall{.{ .item_id = "case-item", .name = "Bash", .encoded_call_id = "case-call", .decoded_call_id = "case-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+            try settleCallsForTesting(&storage, &tmp, first, "case-calls", &calls);
+            const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{first.operation_id});
+            const now = (try waitUntil(&storage, action_id)).? - 1;
+            const claimant = (app_call_domain.Claimant{ .instance = hostId(1), .line = 1 }).handle(1);
+            const wrong = tool_record.recordDigest(&.{ .name = "bash", .owner = .app, .description = "Test.", .input_schema = "{\"type\":\"object\"}" });
+            const right = tool_record.recordDigest(&.{ .name = "Bash", .owner = .app, .description = "Test.", .input_schema = "{\"type\":\"object\"}" });
+            try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.claimAppCall(root, &.{wrong}, &claimant, now, .{}));
+            const claimed = (try storage.claimAppCall(root, &.{right}, &claimant, now, .{})).?;
+            try std.testing.expectEqualStrings("Bash", claimed.name.slice());
+            _ = try storage.settleActionAttemptResult(claimed.binding, .succeeded, .{ .value = .{ .text = "done" }, .claimant = &claimant }, .{});
+            try resolutionText(&storage, action_id, "done");
+        }
+    }.run);
+}

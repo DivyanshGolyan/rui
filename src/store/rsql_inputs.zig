@@ -5,6 +5,7 @@ pub const Dialect = catalog.Dialect;
 pub const Table = catalog.Table;
 pub const Column = catalog.Column;
 pub const Index = catalog.Index;
+pub const exactText = catalog.exactText;
 pub const tables = catalog.tables;
 pub const indexes = catalog.indexes;
 pub const mysqlCanForceIndex = @import("schema.zig").mysqlCanForceIndex;

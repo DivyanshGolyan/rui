@@ -1559,3 +1559,85 @@ test "schema 75 MySQL pin migration refuses absent and ambiguous kind checks bef
         }, &.{ "SELECT 0", if (ambiguous) "SELECT 3" else "SELECT 1" });
     }
 }
+
+fn keyQuery(comptime query: []const u8, args: anytype, out: *std.Io.Writer) !void {
+    const S = rsql.Read(.{ .sql = query, .Args = @TypeOf(args), .Row = struct { result_count: u64 }, .cardinality = .one, .compound = std.mem.indexOf(u8, query, "UNION") != null });
+    const template = S.mysql;
+    const literal = @import("mysql_literal.zig");
+    const bound: literal.Bound = .{ .now = 0, .served = &.{} };
+    try literal.write(template, @TypeOf(args), &args, bound, out);
+}
+
+test "ordinary MySQL indexes admit fresh Stores and keep sparse and dense compaction bounded across reopen" {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return if (state == .absent) error.SkipZigTest else error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    const config = (try configured()).?;
+    const probe = try std.testing.allocator.create(mysql_connection.Connection);
+    defer std.testing.allocator.destroy(probe);
+    const opening = @import("engine/mysql_open.zig");
+    const live = @import("mysql_testing.zig");
+    const selector = "/sparse-compaction";
+    inline for (.{ schema.Form.strict, schema.Form.plain }) |form| {
+        try setupNamed("DROP DATABASE IF EXISTS " ++ fresh_database_sql ++ ";CREATE DATABASE " ++ fresh_database_sql);
+        try load(fresh_database_sql, schema.ddlIn(.mysql, form), false);
+        try expectCatalog(fresh_database_sql, form);
+        var first: ?opening.State = null;
+        for (0..2) |_| {
+            var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer refusal.deinit();
+            try probe.open(.{ .address = .{ .unix_socket = config.socket }, .user = "root", .password = config.password, .database = names.fresh }, &refusal.writer);
+            const opened = try opening.open(probe, io, .{ .database = names.fresh }, selector);
+            defer opening.closeOwned(probe);
+            if (first) |prior| {
+                try std.testing.expectEqual(prior.store_id, opened.store_id);
+                try std.testing.expectEqual(prior.epoch + 1, opened.epoch);
+            } else {
+                first = opened;
+                try load(fresh_database_sql,
+                    \\INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose,output_reservation,attempt_ordinal,resolved_at,tool_set_id,context_window,resolution_code)
+                    \\WITH RECURSIVE seq AS (SELECT 1 n UNION ALL SELECT n+1 FROM seq WHERE n<30000)
+                    \\SELECT n,n,ELT(CEIL(n/10000),'aaaaaa','AAAAAA','bbbbbb'),1,1,1+MOD(n-1,10000),IF(n=9999,0,1),0,1,1,1,10000,
+                    \\CASE WHEN n>20000 OR n IN (1,9999,10000) THEN 'compacted' WHEN n=9998 THEN 'compacted ' WHEN n=9997 THEN 'COMPACTED' ELSE 'compactedExtra01X' END FROM seq
+                , true);
+                try setup("ANALYZE TABLE model_call");
+            }
+            var buffer: [2048]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buffer);
+            const Pair = struct { first: []const u8, second: []const u8, third: []const u8 };
+            for ([_]Pair{ .{ .first = "Bash", .second = "bash", .third = "Bash " }, .{ .first = "é", .second = "e\u{301}", .third = "e" } }) |pair| {
+                w = .fixed(&buffer);
+                try keyQuery("WITH seen_names AS (SELECT @operand(tool_record.name,?1) AS k UNION ALL SELECT @operand(tool_record.name,?2) UNION ALL SELECT @operand(tool_record.name,?3)) SELECT count(DISTINCT k) AS result_count FROM seen_names", pair, &w);
+                try probe.query(w.buffered());
+                try std.testing.expectEqual(@as(u64, 3), try live.readU64(probe));
+            }
+            inline for (.{ .{ "aaaaaa", 10000, 1 }, .{ "aaaaaa", 10001, 10000 }, .{ "aaaaaa", 1, 0 }, .{ "AAAAAA", 10001, 0 }, .{ "bbbbbb", 10000, 29999 } }) |case| {
+                const newest = comptime @import("domain/compaction_writer.zig").newestBaseSql("context.session_ref", "context.boundary");
+                const Args = @import("domain/model_admission.zig").context_changed.Args;
+                w = .fixed(&buffer);
+                try keyQuery("WITH context_session AS (SELECT @operand(session.session_ref,?1) AS session_ref,?2 AS boundary) SELECT COALESCE(" ++ newest ++ ",0) AS result_count FROM context_session context", Args{ .session = case[0], .boundary = case[1] }, &w);
+                const before = try live.connectionReads(probe);
+                try probe.query(w.buffered());
+                try std.testing.expectEqual(@as(u64, case[2]), try live.readU64(probe));
+                const reads = try live.connectionReads(probe) - before;
+                errdefer std.debug.print("compaction {s} {s} boundary {d} read {d} entries\n", .{ @tagName(form), case[0], case[1], reads });
+                try std.testing.expect(reads < 100);
+                if (case[1] > 1) {
+                    var plan: std.Io.Writer.Allocating = .init(std.testing.allocator);
+                    defer plan.deinit();
+                    var sql: [2200]u8 = undefined;
+                    try writeResult(try std.fmt.bufPrint(&sql, "EXPLAIN ANALYZE {s}", .{w.buffered()}), &plan.writer);
+                    errdefer std.debug.print("compaction plan {s}\n", .{plan.written()});
+                    try std.testing.expect(std.mem.indexOf(u8, plan.written(), "Sort:") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, plan.written(), "(reverse)") != null);
+                    const selective = std.mem.indexOf(u8, plan.written(), "model_call_compaction_bases") != null or
+                        std.mem.indexOf(u8, plan.written(), "model_call_context_history") != null;
+                    const admission = std.mem.indexOf(u8, plan.written(), "model_call_admission") != null;
+                    try std.testing.expect(selective or (std.mem.eql(u8, case[0], "bbbbbb") and admission));
+                }
+            }
+        }
+    }
+}
