@@ -1456,9 +1456,14 @@ fn toolsEvent(self: *Self, event: background_list.Event) !void {
 
 fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
     switch (effect) {
-        .take_keys => self.pace.update(.poll_now),
+        .take_keys => {
+            self.app_tools.stop_count = 0;
+            self.pace.update(.poll_now);
+        },
         .none, .restore_draft => {},
-        .stop => |action| _ = try self.converseAdmission(.{ .stop_action = action }),
+        .stop => |action| {
+            if (self.app_tools.offers(action)) _ = try self.converseAdmission(.{ .stop_action = action });
+        },
     }
 }
 
@@ -13398,6 +13403,7 @@ test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; 
     };
     const held = try Chat.open(overview.lender());
     defer held.destroy();
+    _ = try held.shown();
     try held.keys("\r\r");
     try std.testing.expectEqual(@as(usize, 1), overview.action_stops);
     try std.testing.expectEqual(@as(u64, 7), overview.stopped_action);
