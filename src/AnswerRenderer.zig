@@ -2449,3 +2449,14 @@ test "nested angle candidates consume every byte of intervening image destinatio
         try expectRendered("[<" ++ address ++ ">](/outer)", "[" ++ comptime linked(address, address) ++ "](" ++ linked("file:///outer", "/outer") ++ ")");
     }
 }
+
+test "nested angle candidates follow opener ancestry across image boundaries" {
+    const outer = "file:///outer";
+    const tail = "](" ++ comptime linked(outer, "/outer") ++ ")";
+    try expectRendered("[![<https://a/x](/img)>](/outer)", comptime linked(outer, "<https://a/x>"));
+    try expectRendered("[![<https://a/x]oops>](/outer)", "[![" ++ comptime linked("https://a/x]oops", "https://a/x]oops") ++ tail);
+    const entered = "https://a/![x";
+    inline for (.{ "](img)", "]oops" }) |after| {
+        try expectRendered("[<" ++ entered ++ ">" ++ after ++ "](/outer)", "[" ++ comptime linked(entered, entered) ++ after ++ tail);
+    }
+}

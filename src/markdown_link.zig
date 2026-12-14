@@ -24,7 +24,7 @@ pub const Parser = struct {
     kind: Kind,
     usage: Usage,
     label: Label = .{},
-    angle_start: ?u16 = null,
+    angle: ?struct { begin: u16, images: u64 } = null,
     phase: union(enum) { image_mark, label, tail: Tail },
 
     pub fn start(opener: u8, usage: Usage) ?Parser {
@@ -39,12 +39,12 @@ pub const Parser = struct {
         const offset: u16 = @intCast(retained.len);
         const byte = input.byte;
         const in_label = self.inLabel();
-        if (self.angle_start) |begin| switch (angleByte(retained[begin..], byte)) {
+        if (self.angle) |candidate| switch (angleByte(retained[candidate.begin..], byte)) {
             .hold => {},
-            .reject => self.angle_start = null,
+            .reject => self.angle = null,
             .match => {
-                self.angle_start = null;
-                if (self.label.settlePending(.link, self.kind)) return .reject;
+                self.angle = null;
+                if (self.label.nestedLink(candidate.images, self.kind)) return .reject;
             },
         };
         if (in_label and byte == '`') {
@@ -71,7 +71,10 @@ pub const Parser = struct {
                                 .label = .{ .start = self.labelStart(), .end = end },
                                 .target = target,
                             } },
-                            .nested => |kind| if (self.label.settlePending(if (kind == .image) .valid_image else .link, self.kind)) return .reject,
+                            .nested => |kind| switch (kind) {
+                                .image => _ = self.settleImage(true),
+                                .link => if (self.label.nestedLink(self.label.image_levels, self.kind)) return .reject,
+                            },
                         }
                         self.phase = .label;
                         return .{ .hold = .literal_at_limit };
@@ -81,18 +84,18 @@ pub const Parser = struct {
                             .root => return .reject,
                             .nested => |kind| kind,
                         };
-                        if (tail.saw_delimiter or (kind == .image and self.label.settlePending(.invalid_image, self.kind))) return .reject;
+                        if (tail.saw_delimiter or (kind == .image and self.settleImage(false))) return .reject;
                         self.phase = .label;
                     },
                 }
             },
         }
         switch (self.label.push(byte)) {
-            .open_angle => self.angle_start = offset + 1,
+            .open_angle => self.angle = .{ .begin = offset + 1, .images = self.label.image_levels },
             .hold => {},
             .reject => return .reject,
             .close_root => {
-                self.angle_start = null;
+                self.angle = null;
                 if (self.usage == .top_level and self.kind == .link and offset == self.labelStart()) return .reject;
                 self.phase = .{ .tail = .{ .close = .{ .root = offset } } };
                 return .{ .hold = .replay_at_limit };
@@ -100,6 +103,18 @@ pub const Parser = struct {
             .close_nested => |kind| self.phase = .{ .tail = .{ .close = .{ .nested = kind } } },
         }
         return .{ .hold = .literal_at_limit };
+    }
+
+    fn settleImage(self: *Parser, valid: bool) bool {
+        const bit = @as(u64, 1) << @as(u6, @intCast(self.label.depth));
+        if (self.angle) |*candidate| {
+            if (candidate.images & bit != 0) {
+                if (valid) self.angle = null else candidate.images &= ~bit;
+            }
+        }
+        if (self.label.pending_links & bit == 0) return false;
+        self.label.pending_links &= ~bit;
+        return !valid and self.label.nestedLink(self.label.image_levels, self.kind);
     }
 
     fn pendingDestination(self: *const Parser) bool {
@@ -177,21 +192,10 @@ const Label = struct {
         return .hold;
     }
 
-    fn settlePending(self: *Label, event: enum { link, valid_image, invalid_image }, root: Parser.Kind) bool {
-        if (event == .link) {
-            if (root == .image) return false;
-            if (self.image_levels == 0) return true;
-            const bit = @as(u64, 1) << @as(u6, @intCast(63 - @clz(self.image_levels)));
-            self.pending_links |= bit;
-            return false;
-        }
-        const bit = @as(u64, 1) << @as(u6, @intCast(self.depth));
-        if (self.pending_links & bit == 0) return false;
-        self.pending_links &= ~bit;
-        if (event == .valid_image or root == .image) return false;
-        if (self.image_levels == 0) return true;
-        const parent = @as(u64, 1) << @as(u6, @intCast(63 - @clz(self.image_levels)));
-        self.pending_links |= parent;
+    fn nestedLink(self: *Label, images: u64, root: Parser.Kind) bool {
+        if (root == .image) return false;
+        if (images == 0) return true;
+        self.pending_links |= @as(u64, 1) << @as(u6, @intCast(63 - @clz(images)));
         return false;
     }
 };
