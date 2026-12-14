@@ -532,6 +532,16 @@ pub const Reactor = struct {
         return self.client.finishedCount();
     }
 
+    pub fn finishedModelCount(self: *Reactor) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var listings: ListingArray(Finished) = .initFill(.{});
+        for (self.listings.values, &listings.values) |maybe, *seen| if (maybe) |fetch| {
+            seen.* = .{ .ended = fetch.stream.end() != null, .collected = fetch.finished };
+        };
+        return modelsAmongFinished(self.client.finishedCount(), &listings.values);
+    }
+
     pub fn hasConnections(self: *Reactor) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1875,4 +1885,23 @@ test "CM-53 allowance callback handles extreme and sparse final heads" {
     try std.testing.expect(sparse.allowance.?.primary.minutes == .missing);
     try std.testing.expectEqual(@as(u64, 42), sparse.allowance.?.primary.reset_at.value);
     try std.testing.expect(sparse.allowance.?.secondary.used == .missing);
+}
+
+const Finished = struct { ended: bool = false, collected: bool = false };
+
+fn modelsAmongFinished(finished: usize, listings: []const Finished) usize {
+    var waiting: usize = 0;
+    for (listings) |listing| waiting += @intFromBool(listing.ended and !listing.collected);
+    return finished - waiting;
+}
+
+test "model completions waiting exclude listing fetches that ended and are not collected yet" {
+    const Case = struct { finished: usize, listings: []const Finished, models: usize };
+    const cases = [_]Case{
+        .{ .finished = 3, .listings = &.{}, .models = 3 },
+        .{ .finished = 1, .listings = &.{.{ .ended = true }}, .models = 0 },
+        .{ .finished = 4, .listings = &.{ .{ .ended = true }, .{}, .{ .ended = true, .collected = true } }, .models = 3 },
+        .{ .finished = 0, .listings = &.{.{}}, .models = 0 },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.models, modelsAmongFinished(case.finished, case.listings));
 }
