@@ -630,24 +630,68 @@ fn planOracle(case: *store_testing.Case) !void {
     for ([_]usize{ 1, 2, 16, 17 }) |width| try seed.compare(testing_plans, case, ready[0..width]);
 }
 
-fn bashPlanOracle(case: *store_testing.Case) !void {
+const BashCases = union(enum) { pairs, triples: PlanState, boundaries };
+
+fn bashPlanOracle(cases: BashCases, case: *store_testing.Case) !void {
     var seed: PlanSnapshot = undefined;
     try seed.configure(case, plan_width, true);
     defer seed.close();
     const plans = .{.{ action_domain.AdmitNextBash, BashFixture, transition.applyGroup }};
     const domain = comptime std.enums.values(PlanState);
-    for (domain) |a| for (domain) |b| {
-        try seed.compare(plans, case, &.{ a, b });
-        for (domain) |c| try seed.compare(plans, case, &.{ a, b, c });
-    };
-    const ready: [plan_width]PlanState = @splat(.ready);
-    for ([_]usize{ 1, 2, 16, 17 }) |width| try seed.compare(plans, case, ready[0..width]);
-    try seed.addPair();
-    try seed.compare(plans, case, ready[0..3]);
+    switch (cases) {
+        .pairs => for (domain) |a| {
+            for (domain) |b| try seed.compare(plans, case, &.{ a, b });
+        },
+        .triples => |a| for (domain) |b| {
+            for (domain) |c| try seed.compare(plans, case, &.{ a, b, c });
+        },
+        .boundaries => {
+            const ready: [plan_width]PlanState = @splat(.ready);
+            for ([_]usize{ 1, 2, 16, 17 }) |width| try seed.compare(plans, case, ready[0..width]);
+            try seed.addPair();
+            try seed.compare(plans, case, ready[0..3]);
+        },
+    }
 }
 
-test "Bash cohort oracle compares pairs, triples and boundary widths with serial admission" {
-    try store_testing.forEachEngine(bashPlanOracle);
+test "Bash cohort oracle compares ordered pairs with serial admission" {
+    try store_testing.forEachEngineWith(.{BashCases.pairs}, bashPlanOracle);
+}
+
+test "Bash cohort oracle compares triples starting with a ready call" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .ready }}, bashPlanOracle);
+}
+
+test "Bash cohort oracle compares triples starting with a declined call" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .declined }}, bashPlanOracle);
+}
+
+test "Bash cohort oracle compares triples starting with a deletion before the read" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .deleted_before }}, bashPlanOracle);
+}
+
+test "Bash cohort oracle compares triples starting with a deletion between read and write" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .deleted_between }}, bashPlanOracle);
+}
+
+test "Bash cohort oracle compares triples starting with a repeated key" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .same }}, bashPlanOracle);
+}
+
+test "Bash cohort oracle compares triples starting with Bash closed" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .bash_closed }}, bashPlanOracle);
+}
+
+test "Bash cohort oracle compares triples starting with missing arguments" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .arguments_gone }}, bashPlanOracle);
+}
+
+test "Bash cohort oracle compares triples starting with an owed stop" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .stop_owed }}, bashPlanOracle);
+}
+
+test "Bash cohort oracle compares boundary widths and two calls in one Session" {
+    try store_testing.forEachEngineWith(.{BashCases.boundaries}, bashPlanOracle);
 }
 
 fn planTrips(case: *store_testing.Case) !void {
