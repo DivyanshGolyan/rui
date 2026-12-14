@@ -9367,6 +9367,56 @@ test "App settings live memory follows Overview readings while chat info stays c
     try std.testing.expect(!@hasField(SessionFrontend.Lender, "memory"));
 }
 
+test "narrow Option switch then Left opens the list at the start of an empty or saved draft, while Esc goes back" {
+    const Action = enum { escape, empty, draft };
+    for ([_]struct { key: []const u8, from: usize, to: usize }{
+        .{ .key = "\x1b[1;3B", .from = 0, .to = 1 },
+        .{ .key = "\x1b[1;3A", .from = 1, .to = 0 },
+    }) |move| for (std.enums.values(Action)) |action| {
+        errdefer std.debug.print("row {d} to {d}, {s}\n", .{ move.from, move.to, @tagName(action) });
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        overview.ops.open = openSession;
+        const source = shownRow(rig, move.from);
+        const target = shownRow(rig, move.to);
+        try std.testing.expect(try rig.next(.{ .open = .{ .reference = source } }) == null);
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        for ([_]view.Reference{ source, target }, 0..) |reference, step| {
+            const chat = overview.app_session.?.frontend.?;
+            chat.reading.opening.on(.{ .landed = .opening });
+            chat.pace.update(.hold);
+            var shown = try rig.shown(46, 30);
+            defer shown.deinit();
+            try std.testing.expect(overview.root.switching == null);
+            try std.testing.expectEqualStrings(&reference, chat.session);
+            try std.testing.expectEqualStrings("", chat.input.composition().bytes);
+            if (step == 1 and action == .draft) {
+                try app_events.send(&ctx, "x\x1b[D", overview.root.widget(), chat.widget());
+                try std.testing.expectEqualStrings("x", chat.input.composition().bytes);
+                try std.testing.expectEqual(0, chat.input.composition().cursor);
+            }
+            const keys: []const u8 = if (step == 0) move.key else if (action == .escape) "\x1b" else "\x1b[D";
+            try app_events.send(&ctx, keys, overview.root.widget(), chat.widget());
+            try rig.finishOpen(&ctx);
+            try std.testing.expect(!ctx.quit);
+        }
+        if (action == .escape) {
+            try std.testing.expectEqualStrings(&source, overview.app_session.?.frontend.?.session);
+            continue;
+        }
+        try std.testing.expect(overview.app_session == null);
+        try std.testing.expect(overview.root.listVisible());
+        if (action == .draft) {
+            try std.testing.expect(try rig.next(.{ .open = .{ .reference = target } }) == null);
+            const restored = overview.app_session.?.frontend.?.input.composition();
+            try std.testing.expectEqualStrings("x", restored.bytes);
+            try std.testing.expectEqual(0, restored.cursor);
+        }
+    };
+}
+
 test "Option session navigation switches immediately and restores each sessions draft and input focus" {
     const Files = struct {
         var dir: std.Io.Dir = undefined;
