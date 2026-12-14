@@ -457,6 +457,14 @@ pub const Ready = struct {
         return ready.current(generation) and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
+    pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
+        return ready.set.oldestModels(switch (kind) {
+            .message => .message,
+            .open_turn_message => .open_turn_message,
+            .tool_continuation => .continuation,
+        }, admitted(gate), into);
+    }
+
     pub fn oldestBash(ready: *const Ready, capacity: action_domain.Capacity, into: []ready_set.ActionPick) []ready_set.ActionPick {
         return if (openLanes(capacity).contains(.bash)) ready.set.pickOldest(.bash, into) else into[0..0];
     }
