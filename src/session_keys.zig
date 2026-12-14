@@ -97,6 +97,7 @@ pub const Key = union(enum) {
     paste_start,
     paste_end,
     paste_image,
+    undo,
 };
 
 pub const Input = struct {
@@ -301,6 +302,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         _ = state.footer.update(.drop);
         return .taken;
     };
+    if (!input.pasted and input.key == .undo and !state.focus.draftFocused()) return .taken;
     if (feedRoute(state.focus, input)) |take| return take;
     switch (footer(state.footer, state.focus, .{ .has_effort = facts.has_effort, .opens = !facts.info_open and !facts.saving }, footerKey(input))) {
         .open_choice => return .open_choice,
@@ -343,7 +345,7 @@ pub fn rowKey(input: Input) ActionConsent.RowKey {
         .intent => |intent| if (intent == .left or intent == .right) .arrows else .other,
         .text, .host_start => .printable,
         .paste_start => .paste_open,
-        .backspace, .delete, .other, .paste_end, .paste_image => .other,
+        .backspace, .delete, .other, .paste_end, .paste_image, .undo => .other,
     };
 }
 
@@ -925,5 +927,17 @@ test "Tab takes a drawn row only over typed text, and an image alone in the draf
         const facts: Facts = .{ .draft_empty = false, .text_typed = text, .shown_row = true, .has_effort = true };
         const take = step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = null }, facts, namedKey(.next, null));
         try std.testing.expectEqual(text, take == .take_row);
+    }
+}
+
+test "composer undo only reaches the focused draft" {
+    const focus_state = @import("app_input.zig");
+    for (std.enums.values(focus_state.Field)) |field| {
+        var focus: focus_state.State = .{ .field = field };
+        var footer_state: session_chrome.Footer = .{};
+        const input: Input = .{ .key = .undo };
+        const take = step(.{ .footer = &footer_state, .focus = &focus }, .{}, input);
+        try std.testing.expect(if (field == .input) take == .edit else take == .taken);
+        try std.testing.expectEqual(field, focus.field);
     }
 }

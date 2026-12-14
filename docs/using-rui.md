@@ -78,6 +78,9 @@ For CLI inspection and progress updates, see [Read an Action](scripting.md#read-
 ## Input
 
 You can edit and paste multiline text at the prompt.
+Press Ctrl+_ or Ctrl+Z to undo the last Ctrl+U, Ctrl+K, Ctrl+W or text paste and restore the caret. A multiline paste counts as one edit.
+Moving the caret keeps undo available. Typing, sending, recalling a message or switching chats clears it.
+
 On an empty prompt, ↑ brings back the last message you sent, for editing, and ↑ again goes further back; ↓ goes forward, and past your newest message the prompt is empty again.
 In a multiline prompt, ↑ and ↓ move the caret between lines; on the first or last drawn row they bring back an earlier or later message instead, even when the prompt holds typed text.
 Typed text is set aside while you browse and comes back when ↓ passes your newest message.
