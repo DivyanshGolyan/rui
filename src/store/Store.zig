@@ -1885,13 +1885,13 @@ pub const Store = struct {
     }
 
     pub const BashAdmissions = struct {
-        pub const Answer = ?ActionAttemptAdmission;
+        pub const Answer = anyerror!?ActionAttemptAdmission;
 
         outs: []const *ActionExecutionInput,
         testing: if (@import("builtin").is_test) ?struct {
             context: *anyopaque,
             beforePick: ?*const fn (*anyopaque) anyerror!void = null,
-            afterRead: ?*const fn (*anyopaque, *Store, []const action_domain.AdmitNextBash.Input) anyerror!void = null,
+            afterRead: ?*const fn (*anyopaque, []const action_domain.AdmitNextBash.Input) anyerror!void = null,
         } else void = if (@import("builtin").is_test) null else {},
         answers: [transition.cohort_max]Answer = undefined,
 
@@ -1911,7 +1911,7 @@ pub const Store = struct {
         if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
         try self.admitBashHeld(capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
-            answer.* = self.bashWatchedFrom(out, answer.*);
+            answer.* = self.bashWatchedFrom(out, try answer.*);
         }
     }
 
@@ -1948,7 +1948,11 @@ pub const Store = struct {
                 const offer: action_domain.BashOffer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms };
                 inputs[i] = .{ .id = pick.key, .session = pick.session, .capacity = capacity, .timeout_ms = timeout_ms, .handle = try action_domain.BashOffer.sender(store.io), .workspace = offer.workspace() };
             }
-            var options: Group.Options = .{ .faults = faults, .credit = free_len };
+            var options: Group.Options = .{
+                .faults = faults,
+                .credit = free_len,
+                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
+            };
             if (@import("builtin").is_test) if (admissions.testing) |hook| {
                 if (hook.afterRead) |after| options.testing = .{ .context = hook.context, .afterRead = after };
             };

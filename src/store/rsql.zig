@@ -473,15 +473,13 @@ fn rowMarker(comptime Args: type) ?ExpressionMarker {
     };
 }
 
-pub const KeyList = RowList(struct { id: u64, session: change_ring.Id });
-
 pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
     comptime {
         @setEvalBranchQuota(1_000_000);
         const parsed = accepted(.read, S.text, S.Args, S.Row, false);
         const root = parsed.statement.select.first;
         if (root.sources.len < 2 or !isRowList(S.Args))
-            @compileError("a plan reads one relation rooted at @rows or @keys: " ++ S.text);
+            @compileError("a plan reads one relation rooted at @rows: " ++ S.text);
         if (!pinsOneRow(root, 0)) @compileError("a plan joins at most one row per input key: " ++ S.text);
         const id = root.results[0].value;
         if (parsed.uses[0] != 1 or id != .column or !std.mem.eql(u8, id.column.table orelse "", root.sources[0].alias) or !std.mem.eql(u8, id.column.name, "id"))
@@ -1705,10 +1703,7 @@ fn check(comptime kind: StatementKind, comptime sql: []const u8, comptime Args: 
         if (kind == .write and parsed.statement == .select) return .{ .refused = "rsql: a write is an INSERT, UPDATE or DELETE" };
         if (compoundError(kind, parsed, compound)) |message| return .{ .refused = message };
         if (parameterError(parsed.uses, Args)) |message| return .{ .refused = message };
-        const list: ?Ref = if (kind == .read and Args == KeyList and parsed.statement.select.first.sources.len > 0 and std.mem.eql(u8, parsed.statement.select.first.sources[0].table, "@keys"))
-            Ref{ .query = queryAt(parsed.queries, parsed.statement.select.first.query), .source = 0 }
-        else
-            rowSource(parsed.statement, parsed.queries);
+        const list = rowSource(parsed.statement, parsed.queries);
         if ((list != null) != isRowList(Args)) return .{ .refused = "rsql: @rows binds a RowList" };
         if (list) |source| {
             if (parsed.uses[0] != 1) return .{ .refused = "rsql: @rows binds its argument once" };

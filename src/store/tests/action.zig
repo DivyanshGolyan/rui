@@ -1186,12 +1186,14 @@ const NativePromotion = struct {
 test "Bash cohort fences a count miss that survives the solo retry and tolerates a vanished call" {
     try store_testing.forEachEngine(struct {
         const Race = struct {
+            storage: *Store,
             persistent: bool,
             widths: [2]usize = @splat(0),
             attempts: usize = 0,
 
-            fn afterRead(context: *anyopaque, storage: *Store, inputs: []const action_domain.AdmitNextBash.Input) !void {
+            fn afterRead(context: *anyopaque, inputs: []const action_domain.AdmitNextBash.Input) !void {
                 const race: *Race = @ptrCast(@alignCast(context));
+                const storage = race.storage;
                 if (race.attempts == race.widths.len) {
                     if (race.persistent) return error.UnexpectedRetry;
                     return;
@@ -1221,7 +1223,7 @@ test "Bash cohort fences a count miss that survives the solo retry and tolerates
                 const survivor = try NativePromotion.propose(&storage, &tmp, second.slice());
                 const capacity: action_domain.Capacity = .fromFree(2, true);
                 _ = try storage.dispatchWork(false, capacity);
-                var race: Race = .{ .persistent = persistent };
+                var race: Race = .{ .storage = &storage, .persistent = persistent };
                 var inputs: [2]action_domain.ActionExecutionInput = undefined;
                 var admissions: Store.BashAdmissions = .{
                     .outs = &.{ &inputs[0], &inputs[1] },
@@ -1232,15 +1234,15 @@ test "Bash cohort fences a count miss that survives the solo retry and tolerates
                 try std.testing.expectEqual([_]usize{ 2, 1 }, race.widths);
                 try std.testing.expectEqual(persistent, storage.isFenced());
                 if (persistent) {
-                    for (admissions.answered()) |answer| try std.testing.expect(answer == null);
+                    for (admissions.answered()) |answer| try std.testing.expect(try answer == null);
                 } else {
-                    if (admissions.answered()[0] == null) {
-                        try std.testing.expect(admissions.answered()[1] == null);
+                    if (try admissions.answered()[0] == null) {
+                        try std.testing.expect(try admissions.answered()[1] == null);
                         admissions.testing = null;
                         try storage.admitBash(capacity, 30_000, .{}, &admissions);
                     }
-                    try std.testing.expectEqual(survivor, admissions.answered()[0].?.permit.binding.action_id);
-                    try std.testing.expect(admissions.answered()[1] == null);
+                    try std.testing.expectEqual(survivor, (try admissions.answered()[0]).?.permit.binding.action_id);
+                    try std.testing.expect(try admissions.answered()[1] == null);
                 }
                 try std.testing.expectEqual(@as(u64, @intFromBool(!persistent)), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
             }
@@ -1298,7 +1300,7 @@ test "Bash cohort replays all, fewer or no candidates after a lost commit messag
                     admissions.testing = null;
                     var any = false;
                     for (admissions.answered(), &inputs) |answer, *input| {
-                        const launched = answer orelse continue;
+                        const launched = try answer orelse continue;
                         if (next == drop.start) next = drop.end;
                         try std.testing.expect(next < actions.len);
                         const id = actions[next];
@@ -1348,7 +1350,7 @@ test "Bash cohort keeps the ready set through consecutive full groups" {
             for (0..2) |group| {
                 try storage.admitBash(capacity, 30_000, .{}, &admissions);
                 for (admissions.answered(), 0..) |answer, i| {
-                    const launched = answer orelse return error.MissingAdmission;
+                    const launched = try answer orelse return error.MissingAdmission;
                     try std.testing.expectEqual(actions[group * width + i], launched.permit.binding.action_id);
                 }
                 try std.testing.expect(ready.trusted());
@@ -1407,7 +1409,7 @@ test "a Bash cohort admits the calls one-at-a-time admission admits and leaves t
                 }
                 var any = false;
                 for (admissions.answered(), admissions.outs) |answer, input| {
-                    const admitted = answer orelse continue;
+                    const admitted = (try answer) orelse continue;
                     try std.testing.expectEqualDeep(admitted.permit.binding, input.binding);
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND attempt_ordinal=1 AND sender_handle=?2", .{ input.binding.action_id, input.sender_handle.slice() }));
                     leg.admitted[leg.count] = admitted.permit.binding.action_id;

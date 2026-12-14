@@ -573,10 +573,6 @@ pub fn form(ready: anytype, cap: usize, credit: usize) Selection {
     return selected;
 }
 
-fn keyId(input: anytype, index: usize) u64 {
-    return if (@hasField(@TypeOf(input), "id")) input.id else index;
-}
-
 fn PlanReader(comptime T: type) type {
     return struct {
         found: []?T.Read.Row,
@@ -586,7 +582,7 @@ fn PlanReader(comptime T: type) type {
 
         pub fn visit(reader: *@This(), row: *T.Read.Row) bool {
             for (reader.inputs, 0..) |input, i| {
-                if (keyId(input, i) != row.id or !std.mem.eql(u8, &row.head.ref, &input.session)) continue;
+                if (input.id != row.id or !std.mem.eql(u8, &row.head.ref, &input.session)) continue;
                 if (reader.found[i] != null) break;
                 reader.found[i] = row.*;
                 if (@hasDecl(T, "ReadBuffer")) T.retain(&reader.found[i].?, input);
@@ -616,10 +612,11 @@ pub fn Plan(comptime T: type) type {
         pub const Options = struct {
             cap: usize = cohort_max,
             credit: usize = cohort_max,
+            before_commit: ?anyerror = null,
             faults: Faults = .{},
             testing: if (builtin.is_test) ?struct {
                 context: *anyopaque,
-                afterRead: *const fn (*anyopaque, *Store, []const T.Input) anyerror!void,
+                afterRead: *const fn (*anyopaque, []const T.Input) anyerror!void,
             } else void = if (builtin.is_test) null else {},
         };
 
@@ -650,7 +647,7 @@ pub fn Plan(comptime T: type) type {
                 }
                 var key: T.Read.Args.Row = undefined;
                 inline for (comptime std.meta.fieldNames(T.Read.Args.Row)) |name| {
-                    @field(key, name) = if (comptime std.mem.eql(u8, name, "id")) keyId(input, i) else @field(input, name);
+                    @field(key, name) = @field(input, name);
                 }
                 keys.add(key);
             }
@@ -667,7 +664,7 @@ pub fn Plan(comptime T: type) type {
 
         fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer) !bool {
             try plan.read(entry, inputs, writer);
-            if (builtin.is_test) if (options.testing) |hook| try hook.afterRead(hook.context, entry.store, inputs);
+            if (builtin.is_test) if (options.testing) |hook| try hook.afterRead(hook.context, inputs);
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
                 const row = plan.found[i] orelse continue;
@@ -697,7 +694,7 @@ pub fn Plan(comptime T: type) type {
             }
             if (writer.phase == .lazy) return false;
             try writer.run();
-            if (options.faults.attempt_before_commit) return error.InjectedAttemptCommitFailure;
+            if (options.before_commit) |fault| return fault;
             return true;
         }
 

@@ -350,38 +350,25 @@ const BashReadyRow = struct {
     private2: ?bool,
 };
 
-fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
-    return ReadyActionRead("FROM action_operation action" ++ from, scope, Args, ReadyActionRow);
-}
+const ready_columns = ",action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",";
+const ready_joins = " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+    "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+    "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal ";
+const ready_arguments = content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ "WHERE ";
 
-fn ReadyActionRead(comptime source: []const u8, comptime scope: []const u8, comptime Args: type, comptime Row: type) type {
-    const keyed = Row == BashReadyRow;
-    const fields = if (keyed)
-        "action.bash_timeout_override_ms,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
-            reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" })
-    else
-        "action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model";
-    const offer = if (keyed)
-        content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
-            "JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision " ++
-            content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id")
-    else
-        callOfferJoinsSql("operation");
-    const guard = if (keyed)
-        "EXISTS(SELECT 1 FROM tool_set_member member " ++ offered_tool_join ++ "WHERE " ++ offerMemberSql("operation") ++ "AND " ++ offered_name_sql ++ " AND " ++ runnerIs(.bash) ++ ")"
-    else
-        offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " ORDER BY action.action_id LIMIT 1";
+fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT " ++ (if (keyed) "k.id" else "action.action_id") ++ ",action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ "," ++ fields ++ " " ++
-            source ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-            "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        .sql = "SELECT action.action_id" ++ ready_columns ++
+            "action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++
+            " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model " ++
+            "FROM action_operation action" ++ from ++ ready_joins ++
             "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++
-            "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ offer ++
-            content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ "WHERE " ++ scope ++ ready_sql ++ " AND " ++ guard,
+            callOfferJoinsSql("operation") ++ ready_arguments ++ scope ++ ready_sql ++ " AND " ++
+            offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " ORDER BY action.action_id LIMIT 1",
         .Args = Args,
-        .Row = Row,
-        .cardinality = if (keyed) .each else .optional,
+        .Row = ReadyActionRow,
+        .cardinality = .optional,
     });
 }
 const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
@@ -820,7 +807,21 @@ pub const BashOffer = struct {
 };
 
 pub const AdmitNextBash = struct {
-    pub const Read = ReadyActionRead("FROM @keys(?1) k JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id", "", rsql.KeyList, BashReadyRow);
+    pub const Read = rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT k.id" ++ ready_columns ++
+            "action.bash_timeout_override_ms,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+            reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) ++
+            " FROM @rows(?1) k JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id" ++ ready_joins ++
+            content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
+            "JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision " ++
+            content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++
+            ready_arguments ++ ready_sql ++ " AND EXISTS(SELECT 1 FROM tool_set_member member " ++ offered_tool_join ++
+            "WHERE " ++ offerMemberSql("operation") ++ "AND " ++ offered_name_sql ++ " AND " ++ runnerIs(.bash) ++ ")",
+        .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
+        .Row = BashReadyRow,
+        .cardinality = .each,
+    });
     pub const writes = .{
         rsql.Write(.{
             .sql = "UPDATE action_operation SET " ++ action_attempted_sql ++ ",attempt_at=@now,attempt_timeout_ms=r.timeout_ms,sender_handle=r.sender FROM @rows(?1) r " ++
