@@ -77,10 +77,10 @@ pub const Presentation = struct {
     catching_up: bool,
     limited: bool,
 
-    pub fn notice(self: Presentation) ?[]const u8 {
+    pub fn notice(self: Presentation) ?enum { limit, indexing } {
         if (self.rows.len == 0) return null;
-        if (self.limited) return "Limit: 1024 sessions";
-        if (self.catching_up) return "Indexing · ctrl+r refresh";
+        if (self.limited) return .limit;
+        if (self.catching_up) return .indexing;
         return null;
     }
 

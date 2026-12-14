@@ -4767,6 +4767,7 @@ pub const Lines = struct {
 };
 
 fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentation, line: usize, width: u16, caps: Caps) error{OutOfMemory}!?Line {
+    const indexing = "Indexing · ctrl+r refresh";
     if (line >= search.lineCount()) return null;
     var built: Spans = .of(arena, caps, width);
     built.begin();
@@ -4774,7 +4775,7 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
         const message: []const u8 = switch (search.status) {
             .idle => "",
             .loading => "Searching…",
-            .ready => if (search.catching_up) "Indexing · ctrl+r refresh" else "No matching chats",
+            .ready => if (search.catching_up) indexing else "No matching chats",
             .building => "Search index is building",
             .failed => "Search failed",
             .unsupported => "Search is unavailable",
@@ -4784,7 +4785,11 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
     }
     const notice = search.lineOf(0);
     if (line < notice) {
-        _ = try built.put(1, search.notice().?, width -| 2, .{ .colour = .quiet });
+        const message: []const u8 = switch (search.notice().?) {
+            .limit => "Limit: 1024 sessions",
+            .indexing => indexing,
+        };
+        _ = try built.put(1, message, width -| 2, .{ .colour = .quiet });
         return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
     }
     const row = &search.rows[line - notice];
