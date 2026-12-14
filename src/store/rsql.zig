@@ -2617,6 +2617,7 @@ const expression_markers = [_]ExpressionMarker{
     .{ .name = "list", .arity = 1, .sqlite = "group_concat(" ++ arg_a ++ ",',')", .mysql = "GROUP_CONCAT(" ++ arg_a ++ " SEPARATOR ',')" },
     .{ .name = "json_list", .arity = 2, .sqlite = "json_group_array(" ++ arg_a ++ " ORDER BY " ++ arg_b ++ ")", .mysql = "CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(CONVERT(" ++ arg_a ++ " USING utf8mb4)) ORDER BY " ++ arg_b ++ " SEPARATOR ','),']') AS JSON)" },
     .{ .name = "json", .arity = 1, .sqlite = "json(" ++ arg_a ++ ")", .mysql = "CAST(" ++ arg_a ++ " AS JSON)" },
+    .{ .name = "json_int", .arity = 2, .sqlite = "json_extract(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_VALUE(" ++ arg_a ++ "," ++ arg_b ++ " RETURNING UNSIGNED)" },
     .{ .name = "json_length", .arity = 2, .sqlite = "json_array_length(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_LENGTH(" ++ arg_a ++ "," ++ arg_b ++ ")" },
     .{ .name = "served", .arity = 1, .sqlite = "rui_served(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ served_slots ++ "))" },
     .{ .name = "admits", .arity = 1, .sqlite = "rui_admits(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ admits_slots ++ "))" },
@@ -3456,6 +3457,7 @@ test "each marker renders its SQLite spelling" {
     try std.testing.expectEqualStrings("group_concat(tool.name,',')", comptime render(.sqlite, "@list(tool.name)"));
     try std.testing.expectEqualStrings("json_group_array(tool.name ORDER BY member.ordinal)", comptime render(.sqlite, "@json_list(tool.name,member.ordinal)"));
     try std.testing.expectEqualStrings("json_array_length(t.detail,'$.provider')", comptime render(.sqlite, "@json_length(t.detail,'$.provider')"));
+    try std.testing.expectEqualStrings("json_extract(e.item_parts,'$[0][5]')", comptime render(.sqlite, "@json_int(e.item_parts,'$[0][5]')"));
 }
 
 test "canonical form classification keeps filtered count portable inside an aggregate case" {
@@ -3563,6 +3565,7 @@ test "each marker renders its MySQL spelling" {
     try std.testing.expectEqualStrings("CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(CONVERT(tool.name USING utf8mb4)) ORDER BY member.ordinal SEPARATOR ','),']') AS JSON)", comptime render(.mysql, "@json_list(tool.name,member.ordinal)"));
     try std.testing.expectEqualStrings("CAST(x AS JSON)", comptime render(.mysql, "@json(x)"));
     try std.testing.expectEqualStrings("JSON_LENGTH(t.detail,'$.provider')", comptime render(.mysql, "@json_length(t.detail,'$.provider')"));
+    try std.testing.expectEqualStrings("JSON_VALUE(e.item_parts,'$[0][5]' RETURNING UNSIGNED)", comptime render(.mysql, "@json_int(e.item_parts,'$[0][5]')"));
     try std.testing.expectEqualStrings("GREATEST(a, b)>LEAST(c,d) AND max(e)=1 AND f='@octets(g)'", comptime render(.mysql, "max(a, b)>min(c,d) AND max(e)==1 AND f='@octets(g)'"));
 }
 
