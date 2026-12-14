@@ -454,6 +454,48 @@ fn planRetries(case: *store_testing.Case) !void {
     };
 }
 
+fn planHeldRollback(case: *store_testing.Case) !void {
+    if (case.engine != .mysql) return;
+    const T = TestingCohortDating;
+    var seed: PlanSnapshot = undefined;
+    try seed.open(case, 2);
+    defer seed.close();
+    const storage = &seed.storage;
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const workspace = root[0..try seed.tmp.dir.realPath(std.testing.io, &root)];
+    const inputs = [_]T.Input{ .{ .session = seed.sessions[0] }, .{ .session = seed.sessions[1] } };
+    var answers: [2]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
+    var fault: PlanFailure = .{ .kind = .count, .faults = 1 };
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    try configureInPass(storage, workspace, 0);
+    const ticket = try storage.durableTicket();
+    try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
+    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(PlanFailure.apply, .{ &fault, storage, &inputs, &answers }));
+    try std.testing.expectEqualSlices(usize, &.{2}, fault.widths[0..fault.attempts]);
+    for (answers) |answer| try std.testing.expect(answer.verdict == .gone and answer.effect == null);
+    try std.testing.expect(storage.redoPending() and !storage.isFenced());
+    try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket));
+    try storage.finishRedo();
+    try std.testing.expect(!try storage.commandExists("pass-0"));
+    try configureInPass(storage, workspace, 0);
+    for (0..inputs.len) |i| {
+        var replay: PlanFailure = .{ .kind = .count, .faults = 0 };
+        const selected = try storage.queue().write(PlanFailure.apply, .{ &replay, storage, inputs[i..], answers[i..] });
+        try std.testing.expectEqualSlices(usize, if (case.rerun) &.{ 1, 1 } else &.{1}, replay.widths[0..replay.attempts]);
+        try std.testing.expectEqual(1, selected.len);
+        try std.testing.expect(answers[i].verdict == .committed);
+    }
+    try storage.closePass(.idle);
+    try std.testing.expect(try storage.commandExists("pass-0"));
+    for (inputs, answers) |input, answer| {
+        const session: []const u8 = &input.session;
+        const next = try store_testing.queryU64(storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session});
+        try std.testing.expectEqual(answer.verdict.committed + T.positions, next);
+    }
+    try std.testing.expectEqual(2, (try transition.applyGroup(storage, T, &inputs, &answers, .{})).len);
+}
+
 const TestingDatingState = struct {
     next_position: u64,
     contents: u64,
@@ -3367,6 +3409,10 @@ test "SH-205 plan fits the Store scratch reservation" {
 
 test "SH-205 plan retries alone and a persistent failure leaves the next group at full width" {
     try store_testing.forEachEngine(planRetries);
+}
+
+test "SH-205 plan count miss in a held MySQL group redoes earlier writes and the plan alone" {
+    try store_testing.forEachEngine(planHeldRollback);
 }
 
 test "SH-205 plan oracle compares all ordered pairs, triples and boundary widths with serial execution" {
