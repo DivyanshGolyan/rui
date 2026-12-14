@@ -3155,14 +3155,12 @@ pub const Entry = struct {
     changes: i64,
     borrowed: if (@import("builtin").is_test) bool else void,
 
-    /// Settles every cohort member as its own transaction; the members read together in begin.
     pub fn finishCohort(entry: *const Entry, comptime T: type, members: *transition.Members(T), faults: Faults) void {
         members.begin(entry, faults);
         defer members.release(entry);
         for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(entry, i, faults));
     }
 
-    /// Members of a cohort join one group, so a lone member's COMMIT does not ride inline and close it before the next begins.
     pub fn holdCommit(entry: *const Entry) void {
         if (entry.store.engine == .mysql) entry.store.engine.mysql.state.armed = false;
     }

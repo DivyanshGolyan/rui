@@ -615,7 +615,6 @@ pub fn Members(comptime T: type) type {
             return self.answers[at];
         }
 
-        /// Reads every member's round; Entry.finishCohort then settles and finishes each member, and releases.
         pub fn begin(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
             if (comptime store_core.metrics_enabled) self.trips = entry.store.metricTrips();
             entry.store.headsRead().* = .{};
