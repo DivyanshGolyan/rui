@@ -204,8 +204,15 @@ test "historical tool-result EOF revalidates complete canonical coverage" {
             };
             try settleCallsForTesting(&storage, &tmp, source, "eof-coverage-metadata", &calls);
             const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(@as(usize, 2), try readGroup(&storage, continuation));
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal=1", .{});
+            try std.testing.expectError(error.SessionDamaged, readGroup(&storage, continuation));
+            try std.testing.expect(!storage.isFenced());
+        }
+
+        fn readGroup(storage: *Store, binding: AttemptBinding) !usize {
             var view: TestingPage = undefined;
-            view.open(&storage, continuation);
+            view.open(storage, binding);
             defer view.close();
             var position: u64 = 0;
             while (true) {
@@ -213,10 +220,9 @@ test "historical tool-result EOF revalidates complete canonical coverage" {
                 position = entry.position;
                 if (entry.kind == .tool_results) break;
             }
-            try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal=1", .{});
-            try std.testing.expect((try view.nextToolResult()) != null);
-            try std.testing.expectError(error.SessionDamaged, view.nextToolResult());
-            try std.testing.expect(!storage.isFenced());
+            var results: usize = 0;
+            while (try view.nextToolResult()) |_| results += 1;
+            return results;
         }
     }.run);
 }
@@ -465,7 +471,7 @@ test "the tool-group scan refuses a source with a call past its call items or on
     }.run);
 }
 
-test "tool groups arrive as history rows, and a group reads sixteen of its results a round" {
+test "tool groups arrive as history rows with their first results, and a longer group reads sixteen more a round" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -524,7 +530,7 @@ test "tool groups arrive as history rows, and a group reads sixteen of its resul
                     results += 1;
                 }
                 try std.testing.expectEqual(sizes[group], results);
-                try std.testing.expectEqual(@as(u16, @intCast(results / 16 + 1)), reading.taken().rounds);
+                try std.testing.expectEqual(@as(u16, @intCast(results / 16)), reading.taken().rounds);
                 try std.testing.expectEqual(@as(u16, 0), reading.taken().content_rounds);
                 group += 1;
             }
