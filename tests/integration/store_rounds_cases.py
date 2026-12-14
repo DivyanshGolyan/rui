@@ -121,10 +121,26 @@ def statements(text):
     return [part.strip() for part in parts if part.strip()]
 
 
-def derived(statement):
+def plumbing(statement):
+    # MySQL: a PREPARE runs once per connection and a parameter SET carries an EXECUTE's values; neither is
+    # an operation's own statement.
+    words = " ".join(statement.upper().split())
+    return words.startswith("PREPARE ") or words.startswith("SET @")
+
+
+def prepared_names(queries, known):
+    for part in (part for query in queries for part in statements(query)):
+        words = part.split()
+        if len(words) > 3 and words[0].upper() == "PREPARE":
+            known[words[1]] = derived(part.split("'", 1)[1].replace("''", "'"), known)
+
+
+def derived(statement, prepared):
     # MySQL: statements beyond a point or range SELECT, a literal INSERT and an UPDATE by key are planned
     # per statement and cost 0.5-5 ms where a plain one costs 0.1-0.3 ms.
     words = " ".join(statement.upper().split())
+    if words.startswith("EXECUTE "):
+        return prepared[statement.split()[1]]
     for head in ("START TRANSACTION", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE SAVEPOINT", "SET ", "DO "):
         if words.startswith(head):
             return False
@@ -234,6 +250,8 @@ def measure(rui, admin, socket, password, label):
         session = configured["answer"]["session"]
 
         per_operation = []
+        prepared = {}
+        prepared_names(relay.since(0), prepared)
         for index in range(OPERATIONS):
             start = relay.count()
             key = f"message-{index}"
@@ -256,9 +274,10 @@ def measure(rui, admin, socket, password, label):
             host_process.wait_for(completed, f"operation {index} to finish", timeout=60, interval=0.05)
             queries = relay.since(start)
             commits, write_round_trips = shape(queries)
-            parts = [part for query in queries for part in statements(query)]
+            prepared_names(queries, prepared)
+            parts = [part for query in queries for part in statements(query) if not plumbing(part)]
             per_operation.append({"round_trips": len(queries), "commits": commits, "write_round_trips": write_round_trips,
-                                  "statements": len(parts), "derived_statements": sum(map(derived, parts))})
+                                  "statements": len(parts), "derived_statements": sum(derived(part, prepared) for part in parts)})
         for name in ("round_trips", "commits", "write_round_trips", "statements", "derived_statements"):
             print(f"{label}: {name} per operation {[operation[name] for operation in per_operation]}")
         first, later = per_operation[0], per_operation[1:]
