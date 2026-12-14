@@ -128,12 +128,12 @@ fn withFiles(arena: Allocator, io: std.Io, directories: []const []const u8) ![]c
 }
 
 fn holdsFile(arena: Allocator, io: std.Io, directory: []const u8) !bool {
-    const file_path = try std.fs.path.join(arena, &.{ directory, file_name });
-    const fd = std.posix.openat(std.posix.AT.FDCWD, file_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch return false;
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-    defer file.close(io);
-    const stat = file.stat(io) catch return false;
-    return stat.kind == .file;
+    const opened = openGoverning(arena, io, directory) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    } orelse return false;
+    opened.file.close(io);
+    return true;
 }
 
 fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
@@ -181,13 +181,24 @@ fn governing(arena: Allocator, io: std.Io, directory: []const u8) !?File {
 }
 
 fn readGoverning(arena: Allocator, io: std.Io, directory: []const u8) !?File {
+    const opened = try openGoverning(arena, io, directory) orelse return null;
+    defer opened.file.close(io);
+    return .{ .path = try repository.canonical(arena, io, opened.path), .directory = directory, .text = try readText(arena, io, opened.file, opened.size) };
+}
+
+const Opened = struct { file: std.Io.File, path: []const u8, size: u64 };
+
+fn openGoverning(arena: Allocator, io: std.Io, directory: []const u8) !?Opened {
     const file_path = try std.fs.path.join(arena, &.{ directory, file_name });
     const fd = try std.posix.openat(std.posix.AT.FDCWD, file_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-    defer file.close(io);
+    errdefer file.close(io);
     const stat = try file.stat(io);
-    if (stat.kind != .file) return null;
-    return .{ .path = try repository.canonical(arena, io, file_path), .directory = directory, .text = try readText(arena, io, file, stat.size) };
+    if (stat.kind != .file) {
+        file.close(io);
+        return null;
+    }
+    return .{ .file = file, .path = file_path, .size = stat.size };
 }
 
 fn readText(allocator: Allocator, io: std.Io, file: std.Io.File, size: u64) !Text {
