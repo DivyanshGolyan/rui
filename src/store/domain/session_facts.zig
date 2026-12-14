@@ -144,13 +144,14 @@ const control_inputs = [_]rsql.Input{
     .{ .table = "session_inbox" },
     .{ .table = "action_stop" },
     .{ .table = "action_operation", .columns = &.{ "resolution_code", "resolved_at" } },
+    .{ .table = "model_call", .columns = &.{ "turn_id", "attempt_ordinal", "resolution_code", "interrupted_by_command_key" } },
 };
 
 pub fn movesControl(comptime sql: []const u8) bool {
     return comptime rsql.writesInput(sql, &control_inputs);
 }
 
-test "only writes to what an attempted Action's stop or resolution reads move its control" {
+test "only writes to what a dispatch handoff reads, an attempted Action's or model call's stop or resolution, move its control" {
     const cases = [_]struct { sql: []const u8, moves: bool }{
         .{ .sql = "INSERT INTO command(command_key,session_ref,admission_cutoff) VALUES(?1,@session(?2),?3)", .moves = true },
         .{ .sql = "INSERT INTO command(command_key,kind,action_id) VALUES(?1,?2,?3)", .moves = false },
@@ -160,6 +161,10 @@ test "only writes to what an attempted Action's stop or resolution reads move it
         .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = false },
         .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = false },
         .{ .sql = "DELETE FROM command WHERE command_key=?1", .moves = true },
+        .{ .sql = "UPDATE model_call SET resolution_code=?2 WHERE operation_id=?1", .moves = true },
+        .{ .sql = "UPDATE model_call SET interrupted_by_command_key=?2 WHERE operation_id=?1", .moves = true },
+        .{ .sql = "UPDATE model_call SET attempt_ordinal=?2 WHERE operation_id=?1", .moves = true },
+        .{ .sql = "UPDATE model_call SET auth_refresh_claimed=1 WHERE operation_id=?1", .moves = false },
     };
     inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesControl(case.sql));
 }
