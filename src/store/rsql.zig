@@ -490,17 +490,14 @@ pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
             if (token.is("LIMIT") or token.is("GROUP") or token.is("OVER") or token.is("DISTINCT"))
                 @compileError("a plan reads each key independently: " ++ S.text);
         }
-        const reads = footprint(S);
-        for (writes) |W| {
+        var written: [writes.len][]const u8 = undefined;
+        for (writes, &written) |W, *table| {
             if (!isRowList(W.Args) or W.expect != .counted or W.expect.counted.otherwise != error.SetCountMiss)
                 @compileError("plan writes count their @rows: " ++ W.text);
-            const target = footprint(W)[0];
-            if (!target.key and target.owner != .interned) @compileError("a plan writes by Session key: " ++ W.text);
-            for (reads) |read| {
-                if (!read.key and std.mem.eql(u8, read.table, target.table))
-                    @compileError("a plan reads a written table only by its Session key: " ++ S.text);
-            }
+            table.* = targetOf(W.text);
         }
+        if (cohortError(S, &written)) |message| @compileError(message);
+        for (writes) |W| if (cohortError(W, &written)) |message| @compileError(message);
     }
 }
 
@@ -661,6 +658,7 @@ pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]co
                 .sessions => if (schema.owningColumn(touch.table) == null) return lead ++ "writes " ++ touch.table ++ ", whose rows name Sessions but no one Session owns: " ++ shown,
             }
             if (!inTables(written, touch.table)) return lead ++ "writes " ++ touch.table ++ ", which writes does not name: " ++ shown;
+            if (touch.key) return sharedReadError(touches[1..], written, shown);
             if (!touch.pinned()) return lead ++ "names two Sessions: " ++ shown;
             const own = for (touch.seeds, 0..) |seed, k| (if (seed) break k) else unreachable;
             for (touches[1..]) |read| {
@@ -5523,6 +5521,7 @@ test "a cohort member neither writes nor reads a table whose rows name Sessions 
 test "a cohort member never changes the rows of an interned table every Session shares, and inserts only what its own Session's rows say" {
     const cases = .{
         "UPDATE tool_record SET name=?1 WHERE tool_record_id=?2",
+        "UPDATE content SET private=1 FROM @rows(?1) r WHERE content.content_id=r.id",
         "DELETE FROM content WHERE content_id=?1",
     };
     inline for (cases) |sql| {

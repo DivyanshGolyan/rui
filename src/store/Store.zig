@@ -130,6 +130,7 @@ pub const Store = struct {
     batch: write_batch.State = .none,
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
+    testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -925,6 +926,7 @@ pub const Store = struct {
     pub fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
         std.debug.assert(self.queue().owned());
         std.debug.assert(self.scratch_use == .none or self.scratch_use == use);
+        if (@import("builtin").is_test and use == .report) self.testing_report_uses +%= 1;
         self.scratch_use = use;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.scratch;

@@ -367,9 +367,13 @@ fn PlanTrial(comptime T: type, comptime Fixture: type) type {
         }
 
         fn apply(trial: *Self, storage: *Store, answers: []Answer, comptime execute: anytype) !transition.Selection {
-            return execute(storage, T, trial.ready, answers, .{
+            const before = storage.testing_report_uses;
+            const attempts = trial.attempts;
+            const selected = try execute(storage, T, trial.ready, answers, .{
                 .testing = .{ .context = trial, .afterRead = afterRead },
             });
+            try std.testing.expectEqual(trial.attempts - attempts, storage.testing_report_uses -% before);
+            return selected;
         }
 
         fn compare(seed: *PlanSnapshot, serial: *Store, grouped: *Store, states: []const PlanState, comptime execute: anytype) !void {
@@ -608,7 +612,9 @@ fn planRetries(case: *store_testing.Case) !void {
         const inserted = if (kind == .statement) faults else 0;
         var answers: [3]transition.Plan(T).Answer = undefined;
         var fault: PlanFailure = .{ .kind = kind, .faults = faults };
+        const before_scratch = storage.testing_report_uses;
         const selected = try fault.apply(storage, &inputs, &answers);
+        try std.testing.expectEqual(fault.attempts, storage.testing_report_uses -% before_scratch);
         try std.testing.expectEqualSlices(usize, &.{ 3, 1 }, fault.widths[0..fault.attempts]);
         try std.testing.expectEqualSlices(usize, &.{0}, selected.slice());
         const failed = @intFromBool(faults == 2);
