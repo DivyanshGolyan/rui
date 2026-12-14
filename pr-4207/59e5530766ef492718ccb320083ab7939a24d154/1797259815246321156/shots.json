@@ -1,0 +1,41 @@
+[
+  {
+    "name": "search-lands-message",
+    "size": "140x40",
+    "files": {
+      "png": "search-lands-message@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "59e5530766ef492718ccb320083ab7939a24d154",
+    "note": "Opening a message match highlights the matching reply with the composer focused.",
+    "cells_sha256": "5083edfaf44b585d035408ff0d5502a98334a9f4a12f87e5fe4b353dc00ce023"
+  },
+  {
+    "name": "search-edit-after-landing",
+    "size": "140x40",
+    "files": {
+      "png": "search-edit-after-landing@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "59e5530766ef492718ccb320083ab7939a24d154",
+    "note": "Typing removes the highlight while the reply stays in view.",
+    "cells_sha256": "6ce12ef05d4944ae2033d9f6fb5a84bcb52d6c0b4aece5ebdfb4771e51f7d48e"
+  },
+  {
+    "name": "search-lands-tool",
+    "size": "140x40",
+    "files": {
+      "png": "search-lands-tool@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "59e5530766ef492718ccb320083ab7939a24d154",
+    "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+    "cells_sha256": "7d6460d34d16a7de17f1f5071b808adacebe112f1a60c87d801d1451282a46a3"
+  }
+]
