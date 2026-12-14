@@ -1090,8 +1090,8 @@ const resolve_action = rsql.Write(.{
 });
 
 pub const SettleAttempt = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.always}, .parts = .{.paged}, .capture = .{.paged} });
-    pub const round_budget = 3;
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
+    pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, saving: *@import("content_parts.zig").Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
@@ -1112,6 +1112,7 @@ pub const SettleAttempt = struct {
         const at = ran orelse {
             t.input.saving.restart();
             r.read(settle_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &t.facts);
+            if (try t.input.saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
             return .{ .round = .facts };
         };
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
@@ -1125,48 +1126,55 @@ pub const SettleAttempt = struct {
                     .direct_stop = found.direct_stop,
                 };
                 const claimant: ?[]const u8 = if (t.input.claimant) |handle| handle else null;
+                var replaced = false;
                 switch (try attempt_settlement.settle(facts, binding.turn_id, claimant, t.input.result)) {
                     .as_reported => t.code = t.input.code,
                     .stopped => |text| {
                         t.code = .cancelled;
                         t.kept = false;
                         t.input.saving.* = try .init(.{ .text = .{ .slice = text } });
+                        if (try t.input.saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
+                        replaced = true;
                     },
                 }
-                if (try t.input.saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
                 if (found.stopped) r.read(turn_domain.stopped_turn, .{ .turn_id = binding.turn_id, .resolving_action_id = binding.action_id }, &t.completion);
-                return .{ .round = .content };
+                if (replaced or found.stopped) return .{ .round = .content };
+                if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
             },
-            .content, .parts => {
-                if (r.faults().content_import) return error.InjectedContentImportFailure;
-                const saved = switch (try t.input.saving.step(r, t.input.io, r.faults())) {
-                    .round => return .{ .round = .parts },
-                    .saved => |saved| saved,
-                };
-                const content_id = saved.content_id;
-                const positions = try r.positions(found.session);
-                const position = try positions.take(1);
-                if (!found.background) positions.added(.{ .result = saved.sized() });
-                r.write(resolve_action, .{
-                    .action_id = binding.action_id,
-                    .code = t.code,
-                    .content_id = content_id,
-                    .position = position,
-                    .parent_operation_id = binding.parent_operation_id,
-                    .session = found.session,
-                });
-                positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background, .attempted = true } });
-                if (!found.background) tool_fulfillment.placeGroup(r, positions, binding.parent_operation_id, position);
-                try t.final_input.admit(r, &found.session, binding.action_id, content_id, saved.sized(), .{ .background = found.background, .stopped = found.stopped });
-                try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
-                try turn_domain.queueContinuation(r, binding.turn_id, found.session);
-                t.input.captures.begin(&found.session);
-            },
+            .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
             .capture => try t.input.captures.save(r, r.faults()),
         }
         if (t.input.captures.lookupNext(r)) return .{ .round = .capture };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
+    }
+
+    fn saveResult(t: *SettleAttempt, r: *transition.Round(SettleAttempt), found: *settle_facts.Row) !enum { round, saved } {
+        const binding = t.input.binding;
+        if (r.faults().content_import) return error.InjectedContentImportFailure;
+        const saved = switch (try t.input.saving.step(r, t.input.io, r.faults())) {
+            .round => return .round,
+            .saved => |saved| saved,
+        };
+        const content_id = saved.content_id;
+        const positions = try r.positions(found.session);
+        const position = try positions.take(1);
+        if (!found.background) positions.added(.{ .result = saved.sized() });
+        r.write(resolve_action, .{
+            .action_id = binding.action_id,
+            .code = t.code,
+            .content_id = content_id,
+            .position = position,
+            .parent_operation_id = binding.parent_operation_id,
+            .session = found.session,
+        });
+        positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background, .attempted = true } });
+        if (!found.background) tool_fulfillment.placeGroup(r, positions, binding.parent_operation_id, position);
+        try t.final_input.admit(r, &found.session, binding.action_id, content_id, saved.sized(), .{ .background = found.background, .stopped = found.stopped });
+        try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
+        try turn_domain.queueContinuation(r, binding.turn_id, found.session);
+        t.input.captures.begin(&found.session);
+        return .saved;
     }
 
     pub fn committed(t: *const SettleAttempt) Result {
