@@ -604,8 +604,8 @@ fn forgetEntries(s: *State) void {
     s.entries_bound = 0;
     s.entries_ended = 0;
     s.tail_entry = 0;
-    s.prepares_building.len = 0;
-    s.prepares_reading.len = 0;
+    s.prepares_building.clear();
+    s.prepares_reading.clear();
     s.prepare_due = false;
 }
 
@@ -1057,7 +1057,7 @@ fn reconnect(self: *Mysql) !mysql_open.Reclaimed {
         var refusal = std.Io.Writer.fixed(&refusal_buffer);
         s.connection.reopen(login.options(), &refusal) catch continue;
         s.generation = prepared.newGeneration();
-        s.prepares_building.len = 0;
+        s.prepares_building.clear();
         const owner = mysql_open.reclaim(&s.connection, login.database.slice(), &s.store_id, s.epoch, s.connection_id) catch |err| switch (err) {
             error.WrongStoreIdentity, error.OwnershipLost, error.StoreLocked, error.MysqlTooOld, error.MysqlIsMariadb, error.MysqlReadOnly, error.MysqlFlushLogUnsafe, error.MysqlSyncBinlogUnsafe, error.MysqlStatementBinlog => return error.StoreConnectionLost,
             else => continue,

@@ -37,6 +37,10 @@ pub const Buffered = struct {
         return false;
     }
 
+    pub fn clear(self: *Buffered) void {
+        self.len = 0;
+    }
+
     pub fn dropFrom(self: *Buffered, entry: u8) void {
         while (self.len != 0 and self.entries[self.len - 1] >= entry) self.len -= 1;
     }
@@ -241,7 +245,7 @@ test "a prepared read keeps each literal's meaning in its placeholder, quotes it
     building.dropFrom(3);
     try std.testing.expect(P.preparing(1, &building));
     P.buffer(&building, 2);
-    building.len = 0;
+    building.clear();
     try std.testing.expect(P.preparing(1, &building));
     P.buffer(&building, 2);
     building.dropFrom(5);
