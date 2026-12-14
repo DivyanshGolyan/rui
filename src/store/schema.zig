@@ -2244,6 +2244,9 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
                 try kept.append(allocator, ' ');
                 try kept.appendSlice(allocator, definition);
                 if (std.mem.endsWith(u8, line, ",")) try kept.append(allocator, ',');
+            } else if (charsetAfter(later, engine, table, line)) |options| {
+                try kept.appendSlice(allocator, mysql_table_suffix);
+                try kept.appendSlice(allocator, options);
             } else try kept.appendSlice(allocator, line);
             first = false;
         }
@@ -2272,6 +2275,27 @@ fn modifiedAfter(later: []const Migration, engine: Engine, table: []const u8, li
         }
     };
     return definition;
+}
+
+const mysql_table_suffix = ") ENGINE=InnoDB ";
+
+fn charsetAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, line, mysql_table_suffix)) return null;
+    var options: ?[]const u8 = null;
+    for (later) |step| for (switch (engine) {
+        .sqlite => step.sqlite,
+        .mysql => step.mysql,
+    }) |statement| {
+        const prefix = "ALTER TABLE ";
+        if (!std.mem.startsWith(u8, statement, prefix) or !std.mem.startsWith(u8, statement[prefix.len..], table) or
+            statement.len <= prefix.len + table.len or statement[prefix.len + table.len] != ' ') continue;
+        var clauses = std.mem.splitSequence(u8, statement[prefix.len + table.len ..], ",");
+        while (clauses.next()) |clause| {
+            const trimmed = std.mem.trim(u8, clause, " ");
+            if (std.mem.startsWith(u8, trimmed, "DEFAULT CHARSET=")) options = trimmed;
+        }
+    };
+    return options;
 }
 
 fn droppedAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) bool {

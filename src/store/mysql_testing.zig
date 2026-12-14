@@ -226,11 +226,14 @@ fn send(comptime sql: []const u8, fixture_args: anytype) !void {
 }
 
 fn sendAfter(comptime prefix: []const u8, comptime sql: []const u8, fixture_args: anytype) !void {
+    return sendTemplate(prefix, comptime rsql.sentTemplate(sql), fixture_args);
+}
+
+fn sendTemplate(comptime prefix: []const u8, comptime template: rsql.Template, fixture_args: anytype) !void {
     var args: FixtureArgs(@TypeOf(fixture_args)) = undefined;
     inline for (fixture_args, 0..) |value, index| {
         args[index] = if (@TypeOf(value) == testing.Blob) .{ .bytes = value.bytes } else value;
     }
-    const template = comptime rsql.sentTemplate(sql);
     const Args = @TypeOf(args);
     const served = protocol.servedBuiltIns(.endpoint);
     const bound: literal.Bound = .{ .now = 0, .served = &served };
@@ -436,10 +439,18 @@ pub fn rawQueryU64(storage: *Store, sql: []const u8) !u64 {
 }
 
 pub fn plan(storage: *Store, comptime sql: []const u8, args: anytype, out: []u8) ![]const u8 {
+    return planTemplate(storage, comptime rsql.sentTemplate(sql), args, out);
+}
+
+pub fn planStatement(storage: *Store, comptime Statement: type, args: anytype, out: []u8) ![]const u8 {
+    return planTemplate(storage, Statement.mysql, args, out);
+}
+
+fn planTemplate(storage: *Store, comptime template: rsql.Template, args: anytype, out: []u8) ![]const u8 {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
-    try sendAfter("EXPLAIN FORMAT=TREE ", sql, args);
+    try sendTemplate("EXPLAIN FORMAT=TREE ", template, args);
     const text = try readPlan(&root, out);
     // A key that names no row is a const-table miss: MySQL plans no access path at all, so the plan proves nothing
     // about the statement's probes. Bind a row that exists.
@@ -754,7 +765,7 @@ test "store.mysql live metadata validates canonical identity independently of a 
     try run(comptime storeChecks(false));
     for ([_][]const u8{
         "UPDATE store SET store_selector='different-database'",
-        "UPDATE store SET store_selector=REPEAT('x',600)",
+        "UPDATE store SET store_selector=REPEAT('x',492)",
     }) |change| {
         try run(change);
         try refusesMetadata(name, canonical, error.WrongStoreIdentity);
@@ -787,8 +798,8 @@ test "store.mysql live store row failures precede ownership writes" {
     const cases = .{
         .{ "UPDATE store SET format=1", error.StoreSchemaBehind },
         .{ "UPDATE store SET store_selector='different'", error.WrongStoreIdentity },
-        .{ "UPDATE store SET store_id=REPEAT('a',600)", error.WrongStoreIdentity },
-        .{ "UPDATE store SET store_selector=REPEAT('x',600)", error.WrongStoreIdentity },
+        .{ "UPDATE store SET store_id=REPEAT('a',32)", error.WrongStoreIdentity },
+        .{ "UPDATE store SET store_selector=REPEAT('x',492)", error.WrongStoreIdentity },
     };
     const row_digest = "SELECT CRC32(CONCAT_WS(',',format,store_id,store_selector,epoch,commit_seq)) FROM store";
     inline for (cases) |case| {
