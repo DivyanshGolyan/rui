@@ -99,8 +99,11 @@ pub const ForeignKey = struct {
     referenced: []const []const u8,
 };
 
+pub const Class = enum { sessions, interned, config, store };
+
 pub const Table = struct {
     name: []const u8,
+    class: Class = .sessions,
     columns: []const Column,
     primary_key: []const []const u8,
     uniques: []const []const []const u8 = &.{},
@@ -238,6 +241,7 @@ const written_tables = blk: {
     break :blk [_]Table{
         .{
             .name = "store",
+            .class = .store,
             .columns = store_columns,
             .primary_key = &.{"slot"},
             .foreign_keys = &.{
@@ -246,6 +250,7 @@ const written_tables = blk: {
         },
         .{
             .name = "content",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "content_id", .type = .int },
                 .{ .name = "digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
@@ -260,6 +265,7 @@ const written_tables = blk: {
         },
         .{
             .name = "content_chunk",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "content_id", .type = .int },
                 .{ .name = "chunk_index", .type = .int, .range = .{ .min = 0 } },
@@ -271,6 +277,7 @@ const written_tables = blk: {
         },
         .{
             .name = "content_part",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "content_id", .type = .int },
                 .{ .name = "ordinal", .type = .int, .range = .{ .min = 0 } },
@@ -285,6 +292,7 @@ const written_tables = blk: {
         },
         .{
             .name = "tool_record",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "tool_record_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "name", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
@@ -327,6 +335,7 @@ const written_tables = blk: {
         },
         .{
             .name = "tool_set",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
@@ -338,6 +347,7 @@ const written_tables = blk: {
         },
         .{
             .name = "tool_set_member",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "tool_set_id", .type = .int },
                 .{ .name = "ordinal", .type = .int, .range = .{ .min = 0 } },
@@ -352,6 +362,7 @@ const written_tables = blk: {
         },
         .{
             .name = "model_fact",
+            .class = .config,
             .columns = &.{
                 .{ .name = "model_id", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
                 .{ .name = "context_window", .type = .int, .nullable = true },
@@ -464,6 +475,7 @@ const written_tables = blk: {
                 .{ .name = "context_base_operation", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
+            .foreign_keys = &.{references("session_ref", "session", session_reference)},
         },
         .{
             .name = "command",
@@ -902,6 +914,7 @@ const written_tables = blk: {
             },
             .primary_key = &.{ "operation_id", "item_ordinal", "part_ordinal" },
             .foreign_keys = &.{
+                references("operation_id", "model_call", &.{"operation_id"}),
                 references("text_content_id", "content", content_reference),
                 references("extras_content_id", "content", content_reference),
             },
@@ -919,6 +932,7 @@ const written_tables = blk: {
                 .{ .name = "item_parts", .text_role = .content, .type = .{ .text = .{ .min = 2, .max = 4096 } } },
             },
             .primary_key = &.{ "operation_id", "item_ordinal", "first_ordinal" },
+            .foreign_keys = &.{references("operation_id", "model_call", &.{"operation_id"})},
             .without_rowid = true,
         },
         .{
