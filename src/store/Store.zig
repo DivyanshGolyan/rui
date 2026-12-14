@@ -1812,7 +1812,7 @@ pub const Store = struct {
         const ready = &store.identities().ready;
         var refreshed = false;
         while (true) {
-            const picked: ?change_ring.Id = if (ready.trusted()) pick: {
+            const picked: ?change_ring.Id = if (ready.current(store.recordedGeneration())) pick: {
                 const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), admission_kind == .open_turn_message, null);
                 break :pick (if (admission_kind == .tool_continuation) answers.continuation else answers.message) orelse {
                     preparation.deinit();
@@ -1949,7 +1949,7 @@ pub const Store = struct {
         var refreshed = false;
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-            const surveyed = !ready.trusted();
+            const surveyed = !ready.current(store.recordedGeneration());
             const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
             if (run.len == 0) return;
             var inputs: [transition.cohort_max]T.Input = undefined;
@@ -2418,7 +2418,7 @@ pub const Store = struct {
         var refreshed = false;
         while (true) {
             const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
-            const picks: ?action_domain.Picks = if (ready.trusted()) .{
+            const picks: ?action_domain.Picks = if (ready.current(store.recordedGeneration())) .{
                 .call = if (answers.call) |pick| pick.key else null,
                 .declined = if (answers.declined) |pick| pick.key else null,
             } else null;
