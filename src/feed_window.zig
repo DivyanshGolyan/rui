@@ -297,6 +297,12 @@ const Copied = struct { at: usize, source: usize, len: usize };
 
 const FoldLine = struct { doc: FoldDoc, copied: ?Copied = null };
 
+const selecting = @import("transcript_selection.zig");
+const TextRange = @import("text_drag.zig").Range;
+const TextSpot = @import("text_drag.zig").Spot;
+const no_text: TextRange = .{ .from = 0, .to = 0 };
+const Lines = selecting.Lines;
+
 const Role = union(enum) {
     plain,
     first: struct { group: tool_fold.Group, open: bool },
@@ -313,6 +319,11 @@ const Fold = struct {
     inset: u16 = 0,
     lead: ?usize = null,
 
+    fn sourceEnd(fold: *const Fold, entry: Window.Stored) usize {
+        if (fold.first) |*first| if (first.copied == null) return entry.offset;
+        return fold.shown_end;
+    }
+
     fn leads(fold: *const Fold, entry: Window.Stored, offset: usize) bool {
         return offset == fold.lead orelse entry.offset;
     }
@@ -323,6 +334,7 @@ pub const Window = struct {
     const Target = struct { point: Point, target: View.Collapsed };
     pub const Stored = struct {
         key: Key,
+        inserted: u64,
         offset: usize,
         length: usize,
         tight: bool,
@@ -828,6 +840,22 @@ pub const Window = struct {
         pin: Pin = .{},
         pinned: u2 = 0,
 
+        pub fn recordPin(self: *const Rows, pinned: *PinnedText, y: usize, position: viewport.Position, cells: []const vaxis.Cell) void {
+            if (self.pin.count == 0 or y > self.pin.count) return;
+            const entry = self.window.entries[self.index];
+            const row: selecting.RowFor(Document) = .{ .document = &self.window.document, .cells = cells, .line = position.offset };
+            const start = row.spot(0).start - entry.offset;
+            if (y == self.pin.count) {
+                pinned.body = @intCast(start);
+                return;
+            }
+            pinned.key = entry.key;
+            pinned.inserted = entry.inserted;
+            pinned.shown_end = entry.shownEnd() - entry.offset;
+            pinned.lines[y] = .{ .from = start, .to = row.spot(self.layout.width).end - entry.offset };
+            pinned.count += 1;
+        }
+
         pub fn next(self: *Rows) ?Row {
             const below = self.walk() orelse return null;
             if (self.pinned == self.pin.count) return below;
@@ -873,19 +901,21 @@ pub const Window = struct {
     }
 
     pub fn drawWith(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
-        _ = try self.drawWithPin(visible, window, colour, plain, colours, presentation, arena);
+        _ = try self.drawWithPin(visible, window, colour, plain, colours, presentation, arena, null);
     }
 
-    pub fn drawWithPin(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !?u16 {
+    pub fn drawWithPin(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !?u16 {
         window.fill(.{ .style = plain });
         if (window.width == 0 or window.height == 0 or visible.first >= self.count) return null;
         std.debug.assert(self.document.width_method == window.screen.width_method);
         const layout: viewport.Layout = .{ .width = window.width, .method = window.screen.width_method };
-        try self.drawRows(visible, window, layout, colour, plain, colours, presentation, arena);
-        return self.drawPin(self.pinOf(visible, layout, presentation), window, colour, plain, colours, presentation, arena);
+        try self.drawRows(visible, window, layout, colour, plain, colours, presentation, arena, projection);
+        const pin = self.pinOf(visible, layout, presentation);
+        if (projection) |map| map.hide(window, pin.count);
+        return self.drawPin(pin, window, colour, plain, colours, presentation, arena);
     }
 
-    fn drawRows(self: *const Window, visible: Feed.Visible, window: vaxis.Window, layout: viewport.Layout, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
+    fn drawRows(self: *const Window, visible: Feed.Visible, window: vaxis.Window, layout: viewport.Layout, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !void {
         var row: i32 = @intCast(visible.pad);
         for (self.entries[visible.first..self.count], visible.first..) |entry, i| {
             const fold = self.foldFor(i, layout, presentation);
@@ -897,7 +927,7 @@ pub const Window = struct {
                     const skip = if (i == visible.first and line == visible.line) visible.row else 0;
                     if (row >= window.height) return;
                     const top: i17 = @intCast(row - @as(i32, @intCast(skip)));
-                    const height = try self.drawLine(window, entry, &fold, offset, top, colour, plain, colours, presentation, arena);
+                    const height = try self.drawLine(window, entry, &fold, offset, top, colour, plain, colours, presentation, arena, projection);
                     row += @as(i32, height) - @as(i32, @intCast(skip));
                     if (next == fold.shown_end) row += @as(i32, fold.gap);
                 }
@@ -914,7 +944,7 @@ pub const Window = struct {
             const point = self.pointAt(at.offset) orelse return null;
             const index = self.indexOf(point.key).?;
             const fold = self.foldFor(index, .{ .width = window.width, .method = window.screen.width_method }, presentation);
-            _ = try self.drawLine(line, self.entries[index], &fold, at.offset, -@as(i17, @intCast(at.row)), colour, plain, colours, presentation, arena);
+            _ = try self.drawLine(line, self.entries[index], &fold, at.offset, -@as(i17, @intCast(at.row)), colour, plain, colours, presentation, arena, null);
             if (!pin.mark) continue;
             for (0..line.width) |col| {
                 const cell = line.readCell(@intCast(col), 0) orelse break;
@@ -931,6 +961,128 @@ pub const Window = struct {
 
     pub fn fitDisplayCells(self: *const Window, screen: vaxis.Screen) void {
         self.document.fitDisplayCells(screen.buf, screen.width -| marker_cells);
+    }
+
+    pub const PinnedText = struct {
+        key: Key = undefined,
+        inserted: u64 = undefined,
+        shown_end: usize = undefined,
+        lines: Lines = undefined,
+        count: u2 = 0,
+        body: ?usize = null,
+
+        pub fn carried(self: *const PinnedText, row: usize) bool {
+            return row < self.count and self.lines[row].from >= self.shown_end;
+        }
+
+        pub fn at(self: PinnedText, row: usize) ?PinnedText {
+            return if (row < self.count) self else null;
+        }
+    };
+
+    const ProjectedPin = struct {
+        base: usize,
+        body: ?usize,
+        lines: Lines = @splat(no_text),
+        count: u2,
+
+        fn index(self: *const ProjectedPin, hit: TextSpot) ?usize {
+            for (self.lines[0..self.count], 0..) |span, i| {
+                if (hit.start >= span.from and hit.end <= span.to) return i;
+            }
+            return null;
+        }
+
+        fn clip(self: *const ProjectedPin, start: ?TextSpot, end: ?TextSpot) Lines {
+            const first = if (start) |hit| self.index(hit).? else 0;
+            const last = if (end) |hit| self.index(hit).? else self.count - 1;
+            var result: Lines = @splat(no_text);
+            for (first..last + 1) |i| result[i] = self.lines[i];
+            if (start) |hit| result[first].from = hit.start;
+            if (end) |hit| result[last].to = hit.end;
+            return result;
+        }
+
+        fn within(self: *const ProjectedPin, anchor: TextSpot, head: TextSpot) ?Lines {
+            const a = self.index(anchor) orelse return null;
+            const b = self.index(head) orelse return null;
+            if (a == b) {
+                var result: Lines = @splat(no_text);
+                result[a] = .of(anchor, head);
+                return result;
+            }
+            return if (a < b) self.clip(anchor, head) else self.clip(head, anchor);
+        }
+    };
+
+    pub fn extractSelection(self: *const Window, gpa: std.mem.Allocator, selected: selecting.Selection, layout: viewport.Layout, presentation: Presentation, format: selecting.Format) !selecting.Copy {
+        var storage: [entry_capacity]TextRange = undefined;
+        const gaps = if (selected.body == .text) self.selectionGaps(selected.body.text, layout, presentation, &storage) else &.{};
+        return selecting.extract(gpa, &self.document, selected, format, gaps);
+    }
+
+    fn projectPin(self: *const Window, pinned: PinnedText, hit: TextSpot) ?ProjectedPin {
+        const index = self.indexOf(pinned.key) orelse return null;
+        const entry = self.entries[index];
+        if (entry.inserted != pinned.inserted or !self.tools.isOpen(entry.key.item()) or self.foldedInto(index) != null) return null;
+        var pin: ProjectedPin = .{ .base = entry.offset, .count = pinned.count, .body = if (pinned.body) |from| entry.offset + from else null };
+        for (pinned.lines[0..pinned.count], 0..) |span, i| pin.lines[i] = .{ .from = entry.offset + span.from, .to = entry.offset + span.to };
+        return if (pin.index(hit) != null) pin else null;
+    }
+
+    const Endpoint = struct {
+        hit: TextSpot,
+        pin: ?ProjectedPin,
+
+        fn order(self: Endpoint) u64 {
+            return if (self.pin) |pin| pin.body orelse pin.base else self.hit.start;
+        }
+    };
+
+    pub fn selection(self: *const Window, anchor_pin: ?PinnedText, anchor: TextSpot, head_pin: ?PinnedText, head: TextSpot) ?selecting.Selection {
+        if (anchor_pin == null and head_pin == null) return selecting.selection(&self.document, anchor, head);
+        if (!selecting.valid(&self.document, anchor) or !selecting.valid(&self.document, head)) return null;
+        const a: Endpoint = .{ .hit = anchor, .pin = if (anchor_pin) |pin| self.projectPin(pin, anchor) orelse return null else null };
+        const b: Endpoint = .{ .hit = head, .pin = if (head_pin) |pin| self.projectPin(pin, head) orelse return null else null };
+        for ([_]?ProjectedPin{ a.pin, b.pin }) |maybe| {
+            const pin = maybe orelse continue;
+            if (pin.within(anchor, head)) |lines| return .{ .before = lines };
+        }
+        const forward = a.order() < b.order() or (a.order() == b.order() and a.pin != null);
+        const first = if (forward) a else b;
+        const last = if (forward) b else a;
+        var before: Lines = @splat(no_text);
+        var after: Lines = @splat(no_text);
+        var from = first.hit.start;
+        var to = last.hit.end;
+        if (first.pin) |pin| {
+            before = pin.clip(first.hit, null);
+            from = pin.body orelse return null;
+        }
+        if (last.pin) |pin| {
+            after = pin.clip(null, last.hit);
+            to = if (from < pin.base) pin.base else pin.body orelse return null;
+        }
+        return .ordered(&self.document, before, .{ .from = from, .to = @max(from, to) }, after);
+    }
+
+    fn selectionGaps(self: *const Window, range: TextRange, layout: viewport.Layout, presentation: Presentation, storage: *[entry_capacity]TextRange) []const TextRange {
+        var count: usize = 0;
+        for (self.entries[0..self.count], 0..) |entry, i| {
+            if (entry.offset >= range.to) break;
+            const end = entry.offset + entry.length;
+            if (end <= range.from) continue;
+            const fold = self.foldFor(i, layout, presentation);
+            const start = fold.sourceEnd(entry);
+            if (start >= range.to or start == end) continue;
+            if (count != 0 and storage[count - 1].to == start) {
+                storage[count - 1].to = end;
+            } else {
+                storage[count] = .{ .from = start, .to = end };
+                count += 1;
+            }
+        }
+        return storage[0..count];
     }
 
     pub fn selectionLine(self: *const Window, layout: viewport.Layout, position: viewport.Position, presentation: Presentation) usize {
@@ -950,18 +1102,18 @@ pub const Window = struct {
         var screen: vaxis.Screen = .{ .width = @intCast(cells.len), .height = 1, .width_method = self.document.width_method, .buf = cells };
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = 1, .screen = &screen };
         const fold = self.foldFor(index, .{ .width = screen.width, .method = screen.width_method }, presentation);
-        _ = try self.drawLine(window, self.entries[index], &fold, position.offset, -@as(i17, position.row), false, .{}, .{}, presentation, arena);
+        _ = try self.drawLine(window, self.entries[index], &fold, position.offset, -@as(i17, position.row), false, .{}, .{}, presentation, arena, null);
     }
 
-    fn drawLine(self: *const Window, window: vaxis.Window, entry: Stored, fold: *const Fold, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !u16 {
+    fn drawLine(self: *const Window, window: vaxis.Window, entry: Stored, fold: *const Fold, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !u16 {
         var height: u16 = 0;
         const leads = fold.leads(entry, offset);
         if (leads) {
             if (fold.prefix) |prefix| height += try self.printHeld(FoldDoc, prefix, null, window, top, colour, plain, colours, arena);
             if (fold.first) |first| return height +| try self.printHeld(FoldDoc, first.doc, first.copied, window, top + height, colour, plain, colours, arena);
         }
-        if (leads or fold.inset == 0) return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena);
-        const rows = try self.printOwn(window.child(.{ .x_off = fold.inset }), entry, offset, top, colour, plain, colours, presentation, arena);
+        if (leads or fold.inset == 0) return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena, projection);
+        const rows = try self.printOwn(window.child(.{ .x_off = fold.inset }), entry, offset, top, colour, plain, colours, presentation, arena, projection);
         insetGround(window, top, rows, fold.inset);
         return rows;
     }
@@ -1006,8 +1158,8 @@ pub const Window = struct {
         };
     }
 
-    fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !u16 {
-        const height = self.document.printLineWithSuffix(window, top, offset, true, colour, plain, colours, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, window.width, presentation));
+    fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !u16 {
+        const height = self.document.printLineWithSuffix(window, top, offset, true, colour, plain, colours, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, window.width, presentation), projection);
         var note: NoteLine = .{};
         const note_height: u16 = if (note.init(self, entry, offset, presentation))
             try self.printHeld(@TypeOf(note.document), note.document, null, window, @intCast(top + height), colour, plain, colours, arena)
@@ -1447,7 +1599,7 @@ pub const Window = struct {
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
             const p = plan(entry.text);
-            self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
+            self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
                 self.targets[self.target_count] = .{ .point = .{ .key = entry.key, .offset = target.offset }, .target = target.target };
@@ -2520,6 +2672,12 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             while (walk.next() != null) counted += 1;
             try testing.expectEqual(total, counted);
             var rows = window.rowsWith(.{ .first = 0 }, layout, presentation);
+            const selected = window.selection(null, .point(0), null, .point(window.document.length)).?;
+            const expected = if (group_open) "user\nRead the project configuration file\nRun zig build\nEdit b.zig\nassistant" else "user\nassistant";
+            for ([_]selecting.Format{ .clipboard, .quote }) |format| {
+                const copied = try window.extractSelection(arena.allocator(), selected, layout, presentation, format);
+                try testing.expectEqualStrings(expected, copied.text.bytes);
+            }
             for (0..total + 1) |screen_row| {
                 try testing.expectEqual(window.positionAtWith(.{ .first = 0 }, @intCast(screen_row), layout, presentation), rows.next() orelse null);
             }
@@ -3091,5 +3249,79 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         const below = screen.row(@intCast(case.pinned.len), &storage);
         try testing.expect(std.mem.indexOf(u8, below, if (case.pinned.len == 2) "eight" else "seven") != null);
         for (case.pinned.len + 1..6) |row| try testing.expect(std.mem.indexOf(u8, screen.row(@intCast(row), &storage), case.pinned[0]) == null);
+
+        var pinned: Window.PinnedText = .{};
+        var cursor = rows;
+        for (0..case.pinned.len + 1) |row| {
+            const position = cursor.next().?.?;
+            cursor.recordPin(&pinned, row, position, screen.cells[row * 30 ..][0..30]);
+        }
+        const pin = pinned.at(0).?;
+        try testing.expect(pinned.at(case.pinned.len) == null);
+        try window.prepend(&.{testEntry(1, "earlier")});
+        const key = window.entries[1].key;
+        const from = TextSpot.point(window.offsetOf(.{ .key = key, .offset = @intCast(pin.lines[0].from) }).?);
+        const to = TextSpot.point(window.document.lineEnd(window.offsetOf(.{ .key = key, .offset = pin.body.? }).?));
+        const normal = window.selection(null, .point(0), null, .point(window.document.length)).?;
+        var columns: [30]bool = undefined;
+        const row: selecting.RowFor(@TypeOf(window.document)) = .{ .document = &window.document, .cells = screen.cells[0..30], .line = from.start, .carried = pinned.carried(0) };
+        normal.covered(row, null, &columns);
+        try testing.expect(std.mem.indexOfScalar(bool, &columns, true) == null);
+        const selected = window.selection(pin, from, null, to).?;
+        const copy = try window.extractSelection(arena.allocator(), selected, layout, .{}, .clipboard);
+        try testing.expectEqualStrings(if (case.pinned.len == 2) "Run tests\n  Output\n  eight" else "first\nseven", copy.text.bytes);
+        try window.replace(key, Text.fromDocument(&prepared));
+        try testing.expect(window.selection(pin, from, null, to) == null);
+        window.trim(0, 1);
+        try testing.expect(window.selection(pin, from, null, to) == null);
     }
+}
+
+test "feed_window pins bound text before and after their exposed body in source order" {
+    const fold = @import("tool_fold.zig");
+    const out = fold.output_marker;
+    const body = out ++ "  five\n" ++ out ++ "  six\n" ++ out ++ "  seven\n" ++ out ++ "  eight\n" ++ out ++ "  nine\n";
+    const lead = fold.heading_marker ++ "Run tests\n" ++ out ++ "  Output\n";
+    const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ true, false }) |first_carried| for ([_]bool{ true, false }) |last_carried| {
+        var window: Window = .{};
+        defer window.deinit();
+        var pins: [2]Window.PinnedText = @splat(.{});
+        var hits: [2]TextSpot = undefined;
+        for ([_]bool{ first_carried, last_carried }, 0..) |carried, i| {
+            var doc: viewport.Sized(512, true) = .{};
+            try doc.append(if (carried) body ++ "\x1b[0m" ++ @import("TerminalText.zig").body_off ++ lead else lead ++ body);
+            try doc.prepare();
+            const key: Key = .{ .position = i + 1, .piece = @intFromBool(carried) };
+            try window.append(&.{.{ .key = key, .text = Text.fromDocument(&doc), .head_lines = if (carried) 2 else 0, .pieces = if (carried) 2 else 1 }});
+            try window.tools.set(key.item(), .{ .open = true });
+            _ = window.heights(layout);
+            const visible: Feed.Visible = .{ .first = i, .line = if (carried) 1 else 3 };
+            var screen: TestScreen = .{};
+            try window.drawWith(visible, screen.window(30, 4), false, .{}, .{}, .{}, arena.allocator());
+            var rows = window.rowsWith(visible, layout, .{});
+            try testing.expectEqual(2, rows.pin.count);
+            for (0..3) |y| {
+                const position = rows.next().?.?;
+                rows.recordPin(&pins[i], y, position, screen.cells[y * 30 ..][0..30]);
+            }
+            const at = window.entries[i].offset + pins[i].lines[0].from + 2;
+            hits[i] = .{ .start = at, .end = at + 1 };
+        }
+        const earlier = TextSpot.point(std.mem.indexOf(u8, window.document.text(), "six").?);
+        for ([_]bool{ true, false }) |reverse| {
+            const a: usize = @intFromBool(reverse);
+            const b = 1 - a;
+            const both = window.selection(pins[a], hits[a], pins[b], hits[b]).?;
+            const within = if (reverse) window.selection(pins[0], hits[0], null, earlier).? else window.selection(null, earlier, pins[0], hits[0]).?;
+            for ([_]selecting.Format{ .clipboard, .quote }) |format| {
+                const across = try window.extractSelection(arena.allocator(), both, layout, .{}, format);
+                try testing.expectEqualStrings("n tests\n  Output\n  eight\n  nine\nRun", across.text.bytes);
+                const same = try window.extractSelection(arena.allocator(), within, layout, .{}, format);
+                try testing.expectEqualStrings("six\n  seven\nRun", same.text.bytes);
+            }
+        }
+    };
 }

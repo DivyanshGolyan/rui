@@ -165,6 +165,18 @@ pub const ReadySet = struct {
         return .{ .session = slot.session, .key = found.key, .lane = best_lane, .gone = action.gone };
     }
 
+    pub fn pickOldest(set: *const ReadySet, lane: Lane, into: []ActionPick) []ActionPick {
+        var taken: usize = 0;
+        for (set.lanes[@backingInt(lane)].slice()) |entry| {
+            if (taken == into.len) break;
+            const slot = &set.slots.items[entry.slot];
+            if (slot.row.actions.get(lane).?.gone) continue;
+            into[taken] = .{ .session = slot.session, .key = entry.key, .lane = lane, .gone = false };
+            taken += 1;
+        }
+        return into[0..taken];
+    }
+
     pub fn retrying(set: *const ReadySet) bool {
         return set.retrying_ids.len > 0;
     }
@@ -544,6 +556,19 @@ const Model = struct {
         return best;
     }
 
+    fn pickOldest(model: *const Model, lane: Lane, into: []ActionPick) []ActionPick {
+        var left = model.*;
+        var taken: usize = 0;
+        while (taken < into.len) {
+            const pick = left.pickAction(Lanes.initOne(lane)) orelse break;
+            for (0..session_count) |index| if (std.mem.eql(u8, &sessionId(index), &pick.session)) left.rows[index].?.actions.set(lane, null);
+            if (pick.gone) continue;
+            into[taken] = pick;
+            taken += 1;
+        }
+        return into[0..taken];
+    }
+
     fn retrying(model: *const Model) bool {
         for (model.rows) |maybe| if (maybe) |row| if (row.retrying) return true;
         return false;
@@ -574,6 +599,15 @@ fn expectSameState(set: *const ReadySet, model: *const Model, rng: *SplitMix) !v
     for (0..16) |bits| {
         const open = lanesOf(bits);
         try std.testing.expect(std.meta.eql(set.pickAction(open), model.pickAction(open)));
+    }
+    for (std.enums.values(Lane)) |lane| {
+        var found: [4]ActionPick = undefined;
+        var expected: [4]ActionPick = undefined;
+        const width: usize = @intCast(rng.below(found.len + 1));
+        const oldest = set.pickOldest(lane, found[0..width]);
+        const modelled = model.pickOldest(lane, expected[0..width]);
+        try std.testing.expectEqual(modelled.len, oldest.len);
+        for (oldest, modelled) |*a, *b| try std.testing.expect(std.meta.eql(a.*, b.*));
     }
     try std.testing.expectEqual(model.retrying(), set.retrying());
     try std.testing.expectEqual(model.retryWaiting(), set.retryWaiting());

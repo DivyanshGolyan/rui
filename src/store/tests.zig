@@ -1314,7 +1314,7 @@ pub const EntryPoint = enum {
     stopAction,
     admitModelAttempt,
     advancePartsPressure,
-    admitNextBash,
+    admitBash,
     readLocalExecutionInput,
     admitActionAttempt,
     readMcpExecutionInput,
@@ -1416,7 +1416,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .stopAction = 3,
     .admitModelAttempt = 3,
     .advancePartsPressure = 1,
-    .admitNextBash = 2,
+    .admitBash = 2,
     .readLocalExecutionInput = 2,
     .admitActionAttempt = 2,
     .readMcpExecutionInput = 3,
@@ -1626,6 +1626,7 @@ pub const failed_purpose_operations_sql = "INSERT INTO model_call(operation_id,t
 test {
     _ = @import("engine/Mysql.zig");
     _ = @import("engine/mysql_content.zig");
+    _ = @import("engine/mysql_prepared.zig");
     _ = @import("mysql_testing.zig");
 }
 

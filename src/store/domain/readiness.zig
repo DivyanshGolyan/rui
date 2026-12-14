@@ -453,6 +453,10 @@ pub const Ready = struct {
         return ready.through == generation and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
+    pub fn oldestBash(ready: *const Ready, capacity: action_domain.Capacity, into: []ready_set.ActionPick) []ready_set.ActionPick {
+        return if (openLanes(capacity).contains(.bash)) ready.set.pickOldest(.bash, into) else into[0..0];
+    }
+
     pub fn answers(ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
         return .{
             .call = if (capacity) |open| ready.set.pickAction(openLanes(open)) else null,

@@ -450,37 +450,44 @@ pub fn loopError(comptime S: type) ?[]const u8 {
 
 pub const cohort_shared_tables = [_][]const u8{ "content", "content_chunk" };
 
-pub fn cohortError(comptime S: type) ?[]const u8 {
+pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]const u8 {
     comptime {
         @setEvalBranchQuota(5000 * S.text.len + 1_000_000);
         const parsed = switch (parse(S.text)) {
             .refused => |message| return message,
             .accepted => |accepted_parse| accepted_parse,
         };
-        const lead = "rsql: a cohort transition touches only its own Session's rows, and this statement ";
         const shown = if (S.text.len > 160) S.text[0..160] ++ "..." else S.text;
         if (S.kind == .write) {
+            const lead = "rsql: a cohort member writes only its own Session's rows of the tables it names in writes, and this statement ";
             const table = targetOf(S.text);
             if (!schema.carriesSessions(table)) {
                 for (cohort_shared_tables) |shared| if (std.mem.eql(u8, shared, table)) return null;
                 return lead ++ "writes " ++ table ++ ", which no Session owns: " ++ shown;
             }
+            if (!inTables(written, table)) return lead ++ "writes " ++ table ++ ", which writes does not name: " ++ shown;
             if (distinct(parsed.sessions).len != 1) return lead ++ "names two Sessions: " ++ shown;
             return null;
         }
+        const lead = "rsql: another cohort member may write this table, so a member reads only its own Session's rows of it, and this statement ";
         const refs = tableRefs(parsed.queries);
-        var untied = firstUntied(parsed.queries, refs, null) orelse return null;
+        var untied = firstUntied(parsed.queries, refs, null, written) orelse return null;
         for (1..max_parameters + 1) |k| {
-            if (parsed.uses[k - 1] != 0) untied = firstUntied(parsed.queries, refs, tiedRefs(parsed.queries, k)) orelse return null;
+            if (parsed.uses[k - 1] != 0) untied = firstUntied(parsed.queries, refs, tiedRefs(parsed.queries, k), written) orelse return null;
         }
         return lead ++ "reads " ++ untied ++ " without tying it to one Session parameter: " ++ shown;
     }
 }
 
-fn firstUntied(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: ?[]const bool) ?[]const u8 {
+fn inTables(comptime tables: []const []const u8, comptime table: []const u8) bool {
+    for (tables) |named| if (std.mem.eql(u8, named, table)) return true;
+    return false;
+}
+
+fn firstUntied(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: ?[]const bool, comptime written: []const []const u8) ?[]const u8 {
     for (refs, 0..) |ref, at| {
         const source = queries[ref.query].sources[ref.source];
-        if (source.defined or !schema.carriesSessions(source.table)) continue;
+        if (source.defined or !schema.carriesSessions(source.table) or !inTables(written, source.table)) continue;
         if (tied == null or !tied.?[at]) return source.table;
     }
     return null;
@@ -1586,6 +1593,7 @@ const Parser = struct {
     message: []const u8 = "",
     uses: [max_parameters]usize = @splat(0),
     sessions: []const usize = &.{},
+    keys: []const usize = &.{},
     uses_now: bool = false,
     compounds: usize = 0,
     defined: []const []const u8 = &.{},
@@ -1844,6 +1852,7 @@ const Parser = struct {
     }
 
     fn source(p: *Parser, join: Join) Refused!Source {
+        if (p.peek().kind == .marker and std.mem.eql(u8, p.peek().text, "@keys")) return p.keyList(join);
         const written = try p.name();
         const defined = for (p.defined) |each| {
             if (std.mem.eql(u8, each, written)) break true;
@@ -1861,6 +1870,19 @@ const Parser = struct {
         }
         const on: ?Expr = if (p.accept("ON")) try p.expr() else null;
         return .{ .table = written, .alias = alias, .defined = defined, .join = join, .index = index, .on = on };
+    }
+
+    fn keyList(p: *Parser, join: Join) Refused!Source {
+        _ = p.next();
+        try p.expectSymbol("(");
+        const token = p.next();
+        if (token.kind != .parameter) return p.refuseWith("rsql: @keys takes one parameter, ?k, a JSON array of [id, session] pairs");
+        const k = try p.parameter(token);
+        try p.expectSymbol(")");
+        p.keys = p.keys ++ .{k};
+        const alias = if (p.accept("AS")) try p.name() else try p.name();
+        const on: ?Expr = if (p.accept("ON")) try p.expr() else null;
+        return .{ .table = "@keys", .alias = alias, .defined = true, .join = join, .on = on };
     }
 
     fn expr(p: *Parser) Refused!Expr {
@@ -1893,7 +1915,7 @@ const Parser = struct {
     }
 
     fn bindRoles(p: *Parser, stmt: Statement, roles: *Roles) Refused!void {
-        for (p.sessions) |k| roles[k - 1] = .exact;
+        for (p.sessions ++ p.keys) |k| roles[k - 1] = .exact;
         for (p.operands) |binding| {
             const ref = resolve(p.queries, queryAt(p.queries, binding.query), binding.column) orelse continue;
             const target = p.queries[ref.query].sources[ref.source];
@@ -2656,6 +2678,12 @@ const expression_markers = [_]ExpressionMarker{
     .{ .name = "list", .arity = 1, .sqlite = "group_concat(" ++ arg_a ++ ",',')", .mysql = "GROUP_CONCAT(" ++ arg_a ++ " SEPARATOR ',')" },
     .{ .name = "json_list", .arity = 2, .sqlite = "json_group_array(" ++ arg_a ++ " ORDER BY " ++ arg_b ++ ")", .mysql = "CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(CONVERT(" ++ arg_a ++ " USING utf8mb4)) ORDER BY " ++ arg_b ++ " SEPARATOR ','),']') AS JSON)" },
     .{ .name = "json", .arity = 1, .sqlite = "json(" ++ arg_a ++ ")", .mysql = "CAST(" ++ arg_a ++ " AS JSON)" },
+    .{
+        .name = "keys",
+        .arity = 1,
+        .sqlite = "(SELECT json_extract(value,'$[0]') AS id,json_extract(value,'$[1]') AS session FROM json_each(" ++ arg_a ++ "))",
+        .mysql = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(id BIGINT UNSIGNED PATH '$[0]',session VARBINARY(64) PATH '$[1]'))",
+    },
     .{ .name = "json_int", .arity = 2, .sqlite = "json_extract(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_VALUE(" ++ arg_a ++ "," ++ arg_b ++ " RETURNING UNSIGNED)" },
     .{ .name = "json_length", .arity = 2, .sqlite = "json_array_length(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_LENGTH(" ++ arg_a ++ "," ++ arg_b ++ ")" },
     .{ .name = "served", .arity = 1, .sqlite = "rui_served(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ served_slots ++ "))" },
@@ -3603,6 +3631,8 @@ test "each marker renders its MySQL spelling" {
     try std.testing.expectEqualStrings("GROUP_CONCAT(tool.name SEPARATOR ',')", comptime render(.mysql, "@list(tool.name)"));
     try std.testing.expectEqualStrings("CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(CONVERT(tool.name USING utf8mb4)) ORDER BY member.ordinal SEPARATOR ','),']') AS JSON)", comptime render(.mysql, "@json_list(tool.name,member.ordinal)"));
     try std.testing.expectEqualStrings("CAST(x AS JSON)", comptime render(.mysql, "@json(x)"));
+    try std.testing.expectEqualStrings("SELECT k.id FROM JSON_TABLE(CONVERT(x USING utf8mb4),'$[*]' COLUMNS(id BIGINT UNSIGNED PATH '$[0]',session VARBINARY(64) PATH '$[1]')) k", comptime render(.mysql, "SELECT k.id FROM @keys(x) k"));
+    try std.testing.expectEqualStrings("SELECT k.id FROM (SELECT json_extract(value,'$[0]') AS id,json_extract(value,'$[1]') AS session FROM json_each(x)) k", comptime render(.sqlite, "SELECT k.id FROM @keys(x) k"));
     try std.testing.expectEqualStrings("JSON_LENGTH(t.detail,'$.provider')", comptime render(.mysql, "@json_length(t.detail,'$.provider')"));
     try std.testing.expectEqualStrings("JSON_VALUE(e.item_parts,'$[0][5]' RETURNING UNSIGNED)", comptime render(.mysql, "@json_int(e.item_parts,'$[0][5]')"));
     try std.testing.expectEqualStrings("GREATEST(a, b)>LEAST(c,d) AND max(e)=1 AND f='@octets(g)'", comptime render(.mysql, "max(a, b)>min(c,d) AND max(e)==1 AND f='@octets(g)'"));
@@ -4901,15 +4931,20 @@ test "the per-call loop takes a simple statement or one marked as debt, and name
     );
 }
 
-test "a cohort statement reads and writes only rows tied to one Session, apart from shared content" {
+test "a cohort member writes only its own Session's rows of the tables it names, and reads those tables only for its own Session" {
+    const written: []const []const u8 = &.{ "turn", "model_call" };
     const cases = .{
         .{ .kind = StatementKind.read, .sql = "SELECT turn_id FROM turn WHERE session_ref=?1 AND turn_id=?2", .touches = null },
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.session_ref=t.session_ref AND o.operation_id=t.operation_id WHERE t.session_ref=?1", .touches = null },
         .{ .kind = StatementKind.read, .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .touches = null },
+        .{ .kind = StatementKind.read, .sql = "SELECT action_id FROM action_operation WHERE action_id=?1", .touches = null },
+        .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN command c ON c.action_id=?2 WHERE t.session_ref=?1", .touches = null },
         .{ .kind = StatementKind.read, .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .touches = "reads turn without tying it to one Session parameter" },
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND o.session_ref=?2", .touches = "reads turn without tying it to one Session parameter" },
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t WHERE t.session_ref=?1 AND EXISTS (SELECT 1 FROM model_call o WHERE o.operation_id=t.operation_id)", .touches = "reads model_call without tying it to one Session parameter" },
+        .{ .kind = StatementKind.read, .sql = "SELECT next_position FROM session_state WHERE next_position>?1", .touches = "reads session_state without tying it to one Session parameter" },
         .{ .kind = StatementKind.write, .sql = "UPDATE turn SET outcome_at=@now WHERE turn_id=?1 AND session_ref=@session(?2)", .touches = null },
+        .{ .kind = StatementKind.write, .sql = "UPDATE action_operation SET resolved_at=@now WHERE action_id=?1 AND session_ref=@session(?2)", .touches = "writes action_operation, which writes does not name" },
         .{ .kind = StatementKind.write, .sql = "UPDATE store SET commit_seq=?1 WHERE slot=1", .touches = "writes store, which no Session owns" },
     };
     inline for (cases) |case| {
@@ -4917,7 +4952,7 @@ test "a cohort statement reads and writes only rows tied to one Session, apart f
             pub const kind = case.kind;
             pub const text = case.sql;
         };
-        const found = comptime cohortError(S);
+        const found = comptime cohortError(S, written ++ [_][]const u8{"session_state"});
         const touches: ?[]const u8 = case.touches;
         if (touches) |part| {
             try std.testing.expect(std.mem.indexOf(u8, found.?, part) != null);

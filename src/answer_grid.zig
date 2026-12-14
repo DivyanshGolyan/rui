@@ -4,21 +4,26 @@ const gwidth = @import("terminal_width");
 const Mark = @import("TerminalText.zig").TableMark;
 const cell_limit = @import("MarkdownBlock.zig").payload_limit;
 
+pub fn fingerprint(bytes: []const u8, styles: []const u16) u64 {
+    return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, bytes), std.mem.sliceAsBytes(styles));
+}
+
 const Column = struct {
     minimum: u16 = 1,
     preferred: u16 = 1,
     mark: Mark = .left,
     span: u16 = 1,
     start: u16 = 0,
+    content: ?Bounds = null,
 };
 
-const Cell = struct { mark: Mark, column: usize, start: usize, end: usize };
-const Cells = struct {
+pub const Cell = struct { mark: Mark, column: usize, start: usize, end: usize };
+pub const Cells = struct {
     bytes: []const u8,
     at: usize = 0,
     column: usize = 0,
 
-    fn next(self: *Cells, surface: anytype) ?Cell {
+    pub fn next(self: *Cells, surface: anytype) ?Cell {
         if (self.at == self.bytes.len) return null;
         const mark = surface.mark(self.at) orelse return null;
         if (mark == .row) self.column = 0;
@@ -30,6 +35,8 @@ const Cells = struct {
         return cell;
     }
 };
+
+const Bounds = struct { start: u16, end: u16 };
 
 const Frame = struct {
     border: u1,
@@ -110,7 +117,9 @@ fn rule(surface: anytype, columns: []const Column, row: u32, width: u16, frame: 
     surface.put(row, width - 1, joins[2], 1, null, false);
 }
 
-fn sides(surface: anytype, columns: []const Column, row: u32, height: u32, width: u16, frame: Frame) void {
+fn closeRow(surface: anytype, columns: []Column, row: u32, height: u32, width: u16, frame: Frame, index: u16, first: usize, end: usize, last: bool) void {
+    surface.projectRow(row, height, index, first, columns, frame, end, last);
+    for (columns) |*column| column.content = null;
     if (frame.border == 0) return;
     for (row..row + height) |y| {
         if (!surface.visible(@intCast(y))) continue;
@@ -183,20 +192,23 @@ pub fn layout(bytes: []const u8, width: u16, method: gwidth.Method, surface: any
         row += frame.border;
         cells = .{ .bytes = bytes };
         var height: u32 = 1;
+        var index: u16 = 0;
         header = true;
         while (cells.next(surface)) |cell| {
             if (cell.mark == .row) {
                 header = false;
-                sides(surface, band, row, height, width, frame);
+                closeRow(surface, band, row, height, width, frame, index, first, cell.start - 1, false);
+                index += 1;
                 row += height;
                 rule(surface, band, row, width, frame, .{ "├", "┼", "┤" });
                 row += frame.border;
                 height = 1;
             }
             if (cell.column < first or cell.column >= first + band.len) continue;
+            columns[cell.column].content = .{ .start = @intCast(cell.start), .end = @intCast(cell.end) };
             height = @max(height, field(bytes, cell, columns[cell.column], row, header, method, surface));
         }
-        sides(surface, band, row, height, width, frame);
+        closeRow(surface, band, row, height, width, frame, index, first, bytes.len, true);
         row += height;
         rule(surface, band, row, width, frame, .{ "└", "┴", "┘" });
         row += frame.border;

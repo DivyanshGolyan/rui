@@ -10,6 +10,7 @@ const rsql = @import("../rsql.zig");
 const wire = @import("../wire/mysql_connection.zig");
 const row_decoder = @import("../mysql_row.zig");
 const literal = @import("../mysql_literal.zig");
+const prepared = @import("mysql_prepared.zig");
 const content = @import("mysql_content.zig");
 const mysql_open = @import("mysql_open.zig");
 const pass_plan = @import("../pass_plan.zig");
@@ -67,6 +68,13 @@ pub const State = struct {
     fence_result: u8 = 0,
     login: ?Login = null,
     connection_id: u64 = 0,
+    generation: u64 = 0,
+    entries_bound: u8 = 0,
+    entries_ended: u8 = 0,
+    tail_entry: u8 = 0,
+    prepares_building: prepared.Buffered = .{},
+    prepares_reading: prepared.Buffered = .{},
+    prepare_due: bool = false,
     io: std.Io = undefined,
     armed: bool = false,
     rerunnable: bool = false,
@@ -189,6 +197,7 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
         state.testing_oracle = store_options.testing_oracle;
     }
     try state.connection.open(options, &refusal);
+    state.generation = prepared.newGeneration();
     if (metrics.enabled) {
         const counters = metrics.Counters.create(io) catch |err| {
             state.connection.close();
@@ -359,6 +368,7 @@ pub fn next(self: *Mysql) Failure!wire.mysql.Event {
 
 fn serverError(self: *Mysql, err: wire.mysql.ServerError) Failure {
     self.state.last_error.keep(err);
+    self.state.generation = prepared.newGeneration();
     const code = err.code;
     if (self.state.inline_commit != .none) {
         self.state.inline_commit = .none;
@@ -394,9 +404,16 @@ pub fn noteIdentityPass(self: *Mysql) void {
 
 pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
     try self.check();
-    const n = try literal.length(S.mysql, S.Args, args, .{ .now = now, .served = self.state.served, .pauses = self.state.pauses });
+    const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
+    const n = try literal.length(S.mysql, S.Args, args, bound);
     if (self.state.long_query) return false;
-    return self.state.connection.batchLen() == 0 or n + 1 <= self.state.connection.batchRoom();
+    const room = self.state.connection.batchRoom();
+    if (comptime prepared.eligible(S)) {
+        const s = self.state;
+        const preparing = prepared.For(S).preparing(s.generation, &s.prepares_building);
+        if (!(preparing and cannotPrepare(s)) and try prepared.length(S, args, bound, &s.connection, preparing) <= room) return true;
+    }
+    return self.state.connection.batchLen() == 0 or n + 1 <= room;
 }
 
 pub const fence_bytes = blk: {
@@ -466,6 +483,27 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
     try self.appendControls();
     if (comptime track_groups and S.kind == .write) self.state.group.bind(S.text);
     const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
+    const s = self.state;
+    const entry = s.entries_bound;
+    if (comptime prepared.eligible(S)) {
+        const preparing = prepared.For(S).preparing(s.generation, &s.prepares_building);
+        if (!(preparing and cannotPrepare(s)) and
+            try prepared.length(S, args, bound, &s.connection, preparing) <= s.connection.batchRoom())
+        {
+            prepared.write(S, args, bound, &s.connection, preparing, &s.prepares_building, entry) catch return error.BindFailed;
+            s.entries_bound +|= 1;
+            return;
+        }
+    }
+    try self.bindText(S, args, bound);
+    s.entries_bound +|= 1;
+}
+
+fn cannotPrepare(s: *const State) bool {
+    return s.prepares_building.full() or s.entries_bound == std.math.maxInt(u8);
+}
+
+fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.Bound) Failure!void {
     const n = try literal.length(S.mysql, S.Args, args, bound);
     if (n + 1 > self.state.connection.batchRoom()) {
         if (self.state.connection.batchLen() != 0) {
@@ -531,6 +569,7 @@ fn sendPass(self: *Mysql) Failure!void {
         self.state.countGroupBytes(self.state.connection.batchLen());
         if (metrics.enabled and self.state.commit_result != 0) self.state.ticket_probe.mark(self.state.io, .commit_sent_ns);
         self.state.connection.sendBatch() catch return self.lost();
+        self.state.prepares_building.sent(&self.state.prepares_reading, self.state.generation);
         if (self.state.inline_commit == .buffered) self.state.inline_commit = .sent;
         if (is_test and self.state.inline_commit == .sent and self.state.testing_drop == .after_commit) {
             self.state.testing_drop = .none;
@@ -557,6 +596,30 @@ fn sendPass(self: *Mysql) Failure!void {
         if (commit) self.committed();
     }
     self.state.statement_done = false;
+    self.state.entries_ended = 0;
+    self.state.prepare_due = self.state.prepares_reading.leads(0);
+}
+
+fn forgetEntries(s: *State) void {
+    s.entries_bound = 0;
+    s.entries_ended = 0;
+    s.tail_entry = 0;
+    s.prepares_building.clear();
+    s.prepares_reading.clear();
+    s.prepare_due = false;
+}
+
+fn stepPrepare(self: *Mysql) Failure!void {
+    if (!self.state.prepare_due) return;
+    self.state.prepare_due = false;
+    switch (try self.next()) {
+        .ok => {},
+        .err => |err| {
+            self.state.statement_done = true;
+            return self.serverError(err);
+        },
+        else => return error.CorruptStore,
+    }
 }
 
 pub fn drain(self: *Mysql) Failure!void {
@@ -584,6 +647,7 @@ fn committed(self: *Mysql) void {
 
 pub fn finishPass(self: *Mysql) Failure!void {
     defer {
+        forgetEntries(self.state);
         self.state.commit_out = false;
         self.state.long_query = false;
         self.state.prefix_results = 0;
@@ -608,6 +672,7 @@ pub fn discardBatch(self: *Mysql) Failure!void {
     self.state.joined = self.state.joined.after(.batch_discarded);
     if (self.state.begin == .buffered) self.state.begin = .pending;
     self.state.connection.discardBatch();
+    forgetEntries(self.state);
     self.state.commit_out = false;
     self.state.long_query = false;
     self.state.prefix_results = 0;
@@ -621,6 +686,7 @@ pub fn discard(_: *Mysql, _: ?engine.Statement) void {}
 pub fn nextRow(self: *Mysql) Failure!bool {
     try self.check();
     if (self.state.statement_done) return false;
+    try self.stepPrepare();
     while (true) switch (try self.next()) {
         .columns => |n| {
             if (n > self.state.kinds.len) return error.CorruptStore;
@@ -661,6 +727,13 @@ pub fn stepWrite(self: *Mysql) Failure!u64 {
     }
 }
 pub fn endStatement(self: *Mysql) void {
+    defer {
+        self.state.entries_ended +|= 1;
+        self.state.prepare_due = self.state.prepares_reading.leads(self.state.entries_ended);
+    }
+    if (!self.state.statement_done) self.stepPrepare() catch |err| {
+        if (self.state.pass_failure == null and err != error.StoreConnectionLost) self.state.pass_failure = err;
+    };
     if (!self.state.statement_done) {
         while (!self.state.connection.isReady()) {
             const event = self.next() catch |err| {
@@ -794,10 +867,12 @@ pub fn appendCommit(self: *Mysql) bool {
     s.committing = true;
     if (track_groups) s.group.sending(.with_writes);
     s.inline_commit = .buffered;
+    s.entries_bound +|= 1;
     return true;
 }
 
 pub fn markTail(self: *Mysql) void {
+    self.state.tail_entry = self.state.entries_bound;
     self.state.connection.markTail();
 }
 
@@ -805,6 +880,8 @@ pub fn dropTail(self: *Mysql) void {
     const s = self.state;
     std.debug.assert(!s.long_query);
     s.connection.dropTail();
+    s.prepares_building.dropFrom(s.tail_entry);
+    s.entries_bound = s.tail_entry;
 }
 
 pub fn commitSent(self: *const Mysql) bool {
@@ -852,6 +929,8 @@ fn settleLostCommit(self: *Mysql) Failure!void {
     const s = self.state;
     const reads: ?[]const u8 = s.connection.copyCommitTail(allocator);
     defer if (reads) |text| allocator.free(text);
+    const assignments: ?[]const u8 = allocator.dupe(u8, s.connection.sentAssignments()) catch null;
+    defer if (assignments) |text| allocator.free(text);
     const owner = self.reconnect() catch return error.CommitOutcomeUnknown;
     s.endTransaction();
     s.long_query = false;
@@ -866,7 +945,7 @@ fn settleLostCommit(self: *Mysql) Failure!void {
             s.failure = null;
             s.changes +|= 1;
             self.committed();
-            return self.sendAgain(reads);
+            return self.sendAgain(reads, assignments);
         },
         .not_saved => blk: {
             s.replaced = true;
@@ -877,12 +956,16 @@ fn settleLostCommit(self: *Mysql) Failure!void {
     return err;
 }
 
-fn sendAgain(self: *Mysql, reads: ?[]const u8) Failure!void {
+fn sendAgain(self: *Mysql, reads: ?[]const u8, assignments: ?[]const u8) Failure!void {
     const s = self.state;
     s.statement_done = false;
     const text = reads orelse return self.lost();
     if (text.len == 0) return;
-    if (text.len > s.connection.batchRoom()) return self.lost();
+    const set = assignments orelse return self.lost();
+    if (set.len + prepared.tailPrepareLength(text) + text.len > s.connection.batchRoom()) return self.lost();
+    if (set.len != 0) @memcpy(s.connection.quietStatement(set.len), set);
+    prepared.prepareTail(&s.connection, text, s.generation);
+    s.prepare_due = s.prepares_reading.leads(s.entries_ended);
     s.connection.batch().writeAll(text) catch return self.lost();
     s.connection.sendBatch() catch return self.lost();
 }
@@ -930,6 +1013,10 @@ pub fn noteTransition(self: *Mysql, name: []const u8, trips_before: u64) void {
     if (metrics.enabled) self.state.counters.ran(name, self.state.counters.round_trips - trips_before);
 }
 
+pub fn noteCohort(self: *Mysql, name: []const u8, members: usize, trips_before: u64) void {
+    if (metrics.enabled) self.state.counters.ranCohort(name, members, self.state.counters.round_trips - trips_before);
+}
+
 pub fn notePass(self: *Mysql, widths: std.enums.EnumArray(metrics.Width, usize)) void {
     if (metrics.enabled) self.state.counters.passed(widths);
 }
@@ -973,6 +1060,8 @@ fn reconnect(self: *Mysql) !mysql_open.Reclaimed {
         var refusal_buffer: [1024]u8 = undefined;
         var refusal = std.Io.Writer.fixed(&refusal_buffer);
         s.connection.reopen(login.options(), &refusal) catch continue;
+        s.generation = prepared.newGeneration();
+        s.prepares_building.clear();
         const owner = mysql_open.reclaim(&s.connection, login.database.slice(), &s.store_id, s.epoch, s.connection_id) catch |err| switch (err) {
             error.WrongStoreIdentity, error.OwnershipLost, error.StoreLocked, error.MysqlTooOld, error.MysqlIsMariadb, error.MysqlReadOnly, error.MysqlFlushLogUnsafe, error.MysqlSyncBinlogUnsafe, error.MysqlStatementBinlog => return error.StoreConnectionLost,
             else => continue,
@@ -1015,6 +1104,7 @@ pub fn chunkFits(self: *Mysql, id: u64, index: u64, n: usize, now: i64) bool {
 pub fn beginChunk(self: *Mysql, id: u64, index: u64, now: i64) Failure!*std.Io.Writer {
     try self.check();
     try self.appendControls();
+    self.state.entries_bound +|= 1;
     const w = self.state.connection.batch();
     w.print(content.insert_prefix, .{ id, index, now, now }) catch return error.BindFailed;
     return w;
@@ -1023,6 +1113,7 @@ pub fn beginChunk(self: *Mysql, id: u64, index: u64, now: i64) Failure!*std.Io.W
 pub fn beginHead(self: *Mysql, row: *const engine.ContentRow, now: i64) Failure!*std.Io.Writer {
     try self.check();
     try self.appendControls();
+    self.state.entries_bound +|= 1;
     const w = self.state.connection.batch();
     content.writeHeadPrefix(w, row, now) catch return error.BindFailed;
     return w;

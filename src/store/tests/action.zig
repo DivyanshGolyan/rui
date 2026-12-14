@@ -812,13 +812,15 @@ test "runner action seam covers selection admission input settlement stop and re
                         try storage.resolveAction(selected, .spawn_failed, expected_text, .{});
                         if (runner == .bash) try std.testing.expectEqual(resolve_rounds + write_rounds, storage.testing_content_work.rounds);
                     } else {
+                        if (runner == .bash) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
                         const admission_rounds = storage.testing_content_work.rounds;
                         var input: action_domain.ActionExecutionInput = undefined;
                         const binding = if (runner == .bash)
                             (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 1234, .{}, &input)).?.permit.binding
                         else
                             (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
-                        if (runner == .bash) try std.testing.expectEqual(admission_rounds + write_rounds, storage.testing_content_work.rounds);
+                        const redo_finds_oldest_bash: u64 = @intFromBool(case.rerun);
+                        if (runner == .bash) try std.testing.expectEqual(admission_rounds + write_rounds + redo_finds_oldest_bash, storage.testing_content_work.rounds);
                         try std.testing.expectEqual(selected.action_id, binding.action_id);
                         if (runner != .bash) try storage.readActionExecutionInput(runner, binding, &input);
                         try std.testing.expectEqualDeep(binding, input.binding);
@@ -1195,6 +1197,63 @@ const NativePromotion = struct {
         try std.testing.expectEqual(expected, page.work.work.first_action);
     }
 };
+
+test "a Bash cohort admits the calls one-at-a-time admission admits and leaves the same rows, whole or with a call deleted after the survey" {
+    try store_testing.forEachEngine(struct {
+        const chats = 5;
+        const Leg = struct { digest: [32]u8, admitted: [chats]u64, count: usize, entries: usize };
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |deleted| {
+                const alone = try admitAtWidth(case, 1, deleted);
+                const together = try admitAtWidth(case, chats, deleted);
+                try std.testing.expectEqual(chats - @as(usize, @intFromBool(deleted)), alone.count);
+                try std.testing.expectEqualSlices(u64, alone.admitted[0..alone.count], together.admitted[0..together.count]);
+                try std.testing.expectEqualSlices(u8, &alone.digest, &together.digest);
+                if (!deleted) try std.testing.expectEqual(@as(usize, 1), together.entries);
+            }
+        }
+
+        fn admitAtWidth(case: *store_testing.Case, width: usize, deleted: bool) !Leg {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var actions: [chats]u64 = undefined;
+            for (&actions, 0..) |*action, i| {
+                var name: [16]u8 = undefined;
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, try std.fmt.bufPrint(&name, "cohort-{d}", .{i}), "bypass");
+                action.* = try NativePromotion.propose(&storage, &tmp, session.slice());
+            }
+            const capacity: action_domain.Capacity = .fromFree(chats, true);
+            _ = try storage.dispatchWork(false, capacity);
+            if (deleted) try store_testing.handDelete(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{actions[2]});
+            var leg: Leg = .{ .digest = undefined, .admitted = undefined, .count = 0, .entries = 0 };
+            var inputs: [chats]action_domain.ActionExecutionInput = undefined;
+            var outs: [chats]*action_domain.ActionExecutionInput = undefined;
+            for (&outs, &inputs) |*out, *input| out.* = input;
+            while (true) {
+                var admissions: Store.BashAdmissions = .{ .outs = outs[0..width] };
+                try storage.admitBash(capacity, 30_000, .{}, &admissions);
+                var any = false;
+                for (admissions.answered(), admissions.outs) |answer, input| {
+                    const admitted = (try answer) orelse continue;
+                    try std.testing.expectEqualDeep(admitted.permit.binding, input.binding);
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND attempt_ordinal=1 AND sender_handle=?2", .{ input.binding.action_id, input.sender_handle.slice() }));
+                    leg.admitted[leg.count] = admitted.permit.binding.action_id;
+                    leg.count += 1;
+                    any = true;
+                }
+                if (!any) break;
+                leg.entries += 1;
+            }
+            std.mem.sort(u64, leg.admitted[0..leg.count], {}, std.sort.asc(u64));
+            leg.digest = try store_testing.logicalDigest(&storage, false);
+            return leg;
+        }
+    }.run);
+}
 
 test "native promotion keeps one attempted invocation and receipt while final input wakes the Session" {
     try store_testing.forEachEngine(struct {

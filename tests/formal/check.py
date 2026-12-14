@@ -33,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 OWNERSHIP = HERE / "mysql_ownership" / "MysqlOwnership.tla"
 BACKGROUND = HERE / "background_delivery" / "BackgroundDelivery.tla"
 HOST_LINK = HERE / "host_link" / "HostLink.tla"
+COHORT = HERE / "cohort_group" / "CohortGroup.tla"
 DELIVERY = ("DeliveredAtMostOnce", "ResolvedOnce", "CreditsHeld")
 SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "NoGapInSavedWork", "OnlyLatestOwnerWrites")
 
@@ -51,6 +52,8 @@ CHECKS = (
      ("TypeOK", "NoStrandedRead", "NoForgottenChange"), ()),
     ("host link, every change read after catching up", HOST_LINK, "HostLinkCaughtUp.cfg",
      ("TypeOK", "NoStrandedRead", "NoForgottenChange"), ()),
+    ("cohort group, member failure and outside edits", COHORT, "Cohort.cfg",
+     ("TypeOK", "TellAdmittedMeansSaved", "DeclinedNotSaved", "SavedOnlyUnedited"), ()),
 )
 
 MUTATIONS = (
@@ -66,6 +69,9 @@ MUTATIONS = (
     (HOST_LINK, "BreakForgetDuringRead", "HostLinkCaughtUp.cfg", "NoForgottenChange"),
     (HOST_LINK, "BreakSupersedeOnChanged", "HostLinkCaughtUp.cfg", "a temporal property"),
     (HOST_LINK, "BreakStoreReprobe", "HostLinkCaughtUp.cfg", "a temporal property"),
+    (COHORT, "BreakCountGuard", "Cohort.cfg", "SavedOnlyUnedited"),
+    (COHORT, "BreakAnswerReset", "Cohort.cfg", "TellAdmittedMeansSaved"),
+    (COHORT, "BreakRedoAlone", "Cohort.cfg", "a temporal property"),
 )
 
 
