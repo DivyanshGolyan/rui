@@ -1242,6 +1242,18 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             try testing.StoreFork.openCurrent(case, &scalar, &tmp, &grouped, &copy);
             defer grouped.close() catch unreachable;
 
+            var clock = std.testing.io.vtable.*;
+            clock.now = struct {
+                fn now(userdata: ?*anyopaque, source: std.Io.Clock) std.Io.Timestamp {
+                    if (source == .real) return .{ .nanoseconds = 2_000_000_000 * std.time.ns_per_s };
+                    return std.testing.io.vtable.now(userdata, source);
+                }
+            }.now;
+            scalar.io.vtable = &clock;
+            defer scalar.io = std.testing.io;
+            grouped.io.vtable = &clock;
+            defer grouped.io = std.testing.io;
+
             var claim = Positions.of(try loadClaimForTesting(&scalar, session.slice()), .{ .state = .idle });
             claim.event(.{ .turn_opened = .{ .turn = 5, .operation = 7, .first_admission = 2, .input_cutoff = 2, .retry_start = false } });
             claim.event(.{ .operation_opened = .{ .turn = 5, .operation = 7, .response = true } });
