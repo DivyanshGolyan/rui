@@ -461,7 +461,12 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (position >= self.length) return false;
             if (!styled) return true;
             const value = self.styles[position];
-            return !isSidenote(value) and !self.textRun().hidden(position);
+            if (isSidenote(value) or self.textRun().hidden(position)) return false;
+            const quoted = leader_bit | quoted_bit;
+            if (value & quoted == quoted) return false;
+            if (self.bytes[position] != ' ') return true;
+            if (value & leader_bit != 0) return false;
+            return position == 0 or self.styles[position - 1] & quoted != quoted;
         }
 
         pub fn clear(self: *Self) void {

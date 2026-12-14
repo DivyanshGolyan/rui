@@ -1214,7 +1214,7 @@ test "answer adapters pass NO_COLOR through inline names tables and fenced code"
         try std.testing.expectEqual(colour, std.mem.indexOf(u8, output.written(), "\x1b[90m") != null);
         try std.testing.expectEqual(destination == .viewport and colour, std.mem.indexOf(u8, output.written(), "\x1b[40m") != null);
         if (!colour) try std.testing.expectEqualStrings(if (destination == .viewport)
-            comptime "name\n" ++ Text.TableMark.left.code() ++ "A" ++ Text.TableMark.row.code() ++ "B\n" ++ Text.full_width_on ++ "  code\n  \n" ++ Text.full_width_off
+            comptime "name\n" ++ Text.TableMark.left.code() ++ "A" ++ Text.TableMark.row.code() ++ "B\n" ++ Text.full_width_on ++ Text.gutter ++ "code\n" ++ Text.gutter ++ "\n" ++ Text.full_width_off
         else
             "name\n  A\n  B\n  code\n  \n", output.written());
         if (destination == .terminal) {
@@ -1744,7 +1744,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
 
 fn partLabel(sink: anytype, side: tool_fold.Side) !void {
     try sink.feed(side.marker());
-    try sink.feed("  " ++ Mark.summary);
+    try sink.feed(Text.gutter ++ Mark.summary);
     try sink.feed(switch (side) {
         .input => "Input",
         .output => "Output",
@@ -1922,7 +1922,7 @@ fn PartLines(comptime Sink: type) type {
         fn start(self: *@This()) !void {
             if (!self.line_start) return;
             try self.sink.feed(self.side.marker());
-            try self.sink.feed("  ");
+            try self.sink.feed(Text.gutter);
             self.line_start = false;
         }
 
