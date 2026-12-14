@@ -57,6 +57,14 @@ pub fn providerCountSql(comptime set_alias: []const u8) []const u8 {
     return "@json_length(" ++ set_alias ++ ".detail,'$.provider')";
 }
 
+pub fn declarableCountSql(comptime set_alias: []const u8) []const u8 {
+    comptime var out: []const u8 = "(" ++ set_alias ++ ".member_count-" ++ providerCountSql(set_alias);
+    inline for (std.enums.values(tool_record.Owner)) |owner| {
+        if (comptime !owner.offered()) out = out ++ "-@json_length(" ++ set_alias ++ ".detail,'$." ++ @tagName(owner) ++ "')";
+    }
+    return out ++ ")";
+}
+
 pub fn offeredSetSql(comptime revision_alias: []const u8) []const u8 {
     return "coalesce(" ++ revision_alias ++ ".loaded_tool_set_id," ++ revision_alias ++ ".tool_set_id)";
 }
