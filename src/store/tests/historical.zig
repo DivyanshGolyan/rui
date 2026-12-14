@@ -471,7 +471,7 @@ test "the tool-group scan refuses a source with a call past its call items or on
     }.run);
 }
 
-test "tool groups arrive as history rows with their first results, and a longer group reads sixteen more a round" {
+test "tool groups arrive as history rows, and a group reads at most sixteen of its results a round" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -530,13 +530,72 @@ test "tool groups arrive as history rows with their first results, and a longer 
                     results += 1;
                 }
                 try std.testing.expectEqual(sizes[group], results);
-                try std.testing.expectEqual(@as(u16, @intCast(results / 16)), reading.taken().rounds);
+                try std.testing.expect(reading.taken().rounds <= results / 16 + 1);
                 try std.testing.expectEqual(@as(u16, 0), reading.taken().content_rounds);
                 group += 1;
             }
             try std.testing.expectEqual(sizes.len, group);
             try std.testing.expectEqual(@as(usize, 0), pending);
             try std.testing.expectEqual(@as(u16, 15), rounds);
+        }
+    }.run);
+}
+
+test "a small tool group's results arrive with its history row, and a group past sixteen results reads the rest after them" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "group-prefetch");
+            try submitTestMessage(&storage, &tmp, "group-prefetch-input", "group-prefetch-key", session.slice(), "tools");
+            var binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var calls: [20]TestingCall = undefined;
+            var ids: [20][16]u8 = undefined;
+            for (&calls, 0..) |*call, i| {
+                const id = try std.fmt.bufPrint(&ids[i], "call-{d}", .{i});
+                call.* = .{ .item_id = id, .name = "unknown", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "{}", .decoded_arguments = "{}" };
+            }
+            const sizes = [_]usize{ 3, 20 };
+            for (sizes, 0..) |size, i| {
+                var prefix: [32]u8 = undefined;
+                try settleCallsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&prefix, "group-prefetch-{d}", .{i}), calls[0..size]);
+                binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            }
+            var view: TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            while (!try view.validateOutputsStep()) {}
+            var group: usize = 0;
+            var after: u64 = 0;
+            while (true) {
+                var bytes: usize = 1 << 20;
+                var items: usize = 1 << 20;
+                const entry = switch (try view.nextEntryStep(after, &bytes, &items)) {
+                    .pending => continue,
+                    .ready => |served| served orelse break,
+                };
+                after = entry.position;
+                if (entry.kind != .tool_results) continue;
+                var results: usize = 0;
+                const reading = ViewRounds.start(&storage);
+                while (try view.nextToolResult()) |result| {
+                    var text: [256]u8 = undefined;
+                    var out = std.Io.Writer.fixed(&text);
+                    try readTestingContent(&view, result.call_id, &out);
+                    try std.testing.expectEqualStrings(calls[results].decoded_call_id, out.buffered());
+                    results += 1;
+                }
+                try std.testing.expectEqual(sizes[group], results);
+                try std.testing.expectEqual(@as(u16, if (results <= 16) 0 else 1), reading.taken().rounds);
+                try std.testing.expectEqual(@as(u16, 0), reading.taken().content_rounds);
+                group += 1;
+            }
+            try std.testing.expectEqual(sizes.len, group);
         }
     }.run);
 }
