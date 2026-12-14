@@ -468,29 +468,33 @@ pub fn Members(comptime T: type) type {
             return self.answers[at];
         }
 
-        fn run(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
+        fn read(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
             for (0..self.len) |i| {
                 self.members[i] = .{ .input = self.inputs[i] };
                 self.readers[i].init(entry);
                 self.readers[i].heads_read = entry.store.headsRead();
             }
-            defer for (self.readers[0..self.len]) |*reader| reader.deinit();
-            defer if (comptime @hasDecl(T, "deinit")) for (self.members[0..self.len]) |*t| t.deinit();
             if (entry.store.engine.batches()) {
                 self.stepShared(entry, faults);
             } else for (0..self.len) |i| {
                 self.asked[i] = self.step(entry, i, null, faults);
                 self.carried[i] = self.readAlone(i);
             }
-            for (0..self.len) |i| {
-                const raw: Answer = if (self.asked[i]) |next| switch (next) {
-                    .round => |at| if (self.carried[i]) |_| self.finish(entry, i, at, faults) else |err| named(T, at, err, &self.readers[i]),
-                    .done => |result| result,
-                    .commit => unreachable,
-                } else |err| err;
-                if (comptime @hasDecl(T, "failed")) if (raw) |_| {} else |_| T.failed(&self.members[i]);
-                self.answers[i] = entry.finishTransaction(T.Ordinary, faults, raw);
-            }
+        }
+
+        fn settle(self: *Self, entry: *const store_core.Entry, i: usize, faults: Faults) Answer {
+            const raw: Answer = if (self.asked[i]) |next| switch (next) {
+                .round => |at| if (self.carried[i]) |_| self.finish(entry, i, at, faults) else |err| named(T, at, err, &self.readers[i]),
+                .done => |result| result,
+                .commit => unreachable,
+            } else |err| err;
+            if (comptime @hasDecl(T, "failed")) if (raw) |_| {} else |_| T.failed(&self.members[i]);
+            return raw;
+        }
+
+        fn release(self: *Self) void {
+            if (comptime @hasDecl(T, "deinit")) for (self.members[0..self.len]) |*t| t.deinit();
+            for (self.readers[0..self.len]) |*reader| reader.deinit();
         }
 
         // SQLite: a prepared statement holds one binding at a time, so each member reads before the next queues.
@@ -591,5 +595,7 @@ pub fn applyEach(self: *Store, comptime T: type, members: *Members(T), faults: F
     const entry = try store_core.enter(self, .fromControl(faults.control_trace));
     defer entry.release();
     entry.store.headsRead().* = .{};
-    members.run(&entry, faults);
+    members.read(&entry, faults);
+    defer members.release();
+    for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(&entry, i, faults));
 }
