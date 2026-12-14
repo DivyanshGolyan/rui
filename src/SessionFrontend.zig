@@ -428,9 +428,9 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
-    self.app_document = .{ .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
+    self.app_document = .{ .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
     self.app_screen = .{ .content = &self.app_body, .input = self.app_input.widget(), .userdata = self, .on_event = appEvent };
 }
@@ -475,6 +475,7 @@ pub const HostAccess = struct {
 };
 
 pub const AppHooks = struct {
+    clipboard: @import("Clipboard.zig") = .{},
     host: ?HostAccess = null,
     configure: ?reads.Configure = null,
     drafts: ?*session_drafts.Drafts = null,
@@ -594,7 +595,7 @@ pub fn attach(self: *Self, hooks: AppHooks) Root.Attachment {
         self.input.restoreWithImages(draft.snapshot, draft.images);
     };
     self.screen.setWidth(self.viewCaps().measure());
-    self.app_preview = .{ .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_continue = appPreviewClick } };
+    self.app_preview = .{ .clipboard = &self.app_hooks.clipboard, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_continue = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
@@ -1754,6 +1755,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .retry = if (self.canSubmitRetry()) self.live.work.retry() else null,
         .colour = self.screen.colour,
         .keys = self.app_hooks.root.input().mainField() == .feed,
+        .draft_revision = self.input.revision,
     });
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
@@ -3771,7 +3773,7 @@ fn dropOpenRequest(self: *Self) void {
 fn landOn(self: *Self, landed: ?feed_window.Key, near: bool) void {
     const key = landed orelse return;
     if (self.screen.feed.closedGroupAround(key)) |head| self.toggleGroup(head);
-    self.app_content.select(.{ .key = key });
+    self.app_content.land(key, !near, self.input.revision);
     if (near) return self.notice.update(.{ .post = Say.quiet("That item has no row in the chat; showing where it was.") });
     const item = self.screen.feed.itemAct(key) orelse return;
     if (item.open) return;
@@ -4520,6 +4522,46 @@ test "Activity reveal of a call lands on its tool row: pinned, selected and open
     try std.testing.expect(asked.open);
 }
 
+test "Activity reveal highlights only the exact message through scrolling until a composer edit" {
+    const Check = struct {
+        fn paint(held: *HeldFrontend, highlighted: bool) !void {
+            const surface = try held.draw();
+            const screen = try held.renderScreen(surface);
+            const selection = style.of(held.caps, .{ .background = .selection });
+            for ([_][]const u8{ "target", "continuation", "neighbor" }, 0..) |text, index| {
+                const point = screenTextPoint(surface, text, 0, 0) orelse return error.TestUnexpectedResult;
+                const cell = screen.readCell(@intCast(point.col), @intCast(point.row)).?;
+                try std.testing.expectEqual(highlighted and index < 2, std.meta.eql(selection.bg, cell.style.bg));
+            }
+        }
+    };
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    held.caps.depth = .direct;
+    const before: [32][2]u8 = @splat("a\n".*);
+    try fixture.page(.opening, &.{
+        .{ .key = 10, .text = std.mem.asBytes(&before) },
+        .{ .key = 15, .text = "neighbor\n" },
+        .{ .key = 20, .text = "target\ncontinuation\n" },
+        .{ .key = 30, .text = "a\nb\nc\nd\n" },
+    }, true, true);
+    _ = held.self.input.append("draft");
+    _ = try held.draw();
+    const key: feed_window.Key = .{ .position = 20 };
+    held.self.landOn(key, false);
+    try Check.paint(held, true);
+    try held.self.scroll(false, 1);
+    held.self.input.editor().setCursor(2);
+    try Check.paint(held, true);
+    held.self.landOn(key, true);
+    try Check.paint(held, false);
+    held.self.landOn(key, false);
+    try Check.paint(held, true);
+    _ = held.self.input.typed("!");
+    try Check.paint(held, false);
+}
+
 test "a landed reveal selects its row and opens a closed tool row or a collapsed message in place" {
     const summary = "preview\n" ++ View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n";
     const long: View.Collapsed = .{ .position = 30, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(7) } } };
@@ -4946,7 +4988,6 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
     self.notice.update(.{ .post = switch (self.job.result.copied) {
         .no_answer => .quiet("No answer to copy"),
         .no_code => .quiet("No code block"),
-        .too_large => .quiet(TerminalText.clipboard_too_large),
         .clipboard => |range| {
             try self.app_hooks.copy(self.app_hooks.context, self.files.scratch, range.start, range.length);
             self.notice.update(.withdraw);
@@ -5195,13 +5236,21 @@ const HeldFrontend = struct {
         return held.rendered(try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} }));
     }
 
-    fn rendered(held: *HeldFrontend, surface: vxfw.Surface) ![]const u8 {
+    fn renderScreen(held: *HeldFrontend, surface: vxfw.Surface) !vaxis.Screen {
         const width = held.size.width.?;
         const height = held.size.height.?;
         const gpa = held.arena.allocator();
         var screen: vaxis.Screen = try .init(gpa, .{ .rows = height, .cols = width, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
         try surface.render(window, held.self.app_input.composer.widget());
+        return screen;
+    }
+
+    fn rendered(held: *HeldFrontend, surface: vxfw.Surface) ![]const u8 {
+        const width = held.size.width.?;
+        const height = held.size.height.?;
+        const gpa = held.arena.allocator();
+        const screen = try held.renderScreen(surface);
         var text: std.Io.Writer.Allocating = .init(gpa);
         for (0..height) |row| {
             const faded = fadedColumn(&screen, @intCast(row));
@@ -9047,7 +9096,6 @@ test "App Session copy notices are compact state phrases" {
     for ([_]struct { result: reads.Copied, words: []const u8 }{
         .{ .result = .no_answer, .words = "No answer to copy" },
         .{ .result = .no_code, .words = "No code block" },
-        .{ .result = .too_large, .words = TerminalText.clipboard_too_large },
         .{ .result = .saved, .words = "Saved to ./rui-k7m2qx-answer.md" },
         .{ .result = .{ .clipboard = .{ .start = 0, .length = 0 } }, .words = "Sent to clipboard" },
     }) |case| {

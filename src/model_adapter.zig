@@ -1508,8 +1508,7 @@ pub const Preparation = struct {
                         .content => |content| content,
                         else => unreachable,
                     };
-                    const encoded_extent = std.base64.standard.Encoder.calcSize(@intCast(content.length));
-                    try self.page.openEncodedContent(content, encoded_extent, &self.reader);
+                    try self.page.openContent(content, &self.reader);
                     self.state.emission = .{ .base64 = .{ .offset = 0, .carry_length = 0, .encoded_length = 0, .encoded_offset = 0 } };
                     return true;
                 },

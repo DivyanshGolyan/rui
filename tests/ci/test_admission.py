@@ -1171,8 +1171,8 @@ PROMOTE_JOBS = ('qualify', 'release', 'dependency_lag', 'race_sweep')
 
 
 class PromoteJobGraphTest(unittest.TestCase):
-    def runs(self, batch, outputs, event='schedule', variables=None):
-        return jobs_running(PROMOTE.read_text(), outputs, event, root='batch', root_result=batch,
+    def runs(self, batch, outputs, variables=None):
+        return jobs_running(PROMOTE.read_text(), outputs, 'workflow_dispatch', root='batch', root_result=batch,
                             variables=variables, names=PROMOTE_JOBS)
 
     def test_each_batch_result_runs_exactly_its_jobs(self):
@@ -1193,13 +1193,16 @@ class PromoteJobGraphTest(unittest.TestCase):
         for case, (batch, outputs, expected) in cases.items():
             with self.subTest(case=case):
                 self.assertEqual(self.runs(batch, outputs), expected | ({'batch'} if batch == 'success' else set()))
+        with self.subTest(case='paused scheduled releases still qualify main HEAD'):
+            self.assertEqual(self.runs('success', dict(idle, size='2'), variables={'SCHEDULED_RELEASES': 'paused'}),
+                             {'batch', 'qualify'})
         with self.subTest(case='paused scheduled releases hold a reused green record'):
             self.assertEqual(self.runs('success', dict(idle, size='2', reuse='true', run='41', version='0.80.0'),
                                        variables={'SCHEDULED_RELEASES': 'paused'}), {'batch'})
         with self.subTest(case='paused scheduled releases still let a manual promotion publish'):
             self.assertEqual(self.runs('success', dict(idle, size='2', reuse='true', run='41', version='0.80.0',
                                                        scheduled='false'),
-                                       event='workflow_dispatch', variables={'SCHEDULED_RELEASES': 'paused'}),
+                                       variables={'SCHEDULED_RELEASES': 'paused'}),
                              {'batch', 'release'})
 
 
@@ -1313,7 +1316,7 @@ class ReleaseFlowTest(unittest.TestCase):
             self.assertCountEqual(callers, expected)
         promote = PROMOTE.read_text()
         self.assertEqual(re.findall(r'(?m)^  ([a-z_]+):', promote.split('\npermissions:', 1)[0]),
-                         ['workflow_dispatch', 'schedule'])
+                         ['workflow_dispatch'])
         selected = CHECK.read_text().split('\npermissions:', 1)[0]
         self.assertIn('  pull_request:', selected)
         self.assertNotIn('  push:', selected)
@@ -1324,16 +1327,14 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertFalse((ROOT / '.github/workflows/main-build.yml').exists())
         text = PROMOTE.read_text()
         on = text.split('\npermissions:', 1)[0]
-        self.assertRegex(on, r"(?m)^  schedule:\n    - cron: '[0-9]+ \*/3 \* \* \*'$")
-        self.assertIn('  workflow_dispatch:', on)
-        self.assertNotRegex(on, r'push:|pull_request')
+        self.assertRegex(on, r'(?m)^      slot:\n        description: .*\n        type: boolean\n        required: false\n        default: false$')
         self.assertRegex(text, r"(?m)^concurrency:\n  # .*\n  # .*\n  group: \$\{\{ inputs.bisect-step != '' && 'promote-bisect' \|\| 'promote' \}\}\n  cancel-in-progress: false$")
         batch = job(text, 'batch')
         self.assertIn("github.ref == 'refs/heads/main'", batch)
-        self.assertEqual(text.count('github.event_name'), 1)
+        self.assertNotIn('github.event_name', text)
         self.assertEqual(batch.count('SCHEDULED: ${{ steps.slot.outputs.scheduled }}'), 2)
         self.assertIn('scheduled: ${{ steps.slot.outputs.scheduled }}', batch)
-        self.assertIn('EVENT: ${{ github.event_name }}', batch)
+        self.assertIn('SLOT: ${{ inputs.slot }}', batch)
         self.assertIn('main_qualified.py choose --main "$MAIN_SHA" --sha "$CHOSEN"', batch)
         self.assertEqual(batch.count('--scheduled'), 1)
         self.assertIn('$( [ "$SCHEDULED" = true ] && echo --scheduled )', batch)
@@ -1344,20 +1345,18 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertIn('github.workflow', RENDERER.read_text().split('\nconcurrency:', 1)[1].split('\n\n', 1)[0])
         self.assertIn('github.workflow', CHECK.read_text().split('\nconcurrency:', 1)[1].split('\n\n', 1)[0])
 
-    def test_a_slot_dispatch_runs_exactly_as_the_schedule(self):
-        # GitHub: the scheduler drops most scheduled runs.
+    def test_only_slot_dispatches_are_scheduled_and_take_no_sha(self):
         script = step_script(job(PROMOTE.read_text(), 'batch'), 'Name whether this run is a scheduled slot')
         rows = (
-            ('schedule', '', '', 'true'),
-            ('workflow_dispatch', 'true', '', 'true'),
-            ('workflow_dispatch', 'false', '', 'false'),
-            ('workflow_dispatch', 'false', 'qualified', 'false'),
-            ('workflow_dispatch', 'true', 'qualified', None),
+            ('true', '', 'true'),
+            ('false', '', 'false'),
+            ('false', 'qualified', 'false'),
+            ('true', 'qualified', None),
         )
-        for event, slot, sha, expected in rows:
-            with self.subTest(event=event, slot=slot, sha=sha), tempfile.NamedTemporaryFile('r') as output:
+        for slot, sha, expected in rows:
+            with self.subTest(slot=slot, sha=sha), tempfile.NamedTemporaryFile('r') as output:
                 ran = subprocess.run(['bash', '-c', script], capture_output=True, text=True,
-                                     env=dict(os.environ, EVENT=event, SLOT=slot, CHOSEN=sha,
+                                     env=dict(os.environ, SLOT=slot, CHOSEN=sha,
                                               GITHUB_OUTPUT=output.name))
                 if expected is None:
                     self.assertNotEqual(ran.returncode, 0)

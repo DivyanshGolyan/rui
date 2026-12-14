@@ -2740,12 +2740,7 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, attempt: action_attempt.
     const action_binding = attempt.binding;
     run.shared.probes.traceAction("bash_prepare_start", action_binding);
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, action_binding);
-    const arguments = run.shared.store.openContent(input.arguments) catch |err| {
-        settleActionFailure(slot, .storage_failed, "Bash input could not be opened.");
-        finishCustodyNow(run, slot);
-        run.shared.lifecycle.fenceDispatch("Bash canonical input", err);
-        return;
-    };
+    const arguments = run.shared.store.locate(input.runner.bash.arguments);
     if (workspace.bash_preparation.start(
         bashScratch(run),
         run.shared.allocator,
@@ -5339,7 +5334,7 @@ test "cleanup publication follows complete execution retirement" {
         .binding = .{ .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
         .session = .{},
         .sender_handle = .{},
-        .runner = .{ .bash = .{ .workspace = workspace } },
+        .runner = .{ .bash = .{ .workspace = workspace, .arguments = .{ .content_id = @intCast(arguments_location.content_id), .reference = arguments_location.reference } } },
         .arguments = .{ .length = arguments.len, .digest = undefined },
         .timeout_ms = 1000,
     };

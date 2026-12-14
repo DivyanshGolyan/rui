@@ -81,10 +81,6 @@ pub const Attention = struct {
         try self.out.flush();
     }
 
-    pub fn copy(self: *Attention, gpa: std.mem.Allocator, bytes: []const u8) !void {
-        try self.vx.copyToSystemClipboard(self.out, bytes, gpa);
-    }
-
     pub fn upload(self: *Attention, gpa: std.mem.Allocator, png: anytype, width: u16, height: u16) !?vaxis.Image {
         if (!self.vx.caps.kitty_graphics) return null;
         const bytes = try png.read(gpa);
@@ -276,7 +272,7 @@ test "TerminalApp Attention reads and sends thumbnails only for a terminal that 
     try std.testing.expectEqualStrings(try std.fmt.bufPrint(&discard_bytes, "\x1b_Ga=d,d=I,i={d};\x1b\\", .{sent.id}), out.buffered());
 }
 
-test "TerminalApp Attention paints, queries and copies through the terminal's bytes" {
+test "TerminalApp Attention paints and queries through the terminal's bytes" {
     const allocator = std.testing.allocator;
     var environment: std.process.Environ.Map = .init(allocator);
     defer environment.deinit();
@@ -293,9 +289,6 @@ test "TerminalApp Attention paints, queries and copies through the terminal's by
     out.end = 0;
     try attention.queryGround(true);
     try std.testing.expectEqualStrings("\x1b]111\x1b\\\x1b]11;?\x1b\\", out.buffered());
-    out.end = 0;
-    try attention.copy(allocator, "hi");
-    try std.testing.expectEqualStrings("\x1b]52;c;aGk=\x1b\\", out.buffered());
     out.end = 0;
     try attention.paint(.cursor, .{ 0x12, 0x34, 0x56 });
     try std.testing.expectEqualStrings("\x1b]12;rgb:1212/3434/5656\x1b\\", out.buffered());

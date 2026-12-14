@@ -959,6 +959,31 @@ pub const Store = struct {
         return saved != null;
     }
 
+    pub const MessagePreflight = enum { replay, session_gone, fresh };
+
+    pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
+        return self.queue().run(messagePreflightHeld, .{ self, key, session, workspace });
+    }
+
+    fn messagePreflightHeld(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, messagePreflightOn(&access, key, session, workspace));
+    }
+
+    fn messagePreflightOn(a: anytype, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
+        var saved: command_domain.saved_command.Result = undefined;
+        command_domain.lookupCommand(a, key, &saved);
+        var row: agents_md_domain.workspace.Row = .{ .workspace = workspace };
+        var found: store_access.Found = .missing;
+        a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
+        try a.run();
+        if (saved != null) return .replay;
+        return if (found.get()) .fresh else .session_gone;
+    }
+
     pub fn creationHint(self: *Store, key: []const u8, parent: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !bool {
         return self.queue().run(commandExistsHeld, .{ self, key, parent, workspace });
     }
@@ -2865,6 +2890,10 @@ pub const Store = struct {
 
     pub fn openContent(self: *Store, reference: ContentReference) !ContentLocation {
         return content_domain.openContentIdentity(self, reference, false);
+    }
+
+    pub fn locate(self: *Store, stored: content_domain.StoredContent) ContentLocation {
+        return .{ .store = self, .content_id = @intCast(stored.content_id), .reference = stored.reference };
     }
 
     pub fn readCoreArguments(self: *Store, input: *const CoreActionInput, bytes: []u8) !void {

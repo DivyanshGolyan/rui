@@ -759,8 +759,7 @@ def persistent_copy_case():
     here.mkdir()
     code = "  print('é')"
     answer = "Run:\n```sh\nzig build\n```\nThen:\n  ~~~~ py extra info\n" + code + "\n~~~~~ \t\nDone."
-    limit = 75_000
-    block = ("x" * 99 + "\n") * 749 + "x" * 100
+    block = ("x" * 99 + "\n") * 1500 + "雪!"
     large = "```\n" + block + "\n```\nLarge done."
     endpoint = fixture.SuccessEndpoint([fixture.sse_answer("copy-0", "r-0", "m-0", answer)[0],
                                         fixture.sse_answer("copy-1", "r-1", "m-1", large)[0]])
@@ -786,7 +785,7 @@ def persistent_copy_case():
             capture.clipboard.clear()
             drag = (f"\x1b[<0;{column + 1};{row + 1}M\x1b[<32;{column + 3};{row + 1}M"
                     f"\x1b[<32;{column + 5};{row + 1}M\x1b[<0;{column + 5};{row + 1}m")
-            command_frame(master, drag, lambda frame: "Copied 1 line" in frame, end="")
+            command_frame(master, drag, lambda frame: "Sent 1 line to clipboard" in frame, end="")
             assert capture.clipboard == ["\x1b]52;c;" + base64.b64encode(b"Done.").decode() + "\x1b\\"], capture.clipboard
 
             def sent(command):
@@ -816,13 +815,8 @@ def persistent_copy_case():
             saved = here / name
             assert saved.read_bytes() == answer.encode() and saved.stat().st_mode & 0o777 == 0o600, saved
             terminal_step(master, "Large request", "Large done.", composer=True)
-            before = len(capture.clipboard)
-            terminal_step(master, "/copy", "Too large for the clipboard · /copy file", composer=True)
-            assert len(capture.clipboard) == before, "an answer over the limit is never sent"
-            assert len(block) == limit
-            started = time.monotonic()
+            assert sent("/copy") == osc52(large)
             assert sent("/copy code") == osc52(block)
-            print(f"persistent copy: /copy code of {limit} bytes took {time.monotonic() - started:.3f}s to its frame", flush=True)
             saved.chmod(0o644)
             terminal_step(master, "/copy file", f"Saved to ./{name}", composer=True)
             assert saved.read_bytes() == large.encode() and saved.stat().st_mode & 0o777 == 0o600, saved
