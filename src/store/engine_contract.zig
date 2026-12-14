@@ -325,16 +325,17 @@ const BashFixture = struct {
 
     fn check(seed: *PlanSnapshot, states: []const PlanState, state: PlanState, input: T.Input, answer: transition.Plan(T).Answer) !void {
         const verdict = std.meta.activeTag(answer.verdict);
+        const repeated = states[0] == .same and input.id == seed.actions[1];
         switch (state) {
             .stop_owed, .arguments_gone, .deleted_before, .deleted_between => try std.testing.expect(verdict == .gone),
-            .declined, .bash_closed => try std.testing.expect(verdict == .declined or (verdict == .gone and states[0] == .same)),
+            .declined, .bash_closed => try std.testing.expect(verdict == .declined or (verdict == .gone and repeated)),
             .same => try std.testing.expect(verdict == .committed or verdict == .gone),
-            .ready => try std.testing.expect(verdict == .committed or (verdict == .gone and states[0] == .same)),
+            .ready => try std.testing.expect(verdict == .committed or (verdict == .gone and repeated)),
         }
         if (answer.verdict == .committed) {
             const launch = answer.verdict.committed;
             try std.testing.expectEqual(input.id, launch.binding.action_id);
-            try std.testing.expectEqual(input.timeout_ms, launch.timeout_ms);
+            try std.testing.expectEqual(if (input.id == seed.override_id) @as(u64, 12_345) else input.timeout_ms, launch.timeout_ms);
             const index = std.mem.indexOfScalar(u64, seed.actions[0..plan_width], input.id).?;
             try std.testing.expectEqual(seed.arguments[index], launch.content);
             var cwd: [protocol.max_workspace_bytes]u8 = undefined;
@@ -419,8 +420,10 @@ fn PlanTrial(comptime T: type, comptime Fixture: type) type {
                 many.ready = inputs[0..left];
                 many.states = pending[0..left];
             }
-            if (std.mem.allEqual(PlanState, states, .ready))
-                try std.testing.expectEqual(std.math.divCeil(usize, states.len, transition.cohort_max) catch unreachable, many.attempts);
+            if (std.mem.allEqual(PlanState, states, .ready)) {
+                const groups = std.math.divCeil(usize, states.len, transition.cohort_max) catch unreachable;
+                try std.testing.expectEqual(@max(groups, @as(usize, if (seed.paired) 2 else 1)), many.attempts);
+            }
             try std.testing.expect(!serial.isFenced() and !grouped.isFenced());
             if (!try store_testing.samePlanState(serial, grouped)) return error.PlanDiffersFromSerial;
         }
@@ -434,6 +437,8 @@ const PlanSnapshot = struct {
     actions: [plan_width]u64 = undefined,
     arguments: [plan_width]u64 = undefined,
     workspaces: []action_domain.AdmitNextBash.ReadBuffer = &.{},
+    paired: bool = false,
+    override_id: ?u64 = null,
 
     fn open(seed: *PlanSnapshot, case: *store_testing.Case, width: usize) !void {
         try seed.configure(case, width, false);
@@ -454,9 +459,28 @@ const PlanSnapshot = struct {
             if (bash) {
                 var args: [128]u8 = undefined;
                 seed.actions[i] = try shared_fixtures.proposeBash(&seed.storage, &seed.tmp, ref.slice(), try std.fmt.bufPrint(&args, "{{\"description\":\"Plan {d}\",\"cmd\":\"true\"}}", .{i}));
-                seed.arguments[i] = try store_testing.queryU64(&seed.storage, "SELECT item.arguments_content_id FROM action_operation a JOIN model_output_item item ON item.operation_id=a.parent_operation_id AND item.call_ordinal=a.call_ordinal WHERE a.action_id=?1", .{seed.actions[i]});
+                seed.arguments[i] = try seed.argumentsOf(seed.actions[i]);
             }
         }
+    }
+
+    fn addPair(seed: *PlanSnapshot) !void {
+        const ref = try shared_fixtures.configureTestSessionWithMode(&seed.storage, "two-bash", "bypass");
+        try submitTestMessage(&seed.storage, &seed.tmp, "pair", "pair-key", ref.slice(), "Run both.");
+        const binding = (try seed.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try shared_fixtures.settleTwoActionsForTesting(&seed.storage, &seed.tmp, binding, "pair-calls");
+        for ([_]usize{ 0, 2 }, 0..) |i, offset| {
+            seed.sessions[i] = ref.slice()[0..change_ring.id_bytes].*;
+            seed.actions[i] = try store_testing.queryU64(&seed.storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 ORDER BY action_id LIMIT 1 OFFSET ?2", .{ binding.operation_id, @as(u64, offset) });
+            seed.arguments[i] = try seed.argumentsOf(seed.actions[i]);
+        }
+        seed.paired = true;
+        seed.override_id = seed.actions[0];
+        try store_testing.exec(&seed.storage, "UPDATE action_operation SET bash_timeout_override_ms=12345 WHERE action_id=?1", .{seed.actions[0]});
+    }
+
+    fn argumentsOf(seed: *PlanSnapshot, id: u64) !u64 {
+        return store_testing.queryU64(&seed.storage, "SELECT item.arguments_content_id FROM action_operation a JOIN model_output_item item ON item.operation_id=a.parent_operation_id AND item.call_ordinal=a.call_ordinal WHERE a.action_id=?1", .{id});
     }
 
     fn close(seed: *PlanSnapshot) void {
@@ -521,6 +545,8 @@ fn bashPlanOracle(case: *store_testing.Case) !void {
     };
     const ready: [plan_width]PlanState = @splat(.ready);
     for ([_]usize{ 1, 2, 16, 17 }) |width| try seed.compare(plans, case, ready[0..width]);
+    try seed.addPair();
+    try seed.compare(plans, case, ready[0..3]);
 }
 
 test "Bash cohort oracle compares pairs, triples and boundary widths with serial admission" {

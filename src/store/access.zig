@@ -1224,3 +1224,81 @@ test "a Positions ending queues its forward from the session ref to the Turn" {
     try std.testing.expectEqual(@as(u64, 42), recorder.source_id);
     try std.testing.expectEqual(@as([*]const u8, &positions.head.ref), recorder.from.ptr);
 }
+
+test "SH-205 the set head write and record_state save the same Session claim" {
+    const testing = @import("testing.zig");
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var scalar: Store = undefined;
+            try testing.testingStore(case, &scalar, &tmp, std.testing.io);
+            defer scalar.close() catch unreachable;
+            const session = try testing.configureTestSession(&scalar, "heads");
+            var copy = std.testing.tmpDir(.{});
+            defer copy.cleanup();
+            var grouped: Store = undefined;
+            try testing.StoreFork.openCurrent(case, &scalar, &tmp, &grouped, &copy);
+            defer grouped.close() catch unreachable;
+
+            const head = @import("tests.zig").TestingRound.head;
+            var loaded: head.Result = undefined;
+            {
+                const entry = try store_core.enter(&scalar, .none);
+                defer entry.release();
+                var read: Access(.read, error{}) = .open(&entry);
+                defer read.deinit();
+                read.read(head, .{ .session_ref = session.slice() }, &loaded);
+                try read.run();
+            }
+            var claim = Positions.of(loaded.head, .{ .state = .idle });
+            claim.event(.{ .turn_opened = .{ .turn = 5, .operation = 7, .first_admission = 2, .input_cutoff = 2, .retry_start = false } });
+            claim.event(.{ .operation_opened = .{ .turn = 5, .operation = 7, .response = true } });
+            claim.event(.{ .input_admitted = .{ .admission = 11, .at = 13 } });
+            try compare(&scalar, &grouped, &claim);
+            for (0..2) |_| {
+                claim.event(.{ .call_proposed = .{ .operation = 7 } });
+                claim.event(.{ .call_bound = .{ .operation = 7 } });
+            }
+            try compare(&scalar, &grouped, &claim);
+            claim.event(.{ .call_backgrounded = .{ .operation = 7 } });
+            claim.event(.action_attempted);
+            try compare(&scalar, &grouped, &claim);
+            _ = try claim.take(3);
+            claim.history = .{ .entry = 17, .entry_parts = 1, .item = 19, .result = 23, .result_parts = 2 };
+            try compare(&scalar, &grouped, &claim);
+            _ = try claim.take(1);
+            claim.history = .{ .result = 29, .result_parts = 1 };
+            try compare(&scalar, &grouped, &claim);
+        }
+
+        fn compare(scalar: *Store, grouped: *Store, claim: *Positions) !void {
+            const change = (try HeadChange.of(claim)).?;
+            var list: HeadChange.Statement.Args.Buffer = .{};
+            var heads: rsql.HeadsRead = .{};
+            change.append(&list, &heads);
+            for ([_]*Store{ scalar, grouped }) |storage| {
+                const entry = try store_core.enter(storage, .none);
+                defer entry.release();
+                var writer: Access(.single, error{SetCountMiss}) = .open(&entry);
+                defer writer.deinit();
+                if (storage == scalar) {
+                    writer.write(record_state, (try claim.sessionWrite()).?);
+                } else {
+                    storage.touchedSessions().touch(&claim.head.ref, claim.head.workspace_key.get());
+                    writer.writeHeads(&list);
+                }
+                try writer.end(.{}, writer.commit());
+            }
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const expected = try testing.tableRows(scalar, arena.allocator(), "session_state");
+            const actual = try testing.tableRows(grouped, arena.allocator(), "session_state");
+            try std.testing.expectEqualDeep(expected, actual);
+            var head = claim.head;
+            head.next_position = .of(change.following);
+            claim.* = Positions.of(head, .{ .state = change.state });
+        }
+    }.run);
+}
