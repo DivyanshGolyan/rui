@@ -858,6 +858,17 @@ pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NU
     "rejection_content_id=NULL,acceptance_position=NULL,action_kind=NULL";
 
 pub const sqlite_only = struct {
+    pub fn expectKeyedRun(storage: *Store, comptime S: type, width: usize) !void {
+        const statement = storage.engine.sqlite.statements.find(S.sql.ptr) orelse return error.StatementNotRun;
+        const runs = sqlite.c.sqlite3_stmt_status(statement, sqlite.c.SQLITE_STMTSTATUS_RUN, 1);
+        const touched = comptime S.kind == .write and for (sqlite.touch_oracle_tables) |table| {
+            if (std.mem.eql(u8, S.target, table)) break true;
+        } else false;
+        const trigger_runs: c_int = if (touched) @intCast(width) else 0;
+        try std.testing.expectEqual(1 + trigger_runs, runs);
+        try std.testing.expectEqual(0, sqlite.c.sqlite3_stmt_status(statement, sqlite.c.SQLITE_STMTSTATUS_FULLSCAN_STEP, 1));
+    }
+
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
         storage.links().forget();
         try sqliteExec(storage.sqliteDatabase(), sql, args);
