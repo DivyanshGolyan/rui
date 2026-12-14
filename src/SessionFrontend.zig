@@ -1749,6 +1749,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .retry = if (self.canSubmitRetry()) self.live.work.retry() else null,
         .colour = self.screen.colour,
         .keys = self.app_hooks.root.input().mainField() == .feed,
+        .draft_revision = self.input.revision,
     });
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
@@ -3763,7 +3764,7 @@ fn dropOpenRequest(self: *Self) void {
 fn landOn(self: *Self, landed: ?feed_window.Key, near: bool) void {
     const key = landed orelse return;
     if (self.screen.feed.closedGroupAround(key)) |head| self.toggleGroup(head);
-    self.app_content.select(.{ .key = key });
+    self.app_content.land(key, !near, self.input.revision);
     if (near) return self.notice.update(.{ .post = Say.quiet("That item has no row in the chat; showing where it was.") });
     const item = self.screen.feed.itemAct(key) orelse return;
     if (item.open) return;
@@ -4522,6 +4523,46 @@ test "Activity reveal of a call lands on its tool row: pinned, selected and open
     try std.testing.expect(asked.open);
 }
 
+test "Activity reveal highlights only the exact message through scrolling until a composer edit" {
+    const Check = struct {
+        fn paint(held: *HeldFrontend, highlighted: bool) !void {
+            const surface = try held.draw();
+            const screen = try held.renderScreen(surface);
+            const selection = style.of(held.caps, .{ .background = .selection });
+            for ([_][]const u8{ "target", "continuation", "neighbor" }, 0..) |text, index| {
+                const point = screenTextPoint(surface, text, 0, 0) orelse return error.TestUnexpectedResult;
+                const cell = screen.readCell(@intCast(point.col), @intCast(point.row)).?;
+                try std.testing.expectEqual(highlighted and index < 2, std.meta.eql(selection.bg, cell.style.bg));
+            }
+        }
+    };
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    held.caps.depth = .direct;
+    const before: [32][2]u8 = @splat("a\n".*);
+    try fixture.page(.opening, &.{
+        .{ .key = 10, .text = std.mem.asBytes(&before) },
+        .{ .key = 15, .text = "neighbor\n" },
+        .{ .key = 20, .text = "target\ncontinuation\n" },
+        .{ .key = 30, .text = "a\nb\nc\nd\n" },
+    }, true, true);
+    _ = held.self.input.append("draft");
+    _ = try held.draw();
+    const key: feed_window.Key = .{ .position = 20 };
+    held.self.landOn(key, false);
+    try Check.paint(held, true);
+    try held.self.scroll(false, 1);
+    held.self.input.editor().setCursor(2);
+    try Check.paint(held, true);
+    held.self.landOn(key, true);
+    try Check.paint(held, false);
+    held.self.landOn(key, false);
+    try Check.paint(held, true);
+    _ = held.self.input.typed("!");
+    try Check.paint(held, false);
+}
+
 test "a landed reveal selects its row and opens a closed tool row or a collapsed message in place" {
     const summary = "preview\n" ++ View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n";
     const long: View.Collapsed = .{ .position = 30, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(7) } } };
@@ -5197,13 +5238,21 @@ const HeldFrontend = struct {
         return held.rendered(try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} }));
     }
 
-    fn rendered(held: *HeldFrontend, surface: vxfw.Surface) ![]const u8 {
+    fn renderScreen(held: *HeldFrontend, surface: vxfw.Surface) !vaxis.Screen {
         const width = held.size.width.?;
         const height = held.size.height.?;
         const gpa = held.arena.allocator();
         var screen: vaxis.Screen = try .init(gpa, .{ .rows = height, .cols = width, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
         try surface.render(window, held.self.app_input.composer.widget());
+        return screen;
+    }
+
+    fn rendered(held: *HeldFrontend, surface: vxfw.Surface) ![]const u8 {
+        const width = held.size.width.?;
+        const height = held.size.height.?;
+        const gpa = held.arena.allocator();
+        const screen = try held.renderScreen(surface);
         var text: std.Io.Writer.Allocating = .init(gpa);
         for (0..height) |row| {
             const faded = fadedColumn(&screen, @intCast(row));

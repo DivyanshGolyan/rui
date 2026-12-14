@@ -32,6 +32,7 @@ pub const Props = struct {
     thumbnails: ?Thumbnails = null,
     colour: bool = true,
     keys: bool = false,
+    draft_revision: u64 = 0,
 };
 
 const Look = struct {
@@ -70,6 +71,7 @@ retry_press: ?struct { cell: Cell, offer: u64 } = null,
 screen_origin: Origin = .{},
 tile_press: ?struct { cell: Cell, opened: Opened } = null,
 reveal: Reveal.State = .{},
+landing: ?struct { key: resident.Key, draft_revision: u64 } = null,
 drawn: Drawn = .{},
 tile_images: TileImages = .{},
 
@@ -163,6 +165,9 @@ pub fn widget(self: *Self) vxfw.Widget {
 }
 
 pub fn present(self: *Self, props: Props) void {
+    if (self.landing) |at| {
+        if (at.draft_revision != props.draft_revision) self.landing = null;
+    }
     self.props = props;
     self.look = .of(props.caps);
     self.size = .{};
@@ -930,6 +935,11 @@ pub fn selectedSpot(self: *const Self) ?Window.Spot {
     return .{ .key = at.key, .part = at.part };
 }
 
+pub fn land(self: *Self, key: resident.Key, exact: bool, draft_revision: u64) void {
+    self.landing = if (exact) .{ .key = key.item(), .draft_revision = draft_revision } else null;
+    self.select(.{ .key = key });
+}
+
 pub fn select(self: *Self, at: Window.Spot) void {
     self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = at.key, .part = at.part } }, 0).state;
     const line: ?u32 = if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.index else null else null;
@@ -1013,9 +1023,9 @@ fn gapBelow(self: *const Self, key: resident.Key, before_tail: bool) ?u16 {
     return null;
 }
 
-fn actionRegion(self: *const Self, position: viewport.Position, pin: resident.Window.Pin, pin_caret: ?u16, cells: []const vaxis.Cell, row: usize) ?ActionRegion {
+fn actionRegion(self: *const Self, position: viewport.Position, source: ?resident.Point, pin: resident.Window.Pin, pin_caret: ?u16, cells: []const vaxis.Cell, row: usize) ?ActionRegion {
     const pinned = pin.clickAt(@intCast(row));
-    const point = pinned orelse self.window.pointAt(position.offset) orelse return null;
+    const point = pinned orelse source orelse return null;
     const full: Hover.Rect = .{ .row = @intCast(row), .width = @intCast(cells.len) };
     if (self.foldHit(position)) |hit| return .{
         .rect = full,
@@ -1074,12 +1084,18 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
     for (0..surface.size.height) |row| {
         const position = (rows.next() orelse break) orelse continue;
         const cells = surface.buffer[row * width ..][0..width];
-        const region = if (handler.on_action != null) self.actionRegion(position, rows.pin, if (row == 0) pin_caret else null, cells, row) else null;
+        const source = self.window.pointAt(position.offset);
+        if (self.landing) |at| if (source) |point| {
+            if (point.key.item().order(at.key) == .eq) for (cells) |*cell| {
+                cell.style.bg = self.look.selected_style.bg;
+                if (self.look.selected_style.reverse) cell.style.reverse = true;
+            };
+        };
+        const region = if (handler.on_action != null) self.actionRegion(position, source, rows.pin, if (row == 0) pin_caret else null, cells, row) else null;
         if (region) |action| {
             try actions.append(arena, action);
         } else if (handler.on_focus != null) {
-            const point = self.window.pointAt(position.offset);
-            if (point != null and self.window.messageSpan(point.?) == null) {
+            if (source != null and self.window.messageSpan(source.?) == null) {
                 const inset = self.window.lineInset(position.offset, self.layout(), self.presentation());
                 if (self.window.document.sentBand(position.offset, width -| inset)) |band|
                     try messages.append(arena, .{ .row = @intCast(row), .col = @as(i17, inset) + band.x, .width = band.width });

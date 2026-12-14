@@ -3597,6 +3597,37 @@
       ]
     },
     {
+      "name": "search-lands-message",
+      "note": "Opening a message match highlights the matching reply with the composer focused.",
+      "open": "overview",
+      "needs": ["start"],
+      "sizes": ["140x40", "75x28"],
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["C-s"]}, {"wait": "Search chat names, messages and tools"},
+        {"text": "capped"}, {"keys": ["Enter"]},
+        {"wait": "The retry loop sleeps"}
+      ],
+      "expect": ["The retry loop sleeps", "What I changed"]
+    },
+    {
+      "name": "search-edit-after-landing",
+      "note": "Typing removes the highlight while the reply stays in view.",
+      "open": "overview",
+      "needs": ["start"],
+      "sizes": ["140x40", "75x28"],
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["C-s"]}, {"wait": "Search chat names, messages and tools"},
+        {"text": "capped"}, {"keys": ["Enter"]},
+        {"wait": "The retry loop sleeps"},
+        {"text": "Check the deadline"}, {"wait": "Check the deadline"}
+      ],
+      "expect": ["The retry loop sleeps", "What I changed", "Check the deadline"]
+    },
+    {
       "name": "list-hover",
       "note": "Pointer over Release notes for 0.60; L2 SGR motion, selection unchanged",
       "open": "overview",
