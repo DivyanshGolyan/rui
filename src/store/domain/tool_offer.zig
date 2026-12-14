@@ -165,8 +165,8 @@ pub const Offered = struct {
 
 pub const Stored = struct { key: u64 = 0, set: u64 = 0 };
 
-pub fn created(allowed: u64, loaded: ?u64, host: u64, own_lane_without_apps: bool) Stored {
-    if (!own_lane_without_apps) return .{};
+pub fn created(allowed: u64, loaded: ?u64, host: u64, lane_apps: bool) Stored {
+    if (lane_apps) return .{};
     const sets: Offered = .{ .allowed = allowed, .loaded = loaded, .host = host, .app = 0 };
     return .{ .key = sets.key(), .set = loaded orelse allowed };
 }
