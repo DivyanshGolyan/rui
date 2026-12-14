@@ -86,7 +86,7 @@ fn admitsName(index: usize, bound: Bound) []const u8 {
 
 fn slotLength(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, bound: Bound) Error!usize {
     return switch (slot) {
-        .argument => |index| valueLength(ArgType(Args, index), argument(Args, index, args)),
+        .argument, .exact => |index| valueLength(ArgType(Args, index), argument(Args, index, args)),
         .now => std.fmt.count("{d}", .{bound.now}),
         .served => |index| textLength(servedName(index, bound).len),
         .admits => |index| textLength(admitsName(index, bound).len),
@@ -95,7 +95,7 @@ fn slotLength(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, 
 
 fn writeSlot(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, bound: Bound, w: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (slot) {
-        .argument => |index| try writeValue(ArgType(Args, index), argument(Args, index, args), w),
+        .argument, .exact => |index| try writeValue(ArgType(Args, index), argument(Args, index, args), w),
         .now => try w.print("{d}", .{bound.now}),
         .served => |index| try writeText(servedName(index, bound), w),
         .admits => |index| try writeText(admitsName(index, bound), w),
@@ -156,7 +156,10 @@ const Tag = enum { first, second_tag };
 const all_unserved: provider_route.Served = .{};
 
 fn expectRendered(comptime text: []const u8, comptime Args: type, args: Args, bound: Bound, expected: []const u8) !void {
-    const template = comptime rsql.mysqlRendering(text).rendered;
+    try expectTemplate(comptime rsql.mysqlRendering(text).rendered, Args, args, bound, expected);
+}
+
+fn expectTemplate(comptime template: rsql.Template, comptime Args: type, args: Args, bound: Bound, expected: []const u8) !void {
     const len = try length(template, Args, &args, bound);
     var buffer: [2048]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
@@ -308,4 +311,10 @@ test "hex is the bytes' lowercase hex, two digits each" {
     var out: std.Io.Writer = .fixed(&buffer);
     try writeHex(&out, &all);
     try std.testing.expectEqualStrings(expected.written(), out.buffered());
+}
+
+test "exact and content parameters preserve text literals" {
+    const template: rsql.Template = .{ .parts = &.{ "SELECT ", ",", "" }, .slots = &.{ .{ .exact = 0 }, .{ .argument = 1 } } };
+    const Args = struct { key: []const u8, label: []const u8 };
+    try expectTemplate(template, Args, .{ .key = "É ", .label = "É " }, .{ .now = 0, .served = &all_unserved }, "SELECT _utf8mb4 X'c38920' COLLATE utf8mb4_0900_bin,_utf8mb4 X'c38920' COLLATE utf8mb4_0900_bin");
 }
