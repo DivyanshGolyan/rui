@@ -534,16 +534,12 @@ pub const RequestPage = struct {
     }
 
     pub fn openContent(self: *RequestPage, reference: HistoricalContent, out: *HistoricalReader) !void {
-        return self.openEncodedContent(reference, null, out);
-    }
-
-    pub fn openEncodedContent(self: *RequestPage, reference: HistoricalContent, encoded_extent: ?u64, out: *HistoricalReader) !void {
         std.debug.assert(reference.belongsTo(self));
         const first = reference.text_start orelse 0;
         out.* = .{
             .view = self,
             .reference = reference,
-            .window = .of(reference.content_id, .{ .length = first + reference.length, .digest = reference.digest }, .{ .stream = encoded_extent }),
+            .window = .of(reference.content_id, .{ .length = first + reference.length, .digest = reference.digest }, .request),
         };
         if (reference.verified or reference.text_start != null) out.window.check.verdict = .verified;
         if (reference.stand_in orelse self.pageBytes(reference)) |bytes| {
