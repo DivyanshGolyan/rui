@@ -272,7 +272,7 @@ pub fn queryU64(storage: *Store, comptime sql: []const u8, args: anytype) !u64 {
     return readU64(&root);
 }
 
-fn readU64(source: *wire.Connection) !u64 {
+pub fn readU64(source: *wire.Connection) !u64 {
     const Row = struct { value: u64 };
     var columns: rows.Columns(Row) = undefined;
     var result: ?u64 = null;
@@ -844,7 +844,7 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     try std.testing.expectEqualStrings(&repaired_id, &reopened.state.store_id);
 }
 
-test "store.mysql live admission checks the index plan domain without pinning generated key names" {
+test "store.mysql live admission checks the index plan domain without pinning unforced key names" {
     const Alter = struct {
         fn index(name: []const u8, comptime table: []const u8, comptime alteration: []const u8) !void {
             mutex.lockUncancelable(std.testing.io);
@@ -884,6 +884,7 @@ test "store.mysql live admission checks the index plan domain without pinning ge
     try storage.close();
 
     inline for (schema.indexes) |index| {
+        if (comptime schema.mysqlIndexColumns(index) == null) continue;
         inline for (.{
             .{ .alter = "RENAME INDEX " ++ index.name ++ " TO renamed_probe", .restore = "RENAME INDEX renamed_probe TO " ++ index.name, .forceable_only = true },
             .{ .alter = "ALTER INDEX " ++ index.name ++ " INVISIBLE", .restore = "ALTER INDEX " ++ index.name ++ " VISIBLE", .forceable_only = false },
@@ -892,6 +893,7 @@ test "store.mysql live admission checks the index plan domain without pinning ge
                 try Alter.refuses(name, &tmp, index.table, change.alter, change.restore, &epoch);
         }
     }
+    try Alter.refuses(name, &tmp, "model_call", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(9),admission_position)", "DROP INDEX model_call_compaction_bases, ADD INDEX model_call_compaction_bases(session_ref,purpose,resolution_code(16),admission_position)", &epoch);
     try Alter.refuses(name, &tmp, "session", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest(1),created_seq)", "DROP INDEX session_workspace_list, ADD INDEX session_workspace_list(workspace_digest,created_seq)", &epoch);
 
     inline for (.{
@@ -978,7 +980,10 @@ pub fn liveWrite(storage: *Store, comptime S: type, args: S.Args) !u64 {
 }
 
 pub fn handlerReads(storage: *Store) !u64 {
-    const source = &storage.engine.mysql.state.connection;
+    return connectionReads(&storage.engine.mysql.state.connection);
+}
+
+pub fn connectionReads(source: *wire.Connection) !u64 {
     try source.query("SHOW SESSION STATUS LIKE 'Handler_read%'");
     const Row = struct { name: protocol.Bounded(64), value: protocol.Bounded(32) };
     var columns: rows.Columns(Row) = undefined;

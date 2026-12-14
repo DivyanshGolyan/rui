@@ -86,54 +86,56 @@ fn admitsName(index: usize, bound: Bound) []const u8 {
 
 fn slotLength(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, bound: Bound) Error!usize {
     return switch (slot) {
-        .argument => |index| valueLength(ArgType(Args, index), argument(Args, index, args)),
+        .argument, .exact => |index| valueLength(slot == .exact, ArgType(Args, index), argument(Args, index, args)),
         .now => std.fmt.count("{d}", .{bound.now}),
-        .served => |index| textLength(servedName(index, bound).len),
-        .admits => |index| textLength(admitsName(index, bound).len),
+        .served => |index| bytesLength(servedName(index, bound).len),
+        .admits => |index| bytesLength(admitsName(index, bound).len),
     };
 }
 
 fn writeSlot(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, bound: Bound, w: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (slot) {
-        .argument => |index| try writeValue(ArgType(Args, index), argument(Args, index, args), w),
+        .argument, .exact => |index| try writeValue(slot == .exact, ArgType(Args, index), argument(Args, index, args), w),
         .now => try w.print("{d}", .{bound.now}),
-        .served => |index| try writeText(servedName(index, bound), w),
-        .admits => |index| try writeText(admitsName(index, bound), w),
+        .served => |index| try writeBytes(servedName(index, bound), w),
+        .admits => |index| try writeBytes(admitsName(index, bound), w),
     }
 }
 
-fn valueLength(comptime T: type, value: T) Error!usize {
-    if (T == []const u8) return textLength(value.len);
+fn valueLength(comptime exact: bool, comptime T: type, value: T) Error!usize {
+    const size = if (exact) bytesLength else textLength;
+    if (T == []const u8) return size(value.len);
     if (T == rsql.Positive) return std.fmt.count("{d}", .{value.get()});
     if (T == rsql.Bytes) return bytesLength(value.bytes.len);
-    if (T == rsql.SessionHead) return textLength(value.ref.len);
-    if (comptime isBounded(T)) return textLength(value.len);
-    if (T == connection.Name) return textLength(value.slice().len);
+    if (T == rsql.SessionHead) return size(value.ref.len);
+    if (comptime isBounded(T)) return size(value.len);
+    if (T == connection.Name) return size(value.slice().len);
     return switch (@typeInfo(T)) {
-        .optional => |optional| if (value) |present| valueLength(optional.child, present) else null_text.len,
+        .optional => |optional| if (value) |present| valueLength(exact, optional.child, present) else null_text.len,
         .bool => 1,
         .int => if (value > std.math.maxInt(i64) or value < std.math.minInt(i64)) error.IntegerOutOfRange else std.fmt.count("{d}", .{value}),
-        .@"enum" => textLength(@tagName(value).len),
+        .@"enum" => size(@tagName(value).len),
         .array => |array| if (array.child == u8) bytesLength(array.len) else @compileError("rsql: an Args array is [n]u8"),
         else => @compileError("rsql: " ++ @typeName(T) ++ " is not a typed statement value"),
     };
 }
 
-fn writeValue(comptime T: type, value: T, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    if (T == []const u8) return writeText(value, w);
+fn writeValue(comptime exact: bool, comptime T: type, value: T, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const emit = if (exact) writeBytes else writeText;
+    if (T == []const u8) return emit(value, w);
     if (T == rsql.Positive) return w.print("{d}", .{value.get()});
     if (T == rsql.Bytes) return writeBytes(value.bytes, w);
-    if (T == rsql.SessionHead) return writeText(&value.ref, w);
-    if (comptime isBounded(T)) return writeText(value.slice(), w);
-    if (T == connection.Name) return writeText(value.slice(), w);
+    if (T == rsql.SessionHead) return emit(&value.ref, w);
+    if (comptime isBounded(T)) return emit(value.slice(), w);
+    if (T == connection.Name) return emit(value.slice(), w);
     switch (@typeInfo(T)) {
-        .optional => |optional| if (value) |present| try writeValue(optional.child, present, w) else try w.writeAll(null_text),
+        .optional => |optional| if (value) |present| try writeValue(exact, optional.child, present, w) else try w.writeAll(null_text),
         .bool => try w.writeByte(if (value) '1' else '0'),
         .int => {
             std.debug.assert(value <= std.math.maxInt(i64) and value >= std.math.minInt(i64));
             try w.print("{d}", .{value});
         },
-        .@"enum" => try writeText(@tagName(value), w),
+        .@"enum" => try emit(@tagName(value), w),
         .array => try writeBytes(&value, w),
         else => comptime unreachable,
     }
@@ -156,7 +158,10 @@ const Tag = enum { first, second_tag };
 const all_unserved: provider_route.Served = .{};
 
 fn expectRendered(comptime text: []const u8, comptime Args: type, args: Args, bound: Bound, expected: []const u8) !void {
-    const template = comptime rsql.mysqlRendering(text).rendered;
+    try expectTemplate(comptime rsql.mysqlRendering(text).rendered, Args, args, bound, expected);
+}
+
+fn expectTemplate(comptime template: rsql.Template, comptime Args: type, args: Args, bound: Bound, expected: []const u8) !void {
     const len = try length(template, Args, &args, bound);
     var buffer: [2048]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
@@ -217,7 +222,7 @@ fn servedLiteral(comptime text: []const u8) []const u8 {
     comptime {
         var hex: []const u8 = "";
         for (text) |byte| hex = hex ++ std.fmt.comptimePrint("{x:0>2}", .{byte});
-        return "_utf8mb4 X'" ++ hex ++ "' COLLATE utf8mb4_0900_bin";
+        return "X'" ++ hex ++ "'";
     }
 }
 
@@ -308,4 +313,10 @@ test "hex is the bytes' lowercase hex, two digits each" {
     var out: std.Io.Writer = .fixed(&buffer);
     try writeHex(&out, &all);
     try std.testing.expectEqualStrings(expected.written(), out.buffered());
+}
+
+test "only exact parameters bind as binary literals" {
+    const template: rsql.Template = .{ .parts = &.{ "SELECT ", ",", "" }, .slots = &.{ .{ .exact = 0 }, .{ .argument = 1 } } };
+    const Args = struct { key: []const u8, label: []const u8 };
+    try expectTemplate(template, Args, .{ .key = "É ", .label = "É " }, .{ .now = 0, .served = &all_unserved }, "SELECT X'c38920',_utf8mb4 X'c38920' COLLATE utf8mb4_0900_bin");
 }

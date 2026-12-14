@@ -318,7 +318,6 @@ pub const objects_quota = rsql.schema.objects_quota;
 pub const hasIndex = rsql.schema.hasIndex;
 pub const partialIndex = rsql.schema.partialIndex;
 pub const columnNullable = rsql.schema.columnNullable;
-pub const leadingColumnName = rsql.schema.leadingColumnName;
 
 const mysql_index_names: []const []const u8 = blk: {
     @setEvalBranchQuota(objects_quota);
@@ -501,20 +500,13 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
                     checks = checks ++ .{check};
                 };
             }
-            for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name) and mysqlIndexForm(index) == .leading) {
-                const lead = indexColumn(index.columns[0]).name;
-                const lead_type = switch (mysqlColumnType(all, all_indexes, table, columnNamed(table, lead))) {
-                    .refused => |message| return .{ .refused = message },
-                    .type => |found| found,
-                };
-                lines = lines ++ .{" " ++ leadingColumn(index) ++ " " ++ lead_type.name ++ " GENERATED ALWAYS AS (" ++ leadingValue(all, index) ++ ") STORED"};
-            };
             var keys_of: []const []const []const u8 = &.{table.primary_key};
             keys_of = keys_of ++ table.uniques;
             for (table.foreign_keys) |key| keys_of = keys_of ++ .{key.columns};
             for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
                 var names: []const []const u8 = &.{};
-                for (index.columns) |column| names = names ++ .{indexColumn(column).name};
+                const columns = mysqlIndexColumns(index);
+                for (columns) |column| names = names ++ .{indexColumn(column).name};
                 keys_of = keys_of ++ .{names};
             };
             for (keys_of) |key| if (mysqlKeyError(all, all_indexes, table, key)) |message| return .{ .refused = message };
@@ -534,9 +526,11 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
                 for (checks ++ tableChecks(table)) |check| lines = lines ++ .{" CHECK(" ++ expression(.mysql, table, check) ++ ")"};
             }
             result = result ++ .{Object{ .kind = .table, .name = table.name, .sql = "CREATE TABLE " ++ table.name ++ "(\n" ++ joinLines(lines) ++
-                "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin" }};
+                "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci" }};
         }
-        for (all_indexes) |index| result = result ++ .{Object{ .kind = .index, .name = index.name, .sql = createMysqlIndex(index) }};
+        for (all_indexes) |index| {
+            result = result ++ .{Object{ .kind = .index, .name = index.name, .sql = createMysqlIndex(index) }};
+        }
         return .{ .objects = result ++ later };
     }
 }
@@ -600,13 +594,10 @@ fn catalogKeyParts(comptime all_indexes: []const Index, comptime table: Table) [
         for (table.uniques) |unique| parts = parts ++ .{unique};
         for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
             var names: []const []const u8 = &.{};
-            for (index.columns, 0..) |column, position| {
+            const columns = mysqlIndexColumns(index);
+            for (columns) |column| {
                 const part = indexColumn(column);
-                const order = if (part.order.len == 0) "" else " desc";
-                names = names ++ .{switch (mysqlIndexForm(index) orelse MysqlIndexForm.plain_unique) {
-                    .plain_unique => part.name ++ order,
-                    .leading => (if (position == 0) leadingColumn(index) else part.name) ++ order,
-                }};
+                names = names ++ .{part.name ++ (if (part.order.len == 0) "" else " desc")};
             }
             parts = parts ++ .{names};
         };
@@ -643,7 +634,7 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
     comptime {
         @setEvalBranchQuota(50_000 * (every.len + all_indexes.len));
         const all = onEngine(every, .mysql);
-        const collation = "utf8mb4_0900_bin";
+        const collation = "utf8mb4_unicode_ci";
         var lines: []const []const u8 = &.{};
         for (all) |table| {
             lines = lines ++ .{"t " ++ table.name ++ " InnoDB " ++ collation};
@@ -654,10 +645,6 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
                 if (columnCheck(column) != null) checks += 1;
             }
             if (checks != 0 and form == .strict) lines = lines ++ .{std.fmt.comptimePrint("k {s} {d}", .{ table.name, checks })};
-            for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name) and mysqlIndexForm(index) == .leading) {
-                const found = mysqlColumnType(all, all_indexes, table, columnNamed(table, indexColumn(index.columns[0]).name)).type;
-                lines = lines ++ .{"c " ++ table.name ++ " " ++ leadingColumn(index) ++ " " ++ catalogType(found.name) ++ " YES " ++ catalogCollation(found.name) ++ " generated"};
-            };
             var flags: []const bool = &.{true};
             var forced_names: []const []const u8 = &.{""};
             for (table.uniques) |_| {
@@ -697,14 +684,14 @@ fn catalogType(comptime name: []const u8) []const u8 {
 }
 
 fn catalogCollation(comptime name: []const u8) []const u8 {
-    return if (std.mem.startsWith(u8, name, "VARCHAR") or std.mem.endsWith(u8, name, "TEXT")) "utf8mb4_0900_bin" else "-";
+    return if (std.mem.startsWith(u8, name, "VARCHAR") or std.mem.endsWith(u8, name, "TEXT")) "utf8mb4_unicode_ci" else "-";
 }
 
 const innodb_key_bytes = 3072;
 
 fn mysqlKeyError(comptime all: []const Table, comptime all_indexes: []const Index, comptime table: Table, comptime key: []const []const u8) ?[]const u8 {
     var bytes: usize = 0;
-    for (key) |name| bytes += switch (mysqlColumnType(all, all_indexes, table, columnNamed(table, name))) {
+    for (key) |name| bytes += if (std.mem.eql(u8, name, resolution_prefix)) resolution_bytes else switch (mysqlColumnType(all, all_indexes, table, columnNamed(table, name))) {
         .refused => 0,
         .type => |found| found.key_bytes,
     };
@@ -728,16 +715,17 @@ fn mysqlColumnType(comptime all: []const Table, comptime all_indexes: []const In
             .tag => |values| {
                 var longest: usize = 0;
                 for (values) |value| longest = @max(longest, value.len);
-                return .{ .type = .{ .name = std.fmt.comptimePrint("VARCHAR({d})", .{longest}), .key_bytes = 4 * longest } };
+                return .{ .type = .{ .name = std.fmt.comptimePrint("VARBINARY({d})", .{longest}), .key_bytes = longest } };
             },
             .text => |bound| .{ bound, true },
             .bytes => |bound| .{ bound, false },
         };
-        if (octets) |bounds| return .{ .type = if (keyed) .{
-            .name = std.fmt.comptimePrint("{s}({d})", .{ if (text) "VARCHAR" else "VARBINARY", bounds.max }),
-            .key_bytes = if (text) 4 * bounds.max else bounds.max,
+        const exact = catalog.exactText(table, column);
+        if (octets) |bounds| return .{ .type = if (keyed or (exact and bounds.max <= 4096)) .{
+            .name = std.fmt.comptimePrint("VARBINARY({d})", .{bounds.max}),
+            .key_bytes = bounds.max,
         } else .{
-            .name = if (bounds.max <= 65_535) (if (text) "TEXT" else "BLOB") else if (text) "LONGTEXT" else "LONGBLOB",
+            .name = if (bounds.max <= 65_535) (if (text and !exact) "TEXT" else "BLOB") else if (text and !exact) "LONGTEXT" else "LONGBLOB",
             .key_bytes = 0,
         } };
         if (contains(&session_column_names, column.name) and tableCarriesSessions(table)) {
@@ -745,7 +733,7 @@ fn mysqlColumnType(comptime all: []const Table, comptime all_indexes: []const In
             return mysqlColumnType(all, all_indexes, session, columnNamed(session, "session_ref"));
         }
         if (keyed) return .{ .refused = "schema: " ++ table.name ++ "." ++ column.name ++ " is in a key with no bound; MySQL keys only bounded values: give its type a .max" };
-        return .{ .type = .{ .name = if (text) "LONGTEXT" else "LONGBLOB", .key_bytes = 0 } };
+        return .{ .type = .{ .name = if (text and !exact) "LONGTEXT" else "LONGBLOB", .key_bytes = 0 } };
     }
 }
 
@@ -754,7 +742,8 @@ fn mysqlKeyed(comptime all: []const Table, comptime all_indexes: []const Index, 
         if (contains(table.primary_key, name)) return true;
         for (table.uniques) |unique| if (contains(unique, name)) return true;
         for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
-            for (index.columns) |column| if (std.mem.eql(u8, indexColumn(column).name, name)) return true;
+            const columns = mysqlIndexColumns(index);
+            for (columns) |column| if (std.mem.eql(u8, indexColumn(column).name, name)) return true;
         };
         for (all) |other| for (other.foreign_keys) |key| {
             if (std.mem.eql(u8, key.references, table.name) and contains(key.referenced, name)) return true;
@@ -765,18 +754,25 @@ fn mysqlKeyed(comptime all: []const Table, comptime all_indexes: []const Index, 
 
 pub const MysqlIndexForm = rsql.schema.MysqlIndexForm;
 pub const mysqlIndexForm = rsql.schema.mysqlIndexForm;
-const leadingColumn = rsql.schema.leadingColumn;
+const resolution_bytes = 16;
+const resolution_prefix = std.fmt.comptimePrint("resolution_code({d})", .{resolution_bytes});
 
-fn leadingValue(comptime all: []const Table, comptime index: Index) []const u8 {
-    return "CASE WHEN " ++ expression(.mysql, all[tablePosition(all, index.table)], index.where.?) ++ " THEN " ++ indexColumn(index.columns[0]).name ++ " END";
+fn mysqlIndexColumns(comptime index: Index) []const []const u8 {
+    if (index.mysql_fixed.len != 0) {
+        var columns: []const []const u8 = index.columns[0..1];
+        for (index.mysql_fixed) |fixed| columns = columns ++ .{fixed.column};
+        return columns ++ index.columns[1..];
+    }
+    if (mysqlIndexForm(index) == .filtered) {
+        if (std.mem.eql(u8, index.name, "model_call_context_history")) return &.{ "session_ref", "resolution_code", "admission_position" };
+        if (std.mem.eql(u8, index.name, "model_call_compaction_bases")) return &.{ "session_ref", "purpose", resolution_prefix, "admission_position" };
+    }
+    return index.columns;
 }
 
 fn createMysqlIndex(comptime index: Index) []const u8 {
     checkIdentifier(index.name);
-    var parts: []const u8 = list(index.columns);
-    if (mysqlIndexForm(index) == .leading) parts = leadingColumn(index) ++ indexColumn(index.columns[0]).order ++
-        (if (index.columns.len > 1) "," ++ list(index.columns[1..]) else "");
-    return "CREATE " ++ (if (index.unique) "UNIQUE " else "") ++ "INDEX " ++ index.name ++ " ON " ++ index.table ++ "(" ++ parts ++ ")";
+    return "CREATE " ++ (if (index.unique) "UNIQUE " else "") ++ "INDEX " ++ index.name ++ " ON " ++ index.table ++ "(" ++ list(mysqlIndexColumns(index)) ++ ")";
 }
 
 fn indexColumn(comptime column: []const u8) struct { name: []const u8, order: []const u8 } {
@@ -1257,14 +1253,14 @@ test "MySQL types come from foreign keys, bounds and keys, and a key cycle close
     const rendered = comptime mysqlObjects(&[_]Table{ mysql_test_order, mysql_test_label }, &.{}, .strict).objects;
     try std.testing.expectEqual(3, rendered.len);
     try std.testing.expectEqualStrings(
-        "CREATE TABLE turn(\n turn_id BIGINT NOT NULL,\n code VARCHAR(8) NOT NULL,\n live TINYINT NOT NULL DEFAULT 0,\n PRIMARY KEY(turn_id),\n" ++
-            " CHECK(live IN (0,1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        "CREATE TABLE turn(\n turn_id BIGINT NOT NULL,\n code VARBINARY(8) NOT NULL,\n live TINYINT NOT NULL DEFAULT 0,\n PRIMARY KEY(turn_id),\n" ++
+            " CHECK(live IN (0,1))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         rendered[0].sql,
     );
     try std.testing.expectEqualStrings(
-        "CREATE TABLE content(\n label VARCHAR(8) NOT NULL,\n note TEXT,\n body LONGBLOB NOT NULL,\n first_turn BIGINT NOT NULL,\n PRIMARY KEY(label),\n" ++
+        "CREATE TABLE content(\n label VARBINARY(8) NOT NULL,\n note TEXT,\n body LONGBLOB NOT NULL,\n first_turn BIGINT NOT NULL,\n PRIMARY KEY(label),\n" ++
             " FOREIGN KEY(first_turn) REFERENCES turn(turn_id),\n CHECK(OCTET_LENGTH(label) BETWEEN 1 AND 8),\n" ++
-            " CHECK(note IS NULL OR OCTET_LENGTH(note)<=100),\n CHECK(length(body)<10)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            " CHECK(note IS NULL OR OCTET_LENGTH(note)<=100),\n CHECK(length(body)<10)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         rendered[1].sql,
     );
     try std.testing.expectEqualStrings("ALTER TABLE turn ADD FOREIGN KEY(code) REFERENCES content(label)", rendered[2].sql);
@@ -1277,8 +1273,7 @@ test "MySQL types come from foreign keys, bounds and keys, and a key cycle close
 
 test "each partial index takes its MySQL form" {
     const open: Index = .{ .name = "open", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" }, .where = "outcome_code IS NULL" };
-    try std.testing.expectEqualStrings("CREATE INDEX open ON turn(open_lead,turn_id DESC)", comptime createMysqlIndex(open));
-    try std.testing.expectEqualStrings("CASE WHEN outcome_code IS NULL THEN session_ref END", comptime leadingValue(&tables, open));
+    try std.testing.expectEqualStrings("CREATE INDEX open ON turn(session_ref,turn_id DESC)", comptime createMysqlIndex(open));
     try std.testing.expectEqualStrings(
         "CREATE UNIQUE INDEX handle ON action_operation(sender_handle,action_id)",
         comptime createMysqlIndex(.{ .name = "handle", .table = "action_operation", .columns = &.{ "sender_handle", "action_id" }, .unique = true, .where = "sender_handle IS NOT NULL" }),
@@ -1310,7 +1305,7 @@ test "the schema's MySQL DDL keeps each foreign key once and no SQLite spelling"
     const output_items = for (rendered) |object| {
         if (std.mem.eql(u8, object.name, "model_output_item")) break object.sql;
     } else unreachable;
-    try std.testing.expect(std.mem.indexOf(u8, output_items, " session_ref VARCHAR(6) NOT NULL,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output_items, " session_ref VARBINARY(6) NOT NULL,") != null);
 }
 
 test "each engine's DDL holds only its own tables and columns" {
@@ -1328,10 +1323,19 @@ test "each engine's DDL holds only its own tables and columns" {
     try std.testing.expect(!comptime lacks(.mysql, "content", "digest"));
 }
 
-test "a leading index's MySQL table computes its first column" {
-    const mysql_ddl = comptime ddl(.mysql);
-    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, " model_call_compaction_bases_lead VARCHAR(6) GENERATED ALWAYS AS (CASE WHEN purpose=1 AND resolution_code='compacted' THEN session_ref END) STORED,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX model_call_compaction_bases ON model_call(model_call_compaction_bases_lead,admission_position);") != null);
+test "fresh MySQL schemas use ordinary indexes for history and report pages" {
+    inline for (.{ Form.strict, Form.plain }) |form| {
+        const mysql_ddl = comptime ddlIn(.mysql, form);
+        try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "GENERATED ALWAYS") == null);
+        inline for (.{
+            "model_call_admission ON model_call(session_ref,admission_position)",
+            "model_call_context_history ON model_call(session_ref,resolution_code,admission_position)",
+            "model_call_compaction_bases ON model_call(session_ref,purpose,resolution_code(16),admission_position)",
+            "model_output_call_order ON model_output_item(session_ref,item_kind,operation_id,call_ordinal)",
+            "model_output_call_results ON model_output_item(session_ref,item_kind,action_kind,operation_id,acceptance_position)",
+            "model_output_call_acceptance ON model_output_item(session_ref,acceptance_position)",
+        }) |key| try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX " ++ key ++ ";") != null);
+    }
     try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX model_call_compaction_bases ON model_call(session_ref,admission_position) WHERE purpose=1 AND resolution_code='compacted';") != null);
 }
 
@@ -1380,16 +1384,16 @@ test "a plain MySQL table keys each foreign key no existing key leads, once" {
     ).objects;
     try std.testing.expectEqual(4, rendered.len);
     try std.testing.expectEqualStrings(
-        "CREATE TABLE slot(\n p BIGINT NOT NULL,\n q BIGINT NOT NULL,\n PRIMARY KEY(p,q)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        "CREATE TABLE slot(\n p BIGINT NOT NULL,\n q BIGINT NOT NULL,\n PRIMARY KEY(p,q)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         rendered[0].sql,
     );
     try std.testing.expectEqualStrings(
         "CREATE TABLE loan(\n owner BIGINT NOT NULL,\n made BIGINT NOT NULL,\n x BIGINT NOT NULL,\n y BIGINT NOT NULL,\n z BIGINT NOT NULL,\n" ++
-            " PRIMARY KEY(owner,made),\n KEY(z),\n KEY(x,y)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            " PRIMARY KEY(owner,made),\n KEY(z),\n KEY(x,y)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         rendered[1].sql,
     );
     try std.testing.expectEqualStrings(
-        "CREATE TABLE hold(\n id BIGINT NOT NULL,\n owner BIGINT NOT NULL,\n made BIGINT NOT NULL,\n note TEXT,\n PRIMARY KEY(id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        "CREATE TABLE hold(\n id BIGINT NOT NULL,\n owner BIGINT NOT NULL,\n made BIGINT NOT NULL,\n note TEXT,\n PRIMARY KEY(id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         rendered[2].sql,
     );
     try std.testing.expectEqualStrings("CREATE INDEX by_owner ON hold(owner,made)", rendered[3].sql);
@@ -1405,20 +1409,18 @@ test "a catalog line names each table, column, index, foreign key and CHECK coun
         .{ .name = "by_note", .table = "content", .columns = &.{"label"}, .unique = true },
     }, .strict);
     const expected = [_][]const u8{
-        "t turn InnoDB utf8mb4_0900_bin",
+        "t turn InnoDB utf8mb4_unicode_ci",
         "c turn turn_id bigint NO -",
-        "c turn code varchar(8) NO utf8mb4_0900_bin",
+        "c turn code varbinary(8) NO -",
         "c turn live tinyint NO -",
         "k turn 1",
-        "c turn open_lead varchar(8) YES utf8mb4_0900_bin generated",
         "f turn code content label",
         "i turn u turn_id BTREE YES",
-        "i turn n open_lead,turn_id desc BTREE YES",
+        "i turn n code,turn_id desc BTREE YES",
         "i turn n live BTREE YES by_live",
-        "i turn n code BTREE YES",
-        "t content InnoDB utf8mb4_0900_bin",
-        "c content label varchar(8) NO utf8mb4_0900_bin",
-        "c content note text YES utf8mb4_0900_bin",
+        "t content InnoDB utf8mb4_unicode_ci",
+        "c content label varbinary(8) NO -",
+        "c content note text YES utf8mb4_unicode_ci",
         "c content body longblob NO -",
         "c content first_turn bigint NO -",
         "k content 3",
@@ -1460,9 +1462,9 @@ test "the plain MySQL catalog is the strict one without its foreign key and CHEC
 }
 
 test "a MySQL key wider than InnoDB keeps is refused" {
-    const wide = [_]Table{.{ .name = "content", .columns = &.{.{ .name = "label", .type = .{ .text = .{ .max = 769 } } }}, .primary_key = &.{"label"} }};
-    try std.testing.expectEqualStrings("schema: the key content(label) is 3076 bytes on MySQL, past InnoDB's 3072", comptime mysqlObjects(&wide, &.{}, .strict).refused);
-    const fits = [_]Table{.{ .name = "content", .columns = &.{.{ .name = "label", .type = .{ .text = .{ .max = 768 } } }}, .primary_key = &.{"label"} }};
+    const wide = [_]Table{.{ .name = "content", .columns = &.{.{ .name = "label", .type = .{ .text = .{ .max = 3073 } } }}, .primary_key = &.{"label"} }};
+    try std.testing.expectEqualStrings("schema: the key content(label) is 3073 bytes on MySQL, past InnoDB's 3072", comptime mysqlObjects(&wide, &.{}, .strict).refused);
+    const fits = [_]Table{.{ .name = "content", .columns = &.{.{ .name = "label", .type = .{ .text = .{ .max = 3072 } } }}, .primary_key = &.{"label"} }};
     try std.testing.expectEqual(1, comptime mysqlObjects(&fits, &.{}, .strict).objects.len);
 }
 
@@ -2099,7 +2101,7 @@ test "schema 80 creator migration matches canonical SQLite and MySQL column cons
         unreachable;
     };
     const obligation_position = std.mem.indexOf(u8, canonical_session_mysql, "obligation_since BIGINT").?;
-    const creator_position = std.mem.indexOf(u8, canonical_session_mysql, "creator_ref VARCHAR(6)").?;
+    const creator_position = std.mem.indexOf(u8, canonical_session_mysql, "creator_ref VARBINARY(6)").?;
     try std.testing.expect(obligation_position < creator_position);
     try std.testing.expect(std.mem.indexOf(u8, step.mysql[0], "ADD COLUMN creator_ref VARCHAR(6) AFTER obligation_since") != null);
     try std.testing.expect(std.mem.indexOf(u8, canonical_session_mysql, "CHECK(" ++ comptime rules.render(creator.check.?) ++ ")") != null);
@@ -2939,7 +2941,7 @@ test "SH-142 schema 94 MySQL step adds each lane column where the bootstrap has 
     };
     const archive_position = std.mem.indexOf(u8, canonical_session_mysql, "archive_seq BIGINT").?;
     const tool_set_position = std.mem.indexOf(u8, canonical_session_mysql, "app_tool_set_id BIGINT").?;
-    const lane_position = std.mem.indexOf(u8, canonical_session_mysql, "app_lane VARCHAR(6)").?;
+    const lane_position = std.mem.indexOf(u8, canonical_session_mysql, "app_lane VARBINARY(6)").?;
     try std.testing.expect(archive_position < tool_set_position and tool_set_position < lane_position);
     try std.testing.expect(std.mem.indexOf(u8, step.mysql[0], "ADD COLUMN app_tool_set_id BIGINT AFTER archive_seq") != null);
     try std.testing.expect(std.mem.indexOf(u8, step.mysql[1], "ADD COLUMN app_lane VARCHAR(6) AFTER app_tool_set_id") != null);
