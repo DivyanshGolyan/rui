@@ -1283,11 +1283,12 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             const head = @import("tests.zig").TestingRound.head;
             var loaded: head.Result = undefined;
             read.read(head, .{ .session_ref = session }, &loaded);
-            try read.run();
+            try entry.finish(store_core.Ordinary.none, read.run());
             return loaded.head;
         }
 
         fn writeClaimForTesting(self: *Store, claim: *Positions, change: ?HeadChange) !void {
+            const scalar = if (change == null) try claim.sessionWrite() else null;
             const entry = try store_core.enter(self, .none);
             defer entry.release();
             var writer: Access(.single, error{SetCountMiss}) = .open(&entry);
@@ -1299,9 +1300,9 @@ test "SH-205 the set head write and record_state save the same Session claim" {
                 self.touchedSessions().touch(&claim.head.ref, claim.head.workspace_key.get());
                 writer.writeHeads(&list);
             } else {
-                writer.write(record_state, (try claim.sessionWrite()).?);
+                writer.write(record_state, scalar.?);
             }
-            try writer.end(.{}, writer.commit());
+            return entry.finish(store_core.Ordinary.none, writer.end(.{}, writer.commit()));
         }
 
         fn compare(scalar: *Store, grouped: *Store, claim: *Positions) !void {
