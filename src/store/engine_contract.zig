@@ -1991,7 +1991,7 @@ fn compoundTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, r
     var settings: HistoricalSettings = undefined;
     try view.settings(&settings);
     _ = replies.keep(&settings);
-    try std.testing.expect(view.page.compound_inputs);
+    try std.testing.expect(view.page.compound_inputs.?);
     const message = (try view.nextEntry(0)).?;
     _ = replies.keep(message);
     try view.page.openMessage(message.input.?);
