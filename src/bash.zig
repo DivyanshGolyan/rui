@@ -2343,7 +2343,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
             .binding = .{ .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
             .session = request.session,
             .sender_handle = .{},
-            .runner = .{ .bash = .{ .workspace = .{} } },
+            .runner = .{ .bash = .{ .workspace = .{}, .arguments = try database.openActivityContent(&request) } },
             .arguments = .{ .length = descriptor.len, .digest = undefined },
             .timeout_ms = 1000,
         };
@@ -2351,7 +2351,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
         var used: std.atomic.Value(u64) = .init(0);
         const scratch: bash.Scratch = .{ .io = std.testing.io, .path = database.selector.slice(), .budget = .{ .used = &used, .limit = 4096 } };
         var preparation: bash.Preparation = undefined;
-        if (preparation.start(scratch, std.testing.allocator, try database.openActivityContent(&request), &input, database.selector.slice(), "/bin/bash", 11, .{})) |initial| {
+        if (preparation.start(scratch, std.testing.allocator, input.runner.bash.arguments, &input, database.selector.slice(), "/bin/bash", 11, .{})) |initial| {
             var failure = initial;
             try failure.cleanup.cleanup(scratch);
             return failure.cause;

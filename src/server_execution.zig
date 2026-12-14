@@ -2740,7 +2740,7 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, attempt: action_attempt.
     const action_binding = attempt.binding;
     run.shared.probes.traceAction("bash_prepare_start", action_binding);
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, action_binding);
-    const arguments: store_module.ContentLocation = .{ .store = run.shared.store, .content_id = @intCast(input.runner.bash.arguments_content.?), .reference = input.arguments };
+    const arguments = input.runner.bash.arguments;
     if (workspace.bash_preparation.start(
         bashScratch(run),
         run.shared.allocator,
@@ -5292,7 +5292,7 @@ test "cleanup publication follows complete execution retirement" {
         .binding = .{ .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
         .session = .{},
         .sender_handle = .{},
-        .runner = .{ .bash = .{ .workspace = workspace } },
+        .runner = .{ .bash = .{ .workspace = workspace, .arguments = arguments_location } },
         .arguments = .{ .length = arguments.len, .digest = undefined },
         .timeout_ms = 1000,
     };
