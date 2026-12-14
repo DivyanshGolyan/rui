@@ -767,7 +767,7 @@ test "a child's model request admitted before its attached parent's stop never r
 }
 
 test "a model handoff trusts its admission until a control may have reached its Session, and then answers as its read does" {
-    const Between = enum { nothing, message, session_stop, parent_stop, interrupt, failed, retried, ring_forgot, fenced };
+    const Between = enum { nothing, message, session_stop, parent_stop, interrupt, failed, retried, parent_stop_then_retry, ring_forgot, fenced };
     inline for (comptime std.enums.values(Between)) |between| {
         try store_testing.forEachEngine(struct {
             fn run(case: *store_testing.Case) !void {
@@ -788,10 +788,18 @@ test "a model handoff trusts its admission until a control may have reached its 
                 try std.testing.expect(spawned == .accepted);
                 const child = spawned.accepted.session;
                 try submitTestMessage(&storage, &tmp, "watch-task", "watch-task", child.slice(), "work");
-                const admitted = (try storage.admitNextModelAttempt(.{})).?;
+                const first = (try storage.admitNextModelAttempt(.{})).?;
+                var admitted = first;
+                if (between == .parent_stop_then_retry) {
+                    try storage.settleModelAttemptFailure(first.permit.binding, .{ .uncorrelated = "watch-temporary" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                    var stop = try shared_fixtures.completeSessionStop("watch-parent-stop", parent.slice());
+                    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+                    admitted = (try shared_fixtures.admitRetryForTesting(&storage)) orelse return;
+                }
                 const binding = admitted.permit.binding;
                 switch (between) {
-                    .nothing, .fenced => {},
+                    .nothing, .fenced, .parent_stop_then_retry => {},
                     .message => try submitTestMessage(&storage, &tmp, "watch-later", "watch-later", child.slice(), "more"),
                     .session_stop => {
                         var stop = try shared_fixtures.completeSessionStop("watch-stop", child.slice());

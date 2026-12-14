@@ -280,7 +280,7 @@ pub const DispatchPermit = attempt.DispatchPermit;
 
 pub const AttemptAdmission = struct {
     permit: DispatchPermit,
-    watch: attempt.Watch,
+    watch: ?attempt.Watch = null,
     request_started: bool = false,
 };
 
@@ -2307,7 +2307,7 @@ pub const AdmitRetry = struct {
             .turn_id = chosen.turn_id.get(),
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = chosen.attempt_ordinal.get() + 1,
-        } }, .watch = .{ .session = chosen.session.ref } };
+        } } };
     }
 
     pub fn declined(_: *const AdmitRetry, _: Declined) Result {

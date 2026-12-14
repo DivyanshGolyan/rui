@@ -1699,7 +1699,7 @@ pub const Store = struct {
 
     fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
         var admission = result orelse return null;
-        admission.watch.generation = self.recordedGeneration();
+        if (admission.watch) |*watch| watch.generation = self.recordedGeneration();
         return admission;
     }
 
