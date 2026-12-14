@@ -24,6 +24,7 @@ pub const Parser = struct {
     kind: Kind,
     usage: Usage,
     label: Label = .{},
+    angle: ?struct { begin: u16, images: u64 } = null,
     phase: union(enum) { image_mark, label, tail: Tail },
 
     pub fn start(opener: u8, usage: Usage) ?Parser {
@@ -34,9 +35,18 @@ pub const Parser = struct {
         };
     }
 
-    pub fn step(self: *Parser, offset: u16, input: Input) Outcome {
+    pub fn step(self: *Parser, retained: []const u8, input: Input) Outcome {
+        const offset: u16 = @intCast(retained.len);
         const byte = input.byte;
         const in_label = self.inLabel();
+        if (self.angle) |candidate| switch (angleByte(retained[candidate.begin..], byte)) {
+            .hold => {},
+            .reject => self.angle = null,
+            .match => {
+                self.angle = null;
+                if (self.label.nestedLink(candidate.images, self.kind)) return .reject;
+            },
+        };
         if (in_label and byte == '`') {
             if (input.suffix) |suffix| self.label.useCodeLookahead(suffix);
         }
@@ -61,7 +71,10 @@ pub const Parser = struct {
                                 .label = .{ .start = self.labelStart(), .end = end },
                                 .target = target,
                             } },
-                            .nested => |kind| if (self.label.settlePending(if (kind == .image) .valid_image else .link, self.kind)) return .reject,
+                            .nested => |kind| switch (kind) {
+                                .image => _ = self.settleImage(true),
+                                .link => if (self.label.nestedLink(self.label.image_levels, self.kind)) return .reject,
+                            },
                         }
                         self.phase = .label;
                         return .{ .hold = .literal_at_limit };
@@ -71,16 +84,18 @@ pub const Parser = struct {
                             .root => return .reject,
                             .nested => |kind| kind,
                         };
-                        if (tail.saw_delimiter or (kind == .image and self.label.settlePending(.invalid_image, self.kind))) return .reject;
+                        if (tail.saw_delimiter or (kind == .image and self.settleImage(false))) return .reject;
                         self.phase = .label;
                     },
                 }
             },
         }
         switch (self.label.push(byte)) {
+            .open_angle => self.angle = .{ .begin = offset + 1, .images = self.label.image_levels },
             .hold => {},
             .reject => return .reject,
             .close_root => {
+                self.angle = null;
                 if (self.usage == .top_level and self.kind == .link and offset == self.labelStart()) return .reject;
                 self.phase = .{ .tail = .{ .close = .{ .root = offset } } };
                 return .{ .hold = .replay_at_limit };
@@ -88,6 +103,18 @@ pub const Parser = struct {
             .close_nested => |kind| self.phase = .{ .tail = .{ .close = .{ .nested = kind } } },
         }
         return .{ .hold = .literal_at_limit };
+    }
+
+    fn settleImage(self: *Parser, valid: bool) bool {
+        const bit = @as(u64, 1) << @as(u6, @intCast(self.label.depth));
+        if (self.angle) |*candidate| {
+            if (candidate.images & bit != 0) {
+                if (valid) self.angle = null else candidate.images &= ~bit;
+            }
+        }
+        if (self.label.pending_links & bit == 0) return false;
+        self.label.pending_links &= ~bit;
+        return !valid and self.label.nestedLink(self.label.image_levels, self.kind);
     }
 
     fn pendingDestination(self: *const Parser) bool {
@@ -122,7 +149,7 @@ const Label = struct {
     escaped: bool = false,
     literal_ticks: bool = false,
 
-    const Result = union(enum) { hold, close_root, close_nested: Parser.Kind, reject };
+    const Result = union(enum) { hold, open_angle, close_root, close_nested: Parser.Kind, reject };
 
     fn useCodeLookahead(self: *Label, suffix: []const u8) void {
         if (self.code.active() or self.escaped or self.literal_ticks) return;
@@ -145,6 +172,7 @@ const Label = struct {
         self.image_marker = !escaped and byte == '!';
         if (escaped) return .hold;
         switch (byte) {
+            '<' => return .open_angle,
             '[' => {
                 if (self.depth == 64) return .reject;
                 const bit: u64 = @as(u64, 1) << @as(u6, @intCast(self.depth));
@@ -164,21 +192,10 @@ const Label = struct {
         return .hold;
     }
 
-    fn settlePending(self: *Label, event: enum { link, valid_image, invalid_image }, root: Parser.Kind) bool {
-        if (event == .link) {
-            if (root == .image) return false;
-            if (self.image_levels == 0) return true;
-            const bit = @as(u64, 1) << @as(u6, @intCast(63 - @clz(self.image_levels)));
-            self.pending_links |= bit;
-            return false;
-        }
-        const bit = @as(u64, 1) << @as(u6, @intCast(self.depth));
-        if (self.pending_links & bit == 0) return false;
-        self.pending_links &= ~bit;
-        if (event == .valid_image or root == .image) return false;
-        if (self.image_levels == 0) return true;
-        const parent = @as(u64, 1) << @as(u6, @intCast(63 - @clz(self.image_levels)));
-        self.pending_links |= parent;
+    fn nestedLink(self: *Label, images: u64, root: Parser.Kind) bool {
+        if (root == .image) return false;
+        if (images == 0) return true;
+        self.pending_links |= @as(u64, 1) << @as(u6, @intCast(63 - @clz(images)));
         return false;
     }
 };
@@ -335,9 +352,10 @@ pub const Adjacent = struct {
     label: ?u16 = null,
     boundary: ?u16 = null,
 
-    pub fn step(self: *Adjacent, parser: *Parser, offset: u16, input: Input, delimiter: bool) ?u16 {
+    pub fn step(self: *Adjacent, parser: *Parser, retained: []const u8, input: Input, delimiter: bool) ?u16 {
+        const offset: u16 = @intCast(retained.len);
         if (self.label) |start| {
-            switch (parser.step(offset - start, input)) {
+            switch (parser.step(retained[start..], input)) {
                 .match => return start,
                 .hold => {
                     if (delimiter and self.boundary == null) self.boundary = offset;
@@ -387,7 +405,7 @@ pub fn scan(bytes: []const u8, usage: Parser.Usage, final: bool) Scan {
     }
     var parser = Parser.start(bytes[0], usage) orelse return .rejected;
     for (bytes[1..], 1..) |byte, offset| {
-        switch (parser.step(@intCast(offset), .{ .byte = byte, .suffix = if (final) bytes[offset..] else null })) {
+        switch (parser.step(bytes[0..offset], .{ .byte = byte, .suffix = if (final) bytes[offset..] else null })) {
             .hold => {},
             .reject => return .rejected,
             .match => |matched| return .{ .matched = .{
@@ -501,7 +519,7 @@ test "inline link transitions preserve destination and ancestry decisions" {
     for (cases) |case| {
         var parser = Parser.start(case.input[0], case.usage).?;
         for (case.input[1..], 1..) |byte, offset| {
-            switch (parser.step(@intCast(offset), .{ .byte = byte })) {
+            switch (parser.step(case.input[0..offset], .{ .byte = byte })) {
                 .hold => try std.testing.expect(offset + 1 < case.input.len),
                 .reject => {
                     try std.testing.expectEqual(null, case.label);
@@ -528,7 +546,7 @@ test "inline link recovery uses bounded lookahead once" {
     for (cases) |case| {
         var parser = Parser.start(case.input[0], .top_level).?;
         for (case.input[1..], 1..) |byte, offset| {
-            try std.testing.expect(parser.step(@intCast(offset), .{ .byte = byte }) == .hold);
+            try std.testing.expect(parser.step(case.input[0..offset], .{ .byte = byte }) == .hold);
         }
         try std.testing.expectEqual(case.outcome, parser.finish(case.input, false));
         try std.testing.expectEqual(if (case.outcome == .lookahead) .bare_web else case.outcome, parser.finish(case.input, true));
