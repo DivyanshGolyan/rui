@@ -801,8 +801,7 @@ const KeyList = struct {
 
 pub fn Plan(comptime T: type) type {
     comptime {
-        rsql.checkPlanRead(T.Read);
-        for (T.writes) |S| if (!rsql.isSetWrite(S)) @compileError("plan writes are generated set statements");
+        rsql.checkPlanRead(T.Read, T.writes);
     }
     return struct {
         const Self = @This();

@@ -365,11 +365,6 @@ pub fn Write(comptime spec: WriteSpec) type {
     return WriteFrom(statement_table, spec);
 }
 
-fn sessionKeyed(comptime table: []const u8) bool {
-    const key = schema.keys(table)[0];
-    return key.len == 1 and std.mem.eql(u8, key[0], "session_ref") and schema.sessionColumns(table).len == 1;
-}
-
 pub const SetSpec = union(enum) {
     update: struct { table: []const u8, column: []const u8, increment: u64 = 0, guard: []const u8 },
     content: u64,
@@ -377,20 +372,25 @@ pub const SetSpec = union(enum) {
     fn statement(comptime spec: SetSpec, comptime dialect: Dialect) []const u8 {
         return switch (spec) {
             .update => |u| blk: {
-                if (!sessionKeyed(u.table)) @compileError("a set update needs one row per Session: " ++ u.table);
+                const owner = schema.owningColumn(u.table) orelse @compileError("a set update needs a Session owner: " ++ u.table);
+                for (schema.keys(u.table)) |key| {
+                    for (key) |field| {
+                        if (!std.mem.eql(u8, field, owner) and !std.mem.eql(u8, field, u.guard)) break;
+                    } else break;
+                } else @compileError("a set guard and Session must identify one row: " ++ u.table);
                 const column = schemaColumn(u.table, u.column) orelse @compileError("unknown set update column: " ++ u.column);
                 const guard = schemaColumn(u.table, u.guard) orelse @compileError("unknown set guard: " ++ u.guard);
-                if (std.mem.eql(u8, u.column, "session_ref") or (u.increment != 0 and column.type != .int) or guard.type != .int)
+                if (std.mem.eql(u8, u.column, owner) or (u.increment != 0 and column.type != .int) or guard.type != .int)
                     @compileError("invalid set update columns: " ++ u.table);
                 const add = if (u.increment == 0) "" else std.fmt.comptimePrint("+{d}", .{u.increment});
                 break :blk "UPDATE " ++ u.table ++ " SET " ++ u.column ++ "=" ++ u.column ++ add ++
-                    " WHERE (session_ref," ++ u.guard ++ ") IN (SELECT k.session,k.id FROM @keys(?1) k)";
+                    " WHERE (" ++ owner ++ "," ++ u.guard ++ ") IN (SELECT k.session,k.id FROM @keys(?1) k)";
             },
             .content => |length| blk: {
                 const n = std.fmt.comptimePrint("{d}", .{length});
                 const payload = !schema.lacks(dialect, "content", "payload");
                 break :blk "INSERT INTO content(content_id,digest,byte_length,private" ++ (if (payload) ",payload" else "") ++
-                    ") SELECT k.id,unhex(k.session)," ++ n ++ ",0" ++ (if (payload) ",zeroblob(" ++ n ++ ")" else "") ++ " FROM @keys(?1) k";
+                    ") SELECT k.id,unhex(k.digest)," ++ n ++ ",0" ++ (if (payload) ",zeroblob(" ++ n ++ ")" else "") ++ " FROM @digests(?1) k";
             },
         };
     }
@@ -418,24 +418,29 @@ pub fn isSetWrite(comptime S: type) bool {
     return @hasDecl(S, "made_from") and @TypeOf(S.made_from) == SetSpec and S == SetWrite(S.made_from);
 }
 
-pub fn checkPlanRead(comptime S: type) void {
+pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
     comptime {
         @setEvalBranchQuota(1_000_000);
         const parsed = accepted(.read, S.text, S.Args, S.Row, false);
-        if (parsed.queries.len != 1 or parsed.queries[0].sources.len < 2 or !std.mem.eql(u8, parsed.queries[0].sources[0].table, "@keys"))
+        const root = parsed.statement.select.first;
+        if (root.sources.len < 2 or !std.mem.eql(u8, root.sources[0].table, "@keys"))
             @compileError("a plan reads one relation rooted at @keys: " ++ S.text);
-        const sources = parsed.queries[0].sources;
-        const ordinal = parsed.statement.select.first.results[0].value;
-        if (parsed.uses[0] != 1 or ordinal != .column or !std.mem.eql(u8, ordinal.column.table orelse "", sources[0].alias) or !std.mem.eql(u8, ordinal.column.name, "id"))
+        const ordinal = root.results[0].value;
+        if (parsed.uses[0] != 1 or ordinal != .column or !std.mem.eql(u8, ordinal.column.table orelse "", root.sources[0].alias) or !std.mem.eql(u8, ordinal.column.name, "id"))
             @compileError("a plan returns the ordinal of each key: " ++ S.text);
         for (tokenize(S.text)) |token| {
             if (token.is("LIMIT") or token.is("GROUP") or token.is("OVER") or token.is("DISTINCT"))
                 @compileError("a plan reads each key independently: " ++ S.text);
         }
-        const tied = tiedRefs(parsed.queries, 1);
-        if (tied.len != sources.len - 1) @compileError("a plan reads one key list: " ++ S.text);
-        for (sources[1..], tied) |source, bound| {
-            if (!bound or !sessionKeyed(source.table)) @compileError("a plan reads at most one row per Session by key: " ++ S.text);
+        const reads = footprint(S);
+        for (writes) |W| {
+            if (!isSetWrite(W)) @compileError("plan writes are generated set statements");
+            const target = footprint(W)[0];
+            if (!target.key and target.owner != .interned) @compileError("a plan writes by Session key: " ++ W.text);
+            for (reads) |read| {
+                if (!read.key and std.mem.eql(u8, read.table, target.table))
+                    @compileError("a plan reads a written table only by its Session key: " ++ S.text);
+            }
         }
     }
 }
@@ -540,6 +545,12 @@ pub const Touch = struct {
 pub fn footprint(comptime S: type) []const Touch {
     comptime {
         @setEvalBranchQuota(5000 * S.text.len + 1_000_000);
+        if (isSetWrite(S)) return &.{.{
+            .table = S.target,
+            .owner = schema.ownerOf(S.target),
+            .write = true,
+            .key = S.made_from == .update and schema.owningColumn(S.target) != null,
+        }};
         const parsed = switch (parse(S.text)) {
             .refused => |message| @compileError(message),
             .accepted => |accepted_parse| accepted_parse,
@@ -3028,6 +3039,12 @@ const expression_markers = [_]ExpressionMarker{
         .sqlite = "(SELECT json_extract(value,'$[0]') AS id,json_extract(value,'$[1]') AS session FROM json_each(" ++ arg_a ++ "))",
         .mysql = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(id BIGINT UNSIGNED PATH '$[0]',session VARBINARY(64) PATH '$[1]'))",
     },
+    .{
+        .name = "digests",
+        .arity = 1,
+        .sqlite = "(SELECT json_extract(value,'$[0]') AS id,json_extract(value,'$[1]') AS digest FROM json_each(" ++ arg_a ++ "))",
+        .mysql = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(id BIGINT UNSIGNED PATH '$[0]',digest VARBINARY(64) PATH '$[1]'))",
+    },
     .{ .name = "json_int", .arity = 2, .sqlite = "json_extract(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_VALUE(" ++ arg_a ++ "," ++ arg_b ++ " RETURNING UNSIGNED)" },
     .{ .name = "json_length", .arity = 2, .sqlite = "json_array_length(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_LENGTH(" ++ arg_a ++ "," ++ arg_b ++ ")" },
     .{ .name = "served", .arity = 1, .sqlite = "rui_served(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ served_slots ++ "))" },
@@ -5303,6 +5320,18 @@ test "a cohort member writes only its own Session's rows of the tables it names,
             try std.testing.expect(std.mem.indexOf(u8, found.?, part) != null);
         } else try std.testing.expectEqual(null, found);
     }
+}
+
+test "SH-205 plans pin action writes by Session and action id and may read other tables" {
+    const actions = Read(.{
+        .sql = "SELECT k.id,a.action_id FROM @keys(?1) k JOIN action_operation a ON a.session_ref=k.session AND a.action_id=k.id LEFT JOIN session_inbox i ON i.target_ref=a.session_ref",
+        .Args = struct { keys: []const u8 },
+        .Row = struct { id: u64, action_id: u64 },
+        .cardinality = .{ .at_most = HeadsRead.capacity },
+    });
+    const update = SetWrite(.{ .update = .{ .table = "action_operation", .column = "attempt_ordinal", .increment = 1, .guard = "action_id" } });
+    comptime checkPlanRead(actions, .{update});
+    try std.testing.expect((comptime footprint(update))[0].key);
 }
 
 test "a footprint pins a row by its owning Session column, through a parent row's reference, or by the key list, and never by a link column" {
