@@ -43,6 +43,8 @@ test "SH-205 plan formation spends credit in order and never overtakes a conflic
         .{ .ready = &.{ a, ab, b, c }, .want = &.{ 0, 3 } },
     }) |case| {
         const selected = transition.form(case.ready, case.cap, case.credit);
-        try std.testing.expectEqualSlices(usize, case.want, selected.indices[0..selected.len]);
+        try std.testing.expectEqualSlices(usize, case.want, selected.slice());
+        const before_gap = if (case.want.len == 2 and case.want[1] > 1) 1 else case.want.len;
+        try std.testing.expectEqual(before_gap, selected.orderedPrefix());
     }
 }

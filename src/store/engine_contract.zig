@@ -132,218 +132,101 @@ const TestingDating = struct {
 };
 
 const TestingCohortDating = struct {
-    pub const rounds = transition.rounds(.{ .head = .{ .always, error.TestingRead } });
-    pub const round_budget = 2;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = null;
-    pub const cohort: transition.Cohort = .session;
-    pub const writes: []const []const u8 = &.{"session"};
-    pub const Input = struct {
-        session: []const u8,
-        revision: u64,
-        reads: u8 = 1,
-        empty: bool = false,
-        refused: bool = false,
-        squeeze: ?*Store = null,
+    pub const Read = rsql.Read(.{
+        .sql = "SELECT k.id,s.revision," ++ rsql.session_head_columns ++
+            " FROM @keys(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
+        .Args = struct { keys: []const u8 },
+        .Row = struct { id: u64, revision: u64, head: rsql.SessionHead },
+        .cardinality = .{ .at_most = rsql.HeadsRead.capacity },
+    });
+    const positions = 2;
+    const Payload = [@sizeOf(change_ring.Id) + @sizeOf(u64)]u8;
+    pub const writes = .{
+        rsql.SetWrite(.{ .content = @sizeOf(Payload) }),
+        rsql.SetWrite(.{ .update = .{ .table = "session", .column = "label", .guard = "revision" } }),
+        rsql.SetWrite(.{ .update = .{ .table = "session_state", .column = "next_position", .increment = positions, .guard = "next_position" } }),
     };
-    pub const Result = union(enum) { committed: u64, declined };
-    pub const Ordinary = error{TestingFailed};
-    pub const Declined = error{TestingGuard};
-    pub const Guards = Declined;
-    const fails_after_writing = 0;
+    pub const Input = struct { session: change_ring.Id, revision: u64 = 1, expected: ?u64 = null };
+    pub const Failure = error{ TestingFailed, SessionPositionExhausted };
+    pub const Values = struct { first: u64, digest: [32]u8 };
+    pub const Identities = struct { content_id: u64 };
+    pub const Result = u64;
+    pub const Effect = struct { session: change_ring.Id, content_id: u64 };
 
-    input: Input,
-    loaded: TestingRound.head.Result = undefined,
-    again: TestingRound.head.Result = undefined,
-    first: u64 = 0,
-
-    pub fn session(input: *const Input) []const u8 {
-        return input.session;
+    pub fn decide(row: Read.Row, input: Input) transition.Plan(@This()).Decision {
+        if (input.revision == 0) return .{ .failed = error.TestingFailed };
+        if (input.revision != row.revision) return .declined;
+        var claim: store_access.Positions = .{ .head = row.head };
+        const first = claim.take(positions) catch |err| return .{ .failed = err };
+        if (input.expected) |expected| if (first != expected) return .declined;
+        var payload: Payload = undefined;
+        @memcpy(payload[0..input.session.len], &input.session);
+        std.mem.writeInt(u64, payload[input.session.len..], first, .little);
+        return .{ .proceed = .{ .first = first, .digest = protocol.contentDigest(&payload) } };
     }
 
-    pub fn step(t: *TestingCohortDating, r: *transition.Round(TestingCohortDating), ran: ?rounds.At) !transition.Next(TestingCohortDating) {
-        if (ran == null) {
-            const connection = if (t.input.squeeze) |storage| &storage.engine.mysql.state.connection else null;
-            const before = if (connection) |c| c.batchLen() else 0;
-            if (t.input.empty) return .{ .round = .head };
-            for (0..t.input.reads) |n| r.read(TestingRound.head, .{ .session_ref = t.input.session }, if (n == 0) &t.loaded else &t.again);
-            if (t.input.refused) r.read(TestingRound.head, .{ .session_ref = "" }, &t.again);
-            if (connection) |c| c.batch_limit -= c.batchRoom() - (c.batchLen() - before);
-            return .{ .round = .head };
-        }
-        if (t.input.empty) return .{ .done = .declined };
-        const positions = try r.positions(t.loaded.head);
-        t.first = try positions.take(2);
-        const content_id = try r.identity(.content_id);
-        r.write(TestingRound.insert_content, .{ .content_id = content_id, .digest = protocol.contentDigest(t.input.session), .length = t.input.session.len });
-        r.write(TestingRound.date_session, .{ .session = t.loaded.head, .revision = t.input.revision });
-        if (t.input.revision == fails_after_writing) return error.TestingFailed;
-        return .commit;
+    pub fn result(values: Values) Result {
+        return values.first;
     }
 
-    pub fn committed(t: *const TestingCohortDating) Result {
-        return .{ .committed = t.first };
-    }
-
-    pub fn declined(_: *const TestingCohortDating, _: Declined) Result {
-        return .declined;
+    pub fn effect(input: Input, ids: Identities) Effect {
+        return .{ .session = input.session, .content_id = ids.content_id };
     }
 };
 
-fn cohortPositions(storage: *Store, sessions: []const []const u8, into: []u64) !void {
-    for (sessions, into) |session, *position|
-        position.* = try store_testing.queryU64(storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session});
-}
-
-fn sh205_a_cohort_leaves_what_its_members_leave_one_by_one(case: *store_testing.Case, crowded: bool) !void {
+fn planDatingAnswers(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    if (crowded and storage.engine != .mysql) return;
-    const names = [_][]const u8{ "cohort-a", "cohort-b", "cohort-c", "cohort-d", "alone-a", "alone-b", "alone-c", "alone-d" };
-    const width = names.len / 2;
-    var refs: [names.len][]const u8 = undefined;
-    var held: [names.len]@TypeOf(try configureTestSession(&storage, "x")) = undefined;
-    for (names, &held, &refs) |name, *session, *ref| {
-        session.* = try configureTestSession(&storage, name);
-        ref.* = session.slice();
+    const T = TestingCohortDating;
+    const revisions = [_]u64{ 1, 99, 0, 1 };
+    var inputs: [revisions.len]T.Input = undefined;
+    var answers: [revisions.len]transition.Plan(T).Answer = undefined;
+    for (&inputs, revisions, [_][]const u8{ "plan-a", "plan-b", "plan-c", "plan-d" }) |*input, revision, name| {
+        const session = try configureTestSession(&storage, name);
+        input.* = .{ .session = session.slice()[0..input.session.len].*, .revision = revision };
     }
-    const revisions = [width]u64{ 1, 99, TestingCohortDating.fails_after_writing, 1 };
-    var inputs: [width]TestingCohortDating.Input = undefined;
-    for (&inputs, revisions, 0..) |*input, revision, i| input.* = .{
-        .session = undefined,
-        .revision = revision,
-        .reads = if (crowded and i == 1) 2 else 1,
-        .squeeze = if (crowded and i == 0) &storage else null,
-    };
-    var before: [names.len]u64 = undefined;
-    try cohortPositions(&storage, &refs, &before);
+    const ref: []const u8 = &inputs[0].session;
+    const first = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{ref});
+    const before = storage.identities().next.get(.content_id);
     const contents = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
-    const limit = if (storage.engine == .mysql) storage.engine.mysql.state.connection.batch_limit else 0;
-
-    var alone: [width]transition.Members(TestingCohortDating).Answer = undefined;
-    const rounds_alone = storage.testing_content_work.rounds;
-    for (refs[width..], inputs, &alone) |ref, input, *result| {
-        var one: transition.Members(TestingCohortDating) = .{};
-        var own = input;
-        own.session = ref;
-        try std.testing.expect(one.add(own));
-        try transition.applyEach(&storage, TestingCohortDating, &one, .{});
-        if (storage.engine == .mysql) storage.engine.mysql.state.connection.batch_limit = limit;
-        result.* = one.answer(0);
-    }
-    const alone_rounds = storage.testing_content_work.rounds - rounds_alone;
-
-    var together: transition.Members(TestingCohortDating) = .{};
-    for (refs[0..width], inputs) |ref, input| {
-        var own = input;
-        own.session = ref;
-        try std.testing.expect(together.add(own));
-    }
-    try std.testing.expect(!together.add(.{ .session = refs[0], .revision = 1 }));
-    const rounds_together = storage.testing_content_work.rounds;
-    try transition.applyEach(&storage, TestingCohortDating, &together, .{});
-    if (storage.engine == .mysql) storage.engine.mysql.state.connection.batch_limit = limit;
-    const together_rounds = storage.testing_content_work.rounds - rounds_together;
-
-    var after: [names.len]u64 = undefined;
-    try cohortPositions(&storage, &refs, &after);
-    for (0..width) |i| {
-        try std.testing.expectEqual(after[width + i] - before[width + i], after[i] - before[i]);
-        const answered = together.answer(i);
-        if (alone[i]) |result| {
-            try std.testing.expectEqual(std.meta.activeTag(result), std.meta.activeTag(try answered));
-            if (result == .committed) try std.testing.expectEqual(before[i], (try answered).committed);
-        } else |err| try std.testing.expectError(err, answered);
-    }
-    try std.testing.expectEqual(TestingCohortDating.Result.declined, try together.answer(1));
-    try std.testing.expectError(error.TestingFailed, together.answer(2));
-    try std.testing.expectEqual(contents + 4, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
-    if (!case.rerun and !crowded) try std.testing.expectEqual(if (storage.engine.batches()) alone_rounds - (width - 1) else alone_rounds, together_rounds);
-    if (crowded) try std.testing.expect(together_rounds > alone_rounds - (width - 1));
+    try std.testing.expectEqual(inputs.len, try transition.applyGroup(&storage, T, &inputs, &answers, .{}));
+    try std.testing.expectEqual(first, answers[0].verdict.committed);
+    try std.testing.expectEqual(before, answers[0].effect.?.content_id);
+    try std.testing.expect(answers[1].verdict == .declined and answers[1].effect == null);
+    try std.testing.expect(answers[2].verdict.failed == error.TestingFailed and answers[2].effect == null);
+    try std.testing.expectEqual(before + 1, answers[3].effect.?.content_id);
+    try std.testing.expectEqual(before + 2, storage.identities().next.get(.content_id));
+    try std.testing.expectEqual(contents + 2, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
+    try std.testing.expectEqual(first + T.positions, try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{ref}));
     try std.testing.expect(!storage.isFenced());
 }
 
-fn sh205_every_member_reader_settles(case: *store_testing.Case) !void {
+fn planLostRead(case: *store_testing.Case) !void {
+    if (case.engine != .mysql) return;
+    const T = TestingCohortDating;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const shapes = [_]TestingCohortDating.Input{
-        .{ .session = undefined, .revision = 1 },
-        .{ .session = undefined, .revision = 1, .empty = true },
-        .{ .session = undefined, .revision = 1 },
-        .{ .session = undefined, .revision = 1, .reads = 8, .refused = true },
-        .{ .session = undefined, .revision = 1, .refused = true },
-    };
-    const settled = 3;
-    const names = [_][]const u8{ "settle-a", "settle-b", "settle-c", "settle-d", "settle-e", "solo-a", "solo-b", "solo-c" };
-    var refs: [names.len][]const u8 = undefined;
-    var held: [names.len]@TypeOf(try configureTestSession(&storage, "x")) = undefined;
-    for (names, &held, &refs) |name, *session, *ref| {
-        session.* = try configureTestSession(&storage, name);
-        ref.* = session.slice();
+    var inputs: [2]T.Input = undefined;
+    for (&inputs, [_][]const u8{ "lost-a", "lost-b" }) |*input, name| {
+        const ref = try configureTestSession(&storage, name);
+        input.* = .{ .session = ref.slice()[0..input.session.len].* };
     }
-    var before: [names.len]u64 = undefined;
-    try cohortPositions(&storage, &refs, &before);
-
-    var alone: [settled]TestingCohortDating.Result = undefined;
-    for (refs[shapes.len..], shapes[0..settled], &alone) |ref, shape, *result| {
-        var one: transition.Members(TestingCohortDating) = .{};
-        var own = shape;
-        own.session = ref;
-        try std.testing.expect(one.add(own));
-        try transition.applyEach(&storage, TestingCohortDating, &one, .{});
-        result.* = try one.answer(0);
-    }
-    var together: transition.Members(TestingCohortDating) = .{};
-    for (refs[0..shapes.len], shapes) |ref, shape| {
-        var own = shape;
-        own.session = ref;
-        try std.testing.expect(together.add(own));
-    }
-    try transition.applyEach(&storage, TestingCohortDating, &together, .{});
-    for (0..settled) |i| try std.testing.expectEqual(alone[i], try together.answer(i));
-    try std.testing.expectEqual(TestingCohortDating.Result{ .committed = before[0] }, try together.answer(0));
-    try std.testing.expectEqual(TestingCohortDating.Result.declined, try together.answer(1));
-    for (settled..shapes.len) |i| try std.testing.expect(std.meta.isError(together.answer(i)));
-    try std.testing.expect(storage.isFenced());
-
-    var after: [names.len]u64 = undefined;
-    try cohortPositions(&storage, &refs, &after);
-    for (0..settled) |i| try std.testing.expectEqual(after[shapes.len + i] - before[shapes.len + i], after[i] - before[i]);
-    for (settled..shapes.len) |i| try std.testing.expectEqual(before[i], after[i]);
-}
-
-fn sh205_a_lost_shared_message_fails_every_member(case: *store_testing.Case) !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    if (storage.engine != .mysql) return;
-    const names = [_][]const u8{ "lost-a", "lost-b", "lost-c" };
-    var refs: [names.len][]const u8 = undefined;
-    var held: [names.len]@TypeOf(try configureTestSession(&storage, "x")) = undefined;
-    for (names, &held, &refs) |name, *session, *ref| {
-        session.* = try configureTestSession(&storage, name);
-        ref.* = session.slice();
-    }
-    var before: [names.len]u64 = undefined;
-    try cohortPositions(&storage, &refs, &before);
-    var together: transition.Members(TestingCohortDating) = .{};
-    for (refs) |ref| try std.testing.expect(together.add(.{ .session = ref, .revision = 1 }));
+    const contents = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
+    const positions = try store_testing.queryU64(&storage, "SELECT sum(next_position) FROM session_state", .{});
+    var answers: [inputs.len]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
     storage.engine.mysql.state.testing_drop = .next_pass;
-    try transition.applyEach(&storage, TestingCohortDating, &together, .{});
-    for (0..names.len) |i| try std.testing.expect(std.meta.isError(together.answer(i)));
+    try std.testing.expectError(error.StoreConnectionLost, transition.applyGroup(&storage, T, &inputs, &answers, .{}));
+    for (answers) |answer| try std.testing.expect(answer.verdict == .gone and answer.effect == null);
     try storage.close();
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-    var after: [names.len]u64 = undefined;
-    try cohortPositions(&storage, &refs, &after);
-    try std.testing.expectEqualSlices(u64, &before, &after);
+    try std.testing.expectEqual(contents, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
+    try std.testing.expectEqual(positions, try store_testing.queryU64(&storage, "SELECT sum(next_position) FROM session_state", .{}));
 }
 
 const TestingDatingState = struct {
@@ -3238,36 +3121,12 @@ test "SH-206 a key-list read answers each listed key that has a row, in one stat
     }.run);
 }
 
-test "SH-205 a cohort shares its members' read message and leaves the rows they leave one by one, a declined or failed member costing the others nothing" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            try sh205_a_cohort_leaves_what_its_members_leave_one_by_one(case, false);
-        }
-    }.run);
+test "SH-205 plan members take positions and identities in order only when proceeding" {
+    try store_testing.forEachEngine(planDatingAnswers);
 }
 
-test "SH-205 a cohort whose reads overflow the message sends what is bound and restarts the member that did not fit, leaving the rows its members leave one by one" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            try sh205_a_cohort_leaves_what_its_members_leave_one_by_one(case, true);
-        }
-    }.run);
-}
-
-test "SH-205 every cohort member's reads settle once: an empty round answers, and a refused bind, also after the member's own flush, fences without costing earlier members their rows" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            try sh205_every_member_reader_settles(case);
-        }
-    }.run);
-}
-
-test "SH-205 a shared message the server never answers fails every member, so none commits on a read it did not get" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            try sh205_a_lost_shared_message_fails_every_member(case);
-        }
-    }.run);
+test "SH-205 plan publishes nothing when the server loses the keyed read" {
+    try store_testing.forEachEngine(planLostRead);
 }
 
 test "SH-5 concurrent commands derive distinct ranks; a reused SQLite savepoint keeps earlier writes, and a MySQL Access that sent writes in a group rolls the group back" {

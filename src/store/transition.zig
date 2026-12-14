@@ -618,7 +618,7 @@ pub fn Members(comptime T: type) type {
             const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
             defer if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), self.len, trips);
             entry.store.headsRead().* = .{};
-            if (self.len > 1) store_core.holdCommit(entry.store);
+            if (self.len > 1) entry.store.holdCommit();
             self.read(entry, faults);
             defer self.release();
             for (0..self.len) |i| self.answers[i] = entry.finishTransaction(T.Ordinary, faults, self.settle(entry, i, faults));
@@ -741,12 +741,6 @@ pub fn Members(comptime T: type) type {
     };
 }
 
-pub fn applyEach(self: *Store, comptime T: type, members: *Members(T), faults: Faults) error{StoreFenced}!void {
-    const entry = try store_core.enter(self, .fromControl(faults.control_trace));
-    defer entry.release();
-    members.run(&entry, faults);
-}
-
 const Session = @import("../change_ring.zig").Id;
 
 pub const Key = struct {
@@ -766,8 +760,13 @@ const Selection = struct {
     indices: [rsql.HeadsRead.capacity]usize = undefined,
     len: usize = 0,
 
-    fn slice(self: *const Selection) []const usize {
+    pub fn slice(self: *const Selection) []const usize {
         return self.indices[0..self.len];
+    }
+
+    pub fn orderedPrefix(self: *const Selection) usize {
+        for (self.slice(), 0..) |index, ordinal| if (index != ordinal) return ordinal;
+        return self.len;
     }
 };
 
@@ -781,4 +780,144 @@ pub fn form(ready: []const Key, cap: usize, credit: usize) Selection {
         selected.len += 1;
     }
     return selected;
+}
+
+const KeyList = struct {
+    bytes: [2 + rsql.HeadsRead.capacity * (20 + 64 + 6)]u8 = undefined,
+    end: usize = 0,
+    count: usize = 0,
+
+    fn add(list: *KeyList, id: u64, key: []const u8) void {
+        const pair = std.fmt.bufPrint(list.bytes[list.end..], "{c}[{d},\"{s}\"]", .{ @as(u8, if (list.count == 0) '[' else ','), id, key }) catch unreachable;
+        list.end += pair.len;
+        list.count += 1;
+    }
+
+    fn json(list: *KeyList) []const u8 {
+        std.debug.assert(list.count > 0);
+        list.bytes[list.end] = ']';
+        return list.bytes[0 .. list.end + 1];
+    }
+};
+
+pub fn Plan(comptime T: type) type {
+    comptime {
+        rsql.checkPlanRead(T.Read);
+        for (T.writes) |S| if (!rsql.isSetWrite(S)) @compileError("plan writes are generated set statements");
+    }
+    return struct {
+        const Self = @This();
+        const Writer = store_access.EdgeAccess(.write, error{SetCountMiss});
+        pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure };
+        pub const Answer = struct {
+            verdict: union(enum) { committed: T.Result, declined, gone, failed: T.Failure },
+            effect: ?T.Effect = null,
+        };
+        pub const Options = struct {
+            cap: usize = cohort_max,
+            credit: usize = cohort_max,
+            faults: Faults = .{},
+            testing: if (builtin.is_test) ?struct {
+                context: *anyopaque,
+                afterRead: *const fn (*anyopaque, *Store, []const T.Input) anyerror!void,
+                force_conflict: bool = false,
+            } else void = if (builtin.is_test) null else {},
+        };
+
+        rows: T.Read.Result = undefined,
+        found: [cohort_max]?*const T.Read.Row = @splat(null),
+        answers: [cohort_max]Answer = undefined,
+        lists: [T.writes.len]KeyList = @splat(.{}),
+
+        fn read(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, writer: *Writer) !void {
+            var keys: KeyList = .{};
+            for (inputs, 0..) |input, i| {
+                if (!@import("../session_id.zig").valid(&input.session)) return error.InvalidSession;
+                keys.add(i, &input.session);
+            }
+            var reader = store_access.EdgeAccess(.read, error{}).open(entry);
+            defer reader.deinit();
+            reader.readHeadsFor(writer);
+            reader.read(T.Read, .{ .keys = keys.json() }, &plan.rows);
+            try reader.run();
+            for (plan.rows.slice()) |*row| {
+                if (row.id >= inputs.len or plan.found[row.id] != null) return error.CorruptStore;
+                if (!std.mem.eql(u8, &row.head.ref, &inputs[row.id].session)) return error.CorruptStore;
+                plan.found[row.id] = row;
+            }
+        }
+
+        fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer) !bool {
+            try plan.read(entry, inputs, writer);
+            if (builtin.is_test) if (options.testing) |hook| try hook.afterRead(hook.context, entry.store, inputs);
+            var count: usize = 0;
+            for (inputs, 0..) |input, i| {
+                const answer = &plan.answers[i];
+                const row = plan.found[i] orelse {
+                    answer.* = .{ .verdict = .gone };
+                    continue;
+                };
+                switch (T.decide(row.*, input)) {
+                    .gone => answer.* = .{ .verdict = .gone },
+                    .declined => answer.* = .{ .verdict = .declined },
+                    .failed => |err| answer.* = .{ .verdict = .{ .failed = err } },
+                    .proceed => |values| {
+                        var issued: T.Identities = undefined;
+                        inline for (comptime std.meta.fieldNames(T.Identities)) |name| {
+                            @field(issued, name) = try writer.identity(@field(store_core.Identity, name));
+                        }
+                        entry.store.touched.touch(&row.head.ref, row.head.workspace_key.get());
+                        inline for (T.writes, &plan.lists) |S, *list| switch (S.made_from) {
+                            .update => |u| list.add(if (@hasField(T.Read.Row, u.guard)) @field(row, u.guard) else @field(row.head, u.guard).get(), &row.head.ref),
+                            .content => list.add(issued.content_id, &std.fmt.bytesToHex(values.digest, .lower)),
+                        };
+                        answer.* = .{ .verdict = .{ .committed = T.result(values) }, .effect = T.effect(input, issued) };
+                        count += 1;
+                    },
+                }
+            }
+            if (count == 0) return false;
+            inline for (T.writes, &plan.lists) |S, *list| writer.writeCount(S, .{ .keys = list.json() }, count);
+            try writer.run();
+            return true;
+        }
+
+        fn run(entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) !usize {
+            var keys: [cohort_max]Key = undefined;
+            const window = inputs[0..@min(inputs.len, keys.len)];
+            for (window, 0..) |input, i| keys[i] = .{ .session = input.session };
+            const cap = if (entry.store.runsAlone()) @min(options.cap, 1) else options.cap;
+            const selected = form(keys[0..window.len], cap, options.credit);
+            var width = selected.orderedPrefix();
+            if (builtin.is_test) if (options.testing) |hook| {
+                if (hook.force_conflict) width = @min(window.len, cap, options.credit);
+            };
+            if (width == 0) return 0;
+            std.debug.assert(answers.len >= width);
+            var retried = false;
+            while (true) {
+                var plan: Self = .{};
+                var writer = Writer.open(entry);
+                defer writer.deinit();
+                const save = plan.stage(entry, window[0..width], options, &writer) catch |err| {
+                    try writer.abandon(options.faults);
+                    if (err != error.SetCountMiss and err != error.StatementFailed) return err;
+                    if (retried and width == 1) return err;
+                    entry.store.groupRolledBack(if (retried) .repeated else .first);
+                    if (entry.store.runsAlone()) width = 1;
+                    retried = true;
+                    continue;
+                };
+                if (save) try writer.end(options.faults, writer.commit());
+                @memcpy(answers[0..width], plan.answers[0..width]);
+                return width;
+            }
+        }
+    };
+}
+
+pub fn applyGroup(self: *Store, comptime T: type, ready: []const T.Input, answers: []Plan(T).Answer, options: Plan(T).Options) !usize {
+    const entry = try store_core.enter(self, .fromControl(options.faults.control_trace));
+    defer entry.release();
+    return entry.finish(error{}, Plan(T).run(&entry, ready, answers, options));
 }

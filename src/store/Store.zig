@@ -745,7 +745,7 @@ pub const Store = struct {
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
             .announcements = self.identities().admitted_len,
-            .alone = self.loss().loop_alone.load(.acquire) or self.loss().redo_alone,
+            .alone = self.runsAlone(),
         };
     }
 
@@ -792,6 +792,21 @@ pub const Store = struct {
 
     pub fn noteCohort(self: *Store, name: []const u8, members: usize, trips_before: u64) void {
         if (self.engine == .mysql) self.engine.mysql.noteCohort(name, members, trips_before);
+    }
+
+    pub fn runsAlone(self: *Store) bool {
+        return self.loss().loop_alone.load(.acquire) or self.loss().redo_alone;
+    }
+
+    pub fn groupRolledBack(self: *Store, replay: enum { first, repeated, held }) void {
+        switch (replay) {
+            .first => {},
+            .repeated, .held => self.loss().redo_alone = true,
+        }
+    }
+
+    pub fn holdCommit(self: *Store) void {
+        armRerun(self, false);
     }
 
     pub fn passAlone(self: *Store, alone: bool) void {
@@ -3498,10 +3513,6 @@ pub fn announce(self: *Store, announcement: Announcement) void {
     }
 }
 
-pub fn holdCommit(self: *Store) void {
-    if (self.engine == .mysql) self.engine.mysql.state.armed = false;
-}
-
 fn armRerun(context: *anyopaque, on: bool) void {
     const self: *Store = @ptrCast(@alignCast(context));
     if (self.engine == .mysql) self.engine.mysql.state.armed = on and !write_batch.outlived(self.batch);
@@ -3565,7 +3576,7 @@ fn settleBatch(context: *anyopaque) Queue.Settlement {
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
     if (self.engine == .mysql and self.engine.mysql.rewinds()) {
-        if (self.engine.mysql.rolledBackGroup()) self.loss().redo_alone = true;
+        if (self.engine.mysql.rolledBackGroup()) self.groupRolledBack(.held);
         self.loss().rewind_pending = true;
         self.loss().redo.store(true, .release);
         return err;
