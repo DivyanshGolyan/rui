@@ -117,7 +117,7 @@ pub const Group = struct {
 
 pub fn transitionName(comptime T: type) []const u8 {
     const full = @typeName(T);
-    const plain = full[0 .. comptime std.mem.indexOfScalar(u8, full, '(') orelse full.len];
+    const plain = full[0..comptime std.mem.indexOfScalar(u8, full, '(') orelse full.len];
     const start = if (comptime std.mem.lastIndexOfScalar(u8, plain, '.')) |dot| dot + 1 else 0;
     return full[start..];
 }

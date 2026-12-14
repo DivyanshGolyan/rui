@@ -168,9 +168,9 @@ class WireCostTest(unittest.TestCase):
         widths = [[8, 2] + [0] * 16, [5, 3, 1, 1] + [0] * 14, [0] * 5 + [6, 4] + [0] * 11]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / '77.mysql'
-            path.write_bytes(record(0, 0, empty, [slot('Admit', 1, 1, [0, 0])], started=False))
+            path.write_bytes(record(0, 0, empty, [slot('Admit', 1, 1, [0, 1])], started=False))
             before = mysql_cost.read_wire(Path(tmp), 77)
-            path.write_bytes(record(2, 1, widths, [slot('Admit', 6, 11, [1, 5]), slot('SettleAttempt', 4, 8, [0, 0, 2])]))
+            path.write_bytes(record(2, 1, widths, [slot('Admit', 6, 11, [0, 6]), slot('SettleAttempt', 4, 8, [0, 0, 2])]))
             after = mysql_cost.read_wire(Path(tmp), 77)
             cost = mysql_cost.wire_delta(before, after, 5, 10)
             self.assertEqual(cost['transitions']['Admit'], {'runs': 5, 'trips': 10, 'runs_per_pass': [0, 5] + [0] * 16})
@@ -183,12 +183,12 @@ class WireCostTest(unittest.TestCase):
             self.assertEqual((row['ready_bash_admission_p50'], row['ready_bash_admission_p95']), (5, 6))
             self.assertEqual(row['trips_SettleAttempt_per_call'], 1.6)
             self.assertEqual(row['same_pass_SettleAttempt_p95'], 2)
-            self.assertEqual(row['trips_outside_transitions_per_call'], 4.4)
+            self.assertEqual(row['trips_outside_transitions_per_call'], 4.6)
             moved = record(2, 1, widths, [slot('Other', 6, 11, [1, 5])])
             path.write_bytes(moved)
             with self.assertRaisesRegex(ValueError, 'slots changed'):
                 mysql_cost.wire_delta(before, mysql_cost.read_wire(Path(tmp), 77), 5, 10)
             uneven = [widths[0], widths[1][:-1] + [1], widths[2]]
-            path.write_bytes(record(2, 1, uneven, [slot('Admit', 6, 11, [1, 5])]))
+            path.write_bytes(record(2, 1, uneven, [slot('Admit', 6, 11, [0, 6])]))
             with self.assertRaisesRegex(ValueError, 'reconcile with passes'):
                 mysql_cost.wire_delta(before, mysql_cost.read_wire(Path(tmp), 77), 5, 10)
