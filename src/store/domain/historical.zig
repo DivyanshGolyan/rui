@@ -230,6 +230,7 @@ pub const RequestPage = struct {
     ahead: ToolsAhead = .none,
     output_parts: ?OutputPartCursor = null,
     compound_inputs: ?bool = null,
+    session_head: ?rsql.SessionHead = null,
     message_cursor: ?Mapped(content_parts.Cursor) = null,
 
     pub const ToolsAhead = enum { none, declared, all };
@@ -453,7 +454,7 @@ pub const RequestPage = struct {
     }
 
     pub fn recordPrefixSeal(self: *RequestPage, seal: *const PrefixSeal) !void {
-        std.debug.assert(self.active);
+        std.debug.assert(self.active and self.session_head != null);
         _ = try self.ask(.{ .record_seal = seal.* });
     }
 
@@ -780,7 +781,7 @@ const SettingsRow = struct {
     member_count: u64,
     provider_count: u64,
     provider: connection.Name,
-    session_ref: *Bounded(session_id.max_reference_bytes),
+    session: rsql.SessionHead,
     parent_ref: ?Bounded(session_id.max_reference_bytes),
     workspace: *Bounded(workspace_path.max_bytes),
     compaction_trigger: ?u64,
@@ -815,7 +816,7 @@ fn historicalSettings(comptime first: bool) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT " ++ model_settlement_domain.standing_columns ++ ",r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
-            tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
+            tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider," ++ rsql.session_head_columns ++ ",s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
             operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
             "o.starting_effort,state.prefix_seal," ++
             content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
@@ -823,7 +824,7 @@ fn historicalSettings(comptime first: bool) type {
             content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++
             (if (first) "," ++ boundaryColumns(compound_oracle_sql) else " ") ++
             "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state state ON state.session_ref=o.session_ref " ++
-            "JOIN session_revision r ON r.session_ref=o.session_ref " ++
+            "JOIN session_state s_state ON s_state.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
             "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
             content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
             content_domain.Field.join("summary_instructions", "r.compaction_instructions_content_id") ++
@@ -892,7 +893,7 @@ const ReadAhead = struct {
             .declared => null,
             .all => .{ .set = from.tool_set, .position = 0 },
         };
-        ahead.batch.queue(a, view, from.keys, walk, from.after_position);
+        ahead.batch.queue(a, view, from.keys, walk, from.after_position, .scan);
     }
 
     fn settle(ahead: *const ReadAhead, view: *RequestPage) void {
@@ -957,7 +958,6 @@ pub const SettingsRead = struct {
             fn queue(visitor: *@This(), read: *SettingsRead, a: anytype) void {
                 const row = read.view.page.?.decoded(Row);
                 row.model = &read.out.model;
-                row.session_ref = &read.out.session;
                 row.workspace = &read.out.workspace;
                 visitor.* = .{ .decoded = row, .owner = read };
                 reads_domain.readRow(a, statement, .{ .operation = read.view.binding.operation_id }, visitor);
@@ -981,6 +981,8 @@ pub const SettingsRead = struct {
         const view = read.view;
         const out = read.out;
         const page = view.page.?;
+        out.session.set(&row.session.ref) catch return error.CorruptStore;
+        view.session_head = row.session;
         read.standing = .{
             .turn_id = row.turn_id,
             .attempt_ordinal = row.attempt_ordinal,
@@ -1082,7 +1084,7 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
         },
         .prefix_seal => .{ .prefix_seal = try @call(.never_inline, readPrefixSeal, .{ self, page.binding }) },
         .record_seal => |*seal| answer: {
-            try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, seal });
+            try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, page.session_head.?, seal });
             break :answer .record_seal;
         },
         .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
@@ -1147,32 +1149,35 @@ fn decodePrefixSeal(encoded: ?[prefix_seal.encoded_bytes]u8) error{CorruptStore}
 }
 
 const record_prefix_seal = rsql.Write(.{
-    .sql = "UPDATE session_state SET prefix_seal=?2 WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, seal: [prefix_seal.encoded_bytes]u8 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    .sql = "UPDATE session_state SET prefix_seal=?2 WHERE session_ref=@session(?1) AND open_turn_id=?3 AND open_call_id=?4",
+    .Args = struct { session: rsql.SessionHead, seal: [prefix_seal.encoded_bytes]u8, turn_id: u64, operation_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
+});
+
+const sealed_session = rsql.Write(.{
+    .sql = "UPDATE session SET label=label WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
 pub const RecordSeal = struct {
-    pub const rounds = transition.rounds(.{ .attempt = .{ .always, error.OperationReadFailed } });
-    pub const round_budget = 2;
+    pub const rounds = transition.rounds(.{});
+    pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { binding: AttemptBinding, seal: *const PrefixSeal };
+    pub const Input = struct { binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal };
     pub const Result = void;
-    pub const Ordinary = store_core.Ordinary.attempt_binding;
-    pub const Guards = error{};
+    pub const Ordinary = error{StaleAttemptBinding};
+    pub const Guards = error{StaleAttemptBinding};
     pub const Declined = error{};
 
     input: Input,
-    attempt: model_settlement_domain.AttemptSession = .{},
 
     pub fn step(t: *RecordSeal, r: *transition.Round(RecordSeal), ran: ?rounds.At) !transition.Next(RecordSeal) {
-        if (ran == null) {
-            t.attempt.queue(r, t.input.binding);
-            return .{ .round = .attempt };
-        }
-        const session = try t.attempt.session(t.input.binding);
-        r.write(record_prefix_seal, .{ .session = session, .seal = t.input.seal.encode() });
+        std.debug.assert(ran == null);
+        const binding = t.input.binding;
+        r.write(sealed_session, .{ .session = t.input.session });
+        r.write(record_prefix_seal, .{ .session = t.input.session, .seal = t.input.seal.encode(), .turn_id = binding.turn_id, .operation_id = binding.operation_id });
         return .commit;
     }
 
@@ -1385,103 +1390,132 @@ const item_consistent_sql = store_schema.oneOf("owner.resolution_code", &accepte
 
 const entry_consistent_sql = "(e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ "))";
 
-const historical_entries = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 WHEN 6 THEN 3 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",r.model,r.provider,r.codec,e.item_kind," ++
+/// MySQL: a sorted UNION ALL under LIMIT joins every column of every row past `after` before it sorts, so a page
+/// from the start of a long history reads the whole history. `seek` picks the page's positions first and joins
+/// columns for those rows only; `scan` stays cheaper when few rows follow, as on a read-ahead from the remembered tail.
+const Paging = enum { scan, seek };
+
+const entry_from = "FROM model_call current JOIN conversation_entry e ON e.session_ref=current.session_ref LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id ";
+const entry_where = "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<current.admission_position " ++
+    "AND ((e.entry_kind IN (1,2,4,5) AND (e.entry_kind IN (2,5) OR e.session_position>?3 OR e.session_position=?4" ++
+    " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ")) OR (e.entry_kind IN (3,6) AND " ++ servedItemSql("?3", "?5") ++ ") " ++
+    "OR (e.entry_kind=7 AND owner.admission_position>?3)) ";
+const entry_columns_joins = "LEFT JOIN turn owner_turn ON owner_turn.turn_id=owner.turn_id " ++
+    "LEFT JOIN session_revision r ON e.entry_kind IN (3,6) AND r.session_ref=owner.session_ref AND r.revision=owner.settings_revision " ++
+    content_domain.Field.join("content", "e.content_id") ++ itemFieldJoins();
+const call_from = "FROM model_call current JOIN model_call earlier ON earlier.session_ref=current.session_ref " ++
+    "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision ";
+const call_where = "WHERE current.operation_id=?1 AND earlier.admission_position>?2 AND earlier.admission_position<current.admission_position " ++
+    "AND (earlier.admission_position>?3 OR earlier.operation_id=?5) ";
+const page_limit = std.fmt.comptimePrint("LIMIT {d}", .{entry_batch});
+
+fn entriesSql(comptime paging: Paging) []const u8 {
+    const pages = switch (paging) {
+        .scan => "",
+        .seek => "WITH page_entries AS (SELECT e.session_position AS page_position " ++ entry_from ++ entry_where ++ "ORDER BY e.session_position " ++ page_limit ++ ")," ++
+            "page_calls AS (SELECT earlier.operation_id AS page_operation " ++ call_from ++ call_where ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ") ",
+    };
+    const entries = switch (paging) {
+        .scan => entry_from ++ entry_columns_joins ++ entry_where,
+        .seek => "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
+            "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++
+            "LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id " ++ entry_columns_joins,
+    };
+    const calls = switch (paging) {
+        .scan => call_from ++ call_where,
+        .seek => "FROM page_calls JOIN model_call earlier ON earlier.operation_id=page_calls.page_operation JOIN model_call current ON current.operation_id=?1 " ++
+            "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision ",
+    };
+    return pages ++ "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 WHEN 6 THEN 3 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",r.model,r.provider,r.codec,e.item_kind," ++
         "CASE WHEN e.entry_kind IN (3,6) THEN " ++ item_consistent_sql ++ " WHEN e.entry_kind=7 THEN owner.session_ref=e.session_ref AND " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ " ELSE " ++ entry_consistent_sql ++ " END AS consistent," ++
         "(SELECT m.sender_session_ref FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",CASE WHEN e.entry_kind=7 THEN e.source_operation_id END AS group_source," ++
         "e.source_operation_id AS operation_id,e.source_item_ordinal AS item_ordinal,e.item_phase AS phase,e.item_omits_reasoning_text AS replay_omits_reasoning_text,e.item_part_count AS part_count,e.item_parts," ++
         "(SELECT p.first_ordinal FROM model_output_page p WHERE p.operation_id=e.source_operation_id AND p.item_ordinal=e.source_item_ordinal ORDER BY p.first_ordinal DESC LIMIT 1) AS last_page," ++
-        content_domain.emptyPrivateId("?7") ++ " AS empty_bag_id" ++ itemFieldColumns() ++ " " ++
-        "FROM model_call current JOIN conversation_entry e ON e.session_ref=current.session_ref " ++
-        "LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id " ++
-        "LEFT JOIN turn owner_turn ON owner_turn.turn_id=owner.turn_id " ++
-        "LEFT JOIN session_revision r ON e.entry_kind IN (3,6) AND r.session_ref=owner.session_ref AND r.revision=owner.settings_revision " ++
-        content_domain.Field.join("content", "e.content_id") ++ itemFieldJoins() ++
-        "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<current.admission_position " ++
-        "AND ((e.entry_kind IN (1,2,4,5) AND (e.entry_kind IN (2,5) OR e.session_position>?3 OR e.session_position=?4" ++
-        " OR " ++ history_floor_domain.firstMessageSkillSql("e", "?4") ++ ")) OR (e.entry_kind IN (3,6) AND " ++ servedItemSql("?3", "?5") ++ ") " ++
-        "OR (e.entry_kind=7 AND owner.admission_position>?3)) UNION ALL " ++
+        content_domain.emptyPrivateId("?7") ++ " AS empty_bag_id" ++ itemFieldColumns() ++ " " ++ entries ++ "UNION ALL " ++
         "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.session_ref", "earlier.tool_set_id", "earlier.admission_position", "?6") ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
-        nullColumns(3 + 6 * item_fields.len) ++ " " ++
-        "FROM model_call current JOIN model_call earlier ON earlier.session_ref=current.session_ref " ++
-        "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision " ++
-        "WHERE current.operation_id=?1 AND earlier.admission_position>?2 AND earlier.admission_position<current.admission_position " ++
-        "AND (earlier.admission_position>?3 OR earlier.operation_id=?5) " ++
-        std.fmt.comptimePrint("ORDER BY 1 LIMIT {d}", .{entry_batch}),
-    .Args = struct { operation: u64, after: u64, floor: u64, first_message: u64, base: u64, anchor: u64, empty_digest: [32]u8 },
-    .Row = struct {
-        session_position: rsql.Positive,
-        entry_kind: u8,
-        content_ref: ?rsql.Positive,
-        content_length: ?u64,
-        content_digest: ?[32]u8,
-        content_private: ?bool,
-        content_form: ?u8,
-        model: ?Bounded(model_capability.max_model_bytes),
-        provider: ?connection.Name,
-        codec: ?provider_name.Codec,
-        item_kind: ?u8,
-        consistent: ?bool,
-        sender: ?Bounded(session_id.max_reference_bytes),
-        source_action: ?rsql.Positive,
-        source_session: ?Bounded(session_id.bytes),
-        effort: ?model_capability.ReasoningEffort,
-        source_ordinal: ?rsql.Positive,
-        tool_set_id: ?rsql.Positive,
-        declares: ?bool,
-        bytes: ?InlineBytes,
-        group_source: ?rsql.Positive,
-        operation_id: ?rsql.Positive,
-        item_ordinal: ?u64,
-        phase: ?u8,
-        replay_omits_reasoning_text: ?bool,
-        part_count: ?u64,
-        item_parts: ?PackedPage,
-        last_page: ?u64,
-        empty_bag_id: ?rsql.Positive,
-        bag_ref: ?rsql.Positive,
-        bag_length: ?u64,
-        bag_digest: ?[32]u8,
-        bag_private: ?bool,
-        bag_form: ?u8,
-        bag_bytes: ?InlineBytes,
-        name_ref: ?rsql.Positive,
-        name_length: ?u64,
-        name_digest: ?[32]u8,
-        name_private: ?bool,
-        name_form: ?u8,
-        name_bytes: ?InlineBytes,
-        call_id_ref: ?rsql.Positive,
-        call_id_length: ?u64,
-        call_id_digest: ?[32]u8,
-        call_id_private: ?bool,
-        call_id_form: ?u8,
-        call_id_bytes: ?InlineBytes,
-        arguments_ref: ?rsql.Positive,
-        arguments_length: ?u64,
-        arguments_digest: ?[32]u8,
-        arguments_private: ?bool,
-        arguments_form: ?u8,
-        arguments_bytes: ?InlineBytes,
-        part_text_ref: ?rsql.Positive,
-        part_text_length: ?u64,
-        part_text_digest: ?[32]u8,
-        part_text_private: ?bool,
-        part_text_form: ?u8,
-        part_text_bytes: ?InlineBytes,
-        part_bag_ref: ?rsql.Positive,
-        part_bag_length: ?u64,
-        part_bag_digest: ?[32]u8,
-        part_bag_private: ?bool,
-        part_bag_form: ?u8,
-        part_bag_bytes: ?InlineBytes,
-    },
-    .cardinality = .each,
-    .compound = true,
-});
+        nullColumns(3 + 6 * item_fields.len) ++ " " ++ calls ++ "ORDER BY 1 " ++ page_limit;
+}
+
+fn HistoricalEntries(comptime paging: Paging) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = entriesSql(paging),
+        .Args = struct { operation: u64, after: u64, floor: u64, first_message: u64, base: u64, anchor: u64, empty_digest: [32]u8 },
+        .Row = EntryRow,
+        .cardinality = .each,
+        .compound = true,
+    });
+}
+
+const EntryRow = struct {
+    session_position: rsql.Positive,
+    entry_kind: u8,
+    content_ref: ?rsql.Positive,
+    content_length: ?u64,
+    content_digest: ?[32]u8,
+    content_private: ?bool,
+    content_form: ?u8,
+    model: ?Bounded(model_capability.max_model_bytes),
+    provider: ?connection.Name,
+    codec: ?provider_name.Codec,
+    item_kind: ?u8,
+    consistent: ?bool,
+    sender: ?Bounded(session_id.max_reference_bytes),
+    source_action: ?rsql.Positive,
+    source_session: ?Bounded(session_id.bytes),
+    effort: ?model_capability.ReasoningEffort,
+    source_ordinal: ?rsql.Positive,
+    tool_set_id: ?rsql.Positive,
+    declares: ?bool,
+    bytes: ?InlineBytes,
+    group_source: ?rsql.Positive,
+    operation_id: ?rsql.Positive,
+    item_ordinal: ?u64,
+    phase: ?u8,
+    replay_omits_reasoning_text: ?bool,
+    part_count: ?u64,
+    item_parts: ?PackedPage,
+    last_page: ?u64,
+    empty_bag_id: ?rsql.Positive,
+    bag_ref: ?rsql.Positive,
+    bag_length: ?u64,
+    bag_digest: ?[32]u8,
+    bag_private: ?bool,
+    bag_form: ?u8,
+    bag_bytes: ?InlineBytes,
+    name_ref: ?rsql.Positive,
+    name_length: ?u64,
+    name_digest: ?[32]u8,
+    name_private: ?bool,
+    name_form: ?u8,
+    name_bytes: ?InlineBytes,
+    call_id_ref: ?rsql.Positive,
+    call_id_length: ?u64,
+    call_id_digest: ?[32]u8,
+    call_id_private: ?bool,
+    call_id_form: ?u8,
+    call_id_bytes: ?InlineBytes,
+    arguments_ref: ?rsql.Positive,
+    arguments_length: ?u64,
+    arguments_digest: ?[32]u8,
+    arguments_private: ?bool,
+    arguments_form: ?u8,
+    arguments_bytes: ?InlineBytes,
+    part_text_ref: ?rsql.Positive,
+    part_text_length: ?u64,
+    part_text_digest: ?[32]u8,
+    part_text_private: ?bool,
+    part_text_form: ?u8,
+    part_text_bytes: ?InlineBytes,
+    part_bag_ref: ?rsql.Positive,
+    part_bag_length: ?u64,
+    part_bag_digest: ?[32]u8,
+    part_bag_private: ?bool,
+    part_bag_form: ?u8,
+    part_bag_bytes: ?InlineBytes,
+};
 
 fn declarationAnchor(keys: Keys) u64 {
     const anchor = keys.anchor orelse 0;
@@ -1527,10 +1561,10 @@ const anchored = struct {
 
 const EntryBatch = struct {
     view: *RequestPage,
-    decoded: *historical_entries.Row,
+    decoded: *EntryRow,
     failure: ?error{CorruptStore} = null,
 
-    pub fn visit(batch: *EntryBatch, row: *const historical_entries.Row) bool {
+    pub fn visit(batch: *EntryBatch, row: *const EntryRow) bool {
         const view = batch.view;
         view.entries[view.entries_end] = historicalEntry(view, row) catch |err| {
             batch.failure = err;
@@ -1580,7 +1614,7 @@ const BatchRead = struct {
         .{ set_tools, error.CorruptStore },
     };
 
-    fn queue(read: *BatchRead, a: anytype, view: *RequestPage, keys: Keys, walk: ?Page.ToolWalk, after_position: u64) void {
+    fn queue(read: *BatchRead, a: anytype, view: *RequestPage, keys: Keys, walk: ?Page.ToolWalk, after_position: u64, comptime paging: Paging) void {
         const page = view.page.?;
         view.entries_next = 0;
         view.entries_end = 0;
@@ -1590,8 +1624,8 @@ const BatchRead = struct {
         page.parts_next = 0;
         page.parts_end = 0;
         const operation = view.binding.operation_id;
-        read.entries = .{ .view = view, .decoded = page.decoded(historical_entries.Row) };
-        a.readEach(historical_entries, .{
+        read.entries = .{ .view = view, .decoded = page.decoded(EntryRow) };
+        a.readEach(HistoricalEntries(paging), .{
             .operation = operation,
             .after = after_position,
             .floor = keys.floor,
@@ -1623,7 +1657,7 @@ const BatchRead = struct {
 fn nextOrdinaryHistoricalEntry(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const HistoricalEntry {
     if (!needsBatch(view, after_position)) return bufferedEntry(view, after_position);
     var read: BatchRead = undefined;
-    read.queue(a, view, keysOf(view), view.aheadWalk(), after_position);
+    read.queue(a, view, keysOf(view), view.aheadWalk(), after_position, .seek);
     store_access.runNamed(a, BatchRead.corrupt, error.HistoricalEntryReadFailed) catch |err| {
         read.discard(view);
         return err;
@@ -1698,7 +1732,7 @@ const Page = struct {
 
     const arena_bytes = 128 * 1024;
 
-    const rows = .{ historical_settings.Row, SettingsRow, historical_entries.Row, part_content.Row, overflow_page.Row, ToolRow, group_results.Row };
+    const rows = .{ historical_settings.Row, SettingsRow, EntryRow, part_content.Row, overflow_page.Row, ToolRow, group_results.Row };
     const row_align = 16;
     const row_bytes = bytes: {
         var most: usize = 0;
@@ -1988,7 +2022,7 @@ const Page = struct {
     }
 };
 
-fn historicalEntry(view: *RequestPage, row: *const historical_entries.Row) error{CorruptStore}!HistoricalEntry {
+fn historicalEntry(view: *RequestPage, row: *const EntryRow) error{CorruptStore}!HistoricalEntry {
     const kind: HistoricalEntryKind = switch (row.entry_kind) {
         1 => .user,
         2 => .instruction,

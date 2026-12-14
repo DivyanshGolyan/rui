@@ -1676,6 +1676,7 @@ test "FeedView open grouped step row keeps its selection background under the po
     for ([_]bool{ false, true }) |colour| {
         const window = try testWindow();
         defer std.testing.allocator.destroy(window);
+        defer window.deinit();
         try window.append(&.{
             .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
             .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
@@ -1683,7 +1684,7 @@ test "FeedView open grouped step row keeps its selection background under the po
             .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
-        try window.tools.setOpen(.{ .position = 30 }, true);
+        try window.tools.set(.{ .position = 30 }, .{ .open = true });
         var anchor: Feed = .{};
         var unused: u8 = 0;
         var view: Self = .{
@@ -1757,6 +1758,7 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
             const place_doc = if (open) open_doc else closed_doc;
             const window = try testWindow();
             defer std.testing.allocator.destroy(window);
+            defer window.deinit();
             var place: viewport.Sized(256, true) = .{};
             try place.append(place_doc);
             try place.prepare();
@@ -1770,7 +1772,7 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
                 .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
             });
             try window.toggleGroup(.{ .position = 20 });
-            if (open) try window.tools.setOpen(.{ .position = 20 }, true);
+            if (open) try window.tools.set(.{ .position = 20 }, .{ .open = true });
             var anchor: Feed = .{};
             var unused: u8 = 0;
             var view: Self = .{
@@ -1895,6 +1897,7 @@ test "FeedView steps fold: a click anywhere on a group's or step's heading row f
     };
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
+    defer window.deinit();
     const fold = @import("tool_fold.zig");
     var read: viewport.Sized(256, true) = .{};
     try read.append(fold.heading_marker ++ "Read the project configuration file\n");
@@ -1986,6 +1989,7 @@ test "FeedView an open step folds from anywhere on its heading row through the h
     const R = View.Mark.reset;
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
+    defer window.deinit();
     var read: viewport.Sized(256, true) = .{};
     try read.append(fold.heading_marker ++ "Read b.zig\n");
     try read.prepare();
@@ -2010,7 +2014,7 @@ test "FeedView an open step folds from anywhere on its heading row through the h
         .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     });
     try window.toggleGroup(.{ .position = 20 });
-    try window.tools.setOpen(.{ .position = 30 }, true);
+    try window.tools.set(.{ .position = 30 }, .{ .open = true });
     var anchor: Feed = .{};
     var actions: Actions = .{};
     var view: Self = .{
@@ -2160,6 +2164,7 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     const fold = @import("tool_fold.zig");
     const window = try testWindow();
     defer gpa.destroy(window);
+    defer window.deinit();
     var read: viewport.Sized(256, true) = .{};
     try read.append(fold.heading_marker ++ "Read the project configuration file\n");
     try read.prepare();
@@ -2173,7 +2178,7 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
         .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     });
     try window.toggleGroup(.{ .position = 20 });
-    try window.tools.setOpen(.{ .position = 30 }, true);
+    try window.tools.set(.{ .position = 30 }, .{ .open = true });
     const input = try gpa.create(SessionInput);
     defer gpa.destroy(input);
     var anchor: Feed = .{};

@@ -5150,7 +5150,7 @@
     },
     {
       "name": "markdown-links",
-      "note": "A local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+      "note": "An inner autolink, a local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
       "open": "Link specimen",
       "cast": [
         {
@@ -5162,7 +5162,7 @@
         }
       ],
       "steps": [{"wait": "guide."}],
-      "expect": ["See retry notes.", "Preview `badge status.", "Build `badge details", "Open sample clip.", "Read a]`b guide."],
+      "expect": ["See retry notes.", "Preview `badge status.", "Build `badge details", "Open sample clip.", "[https://a.test](/b)", "Read a]`b guide."],
       "absent": ["[retry notes]", "file:///", "draft title", "img.svg", "example.com", "[status]", "[details]", "[``"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
@@ -6776,7 +6776,7 @@
     },
     {
       "name": "search-names",
-      "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+      "note": "A chat found by its name occupies one row with each matched word bold.",
       "open": "overview",
       "needs": ["start"],
       "steps": [
@@ -6787,10 +6787,10 @@
         {"wait": "Schema migration"},
         {"mouse": {"at": "⌕", "do": "click"}},
         {"wait": "Search chat names, messages and tools"},
-        {"text": "schema migration"}, {"wait": "Chat name"}
+        {"text": "schema migration"}, {"wait": "▪ Schema migration"}
       ],
-      "expect": ["Schema migration", "Chat name"],
-      "absent": ["What shall we work on?", "No matching chats"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "expect": ["▪ Schema migration"],
+      "absent": ["Chat name", "What shall we work on?", "No matching chats"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "search-lands-tool",

@@ -221,3 +221,28 @@ class WireCostTest(unittest.TestCase):
             self.assertEqual(row['cohorts_AdmitNextBash_per_call'], 1.2)
             self.assertEqual(row['cohort_AdmitNextBash_mean'], 8.83)
             self.assertEqual((row['cohort_AdmitNextBash_p50'], row['cohort_AdmitNextBash_p95']), (3, 16))
+
+
+class WindowIntervalsTest(unittest.TestCase):
+    @staticmethod
+    def sample(at, rounds, query_ns, wait_ms, parse_ps):
+        stages = {1: {'stage/sql/optimizing': parse_ps, 'bytes_received': 0, 'bytes_sent': 0}}
+        return {'at': at, 'wire': (rounds, 0, 0, 0, 0, query_ns), 'stages': stages, 'wait_ms': wait_ms}
+
+    def test_three_intervals_add_up_to_the_windows_wall_time(self):
+        first = self.sample(100.0, 1000, 5_000_000_000, 2_000, 0)
+        second = self.sample(101.0, 1300, 5_800_000_000, 2_500, 200_000_000_000)
+        row = mysql_cost.window_intervals(first, second, 20)
+        self.assertEqual(row['window_wall_ms_per_call'], 50)
+        self.assertEqual(row['window_in_mysql_ms_per_call'], 25)
+        self.assertEqual(row['window_in_query_outside_mysql_ms_per_call'], 15)
+        self.assertEqual(row['window_between_queries_ms_per_call'], 10)
+        self.assertEqual(row['window_round_trips_per_call'], 15)
+        self.assertEqual(row['window_stage_parse_optimize_ms_per_call'], 10)
+
+    def test_intervals_that_do_not_nest_or_an_empty_window_are_refused(self):
+        first = self.sample(100.0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(ValueError, 'nest'):
+            mysql_cost.window_intervals(first, self.sample(101.0, 1, 900_000_000, 950, 0), 1)
+        with self.assertRaisesRegex(ValueError, 'Empty'):
+            mysql_cost.window_intervals(first, self.sample(101.0, 1, 900_000_000, 500, 0), 0)

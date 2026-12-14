@@ -788,7 +788,6 @@ pub fn validateTimeout(timeout_ms: u64) error{InvalidActionTimeout}!void {
 pub const BashOffer = struct {
     timeout_ms: u64,
     out: *ActionExecutionInput,
-    generation: u64,
 
     pub fn workspace(offer: BashOffer) *Bounded(workspace_path.max_bytes) {
         offer.out.runner = .{ .bash = .{ .workspace = .{} } };
@@ -804,7 +803,7 @@ pub const BashOffer = struct {
         try out.sender_handle.set(&std.fmt.bytesToHex(random, .lower));
         out.arguments = arguments;
         out.timeout_ms = override orelse offer.timeout_ms;
-        out.runner.bash.watch = .{ .cutoff = cutoff, .session = session.ref, .generation = offer.generation };
+        out.runner.bash.watch = .{ .cutoff = cutoff, .session = session.ref };
     }
 
     pub fn admission(offer: BashOffer) ActionAttemptAdmission {
@@ -1187,6 +1186,13 @@ pub const SettleAttempt = struct {
         try turn_domain.queueContinuation(r, binding.turn_id, found.session);
         t.input.captures.begin(&found.session);
         return .saved;
+    }
+
+    pub fn handOff(t: *SettleAttempt, admission: anytype) bool {
+        const found = if (t.facts) |*row| row else return false;
+        if (found.stopped or found.background) return false;
+        admission.input.picked = &found.session.ref;
+        return true;
     }
 
     pub fn committed(t: *const SettleAttempt) Result {

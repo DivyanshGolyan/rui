@@ -361,6 +361,7 @@ fn reachModel(run: *Run, point: test_pause.Point, binding: store_module.AttemptB
 const AttemptOwner = struct {
     token: execution.CustodyToken = undefined,
     binding: store_module.AttemptBinding = undefined,
+    watch: ?store_module.Watch = null,
     purpose: store_module.ModelOperationKind = undefined,
     decoded: store_module.ModelOperationKind = .assistant_response,
     model: model_refusals.Model = .{},
@@ -544,6 +545,7 @@ const bash_labels: action_attempt.Labels = .{
 const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
+    watch: ?store_module.Watch = null,
     purpose: ?store_module.ModelOperationKind = null,
     decoded: store_module.ModelOperationKind = .assistant_response,
     model: model_refusals.Model = .{},
@@ -2325,7 +2327,7 @@ fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
                 made_progress = failBash(run, slot, "Bash process service", err) or made_progress;
             }
             if (active.delivery == .open and service.retired) {
-                completeBash(run, slot);
+                completeBash(run, slot, workspace);
                 made_progress = true;
             }
             if (active.delivery == .closed and service.retired) {
@@ -2995,7 +2997,7 @@ fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
     }
 }
 
-noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
+noinline fn completeBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) void {
     const active = &slot.bash;
     const binding = active.attempt.binding;
     run.shared.probes.traceAction("bash_retired", binding);
@@ -3013,13 +3015,49 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution.session.slice(), &run.bash_places.usable()[active.attempt.token.index]);
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
-    const delivered = active.attempt.settle(.{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } });
+    const resolution: action_attempt.Resolution = .{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } };
+    const continuation = run.custody.reserve();
+    const continued = active.attempt.settleContinuing(resolution, continues(.{
+        .launch_allowed = run.shared.lifecycle.launchAllowed(),
+        .admission_pending = workspace.model_admission.pending(),
+        .preparing = run.slots.count(.model_preparing),
+        .authenticating = run.slots.count(.model_authenticating),
+        .reserved = continuation != null,
+    }));
+    const delivered = continued.delivered;
+    _ = beginReserved(run, continuation, continued.admission, &workspace.model_preparation);
     run.shared.probes.traceAction("bash_result_returned", binding);
     switch (delivered) {
         .delivered, .session_stop => if (comptime test_pause.enabled) reachAction(run, .action_result_committed, binding),
         .lost, .fenced => {},
     }
     closeBashDelivery(run, slot);
+}
+
+const ContinuationFacts = struct { launch_allowed: bool, admission_pending: bool, preparing: usize, authenticating: usize, reserved: bool };
+
+fn continues(facts: ContinuationFacts) bool {
+    return facts.reserved and facts.launch_allowed and !facts.admission_pending and facts.preparing == 0 and facts.authenticating == 0;
+}
+
+test "a Bash result admits its continuation only with a free slot, while launches run and no model call is admitting, preparing or signing in" {
+    const open: ContinuationFacts = .{ .launch_allowed = true, .admission_pending = false, .preparing = 0, .authenticating = 0, .reserved = true };
+    try std.testing.expect(continues(open));
+    var closed = open;
+    closed.launch_allowed = false;
+    try std.testing.expect(!continues(closed));
+    var pending = open;
+    pending.admission_pending = true;
+    try std.testing.expect(!continues(pending));
+    var preparing = open;
+    preparing.preparing = 1;
+    try std.testing.expect(!continues(preparing));
+    var authenticating = open;
+    authenticating.authenticating = 1;
+    try std.testing.expect(!continues(authenticating));
+    var full = open;
+    full.reserved = false;
+    try std.testing.expect(!continues(full));
 }
 
 fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Places) []const store_module.AgentsMdCandidate {
@@ -3159,7 +3197,7 @@ fn admitNewAttempt(
         },
     };
     if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
-    return beginAdmittedAttempt(run, token, &admission.permit, preparation, admission.request_started);
+    return beginAdmittedAttempt(run, token, &admission, preparation);
 }
 
 fn admitRetryAttempt(
@@ -3171,32 +3209,39 @@ fn admitRetryAttempt(
 ) execution_turn.Admission {
     if (!coverNextCall(run)) return .retry_later;
     const token = run.custody.reserve() orelse return .no_work;
-    var admission = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
+    const admission = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
         run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("retry Attempt admission", err);
         return .retry_later;
-    } orelse {
-        run.custody.releaseUnused(token) catch unreachable;
-        scanned.* = true;
+    };
+    scanned.* = admission == null;
+    return beginReserved(run, token, admission, preparation);
+}
+
+fn beginReserved(run: *Run, token: ?execution.CustodyToken, admitted: ?store_module.AttemptAdmission, preparation: *model_adapter.Preparation) execution_turn.Admission {
+    const reserved = token orelse return .no_work;
+    var admission = admitted orelse {
+        run.custody.releaseUnused(reserved) catch unreachable;
         return .no_work;
     };
-    return beginAdmittedAttempt(run, token, &admission.permit, preparation, false);
+    return beginAdmittedAttempt(run, reserved, &admission, preparation);
 }
 
 fn beginAdmittedAttempt(
     run: *Run,
     token: execution.CustodyToken,
-    permit: *store_module.DispatchPermit,
+    admission: *store_module.AttemptAdmission,
     preparation: *model_adapter.Preparation,
-    started: bool,
 ) execution_turn.Admission {
     const slot = run.slots.at(token.index);
-    const binding = attachSlot(run, slot, token, permit) catch |err| {
+    const started = admission.request_started;
+    const binding = attachSlot(run, slot, token, &admission.permit) catch |err| {
         if (started) preparation.page.close();
         run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("custody attachment", err);
         return .admitted;
     };
+    slot.model_preparing.watch = admission.watch;
     if (!started) preparation.page.open(binding);
     var retained_scratch: ?named_scratch.Owner = null;
     preparation.init(
@@ -3465,7 +3510,7 @@ fn launchPreparedRequest(
         return;
     };
     moveSlot(run, slot, .provider, .{
-        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .decoded = owner.decoded, .model = owner.model },
+        .owner = .{ .token = token, .binding = binding, .watch = owner.watch, .purpose = owner.purpose.?, .decoded = owner.decoded, .model = owner.model },
         .rejection = served.credential.rejection(lease),
         .refusals = if (served.policy) |own| own.refusals else &.{},
     });
@@ -3553,6 +3598,7 @@ fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, t
     run.shared.probes.traceOperation("model_durable", binding);
     run.shared.store.withDispatchHandoff(
         binding,
+        active.owner.watch,
         ticket,
         .{ .shared = run.shared, .reactor = reactor, .transfer = &active.transfer },
         struct {
@@ -5381,8 +5427,9 @@ test "Bash releases both spills after lost custody or fenced settlement" {
     const Completion = struct {
         state: *Run,
         slot: *ExecutionSlot,
+        workspace: *Workspace,
         fn run(self: *@This()) void {
-            completeBash(self.state, self.slot);
+            completeBash(self.state, self.slot, self.workspace);
         }
     };
     for ([_]enum { lost, fenced }{ .lost, .fenced }) |outcome| {
@@ -5499,7 +5546,11 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         defer owner.deinit();
         try owner.arm(.{ .point = .action_result_ready });
         host.probes.attachPauseOwner(&owner);
-        var completion: Completion = .{ .state = &run, .slot = slot };
+        const mapped = try pages.Mapped(Workspace).map();
+        defer mapped.unmap();
+        mapped.value.model_admission.init();
+        defer mapped.value.model_admission.deinit();
+        var completion: Completion = .{ .state = &run, .slot = slot, .workspace = mapped.value };
         const thread = try std.Thread.spawn(.{}, Completion.run, .{&completion});
         var joined = false;
         defer {

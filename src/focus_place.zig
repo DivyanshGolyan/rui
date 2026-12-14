@@ -15,22 +15,41 @@ pub const Rect = struct {
     }
 };
 
+pub const Request = struct {
+    widget: vxfw.Widget,
+    result: *?Rect,
+};
+
 pub fn find(surface: vxfw.Surface, target: vxfw.Widget) ?Rect {
-    return clipped(surface, target, 0, 0, .{ .row = 0, .col = 0, .width = surface.size.width, .height = surface.size.height });
+    var result: ?Rect = null;
+    const requests = [_]Request{.{ .widget = target, .result = &result }};
+    resolve(surface, &requests);
+    return result;
 }
 
-fn clipped(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32, clip: Rect) ?Rect {
+pub fn resolve(surface: vxfw.Surface, requests: []const Request) void {
+    if (requests.len == 0) return;
+    for (requests) |request| request.result.* = null;
+    var remaining = requests.len;
+    clipped(surface, requests, &remaining, 0, 0, .{ .row = 0, .col = 0, .width = surface.size.width, .height = surface.size.height });
+}
+
+fn clipped(surface: vxfw.Surface, requests: []const Request, remaining: *usize, row: i32, col: i32, clip: Rect) void {
     const top = @max(row, clip.row);
     const left = @max(col, clip.col);
     const bottom = @min(row + surface.size.height, clip.row + clip.height);
     const right = @min(col + surface.size.width, clip.col + clip.width);
-    if (bottom <= top or right <= left) return null;
+    if (bottom <= top or right <= left) return;
     const rect: Rect = .{ .row = top, .col = left, .width = right - left, .height = bottom - top };
-    if (surface.widget.eql(target)) return rect;
-    for (surface.children) |child| {
-        if (clipped(child.surface, target, row + child.origin.row, col + child.origin.col, rect)) |found| return found;
+    for (requests) |request| {
+        if (request.result.* != null or !surface.widget.eql(request.widget)) continue;
+        request.result.* = rect;
+        remaining.* -= 1;
     }
-    return null;
+    for (surface.children) |child| {
+        if (remaining.* == 0) return;
+        clipped(child.surface, requests, remaining, row + child.origin.row, col + child.origin.col, rect);
+    }
 }
 
 test "a rect holds the cells inside its edges only" {
@@ -78,7 +97,20 @@ test "a control's visible rect is clipped by every ancestor, and one drawn wholl
         .{ .at = 5, .want = .{ .row = 4, .col = 8, .width = 2, .height = 2 } },
         .{ .at = 6, .want = null },
     };
-    for (rows) |row| try std.testing.expectEqual(row.want, find(screen, fixtures[row.at].widget()));
+    var results: [rows.len]?Rect = undefined;
+    var requests: [rows.len]Request = undefined;
+    for (rows, &requests, &results) |row, *request, *result| {
+        request.* = .{ .widget = fixtures[row.at].widget(), .result = result };
+    }
+    resolve(screen, &requests);
+    for (rows, results) |row, result| {
+        try std.testing.expectEqual(row.want, result);
+        try std.testing.expectEqual(row.want, find(screen, fixtures[row.at].widget()));
+    }
+    children[1].surface.widget = fixtures[4].widget();
+    resolve(screen, &requests);
+    try std.testing.expectEqual(rows[4].want, results[4]);
+    try std.testing.expectEqual(null, results[5]);
 }
 
 test "drawn controls read top to bottom, then left to right" {

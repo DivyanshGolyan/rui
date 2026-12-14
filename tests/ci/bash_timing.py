@@ -275,7 +275,7 @@ def summarize(events, window, response_ids):
     traces, depths, admissions, lost = _read(events, set(response_ids.values()))
     groups = {'bash': [], 'bash_wait': []}
     slot_ops = {response_ids[rid] for rid in window.all_bash}
-    for rid, (kind, sent) in window.flushed.items():
+    for rid, (kind, sent, _) in window.flushed.items():
         if kind in groups:
             op = response_ids[rid]
             slot_ops.add(op)

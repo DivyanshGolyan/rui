@@ -44,6 +44,7 @@ pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map, colour: 
 pub fn deinit(self: *Self) void {
     if (!self.live) return;
     self.live = false;
+    self.feed.deinit();
     self.vx.screen.deinit(self.memory.allocator());
     self.vx.screen_last.deinit(self.memory.allocator());
     std.debug.assert(self.memory.used == 0);

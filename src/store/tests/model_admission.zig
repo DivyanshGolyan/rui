@@ -747,7 +747,8 @@ test "a child's model request admitted before its attached parent's stop never r
             try std.testing.expect(spawned == .accepted);
             const child = spawned.accepted.session;
             try submitTestMessage(&storage, &tmp, "handoff-child-task", "handoff-child-task", child.slice(), "work");
-            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const admitted = (try storage.admitNextModelAttempt(.{})).?;
+            const binding = admitted.permit.binding;
             var stop = try completeSessionStop("handoff-parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try std.testing.expect((try storage.nextOwedStop()) != null);
@@ -757,12 +758,93 @@ test "a child's model request admitted before its attached parent's stop never r
                 }
             };
             var calls: usize = 0;
-            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, try storage.durableTicket(), &calls, Launch.run));
+            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run));
             try applyOwedStops(&storage);
-            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, try storage.durableTicket(), &calls, Launch.run));
+            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run));
             try std.testing.expectEqual(@as(usize, 0), calls);
         }
     }.run);
+}
+
+test "a model handoff trusts its admission until a control may have reached its Session, and then answers as its read does" {
+    const Between = enum { nothing, message, session_stop, parent_stop, interrupt, failed, retried, parent_stop_then_retry, ring_forgot, fenced };
+    inline for (comptime std.enums.values(Between)) |between| {
+        try store_testing.forEachEngine(struct {
+            fn run(case: *store_testing.Case) !void {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const parent = try configureTestSession(&storage, "watch-parent");
+                var spawn: wire_request.ConfigureCommand = .{};
+                try spawn.key.set("watch-child");
+                spawn.configuration = try shared_fixtures.testingAgentSpec(&.{}, "ask");
+                spawn.configuration.parent.state = .value;
+                try spawn.configuration.parent.value.set(parent.slice());
+                spawn.configuration.model.state = .value;
+                try spawn.configuration.model.value.set("model-a");
+                const spawned = try storage.configure(&spawn, .{});
+                try std.testing.expect(spawned == .accepted);
+                const child = spawned.accepted.session;
+                try submitTestMessage(&storage, &tmp, "watch-task", "watch-task", child.slice(), "work");
+                const first = (try storage.admitNextModelAttempt(.{})).?;
+                var admitted = first;
+                if (between == .parent_stop_then_retry) {
+                    try storage.settleModelAttemptFailure(first.permit.binding, .{ .uncorrelated = "watch-temporary" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                    var stop = try shared_fixtures.completeSessionStop("watch-parent-stop", parent.slice());
+                    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+                    admitted = (try shared_fixtures.admitRetryForTesting(&storage)) orelse return;
+                }
+                const binding = admitted.permit.binding;
+                switch (between) {
+                    .nothing, .fenced, .parent_stop_then_retry => {},
+                    .message => try submitTestMessage(&storage, &tmp, "watch-later", "watch-later", child.slice(), "more"),
+                    .session_stop => {
+                        var stop = try shared_fixtures.completeSessionStop("watch-stop", child.slice());
+                        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    },
+                    .parent_stop => {
+                        var stop = try shared_fixtures.completeSessionStop("watch-parent-stop", parent.slice());
+                        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    },
+                    .interrupt => {
+                        var interrupt = try shared_fixtures.completeModelInterruption("watch-interrupt", child.slice(), binding);
+                        try std.testing.expect(storage.interruptModel(&interrupt, .{}) == .accepted);
+                    },
+                    .failed => try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "watch-failed" }, .ordinary, .{}),
+                    .retried => {
+                        try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "watch-temporary" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                        try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+                        _ = (try shared_fixtures.admitRetryForTesting(&storage)).?;
+                    },
+                    .ring_forgot => {
+                        const changes = storage.lockChanges();
+                        changes.forget(changes.newest + 1);
+                        storage.unlockChanges();
+                    },
+                }
+                const ticket = try storage.durableTicket();
+                if (between == .fenced) store_core.fence(&storage, error.CorruptStore) catch {};
+                const Launch = struct {
+                    fn run(calls: *usize) !void {
+                        calls.* += 1;
+                    }
+                };
+                var read_calls: usize = 0;
+                const read = storage.withDispatchHandoff(binding, null, ticket, &read_calls, Launch.run);
+                var watched_calls: usize = 0;
+                const rounds = TwinRounds.start(&storage);
+                const watched = storage.withDispatchHandoff(binding, admitted.watch, ticket, &watched_calls, Launch.run);
+                if (read) |_| try watched else |err| try std.testing.expectError(err, watched);
+                try std.testing.expectEqual(read_calls, watched_calls);
+                const trusted = between == .nothing or between == .message;
+                if (trusted) try std.testing.expectEqual(@as(u16, 0), rounds.taken()) else if (between != .fenced) try std.testing.expect(rounds.taken() > 0);
+                try std.testing.expectEqual(between != .fenced and (trusted or between == .ring_forgot), read_calls == 1);
+            }
+        }.run);
+    }
 }
 
 test "a tree stop owes every descendant below Sessions that already owe a stop, in the same save, and records nothing for those Sessions" {
@@ -2238,3 +2320,88 @@ test "model admission rebuilds pending instructions and captures on reopen and p
         }
     }.run);
 }
+
+test "settling a Bash result and admitting its continuation in one entry answers as settling, then admitting, does" {
+    try store_testing.forEachEngine(struct {
+        const Case = enum { sole, first_of_two, second_of_two, stopped, settlement_fails, admission_fails };
+        const Answer = struct { outcome: ?ActionSettlement.Outcome, admitted: ?AttemptBinding, failure: ?anyerror, fenced: bool, digest: [32]u8 };
+
+        fn run(store_case: *store_testing.Case) !void {
+            for (std.enums.values(Case)) |case| {
+                const plain = try answer(store_case, case, false);
+                const chained = try answer(store_case, case, true);
+                errdefer std.debug.print("case {s}\n", .{@tagName(case)});
+                try std.testing.expectEqual(case == .sole or case == .second_of_two, chained.admitted != null);
+                try std.testing.expectEqual(plain.admitted, chained.admitted);
+                try std.testing.expectEqual(plain.fenced, chained.fenced);
+                switch (case) {
+                    .settlement_fails => {
+                        try std.testing.expectEqual(error.InjectedCommitFailure, plain.failure.?);
+                        try std.testing.expectEqual(error.InjectedCommitFailure, chained.failure.?);
+                    },
+                    .admission_fails => {
+                        try std.testing.expectEqual(.effect, plain.outcome.?);
+                        try std.testing.expectEqual(error.InjectedAttemptCommitFailure, plain.failure.?);
+                        try std.testing.expect(chained.failure != null);
+                        try std.testing.expectEqual(null, chained.outcome);
+                    },
+                    else => {
+                        try std.testing.expectEqual(plain.outcome, chained.outcome);
+                        try std.testing.expectEqual(null, chained.failure);
+                        try std.testing.expectEqualSlices(u8, &plain.digest, &chained.digest);
+                    },
+                }
+            }
+        }
+
+        fn answer(store_case: *store_testing.Case, case: Case, chained: bool) !Answer {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "chain-settle", "bypass");
+            try submitTestMessage(&storage, &tmp, "chain-settle-input", "chain-settle-message", session.slice(), "run");
+            const model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            const capacity = action_domain.Capacity.fromFree(2, false);
+            var input: action_domain.ActionExecutionInput = undefined;
+            const pair = case == .first_of_two or case == .second_of_two;
+            const first = (try shared_fixtures.settleLaunchCall(&storage, &tmp, model, capacity, .{}, &input, pair) orelse
+                (try storage.admitNextBash(capacity, 1234, .{}, &input)).?).permit.binding;
+            const faults: Faults = switch (case) {
+                .settlement_fails => .{ .before_commit = true },
+                .admission_fails => .{ .attempt_before_commit = true },
+                else => .{},
+            };
+            if (case == .second_of_two) {
+                const second = (try storage.admitNextBash(capacity, 1234, .{}, &input)).?.permit.binding;
+                _ = try storage.settleActionAttempt(first, .succeeded, "first done", .{});
+                return settle(&storage, second, chained, store_case.rerun, faults);
+            }
+            if (case == .stopped) {
+                var stop = try completeSessionStop("chain-settle-stop", session.slice());
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            }
+            return settle(&storage, first, chained, store_case.rerun, faults);
+        }
+
+        fn settle(storage: *Store, binding: ActionAttemptBinding, chained: bool, rerun: bool, faults: Faults) !Answer {
+            var answered: Answer = .{ .outcome = null, .admitted = null, .failure = null, .fenced = false, .digest = undefined };
+            if (chained) {
+                if (settle_admit.settleActionAttemptAdmitting(storage, binding, .succeeded, .{ .value = .{ .text = "done" } }, faults)) |settled| {
+                    answered.outcome = settled.settlement.outcome;
+                    answered.admitted = if (settled.admission) |admission| admission.permit.binding else null;
+                } else |err| answered.failure = err;
+            } else if (storage.settleActionAttempt(binding, .succeeded, "done", faults)) |settlement| {
+                answered.outcome = settlement.outcome;
+                if (storage.admitModelAttempt(.tool_continuation, faults)) |admission| {
+                    answered.admitted = if (admission) |value| value.permit.binding else null;
+                } else |err| answered.failure = err;
+            } else |err| answered.failure = err;
+            answered.fenced = storage.isFenced();
+            if (!answered.fenced) answered.digest = try store_testing.logicalDigest(storage, rerun);
+            return answered;
+        }
+    }.run);
+}
+const settle_admit = @import("../settle_admit.zig");

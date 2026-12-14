@@ -252,6 +252,9 @@ def per_call(run: dict) -> dict:
         row['provider_late_ms_p95'] = window['provider_late_ms']['p95']
         for name, times in window['turnaround_ms'].items():
             row.update({f'{name}_turnaround_ms_{q}': value for q, value in times.items()})
+        row.update(run.get('window_cost', {}))
+        if window.get('bash_overhead_ms'):
+            row.update({f'bash_overhead_ms_{q}': value for q, value in window['bash_overhead_ms'].items()})
     return row
 
 
@@ -605,6 +608,15 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         started = time.monotonic()
         if window:
             window.start(started)
+        samples = []
+        if window and mysql_metrics_dir is not None:
+            def sample(at):
+                if not cancelled.wait(max(0, at - time.monotonic())):
+                    samples.append({'at': time.monotonic(), 'wire': mysql_cost.read_wire(mysql_metrics_dir, host.pid),
+                                    'stages': mysql_cost.snapshot(mysql), 'wait_ms': mysql.totals()['wait_ms']})
+
+            sampler = threading.Thread(target=lambda: (sample(window.begin), sample(window.end)), daemon=True)
+            sampler.start()
         with concurrent.futures.ThreadPoolExecutor(agents) as pool:
             futures = [pool.submit(agent, i) for i in range(agents)]
             try:
@@ -646,6 +658,11 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 if cost["commit_ms"] <= 0 or sum(v for k, v in cost.items() if k.startswith("stage_")) <= 0:
                     raise ValueError("Missing MySQL stage or commit timers")
                 run["mysql_cost"] = cost
+                if window:
+                    sampler.join()
+                    if len(samples) != 2:
+                        raise ValueError('Steady window samples missing')
+                    run['window_cost'] = mysql_cost.window_intervals(*samples, run['window']['calls'])
             if window:
                 window.verify(mysql.sql(
                     f"SELECT m.response_id,m.resolution_code,COALESCE(a.resolution_code,'-') "
