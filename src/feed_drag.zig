@@ -36,10 +36,11 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
         edge_scroll: text_drag.EdgeScroll = .{},
         view: ?View = null,
         row: u32 = 0,
+        pointer: text_drag.Cell,
 
         pub fn begin(purpose: Purpose, button: Button, fresh: bool, at: text_drag.Cell, size: Size, spot: Spot, hit: ?LinkHit) Self {
             const plain = button.plain();
-            var self: Self = .{ .purpose = purpose, .plain = plain and fresh, .press = at, .size = size, .anchor = spot, .head = spot, .phase = copy_gesture.step(.idle, .press).phase };
+            var self: Self = .{ .purpose = purpose, .plain = plain and fresh, .press = at, .pointer = at, .size = size, .anchor = spot, .head = spot, .phase = copy_gesture.step(.idle, .press).phase };
             _ = self.link.step(.{ .press = .{ .plain = plain, .cell = at, .hit = if (plain) hit else null } });
             return self;
         }
@@ -135,11 +136,12 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             self.head = head;
         }
 
-        pub fn reached(self: *Self, head: Spot, view: ?View, row: u32, edge_row: i32, height: u16, now_ms: u64) void {
+        pub fn reached(self: *Self, head: Spot, view: ?View, row: u32, at: text_drag.Cell, height: u16, now_ms: u64) void {
             self.head = head;
             self.view = view;
             self.row = row;
-            self.edge_scroll.held(edge_row, height, now_ms);
+            self.pointer = at;
+            self.edge_scroll.held(at.row, height, now_ms);
         }
 
         pub fn release(self: *Self, at: text_drag.Cell, button: Button, hit: ?LinkHit) Release {
@@ -218,7 +220,7 @@ test "feed drag: what ends a held press" {
 test "feed drag: the head follows the pointer and the edge it is held at" {
     var held: Held = .begin(.copy, .{ .left = true }, true, .{ .row = 1, .col = 1 }, .{ .width = 10, .height = 5 }, 1, null);
     try std.testing.expectEqual(Held.Drag.start, held.drag(.{ .row = 9, .col = 1 }));
-    held.reached(4, 12, 3, 9, 5, 1000);
+    held.reached(4, 12, 3, .{ .row = 9, .col = 1 }, 5, 1000);
     try std.testing.expect(held.dragging() and held.head == 4 and held.view.? == 12 and held.row == 3);
     try std.testing.expectEqual(text_drag.Edge.down, held.edge_scroll.edge);
     try std.testing.expectEqual(Held.Cancel.cancelled, held.cancel());
@@ -251,7 +253,7 @@ test "feed drag: a click at the press opens the pressed link or counts as plain 
 test "feed drag: a redraw from a moved view sends the head to the held edge" {
     var held: Held = .begin(.copy, .{ .left = true }, true, .{ .row = 1, .col = 1 }, .{ .width = 10, .height = 5 }, 1, null);
     _ = held.drag(.{ .row = 9, .col = 1 });
-    held.reached(4, 12, 3, 9, 5, 1000);
+    held.reached(4, 12, 3, .{ .row = 9, .col = 1 }, 5, 1000);
     try std.testing.expectEqual(text_drag.Edge.none, held.redrawn(12, 3));
     try std.testing.expectEqual(text_drag.Edge.down, held.redrawn(13, 3));
     try std.testing.expectEqual(text_drag.Edge.none, held.redrawn(13, 3));

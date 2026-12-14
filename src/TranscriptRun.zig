@@ -70,8 +70,13 @@ pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
     };
 }
 
-pub fn tableMark(value: RetainedStyle) ?TerminalText.TableMark {
+fn tableMark(value: RetainedStyle) ?TerminalText.TableMark {
     return if (value & (quoted_bit | leader_bit) == quoted_bit) @fromBackingInt(@intCast(@as(u2, @truncate(value)))) else null;
+}
+
+pub fn mark(self: Run, position: usize) ?TerminalText.TableMark {
+    if (position >= self.styles.len) return null;
+    return tableMark(self.styles[position]);
 }
 
 pub fn address(self: Run, position: usize) []const u8 {
