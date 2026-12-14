@@ -504,7 +504,7 @@ pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]co
             const lead = "rsql: a cohort member writes only its own Session's rows of the tables it names in writes, and this statement ";
             const touch = touches[0];
             switch (touch.owner) {
-                .interned => return null,
+                .interned => return if (std.mem.startsWith(u8, S.text, "INSERT ")) null else lead ++ "changes " ++ touch.table ++ ", whose rows every Session shares: " ++ shown,
                 .store, .config => return lead ++ "writes " ++ touch.table ++ ", which no Session owns: " ++ shown,
                 .parent => return lead ++ "writes " ++ touch.table ++ ", whose rows a parent row owns: " ++ shown,
                 .sessions => if (schema.owningColumn(touch.table) == null) return lead ++ "writes " ++ touch.table ++ ", whose rows name Sessions but no one Session owns: " ++ shown,
@@ -655,7 +655,7 @@ fn visible(comptime queries: []const Query, comptime from: usize, comptime to: u
 fn joinsOn(comptime queries: []const Query, comptime ref: Ref, comptime column: []const u8, comptime partner: Ref, comptime referenced: []const u8) bool {
     const query = queries[ref.query];
     var terms: []const Expr = &.{};
-    for (query.sources) |source| if (source.on) |on| {
+    for (query.sources, 0..) |source, s| if (source.on) |on| if (source.join != .left or s == ref.source) {
         terms = terms ++ conjuncts(on);
     };
     if (query.where) |where| terms = terms ++ conjuncts(where);
@@ -5230,7 +5230,7 @@ test "a cohort member writes only its own Session's rows of the tables it names,
 }
 
 test "a footprint pins a row by its owning Session column, through a parent row's reference, or by the key list, and never by a link column" {
-    const Case = struct { sql: []const u8, kind: StatementKind = .read, table: []const u8, owner: schema.Owner, pinned: bool };
+    const Case = struct { sql: []const u8, kind: StatementKind = .read, table: []const u8, owner: schema.Owner, pinned: bool, at: ?usize = null };
     const cases = [_]Case{
         .{ .sql = "SELECT turn_id FROM turn WHERE session_ref=?1", .table = "turn", .owner = .sessions, .pinned = true },
         .{ .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .table = "turn", .owner = .sessions, .pinned = false },
@@ -5240,6 +5240,12 @@ test "a footprint pins a row by its owning Session column, through a parent row'
         .{ .sql = "SELECT c.session_ref FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1", .table = "session", .owner = .sessions, .pinned = false },
         .{ .sql = "SELECT k.id,t.turn_id FROM @keys(?1) k JOIN turn t ON t.session_ref=k.session", .table = "turn", .owner = .sessions, .pinned = true },
         .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .table = "content", .owner = .interned, .pinned = false },
+        .{ .sql = "SELECT v.action_id FROM action_value v JOIN action_operation a ON v.action_id=a.action_id AND a.session_ref=?1", .table = "action_value", .owner = .parent, .pinned = true, .at = 0 },
+        .{ .sql = "SELECT v.action_id FROM action_value v LEFT JOIN action_operation a ON v.action_id=a.action_id AND a.session_ref=?1", .table = "action_value", .owner = .parent, .pinned = false, .at = 0 },
+        .{ .sql = "SELECT v.action_id FROM action_value v LEFT JOIN action_operation a ON v.action_id=a.action_id AND a.session_ref=?1", .table = "action_operation", .owner = .sessions, .pinned = true, .at = 1 },
+        .{ .sql = "SELECT v.action_id FROM action_value v LEFT JOIN action_operation a ON v.action_id=a.action_id WHERE a.session_ref=?1", .table = "action_value", .owner = .parent, .pinned = false, .at = 0 },
+        .{ .sql = "SELECT v.action_id FROM action_operation a LEFT JOIN action_value v ON v.action_id=a.action_id WHERE a.session_ref=?1", .table = "action_value", .owner = .parent, .pinned = true, .at = 1 },
+        .{ .sql = "SELECT v.action_id FROM @keys(?1) k JOIN action_operation a ON a.session_ref=k.session JOIN action_value v ON v.action_id=a.action_id", .table = "action_value", .owner = .parent, .pinned = true },
     };
     inline for (cases) |case| {
         const S = struct {
@@ -5247,10 +5253,10 @@ test "a footprint pins a row by its owning Session column, through a parent row'
             pub const text = case.sql;
         };
         const touches = comptime footprint(S);
-        const last = touches[touches.len - 1];
-        try std.testing.expectEqualStrings(case.table, last.table);
-        try std.testing.expectEqual(case.owner, last.owner);
-        try std.testing.expectEqual(case.pinned, last.pinned());
+        const touch = touches[case.at orelse touches.len - 1];
+        try std.testing.expectEqualStrings(case.table, touch.table);
+        try std.testing.expectEqual(case.owner, touch.owner);
+        try std.testing.expectEqual(case.pinned, touch.pinned());
     }
 }
 
@@ -5268,6 +5274,21 @@ test "a cohort member neither writes nor reads a table whose rows name Sessions 
         };
         const found = comptime cohortError(S, written);
         try std.testing.expect(std.mem.indexOf(u8, found.?, case.touches) != null);
+    }
+}
+
+test "a cohort member never changes the rows of an interned table every Session shares" {
+    const cases = .{
+        "UPDATE tool_record SET name=?1 WHERE tool_record_id=?2",
+        "DELETE FROM content WHERE content_id=?1",
+    };
+    inline for (cases) |sql| {
+        const S = struct {
+            pub const kind = StatementKind.write;
+            pub const text = sql;
+        };
+        const found = comptime cohortError(S, &.{});
+        try std.testing.expect(std.mem.indexOf(u8, found.?, "whose rows every Session shares") != null);
     }
 }
 
