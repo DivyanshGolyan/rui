@@ -504,6 +504,31 @@ const TestingNamedRound = struct {
     }
 };
 
+const TestingKeyed = struct {
+    pub const rounds = transition.rounds(.{ .keys = .{.always} });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Input = struct { keys: []const u8 };
+    pub const Result = rsql.Rows(listed.Row, 4);
+    pub const Ordinary = error{};
+    const listed = rsql.Read(.{
+        .sql = "SELECT k.id,s.revision FROM @keys(?1) k JOIN session s ON s.session_ref=k.session ORDER BY k.id",
+        .Args = struct { keys: []const u8 },
+        .Row = struct { id: u64, revision: u64 },
+        .cardinality = .{ .at_most = 4 },
+    });
+
+    input: Input,
+    rows: Result = .{},
+
+    pub fn step(t: *TestingKeyed, r: *transition.Round(TestingKeyed), ran: ?rounds.At) !transition.Next(TestingKeyed) {
+        if (ran != null) return .{ .done = t.rows };
+        r.read(listed, .{ .keys = t.input.keys }, &t.rows);
+        return .{ .round = .keys };
+    }
+};
+
 const TestingFollow = struct {
     pub const rounds = transition.rounds(.{ .head = .{ .always, error.TestingRead } });
     pub const round_budget = 2;
@@ -3184,6 +3209,31 @@ test "SH-103 a transition saves all it queued when it commits and nothing otherw
             try sh103_a_transition_s_declined_guard_answers_declined(case);
             try sh103_a_transition_s_failure_hook_runs_when(case);
             try sh103_a_transition_s_guard_that_it_does(case);
+        }
+    }.run);
+}
+
+fn sh206_a_key_list_read_answers_each_listed_key_that_has_a_row(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const first = try configureTestSession(&storage, "keyed-first");
+    const second = try configureTestSession(&storage, "keyed-second");
+    var json: [128]u8 = undefined;
+    const keys = try std.fmt.bufPrint(&json, "[[7,\"{s}\"],[5,\"nosuch\"],[3,\"{s}\"]]", .{ second.slice(), first.slice() });
+    const both = try transition.apply(&storage, TestingKeyed, .{ .keys = keys }, .{});
+    try std.testing.expectEqual(@as(u16, 2), both.len);
+    try std.testing.expectEqual(@as(u64, 3), both.items[0].id);
+    try std.testing.expectEqual(@as(u64, 7), both.items[1].id);
+    try std.testing.expectEqual((try transition.apply(&storage, TestingKeyed, .{ .keys = "[]" }, .{})).len, 0);
+}
+
+test "SH-206 a key-list read answers each listed key that has a row, in one statement, on every engine" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try sh206_a_key_list_read_answers_each_listed_key_that_has_a_row(case);
         }
     }.run);
 }

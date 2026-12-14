@@ -1593,6 +1593,7 @@ const Parser = struct {
     message: []const u8 = "",
     uses: [max_parameters]usize = @splat(0),
     sessions: []const usize = &.{},
+    keys: []const usize = &.{},
     uses_now: bool = false,
     compounds: usize = 0,
     defined: []const []const u8 = &.{},
@@ -1851,6 +1852,7 @@ const Parser = struct {
     }
 
     fn source(p: *Parser, join: Join) Refused!Source {
+        if (p.peek().kind == .marker and std.mem.eql(u8, p.peek().text, "@keys")) return p.keyList(join);
         const written = try p.name();
         const defined = for (p.defined) |each| {
             if (std.mem.eql(u8, each, written)) break true;
@@ -1868,6 +1870,19 @@ const Parser = struct {
         }
         const on: ?Expr = if (p.accept("ON")) try p.expr() else null;
         return .{ .table = written, .alias = alias, .defined = defined, .join = join, .index = index, .on = on };
+    }
+
+    fn keyList(p: *Parser, join: Join) Refused!Source {
+        _ = p.next();
+        try p.expectSymbol("(");
+        const token = p.next();
+        if (token.kind != .parameter) return p.refuseWith("rsql: @keys takes one parameter, ?k, a JSON array of [id, session] pairs");
+        const k = try p.parameter(token);
+        try p.expectSymbol(")");
+        p.keys = p.keys ++ .{k};
+        const alias = if (p.accept("AS")) try p.name() else try p.name();
+        const on: ?Expr = if (p.accept("ON")) try p.expr() else null;
+        return .{ .table = "@keys", .alias = alias, .defined = true, .join = join, .on = on };
     }
 
     fn expr(p: *Parser) Refused!Expr {
@@ -1900,7 +1915,7 @@ const Parser = struct {
     }
 
     fn bindRoles(p: *Parser, stmt: Statement, roles: *Roles) Refused!void {
-        for (p.sessions) |k| roles[k - 1] = .exact;
+        for (p.sessions ++ p.keys) |k| roles[k - 1] = .exact;
         for (p.operands) |binding| {
             const ref = resolve(p.queries, queryAt(p.queries, binding.query), binding.column) orelse continue;
             const target = p.queries[ref.query].sources[ref.source];
@@ -2663,6 +2678,12 @@ const expression_markers = [_]ExpressionMarker{
     .{ .name = "list", .arity = 1, .sqlite = "group_concat(" ++ arg_a ++ ",',')", .mysql = "GROUP_CONCAT(" ++ arg_a ++ " SEPARATOR ',')" },
     .{ .name = "json_list", .arity = 2, .sqlite = "json_group_array(" ++ arg_a ++ " ORDER BY " ++ arg_b ++ ")", .mysql = "CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(CONVERT(" ++ arg_a ++ " USING utf8mb4)) ORDER BY " ++ arg_b ++ " SEPARATOR ','),']') AS JSON)" },
     .{ .name = "json", .arity = 1, .sqlite = "json(" ++ arg_a ++ ")", .mysql = "CAST(" ++ arg_a ++ " AS JSON)" },
+    .{
+        .name = "keys",
+        .arity = 1,
+        .sqlite = "(SELECT json_extract(value,'$[0]') AS id,json_extract(value,'$[1]') AS session FROM json_each(" ++ arg_a ++ "))",
+        .mysql = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(id BIGINT UNSIGNED PATH '$[0]',session VARBINARY(64) PATH '$[1]'))",
+    },
     .{ .name = "json_int", .arity = 2, .sqlite = "json_extract(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_VALUE(" ++ arg_a ++ "," ++ arg_b ++ " RETURNING UNSIGNED)" },
     .{ .name = "json_length", .arity = 2, .sqlite = "json_array_length(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_LENGTH(" ++ arg_a ++ "," ++ arg_b ++ ")" },
     .{ .name = "served", .arity = 1, .sqlite = "rui_served(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ served_slots ++ "))" },
@@ -3610,6 +3631,8 @@ test "each marker renders its MySQL spelling" {
     try std.testing.expectEqualStrings("GROUP_CONCAT(tool.name SEPARATOR ',')", comptime render(.mysql, "@list(tool.name)"));
     try std.testing.expectEqualStrings("CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(CONVERT(tool.name USING utf8mb4)) ORDER BY member.ordinal SEPARATOR ','),']') AS JSON)", comptime render(.mysql, "@json_list(tool.name,member.ordinal)"));
     try std.testing.expectEqualStrings("CAST(x AS JSON)", comptime render(.mysql, "@json(x)"));
+    try std.testing.expectEqualStrings("SELECT k.id FROM JSON_TABLE(CONVERT(x USING utf8mb4),'$[*]' COLUMNS(id BIGINT UNSIGNED PATH '$[0]',session VARBINARY(64) PATH '$[1]')) k", comptime render(.mysql, "SELECT k.id FROM @keys(x) k"));
+    try std.testing.expectEqualStrings("SELECT k.id FROM (SELECT json_extract(value,'$[0]') AS id,json_extract(value,'$[1]') AS session FROM json_each(x)) k", comptime render(.sqlite, "SELECT k.id FROM @keys(x) k"));
     try std.testing.expectEqualStrings("JSON_LENGTH(t.detail,'$.provider')", comptime render(.mysql, "@json_length(t.detail,'$.provider')"));
     try std.testing.expectEqualStrings("JSON_VALUE(e.item_parts,'$[0][5]' RETURNING UNSIGNED)", comptime render(.mysql, "@json_int(e.item_parts,'$[0][5]')"));
     try std.testing.expectEqualStrings("GREATEST(a, b)>LEAST(c,d) AND max(e)=1 AND f='@octets(g)'", comptime render(.mysql, "max(a, b)>min(c,d) AND max(e)==1 AND f='@octets(g)'"));
