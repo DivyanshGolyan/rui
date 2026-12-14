@@ -6,6 +6,7 @@ const store_access = @import("access.zig");
 const Store = store_core.Store;
 const Faults = store_core.Faults;
 const rsql = @import("rsql.zig");
+const change_ring = @import("../change_ring.zig");
 const metrics = @import("engine/mysql_metrics.zig");
 
 pub const Kind = round_order.Kind;
@@ -591,8 +592,14 @@ pub fn Members(comptime T: type) type {
         const Asked = anyerror!Next(T);
         pub const Answer = anyerror!T.Result;
 
+        const collated = @hasDecl(T, "Collated");
+        // ?k of a cohort's key list: [[id,"session"],...], one pair per member.
+        const keys_max = @as(usize, cohort_max) * (24 + 3 + @sizeOf(change_ring.Id) + 2) + 2;
+
         inputs: [cohort_max]T.Input = undefined,
         len: u8 = 0,
+        collation: if (collated) T.Collated else void = if (collated) .{} else {},
+        keys: if (collated) [keys_max]u8 else void = undefined,
         members: [cohort_max]T = undefined,
         readers: [cohort_max]Reader = undefined,
         asked: [cohort_max]Asked = undefined,
@@ -630,13 +637,54 @@ pub fn Members(comptime T: type) type {
                 self.readers[i].init(entry);
                 self.readers[i].heads_read = entry.store.headsRead();
             }
-            if (entry.store.engine.batches()) {
+            if (collated) {
+                self.readCollated();
+            } else if (entry.store.engine.batches()) {
                 self.stepShared(entry, faults);
             } else for (0..self.len) |i| {
                 self.asked[i] = self.step(entry, i, null, faults);
                 self.carried[i] = self.readAlone(i);
             }
         }
+
+        // One statement reads every member's rows; a member with no row is answered by its own step.
+        fn readCollated(self: *Self) void {
+            comptime if (rsql.cohortError(T.Collated.read, writtenOf(T).?)) |message| @compileError(message);
+            const first: T.rounds.At = @enumFromInt(0);
+            var keys: std.Io.Writer = .fixed(&self.keys);
+            keys.writeByte('[') catch unreachable;
+            for (self.inputs[0..self.len], 0..) |*input, i| {
+                const session = T.session(input);
+                for (session) |byte| std.debug.assert(std.ascii.isAlphanumeric(byte));
+                keys.print("{s}[{d},", .{ if (i == 0) "" else ",", T.Collated.key(input) }) catch unreachable;
+                keys.writeByte('"') catch unreachable;
+                keys.writeAll(session) catch unreachable;
+                keys.writeAll(&.{ '"', ']' }) catch unreachable;
+            }
+            keys.writeByte(']') catch unreachable;
+            var visitor: Visitor = .{ .decoded = self.collation.begin(), .cohort = self };
+            const reader = &self.readers[0];
+            reader.readEach(T.Collated.read, T.Collated.args(&self.inputs[0], keys.buffered()), cohort_max, &visitor);
+            const outcome = reader.run();
+            for (0..self.len) |i| {
+                self.asked[i] = .{ .round = first };
+                self.carried[i] = outcome;
+            }
+        }
+
+        const Visitor = struct {
+            decoded: *T.Collated.read.Row,
+            cohort: *Self,
+
+            pub fn visit(v: *Visitor, _: *T.Collated.read.Row) bool {
+                const self = v.cohort;
+                const id = self.collation.id();
+                for (self.inputs[0..self.len], self.members[0..self.len]) |*input, *member| {
+                    if (T.Collated.key(input) == id) self.collation.take(member);
+                }
+                return true;
+            }
+        };
 
         fn settle(self: *Self, entry: *const store_core.Entry, i: usize, faults: Faults) Answer {
             const raw: Answer = if (self.asked[i]) |next| switch (next) {

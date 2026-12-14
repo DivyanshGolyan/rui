@@ -367,20 +367,24 @@ fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, compti
 }
 
 fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime runner: []const u8, comptime launch: LaunchColumns, comptime Row: type) type {
+    return ReadyActionsRead("FROM action_operation action" ++ from, scope, Args, runner, launch, Row, " LIMIT 1", .optional);
+}
+
+fn ReadyActionsRead(comptime source: []const u8, comptime scope: []const u8, comptime Args: type, comptime runner: []const u8, comptime launch: LaunchColumns, comptime Row: type, comptime limit: []const u8, comptime cardinality: anytype) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
             "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++ launch.columns ++ " " ++
-            "FROM action_operation action" ++ from ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+            source ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++
             "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
             content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ launch.joins ++
             "WHERE " ++ scope ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner ++ " " ++
-            "ORDER BY action.action_id LIMIT 1",
+            "ORDER BY action.action_id" ++ limit,
         .Args = Args,
         .Row = Row,
-        .cardinality = .optional,
+        .cardinality = cardinality,
     });
 }
 const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
@@ -400,7 +404,8 @@ pub fn oldestBashPick(oldest: *const OldestBash) ?ready_set.ActionPick {
     if (found.arguments_gone) return null;
     return .{ .session = found.session.ref, .key = found.action_id.get(), .lane = .bash, .gone = false };
 }
-const ready_bash_of = ReadyActionRead("", "action.action_id=?3 AND action.session_ref=?4 AND ", struct { slot_free: bool, bash_open: bool, action_id: u64, session: []const u8 }, "?2=1 AND " ++ runnerIs(.bash), bash_launch, BashReadyRow);
+// One statement reads every cohort member's call: ?3 lists [action_id, session] per member.
+const ready_bash_in = ReadyActionsRead("FROM @keys(?3) k JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id", "", struct { slot_free: bool, bash_open: bool, keys: []const u8 }, "?2=1 AND " ++ runnerIs(.bash), bash_launch, BashReadyRow, "", .each);
 
 fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Result) void {
     const work = capacity.workInput();
@@ -827,20 +832,48 @@ pub const AdmitNextBash = struct {
 
     input: Input,
     row: BashReadyRow = undefined,
-    found: store_access.Found = .pending,
+    found: store_access.Found = .missing,
     missed: bool = false,
 
     pub fn session(input: *const Input) []const u8 {
         return &input.pick.session;
     }
 
-    pub fn step(t: *AdmitNextBash, r: *transition.Round(AdmitNextBash), ran: ?rounds.At) !transition.Next(AdmitNextBash) {
-        if (ran == null) {
-            const work = t.input.capacity.workInput();
-            t.row.workspace = t.input.offer.workspace();
-            r.readInto(ready_bash_of, .{ .slot_free = work.hasCredit(), .bash_open = work.bash_open, .action_id = t.input.pick.action_id, .session = &t.input.pick.session }, &t.row, &t.found);
-            return .{ .round = .candidate };
+    /// The cohort reads every member's call in one statement; each row lands on the member whose call it is.
+    pub const Collated = struct {
+        pub const read = ready_bash_in;
+        decoded: BashReadyRow = undefined,
+        workspace: Bounded(workspace_path.max_bytes) = .{},
+
+        pub fn begin(c: *Collated) *BashReadyRow {
+            c.decoded.workspace = &c.workspace;
+            return &c.decoded;
         }
+
+        pub fn args(input: *const Input, keys: []const u8) read.Args {
+            const work = input.capacity.workInput();
+            return .{ .slot_free = work.hasCredit(), .bash_open = work.bash_open, .keys = keys };
+        }
+
+        pub fn key(input: *const Input) u64 {
+            return input.pick.action_id;
+        }
+
+        pub fn id(c: *const Collated) u64 {
+            return c.decoded.action_id.get();
+        }
+
+        pub fn take(c: *const Collated, t: *AdmitNextBash) void {
+            const workspace = t.input.offer.workspace();
+            workspace.* = c.workspace;
+            t.row = c.decoded;
+            t.row.workspace = workspace;
+            t.found = .found;
+        }
+    };
+
+    pub fn step(t: *AdmitNextBash, r: *transition.Round(AdmitNextBash), ran: ?rounds.At) !transition.Next(AdmitNextBash) {
+        _ = ran orelse unreachable;
         t.missed = !t.found.get();
         if (t.missed) return .{ .done = null };
         const found = &t.row;
