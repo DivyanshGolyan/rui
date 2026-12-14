@@ -1,6 +1,7 @@
 const std = @import("std");
 const TranscriptRun = @import("TranscriptRun.zig");
-const GridSurface = @import("GridSurface.zig");
+const answer_grid = @import("answer_grid.zig");
+pub const Grid = @import("GridSurface.zig");
 const text_cut = @import("text_cut.zig");
 const more_lines = @import("more_lines.zig");
 const utf8_validation = @import("utf8_validation.zig");
@@ -402,7 +403,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return (self.style & ~foreground_mask) | (@as(RetainedStyle, index) << 3);
         }
 
-        fn textRun(self: *const Self) TranscriptRun {
+        pub fn textRun(self: *const Self) TranscriptRun {
             return .{ .bytes = self.text(), .styles = if (styled) self.styles[0..self.length] else &.{}, .origin = self.origin };
         }
 
@@ -429,27 +430,24 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             }
         }
 
-        pub fn shownText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize) ![]u8 {
-            return self.collectText(gpa, from, to, Self.selectable);
+        pub fn shownByte(self: *const Self, index: usize) ?u8 {
+            if (!self.selectable(index)) return null;
+            return if (self.bytes[index] == '\t') ' ' else self.bytes[index];
         }
 
         pub fn messageText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize) ![]u8 {
-            return self.collectText(gpa, from, to, Self.visibleByte);
-        }
-
-        fn collectText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize, comptime include: fn (*const Self, usize) bool) ![]u8 {
             comptime std.debug.assert(styled);
             const end = @min(to, self.text().len);
             const start = @min(from, end);
             var length: usize = 0;
             for (start..end) |index| {
-                if (include(self, index)) length += 1;
+                if (self.visibleByte(index)) length += 1;
             }
             const out = try gpa.alloc(u8, length);
             length = 0;
             for (start..end) |index| {
-                if (!include(self, index)) continue;
-                out[length] = if (TranscriptRun.tableMark(self.styles[index]) == .row) '\n' else if (self.bytes[index] == '\t') ' ' else self.bytes[index];
+                if (!self.visibleByte(index)) continue;
+                out[length] = if (self.textRun().mark(index) == .row) '\n' else if (self.bytes[index] == '\t') ' ' else self.bytes[index];
                 length += 1;
             }
             return out;
@@ -745,14 +743,15 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn printLine(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours) u16 {
-            return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "", self.labelRows(offset));
+            return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "", self.labelRows(offset), null);
         }
 
-        pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8, tile_rows: u16) u16 {
+        pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8, tile_rows: u16, projection: ?*Grid.Projection) u16 {
             const end = self.lineEnd(offset);
-            if (styled and offset < end and TranscriptRun.tableMark(self.styles[offset]) != null) {
-                const grid: GridSurface = .{ .source = self.textRun().slice(offset, end), .window = window, .top = row, .commit = commit, .colour = colour and !colours.no_depth, .base = base, .colours = colours };
-                const rows = @import("answer_grid.zig").layout(grid.source.bytes, window.width, self.width_method, grid);
+            if (styled and offset < end and self.textRun().mark(offset) != null) {
+                const source = self.textRun().slice(offset, end);
+                const grid: Grid = .{ .projection = projection, .fingerprint = if (projection != null) answer_grid.fingerprint(source.bytes, source.styles) else 0, .source = source, .window = window, .top = row, .commit = commit, .colour = colour and !colours.no_depth, .base = base, .colours = colours };
+                const rows = answer_grid.layout(grid.source.bytes, window.width, self.width_method, grid);
                 if (suffix.len == 0 or window.width == 0) return rows;
                 const lower = window.child(.{ .y_off = @intCast(@min(std.math.maxInt(i17), @as(i32, row) + rows)), .height = std.math.maxInt(u16) });
                 return rows +| rowsUsed(lower.print(&.{.{ .text = suffix, .style = base }}, .{ .commit = commit }));
@@ -976,16 +975,22 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         pub fn lineRowsWithSuffix(self: *const Self, layout: Layout, offset: usize, suffix: []const u8, tile_rows: u16) u16 {
             if (@import("builtin").is_test) measured_lines += 1;
             var screen: vaxis.Screen = undefined;
-            return self.printLineWithSuffix(layout.measuring(&screen), 0, offset, false, false, .{}, .{}, suffix, tile_rows);
+            return self.printLineWithSuffix(layout.measuring(&screen), 0, offset, false, false, .{}, .{}, suffix, tile_rows, null);
         }
 
-        pub fn draw(self: *const Self, window: vaxis.Window, from: Position, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours) struct { rows: usize, next: Position } {
+        const Drawn = struct { rows: usize, next: Position };
+
+        pub fn draw(self: *const Self, window: vaxis.Window, from: Position, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours) Drawn {
+            return self.project(window, from, commit, colour, plain, colours, null);
+        }
+
+        pub fn project(self: *const Self, window: vaxis.Window, from: Position, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours, projection: ?*Grid.Projection) Drawn {
             if (self.text().len == 0) return .{ .rows = 0, .next = .end };
             var row: i32 = -@as(i32, from.row);
             var line: ?usize = from.offset;
             while (line) |offset| : (line = self.nextLine(offset)) {
                 if (row >= window.height) return .{ .rows = window.height, .next = .{ .offset = offset } };
-                const used = self.printLine(window, @intCast(row), offset, commit, colour, plain, colours);
+                const used = self.printLineWithSuffix(window, @intCast(row), offset, commit, colour, plain, colours, "", self.labelRows(offset), projection);
                 if (row + used > window.height) return .{ .rows = window.height, .next = .{ .offset = offset, .row = @intCast(window.height - row) } };
                 row += used;
             }
@@ -1742,12 +1747,12 @@ test "shown text joins wrapped rows and leaves out times and link addresses" {
     try view.prepare();
     try std.testing.expect(view.lineRows(.{ .width = 16, .method = .unicode }, 0) > 1);
     const text = view.text();
-    const copied = try view.shownText(std.testing.allocator, 0, text.len);
+    const copied = try view.messageText(std.testing.allocator, 0, text.len);
     defer std.testing.allocator.free(copied);
     try std.testing.expectEqualStrings("› fix the flaky store test please\n← Received message from Plan\nlast", copied);
     const from = std.mem.indexOf(u8, text, "store").?;
     const to = std.mem.indexOf(u8, text, "ast").?;
-    const part = try view.shownText(std.testing.allocator, from, to);
+    const part = try view.messageText(std.testing.allocator, from, to);
     defer std.testing.allocator.free(part);
     try std.testing.expectEqualStrings("store test please\n← Received message from Plan\nl", part);
     try std.testing.expect(!view.selectable(std.mem.indexOf(u8, text, "14:20").?));
@@ -2081,6 +2086,28 @@ test "code bands cover blank and wrapped rows at every width and append split wi
     try std.testing.expectEqual(colours.band, screen.screen.readCell(15, 0).?.style.bg);
 }
 
+test "answer grid discards a partial projection and releases its frame on allocation failure" {
+    const Probe = struct {
+        fn drawFrame(gpa: std.mem.Allocator) !void {
+            const col = comptime TerminalText.TableMark.left.code();
+            const row = comptime TerminalText.TableMark.row.code();
+            var doc: Sized(1024, true) = .{};
+            try doc.append(col ++ "A" ++ col ++ "B" ++ row ++ "one two three four five six" ++ col ++ row ++ "y" ++ col ++ "雪\n");
+            try doc.prepare();
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            var frame: Grid.Projection = .{ .arena = arena.allocator() };
+            var screen: TestScreen = undefined;
+            _ = doc.project(screen.window(18, 16), .{}, true, true, .{}, .{}, &frame);
+            const rows = try frame.finish();
+            try std.testing.expectEqual(16, rows.len);
+            try std.testing.expectEqual(2, rows[3].?.fields.len);
+            try std.testing.expect(rows[3].?.glyphs.len > 0);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.drawFrame, .{});
+}
+
 test "answer grid wraps retained styled links inside aligned columns and copies cells in document order" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -2094,7 +2121,7 @@ test "answer grid wraps retained styled links inside aligned columns and copies 
     try doc.prepare();
     const start = std.mem.indexOf(u8, doc.text(), "alpha").?;
     const stop = std.mem.indexOf(u8, doc.text(), "tail").? + 4;
-    const copy = try doc.shownText(std.testing.allocator, start, stop);
+    const copy = try doc.messageText(std.testing.allocator, start, stop);
     defer std.testing.allocator.free(copy);
     try std.testing.expectEqualStrings("alpha beta gamma 雪 9\ntail", copy);
     for ([_]u16{ 64, 24, 13, 8, 4, 1, 24 }) |width| {
@@ -2167,7 +2194,7 @@ test "rendered table headers restore quiet around inline styles and only linked 
             const expected: @TypeOf(value.foreground) = if (!colour or index == 5) null else if (index == 1) .user else .quiet;
             try std.testing.expectEqual(expected, value.foreground);
         }
-        const shown = try view.shownText(std.testing.allocator, 0, view.length);
+        const shown = try view.messageText(std.testing.allocator, 0, view.length);
         defer std.testing.allocator.free(shown);
         try std.testing.expectEqualStrings("  Head code em link tail  N\n  plain                   z\n", shown);
     }
@@ -3142,7 +3169,7 @@ test "wrapped answer links keep complete addresses on each viewport row after re
         var view: Sized(512, true) = .{};
         try view.append(output.written());
         try view.prepare();
-        const shown = try view.shownText(std.testing.allocator, 0, view.length);
+        const shown = try view.messageText(std.testing.allocator, 0, view.length);
         defer std.testing.allocator.free(shown);
         try std.testing.expectEqualStrings(label, shown);
         for ([_]u16{ 9, 6, 12 }) |width| {

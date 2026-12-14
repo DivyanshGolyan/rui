@@ -70,6 +70,7 @@ const Continuation = struct {
 };
 
 const Drawn = struct {
+    grid: []const ?viewport.Grid.Row = &.{},
     document: ?*const viewport.Document = null,
     replacements: u32 = 0,
     width: u16 = 0,
@@ -203,7 +204,10 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
             self.selection = null;
             ctx.consumeAndRedraw();
             const anchor = switch (selection.drag.release(at)) {
-                .copy => |range| return self.copy(ctx, handler, try selecting.copy(ctx.alloc, self.props.document, selecting.resolve(self.props.document, range))),
+                .copy => {
+                    const selected = selecting.selection(self.props.document, selection.drag.anchor, selection.drag.head) orelse return;
+                    return self.copy(ctx, handler, try selecting.extract(ctx.alloc, self.props.document, selected, .clipboard, &.{}));
+                },
                 .none => return,
                 .click => |spot| spot,
             };
@@ -252,6 +256,7 @@ fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Point) !Spot {
     const last_row: i32 = self.drawn.height - 1;
     const index: u16 = @intCast(std.math.clamp(at.row, 0, last_row));
     const col: i32 = if (at.row < 0) 0 else if (at.row > last_row) self.drawn.width else at.col;
+    if (selecting.gridRow(self.drawn.grid, index)) |grid| return selecting.gridSpot(grid, at.col);
     const first = self.laidFirst();
     const cells = try gpa.alloc(vaxis.Cell, self.drawn.width);
     defer gpa.free(cells);
@@ -278,7 +283,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const below = if (!self.more or self.size.height < 2) 0 else self.props.document.measure(shape, self.first, std.math.maxInt(u16)).rows;
     var text = window;
     if (below > self.size.height) text.height -= 1;
-    const drawn = self.props.document.draw(text, self.first, true, self.props.colour, self.look.style, self.look.colours);
+    var projection: viewport.Grid.Projection = .{ .arena = ctx.arena };
+    const drawn = self.props.document.project(text, self.first, true, self.props.colour, self.look.style, self.look.colours, &projection);
     self.next = drawn.next;
     if (below > self.size.height) {
         var quiet = self.look.style;
@@ -289,6 +295,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     if (!self.sameDrawnDocument(self.props.document)) self.selection = null;
     self.drawn = .{
+        .grid = try projection.finish(),
         .document = self.props.document,
         .replacements = self.props.document.replacements,
         .width = surface.size.width,
@@ -306,16 +313,19 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const height = text.height;
         selection.drag.drawn(self.first, switch (selection.drag.behind(self.first)) {
             .none => null,
-            .up => self.rowAt(surface.buffer[0..width], self.first, 0).spot(0),
-            .down => self.rowAt(surface.buffer[(height - 1) * width ..][0..width], self.first, height - 1).spot(width),
+            .up => if (selecting.gridRow(self.drawn.grid, 0)) |grid| selecting.gridSpot(grid, selection.drag.column) else self.rowAt(surface.buffer[0..width], self.first, 0).spot(0),
+            .down => if (selecting.gridRow(self.drawn.grid, height - 1)) |grid| selecting.gridSpot(grid, selection.drag.column) else self.rowAt(surface.buffer[(height - 1) * width ..][0..width], self.first, height - 1).spot(width),
         });
-        const range = selecting.resolve(self.props.document, selection.drag.covered());
+        const selected = selecting.selection(self.props.document, selection.drag.anchor, selection.drag.head) orelse {
+            self.selection = null;
+            return surface;
+        };
         const columns = try ctx.arena.alloc(bool, width);
         var rows = self.props.document.rowsFrom(self.layout(), self.first);
         for (0..height) |index| {
             const cells = surface.buffer[index * width ..][0..width];
             const line = if (rows.next()) |position| self.props.document.selectionLine(self.layout(), position) else null;
-            (selecting.Row{ .document = self.props.document, .cells = cells, .line = line }).covered(range, columns);
+            selected.covered(selecting.Row{ .document = self.props.document, .cells = cells, .line = line }, selecting.gridRow(self.drawn.grid, index), columns);
             selecting.highlight(cells, columns);
         }
     };
@@ -953,5 +963,32 @@ test "DocumentView semantic selection keeps authored indentation and marks while
         try h.send(.release, end[0], end[1]);
         var copied: [64]u8 = undefined;
         try std.testing.expectEqualStrings("  │ data\n  output", h.copies(&copied));
+    }
+}
+
+test "DocumentView semantic selection uses logical columns even across narrow layout bands and resizes" {
+    const T = TerminalText;
+    const col = comptime T.TableMark.left.code();
+    const row = comptime T.TableMark.row.code();
+    const grid = col ++ "A" ++ col ++ "B" ++ row ++ "a" ++ col ++ "b" ++ row ++ "c" ++ col ++ "d\n";
+    for ([_]bool{ false, true }) |reverse| {
+        const h = try Harness.init(grid, .{ .width = 4, .height = 15 });
+        defer h.deinit();
+        const first: [2]i16 = .{ 1, 3 };
+        const last: [2]i16 = .{ 1, 13 };
+        const end = if (reverse) first else last;
+        try h.drag(if (reverse) last else first, end);
+        var mask: [13]u8 = undefined;
+        const banded = try h.frame();
+        for (0..15) |i| {
+            const selected = i == 3 or i == 5 or i == 11 or i == 13;
+            try std.testing.expectEqualStrings(if (selected) ".##." else "....", Harness.reversed(banded, @intCast(i), mask[0..4]));
+        }
+        h.size = .{ .width = 13, .height = 7 };
+        const wide = try h.frame();
+        for (0..7) |i| try std.testing.expectEqualStrings(if (i == 3 or i == 5) ".#####.#####." else ".............", Harness.reversed(wide, @intCast(i), &mask));
+        try h.send(.release, end[0], end[1]);
+        var copied: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("a\tb\nc\td", h.copies(&copied));
     }
 }

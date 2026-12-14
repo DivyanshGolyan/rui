@@ -2,7 +2,16 @@ const std = @import("std");
 
 pub const edge_scroll_ms = 50;
 
+pub const Field = struct {
+    table: u64,
+    fingerprint: u64,
+    row: u16,
+    column: u16,
+    handle: enum { text, rows, columns } = .text,
+};
+
 pub const Spot = struct {
+    field: ?Field = null,
     start: u64,
     end: u64,
 
@@ -63,6 +72,7 @@ pub fn Drag(comptime View: type) type {
         anchor: Spot,
         head: Spot,
         dragging: bool = false,
+        column: i32 = 0,
         edge_scroll: EdgeScroll = .{},
         view: View = .{},
 
@@ -73,6 +83,7 @@ pub fn Drag(comptime View: type) type {
         pub fn moved(self: *Self, at: Cell, spot: Spot, view: View, height: u16, now_ms: u64) bool {
             if (!self.dragging and at.row == self.press.row and at.col == self.press.col) return false;
             self.dragging = true;
+            self.column = at.col;
             self.head = spot;
             self.view = view;
             self.edge_scroll.held(at.row, height, now_ms);

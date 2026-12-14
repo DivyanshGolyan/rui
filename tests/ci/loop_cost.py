@@ -83,6 +83,7 @@ STATEMENT_VERB = re.compile(r"\s*(SELECT|INSERT INTO|UPDATE|START TRANSACTION|CO
                             r"CREATE|ALTER|DROP|TRUNCATE|SHOW|USE)\b", re.I)
 FIRST_TABLE = {"SELECT": re.compile(r"\bFROM\s+`?(\w+)`?", re.I), "INSERT": re.compile(r"INSERT INTO\s+`?(\w+)`?", re.I),
                "UPDATE": re.compile(r"UPDATE\s+`?(\w+)`?", re.I)}
+PREPARED_PLUMBING = re.compile(r"\s*(PREPARE\b|SET\s+@)", re.I)
 SCHEMA_VERBS = ("CREATE", "ALTER", "DROP", "TRUNCATE", "SHOW", "USE")
 TOOL_SLEEP_S = 2
 DELTA_BYTES = 4
@@ -162,6 +163,8 @@ def sse_events(response_id, with_tool, profile, mixed=None):
 
 
 def on_target_list(statement: str) -> bool | None:
+    if PREPARED_PLUMBING.match(statement):
+        return None
     found = STATEMENT_VERB.match(statement)
     if not found:
         return False
@@ -200,6 +203,10 @@ def off_list(digests: list, count=15) -> dict:
                     for d in off[:count]]}
 
 
+def plumbing(digests: list) -> int:
+    return sum(d["count"] for d in digests if PREPARED_PLUMBING.match(d["statement"]))
+
+
 def commits(digests: list) -> int:
     return sum(d["count"] for d in digests if d["statement"].strip().upper() == "COMMIT")
 
@@ -226,7 +233,9 @@ def per_call(run: dict) -> dict:
         row |= {"connection_ms_per_call": round(run["elapsed_s"] * 1000 / calls, 3),
                 "server_cpu_ms_per_call": round(server["cpu_ms"] / calls, 3),
                 "server_wait_ms_per_call": round(server["wait_ms"] / calls, 3),
-                "statements_per_call": round(server["statements"] / calls, 1)}
+                "statements_per_call": round((server["statements"] - run.get("plumbing", 0)) / calls, 1)}
+        if run.get("plumbing") is not None:
+            row["prepared_plumbing_per_call"] = round(run["plumbing"] / calls, 1)
     if run.get("off_list") is not None:
         row |= {"off_list_statements_per_call": round(run["off_list"]["statements"] / calls, 1),
                 "off_list_cpu_ms_per_call": round(run["off_list"]["cpu_ms"] / calls, 3)}
@@ -651,6 +660,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 run['workload_digests'] = sorted(workload, key=lambda d: -d['elapsed_ms'])[:30]
             run["off_list"] = off_list(workload)
             run["commits"] = commits(workload)
+            run["plumbing"] = plumbing(workload)
             if mysql_metrics_dir is not None:
                 cost = mysql_cost.wire_delta(wire_before, wire_after, expected, run["commits"])
                 cost.update(mysql_cost.delta(stages_before, mysql_cost.snapshot(mysql)))
