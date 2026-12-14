@@ -245,6 +245,24 @@ pub fn configureTestSessionWithMode(
     return reply.accepted.session;
 }
 
+pub fn proposeBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, arguments: []const u8) !u64 {
+    var key_buffer: [64]u8 = undefined;
+    const key = try std.fmt.bufPrint(&key_buffer, "task-{s}", .{session});
+    try submitTestMessage(storage, tmp, "input", key, session, "Run the tool.");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+    defer std.testing.allocator.free(encoded);
+    try settleCallsForTesting(storage, tmp, model, "calls", &.{.{
+        .item_id = "call-item",
+        .name = "bash",
+        .encoded_call_id = "call-id",
+        .decoded_call_id = "call-id",
+        .encoded_arguments = encoded[1 .. encoded.len - 1],
+        .decoded_arguments = arguments,
+    }});
+    return store_testing.queryU64(storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
+}
+
 pub fn configurePeerSender(
     storage: *Store,
     key: []const u8,
@@ -1416,7 +1434,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .stopAction = 3,
     .admitModelAttempt = 2,
     .advancePartsPressure = 1,
-    .admitBash = 2,
+    .admitBash = 3,
     .readLocalExecutionInput = 2,
     .admitActionAttempt = 2,
     .readMcpExecutionInput = 3,

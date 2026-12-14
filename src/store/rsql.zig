@@ -365,6 +365,13 @@ pub fn Write(comptime spec: WriteSpec) type {
     return WriteFrom(statement_table, spec);
 }
 
+pub fn RowText(comptime capacity: usize) type {
+    return struct {
+        pub const max = capacity;
+        bytes: []const u8,
+    };
+}
+
 pub fn RowList(comptime Item: type) type {
     return RowListOf(Item, HeadsRead.capacity);
 }
@@ -419,6 +426,15 @@ pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
 
 const RowKind = enum { number, session, binary, text, tag };
 
+fn isRowText(comptime Value: type) bool {
+    return @typeInfo(Value) == .@"struct" and @hasDecl(Value, "max") and Value == RowText(Value.max);
+}
+
+fn textMax(comptime Value: type) usize {
+    if (comptime isRowText(Value)) return Value.max;
+    return @sizeOf(@FieldType(Value, "bytes"));
+}
+
 fn Plain(comptime Field: type) type {
     return if (@typeInfo(Field) == .optional) @typeInfo(Field).optional.child else Field;
 }
@@ -429,7 +445,7 @@ fn rowWidth(comptime name: []const u8, comptime Field: type) usize {
         .number => 20,
         .session => 2 + @sizeOf(Value),
         .binary => 2 + 2 * @sizeOf(Value),
-        .text => 2 + 2 * @sizeOf(@FieldType(Value, "bytes")),
+        .text => 2 + 2 * textMax(Value),
         .tag => blk: {
             var longest: usize = 0;
             for (std.meta.fieldNames(Value)) |tag| longest = @max(longest, tag.len);
@@ -443,7 +459,11 @@ fn writeRowValue(comptime name: []const u8, comptime Value: type, value: Value, 
         .number => w.print("{d}", .{if (Value == bool) @intFromBool(value) else value}) catch unreachable,
         .session => w.print("\"{s}\"", .{&value}) catch unreachable,
         .binary => w.print("\"{x}\"", .{&value}) catch unreachable,
-        .text => w.print("\"{x}\"", .{value.slice()}) catch unreachable,
+        .text => {
+            const bytes = if (comptime isRowText(Value)) value.bytes else value.slice();
+            std.debug.assert(bytes.len <= textMax(Value));
+            w.print("\"{x}\"", .{bytes}) catch unreachable;
+        },
         .tag => w.print("\"{s}\"", .{@tagName(value)}) catch unreachable,
     }
 }
@@ -451,7 +471,7 @@ fn writeRowValue(comptime name: []const u8, comptime Value: type, value: Value, 
 fn rowKind(comptime name: []const u8, comptime Field: type) RowKind {
     const Value = Plain(Field);
     if (std.mem.eql(u8, name, "session") and Value == change_ring.Id) return .session;
-    if (@import("../bounded.zig").isBounded(Value)) return .text;
+    if (isRowText(Value) or @import("../bounded.zig").isBounded(Value)) return .text;
     if (Value == u64 or Value == i64 or Value == u32 or Value == u8 or Value == bool) return .number;
     if (@typeInfo(Value) == .@"enum") return .tag;
     if (@typeInfo(Value) == .array and @typeInfo(Value).array.child == u8) return .binary;
@@ -490,7 +510,7 @@ fn rowMarker(comptime Args: type) ?ExpressionMarker {
         } ++ " AS " ++ name;
         mysql = mysql ++ sep ++ switch (kind) {
             .binary => "UNHEX(" ++ name ++ ")",
-            .text => "CONVERT(UNHEX(" ++ name ++ ") USING utf8mb4)",
+            .text => "UNHEX(" ++ name ++ ")",
             .number, .session, .tag => name,
         } ++ " AS " ++ name;
     }
@@ -503,17 +523,19 @@ fn rowMarker(comptime Args: type) ?ExpressionMarker {
     };
 }
 
+pub const KeyList = RowList(struct { id: u64, session: change_ring.Id });
+
 pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
     comptime {
         @setEvalBranchQuota(1_000_000);
         const parsed = accepted(.read, S.text, S.Args, S.Row, false);
         const root = parsed.statement.select.first;
-        if (root.sources.len < 2 or !std.mem.eql(u8, root.sources[0].table, "@rows"))
-            @compileError("a plan reads one relation rooted at @rows: " ++ S.text);
+        if (root.sources.len < 2 or !isRowList(S.Args))
+            @compileError("a plan reads one relation rooted at @rows or @keys: " ++ S.text);
         if (!pinsOneRow(root, 0)) @compileError("a plan joins at most one row per input key: " ++ S.text);
-        const ordinal = root.results[0].value;
-        if (parsed.uses[0] != 1 or ordinal != .column or !std.mem.eql(u8, ordinal.column.table orelse "", root.sources[0].alias) or !std.mem.eql(u8, ordinal.column.name, "id"))
-            @compileError("a plan returns the ordinal of each key: " ++ S.text);
+        const id = root.results[0].value;
+        if (parsed.uses[0] != 1 or id != .column or !std.mem.eql(u8, id.column.table orelse "", root.sources[0].alias) or !std.mem.eql(u8, id.column.name, "id"))
+            @compileError("a plan returns the id of each key: " ++ S.text);
         for (tokenize(S.text)) |token| {
             if (token.is("LIMIT") or token.is("GROUP") or token.is("OVER") or token.is("DISTINCT"))
                 @compileError("a plan reads each key independently: " ++ S.text);
@@ -1739,7 +1761,10 @@ fn check(comptime kind: StatementKind, comptime sql: []const u8, comptime Args: 
         if (kind == .write and parsed.statement == .select) return .{ .refused = "rsql: a write is an INSERT, UPDATE or DELETE" };
         if (compoundError(kind, parsed, compound)) |message| return .{ .refused = message };
         if (parameterError(parsed.uses, Args)) |message| return .{ .refused = message };
-        const list = rowSource(parsed.statement, parsed.queries);
+        const list: ?Ref = if (kind == .read and Args == KeyList and parsed.statement.select.first.sources.len > 0 and std.mem.eql(u8, parsed.statement.select.first.sources[0].table, "@keys"))
+            Ref{ .query = queryAt(parsed.queries, parsed.statement.select.first.query), .source = 0 }
+        else
+            rowSource(parsed.statement, parsed.queries);
         if ((list != null) != isRowList(Args)) return .{ .refused = "rsql: @rows binds a RowList" };
         if (list) |source| {
             if (parsed.uses[0] != 1) return .{ .refused = "rsql: @rows binds its argument once" };

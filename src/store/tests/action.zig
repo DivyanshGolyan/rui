@@ -721,7 +721,7 @@ test "runner action seam covers selection admission input settlement stop and re
                 break :blk out;
             };
             const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
-            const write_rounds: u64 = if (case.rerun) 4 else 2;
+            const attempts: u64 = if (case.rerun) 2 else 1;
             inline for (.{ .bash, .mcp, .read_image, .github_pr_watch, .timer }) |runner| {
                 for (0..4) |scenario| {
                     var tmp = std.testing.tmpDir(.{});
@@ -810,7 +810,7 @@ test "runner action seam covers selection admission input settlement stop and re
                     } else if (scenario == 3) {
                         const resolve_rounds = storage.testing_content_work.rounds;
                         try storage.resolveAction(selected, .spawn_failed, expected_text, .{});
-                        if (runner == .bash) try std.testing.expectEqual(resolve_rounds + write_rounds, storage.testing_content_work.rounds);
+                        if (runner == .bash) try std.testing.expectEqual(resolve_rounds + 2 * attempts, storage.testing_content_work.rounds);
                     } else {
                         if (runner == .bash) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
                         const admission_rounds = storage.testing_content_work.rounds;
@@ -820,7 +820,7 @@ test "runner action seam covers selection admission input settlement stop and re
                         else
                             (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                         const redo_finds_oldest_bash: u64 = @intFromBool(case.rerun);
-                        if (runner == .bash) try std.testing.expectEqual(admission_rounds + write_rounds + redo_finds_oldest_bash, storage.testing_content_work.rounds);
+                        if (runner == .bash) try std.testing.expectEqual(admission_rounds + attempts * shared_fixtures.round_budgets.get(.admitBash) + redo_finds_oldest_bash, storage.testing_content_work.rounds);
                         try std.testing.expectEqual(selected.action_id, binding.action_id);
                         if (runner != .bash) try storage.readActionExecutionInput(runner, binding, &input);
                         try std.testing.expectEqualDeep(binding, input.binding);
@@ -1129,22 +1129,7 @@ const NativePromotion = struct {
     }
 
     fn propose(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8) !u64 {
-        var key_buffer: [64]u8 = undefined;
-        const key = try std.fmt.bufPrint(&key_buffer, "task-{s}", .{session});
-        try submitTestMessage(storage, tmp, "input", key, session, "Run the tool.");
-        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        const arguments = "{\"description\":\"Held tool\",\"cmd\":\"true\"}";
-        const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
-        defer std.testing.allocator.free(encoded);
-        try settleCallsForTesting(storage, tmp, model, "calls", &.{.{
-            .item_id = "call-item",
-            .name = "bash",
-            .encoded_call_id = "call-id",
-            .decoded_call_id = "call-id",
-            .encoded_arguments = encoded[1 .. encoded.len - 1],
-            .decoded_arguments = arguments,
-        }});
-        return store_testing.queryU64(storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
+        return shared_fixtures.proposeBash(storage, tmp, session, "{\"description\":\"Held tool\",\"cmd\":\"true\"}");
     }
 
     fn sendPeer(storage: *Store, tmp: *std.testing.TmpDir, sender: []const u8, target: []const u8, text: []const u8) !u64 {
@@ -1198,9 +1183,72 @@ const NativePromotion = struct {
     }
 };
 
+test "Bash cohort replays all, fewer or no candidates after a lost commit message" {
+    try store_testing.forEachEngine(struct {
+        const Replay = struct {
+            calls: usize = 0,
+            deleted: []const u64,
+
+            storage: *Store,
+
+            fn beforePick(context: *anyopaque) !void {
+                const replay: *Replay = @ptrCast(@alignCast(context));
+                const storage = replay.storage;
+                replay.calls += 1;
+                switch (replay.calls) {
+                    1 => storage.engine.mysql.state.testing_drop = .before_commit,
+                    2 => for (replay.deleted) |id| try store_testing.handDelete(storage, "DELETE FROM action_operation WHERE action_id=?1", .{id}),
+                    else => return error.ReplayedTwice,
+                }
+            }
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.engine != .mysql or case.rerun) return;
+            for ([_]usize{ 3, 2, 0 }) |remaining| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var actions: [3]u64 = undefined;
+                for (&actions, 0..) |*action, i| {
+                    var name: [32]u8 = undefined;
+                    const session = try shared_fixtures.configureTestSessionWithMode(&storage, try std.fmt.bufPrint(&name, "redo-{d}", .{i}), "bypass");
+                    action.* = try NativePromotion.propose(&storage, &tmp, session.slice());
+                }
+                const capacity: action_domain.Capacity = .fromFree(actions.len, true);
+                _ = try storage.dispatchWork(false, capacity);
+                var replay: Replay = .{ .deleted = actions[remaining..], .storage = &storage };
+                var inputs: [3]action_domain.ActionExecutionInput = undefined;
+                var admissions: Store.BashAdmissions = .{
+                    .outs = &.{ &inputs[0], &inputs[1], &inputs[2] },
+                    .testing = .{ .context = &replay, .beforePick = Replay.beforePick },
+                };
+                const reconnects = storage.engine.mysql.state.testing_shape.reconnects;
+                try storage.admitBash(capacity, 30_000, .{}, &admissions);
+                try std.testing.expectEqual(reconnects + 1, storage.engine.mysql.state.testing_shape.reconnects);
+                try std.testing.expectEqual(2, replay.calls);
+                try std.testing.expectEqual(remaining, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
+                for (admissions.answered(), actions, &inputs, 0..) |answer, id, *input, i| {
+                    const launched = try answer;
+                    if (i >= remaining) {
+                        try std.testing.expect(launched == null);
+                        continue;
+                    }
+                    try std.testing.expectEqual(id, launched.?.permit.binding.action_id);
+                    try std.testing.expectEqualDeep(launched.?.permit.binding, input.binding);
+                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND sender_handle=?2", .{ id, input.sender_handle.slice() }));
+                }
+                try std.testing.expect(!storage.isFenced());
+            }
+        }
+    }.run);
+}
+
 test "a Bash cohort admits the calls one-at-a-time admission admits and leaves the same rows, whole or with a call deleted after the survey" {
     try store_testing.forEachEngine(struct {
-        const chats = 5;
+        const chats = 16;
         const Leg = struct { digest: [32]u8, admitted: [chats]u64, count: usize, entries: usize };
 
         fn run(case: *store_testing.Case) !void {
@@ -1235,7 +1283,15 @@ test "a Bash cohort admits the calls one-at-a-time admission admits and leaves t
             for (&outs, &inputs) |*out, *input| out.* = input;
             while (true) {
                 var admissions: Store.BashAdmissions = .{ .outs = outs[0..width] };
+                const Shape = shared_fixtures.RoundMeter.QueryShape;
+                const before = Shape.snapshot(&storage);
+                const generation = storage.commitGeneration();
                 try storage.admitBash(capacity, 30_000, .{}, &admissions);
+                if (!case.rerun and !deleted and leg.entries == 0) {
+                    const shape = Shape.snapshot(&storage).since(before);
+                    try std.testing.expectEqual(generation + 1, storage.commitGeneration());
+                    if (case.engine == .mysql) try std.testing.expectEqual(3, shape.queries) else try std.testing.expectEqual(2, shape.access_passes);
+                }
                 var any = false;
                 for (admissions.answered(), admissions.outs) |answer, input| {
                     const admitted = (try answer) orelse continue;

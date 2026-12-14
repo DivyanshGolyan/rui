@@ -328,18 +328,11 @@ const ReadyActionRow = struct {
 };
 
 const BashReadyRow = struct {
-    action_id: rsql.Positive,
+    id: u64,
     parent_operation_id: rsql.Positive,
     turn_id: rsql.Positive,
-    session: rsql.SessionHead,
-    background: bool,
+    head: rsql.SessionHead,
     bash_timeout_override_ms: ?rsql.Positive,
-    runner: tool_defs.Runner,
-    name: Bounded(tool_defs.max_name_bytes),
-    server: Bounded(tool_defs.max_server_bytes),
-    arguments_gone: bool,
-    calling_connection: connection_name,
-    calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
     workspace: *Bounded(workspace_path.max_bytes),
     message_cutoff: u64,
     arguments_content: ?rsql.Positive,
@@ -357,32 +350,38 @@ const BashReadyRow = struct {
     private2: ?bool,
 };
 
-const LaunchColumns = struct { columns: []const u8, joins: []const u8 };
-const bash_launch: LaunchColumns = .{
-    .columns = ",(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=action.session_ref AND permission.revision=action.permission_revision) AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
-        reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
-    .joins = content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id"),
-};
-
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
-    return ReadyActionRead(from, scope, Args, runner_ready_sql, .{ .columns = "", .joins = "" }, ReadyActionRow);
+    return ReadyActionRead("FROM action_operation action" ++ from, scope, Args, ReadyActionRow);
 }
 
-fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime runner: []const u8, comptime launch: LaunchColumns, comptime Row: type) type {
+fn ReadyActionRead(comptime source: []const u8, comptime scope: []const u8, comptime Args: type, comptime Row: type) type {
+    const keyed = Row == BashReadyRow;
+    const fields = if (keyed)
+        "action.bash_timeout_override_ms,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+            reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" })
+    else
+        "action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model";
+    const offer = if (keyed)
+        content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
+            "JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision " ++
+            content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id")
+    else
+        callOfferJoinsSql("operation");
+    const guard = if (keyed)
+        "EXISTS(SELECT 1 FROM tool_set_member member " ++ offered_tool_join ++ "WHERE " ++ offerMemberSql("operation") ++ "AND " ++ offered_name_sql ++ " AND " ++ runnerIs(.bash) ++ ")"
+    else
+        offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " ORDER BY action.action_id LIMIT 1";
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
-            "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++ launch.columns ++ " " ++
-            "FROM action_operation action" ++ from ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        .sql = "SELECT " ++ (if (keyed) "k.id" else "action.action_id") ++ ",action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ "," ++ fields ++ " " ++
+            source ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++
-            "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
-            content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ launch.joins ++
-            "WHERE " ++ scope ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner ++ " " ++
-            "ORDER BY action.action_id LIMIT 1",
+            "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ offer ++
+            content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ "WHERE " ++ scope ++ ready_sql ++ " AND " ++ guard,
         .Args = Args,
         .Row = Row,
-        .cardinality = .optional,
+        .cardinality = if (keyed) .each else .optional,
     });
 }
 const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
@@ -402,8 +401,6 @@ pub fn oldestBashPick(oldest: *const OldestBash) ?ready_set.ActionPick {
     if (found.arguments_gone) return null;
     return .{ .session = found.session.ref, .key = found.action_id.get(), .lane = .bash, .gone = false };
 }
-const ready_bash_of = ReadyActionRead("", "action.action_id=?3 AND action.session_ref=?4 AND ", struct { slot_free: bool, bash_open: bool, action_id: u64, session: []const u8 }, "?2=1 AND " ++ runnerIs(.bash), bash_launch, BashReadyRow);
-
 fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Result) void {
     const work = capacity.workInput();
     a.read(next_ready_action, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open }, next);
@@ -797,15 +794,23 @@ pub const BashOffer = struct {
     }
 
     pub fn prepare(offer: BashOffer, io: std.Io, binding: ActionAttemptBinding, session: rsql.SessionHead, arguments: ContentReference, arguments_content: u64, override: ?u64, cutoff: u64) !void {
-        const out = offer.out;
+        try offer.fill(try sender(io), binding, session.ref, arguments, arguments_content, override orelse offer.timeout_ms, cutoff);
+    }
+
+    pub fn sender(io: std.Io) ![32]u8 {
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(io, &random);
+        return std.fmt.bytesToHex(random, .lower);
+    }
+
+    fn fill(offer: BashOffer, handle: [32]u8, binding: ActionAttemptBinding, session: change_ring.Id, arguments: ContentReference, arguments_content: u64, timeout: u64, cutoff: u64) !void {
+        const out = offer.out;
         out.binding = binding;
-        try out.session.set(&session.ref);
-        try out.sender_handle.set(&std.fmt.bytesToHex(random, .lower));
+        try out.session.set(&session);
+        try out.sender_handle.set(&handle);
         out.arguments = arguments;
-        out.timeout_ms = override orelse offer.timeout_ms;
-        out.runner.bash.watch = .{ .cutoff = cutoff, .session = session.ref };
+        out.timeout_ms = timeout;
+        out.runner.bash.watch = .{ .cutoff = cutoff, .session = session };
         out.runner.bash.arguments = .{ .content_id = arguments_content, .reference = arguments };
     }
 
@@ -815,62 +820,84 @@ pub const BashOffer = struct {
 };
 
 pub const AdmitNextBash = struct {
-    pub const rounds = transition.rounds(.{ .candidate = .{.always} });
-    pub const round_budget = 2;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = null;
-    pub const cohort: transition.Cohort = .session;
-    pub const writes: []const []const u8 = &.{"action_operation"};
-    pub const Input = struct { offer: BashOffer, io: std.Io, capacity: Capacity, pick: Pick };
-    pub const Pick = struct { session: change_ring.Id, action_id: u64 };
-    pub const Result = ?ActionAttemptAdmission;
-    pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = error{ActionSelectionChanged};
-    pub const Declined = error{};
+    pub const Read = ReadyActionRead("FROM @keys(?1) k JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id", "", rsql.KeyList, BashReadyRow);
+    pub const writes = .{
+        rsql.Write(.{
+            .sql = "UPDATE action_operation SET " ++ action_attempted_sql ++ ",attempt_at=@now,attempt_timeout_ms=r.timeout_ms,sender_handle=r.sender FROM @rows(?1) r " ++
+                "WHERE action_operation.action_id=r.id AND action_operation.session_ref=r.session AND authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0",
+            .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, timeout_ms: u64, sender: rsql.RowText(32) }),
+            .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+        }),
+        store_access.HeadChange.Statement,
+    };
+    pub const ReadBuffer = Bounded(workspace_path.max_bytes);
+    pub const Input = struct {
+        session: change_ring.Id,
+        id: u64,
+        capacity: Capacity,
+        timeout_ms: u64,
+        handle: [32]u8,
+        workspace: *ReadBuffer,
+    };
+    pub const Identities = struct {};
+    pub const Failure = error{CorruptStore};
+    pub const Effect = void;
+    pub const Result = struct {
+        binding: ActionAttemptBinding,
+        arguments: ContentReference,
+        content: u64,
+        timeout_ms: u64,
+        cutoff: u64,
 
-    input: Input,
-    row: BashReadyRow = undefined,
-    found: store_access.Found = .pending,
-    missed: bool = false,
-
-    pub fn session(input: *const Input) []const u8 {
-        return &input.pick.session;
-    }
-
-    pub fn step(t: *AdmitNextBash, r: *transition.Round(AdmitNextBash), ran: ?rounds.At) !transition.Next(AdmitNextBash) {
-        if (ran == null) {
-            const work = t.input.capacity.workInput();
-            t.row.workspace = t.input.offer.workspace();
-            r.readInto(ready_bash_of, .{ .slot_free = work.hasCredit(), .bash_open = work.bash_open, .action_id = t.input.pick.action_id, .session = &t.input.pick.session }, &t.row, &t.found);
-            return .{ .round = .candidate };
+        pub fn admit(launch: Result, input: Input, out: *ActionExecutionInput) !ActionAttemptAdmission {
+            const offer: BashOffer = .{ .timeout_ms = input.timeout_ms, .out = out };
+            try offer.fill(input.handle, launch.binding, input.session, launch.arguments, launch.content, launch.timeout_ms, launch.cutoff);
+            return offer.admission();
         }
-        t.missed = !t.found.get();
-        if (t.missed) return .{ .done = null };
-        const found = &t.row;
-        if (found.runner != .bash or found.arguments_gone) return .{ .done = null };
-        const fields = try reads_domain.certifiedFields(found);
-        const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
-        const arguments_content = found.arguments_content orelse return error.CorruptStore;
-        if (try @import("../../input_parts.zig").Form.decode(found.arguments_form orelse return error.CorruptStore) != .bytes) return error.CorruptStore;
-        const offer = t.input.offer;
-        try offer.prepare(t.input.io, .{
-            .turn_id = found.turn_id.get(),
-            .parent_operation_id = found.parent_operation_id.get(),
-            .action_id = found.action_id.get(),
-        }, found.session, .{ .length = arguments.length, .digest = arguments.digest }, arguments_content.get(), rsql.Positive.optional(found.bash_timeout_override_ms), found.message_cutoff);
-        try queueAttempt(r, .{
-            .action_id = found.action_id.get(),
-            .timeout_ms = offer.out.timeout_ms,
-            .sender_handle = offer.out.sender_handle.slice(),
-            .session = found.session,
-        });
-        if (r.faults().attempt_before_commit) return error.InjectedAttemptCommitFailure;
-        return .commit;
+    };
+    pub const Values = struct { launch: Result, change: ?store_access.HeadChange, input: Input };
+
+    pub fn decodeInto(row: *Read.Row, buffer: *ReadBuffer) void {
+        row.workspace = buffer;
     }
 
-    pub fn committed(t: *const AdmitNextBash) Result {
-        return t.input.offer.admission();
+    pub fn retain(row: *Read.Row, input: Input) void {
+        input.workspace.* = row.workspace.*;
+        row.workspace = input.workspace;
     }
+
+    pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
+        const work = input.capacity.workInput();
+        if (!work.hasCredit() or !work.bash_open) return .declined;
+        const content = row.arguments_content orelse return .gone;
+        const fields = reads_domain.certifiedFields(row) catch |err| return .{ .failed = err };
+        const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return .{ .failed = error.CorruptStore };
+        const form = @import("../../input_parts.zig").Form.decode(row.arguments_form orelse return .{ .failed = error.CorruptStore }) catch |err| return .{ .failed = err };
+        if (form != .bytes) return .{ .failed = error.CorruptStore };
+        var positions = store_access.Positions.of(row.head, found);
+        positions.event(.action_attempted);
+        return .{ .proceed = .{
+            .launch = .{
+                .binding = .{ .turn_id = row.turn_id.get(), .parent_operation_id = row.parent_operation_id.get(), .action_id = row.id },
+                .arguments = .{ .length = arguments.length, .digest = arguments.digest },
+                .content = content.get(),
+                .timeout_ms = rsql.Positive.optional(row.bash_timeout_override_ms) orelse input.timeout_ms,
+                .cutoff = row.message_cutoff,
+            },
+            .change = store_access.HeadChange.of(&positions) catch |err| return .{ .failed = err },
+            .input = input,
+        } };
+    }
+
+    pub fn rows(values: *const Values, _: Identities) transition.Plan(@This()).Writes {
+        return .{ .{ .id = values.input.id, .session = values.input.session, .timeout_ms = values.launch.timeout_ms, .sender = .{ .bytes = &values.input.handle } }, values.change };
+    }
+
+    pub fn result(values: Values) Result {
+        return values.launch;
+    }
+
+    pub fn effect(_: Input, _: Identities) Effect {}
 };
 
 fn localInput(comptime runner: tool_defs.Runner) type {
