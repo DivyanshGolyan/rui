@@ -1,6 +1,5 @@
 const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
-const change_ring = @import("../../change_ring.zig");
 const obligation_rule = @import("../../obligation_rule.zig");
 const session_id = @import("../../session_id.zig");
 const rsql = @import("../rsql.zig");
@@ -84,7 +83,7 @@ const Args = struct { one: Ref, two: Ref, three: Ref, four: Ref };
 const in_level = " IN (?1,?2,?3,?4)";
 
 comptime {
-    std.debug.assert(obligation_rule.max_chains == change_ring.Touched.max);
+    std.debug.assert(obligation_rule.max_chains == @typeInfo(Args).@"struct".field_names.len);
 }
 
 const facts = rsql.Read(.{

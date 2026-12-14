@@ -247,7 +247,7 @@ pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "n
 pub const SessionHead = statement_inputs.SessionHead;
 
 pub const HeadsRead = struct {
-    pub const capacity = 16;
+    pub const capacity = change_ring.Touched.max;
 
     refs: [capacity]change_ring.Id = undefined,
     heads: [capacity]Head = undefined,

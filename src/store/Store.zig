@@ -123,7 +123,6 @@ pub const Store = struct {
     selector: Bounded(store_path.max_bytes),
     fenced: std.atomic.Value(bool) = .init(false),
     commit_generation: std.atomic.Value(u64) = .init(0),
-    touched: change_ring.Touched = .{},
     changes: *Guarded(change_ring.Ring),
     instance: [16]u8 = undefined,
     scratch_use: ScratchUse = .none,
@@ -147,6 +146,10 @@ pub const Store = struct {
 
     pub fn links(self: *Store) *link_probe.State {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).links;
+    }
+
+    pub fn touchedSessions(self: *const Store) *change_ring.Touched {
+        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).touched;
     }
 
     pub fn headsRead(self: *Store) *rsql.HeadsRead {
@@ -2074,7 +2077,7 @@ pub const Store = struct {
     fn watchHolds(self: *Store, watch: attempt.Watch, hints: []const change_ring.Hint) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, &self.touched)) return false;
+        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, self.touchedSessions())) return false;
         return true;
     }
 
@@ -2384,7 +2387,7 @@ pub const Store = struct {
     fn catchUpReady(self: *Store, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) ?readiness_domain.Ready.Queued {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null, committed);
+        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) self.touchedSessions() else null, committed);
     }
 
     pub fn nextOwedStop(self: *Store) !?action_domain.OwedStop {
@@ -3067,6 +3070,7 @@ const OutOfLine = struct {
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
+    touched: change_ring.Touched,
     heads_read: rsql.HeadsRead,
     links: link_probe.State,
     served: provider_route.Served,
@@ -3122,6 +3126,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
+    owned.touched = .{};
     owned.heads_read = .{};
     owned.links = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
@@ -3273,8 +3278,8 @@ pub const Entry = struct {
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             const generation = store.commit_generation.fetchAdd(1, .release) + 1;
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
-            store.identities().ready.recorded(generation, &store.touched);
-            store.recordCommit(generation, &store.touched);
+            store.identities().ready.recorded(generation, store.touchedSessions());
+            store.recordCommit(generation, store.touchedSessions());
         }
         self.trace.mark(.complete);
         if (@import("builtin").is_test) store.identities().hand_edits.left(store.engine.totalChanges());
@@ -3306,10 +3311,12 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
         if (off) self.queue().borrow();
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
-    self.touched = .{};
+    self.touchedSessions().* = .{};
     self.identities().ready.entering();
-    if (@import("builtin").is_test) clearTouchOracleForTesting(self);
-    if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
+    if (@import("builtin").is_test) {
+        self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
+        clearTouchOracleForTesting(self);
+    }
     const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
@@ -3602,10 +3609,10 @@ pub fn workspaceDigest(workspace: []const u8) [32]u8 {
 
 pub fn untouchedForTesting(self: *Store) ?change_ring.Id {
     if (!@import("builtin").is_test) @compileError("test-only check");
-    if (self.touched.everything) return null;
+    if (self.touchedSessions().everything) return null;
     return switch (self.engine) {
-        .sqlite => |*s| s.untouchedForTesting(&self.touched),
-        .mysql => |*m| m.untouchedForTesting(&self.touched),
+        .sqlite => |*s| s.untouchedForTesting(self.touchedSessions()),
+        .mysql => |*m| m.untouchedForTesting(self.touchedSessions()),
     };
 }
 
@@ -3837,7 +3844,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
 }
 
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
-    self.touched.rolledBack();
+    self.touchedSessions().rolledBack();
     var executor: BatchExecutor = .{ .store = self };
     try write_batch.executeRollback(&executor, self.batch, faults.rollback_failure);
 }

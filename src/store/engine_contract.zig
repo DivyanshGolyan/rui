@@ -2021,16 +2021,19 @@ fn sh109_the_touch_oracle_names_a_sender_whose(case: *store_testing.Case) !void 
     }
 }
 
-fn sh109_an_access_that_touches_a_fifth_session(case: *store_testing.Case) !void {
+fn sh109_more_touches_than_fit(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var sessions: [5]protocol.Bounded(protocol.max_session_bytes) = undefined;
-    inline for (&sessions, .{ "five-a", "five-b", "five-c", "five-d", "five-e" }) |*session, key| session.* = try configureTestSession(&storage, key);
+    var sessions: [change_ring.Touched.max + 1]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    for (&sessions, 0..) |*session, index| {
+        var key: [32]u8 = undefined;
+        session.* = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "touch-{d}", .{index}));
+    }
 
-    const Five = struct {
+    const Overflow = struct {
         pub const Guards = error{TestingGuard};
         all: []const protocol.Bounded(protocol.max_session_bytes),
         loaded: TestingRound.head.Result = undefined,
@@ -2049,10 +2052,10 @@ fn sh109_an_access_that_touches_a_fifth_session(case: *store_testing.Case) !void
     {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
-        var five: Five = .{ .all = &sessions };
-        try entry.finishTransaction(error{TestingGuard}, .{}, TestingScript(Five).run(&entry, &five));
+        var overflow: Overflow = .{ .all = &sessions };
+        try entry.finishTransaction(error{TestingGuard}, .{}, TestingScript(Overflow).run(&entry, &overflow));
     }
-    try std.testing.expect(storage.touched.everything);
+    try std.testing.expect(storage.touchedSessions().everything);
     try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(DISTINCT updated_at) FROM session", .{}));
 }
@@ -3977,7 +3980,7 @@ test "SH-109 every Session whose rows changed is named as touched, and only a ch
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh109_the_touch_oracle_names_a_sender_whose(case);
-            try sh109_an_access_that_touches_a_fifth_session(case);
+            try sh109_more_touches_than_fit(case);
             try sh109_the_touch_oracle_names_a_session_whose(case);
             try sh109_an_entry_point_that_changed_rows_sets(case);
             try sh109_settlement_notifies_the_subscriber_once(case);

@@ -677,7 +677,7 @@ pub fn Plan(comptime T: type) type {
                         inline for (comptime std.meta.fieldNames(T.Identities)) |name| {
                             @field(issued, name) = try writer.identity(@field(store_core.Identity, name));
                         }
-                        entry.store.touched.touch(&row.head.ref, row.head.workspace_key.get());
+                        entry.store.touchedSessions().touch(&row.head.ref, row.head.workspace_key.get());
                         const writes = T.rows(&values, issued);
                         inline for (writes, T.writes, 0..) |item, S, w| if (item) |value| {
                             if (S == store_access.HeadChange.Statement) value.append(&plan.lists[w], writer.heads_read.?) else plan.lists[w].add(value);

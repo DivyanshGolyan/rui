@@ -5,7 +5,7 @@ pub const id_bytes = 6;
 pub const Id = [id_bytes]u8;
 
 pub const Touched = struct {
-    pub const max = 4;
+    pub const max = 16;
 
     entries: [max]Entry = undefined,
     count: u8 = 0,
@@ -415,9 +415,23 @@ test "a move names one touched Session, or every one when it names none" {
     for (touched.entries[0..touched.count]) |entry| try std.testing.expect(entry.moved);
 }
 
+fn fullTouches() Touched {
+    var touched: Touched = .{};
+    for (0..Touched.max) |i| {
+        var id: Id = "000000".*;
+        id[5] = @intCast('a' + i);
+        touched.touch(&id, 1);
+    }
+    return touched;
+}
+
 test "touching too many Sessions, or a non-Session, touches everything" {
-    var many: Touched = .{};
-    for ([_][]const u8{ "000001", "000002", "000003", "000004", "000005" }) |id| many.touch(id, 1);
+    var many = fullTouches();
+    try std.testing.expect(!many.everything);
+    try std.testing.expectEqual(Touched.max, many.count);
+    many.touch(&many.entries[0].session, 1);
+    try std.testing.expect(!many.everything);
+    many.touch("extra0", 1);
     try std.testing.expect(many.everything);
     try std.testing.expect(touchedOf(1, &.{"short"}).everything);
     try std.testing.expectEqual(@as(u8, 1), touchedOf(1, &.{ "k7m2qx", "k7m2qx" }).count);
@@ -559,7 +573,8 @@ test "the open batch's marks answer may-have beside the ring, for its own Sessio
     var unmarked = touchedOf(1, &.{&own});
     var unnamed = touchedOf(1, &.{});
     unnamed.mark(null, .{ .controlled = true });
-    var overflowed = touchedOf(1, &.{ "c00000", "c00001", "c00002", "c00003", "c00004" });
+    var overflowed = fullTouches();
+    overflowed.touch("extra0", 1);
     const Case = struct { session: *const Id, pending: ?*const Touched, hint: Hint, may: bool };
     const cases = [_]Case{
         .{ .session = &own, .pending = &pending, .hint = .change, .may = true },

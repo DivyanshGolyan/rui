@@ -20,6 +20,7 @@ const readiness_rule = @import("../readiness_rule.zig");
 const tool_record = @import("../tool_record.zig");
 
 pub const Mode = pass_plan.Mode;
+pub const max_claims = @import("../obligation_rule.zig").max_chains;
 
 pub const Failure = engine.Failure;
 
@@ -437,7 +438,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         const max_taken = max_inserted;
         const max_pending_rows = 4;
 
-        const max_claims = change_ring.Touched.max;
         const max_sessions = 2;
 
         const Queued = struct {
@@ -629,7 +629,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn stopped(a: *Self, head: rsql.SessionHead) void {
-            const touched = &a.store.touched;
+            const touched = a.store.touchedSessions();
             touched.touch(&head.ref, head.workspace_key.get());
             touched.mark(&head.ref, .{ .controlled = true });
         }
@@ -658,13 +658,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             const controls = comptime session_facts.movesControl(S.sql);
-            if (comptime controls and S.session_fields.len == 0) a.store.touched.mark(null, .{ .controlled = true });
+            if (comptime controls and S.session_fields.len == 0) a.store.touchedSessions().mark(null, .{ .controlled = true });
             if (comptime session_facts.movesHead(S.sql)) if (a.heads_read) |heads| {
                 heads.movedRows();
             };
             inline for (S.session_fields) |field| {
                 a.touch(@field(args, field), moves);
-                a.store.touched.mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
+                a.store.touchedSessions().mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
             }
             _ = a.queueStatement(S, args, runWrite(S), target);
         }
@@ -866,9 +866,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             for (a.claims[0..a.claimed]) |*claim| if (try claim.sessionWrite()) |state| {
                 _ = a.queueStatement(record_state, &state, runWrite(record_state), .{ .none = {} });
             };
-            rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
+            rsql.HeadsRead.tell(a.heads_read, a.store.touchedSessions());
             for (a.claims[0..a.claimed]) |*claim| {
-                a.store.touched.mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
+                a.store.touchedSessions().mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
                 if (a.heads_read) |heads| switch (claim.claim.write()) {
                     .set => |state| heads.wrote(&claim.head.ref, state, claim.bound.handed(state.unattempted, if (state.turn) |turn| turn.facts else null)),
                     .keep, .unknown => {},
@@ -878,7 +878,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();
             };
-            a.store.touched.mark(null, .{ .moved = a.readiness_moved });
+            a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (comptime mode != .single) {
                 const values = a.store.identities();
@@ -942,7 +942,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn touch(a: *Self, head: rsql.SessionHead, moved: bool) void {
-            const touched = &a.store.touched;
+            const touched = a.store.touchedSessions();
             touched.touch(&head.ref, head.workspace_key.get());
             if (reads_only or mode == .single) return;
             if (a.reconciling) return;
@@ -964,7 +964,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn obligationTouch(a: *Self, head: rsql.SessionHead) void {
-            const touched = &a.store.touched;
+            const touched = a.store.touchedSessions();
             touched.touch(&head.ref, head.workspace_key.get());
         }
 

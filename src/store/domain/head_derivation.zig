@@ -7,7 +7,7 @@ const change_ring = @import("../../change_ring.zig");
 const session_state = @import("../../session_state.zig");
 const session_facts = @import("session_facts.zig");
 
-const per_access = change_ring.Touched.max;
+const per_access = @import("../access.zig").max_claims;
 
 const unchecked = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++

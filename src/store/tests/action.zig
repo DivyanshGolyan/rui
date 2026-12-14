@@ -1246,6 +1246,44 @@ test "Bash cohort replays all, fewer or no candidates after a lost commit messag
     }.run);
 }
 
+test "Bash cohort keeps the ready set through consecutive full groups" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const width = @import("../transition.zig").cohort_max;
+            var actions: [2 * width]u64 = undefined;
+            for (&actions, 0..) |*action, i| {
+                var name: [32]u8 = undefined;
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, try std.fmt.bufPrint(&name, "steady-{d}", .{i}), "bypass");
+                action.* = try NativePromotion.propose(&storage, &tmp, session.slice());
+            }
+            const capacity: action_domain.Capacity = .fromFree(width, true);
+            _ = try storage.dispatchWork(false, capacity);
+            const ready = &storage.identities().ready;
+            const rebuilds = ready.rebuilds;
+            var inputs: [width]action_domain.ActionExecutionInput = undefined;
+            var outs: [width]*action_domain.ActionExecutionInput = undefined;
+            for (&outs, &inputs) |*out, *input| out.* = input;
+            var admissions: Store.BashAdmissions = .{ .outs = &outs };
+            for (0..2) |group| {
+                try storage.admitBash(capacity, 30_000, .{}, &admissions);
+                for (admissions.answered(), 0..) |answer, i| {
+                    const launched = try answer orelse return error.MissingAdmission;
+                    try std.testing.expectEqual(actions[group * width + i], launched.permit.binding.action_id);
+                }
+                try std.testing.expect(ready.trusted());
+                _ = try storage.dispatchWork(false, capacity);
+                try std.testing.expectEqual(rebuilds, ready.rebuilds);
+            }
+        }
+    }.run);
+}
+
 test "a Bash cohort admits the calls one-at-a-time admission admits and leaves the same rows, whole or with a call deleted after the survey" {
     try store_testing.forEachEngine(struct {
         const chats = 16;

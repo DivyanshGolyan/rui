@@ -33,7 +33,6 @@ field-leak output_format.OutputMetadataReader.offset
 field-leak protocol_reply.SessionListPage.rows
 field-leak result_layout.Layout.run_open
 field-leak store/Store.Store.engine
-field-leak store/Store.Store.touched
 field-leak store/domain/configuration.Applied.head
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets

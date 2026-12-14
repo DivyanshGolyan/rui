@@ -181,7 +181,7 @@ pub fn testingContentReference(storage: *Store, content_id: u64) !ContentReferen
 
 pub fn touchForTesting(storage: *Store, session: []const u8) !void {
     const workspace = try store_testing.queryU64(storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{session});
-    storage.touched.touch(session, workspace);
+    storage.touchedSessions().touch(session, workspace);
 }
 
 pub fn admitRetryForTesting(storage: *Store) !?AttemptAdmission {
