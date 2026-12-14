@@ -504,7 +504,10 @@ pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]co
             const lead = "rsql: a cohort member writes only its own Session's rows of the tables it names in writes, and this statement ";
             const touch = touches[0];
             switch (touch.owner) {
-                .interned => return if (std.mem.startsWith(u8, S.text, "INSERT ")) null else lead ++ "changes " ++ touch.table ++ ", whose rows every Session shares: " ++ shown,
+                .interned => {
+                    if (!std.mem.startsWith(u8, S.text, "INSERT ")) return lead ++ "changes " ++ touch.table ++ ", whose rows every Session shares: " ++ shown;
+                    return sharedReadError(touches[1..], written, shown);
+                },
                 .store, .config => return lead ++ "writes " ++ touch.table ++ ", which no Session owns: " ++ shown,
                 .parent => return lead ++ "writes " ++ touch.table ++ ", whose rows a parent row owns: " ++ shown,
                 .sessions => if (schema.owningColumn(touch.table) == null) return lead ++ "writes " ++ touch.table ++ ", whose rows name Sessions but no one Session owns: " ++ shown,
@@ -518,18 +521,20 @@ pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]co
             }
             return null;
         }
-        const lead = "rsql: another cohort member may write this table, so a member reads only its own Session's rows of it, and this statement ";
-        var shared: [max_parameters + 1]bool = @splat(true);
-        shared[0] = false;
-        var first: ?[]const u8 = null;
-        for (touches) |touch| {
-            if (!inTables(written, touch.table) or touch.key) continue;
-            for (&shared, touch.seeds) |*each, seed| each.* = each.* and seed;
-            first = first orelse touch.table;
-            for (shared) |each| (if (each) break) else return lead ++ "reads " ++ touch.table ++ " without tying it to one Session parameter: " ++ shown;
-        }
-        return null;
+        return sharedReadError(touches, written, shown);
     }
+}
+
+fn sharedReadError(comptime touches: []const Touch, comptime written: []const []const u8, comptime shown: []const u8) ?[]const u8 {
+    const lead = "rsql: another cohort member may write this table, so a member reads only its own Session's rows of it, and this statement ";
+    var shared: [max_parameters + 1]bool = @splat(true);
+    shared[0] = false;
+    for (touches) |touch| {
+        if (!inTables(written, touch.table) or touch.key) continue;
+        for (&shared, touch.seeds) |*each, seed| each.* = each.* and seed;
+        for (shared) |each| (if (each) break) else return lead ++ "reads " ++ touch.table ++ " without tying it to one Session parameter: " ++ shown;
+    }
+    return null;
 }
 
 fn inTables(comptime tables: []const []const u8, comptime table: []const u8) bool {
@@ -951,21 +956,7 @@ pub const schema = struct {
     }
 
     pub fn carriesSessions(comptime table: []const u8) bool {
-        return comptime session_ownership.get(table) orelse @compileError("schema: no table named " ++ table);
-    }
-
-    const session_ownership = blk: {
-        @setEvalBranchQuota(20_000);
-        var entries: [tables.len]struct { []const u8, bool } = undefined;
-        for (tables, &entries) |table, *entry| entry.* = .{ table.name, tableCarriesSessions(table) };
-        break :blk std.StaticStringMap(bool).initComptime(entries);
-    };
-
-    pub const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref" };
-
-    pub fn tableCarriesSessions(comptime table: Table) bool {
-        for (table.columns) |column| if (contains(&session_column_names, column.name)) return true;
-        return false;
+        return comptime owningColumn(table) != null;
     }
 
     pub fn lacks(comptime dialect: Dialect, comptime table: []const u8, comptime column: []const u8) bool {
@@ -992,9 +983,14 @@ pub const schema = struct {
 
     pub fn sessionColumns(comptime table: []const u8) []const []const u8 {
         comptime {
-            var columns: []const []const u8 = &.{};
-            for (session_column_names) |column| {
-                if (hasColumn(table, column)) columns = columns ++ .{column};
+            @setEvalBranchQuota(100_000);
+            const owning = owningColumn(table) orelse return &.{};
+            var columns: []const []const u8 = &.{owning};
+            for (session_references[tableAt(table)]) |column| {
+                if (std.mem.eql(u8, column, owning)) continue;
+                for (tables[tableAt(table)].columns) |each| if (std.mem.eql(u8, each.name, column) and each.read_by == .both) {
+                    columns = columns ++ .{column};
+                };
             }
             return columns;
         }
@@ -2703,55 +2699,8 @@ fn resolve(comptime queries: []const Query, comptime q: usize, comptime column: 
 fn tiedRefs(comptime queries: []const Query, comptime seed: ?usize) []const bool {
     comptime {
         @setEvalBranchQuota(1_000_000);
-        const refs = tableRefs(queries);
-        var tied: [refs.len]bool = @splat(false);
-        var changed = true;
-        while (changed) {
-            changed = false;
-            for (refs, &tied) |ref, *done| {
-                if (done.* or !schema.carriesSessions(queries[ref.query].sources[ref.source].table)) continue;
-                if (tiesRef(queries, refs, &tied, ref, seed)) {
-                    done.* = true;
-                    changed = true;
-                }
-            }
-        }
-        const result = tied;
-        return &result;
+        return ownerTies(queries, tableRefs(queries), seed).pinned;
     }
-}
-
-fn tiesRef(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: []const bool, comptime ref: Ref, comptime seed: ?usize) bool {
-    const query = queries[ref.query];
-    for (query.sources, 0..) |source, s| if (source.on) |on| if (source.join != .left or s == ref.source) {
-        for (conjuncts(on)) |term| if (equates(queries, refs, tied, ref, term, seed)) return true;
-    };
-    if (query.where) |where| for (conjuncts(where)) |term| if (equates(queries, refs, tied, ref, term, seed)) return true;
-    return false;
-}
-
-fn equates(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: []const bool, comptime ref: Ref, comptime term: Expr, comptime seed: ?usize) bool {
-    if (term != .equality) return false;
-    const column = schema.sessionColumns(queries[ref.query].sources[ref.source].table)[0];
-    const sides = term.equality.*;
-    for (sides, 0..) |side, which| {
-        if (side != .column or !std.mem.eql(u8, side.column.name, column)) continue;
-        const named = resolve(queries, ref.query, side.column) orelse continue;
-        if (named.query != ref.query or named.source != ref.source) continue;
-        switch (sides[1 - which]) {
-            .session => if (seed == null) return true,
-            .parameter => |k| if (seed == k) return true,
-            .column => |other| {
-                const partner = resolve(queries, ref.query, other) orelse continue;
-                if (partner.query == ref.query and partner.source == ref.source) continue;
-                const source = queries[partner.query].sources[partner.source];
-                if (source.defined or !schema.carriesSessions(source.table)) continue;
-                if (std.mem.eql(u8, other.name, schema.sessionColumns(source.table)[0]) and tied[refIndex(refs, partner)]) return true;
-            },
-            else => {},
-        }
-    }
-    return false;
 }
 
 fn ties(comptime where: Expr, comptime table: []const u8, comptime column: []const u8) bool {
@@ -5277,7 +5226,7 @@ test "a cohort member neither writes nor reads a table whose rows name Sessions 
     }
 }
 
-test "a cohort member never changes the rows of an interned table every Session shares" {
+test "a cohort member never changes the rows of an interned table every Session shares, and inserts only what its own Session's rows say" {
     const cases = .{
         "UPDATE tool_record SET name=?1 WHERE tool_record_id=?2",
         "DELETE FROM content WHERE content_id=?1",
@@ -5290,6 +5239,19 @@ test "a cohort member never changes the rows of an interned table every Session 
         const found = comptime cohortError(S, &.{});
         try std.testing.expect(std.mem.indexOf(u8, found.?, "whose rows every Session shares") != null);
     }
+    const Foreign = struct {
+        pub const kind = StatementKind.write;
+        pub const text = "INSERT INTO tool_set(tool_set_id,digest,member_count) SELECT ?1,?2,attempt_ordinal FROM action_operation WHERE action_id=?3";
+    };
+    try std.testing.expect(std.mem.indexOf(u8, (comptime cohortError(Foreign, &.{"action_operation"})).?, "reads action_operation without tying it to one Session parameter") != null);
+    try std.testing.expectEqual(null, comptime cohortError(Foreign, &.{}));
+}
+
+test "a table's Session columns are its owning reference and the references both Sessions read" {
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "session_ref", "sender_session_ref" }), comptime schema.sessionColumns("admission"));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"session_ref"}), comptime schema.sessionColumns("session"));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{}), comptime schema.sessionColumns("session_inbox"));
+    try std.testing.expect(!comptime schema.carriesSessions("action_stop"));
 }
 
 test "a cohort member's write reads only its own Session's rows of written tables, never through the key list" {

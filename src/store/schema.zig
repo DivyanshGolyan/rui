@@ -276,8 +276,12 @@ pub const carriesSessions = rsql.schema.carriesSessions;
 
 pub const issued_identities = catalog.issued_identities;
 
-pub const session_column_names = rsql.schema.session_column_names;
-const tableCarriesSessions = rsql.schema.tableCarriesSessions;
+const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref" };
+
+fn tableCarriesSessions(comptime table: Table) bool {
+    for (table.columns) |column| if (contains(&session_column_names, column.name)) return true;
+    return false;
+}
 pub const lacks = rsql.schema.lacks;
 pub const hasColumn = rsql.schema.hasColumn;
 pub const sessionColumns = rsql.schema.sessionColumns;
