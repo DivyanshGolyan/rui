@@ -32,7 +32,7 @@ pub fn rounds(comptime spec: anytype) type {
             Named = Named || @TypeOf(pair[1]);
         };
     }
-    const Tags = @Enum(u8, .exhaustive, names, &values);
+    const Tags = if (names.len == 0) @Enum(noreturn, .exhaustive, &.{}, &.{}) else @Enum(u8, .exhaustive, names, &values);
     const always_rounds = round_order.budget(&declared_kinds, .none);
     const all_kinds = declared_kinds;
     const FailedError = Named;

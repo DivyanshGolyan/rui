@@ -186,7 +186,23 @@ pub const Store = struct {
 
     pub fn setPrefixSealForTesting(self: *Store, binding: AttemptBinding, seal: *const PrefixSeal) !void {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        return self.recordPrefixSeal(binding, seal);
+        return self.recordPrefixSeal(binding, try self.attemptHeadForTesting(binding), seal);
+    }
+
+    pub fn attemptHeadForTesting(self: *Store, binding: AttemptBinding) !rsql.SessionHead {
+        return self.queue().run(attemptHeadForTestingHeld, .{ self, binding });
+    }
+
+    fn attemptHeadForTestingHeld(self: *Store, binding: AttemptBinding) !rsql.SessionHead {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        var standing: model_settlement_domain.AttemptSession = .{};
+        standing.queue(&access, binding);
+        try access.run();
+        return standing.session(binding);
     }
 
     pub fn setHistoricalModelForTesting(self: *Store, binding: AttemptBinding, model: []const u8) !void {
@@ -2669,12 +2685,15 @@ pub const Store = struct {
         return transition.apply(self, model_settlement_domain.RecoverExhausted, .{ .active = active }, .{});
     }
 
-    pub fn recordPrefixSeal(self: *Store, binding: AttemptBinding, seal: *const PrefixSeal) !void {
-        return self.queue().write(recordPrefixSealHeld, .{ self, binding, seal });
+    pub fn recordPrefixSeal(self: *Store, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
+        self.queue().write(recordPrefixSealHeld, .{ self, binding, session, seal }) catch |err| {
+            if (err == error.StaleAttemptBinding and try self.operationSupersededByControl(binding) != null) return error.SupersededByControl;
+            return err;
+        };
     }
 
-    fn recordPrefixSealHeld(self: *Store, binding: AttemptBinding, seal: *const PrefixSeal) !void {
-        return transition.apply(self, historical_domain.RecordSeal, .{ .binding = binding, .seal = seal }, .{});
+    fn recordPrefixSealHeld(self: *Store, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
+        return transition.apply(self, historical_domain.RecordSeal, .{ .binding = binding, .session = session, .seal = seal }, .{});
     }
 
     pub fn settleModelSuccess(

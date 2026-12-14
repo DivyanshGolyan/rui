@@ -230,6 +230,7 @@ pub const RequestPage = struct {
     ahead: ToolsAhead = .none,
     output_parts: ?OutputPartCursor = null,
     compound_inputs: ?bool = null,
+    session_head: ?rsql.SessionHead = null,
     message_cursor: ?Mapped(content_parts.Cursor) = null,
 
     pub const ToolsAhead = enum { none, declared, all };
@@ -453,7 +454,7 @@ pub const RequestPage = struct {
     }
 
     pub fn recordPrefixSeal(self: *RequestPage, seal: *const PrefixSeal) !void {
-        std.debug.assert(self.active);
+        std.debug.assert(self.active and self.session_head != null);
         _ = try self.ask(.{ .record_seal = seal.* });
     }
 
@@ -780,7 +781,7 @@ const SettingsRow = struct {
     member_count: u64,
     provider_count: u64,
     provider: connection.Name,
-    session_ref: *Bounded(session_id.max_reference_bytes),
+    session: rsql.SessionHead,
     parent_ref: ?Bounded(session_id.max_reference_bytes),
     workspace: *Bounded(workspace_path.max_bytes),
     compaction_trigger: ?u64,
@@ -815,7 +816,7 @@ fn historicalSettings(comptime first: bool) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT " ++ model_settlement_domain.standing_columns ++ ",r.model,o.tool_set_id AS tool_set_id,tool_set.member_count," ++
-            tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider,o.session_ref,s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
+            tool_set.providerCountSql("tool_set") ++ " AS provider_count,r.provider," ++ rsql.session_head_columns ++ ",s.parent_ref,r.workspace,o.compaction_trigger,o.output_reservation,o.output_limit," ++
             operation_effort.effectiveSql("o") ++ " AS reasoning_effort,(" ++ operation_effort.emittedSql("o") ++ ") AS effort_update,r.codec,r.codec_options IS NULL AS plain_codec,o.purpose," ++
             "o.starting_effort,state.prefix_seal," ++
             content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
@@ -823,7 +824,7 @@ fn historicalSettings(comptime first: bool) type {
             content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++
             (if (first) "," ++ boundaryColumns(compound_oracle_sql) else " ") ++
             "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state state ON state.session_ref=o.session_ref " ++
-            "JOIN session_revision r ON r.session_ref=o.session_ref " ++
+            "JOIN session_state s_state ON s_state.session_ref=o.session_ref JOIN session_revision r ON r.session_ref=o.session_ref " ++
             "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
             content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
             content_domain.Field.join("summary_instructions", "r.compaction_instructions_content_id") ++
@@ -957,7 +958,6 @@ pub const SettingsRead = struct {
             fn queue(visitor: *@This(), read: *SettingsRead, a: anytype) void {
                 const row = read.view.page.?.decoded(Row);
                 row.model = &read.out.model;
-                row.session_ref = &read.out.session;
                 row.workspace = &read.out.workspace;
                 visitor.* = .{ .decoded = row, .owner = read };
                 reads_domain.readRow(a, statement, .{ .operation = read.view.binding.operation_id }, visitor);
@@ -981,6 +981,8 @@ pub const SettingsRead = struct {
         const view = read.view;
         const out = read.out;
         const page = view.page.?;
+        out.session.set(&row.session.ref) catch return error.CorruptStore;
+        view.session_head = row.session;
         read.standing = .{
             .turn_id = row.turn_id,
             .attempt_ordinal = row.attempt_ordinal,
@@ -1082,7 +1084,7 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
         },
         .prefix_seal => .{ .prefix_seal = try @call(.never_inline, readPrefixSeal, .{ self, page.binding }) },
         .record_seal => |*seal| answer: {
-            try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, seal });
+            try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, page.session_head.?, seal });
             break :answer .record_seal;
         },
         .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
@@ -1147,32 +1149,35 @@ fn decodePrefixSeal(encoded: ?[prefix_seal.encoded_bytes]u8) error{CorruptStore}
 }
 
 const record_prefix_seal = rsql.Write(.{
-    .sql = "UPDATE session_state SET prefix_seal=?2 WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, seal: [prefix_seal.encoded_bytes]u8 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    .sql = "UPDATE session_state SET prefix_seal=?2 WHERE session_ref=@session(?1) AND open_turn_id=?3 AND open_call_id=?4",
+    .Args = struct { session: rsql.SessionHead, seal: [prefix_seal.encoded_bytes]u8, turn_id: u64, operation_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
+});
+
+const sealed_session = rsql.Write(.{
+    .sql = "UPDATE session SET label=label WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
 pub const RecordSeal = struct {
-    pub const rounds = transition.rounds(.{ .attempt = .{ .always, error.OperationReadFailed } });
-    pub const round_budget = 2;
+    pub const rounds = transition.rounds(.{});
+    pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { binding: AttemptBinding, seal: *const PrefixSeal };
+    pub const Input = struct { binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal };
     pub const Result = void;
-    pub const Ordinary = store_core.Ordinary.attempt_binding;
-    pub const Guards = error{};
+    pub const Ordinary = error{StaleAttemptBinding};
+    pub const Guards = error{StaleAttemptBinding};
     pub const Declined = error{};
 
     input: Input,
-    attempt: model_settlement_domain.AttemptSession = .{},
 
     pub fn step(t: *RecordSeal, r: *transition.Round(RecordSeal), ran: ?rounds.At) !transition.Next(RecordSeal) {
-        if (ran == null) {
-            t.attempt.queue(r, t.input.binding);
-            return .{ .round = .attempt };
-        }
-        const session = try t.attempt.session(t.input.binding);
-        r.write(record_prefix_seal, .{ .session = session, .seal = t.input.seal.encode() });
+        std.debug.assert(ran == null);
+        const binding = t.input.binding;
+        r.write(sealed_session, .{ .session = t.input.session });
+        r.write(record_prefix_seal, .{ .session = t.input.session, .seal = t.input.seal.encode(), .turn_id = binding.turn_id, .operation_id = binding.operation_id });
         return .commit;
     }
 

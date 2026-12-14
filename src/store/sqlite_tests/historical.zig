@@ -716,10 +716,12 @@ test "Attempt checks keep main cost and prefix seals include one frontier reconc
     const main_work = [_][2]i64{ .{ 2, 24 }, .{ 7, 921 }, .{ 3, 32 }, .{ 2, 24 }, .{ 1, 14 } };
     for (0..2) |call| {
         var work: [main_work.len][2]i64 = undefined;
-        _ = statementWorkSince(storage.sqliteDatabase());
         var view: TestingPage = undefined;
         view.open(&storage, attempt.binding);
         defer view.close();
+        var settings: historical_domain.HistoricalSettings = undefined;
+        try view.settings(&settings);
+        _ = statementWorkSince(storage.sqliteDatabase());
         work[0] = statementWorkSince(storage.sqliteDatabase());
         try view.recordPrefixSeal(&TestingAttempt.seal);
         work[1] = statementWorkSince(storage.sqliteDatabase());
@@ -739,6 +741,7 @@ test "Attempt checks keep main cost and prefix seals include one frontier reconc
             try std.testing.expect(measured[1] <= main[1]);
         }
     }
+    const head = try storage.attemptHeadForTesting(attempt.binding);
     const entry = try store_core.enter(&storage, .none);
     defer entry.release();
     {
@@ -749,10 +752,10 @@ test "Attempt checks keep main cost and prefix seals include one frontier reconc
         try std.testing.expectEqual(1, storage.testing_content_work.rounds - before);
     }
     {
-        var seal: historical_domain.RecordSeal = .{ .input = .{ .binding = attempt.binding, .seal = &TestingAttempt.seal } };
+        var seal: historical_domain.RecordSeal = .{ .input = .{ .binding = attempt.binding, .session = head, .seal = &TestingAttempt.seal } };
         const before = storage.testing_content_work.rounds;
         try transition.run(&entry, historical_domain.RecordSeal, &seal, .{});
-        try std.testing.expectEqual(2, storage.testing_content_work.rounds - before);
+        try std.testing.expectEqual(1, storage.testing_content_work.rounds - before);
     }
     {
         var a: store_access.Access(.read, error{}) = .open(&entry);
@@ -773,6 +776,8 @@ test "a prefix seal on a full disk answers CanonicalStorageFull and fences" {
     var view: TestingPage = undefined;
     view.open(&storage, attempt.binding);
     defer view.close();
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try view.settings(&settings);
     try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE ballast(b BLOB)");
     const page_count = try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA page_count");
     var limit_buffer: [64:0]u8 = undefined;
@@ -783,7 +788,7 @@ test "a prefix seal on a full disk answers CanonicalStorageFull and fences" {
     try std.testing.expect(storage.isFenced());
 }
 
-test "a prefix seal starts a transaction only for a current Attempt" {
+test "a prefix seal for an Attempt that is no longer current answers StaleAttemptBinding and keeps the saved seal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -793,20 +798,15 @@ test "a prefix seal starts a transaction only for a current Attempt" {
     var view: TestingPage = undefined;
     view.open(&storage, attempt.binding);
     defer view.close();
-    const database = storage.sqliteDatabase();
-    const before = runsOf(database, "BEGIN IMMEDIATE");
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try view.settings(&settings);
     try view.recordPrefixSeal(&TestingAttempt.seal);
-    try std.testing.expectEqual(before + 1, runsOf(database, "BEGIN IMMEDIATE"));
     try storage.settleModelAttemptFailure(attempt.binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});
 
     var replacement = TestingAttempt.seal;
     replacement.span_length += 1;
-    const begins = runsOf(database, "BEGIN IMMEDIATE");
-    const rollbacks = runsOf(database, "ROLLBACK");
     for (0..2) |_| {
         try std.testing.expectError(error.StaleAttemptBinding, view.recordPrefixSeal(&replacement));
-        try std.testing.expectEqual(begins, runsOf(database, "BEGIN IMMEDIATE"));
-        try std.testing.expectEqual(rollbacks, runsOf(database, "ROLLBACK"));
         try std.testing.expect(view.page.read.?.answer == null);
     }
     try std.testing.expectEqualDeep(TestingAttempt.seal, (try storage.prefixSealForTesting(attempt.binding)).?);
