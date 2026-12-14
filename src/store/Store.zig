@@ -3818,7 +3818,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     if (self.engine.batches()) {
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
             const Ceiling = IdentityCeiling(column);
-            try self.engine.bind(null, Ceiling, &.{}, 0);
+            try self.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
         };
         if (columns.count() != 0) self.engine.noteIdentityPass();
         try self.engine.startPass();
@@ -3826,7 +3826,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     errdefer self.engine.finishPass() catch {};
     inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
         const Ceiling = IdentityCeiling(column);
-        const statement = try self.engine.statementFor(Ceiling);
+        const statement = try self.engine.statementFor(Ceiling, false);
         defer self.engine.endStatement(statement);
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;

@@ -266,10 +266,16 @@ pub const HeadChange = struct {
     }
 
     pub fn append(self: *const HeadChange, list: anytype, heads: *rsql.HeadsRead) void {
-        const wide = @TypeOf(list.*) == AdmissionStatement.Args.Buffer;
-        if (!wide) std.debug.assert(self.effort == .keep and self.offer == null and self.opened_call == 0);
+        const S = if (@TypeOf(list.*) == AdmissionStatement.Args.Buffer) AdmissionStatement else Statement;
         var encoded: session_state.detail.Bytes = undefined;
-        const values = self.args(&encoded, null);
+        list.add(self.asRow(S, &encoded, heads));
+    }
+
+    fn asRow(self: *const HeadChange, comptime S: type, encoded: *session_state.detail.Bytes, heads: *rsql.HeadsRead) S.Args.Row {
+        const wide = S == AdmissionStatement;
+        if (!wide) std.debug.assert(self.effort == .keep and self.offer == null and self.opened_call == 0);
+        const values = self.args(encoded, null);
+        heads.wrote(&self.head.ref, self.state, null);
         const base: Base = .{
             .session = values.session.ref,
             .previous = values.expected,
@@ -290,9 +296,8 @@ pub const HeadChange = struct {
             var row: AdmissionRow = undefined;
             inline for (comptime std.meta.fieldNames(Base)) |name| @field(row, name) = @field(base, name);
             inline for (comptime std.meta.fieldNames(Admission)) |name| @field(row, name) = @field(values, name);
-            list.add(row);
-        } else list.add(base);
-        heads.wrote(&self.head.ref, self.state, null);
+            return row;
+        } else return base;
     }
 };
 
@@ -720,7 +725,23 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.queueWrite(S, &args, .{ .counted = rows });
         }
 
-        fn queueWrite(a: *Self, comptime S: type, args: *const S.Args, target: @FieldType(Queued, "target")) void {
+        pub fn stageRow(a: *Self, comptime S: type, list: *S.Args.Buffer, value: anytype, count: u64, single: bool) void {
+            var encoded: session_state.detail.Bytes = undefined;
+            const row = if (comptime HeadChange.isStatement(S)) value.asRow(S, &encoded, a.heads_read.?) else value;
+            if (!single or a.store.engine.batches()) return list.add(row);
+            const target: @FieldType(Queued, "target") = .{ .counted = count };
+            if (comptime rsql.sqliteOne(S) != null) {
+                if (comptime HeadChange.isStatement(S)) {
+                    _ = a.queueStatement(S, &row, runWrite(S), target);
+                } else a.queueWrite(S, &row, target);
+            } else {
+                list.add(row);
+                a.writeCount(S, list.args(), count);
+                list.count = 0;
+            }
+        }
+
+        fn queueWrite(a: *Self, comptime S: type, args: anytype, target: @FieldType(Queued, "target")) void {
             comptime std.debug.assert(S.kind == .write and !reads_only and S.session_fields.len <= max_sessions);
             if (!reads_only and mode != .single and
                 a.obligation_count + S.session_fields.len > a.obligation_heads.len)
@@ -1081,12 +1102,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return null;
         }
 
-        fn queueStatement(a: *Self, comptime S: type, args: *const S.Args, runner: Runner, target: @FieldType(Queued, "target")) bool {
+        fn queueStatement(a: *Self, comptime S: type, args: anytype, runner: Runner, target: @FieldType(Queued, "target")) bool {
             if (comptime path == .loop and !@import("builtin").is_test) if (comptime rsql.loopError(S)) |message| @compileError(message);
             if (comptime writesLinks(S)) a.store.links().wrote();
             a.ensureOpen();
             if (a.failure != null) return false;
-            const statement = a.store.engine.statementFor(S) catch |err| {
+            const one = @TypeOf(args.*) != S.Args;
+            const statement = a.store.engine.statementFor(S, one) catch |err| {
                 a.failure = err;
                 return false;
             };
@@ -1102,7 +1124,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .sqlite => .sqlite,
                 .mysql => |*mysql| mysql.loopPlanner(now),
             }, args);
-            const fits = a.store.engine.fits(S, args, now) catch |err| {
+            const fits = if (one) true else a.store.engine.fits(S, args, now) catch |err| {
                 a.failure = err;
                 return false;
             };
@@ -1114,7 +1136,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.failure = err;
                 return false;
             };
-            slot.borrowed = .of(S.Args, args);
+            slot.borrowed = .of(@TypeOf(args.*), args);
             if (comptime S.kind == .write and !reads_only) a.store.engine.keepCommitOut();
             a.queued += 1;
             return true;

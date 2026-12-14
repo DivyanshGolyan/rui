@@ -656,6 +656,60 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
 const simple_debt_message = "rsql: a simple statement owes the per-call loop nothing; drop .loop_debt: ";
 const plan_debt_message = "rsql: .plan_debt names a simple statement's plan; a statement that is not simple owes its shape first, as .loop_debt: ";
 
+pub fn sqliteOne(comptime S: type) ?[:0]const u8 {
+    comptime {
+        if (S.kind != .write or !isRowList(S.Args)) return null;
+        const fields = @typeInfo(S.Args.Row).@"struct";
+        if (fields.field_names.len + @intFromBool(S.sqlite_uses_now) > max_parameters) return null;
+        const sql = stamped(.sqlite, sqliteColumns(S.made_from));
+        @setEvalBranchQuota(500 * sql.len + 100_000);
+        const tokens = tokenize(sql);
+        const from = for (tokens, 0..) |tok, i| {
+            if (tok.is("FROM") and std.mem.eql(u8, tokens[i + 1].text, "@rows")) break i;
+        } else return null;
+        const alias = tokens[from + 5];
+        const next = from + 6;
+        const insert = tokens[0].is("INSERT");
+        const values = insert and next == tokens.len;
+        if (insert and !values) {
+            if (next + 4 >= tokens.len or !tokens[next].is("JOIN") or !tokens[next + 3].is("ON")) return null;
+            for (tokens[next + 4 ..]) |token| if (token.is("JOIN") or token.is("WHERE") or token.is("GROUP") or token.is("LIMIT")) return null;
+        }
+        if (!insert and (next == tokens.len or !tokens[next].is("WHERE"))) return null;
+        const select = if (insert) closing(tokens, 3) + 1 else 0;
+        var text: []const u8 = "";
+        var start: usize = 0;
+        var used: [fields.field_names.len]bool = @splat(false);
+        var i: usize = 0;
+        while (i < tokens.len) : (i += 1) {
+            const token = tokens[i];
+            if (values and i == select) {
+                text = sql[0..token.start] ++ "VALUES(";
+                start = endOf(token);
+            } else if (i == from) {
+                text = text ++ sql[start..token.start];
+                if (insert and !values) {
+                    text = text ++ "FROM " ++ sql[tokens[next + 1].start..tokens[next + 3].start] ++ "WHERE";
+                    i = next + 3;
+                } else {
+                    if (values) text = text ++ ")";
+                    i = next - 1;
+                }
+                start = endOf(tokens[i]);
+            } else if (i + 2 < tokens.len and token.is(alias.text) and tokens[i + 1].isSymbol(".")) {
+                const column = tokens[i + 2];
+                const index = std.meta.fieldIndex(S.Args.Row, column.text) orelse return null;
+                used[index] = true;
+                text = text ++ sql[start..token.start] ++ std.fmt.comptimePrint("?{d}", .{index + 1});
+                start = endOf(column);
+                i += 2;
+            }
+        }
+        for (used) |bound| if (!bound) return null;
+        return renderStatement(text ++ sql[start..], S.Args.Row);
+    }
+}
+
 pub fn sqlitePlanSource(comptime S: type) [:0]const u8 {
     if (S.kind != .write or !isRowList(S.Args)) return S.sql;
     const tokens = tokenize(S.sql);
@@ -5609,6 +5663,9 @@ test "SH-205 plan rows keep the action key separate from the ordinal and pin eac
         .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
     });
     comptime checkPlanRead(actions, .{guarded});
+    const one = comptime sqliteOne(guarded).?;
+    try std.testing.expect(std.mem.indexOf(u8, one, "updated_at=?4, attempt_ordinal=?3") != null);
+    try std.testing.expect(std.mem.endsWith(u8, one, "WHERE action_operation.action_id=?2 AND action_operation.session_ref=?1"));
     const mysql = comptime guarded.mysql.prepared();
     try std.testing.expect(std.mem.startsWith(u8, mysql, "UPDATE JSON_TABLE("));
     try std.testing.expect(std.mem.indexOf(u8, mysql, " STRAIGHT_JOIN action_operation ON ") != null);
