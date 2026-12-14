@@ -253,6 +253,7 @@ const Run = struct {
     bash_places: Reserved(bash_paths.Places) = .empty,
     slots: SlotTable = .{},
     slot_changes: u64 = 0,
+    bash_order: u64 = 0,
 
     fn dispatchCapacity(self: *const Run) DispatchCapacity {
         var capacity = self.custody.dispatchCapacity(true);
@@ -261,7 +262,7 @@ const Run = struct {
     }
 
     fn bashPreparationOpen(self: *const Run) bool {
-        return self.slots.count(.bash_preparing) == 0;
+        return self.slots.count(.bash_preparing) < store_module.cohort_max;
     }
 
     const BashOffer = union(enum) {
@@ -525,12 +526,39 @@ const BashPreparedCleanupSlot = struct {
 
 const BashPreparingSlot = struct {
     attempt: action_attempt.Attempt,
+    lane: u8 = 0,
+    order: u64 = 0,
+    stage: BashStage = .queued,
     awaiting_sync: store_module.Ticket = 0,
     admitted: ?store_module.MessageCutoff = null,
 };
 
+const BashStage = enum { queued, preparing, parked };
+
+const BashLane = struct {
+    input: store_module.ActionExecutionInput,
+    prepared: bash.Prepared,
+};
+
 fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.PreparedCleanup {
-    return if (slot.bash_preparing.awaiting_sync != 0) workspace.bash_prepared.takeCleanup() else workspace.bash_preparation.cancel();
+    const active = &slot.bash_preparing;
+    return switch (active.stage) {
+        .queued => .{},
+        .preparing => workspace.bash_preparation.cancel(),
+        .parked => workspace.bash_lanes[active.lane].prepared.takeCleanup(),
+    };
+}
+
+fn freeBashLanes(run: *Run, into: *[store_module.cohort_max]u8) []u8 {
+    var used: std.StaticBitSet(store_module.cohort_max) = .empty;
+    var walk = run.slots.each(.bash_preparing);
+    while (walk.next()) |slot| used.set(slot.bash_preparing.lane);
+    var free: usize = 0;
+    for (0..store_module.cohort_max) |lane| if (!used.isSet(lane)) {
+        into[free] = @intCast(lane);
+        free += 1;
+    };
+    return into[0..free];
 }
 
 const bash_labels: action_attempt.Labels = .{
@@ -827,7 +855,7 @@ fn checkSharedPreparation(
             if (model_slot != null) return error.PreparationOwnershipMismatch;
             model_slot = active.binding;
         },
-        .bash_preparing => |*active| {
+        .bash_preparing => |*active| if (active.stage == .preparing) {
             if (bash_slot != null) return error.PreparationOwnershipMismatch;
             bash_slot = active.attempt.binding;
         },
@@ -851,9 +879,8 @@ const Workspace = struct {
     bash_window: [bash.copy_window_bytes]u8,
     auth_worker: AuthWorker,
     mcp_refresh_room: auth_refresh.Room,
-    bash_input: store_module.ActionExecutionInput,
+    bash_lanes: [store_module.cohort_max]BashLane,
     bash_preparation: bash.Preparation,
-    bash_prepared: bash.Prepared,
     event_data: output_decode.EventData,
     interpret: output_decode.Interpret,
     interpretation: output_decode.Interpretation,
@@ -2022,12 +2049,12 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     try std.testing.expect(std.mem.indexOf(u8, token_server.seen[0..token_server.seen_len], "refresh_token=refresh-one") != null);
 }
 
-test "model settlement offers Bash only for one call with credit, preparation space and launch permission" {
+test "model settlement offers Bash only for one call with credit, a free Bash lane and launch permission" {
     var lifecycle: server_host.Lifecycle = .{ .io = std.testing.io, .lease = undefined };
     var probes: server_host.Probes = .{};
     var records: [2]execution.CustodyRecord = @splat(.{});
     var custody = execution.CustodyPool.initialize(&records);
-    var entries: [2]SlotTable.Entry = undefined;
+    var entries: [store_module.cohort_max + 1]SlotTable.Entry = undefined;
     var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = &custody, .slots = testSlots(&entries, &.{}) };
     run.shared.lifecycle = &lifecycle;
     run.shared.probes = &probes;
@@ -2039,9 +2066,11 @@ test "model settlement offers Bash only for one call with credit, preparation sp
     const token = custody.reserve().?;
     try std.testing.expect(run.settlementBashCapacity(1) == .bash_no_credit);
     try custody.releaseUnused(token);
-    run.slots.set(run.slots.at(token.index), .{ .bash_preparing = undefined });
+    for (1..store_module.cohort_max) |lane| run.slots.set(run.slots.at(lane), .{ .bash_preparing = undefined });
+    try std.testing.expect(run.settlementBashCapacity(1).offer.bash_open);
+    run.slots.set(run.slots.at(store_module.cohort_max), .{ .bash_preparing = undefined });
     try std.testing.expect(run.settlementBashCapacity(1) == .bash_preparation_busy);
-    run.slots.set(run.slots.at(token.index), .free);
+    for (1..store_module.cohort_max + 1) |lane| run.slots.set(run.slots.at(lane), .free);
     probes.hooks.failures.insert(.attempt_before_commit);
     try std.testing.expect(run.settlementBashCapacity(1) == .bash_fault);
     probes.hooks.failures.remove(.attempt_before_commit);
@@ -2720,24 +2749,62 @@ fn admitBashAttempt(
     parts: action_attempt.Parts,
     workspace: *Workspace,
 ) execution_turn.Admission {
-    if (!coverNextCall(run)) return .retry_later;
-    const input = &workspace.bash_input;
-    const attempt = switch (action_attempt.admitNextBash(parts, capacity, run.settings.bash_timeout_ms, bash_labels, input)) {
-        .attempt => |attempt| attempt,
-        .declined => |declined| return declined.answer(.bash),
+    var free: [store_module.cohort_max]u8 = undefined;
+    const lanes = freeBashLanes(run, &free);
+    var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
+    var outs: [store_module.cohort_max]*store_module.ActionExecutionInput = undefined;
+    var width: usize = 0;
+    for (lanes) |lane| {
+        if (!coverNextCall(run)) break;
+        tokens[width] = parts.custody.reserve() orelse break;
+        outs[width] = &workspace.bash_lanes[lane].input;
+        width += 1;
+    }
+    if (width == 0) return if (lanes.len != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
+    var admissions: [store_module.cohort_max]action_attempt.Admission = undefined;
+    action_attempt.admitBash(parts, capacity, run.settings.bash_timeout_ms, bash_labels, tokens[0..width], outs[0..width], admissions[0..width]);
+    var answer: execution_turn.Admission = .no_work;
+    for (admissions[0..width], lanes[0..width]) |admission, lane| switch (admission) {
+        .attempt => |attempt| {
+            queueBashAttempt(run, workspace, lane, attempt);
+            answer = .admitted;
+        },
+        .declined => |declined| if (answer != .admitted) {
+            const own = declined.answer(.bash);
+            if (own != .no_work) answer = own;
+        },
     };
-    prepareBashAttempt(run, workspace, attempt);
-    return .admitted;
+    startOldestBash(run, workspace);
+    return answer;
 }
 
-fn prepareBashAttempt(run: *Run, workspace: *Workspace, attempt: action_attempt.Attempt) void {
-    const input = &workspace.bash_input;
+fn queueBashAttempt(run: *Run, workspace: *Workspace, lane: u8, attempt: action_attempt.Attempt) void {
     const slot = run.slots.at(attempt.token.index);
     std.debug.assert(slot.* == .free);
-    moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt, .admitted = input.runner.bash.watch });
-    const action_binding = attempt.binding;
+    run.bash_order +%= 1;
+    moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt, .lane = lane, .order = run.bash_order, .admitted = workspace.bash_lanes[lane].input.runner.bash.watch });
+    if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, attempt.binding);
+}
+
+fn startOldestBash(run: *Run, workspace: *Workspace) void {
+    var oldest: ?*ExecutionSlot = null;
+    var walk = run.slots.each(.bash_preparing);
+    while (walk.next()) |slot| switch (slot.bash_preparing.stage) {
+        .preparing => return,
+        .parked => {},
+        .queued => if (oldest == null or slot.bash_preparing.order < oldest.?.bash_preparing.order) {
+            oldest = slot;
+        },
+    };
+    if (oldest) |slot| prepareBashAttempt(run, workspace, slot);
+}
+
+fn prepareBashAttempt(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) void {
+    const active = &slot.bash_preparing;
+    active.stage = .preparing;
+    const input = &workspace.bash_lanes[active.lane].input;
+    const action_binding = active.attempt.binding;
     run.shared.probes.traceAction("bash_prepare_start", action_binding);
-    if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, action_binding);
     const arguments = run.shared.store.openContent(input.arguments) catch |err| {
         settleActionFailure(slot, .storage_failed, "Bash input could not be opened.");
         finishCustodyNow(run, slot);
@@ -2760,26 +2827,38 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, attempt: action_attempt.
 }
 
 fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
-    const slot = run.slots.first(.bash_preparing) orelse return false;
-    const preparation = &workspace.bash_preparation;
+    var progressed = false;
+    var walk = run.slots.each(.bash_preparing);
+    while (walk.next()) |slot| progressed = advanceBashLane(run, workspace, slot) or progressed;
+    if (run.shared.lifecycle.launchAllowed()) startOldestBash(run, workspace);
+    return progressed;
+}
+
+fn advanceBashLane(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) bool {
+    const active = &slot.bash_preparing;
+    const prepared = &workspace.bash_lanes[active.lane].prepared;
     if (!run.shared.lifecycle.launchAllowed()) {
         discardBashResources(run, slot, takeBashPreparing(slot, workspace));
         return true;
     }
-    const ticket = slot.bash_preparing.awaiting_sync;
-    if (ticket != 0) {
-        switch (bashLaunchStep(run, slot, ticket)) {
-            .wait => return false,
-            .launch => startDurableBash(run, slot, &workspace.bash_prepared, ticket),
-            .discard => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
-        }
-        return true;
-    }
-    var progress = preparation.advance(&workspace.bash_prepared);
-    switch (progress) {
-        .pending => return true,
-        .failed => |*failure| finishBashPreparationFailure(run, slot, failure),
-        .prepared => launchPreparedBash(run, slot, &workspace.bash_prepared),
+    switch (active.stage) {
+        .queued => return false,
+        .parked => {
+            const ticket = active.awaiting_sync;
+            switch (bashLaunchStep(run, slot, ticket)) {
+                .wait => return false,
+                .launch => startDurableBash(run, slot, prepared, ticket),
+                .discard => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
+            }
+        },
+        .preparing => {
+            var progress = workspace.bash_preparation.advance(prepared);
+            switch (progress) {
+                .pending => {},
+                .failed => |*failure| finishBashPreparationFailure(run, slot, failure),
+                .prepared => launchPreparedBash(run, slot, prepared),
+            }
+        },
     }
     return true;
 }
@@ -2844,6 +2923,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
     switch (bashLaunchStep(run, slot, ticket)) {
         .wait => {
             slot.bash_preparing.awaiting_sync = ticket;
+            slot.bash_preparing.stage = .parked;
             run.shared.probes.traceAction("bash_parked", action_binding);
         },
         .launch => startDurableBash(run, slot, prepared, ticket),
@@ -3913,11 +3993,16 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         return .{ .model = if (failure.provesModel()) .served else .none, .next = .cleanup };
     };
     run.shared.probes.traceOperation("model_settlement_committed", owner.binding);
-    if (bash_attempt) |attempt| prepareBashAttempt(run, workspace, attempt);
+    if (bash_attempt) |queued| {
+        queueBashAttempt(run, workspace, queued.lane, queued.attempt);
+        startOldestBash(run, workspace);
+    }
     return .{ .model = .served, .next = .cleanup };
 }
 
-fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module.AttemptBinding, faults: store_module.Faults) !?action_attempt.Attempt {
+const QueuedBash = struct { attempt: action_attempt.Attempt, lane: u8 };
+
+fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module.AttemptBinding, faults: store_module.Faults) !?QueuedBash {
     const output = &workspace.settlement;
     const decision = run.settlementBashCapacity(output.call_count);
     const probes = run.shared.probes;
@@ -3925,9 +4010,11 @@ fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module
         .offer => |capacity| {
             if (coverNextCall(run)) {
                 const parts = run.execution.attempts(run.shared.store, probes, run.settings.background_after_ms);
-                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_input);
+                var free: [store_module.cohort_max]u8 = undefined;
+                const lane = freeBashLanes(run, &free)[0];
+                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_lanes[lane].input);
                 probes.traceOperation(if (attempt != null) "bash_direct" else "bash_offer_declined", binding);
-                return attempt;
+                return if (attempt) |admitted| .{ .attempt = admitted, .lane = lane } else null;
             }
             probes.traceOperation("bash_cover_failed", binding);
         },

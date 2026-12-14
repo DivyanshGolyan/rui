@@ -1227,12 +1227,14 @@ test "a Bash cohort admits the calls one-at-a-time admission admits and leaves t
             _ = try storage.dispatchWork(false, capacity);
             try store_testing.handDelete(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{actions[2]});
             var leg: Leg = .{ .digest = undefined, .admitted = undefined, .count = 0 };
-            var outs: [chats]action_domain.ActionExecutionInput = undefined;
+            var inputs: [chats]action_domain.ActionExecutionInput = undefined;
+            var outs: [chats]*action_domain.ActionExecutionInput = undefined;
+            for (&outs, &inputs) |*out, *input| out.* = input;
             while (true) {
                 var admissions: Store.BashAdmissions = .{ .outs = outs[0..width] };
                 try storage.admitBash(capacity, 30_000, .{}, &admissions);
                 var any = false;
-                for (admissions.answered(), admissions.outs) |answer, *input| {
+                for (admissions.answered(), admissions.outs) |answer, input| {
                     const admitted = (try answer) orelse continue;
                     try std.testing.expectEqualDeep(admitted.permit.binding, input.binding);
                     leg.admitted[leg.count] = admitted.permit.binding.action_id;

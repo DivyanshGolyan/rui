@@ -1814,7 +1814,8 @@ pub const Store = struct {
     }
 
     pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
-        var admissions: BashAdmissions = .{ .outs = out[0..1] };
+        const outs = [_]*ActionExecutionInput{out};
+        var admissions: BashAdmissions = .{ .outs = &outs };
         self.admitBash(capacity, timeout_ms, faults, &admissions) catch |err| {
             _ = try admissions.answers[0];
             return err;
@@ -1825,7 +1826,7 @@ pub const Store = struct {
     pub const BashAdmissions = struct {
         pub const Answer = anyerror!?ActionAttemptAdmission;
 
-        outs: []ActionExecutionInput,
+        outs: []const *ActionExecutionInput,
         answers: [transition.cohort_max]Answer = undefined,
 
         pub fn answered(admissions: *const BashAdmissions) []const Answer {
@@ -1861,7 +1862,7 @@ pub const Store = struct {
             if (run.len == 0) return;
             cohort.* = .{};
             for (run, free[0..run.len]) |pick, at| std.debug.assert(cohort.add(.{
-                .offer = store.offerBash(&admissions.outs[at], timeout_ms),
+                .offer = store.offerBash(admissions.outs[at], timeout_ms),
                 .io = store.io,
                 .capacity = capacity,
                 .pick = .{ .session = pick.session, .action_id = pick.key },

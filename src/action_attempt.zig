@@ -82,9 +82,21 @@ pub fn admit(parts: Parts, call: store.ReadyAction, timeout_ms: u64, labels: Lab
     return attach(parts, token, labels, parts.store.admitActionAttempt(call, timeout_ms, parts.probes.storeFaults(.attempt_admission)));
 }
 
-pub fn admitNextBash(parts: Parts, capacity: execution.DispatchCapacity, timeout_ms: u64, labels: Labels, input: *store.ActionExecutionInput) Admission {
-    const token = parts.custody.reserve() orelse return .{ .declined = .busy };
-    return attach(parts, token, labels, parts.store.admitNextBash(capacity, timeout_ms, parts.probes.storeFaults(.attempt_admission), input));
+pub fn admitBash(
+    parts: Parts,
+    capacity: execution.DispatchCapacity,
+    timeout_ms: u64,
+    labels: Labels,
+    tokens: []const execution.CustodyToken,
+    outs: []const *store.ActionExecutionInput,
+    into: []Admission,
+) void {
+    var admissions: store.BashAdmissions = .{ .outs = outs };
+    const failed: ?anyerror = if (parts.store.admitBash(capacity, timeout_ms, parts.probes.storeFaults(.attempt_admission), &admissions)) null else |err| err;
+    for (admissions.answered(), tokens, into) |answer, token, *admission| {
+        const own: store.BashAdmissions.Answer = if (failed) |err| (if (answer) |_| err else |member| member) else answer;
+        admission.* = attach(parts, token, labels, own);
+    }
 }
 
 pub fn settleForBash(
