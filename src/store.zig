@@ -148,6 +148,9 @@ pub const testingBytesContent = store_test_fixtures.testingBytesContent;
 pub const testingContentReference = store_test_fixtures.testingContentReference;
 pub const testingCompleteSessionStop = store_test_fixtures.completeSessionStop;
 pub const ActionSettlement = action_domain.ActionSettlement;
+pub const SettledThenAdmitted = settle_admit.SettledThenAdmitted;
+pub const settleActionAttemptAdmitting = settle_admit.settleActionAttemptAdmitting;
+const settle_admit = @import("store/settle_admit.zig");
 pub const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 pub const ImportedItem = model_settlement_domain.ImportedItem;
 

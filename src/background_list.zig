@@ -60,7 +60,7 @@ pub const Effect = union(enum) {
     stop: u64,
 };
 
-pub fn update(state: *State, rows: []const u64, event: Event) Effect {
+pub fn update(state: *State, rows: []const u64, offered: []const u64, event: Event) Effect {
     const listed = rows[0..@min(rows.len, max_rows)];
     switch (event) {
         .open => {
@@ -80,11 +80,11 @@ pub fn update(state: *State, rows: []const u64, event: Event) Effect {
         },
         .stop => {
             if (!state.open) return .none;
-            return stop(listed, state.highlight orelse return .none);
+            return stop(listed, offered, state.highlight orelse return .none);
         },
         .stop_row => |action| {
             if (!state.open) return .none;
-            return stop(listed, action);
+            return stop(listed, offered, action);
         },
         .rows => {
             if (!state.open) return .none;
@@ -102,9 +102,9 @@ pub fn update(state: *State, rows: []const u64, event: Event) Effect {
 
 pub const Key = enum { up, down, enter, escape, tab, other };
 
-pub fn press(state: *State, rows: []const u64, key: Key) ?Effect {
+pub fn press(state: *State, rows: []const u64, offered: []const u64, key: Key) ?Effect {
     if (!state.open or key == .tab) return null;
-    return update(state, rows, switch (key) {
+    return update(state, rows, offered, switch (key) {
         .up => .up,
         .down => .down,
         .enter => .stop,
@@ -121,8 +121,8 @@ fn close(state: *State) Effect {
     return .restore_draft;
 }
 
-fn stop(listed: []const u64, action: u64) Effect {
-    if (indexOf(listed, action) == null) return .none;
+fn stop(listed: []const u64, offered: []const u64, action: u64) Effect {
+    if (indexOf(listed, action) == null or indexOf(offered, action) == null) return .none;
     return .{ .stop = action };
 }
 
@@ -157,7 +157,7 @@ test "background list event table: opening, moving, stopping and closing over cl
         errdefer std.debug.print("case {d}\n", .{index});
         var state: State = .{ .open = case.open, .highlight = case.highlight };
         if (case.highlight) |action| state.at = indexOf(&three, action).?;
-        try std.testing.expectEqualDeep(case.effect, update(&state, case.rows, case.event));
+        try std.testing.expectEqualDeep(case.effect, update(&state, case.rows, &three, case.event));
         try std.testing.expectEqual(case.after_open, state.open);
         try std.testing.expectEqual(case.after_highlight, state.highlight);
     }
@@ -166,14 +166,14 @@ test "background list event table: opening, moving, stopping and closing over cl
 test "background list keys: the list takes every key but Tab while open, and none while closed" {
     const rows = [_]u64{ 7, 9 };
     var state: State = .{};
-    for (std.enums.values(Key)) |key| try std.testing.expectEqual(@as(?Effect, null), press(&state, &rows, key));
-    _ = update(&state, &rows, .open);
-    try std.testing.expectEqual(@as(?Effect, null), press(&state, &rows, .tab));
-    try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, .other));
-    try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, .down));
-    try std.testing.expectEqualDeep(@as(?Effect, .{ .stop = 9 }), press(&state, &rows, .enter));
-    try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, .up));
-    try std.testing.expectEqualDeep(@as(?Effect, .restore_draft), press(&state, &rows, .escape));
+    for (std.enums.values(Key)) |key| try std.testing.expectEqual(@as(?Effect, null), press(&state, &rows, &rows, key));
+    _ = update(&state, &rows, &rows, .open);
+    try std.testing.expectEqual(@as(?Effect, null), press(&state, &rows, &rows, .tab));
+    try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, &rows, .other));
+    try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, &rows, .down));
+    try std.testing.expectEqualDeep(@as(?Effect, .{ .stop = 9 }), press(&state, &rows, &rows, .enter));
+    try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, &rows, .up));
+    try std.testing.expectEqualDeep(@as(?Effect, .restore_draft), press(&state, &rows, &rows, .escape));
     try std.testing.expect(!state.open);
 }
 
@@ -181,11 +181,11 @@ test "background list keeps at most max_rows rows and never stops one past them"
     var rows: [max_rows + 3]u64 = undefined;
     for (&rows, 0..) |*row, index| row.* = index + 1;
     var state: State = .{};
-    _ = update(&state, &rows, .open);
-    for (0..max_rows + 5) |_| _ = update(&state, &rows, .down);
+    _ = update(&state, &rows, &rows, .open);
+    for (0..max_rows + 5) |_| _ = update(&state, &rows, &rows, .down);
     try std.testing.expectEqual(@as(?u64, max_rows), state.highlight);
-    try std.testing.expectEqualDeep(Effect.none, update(&state, &rows, .{ .stop_row = max_rows + 1 }));
-    try std.testing.expectEqualDeep(Effect{ .stop = max_rows }, update(&state, &rows, .{ .stop_row = max_rows }));
+    try std.testing.expectEqualDeep(Effect.none, update(&state, &rows, &rows, .{ .stop_row = max_rows + 1 }));
+    try std.testing.expectEqualDeep(Effect{ .stop = max_rows }, update(&state, &rows, &rows, .{ .stop_row = max_rows }));
 }
 
 test "background rows keep the first max_rows tools in order" {
@@ -195,4 +195,17 @@ test "background rows keep the first max_rows tools in order" {
     try std.testing.expectEqualSlices(u64, &.{ 100, 101, 102 }, rows.listed()[0..3]);
     try std.testing.expectEqual(@as(u64, 100 + max_rows - 1), rows.listed()[max_rows - 1]);
     try std.testing.expectEqual(@as(u64, 1001), rows.shown()[1].since);
+}
+
+test "background list admits clicks and Enter only for actions both listed and offered in the last frame" {
+    const rows = [_]u64{ 7, 9 };
+    var state: State = .{};
+    _ = update(&state, &rows, &.{}, .open);
+    for ([_][]const u64{ &.{}, &.{9}, &.{40} }) |offers| {
+        try std.testing.expectEqualDeep(@as(?Effect, .none), press(&state, &rows, offers, .enter));
+        try std.testing.expectEqualDeep(Effect.none, update(&state, &rows, offers, .{ .stop_row = 7 }));
+    }
+    try std.testing.expectEqualDeep(Effect.none, update(&state, &rows, &.{40}, .{ .stop_row = 40 }));
+    try std.testing.expectEqualDeep(@as(?Effect, .{ .stop = 7 }), press(&state, &rows, &.{7}, .enter));
+    try std.testing.expectEqualDeep(Effect{ .stop = 9 }, update(&state, &rows, &.{9}, .{ .stop_row = 9 }));
 }

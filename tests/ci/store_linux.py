@@ -51,10 +51,10 @@ def check_record(record):
         raise ValueError('no MySQL conformance case passed')
 
 
-def validate(run, engine, lost=0, workload='bench'):
+def validate(run, engine, lost=0, workload='bench', agents=None):
     if lost:
         raise ValueError('MySQL lost statement digests')
-    agents = mixed_workload.agents_for(workload)
+    agents = agents or mixed_workload.agents_for(workload)
     if (run['engine'], run['profile'], run['agents']) != (engine, workload, agents):
         raise ValueError(f'expected {agents:,} agents running {workload} on {engine}')
     if workload in mixed_workload.TIMED:
@@ -127,7 +127,7 @@ def metric_directories(socket, sides):
     return metrics
 
 
-def benchmark(trees, results, name, socket, password, settings, workload='bench'):
+def benchmark(trees, results, name, socket, password, settings, workload='bench', agents=None):
     metrics = metric_directories(socket, trees) if settings else {}
     docker_args = []
     if settings:
@@ -164,7 +164,7 @@ def benchmark(trees, results, name, socket, password, settings, workload='bench'
             if settings:
                 args.extend(['--mysql-metrics-dir', metrics[side]])
             if workload in mixed_workload.TIMED:
-                args.extend(['--profile', workload, '--agents', str(mixed_workload.agents_for(workload))])
+                args.extend(['--profile', workload, '--agents', str(agents)])
             subprocess.run(args, check=True, cwd=tree)
             lost = int(server.sql("SHOW GLOBAL STATUS LIKE 'Performance_schema_digest_lost'").split()[1]) if engine == 'mysql' else 0
             runs[side] = json.loads(out.read_text())
@@ -174,7 +174,7 @@ def benchmark(trees, results, name, socket, password, settings, workload='bench'
                 cost = runs[side].get('mysql_cost', {})
                 if min(cost.get('round_trips', 0), cost.get('sql_bytes', 0)) <= 0:
                     raise ValueError(f'{side} missing MySQL round trips or SQL bytes')
-            validate(runs[side], engine, lost, workload)
+            validate(runs[side], engine, lost, workload, agents)
         comparison = loop_cost.compare([runs['base']], [runs['head']])
         report = '\n'.join(comparison.lines)
         print(report)
@@ -185,14 +185,19 @@ def benchmark(trees, results, name, socket, password, settings, workload='bench'
         raise SystemExit('Loop cost regressed on ' + ', '.join(failures))
 
 
-def main(head, base, test, output, mysql_added_rtt_ms='off', workload='bench'):
+def main(head, base, test, output, mysql_added_rtt_ms='off', workload='bench', agents=''):
     refs = revisions(head, base, test)
     settings = metrics_settings(mysql_added_rtt_ms, base, workload)
     results = Path(output).resolve()
     results.mkdir()
     inputs = refs | settings | {'filter': test, 'driver': git('rev-parse', 'HEAD')}
     if workload in mixed_workload.TIMED:
-        inputs['workload'] = workload
+        agents = int(agents or mixed_workload.agents_for(workload))
+        if workload == mixed_workload.ISOLATED and agents != 1:
+            raise ValueError('the isolated workload runs one agent')
+        inputs |= {'workload': workload, 'agents': agents}
+    elif agents:
+        raise ValueError('an agent count needs a mixed workload')
     (results / 'revisions.json').write_text(json.dumps(inputs) + '\n')
     trees = {side: results.parent / f'store-{side}' for side in refs}
     for side, sha in refs.items():
@@ -202,7 +207,7 @@ def main(head, base, test, output, mysql_added_rtt_ms='off', workload='bench'):
     name = f'rui-store-{os.getpid()}'
     with mysql_server.fixture_socket(name) as socket:
         if base:
-            benchmark(trees, results, name, socket, password, settings, workload)
+            benchmark(trees, results, name, socket, password, settings, workload, agents or None)
         else:
             store_test(trees['head'], test, results, name, socket, password)
 

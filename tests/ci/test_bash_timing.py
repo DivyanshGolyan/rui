@@ -2,7 +2,7 @@ import json
 import unittest
 
 from bash_timing import checked, summarize
-from mixed_workload import Window
+from mixed_workload import Call, Window
 
 
 def event(op, phase, ms, **fields):
@@ -22,10 +22,15 @@ class BashTiming(unittest.TestCase):
         self.window.begin, self.window.end = 1, 2
         self.ids = {}
 
+    def flush(self, rid, kind, at):
+        tool = 'bash' if kind == 'bash_wait' else kind
+        call = Call(0, 0, 0, tool, 25 if kind == 'bash_wait' else 0, 0, rid)
+        self.window.sent(0, call, at, at)
+
     def call(self, op, start, kind='bash', duration=45):
         rid = f'private-{op}'
         self.ids[rid] = op
-        self.window.flushed[rid] = kind, start / 1000
+        self.flush(rid, kind, start / 1000)
         self.window.followups[rid] = f'private-{op+1}', (start + duration) / 1000
         return phases(op, start)
 
@@ -58,7 +63,7 @@ class BashTiming(unittest.TestCase):
         lines += self.call(3, 1300, duration=35)
         lines += self.call(4, 1400) + [event(4, 'bash_prepared', 1406)]
         lines += self.call(5, 1500)
-        self.window.flushed['private-5'] = 'bash', 1.502
+        self.flush('private-5', 'bash', 1.502)
         lines += self.call(6, 1600)
         self.call(7, 1700)
         result = summarize(lines, self.window, self.ids)

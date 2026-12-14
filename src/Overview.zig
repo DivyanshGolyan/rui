@@ -877,7 +877,7 @@ fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!vo
 fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.search.presentation() != null) {
-        _ = self.search.step(.{ .viewport = .{ .top = top, .height = height } });
+        _ = self.search.step(.{ .remaining = view.Lines.sessionsFrom(&self.state, top + height) });
         ctx.redraw = true;
         return;
     }
@@ -1301,7 +1301,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
         _ = try self.event(.{ .prospect = .{ .left = .{ .empty = retained.empty() } } });
     };
     left.ended = outcome;
-    if (outcome == .returned or outcome == .new_session) switch (left.frontend.?.back(view.canHoldSend(&self.state))) {
+    if (outcome.staysInApp()) switch (left.frontend.?.back(view.canHoldSend(&self.state))) {
         .ended => |ended| left.ended = ended,
         .overview => |recovery| {
             if (recovery != .none) _ = try self.event(.{ .unconfirmed = .{ .reference = left.session, .recovery = recovery } });
@@ -1313,11 +1313,12 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
                 if (self.root.committed != .none) try self.root.beginSwitch(self.init.gpa, self.attention.vx, from);
             } else self.root.endSwitch();
             try self.root.closeSession(ctx);
+            if (outcome == .returned) return self.followNext(ctx, source);
+            self.follow = .{};
             if (outcome == .new_session) {
-                self.follow = .{};
                 return self.appNext(ctx, try self.event(.{ .clicked = .{ .target = .new_session } }));
             }
-            return self.followNext(ctx, source);
+            return;
         },
     };
     ctx.quit = true;
@@ -9367,6 +9368,56 @@ test "App settings live memory follows Overview readings while chat info stays c
     try std.testing.expect(!@hasField(SessionFrontend.Lender, "memory"));
 }
 
+test "narrow Option switch then Left opens the list at the start of an empty or saved draft, while Esc goes back" {
+    const Action = enum { escape, empty, draft };
+    for ([_]struct { key: []const u8, from: usize, to: usize }{
+        .{ .key = "\x1b[1;3B", .from = 0, .to = 1 },
+        .{ .key = "\x1b[1;3A", .from = 1, .to = 0 },
+    }) |move| for (std.enums.values(Action)) |action| {
+        errdefer std.debug.print("row {d} to {d}, {s}\n", .{ move.from, move.to, @tagName(action) });
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        overview.ops.open = openSession;
+        const source = shownRow(rig, move.from);
+        const target = shownRow(rig, move.to);
+        try std.testing.expect(try rig.next(.{ .open = .{ .reference = source } }) == null);
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        for ([_]view.Reference{ source, target }, 0..) |reference, step| {
+            const chat = overview.app_session.?.frontend.?;
+            chat.reading.opening.on(.{ .landed = .opening });
+            chat.pace.update(.hold);
+            var shown = try rig.shown(46, 30);
+            defer shown.deinit();
+            try std.testing.expect(overview.root.switching == null);
+            try std.testing.expectEqualStrings(&reference, chat.session);
+            try std.testing.expectEqualStrings("", chat.input.composition().bytes);
+            if (step == 1 and action == .draft) {
+                try app_events.send(&ctx, "x\x1b[D", overview.root.widget(), chat.widget());
+                try std.testing.expectEqualStrings("x", chat.input.composition().bytes);
+                try std.testing.expectEqual(0, chat.input.composition().cursor);
+            }
+            const keys: []const u8 = if (step == 0) move.key else if (action == .escape) "\x1b" else "\x1b[D";
+            try app_events.send(&ctx, keys, overview.root.widget(), chat.widget());
+            try rig.finishOpen(&ctx);
+            try std.testing.expect(!ctx.quit);
+        }
+        if (action == .escape) {
+            try std.testing.expectEqualStrings(&source, overview.app_session.?.frontend.?.session);
+            continue;
+        }
+        try std.testing.expect(overview.app_session == null);
+        try std.testing.expect(overview.root.listVisible());
+        if (action == .draft) {
+            try std.testing.expect(try rig.next(.{ .open = .{ .reference = target } }) == null);
+            const restored = overview.app_session.?.frontend.?.input.composition();
+            try std.testing.expectEqualStrings("x", restored.bytes);
+            try std.testing.expectEqual(0, restored.cursor);
+        }
+    };
+}
+
 test "Option session navigation switches immediately and restores each sessions draft and input focus" {
     const Files = struct {
         var dir: std.Io.Dir = undefined;
@@ -10119,11 +10170,12 @@ test "overview search box shows the terminal cursor at the caret and its hint on
     }
 }
 
-test "overview search lists a chat found by its name first, its matched word bold and \"Chat name\" under it" {
+test "overview search keeps title hits compact and selects a message with its excerpt" {
     for ([_]u16{ 46, 140 }) |width| {
         const rig = try openListed();
         defer rig.close();
         const overview = rig.overview;
+        overview.caps.depth = .direct;
         {
             var frame = try rig.shown(width, 24);
             defer frame.deinit();
@@ -10135,18 +10187,27 @@ test "overview search lists a chat found by its name first, its matched word bol
         try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ name, said }, .next = null, .catching_up = false }));
         var frame = try rig.shown(width, 24);
         defer frame.deinit();
-        const all = try frame.text();
-        const named = std.mem.indexOf(u8, all, "Schema cleanup").?;
-        const under = std.mem.indexOf(u8, all, "Chat name").?;
-        const other = std.mem.indexOf(u8, all, "Fix login").?;
-        try std.testing.expect(named < under and under < other);
-        try std.testing.expect(std.mem.indexOf(u8, all, "User · check the schema") != null);
         var row: u16 = 0;
-        while (std.mem.indexOf(u8, try frame.line(row), "Schema cleanup") == null) row += 1;
+        while (row < frame.screen.height and std.mem.indexOf(u8, try frame.line(row), "Schema cleanup") == null) row += 1;
+        try std.testing.expect(row + 2 < frame.screen.height);
+        try std.testing.expect(std.mem.indexOf(u8, try frame.line(row + 1), "Fix login") != null);
+        const excerpt = try frame.line(row + 2);
+        try std.testing.expect(std.mem.indexOf(u8, excerpt, "check the schema") != null);
+        try std.testing.expect(std.mem.indexOf(u8, excerpt, "User ·") == null);
         const line = try frame.line(row);
         const col: u16 = @intCast(try std.unicode.utf8CountCodepoints(line[0..std.mem.indexOf(u8, line, "Schema").?]));
         try std.testing.expect(frame.screen.readCell(col, row).?.style.bold);
         try std.testing.expect(!frame.screen.readCell(col + @as(u16, "Schema ".len), row).?.style.bold);
+        const tint = frame.screen.readCell(col, row).?.style.bg;
+        try std.testing.expect(!std.meta.eql(tint, frame.screen.readCell(col, row + 1).?.style.bg));
+        try std.testing.expect(try rig.press("\x1b[B") == null);
+        var selected = try rig.shown(width, 24);
+        defer selected.deinit();
+        try std.testing.expectEqualDeep(tint, selected.screen.readCell(col, row + 1).?.style.bg);
+        try std.testing.expectEqualDeep(tint, selected.screen.readCell(col, row + 2).?.style.bg);
+        try std.testing.expect(selected.screen.readCell(col + @as(u16, "check the ".len), row + 2).?.style.bold);
+        try std.testing.expect(try rig.click(col, row + 2, width, 24) == null);
+        try std.testing.expectEqualDeep(said.destination(), overview.takeSearchTarget().?);
     }
 }
 

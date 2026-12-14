@@ -323,6 +323,7 @@ test "every Attempt write reads a gone Session or revision as a stale binding wi
             const session = try configureTestSession(&storage, "missing-row-config");
             try submitTestMessage(&storage, &tmp, "missing-row-input", "missing-row-key", session.slice(), "missing");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const head = try storage.attemptHeadForTesting(binding);
             const before = try fingerprint(&storage);
             try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
             try sqlite.exec(storage.sqliteDatabase(), deletion.sql);
@@ -331,7 +332,7 @@ test "every Attempt write reads a gone Session or revision as a stale binding wi
                 .success => try std.testing.expectError(error.StaleAttemptBinding, settleMessagesForTesting(&storage, &tmp, binding, 1, false, null)),
                 .failure => try std.testing.expectError(error.StaleAttemptBinding, storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{})),
                 .auth_refresh_claim => try std.testing.expectError(error.StaleAttemptBinding, storage.claimModelAuthRefresh(binding)),
-                .prefix_seal => try std.testing.expectError(error.StaleAttemptBinding, storage.recordPrefixSeal(binding, &tests.TestingAttempt.seal)),
+                .prefix_seal => try std.testing.expectError(error.StaleAttemptBinding, storage.recordPrefixSeal(binding, head, &tests.TestingAttempt.seal)),
             }
             try std.testing.expect(!storage.isFenced());
             const after = try fingerprint(&storage);

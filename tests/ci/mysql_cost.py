@@ -109,6 +109,23 @@ def read_wire(directory, pid):
     return record.unpack(data)[1:]
 
 
+def window_intervals(first, second, calls):
+    if calls <= 0:
+        raise ValueError('Empty steady window')
+    wall_ms = (second['at'] - first['at']) * 1000
+    query_ms = (second['wire'][5] - first['wire'][5]) / 1_000_000
+    mysql_ms = second['wait_ms'] - first['wait_ms']
+    if not 0 < mysql_ms <= query_ms <= wall_ms:
+        raise ValueError(f'Steady window intervals do not nest: mysql {mysql_ms} ms, query {query_ms} ms, wall {wall_ms} ms')
+    stages = delta(first['stages'], second['stages'])
+    result = {'wall_ms_per_call': wall_ms / calls, 'in_mysql_ms_per_call': mysql_ms / calls,
+              'in_query_outside_mysql_ms_per_call': (query_ms - mysql_ms) / calls,
+              'between_queries_ms_per_call': (wall_ms - query_ms) / calls,
+              'round_trips_per_call': (second['wire'][0] - first['wire'][0]) / calls}
+    return {f'window_{key}': round(value, 4) for key, value in result.items()} | {
+        f'window_{key}_per_call': round(value / calls, 4) for key, value in stages.items() if key.startswith('stage_')}
+
+
 def _slot_name(words):
     return struct.pack(f'={_NAME_WORDS}Q', *words).rstrip(b'\0').decode(errors='replace')
 

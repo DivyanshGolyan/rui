@@ -43,7 +43,7 @@ const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
-const entering_fixtures = [_][]const u8{ "deriveHeadsForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting" };
+const entering_fixtures = [_][]const u8{ "attemptHeadForTesting", "deriveHeadsForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting" };
 const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash };
 
 test "every function that enters the Store has a round budget" {
@@ -67,6 +67,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/action_control.zig"),
         @embedFile("../domain/action_stop.zig"),
         @embedFile("../domain/action_task.zig"),
+        @embedFile("../settle_admit.zig"),
         @embedFile("../domain/history_import.zig"),
         @embedFile("../domain/import_open.zig"),
         @embedFile("../domain/import_result.zig"),

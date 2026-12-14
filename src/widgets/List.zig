@@ -5,6 +5,10 @@ const Hover = @import("Hover.zig");
 const RowInset = @import("RowInset.zig");
 const lit = @import("lit.zig");
 
+pub fn firstForSelection(first: usize, selected: usize, height: u16) usize {
+    return std.math.clamp(first, selected -| (height -| 1), selected);
+}
+
 pub fn List(comptime Target: type) type {
     return struct {
         const Self = @This();
@@ -413,7 +417,7 @@ pub fn List(comptime Target: type) type {
                     first += 1;
                 }
             }
-            if (keep_selected and self.selected.? < first) first = self.selected.?;
+            if (keep_selected) first = @intCast(firstForSelection(first, cursor, size.height));
             var window = try self.measure(&building, first, size.height, keep_selected);
             if (keep_selected) {
                 const selected = self.selected.?;

@@ -126,7 +126,7 @@ class Window:
         kind = 'bash_wait' if call.delay else call.tool or 'answer'
         if self.begin <= now < self.end:
             if call.tool:
-                self.flushed[call.response_id] = kind, now
+                self.flushed[call.response_id] = kind, now, call.delay
             self.participants.add(agent)
             self.counts[kind] += 1
             self.late_ms.append(1000 * (now - started - call.duration_s))
@@ -137,16 +137,20 @@ class Window:
             raise ValueError('empty window or unfinished tool follow-ups')
         gaps = collections.defaultdict(list)
         overlaps = collections.Counter()
-        for response_id, (kind, sent) in self.flushed.items():
+        bash_overhead = []
+        for response_id, (kind, sent, delay) in self.flushed.items():
             _, received = self.followups[response_id]
             gap = received - sent
             if gap < 0:
                 overlaps[kind] += 1
             else:
                 gaps[kind].append(1000 * gap)
+                if kind in ('bash', 'bash_wait'):
+                    bash_overhead.append(1000 * (gap - delay))
         return {'flush_overlaps': dict(overlaps), 'seconds': SECONDS, 'agents': len(self.participants), 'calls': count, 'calls_per_s': count / SECONDS, 'responses': dict(self.counts),
                 'provider_late_ms': distribution(self.late_ms),
-                'turnaround_ms': {k: distribution(v) for k, v in gaps.items()}}
+                'turnaround_ms': {k: distribution(v) for k, v in gaps.items()},
+                'bash_overhead_ms': distribution(bash_overhead) if bash_overhead else None}
 
 
 def distribution(values):

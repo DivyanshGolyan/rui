@@ -65,11 +65,18 @@ fn isPasteImage(value: vaxis.Key, command_key: bool) bool {
         (!command_key and value.matchExact('v', .{ .alt = true }));
 }
 
+pub fn composerUndo(key: vaxis.Key) bool {
+    return key.matchExact(0x1f, .{}) or key.matchExact('_', .{ .ctrl = true }) or
+        key.matchExact('-', .{ .ctrl = true, .shift = true }) or
+        key.matchExact('_', .{ .ctrl = true, .shift = true }) or
+        key.matchExact('z', .{ .ctrl = true });
+}
+
 pub fn sessionInput(event: vaxis.vxfw.Event, command_key: bool) session_keys.Input {
     return switch (event) {
         .paste_start => .{ .key = .paste_start },
         .paste_end => .{ .key = .paste_end },
-        .key_press => |key| if (isPasteImage(key, command_key)) .{ .key = .paste_image } else if (named(key)) |name| tui_keys.sessionInput(name) else if (isEnter(key)) .{ .key = .enter } else if (isLetter(key, .start_host)) .{ .key = .host_start } else if (key.matchExact(vaxis.Key.backspace, .{})) .{ .key = .backspace } else if (isDelete(key)) .{ .key = .delete } else switch (selectKey(tui_keys.session, key)) {
+        .key_press => |key| if (composerUndo(key)) .{ .key = .undo } else if (isPasteImage(key, command_key)) .{ .key = .paste_image } else if (named(key)) |name| tui_keys.sessionInput(name) else if (isEnter(key)) .{ .key = .enter } else if (isLetter(key, .start_host)) .{ .key = .host_start } else if (key.matchExact(vaxis.Key.backspace, .{})) .{ .key = .backspace } else if (isDelete(key)) .{ .key = .delete } else switch (selectKey(tui_keys.session, key)) {
             .text => .{ .key = .text },
             else => .{ .key = .other },
         },
