@@ -753,6 +753,7 @@ fn SettleFacts(comptime offered: bool) type {
             "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
             "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
             "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
+            "CASE WHEN o.purpose=1 THEN NOT " ++ session_facts.changedSinceStoredBaseSql("o.session_ref", "o.admission_position") ++ " ELSE 0 END AS unchanged," ++
             "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts " ++
             "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
             "LEFT JOIN tool_set offered ON offered.tool_set_id=o.tool_set_id " ++
@@ -765,13 +766,6 @@ fn SettleFacts(comptime offered: bool) type {
 
 const settle_facts = SettleFacts(false);
 const settle_facts_offered = SettleFacts(true);
-
-const compaction_unchanged = rsql.Read(.{
-    .sql = "SELECT NOT " ++ session_facts.changedSinceStoredBaseSql("o.session_ref", "o.admission_position") ++ " AS unchanged FROM model_call o WHERE o.operation_id=?1",
-    .Args = struct { operation_id: u64 },
-    .Row = struct { unchanged: bool },
-    .cardinality = .one,
-});
 
 const SettleFactsRow = struct {
     turn_id: i64 = undefined,
@@ -800,6 +794,7 @@ const SettleFactsRow = struct {
     call_codec: ?provider_name.Codec = null,
     call_model: *Bounded(model_capability.max_model_bytes),
     context: *StoredContext.Text,
+    unchanged: bool = false,
     history_entry_bytes: u64 = 0,
     history_entry_parts: u64 = 0,
     history_item_bytes: u64 = 0,
@@ -1488,7 +1483,6 @@ pub const SettleSuccess = struct {
     const named = .{
         .{ settle_facts, error.OperationReadFailed },
         .{ settle_facts_offered, error.OperationReadFailed },
-        .{ compaction_unchanged, error.OperationReadFailed },
         .{ content_batch, error.OutputReadFailed },
         .{ content_batch_wide, error.OutputReadFailed },
         .{ duplicate_items, error.OutputReadFailed },
@@ -1500,7 +1494,6 @@ pub const SettleSuccess = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{ .always, error.StatementFailed, named },
         .batch = .{ .paged, error.StatementFailed, named },
-        .unchanged = .{ .branch, error.StatementFailed, named },
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -1528,24 +1521,13 @@ pub const SettleSuccess = struct {
     import_next: history_import.Step.Next = .{ .fits = false },
     oversized: Oversized = .{},
     settlement: Settlement = undefined,
-    unchanged: struct { row: compaction_unchanged.Result = undefined, queued: bool = false } = .{},
 
     pub fn step(t: *SettleSuccess, r: *transition.Round(SettleSuccess), ran: ?rounds.At) !transition.Next(SettleSuccess) {
-        const at = ran orelse return t.queueFacts(r);
-        if (at != .facts) t.unchanged.queued = false;
-        switch (at) {
-            .facts => {
-                try t.settleFacts(r);
-                if (t.facts.compaction) {
-                    r.read(compaction_unchanged, .{ .operation_id = t.input.binding.operation_id }, &t.unchanged.row);
-                    t.unchanged.queued = true;
-                }
-            },
+        switch (ran orelse return t.queueFacts(r)) {
+            .facts => try t.settleFacts(r),
             .batch => try t.input.batch.checkReads(),
-            .unchanged => return t.finish(r),
         }
         if (try t.settlement.advance(r, t.input.batch, &t.oversized)) return .{ .round = .batch };
-        if (t.unchanged.queued) return .{ .round = .unchanged };
         return t.finish(r);
     }
 
@@ -1636,7 +1618,7 @@ pub const SettleSuccess = struct {
             .session = row.session,
         });
         if (output_fact == .compacted) {
-            s.positions.event(.{ .compacted = .{ .unchanged = t.unchanged.row.unchanged } });
+            s.positions.event(.{ .compacted = .{ .unchanged = row.unchanged } });
         } else if (output.item_count != 0) {
             s.positions.event(.context_advanced);
         }
