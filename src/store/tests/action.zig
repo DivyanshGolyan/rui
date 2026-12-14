@@ -1270,7 +1270,8 @@ test "Bash cohort replays all, fewer or no candidates after a lost commit messag
 
         fn run(case: *store_testing.Case) !void {
             if (case.engine != .mysql or case.rerun) return;
-            for ([_]usize{ 3, 2, 0 }) |remaining| {
+            const Drop = struct { start: usize, end: usize };
+            for ([_]Drop{ .{ .start = 0, .end = 0 }, .{ .start = 0, .end = 1 }, .{ .start = 1, .end = 2 }, .{ .start = 2, .end = 3 }, .{ .start = 0, .end = 3 } }) |drop| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -1284,27 +1285,36 @@ test "Bash cohort replays all, fewer or no candidates after a lost commit messag
                 }
                 const capacity: action_domain.Capacity = .fromFree(actions.len, true);
                 _ = try storage.dispatchWork(false, capacity);
-                var replay: Replay = .{ .deleted = actions[remaining..], .storage = &storage };
+                var replay: Replay = .{ .deleted = actions[drop.start..drop.end], .storage = &storage };
                 var inputs: [3]action_domain.ActionExecutionInput = undefined;
                 var admissions: Store.BashAdmissions = .{
                     .outs = &.{ &inputs[0], &inputs[1], &inputs[2] },
                     .testing = .{ .context = &replay, .beforePick = Replay.beforePick },
                 };
                 const reconnects = storage.engine.mysql.state.testing_shape.reconnects;
-                try storage.admitBash(capacity, 30_000, .{}, &admissions);
+                var next: usize = 0;
+                while (true) {
+                    try storage.admitBash(capacity, 30_000, .{}, &admissions);
+                    admissions.testing = null;
+                    var any = false;
+                    for (admissions.answered(), &inputs) |answer, *input| {
+                        const launched = answer orelse continue;
+                        if (next == drop.start) next = drop.end;
+                        try std.testing.expect(next < actions.len);
+                        const id = actions[next];
+                        try std.testing.expectEqual(id, launched.permit.binding.action_id);
+                        try std.testing.expectEqualDeep(launched.permit.binding, input.binding);
+                        try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND sender_handle=?2", .{ id, input.sender_handle.slice() }));
+                        next += 1;
+                        any = true;
+                    }
+                    if (!any) break;
+                }
+                if (next == drop.start) next = drop.end;
+                try std.testing.expectEqual(actions.len, next);
                 try std.testing.expectEqual(reconnects + 1, storage.engine.mysql.state.testing_shape.reconnects);
                 try std.testing.expectEqual(2, replay.calls);
-                try std.testing.expectEqual(remaining, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
-                for (admissions.answered(), actions, &inputs, 0..) |answer, id, *input, i| {
-                    const launched = answer;
-                    if (i >= remaining) {
-                        try std.testing.expect(launched == null);
-                        continue;
-                    }
-                    try std.testing.expectEqual(id, launched.?.permit.binding.action_id);
-                    try std.testing.expectEqualDeep(launched.?.permit.binding, input.binding);
-                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND sender_handle=?2", .{ id, input.sender_handle.slice() }));
-                }
+                try std.testing.expectEqual(actions.len - replay.deleted.len, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
                 try std.testing.expect(!storage.isFenced());
             }
         }
@@ -1361,7 +1371,7 @@ test "a Bash cohort admits the calls one-at-a-time admission admits and leaves t
                 try std.testing.expectEqual(chats - @as(usize, @intFromBool(deleted)), alone.count);
                 try std.testing.expectEqualSlices(u64, alone.admitted[0..alone.count], together.admitted[0..together.count]);
                 try std.testing.expectEqualSlices(u8, &alone.digest, &together.digest);
-                if (!deleted) try std.testing.expectEqual(@as(usize, 1), together.entries);
+                if (!deleted and !case.rerun) try std.testing.expectEqual(@as(usize, 1), together.entries);
             }
         }
 

@@ -1933,14 +1933,6 @@ pub const Store = struct {
         const ready = &store.identities().ready;
         const T = action_domain.AdmitNextBash;
         const Group = transition.Plan(T);
-        if (!capacity.workInput().bash_open) return;
-        if (!ready.trusted() and admissions.outs.len > 1) {
-            var survey: store_access.Access(.survey, error{}) = .open(entry);
-            defer survey.deinit();
-            const queued = store.catchUpReady(&survey, false, null);
-            try survey.run();
-            try ready.settle(queued, store.servedSet());
-        }
         var free: [transition.cohort_max]u8 = undefined;
         var free_len: usize = admissions.outs.len;
         for (free[0..free_len], 0..) |*at, i| at.* = @intCast(i);
