@@ -4633,6 +4633,7 @@ pub const Target = Click;
 
 pub const Line = struct {
     segments: []const Segment,
+    excerpt: ?[]const Segment = null,
     heading: bool = false,
     date: bool = false,
     target: ?Target = null,
@@ -4649,16 +4650,6 @@ pub fn searchOpen(state: *const State) bool {
 
 fn searchPresentation(state: *const State) ?@import("overview_search.zig").Presentation {
     return if (state.search) |search| search.presentation() else null;
-}
-
-fn searchNotice(search: @import("overview_search.zig").Presentation) ?[]const u8 {
-    if (search.limited) return "Limit: 1024 sessions";
-    if (search.catching_up) return "Indexing · ctrl+r refresh";
-    return null;
-}
-
-fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize {
-    return @intFromBool(search.rows.len != 0 and searchNotice(search) != null);
 }
 
 const Headings = struct {
@@ -4684,7 +4675,7 @@ pub const Lines = struct {
     }
 
     pub fn count(state: *const State) usize {
-        if (searchPresentation(state)) |search| return @max(1, search.rows.len * 2 + searchNoticeLines(search));
+        if (searchPresentation(state)) |search| return search.lineCount();
         const rows = state.order.items.len;
         const lines = if (rows == 0) 0 else lineOf(state, rows - 1) + 1;
         return @max(1, lines + @intFromBool(loadingOlder(state)));
@@ -4708,13 +4699,13 @@ pub const Lines = struct {
         const search = searchPresentation(state) orelse return null;
         if (search.generation != choice.generation) return null;
         for (search.rows, 0..) |row, index| {
-            if (std.meta.eql(row.target, choice.target)) return index * 2 + searchNoticeLines(search);
+            if (std.meta.eql(row.target, choice.target)) return search.lineOf(index);
         }
         return null;
     }
 
     pub fn sessionsFrom(state: *const State, line: usize) usize {
-        if (searchPresentation(state)) |search| return (search.rows.len * 2 -| (line -| searchNoticeLines(search)) + 1) / 2;
+        if (searchPresentation(state)) |search| return search.rows.len -| (line -| search.lineOf(0));
         return state.order.items.len -| rowsBefore(state, line);
     }
 
@@ -4724,7 +4715,7 @@ pub const Lines = struct {
     }
 
     pub fn highlighted(state: *const State, focused: bool) ?usize {
-        if (searchPresentation(state)) |search| return if (search.selected) |index| index * 2 + searchNoticeLines(search) else null;
+        if (searchPresentation(state)) |search| return if (search.selected) |index| search.lineOf(index) else null;
         if (!focused) return named(state);
         return switch (state.cursor.selected) {
             .session => |ref| if (position(state, ref)) |row| lineOf(state, row) else null,
@@ -4776,7 +4767,7 @@ pub const Lines = struct {
 };
 
 fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentation, line: usize, width: u16, caps: Caps) error{OutOfMemory}!?Line {
-    if (line >= @max(1, search.rows.len * 2 + searchNoticeLines(search))) return null;
+    if (line >= search.lineCount()) return null;
     var built: Spans = .of(arena, caps, width);
     built.begin();
     if (search.rows.len == 0) {
@@ -4791,38 +4782,36 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
         _ = try built.put(1, message, width -| 2, .{ .colour = .quiet });
         return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
     }
-    const notice = searchNoticeLines(search);
+    const notice = search.lineOf(0);
     if (line < notice) {
-        _ = try built.put(1, searchNotice(search).?, width -| 2, .{ .colour = .quiet });
+        _ = try built.put(1, search.notice().?, width -| 2, .{ .colour = .quiet });
         return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
     }
-    const row_line = line - notice;
-    const row = &search.rows[row_line / 2];
-    if (row_line % 2 == 0) {
-        _ = try built.put(1, if (caps.unicode) "▪" else "*", 1, .{ .colour = .quiet });
-        const name = if (row.label) |*label| label.slice() else &row.target.session;
-        const badge = if (row.archived) " Archived" else "";
-        const badge_width = built.measure(badge);
-        const available = width -| 4;
-        const show_badge = badge_width + 3 <= available;
-        const room = available -| (if (show_badge) badge_width else 0);
-        const used = if (row.kind == .label)
-            try putMarked(&built, 3, row.snippet.slice(), room, &row.highlights, .strong)
-        else
-            try built.put(3, name, room, .{ .colour = .strong });
-        if (show_badge) _ = try built.put(3 + used, badge, badge_width, .{ .colour = .quiet });
-    } else {
+    const row = &search.rows[line - notice];
+    _ = try built.put(1, if (caps.unicode) "▪" else "*", 1, .{ .colour = .quiet });
+    const name = if (row.label) |*label| label.slice() else &row.target.session;
+    const badge = if (row.archived) " Archived" else "";
+    const badge_width = built.measure(badge);
+    const available = width -| 4;
+    const show_badge = badge_width + 3 <= available;
+    const room = available -| (if (show_badge) badge_width else 0);
+    const used = if (row.kind == .label)
+        try putMarked(&built, 3, row.snippet.slice(), room, &row.highlights, .strong)
+    else
+        try built.put(3, name, room, .{ .colour = .strong });
+    if (show_badge) _ = try built.put(3 + used, badge, badge_width, .{ .colour = .quiet });
+    var result: Line = .{
+        .segments = try segmentsOf(arena, try built.finish(), width, .{}),
+        .target = .{ .search_result = .{ .generation = search.generation, .target = row.target } },
+    };
+    if (row.kind != .label) {
+        built.begin();
         var column: usize = 3;
-        const kind: []const u8 = switch (row.kind) {
-            .user => "User · ",
-            .assistant => "Assistant · ",
-            .call => "Tool · ",
-            .label => "Chat name",
-        };
-        column += try built.put(column, kind, width -| column -| 1, .{ .colour = .quiet });
-        if (row.kind != .label) _ = try putMarked(&built, column, row.snippet.slice(), width -| column -| 1, &row.highlights, .ink);
+        if (row.kind == .call) column += try built.put(column, "Tool · ", width -| column -| 1, .{ .colour = .quiet });
+        _ = try putMarked(&built, column, row.snippet.slice(), width -| column -| 1, &row.highlights, .quiet);
+        result.excerpt = try segmentsOf(arena, try built.finish(), width, .{});
     }
-    return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .target = .{ .search_result = .{ .generation = search.generation, .target = row.target } } };
+    return result;
 }
 
 fn searchWindow(built: *const Spans, text: []const u8, room: usize, highlights: []const @import("session_search.zig").Highlight) TextWindow {
@@ -4910,7 +4899,7 @@ pub fn sessionsFrom(state: *const State, line: usize) usize {
 pub fn lineOfReference(state: *const State, reference: Reference) ?usize {
     if (searchPresentation(state)) |search| {
         for (search.rows, 0..) |row, index| {
-            if (std.mem.eql(u8, &row.target.session, &reference)) return index * 2 + searchNoticeLines(search);
+            if (std.mem.eql(u8, &row.target.session, &reference)) return search.lineOf(index);
         }
         return null;
     }
@@ -13271,8 +13260,7 @@ test "overview redraw ignores roster animation while search results are visible"
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = false };
     _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
-    try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
-    try std.testing.expectEqual(@as(?u64, null), nextRedrawAt(&state, .{ .end = 3 }, .{}, 1000));
+    try std.testing.expectEqual(@as(?u64, null), nextRedrawAt(&state, .{ .end = Lines.count(&state) }, .{}, 1000));
 }
 
 test "overview search renders result lines and search control" {
@@ -13297,22 +13285,36 @@ test "overview search renders result lines and search control" {
     const work = search.step(.take_work).work.?;
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = true };
     _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
-    try std.testing.expectEqual(@as(usize, 2), Lines.count(&state));
+    try std.testing.expectEqual(@as(usize, 1), Lines.count(&state));
     try std.testing.expectEqual(@as(?usize, 0), lineOfReference(&state, "aaaaaa".*));
     _ = search.step(.{ .key = .refresh });
     const indexing = search.step(.take_work).work.?;
-    _ = search.step(.{ .answered = .{ .work = indexing, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
-    try std.testing.expectEqual(@as(usize, 3), Lines.count(&state));
-    try std.testing.expectEqual(@as(?usize, 1), lineOfReference(&state, "aaaaaa".*));
+    var label = row;
+    label.target.session = "bbbbbb".*;
+    label.kind = .label;
+    var tool = row;
+    tool.target.session = "cccccc".*;
+    tool.kind = .call;
+    _ = search.step(.{ .answered = .{ .work = indexing, .answer = .{ .ready = .{ .rows = &.{ label, row, tool }, .next = null, .catching_up = true } } } });
+    try std.testing.expectEqual(@as(usize, 4), Lines.count(&state));
+    try std.testing.expectEqual(@as(?usize, 1), selectedLine(&state));
+    _ = search.step(.{ .key = .next });
+    try std.testing.expectEqual(@as(?usize, 2), selectedLine(&state));
+    try std.testing.expectEqual(@as(?usize, 2), lineOfReference(&state, "aaaaaa".*));
+    try std.testing.expectEqual(@as(?usize, 3), lineOfReference(&state, "cccccc".*));
+    for ([_]usize{ 3, 3, 2, 1, 0 }, 0..) |remaining, index| {
+        try std.testing.expectEqual(remaining, sessionsFrom(&state, index));
+    }
     const notice = (try Lines.at(a, &state, 0, 40, .{}, 0)).?;
     const first = (try Lines.at(a, &state, 1, 40, .{}, 0)).?;
     const second = (try Lines.at(a, &state, 2, 40, .{}, 0)).?;
     try std.testing.expect((try styleOf(notice.segments, "Indexing · ctrl+r refresh")).colour == .quiet);
     const drawn: Click = .{ .search_result = .{ .generation = indexing.generation, .target = row.target } };
-    try std.testing.expectEqual(drawn, first.target.?);
+    try std.testing.expect(first.excerpt == null);
+    try std.testing.expectEqual(@as(?usize, 2), Lines.searchTarget(&state, drawn.search_result));
     try std.testing.expectEqual(drawn, second.target.?);
-    try std.testing.expect((try styleOf(first.segments, " Archived")).colour == .quiet);
-    try std.testing.expect((try styleOf(second.segments, "matching excerpt")).colour == .ink);
+    try std.testing.expect((try styleOf(second.segments, " Archived")).colour == .quiet);
+    try std.testing.expect((try styleOf(second.excerpt.?, "matching excerpt")).colour == .quiet);
     _ = search.step(.{ .key = .refresh });
     const empty = search.step(.take_work).work.?;
     _ = search.step(.{ .answered = .{ .work = empty, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } });
@@ -13333,7 +13335,7 @@ test "a search result centers its matches in the available cells and bolds only 
         archived: bool = false,
     };
     for ([_]Case{
-        .{ .kind = .assistant, .width = 31, .shown = "Assistant · …def ready ghi…" },
+        .{ .kind = .assistant, .width = 19, .shown = "…def ready ghi…" },
         .{ .kind = .label, .width = 28, .archived = true, .shown = "▪ …def ready ghi… Archived" },
         .{ .kind = .label, .width = 17, .unicode = false, .shown = "* ... ready ..." },
         .{ .kind = .label, .width = 9, .shown = "▪ ready" },
@@ -13343,7 +13345,7 @@ test "a search result centers its matches in the available cells and bolds only 
         .{ .kind = .label, .width = 9, .text = "abcde e\u{301} ghijkl", .query = "e", .shown = "▪ … e\u{301} …", .bold = &.{"e\u{301}"} },
         .{ .kind = .label, .width = 40, .text = "Chief of Staff", .query = "chief of staff", .shown = "▪ Chief of Staff", .bold = &.{ "Chief", "of", "Staff" } },
         .{ .kind = .label, .width = 14, .text = "Chief of Staff", .query = "chief of staff", .shown = "▪ Chief of …", .bold = &.{ "Chief", "of" } },
-        .{ .kind = .user, .width = 60, .text = "Chief of Staff", .query = "chief of staff", .shown = "User · Chief of Staff", .bold = &.{ "Chief", "of", "Staff" } },
+        .{ .kind = .user, .width = 60, .text = "Chief of Staff", .query = "chief of staff", .shown = "Chief of Staff", .bold = &.{ "Chief", "of", "Staff" } },
         .{ .kind = .call, .width = 21, .text = "a long prefix Chief of Staff", .query = "chief of", .shown = "Tool · …Chief of…", .bold = &.{ "Chief", "of" } },
     }) |case| {
         var state: State = undefined;
@@ -13368,11 +13370,13 @@ test "a search result centers its matches in the available cells and bolds only 
             .archived = case.archived,
         };
         _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
-        const line = (try Lines.at(arena.allocator(), &state, @intFromBool(case.kind != .label), case.width, .{ .unicode = case.unicode }, 0)).?;
-        try expectLine(line.segments, case.width, &.{case.shown});
+        const line = (try Lines.at(arena.allocator(), &state, 0, case.width, .{ .unicode = case.unicode }, 0)).?;
+        try std.testing.expectEqual(case.kind != .label, line.excerpt != null);
+        const marked = line.excerpt orelse line.segments;
+        try expectLine(marked, case.width, &.{case.shown});
         var bold: [8][]const u8 = undefined;
         var count: usize = 0;
-        for (line.segments) |segment| if (segment.style.bold) {
+        for (marked) |segment| if (segment.style.bold) {
             bold[count] = segment.text;
             count += 1;
         };

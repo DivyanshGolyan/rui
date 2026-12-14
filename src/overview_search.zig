@@ -76,6 +76,21 @@ pub const Presentation = struct {
     status: Status,
     catching_up: bool,
     limited: bool,
+
+    pub fn notice(self: Presentation) ?[]const u8 {
+        if (self.rows.len == 0) return null;
+        if (self.limited) return "Limit: 1024 sessions";
+        if (self.catching_up) return "Indexing · ctrl+r refresh";
+        return null;
+    }
+
+    pub fn lineOf(self: Presentation, index: usize) usize {
+        return index + @intFromBool(self.notice() != null);
+    }
+
+    pub fn lineCount(self: Presentation) usize {
+        return @max(1, self.lineOf(self.rows.len));
+    }
 };
 
 pub const Action = enum { previous, next, enter, refresh };
@@ -210,7 +225,7 @@ pub const Search = struct {
                     }
                 }
             },
-            .viewport => |viewport| if (self.opened and viewport.top + viewport.height + 4 >= self.count * 2) {
+            .viewport => |viewport| if (self.opened and viewport.top + viewport.height + 4 >= self.presentation().?.lineCount()) {
                 self.phase = self.more();
             },
             .answered => |answered| {
@@ -614,12 +629,14 @@ test "overview search keeps the selected target when paging evicts rows" {
     for (&rows, 0..) |*row, index| {
         row.* = .{ .target = .{ .session = std.fmt.bytesToHex([_]u8{ @intCast(index), 0, 0 }, .lower), .position = index + 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
     }
-    try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
+    try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = true } } } }).accepted);
     _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
     try std.testing.expect(search.step(.take_work).work == null);
     _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[63].target } });
     try std.testing.expectEqual(rows[63].destination(), search.step(.take_target).target.?);
-    _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
+    _ = search.step(.{ .viewport = .{ .top = 50, .height = 10 } });
+    try std.testing.expect(search.step(.take_work).work == null);
+    _ = search.step(.{ .viewport = .{ .top = 51, .height = 10 } });
     try std.testing.expect(search.step(.take_work).work != null);
     const shown = search.presentation().?;
     try std.testing.expectEqual(@as(usize, 48), shown.rows.len);

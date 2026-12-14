@@ -10119,11 +10119,12 @@ test "overview search box shows the terminal cursor at the caret and its hint on
     }
 }
 
-test "overview search lists a chat found by its name first, its matched word bold and \"Chat name\" under it" {
+test "overview search keeps title hits compact and selects a message with its excerpt" {
     for ([_]u16{ 46, 140 }) |width| {
         const rig = try openListed();
         defer rig.close();
         const overview = rig.overview;
+        overview.caps.depth = .direct;
         {
             var frame = try rig.shown(width, 24);
             defer frame.deinit();
@@ -10135,18 +10136,27 @@ test "overview search lists a chat found by its name first, its matched word bol
         try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ name, said }, .next = null, .catching_up = false }));
         var frame = try rig.shown(width, 24);
         defer frame.deinit();
-        const all = try frame.text();
-        const named = std.mem.indexOf(u8, all, "Schema cleanup").?;
-        const under = std.mem.indexOf(u8, all, "Chat name").?;
-        const other = std.mem.indexOf(u8, all, "Fix login").?;
-        try std.testing.expect(named < under and under < other);
-        try std.testing.expect(std.mem.indexOf(u8, all, "User · check the schema") != null);
         var row: u16 = 0;
-        while (std.mem.indexOf(u8, try frame.line(row), "Schema cleanup") == null) row += 1;
+        while (row < frame.screen.height and std.mem.indexOf(u8, try frame.line(row), "Schema cleanup") == null) row += 1;
+        try std.testing.expect(row + 2 < frame.screen.height);
+        try std.testing.expect(std.mem.indexOf(u8, try frame.line(row + 1), "Fix login") != null);
+        const excerpt = try frame.line(row + 2);
+        try std.testing.expect(std.mem.indexOf(u8, excerpt, "check the schema") != null);
+        try std.testing.expect(std.mem.indexOf(u8, excerpt, "User ·") == null);
         const line = try frame.line(row);
         const col: u16 = @intCast(try std.unicode.utf8CountCodepoints(line[0..std.mem.indexOf(u8, line, "Schema").?]));
         try std.testing.expect(frame.screen.readCell(col, row).?.style.bold);
         try std.testing.expect(!frame.screen.readCell(col + @as(u16, "Schema ".len), row).?.style.bold);
+        const tint = frame.screen.readCell(col, row).?.style.bg;
+        try std.testing.expect(!std.meta.eql(tint, frame.screen.readCell(col, row + 1).?.style.bg));
+        try std.testing.expect(try rig.press("\x1b[B") == null);
+        var selected = try rig.shown(width, 24);
+        defer selected.deinit();
+        try std.testing.expectEqualDeep(tint, selected.screen.readCell(col, row + 1).?.style.bg);
+        try std.testing.expectEqualDeep(tint, selected.screen.readCell(col, row + 2).?.style.bg);
+        try std.testing.expect(selected.screen.readCell(col + @as(u16, "check the ".len), row + 2).?.style.bold);
+        try std.testing.expect(try rig.click(col, row + 2, width, 24) == null);
+        try std.testing.expectEqualDeep(said.destination(), overview.takeSearchTarget().?);
     }
 }
 

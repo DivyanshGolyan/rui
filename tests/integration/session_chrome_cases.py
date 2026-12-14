@@ -312,6 +312,9 @@ def sidebar_switch_case():
 
 
 def search_landing_case():
+    def result_visible(frame):
+        return frame.count("historicalneedle") >= 2 and "Assistant · historicalneedle" not in frame
+
     messages = ["historicalneedle", *(f"recent{i}" for i in range(10)), "sourcebody"]
     replies = [fixture.sse_answer(text, "reason-" + text, "message-" + text, text)[0] for text in messages]
     with Chrome("rui-landing.", replies) as chrome:
@@ -324,7 +327,7 @@ def search_landing_case():
             fixture.wait_for(lambda: json.loads(private_chrome_command(chrome, "session", "inspect", *args))
                              ["work"]["state"]["kind"] == "finished", "search fixture finished")
         master, caller, _ = chrome.open(source, lambda frame: "sourcebody" in frame, columns=130, height=28)
-        chrome.frame(master, b"\x13historicalneedle", lambda frame: "Assistant · historicalneedle" in frame)
+        chrome.frame(master, b"\x13historicalneedle", result_visible)
         captured, release = threading.Event(), threading.Event()
 
         def hold_reveal(record):
@@ -367,7 +370,7 @@ def search_landing_case():
             body = "sourcebody" if origin == source else "recent9"
             master, caller, _ = chrome.open(origin, lambda frame: body in frame, columns=75, height=28)
             chrome.frame(master, b"LEFT", lambda frame: composing(frame, "LEFT"))
-            chrome.frame(master, b"\x13historicalneedle", lambda frame: "Assistant · historicalneedle" in frame)
+            chrome.frame(master, b"\x13historicalneedle", result_visible)
             captured.clear()
             release.clear()
             route = "/v1/inspect-session" if gate is hold_confirmation else "/v1/activity-page"
@@ -380,7 +383,7 @@ def search_landing_case():
                 fixture.wait_for(draining(master, captured.is_set), "compact historical selection held")
                 chrome.send_while_held(master, b"IGNORED" if cancel else b"\x1b[200~")
                 fixture.wait_for(draining(master, lambda: "Input ignored" in capture.completed or "recent9" in capture.completed), "pending input notice")
-                assert frames and all("Assistant · historicalneedle" in frame and "recent9" not in frame for frame in frames), \
+                assert frames and all(result_visible(frame) and "recent9" not in frame for frame in frames), \
                     "compact reveal exposed the old viewport before the hit"
                 if cancel:
                     chrome.send_while_held(master, ESCAPE)
@@ -395,7 +398,7 @@ def search_landing_case():
                     chrome.frame(master, b"EDIT", lambda frame: "historicalneedleEDIT" in frame)
                     assert capture.frame.visible, "restored Search must own the terminal cursor"
                 elif cancel:
-                    assert all("Assistant · historicalneedle" in frame for frame in frames)
+                    assert all(result_visible(frame) for frame in frames)
                     restored = chrome.frame(master, ESCAPE, lambda frame: composing(frame, "LEFT"))
                     assert "recent9" in restored and "historicalneedle" not in restored
                 else:
