@@ -58,11 +58,10 @@ pub const Statement = struct {
 };
 
 threadlocal var registry: ?*Node = null;
-threadlocal var generations: u64 = 0;
+var generations: std.atomic.Value(u64) = .init(0);
 
 pub fn newGeneration() u64 {
-    generations += 1;
-    return generations;
+    return generations.fetchAdd(1, .monotonic) + 1;
 }
 
 pub fn For(comptime S: type) type {
@@ -255,4 +254,16 @@ test "a prepared read keeps each literal's meaning in its placeholder, quotes it
     const tail_execute = "EXECUTE " ++ P.name ++ " USING @r3;";
     try std.testing.expectEqual(P.prepare.len, tailPrepareLength("DO 1;" ++ tail_execute));
     try std.testing.expectEqual(0, tailPrepareLength("DO 1;"));
+}
+
+test "a connection opened on one thread and reconnected on another never reuses its generation" {
+    const opened = newGeneration();
+    var reconnected: u64 = 0;
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(into: *u64) void {
+            into.* = newGeneration();
+        }
+    }.run, .{&reconnected});
+    thread.join();
+    try std.testing.expect(reconnected != opened and reconnected != 0);
 }
