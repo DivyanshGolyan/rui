@@ -1269,7 +1269,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             try ctx.requestFocus(self.app_input.composer.widget());
         },
         .perform => |action| try self.perform(action),
-        .back_to_list => if (!try self.app_hooks.root.focusList(ctx)) try self.perform(.close),
+        .back_to_list => if (!try self.app_hooks.root.focusList(ctx)) try self.perform(.back_to_list),
         .open_choice => try self.startFooterChoice(ctx),
         .start_host => {
             const host = self.app_hooks.host.?;
@@ -2215,7 +2215,7 @@ pub const Back = union(enum) {
 };
 
 pub fn back(self: *Self, room: bool) Back {
-    std.debug.assert(self.presence == .leaving and (self.presence.leaving == .returned or self.presence.leaving == .new_session));
+    std.debug.assert(self.presence == .leaving and self.presence.leaving.staysInApp());
     const plan = departure.exit(self.settle({}), .detached, .{});
     if (plan.failure) |err| return .{ .ended = err };
     if (self.reading.diagnostic.owing() != null) return .{ .ended = .detached };
@@ -3649,7 +3649,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         } else try self.scroll(action == .scroll_down, session_chrome.halfScreen(screen.height)),
         .page_up, .page_down => try self.scroll(action == .page_down, session_chrome.halfScreen(screen.height)),
         .new_chat => try self.newChat(),
-        .latest, .close => unreachable,
+        .latest, .close, .back_to_list => unreachable,
         .detach => _ = try self.requestLeave(null, .detach, null),
         .recover => try self.recover(null),
         .stop => if (self.reading.opening.owing()) {
@@ -3671,7 +3671,10 @@ fn actionFacts(self: *Self) session_action.Facts {
 fn goBack(self: *Self, going: session_action.Back) !void {
     self.dropOpenRequest();
     self.screen.moveRow(.selector);
-    if (going.leave) if (try self.requestLeave(null, .close, null)) return;
+    switch (going) {
+        .latest => {},
+        .history, .list => if (try self.requestLeave(null, if (going == .list) .list else .close, null)) return,
+    }
     try self.jumpToEnd();
 }
 
@@ -10692,7 +10695,7 @@ test "SessionFrontend Esc from browsed feed returns to end, Esc there asks befor
             try std.testing.expectEqual(@as(usize, 0), held.self.input.composition().cursor);
             try std.testing.expect(held.left == null);
             try held.keys("\x1b[D");
-            try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
+            try std.testing.expectEqual(@as(?Outcome, .list), held.left);
         }
         const reopened = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
         defer reopened.destroy();
@@ -12713,7 +12716,7 @@ test "App Session Left at the draft's start focuses the list when wide and leave
             try std.testing.expect(!try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
             try std.testing.expect(held.root.session != null);
         } else if (empty) {
-            try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
+            try std.testing.expectEqual(@as(?Outcome, if (key == .left) .list else .returned), held.left);
         } else {
             try std.testing.expectEqual(@as(?Outcome, null), held.left);
             try std.testing.expectEqualStrings(draft.bytes, held.self.input.composition().bytes);
