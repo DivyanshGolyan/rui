@@ -1886,6 +1886,10 @@ pub const Store = struct {
         pub const Answer = anyerror!?ActionAttemptAdmission;
 
         outs: []const *ActionExecutionInput,
+        testing: if (@import("builtin").is_test) ?struct {
+            context: *anyopaque,
+            beforePick: *const fn (*anyopaque) anyerror!void,
+        } else void = if (@import("builtin").is_test) null else {},
         answers: [transition.cohort_max]Answer = undefined,
 
         pub fn answered(admissions: *const BashAdmissions) []const Answer {
@@ -1901,6 +1905,7 @@ pub const Store = struct {
     fn admitBashWatched(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
         try action_domain.validateTimeout(timeout_ms);
+        if (@import("builtin").is_test) if (admissions.testing) |hook| try hook.beforePick(hook.context);
         try self.admitBashHeld(capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
             if (answer.*) |result| answer.* = self.bashWatchedFrom(out, result) else |_| {}
