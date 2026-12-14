@@ -2740,12 +2740,7 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, attempt: action_attempt.
     const action_binding = attempt.binding;
     run.shared.probes.traceAction("bash_prepare_start", action_binding);
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, action_binding);
-    const arguments = run.shared.store.openContent(input.arguments) catch |err| {
-        settleActionFailure(slot, .storage_failed, "Bash input could not be opened.");
-        finishCustodyNow(run, slot);
-        run.shared.lifecycle.fenceDispatch("Bash canonical input", err);
-        return;
-    };
+    const arguments: store_module.ContentLocation = .{ .store = run.shared.store, .content_id = @intCast(input.runner.bash.arguments_content.?), .reference = input.arguments };
     if (workspace.bash_preparation.start(
         bashScratch(run),
         run.shared.allocator,
