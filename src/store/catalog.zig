@@ -461,6 +461,7 @@ const written_tables = blk: {
                 .{ .name = "history_result_parts", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
                 .{ .name = "queue_first", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
                 .{ .name = "first_parts_position", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
+                .{ .name = "context_base_operation", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
         },

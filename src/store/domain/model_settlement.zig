@@ -737,63 +737,70 @@ test "offered names come from a tool set's detail as the settle facts read them"
     }
 }
 
-const settle_facts = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
-        "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
-        rsql.session_head_columns ++ "," ++
-        open_call_sql ++ " AS turn_open," ++
-        "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
-        history_import.importOpenSql("s") ++ " AS importing," ++
-        "s.permission_mode,s.revision," ++
-        "CASE WHEN ?2 THEN (SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=s.session_ref AND permission.revision=s.revision) ELSE '' END AS workspace," ++
-        "CASE WHEN ?2 THEN coalesce((SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref),0) ELSE 0 END AS message_cutoff," ++
-        "CASE WHEN ?2 THEN " ++ rules.render(action_domain.sessionStopped(rules.of("s.session_ref", .{}), rules.of("source_stop.selected_turn_id=o.turn_id", .{}))) ++ " ELSE 0 END AS stopped," ++
-        "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
-        "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
-        "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
-        "CASE WHEN o.purpose=1 THEN NOT " ++ session_facts.changedSinceStoredBaseSql("o.session_ref", "o.admission_position") ++ " ELSE 0 END AS unchanged," ++
-        "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts " ++
-        "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
-        "LEFT JOIN tool_set offered ON offered.tool_set_id=o.tool_set_id " ++
-        "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
-    .Args = struct { operation_id: u64, offered: bool },
-    .Row = struct {
-        turn_id: i64 = undefined,
-        attempt_ordinal: i64 = undefined,
-        resolved: bool = undefined,
-        interrupted: bool = undefined,
-        compaction: bool = undefined,
-        admission_position: rsql.Positive = undefined,
-        retry_waiting: bool = undefined,
-        refresh_claimed: bool = undefined,
-        session: rsql.SessionHead = undefined,
-        turn_open: bool = undefined,
-        frozen_revision: ?rsql.Positive = null,
-        tool_detail: *Bounded(max_offered_detail_bytes),
-        importing: bool = false,
-        permission_mode: bool = false,
-        revision: rsql.Positive = undefined,
-        workspace: *BashWorkspace,
-        message_cutoff: u64 = 0,
-        stopped: bool = false,
-        entry_base: u64 = 0,
-        imported_call: bool = false,
-        compaction_instructions: bool = false,
-        floor: ?rsql.Positive = null,
-        call_provider: ?connection.Name = null,
-        call_codec: ?provider_name.Codec = null,
-        call_model: *Bounded(model_capability.max_model_bytes),
-        context: *StoredContext.Text,
-        unchanged: bool = false,
-        history_entry_bytes: u64 = 0,
-        history_entry_parts: u64 = 0,
-        history_item_bytes: u64 = 0,
-        history_result_bytes: u64 = 0,
-        history_result_parts: u64 = 0,
-    },
-    .cardinality = .optional,
-});
+fn SettleFacts(comptime offered: bool) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
+            "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
+            rsql.session_head_columns ++ "," ++
+            open_call_sql ++ " AS turn_open," ++
+            "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
+            history_import.importOpenSql("s") ++ " AS importing," ++
+            "s.permission_mode,s.revision," ++
+            (if (offered) "(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=s.session_ref AND permission.revision=s.revision) AS workspace," ++
+                "coalesce((SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref),0) AS message_cutoff," ++
+                rules.render(action_domain.sessionStopped(rules.of("s.session_ref", .{}), rules.of("source_stop.selected_turn_id=o.turn_id", .{}))) ++ " AS stopped," else "'' AS workspace,0 AS message_cutoff,0 AS stopped,") ++
+            "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=o.session_ref),0) AS entry_base," ++
+            "o.import_ordinal IS NOT NULL AS imported_call,r.compaction_instructions_content_id IS NOT NULL AS compaction_instructions," ++
+            "o.history_floor AS floor,r.provider AS call_provider,r.codec AS call_codec,coalesce(r.model,'') AS call_model,coalesce(s_state.context,'') AS context," ++
+            "CASE WHEN o.purpose=1 THEN NOT " ++ session_facts.changedSinceStoredBaseSql("o.session_ref", "o.admission_position") ++ " ELSE 0 END AS unchanged," ++
+            "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts " ++
+            "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
+            "LEFT JOIN tool_set offered ON offered.tool_set_id=o.tool_set_id " ++
+            "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
+        .Args = struct { operation_id: u64 },
+        .Row = SettleFactsRow,
+        .cardinality = .optional,
+    });
+}
+
+const settle_facts = SettleFacts(false);
+const settle_facts_offered = SettleFacts(true);
+
+const SettleFactsRow = struct {
+    turn_id: i64 = undefined,
+    attempt_ordinal: i64 = undefined,
+    resolved: bool = undefined,
+    interrupted: bool = undefined,
+    compaction: bool = undefined,
+    admission_position: rsql.Positive = undefined,
+    retry_waiting: bool = undefined,
+    refresh_claimed: bool = undefined,
+    session: rsql.SessionHead = undefined,
+    turn_open: bool = undefined,
+    frozen_revision: ?rsql.Positive = null,
+    tool_detail: *Bounded(max_offered_detail_bytes),
+    importing: bool = false,
+    permission_mode: bool = false,
+    revision: rsql.Positive = undefined,
+    workspace: *BashWorkspace,
+    message_cutoff: u64 = 0,
+    stopped: bool = false,
+    entry_base: u64 = 0,
+    imported_call: bool = false,
+    compaction_instructions: bool = false,
+    floor: ?rsql.Positive = null,
+    call_provider: ?connection.Name = null,
+    call_codec: ?provider_name.Codec = null,
+    call_model: *Bounded(model_capability.max_model_bytes),
+    context: *StoredContext.Text,
+    unchanged: bool = false,
+    history_entry_bytes: u64 = 0,
+    history_entry_parts: u64 = 0,
+    history_item_bytes: u64 = 0,
+    history_result_bytes: u64 = 0,
+    history_result_parts: u64 = 0,
+};
 
 fn parameters(comptime first: usize, comptime count: usize) []const u8 {
     comptime {
@@ -1212,7 +1219,7 @@ pub const Batch = struct {
         };
     }
 
-    fn settleFacts(batch: *Batch, workspace: *BashWorkspace) settle_facts.Row {
+    fn settleFacts(batch: *Batch, workspace: *BashWorkspace) SettleFactsRow {
         return .{ .workspace = workspace, .tool_detail = &batch.tool_detail, .call_model = &batch.call_model, .context = &batch.context };
     }
 
@@ -1475,6 +1482,7 @@ pub const ImportedItem = struct {
 pub const SettleSuccess = struct {
     const named = .{
         .{ settle_facts, error.OperationReadFailed },
+        .{ settle_facts_offered, error.OperationReadFailed },
         .{ content_batch, error.OutputReadFailed },
         .{ content_batch_wide, error.OutputReadFailed },
         .{ duplicate_items, error.OutputReadFailed },
@@ -1507,7 +1515,7 @@ pub const SettleSuccess = struct {
     pub const Declined = error{};
 
     input: Input,
-    facts: settle_facts.Row = undefined,
+    facts: SettleFactsRow = undefined,
     found: store_access.Found = .missing,
     input_waiting: bool = false,
     import_next: history_import.Step.Next = .{ .fits = false },
@@ -1534,7 +1542,9 @@ pub const SettleSuccess = struct {
         t.facts = batch.settleFacts(&t.input.scratch.workspace);
         if (t.input.output.call_count != 1 or t.input.imported != null) t.input.bash = null;
         if (t.input.bash) |offer| t.facts.workspace = offer.workspace();
-        r.readInto(settle_facts, .{ .operation_id = operation_id, .offered = t.input.bash != null }, &t.facts, &t.found);
+        if (t.input.bash != null) {
+            r.readInto(settle_facts_offered, .{ .operation_id = operation_id }, &t.facts, &t.found);
+        } else r.readInto(settle_facts, .{ .operation_id = operation_id }, &t.facts, &t.found);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
         collectItems(batch, t.input.output, t.input.io, 0, false, null, &t.oversized.cut);
@@ -1616,7 +1626,7 @@ pub const SettleSuccess = struct {
         const context = try settledContext(row, output_fact, usage, last_item, if (output.item_count == 0) null else seenTotals(row, s.positions.history));
         const batch = t.input.batch;
         batch.context = context.encode();
-        s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else 0);
+        s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else 0, if (output_fact == .compacted) binding.operation_id else 0);
         const rejected_from = s.first_item_position + output.item_count;
         const newest = s.positions.head.next_position.get() + s.positions.taken - 1;
         if (newest >= rejected_from) r.write(tool_fulfillment.group_entry, .{ .session = row.session, .operation = binding.operation_id, .position = newest });
@@ -1631,7 +1641,7 @@ pub const SettleSuccess = struct {
     }
 };
 
-fn seenTotals(row: *const settle_facts.Row, added: history_totals.Totals) history_totals.Totals {
+fn seenTotals(row: *const SettleFactsRow, added: history_totals.Totals) history_totals.Totals {
     return .{
         .entry = row.history_entry_bytes + added.entry,
         .entry_parts = row.history_entry_parts + added.entry_parts,
@@ -1641,7 +1651,7 @@ fn seenTotals(row: *const settle_facts.Row, added: history_totals.Totals) histor
     };
 }
 
-fn settledContext(row: *const settle_facts.Row, output_fact: turn_policy.OutputFact, usage: ?output_format.Usage, last_item: u64, totals: ?history_totals.Totals) error{CorruptStore}!StoredContext {
+fn settledContext(row: *const SettleFactsRow, output_fact: turn_policy.OutputFact, usage: ?output_format.Usage, last_item: u64, totals: ?history_totals.Totals) error{CorruptStore}!StoredContext {
     var context = try StoredContext.decode(row.context.slice());
     const call: StoredContext.Binding = .{
         .provider = row.call_provider orelse return error.CorruptStore,
@@ -1999,7 +2009,7 @@ const Settlement = struct {
                 .turn_id = s.binding.turn_id,
                 .parent_operation_id = s.binding.operation_id,
                 .action_id = action_id,
-            }, s.session, .{ .length = arguments.length, .digest = arguments.digest }, action.timeout_ms, s.message_cutoff);
+            }, s.session, .{ .length = arguments.length, .digest = arguments.digest }, call.content_ids[2] orelse return error.CorruptOutputMetadata, action.timeout_ms, s.message_cutoff);
             s.started = true;
         }
         a.write(insert_action, .{

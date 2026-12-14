@@ -251,7 +251,7 @@ fn bind(self: *Self) void {
         .{ .label = "Connection", .value = if (self.props.draft) |*choice| connection_display.title(&choice.connection) else "", .tail = info_rows.tail(self.rows, account_row), .visible = draft != null },
         .{ .label = "Context", .value = "", .selectable = false, .visible = self.read.ready and self.contextReading() != null },
     };
-    self.actions = .{ "Rename", "Archive", if (self.props.copied) "Copied          " else "Copy last answer" };
+    self.actions = .{ "Rename", "Archive", if (self.props.copied) @import("session_chrome.zig").sent_to_clipboard else "Copy last answer " };
     const caps = self.props.caps;
     const look: Panel.Style = .{
         .ground = widget_style.of(caps, .{}),
@@ -2186,35 +2186,37 @@ test "Chat info copy label follows successful short reply dismissal replacement 
         page.panel.cursor.selected = 9;
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(@as(?usize, 9), page.rows.saving);
-        try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Copied") == null);
+        try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Sent to clipboard") == null);
         fixture.copy_notice.showCopy(0, .panel_copy);
         page.present(fixture.props());
         fixture.state_value = .saved;
         try tick(&page, &fixture, &ctx);
         const copied = try dump(&page, arena.allocator(), width, 15);
-        try std.testing.expect(std.mem.indexOf(u8, copied, "Rename     Archive     Copied") != null);
+        try std.testing.expect(std.mem.indexOf(u8, copied, "Rename     Archive     Sent to clipboard") != null);
         try std.testing.expect(std.mem.indexOf(u8, copied, "Copy last answer") == null);
         try std.testing.expect(!page.panel.props.stacked_actions);
-        try std.testing.expectEqual(@as(usize, "Copy last answer".len), page.panel.props.actions[2].len);
+        const sent_width = page.panel.props.actions[2].len;
         fixture.copy_notice.dismiss();
         page.present(fixture.props());
         try press(&page, &ctx, vaxis.Key.left);
         try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Copy last answer") != null);
+        try std.testing.expectEqual(sent_width, page.panel.props.actions[2].len);
+        try std.testing.expect(!page.panel.props.stacked_actions);
         fixture.copy_notice.showCopy(0, .panel_copy);
         page.present(fixture.props());
         fixture.copy_notice.show(@import("marks.zig").Say.quiet("another reply"), 0);
         page.present(fixture.props());
-        try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Copied") == null);
+        try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Sent to clipboard") == null);
         page.panel.cursor.selected = 9;
         try press(&page, &ctx, vaxis.Key.enter);
         fixture.state_value = .failed;
         try tick(&page, &fixture, &ctx);
         const failed = try dump(&page, arena.allocator(), width, 15);
         try std.testing.expect(std.mem.indexOf(u8, failed, "Copy: couldn't copy") != null);
-        try std.testing.expect(std.mem.indexOf(u8, failed, "Copied") == null);
+        try std.testing.expect(std.mem.indexOf(u8, failed, "Sent to clipboard") == null);
         fixture.fail_submit = true;
         try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Copied") == null);
+        try std.testing.expect(std.mem.indexOf(u8, try dump(&page, arena.allocator(), width, 15), "Sent to clipboard") == null);
         fixture.fail_submit = false;
     }
 }

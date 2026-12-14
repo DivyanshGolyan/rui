@@ -585,7 +585,7 @@ fn codeBlock(self: *Renderer, bytes: []const u8, indent: u2) !void {
     var start: usize = 0;
     while (start < bytes.len) {
         const end = if (std.mem.indexOfScalarPos(u8, bytes, start, '\n')) |at| at + 1 else bytes.len;
-        if (band) try self.out.writeAll("\x1b[40m") else try self.safeSlice("  ");
+        if (band) try self.out.writeAll("\x1b[40m") else if (self.destination == .viewport) try self.out.writeAll(TerminalText.gutter) else try self.safeSlice("  ");
         const line = bytes[start..end];
         try self.literalBlock(line[@min(indent, Fence.indentLength(line))..]);
         try self.terminal_text.finish(self.out);

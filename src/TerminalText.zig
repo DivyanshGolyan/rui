@@ -49,6 +49,8 @@ pub const leader_on = "\x1b[208m";
 pub const quoted_leader_on = "\x1b[210m";
 pub const leader_off = "\x1b[209m";
 
+pub const gutter = leader_on ++ "  " ++ leader_off;
+
 pub const body_on = "\x1b[200m";
 pub const body_off = "\x1b[201m";
 pub fn writeBody(sink: anytype, bytes: []const u8) !void {
@@ -56,10 +58,6 @@ pub fn writeBody(sink: anytype, bytes: []const u8) !void {
         try sink.body(bytes);
     } else try sink.feed(bytes);
 }
-
-pub const clipboard_limit = 100_000 / 4 * 3;
-
-pub const clipboard_too_large = "Too large for the clipboard · /copy file";
 
 pub fn linkTarget(uri: []const u8) bool {
     if (uri.len > max_link_bytes) return false;

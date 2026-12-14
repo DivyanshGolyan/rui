@@ -90,6 +90,7 @@ test {
     _ = @import("keys_panel.zig");
     _ = @import("connections_panel.zig");
     _ = @import("SessionChrome.zig");
+    _ = @import("Clipboard.zig");
     _ = @import("TerminalApp.zig");
     _ = @import("Installation.zig");
     _ = @import("release_candidate.zig");
