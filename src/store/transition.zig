@@ -746,3 +746,39 @@ pub fn applyEach(self: *Store, comptime T: type, members: *Members(T), faults: F
     defer entry.release();
     members.run(&entry, faults);
 }
+
+const Session = @import("../change_ring.zig").Id;
+
+pub const Key = struct {
+    session: Session,
+    link: ?Session = null,
+
+    fn claims(self: Key, session: Session) bool {
+        return std.mem.eql(u8, &self.session, &session) or if (self.link) |other| std.mem.eql(u8, &other, &session) else false;
+    }
+
+    fn conflicts(self: Key, earlier: Key) bool {
+        return earlier.claims(self.session) or if (self.link) |other| earlier.claims(other) else false;
+    }
+};
+
+const Selection = struct {
+    indices: [rsql.HeadsRead.capacity]usize = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const Selection) []const usize {
+        return self.indices[0..self.len];
+    }
+};
+
+pub fn form(ready: []const Key, cap: usize, credit: usize) Selection {
+    var selected: Selection = .{};
+    const limit = @min(cap, credit, selected.indices.len);
+    next: for (ready, 0..) |key, i| {
+        if (selected.len == limit) break;
+        for (ready[0..i]) |earlier| if (key.conflicts(earlier)) continue :next;
+        selected.indices[selected.len] = i;
+        selected.len += 1;
+    }
+    return selected;
+}
