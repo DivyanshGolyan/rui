@@ -600,7 +600,10 @@ fn PlanReader(comptime T: type) type {
 
 pub fn Plan(comptime T: type) type {
     comptime {
+        @setEvalBranchQuota(1_000_000);
         rsql.checkPlanRead(T.Read, T.writes);
+        for (T.writes) |S| if (@import("domain/session_obligation.zig").moves(S.sql))
+            @compileError("a plan cannot write an obligation input without reconciling Session obligations: " ++ S.sql);
     }
     return struct {
         const Self = @This();
