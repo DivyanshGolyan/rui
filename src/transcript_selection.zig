@@ -103,6 +103,15 @@ fn retained(document: anytype, at: u64) usize {
     return @intCast(@min(at - document.origin, document.text().len));
 }
 
+pub fn resolve(document: anytype, range: Range) Range {
+    var first = retained(document, range.from);
+    var last = retained(document, range.to);
+    const text = document.text();
+    while (first < last and (text[first] == '\n' or !document.selectable(first))) first += 1;
+    while (first < last and (text[last - 1] == '\n' or !document.selectable(last - 1))) last -= 1;
+    return .{ .from = document.origin + first, .to = document.origin + last };
+}
+
 pub fn opens(document: anytype, spot: Spot) ?[]const u8 {
     if (spot.start == spot.end) return null;
     return document.sessionAt(relative(document, spot.start) orelse return null);

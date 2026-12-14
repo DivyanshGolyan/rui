@@ -203,7 +203,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
             self.selection = null;
             ctx.consumeAndRedraw();
             const anchor = switch (selection.drag.release(at)) {
-                .copy => |range| return self.copy(ctx, handler, try selecting.copy(ctx.alloc, self.props.document, range)),
+                .copy => |range| return self.copy(ctx, handler, try selecting.copy(ctx.alloc, self.props.document, selecting.resolve(self.props.document, range))),
                 .none => return,
                 .click => |spot| spot,
             };
@@ -309,7 +309,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             .up => self.rowAt(surface.buffer[0..width], self.first, 0).spot(0),
             .down => self.rowAt(surface.buffer[(height - 1) * width ..][0..width], self.first, height - 1).spot(width),
         });
-        const range = selection.drag.covered();
+        const range = selecting.resolve(self.props.document, selection.drag.covered());
         const columns = try ctx.arena.alloc(bool, width);
         var rows = self.props.document.rowsFrom(self.layout(), self.first);
         for (0..height) |index| {
@@ -932,4 +932,26 @@ test "DocumentView hover and drag highlight measure each visible line a bounded 
         count.* = viewport.measured_lines;
     }
     try std.testing.expect(measured[1] <= 32 * measured[0]);
+}
+
+test "DocumentView semantic selection keeps authored indentation and marks while excluding tool and quote gutters" {
+    const T = TerminalText;
+    const bytes = "before\n\n" ++ T.quoted_leader_on ++ "│" ++ T.leader_off ++ "   │ data\n" ++ T.gutter ++ "  output\n\nafter\n";
+    const h = try Harness.init(bytes, .{ .width = 16, .height = 6 });
+    defer h.deinit();
+    for ([_]bool{ false, true }) |reverse| {
+        const from: [2]i16 = .{ 3, 1 };
+        const to: [2]i16 = .{ 2, 4 };
+        const end = if (reverse) from else to;
+        try h.drag(if (reverse) to else from, end);
+        const held = try h.frame();
+        var mask: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("................", Harness.reversed(held, 1, &mask));
+        try std.testing.expectEqualStrings("..##############", Harness.reversed(held, 2, &mask));
+        try std.testing.expectEqualStrings("..########......", Harness.reversed(held, 3, &mask));
+        try std.testing.expectEqualStrings("................", Harness.reversed(held, 4, &mask));
+        try h.send(.release, end[0], end[1]);
+        var copied: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("  │ data\n  output", h.copies(&copied));
+    }
 }

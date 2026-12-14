@@ -782,7 +782,8 @@ fn releaseLink(self: *Self, ctx: *vxfw.EventContext, handler: Handler, target: ?
 
 fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, head: text_drag.Spot) !void {
     self.reveal.interrupt();
-    const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
+    const range = selecting.resolve(&self.window.document, .of(anchor, head));
+    const result = try selecting.copy(ctx.alloc, &self.window.document, range);
     if (held.quoted()) |quoted| {
         switch (result) {
             .text => |text| {
@@ -919,7 +920,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 .up => if (try self.spotAt(ctx.arena, .{ .row = 0, .col = 0 })) |spot| held.follow(spot),
                 .down => if (try self.spotAt(ctx.arena, .{ .row = self.size.height - 1, .col = self.size.width })) |spot| held.follow(spot),
             }
-            const range: text_drag.Range = .of(anchor, self.resolved(held.head).?);
+            const range = selecting.resolve(&self.window.document, .of(anchor, self.resolved(held.head).?));
             const columns = try ctx.arena.alloc(bool, self.size.width);
             var rows = self.laidRows();
             for (0..self.size.height) |row| {
@@ -973,14 +974,11 @@ fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now
             self.reveal.interrupt();
             const said = self.window.said(key) orelse return true;
             if (!said.whole) return true;
-            switch (try selecting.copy(ctx.alloc, &self.window.document, .{ .from = said.from, .to = said.to })) {
-                .text => |text| {
-                    defer ctx.alloc.free(text.bytes);
-                    try self.clipboard.text(ctx, text.bytes);
-                    self.reveal = step.state;
-                },
-                .nothing => {},
-            }
+            const bytes = try self.window.document.messageText(ctx.alloc, said.from, said.to);
+            defer ctx.alloc.free(bytes);
+            if (bytes.len == 0) return true;
+            try self.clipboard.text(ctx, bytes);
+            self.reveal = step.state;
         },
     }
     if (!std.meta.eql(before.mark, self.reveal.mark)) ctx.redraw = true;
@@ -2723,6 +2721,31 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
     };
 }
 
+test "FeedView whole message copy keeps display leaders and table spacing independent of drag selection" {
+    const T = @import("TerminalText.zig");
+    const col = comptime T.TableMark.left.code();
+    const row = comptime T.TableMark.row.code();
+    const gpa = std.testing.allocator;
+    const window = try testWindow();
+    defer gpa.destroy(window);
+    defer window.deinit();
+    try appendQuoteTestRow(window, 1, "\n\n  answer\n" ++ T.gutter ++ "  code\n" ++ T.quoted_leader_on ++ "│" ++ T.leader_off ++ " note\n" ++ col ++ "A" ++ col ++ "B" ++ row ++ "x" ++ col ++ "y\n\n\n");
+    var anchor: Feed = .{};
+    var fixture: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+    var report: [32]u8 = undefined;
+    _ = try testFrame(&view, alloc, 20, 13);
+    try clickCell(&view, &ctx, &report, 2, 2);
+    _ = try testFrame(&view, alloc, 20, 13);
+    try clickCell(&view, &ctx, &report, 0, 12);
+    try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
+    for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("\n\n  answer\n    code\n│ note\n A B\nx y", command.copy_to_clipboard);
+}
+
 test "FeedView double-click never sends a collapsed message or its neighbor" {
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
@@ -3929,4 +3952,107 @@ fn decoratedRows() !void {
     try retryMouse(&view, &ctx, padding, .press);
     try retryMouse(&view, &ctx, padding, .release);
     try std.testing.expectEqual(@as(usize, 0), actions.count);
+}
+
+const SelectionWitness = struct {
+    const Point = struct { x: u16, y: u16 };
+    const Expectation = struct {
+        from: Point,
+        to: Point,
+        text: []const u8,
+        draft: []const u8,
+        highlight: []const []const u8,
+    };
+
+    fn report(view: *Self, ctx: *vxfw.EventContext, code: u8, point: Point, end: u8) !void {
+        var bytes: [48]u8 = undefined;
+        try quoteReport(view, ctx, try std.fmt.bufPrint(&bytes, "\x1b[<{d};{d};{d}{c}", .{ code, point.x + 1, point.y + 1, end }));
+    }
+
+    fn check(bytes: []const u8, width: u16, expected: Expectation) !void {
+        const gpa = std.testing.allocator;
+        const window = try testWindow();
+        defer gpa.destroy(window);
+        defer window.deinit();
+        try appendQuoteTestRow(window, 1, bytes);
+        const input = try gpa.create(SessionInput);
+        defer gpa.destroy(input);
+        var anchor: Feed = .{};
+        var fixture: QuoteFixture = .{ .input = input };
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        view.present(.{ .caps = .{ .width = .unicode } });
+        const height: u16 = @intCast(expected.highlight.len + 1);
+        for ([_]bool{ true, false }) |reverse| for ([_]bool{ true, false }) |quote| {
+            errdefer std.debug.print("width={d} reverse={} quote={}\n", .{ width, reverse, quote });
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+            input.init();
+            const initial = try testFrame(&view, alloc, width, height);
+            const start = if (reverse) expected.to else expected.from;
+            const end = if (reverse) expected.from else expected.to;
+            try report(&view, &ctx, if (quote) 8 else 0, start, 'M');
+            try report(&view, &ctx, 32, end, 'M');
+            const held = try testFrame(&view, alloc, width, height);
+            for (expected.highlight, 0..) |mask, y| {
+                const actual = try alloc.alloc(u8, width);
+                for (actual, 0..) |*char, x| {
+                    const index = y * width + x;
+                    char.* = if (initial.buffer[index].style.reverse != held.buffer[index].style.reverse) '#' else '.';
+                }
+                try std.testing.expectEqualStrings(mask, std.mem.trimEnd(u8, actual, "."));
+            }
+            try report(&view, &ctx, 0, end, 'm');
+            try std.testing.expectEqualStrings(if (quote) expected.draft else "", input.composition().bytes);
+            try std.testing.expectEqual(@as(usize, @intFromBool(!quote and expected.text.len != 0)), clipboardCommands(&ctx));
+            for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings(expected.text, command.copy_to_clipboard);
+        };
+    }
+};
+
+test "FeedView semantic selection joins content only across interior breaks" {
+    for ([_]u16{ 16, 46 }) |width| {
+        const full: [46]u8 = @splat('#');
+        const bytes = "above\n\n  雪e\u{301}\n\n  next\n\nbelow\n";
+        try SelectionWitness.check(bytes, width, .{
+            .from = .{ .x = 2, .y = 1 },
+            .to = .{ .x = 5, .y = 4 },
+            .text = "  雪e\u{301}\n\n  next",
+            .draft = ">   雪e\u{301}\n>\n>   next\n",
+            .highlight = &.{ "", "", full[0..width], full[0..width], "######", "", "" },
+        });
+        try SelectionWitness.check(bytes, width, .{
+            .from = .{ .x = 0, .y = 4 },
+            .to = .{ .x = 6, .y = 5 },
+            .text = "  next",
+            .draft = ">   next\n",
+            .highlight = &.{ "", "", "", "", "######", "", "" },
+        });
+        try SelectionWitness.check(bytes, width, .{
+            .from = .{ .x = 6, .y = 0 },
+            .to = .{ .x = 1, .y = 1 },
+            .text = "",
+            .draft = "",
+            .highlight = &.{ "", "", "", "", "", "", "" },
+        });
+    }
+}
+
+test "FeedView semantic selection preserves nested markers, link labels and code in either colour mode" {
+    for ([_]bool{ true, false }) |colour| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .destination = .{ .viewport = .unicode }, .colour = colour };
+        try renderer.feed("- [docs](https://example.test)\n  - child\n\n```zig\n  hi\n```\n");
+        try renderer.finish();
+        const full: [18]u8 = @splat('#');
+        try SelectionWitness.check(output.written(), full.len, .{
+            .from = .{ .x = 0, .y = 0 },
+            .to = .{ .x = 8, .y = 3 },
+            .text = "- docs\n  - child\n\n  hi",
+            .draft = "> - docs\n>   - child\n>\n>   hi\n",
+            .highlight = &.{ &full, &full, &full, if (colour) "####" else "..####" },
+        });
+    }
 }
