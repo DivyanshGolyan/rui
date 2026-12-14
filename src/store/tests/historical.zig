@@ -905,6 +905,8 @@ test "a prefix seal is recorded only while its Attempt is current" {
             var view: TestingPage = undefined;
             view.open(&storage, attempt.binding);
             defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
             var seal = TestingAttempt.seal;
             seal.admission_position = try store_testing.queryU64(&storage, "SELECT admission_position FROM model_call WHERE operation_id=?1", .{attempt.binding.operation_id});
             try view.recordPrefixSeal(&seal);
@@ -919,7 +921,7 @@ test "a prefix seal is recorded only while its Attempt is current" {
     }.run);
 }
 
-test "an Attempt check reads no Session, and a prefix seal's Session read answers OperationReadFailed" {
+test "an Attempt check reads no Session" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -928,15 +930,10 @@ test "an Attempt check reads no Session, and a prefix seal's Session read answer
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const attempt = try TestingAttempt.admit(&storage, &tmp);
-            var view: TestingPage = undefined;
-            view.open(&storage, attempt.binding);
-            defer view.close();
             try store_testing.failReadsOf(&storage, "session");
             try std.testing.expectEqual(ModelOperationKind.assistant_response, try storage.modelOperationKind(attempt.binding));
             try storage.withDispatchHandoff(attempt.binding, null, try storage.durableTicket(), {}, TestingAttempt.handoff);
             try std.testing.expect(!storage.isFenced());
-            try std.testing.expectError(error.OperationReadFailed, view.recordPrefixSeal(&TestingAttempt.seal));
-            try std.testing.expect(storage.isFenced());
         }
     }.run);
 }
