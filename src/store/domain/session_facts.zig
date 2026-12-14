@@ -448,23 +448,28 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
 
     pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
-        const touched = &a.store.touched;
+        const touched = a.store.touchedSessions();
         if (batches or !a.store.testing_head_oracle or touched.everything or touched.count == 0) return;
-        var ids: [change_ring.Touched.max]change_ring.Id = undefined;
-        for (touched.listed(), ids[0..touched.count]) |*entry, *id| id.* = entry.session;
         const passes = a.store.testingAccessPasses().*;
         defer a.store.testingAccessPasses().* = passes;
-        var opened: [change_ring.Touched.max]u64 = undefined;
+        var opened: [a.claims.len]u64 = undefined;
         var opened_count: usize = 0;
         for (a.claims[0..a.claimed]) |*claim| if (claim.opened_call != 0) {
             opened[opened_count] = claim.opened_call;
             opened_count += 1;
         };
-        var oracle: HeadOracle = undefined;
-        oracle.queue(a, ids[0..touched.count]);
-        oracle.opened_calls = opened[0..opened_count];
-        try a.stepQueued();
-        oracle.compare();
+        var remaining = touched.listed();
+        while (remaining.len > 0) {
+            const count = @min(batch, remaining.len);
+            var ids: [batch]change_ring.Id = undefined;
+            for (remaining[0..count], ids[0..count]) |*entry, *id| id.* = entry.session;
+            var oracle: HeadOracle = undefined;
+            oracle.queue(a, ids[0..count]);
+            oracle.opened_calls = opened[0..opened_count];
+            try a.stepQueued();
+            oracle.compare();
+            remaining = remaining[count..];
+        }
     }
 
     pub fn queue(oracle: *HeadOracle, reader: anytype, sessions: []const change_ring.Id) void {

@@ -247,7 +247,7 @@ pub const session_head_names = [_][]const u8{ "session_ref", "workspace_key", "n
 pub const SessionHead = statement_inputs.SessionHead;
 
 pub const HeadsRead = struct {
-    pub const capacity = 16;
+    pub const capacity = change_ring.Touched.max;
 
     refs: [capacity]change_ring.Id = undefined,
     heads: [capacity]Head = undefined,
@@ -473,15 +473,13 @@ fn rowMarker(comptime Args: type) ?ExpressionMarker {
     };
 }
 
-pub const KeyList = RowList(struct { id: u64, session: change_ring.Id });
-
 pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
     comptime {
         @setEvalBranchQuota(1_000_000);
         const parsed = accepted(.read, S.text, S.Args, S.Row, false);
         const root = parsed.statement.select.first;
         if (root.sources.len < 2 or !isRowList(S.Args))
-            @compileError("a plan reads one relation rooted at @rows or @keys: " ++ S.text);
+            @compileError("a plan reads one relation rooted at @rows: " ++ S.text);
         if (!pinsOneRow(root, 0)) @compileError("a plan joins at most one row per input key: " ++ S.text);
         const id = root.results[0].value;
         if (parsed.uses[0] != 1 or id != .column or !std.mem.eql(u8, id.column.table orelse "", root.sources[0].alias) or !std.mem.eql(u8, id.column.name, "id"))
@@ -490,17 +488,14 @@ pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
             if (token.is("LIMIT") or token.is("GROUP") or token.is("OVER") or token.is("DISTINCT"))
                 @compileError("a plan reads each key independently: " ++ S.text);
         }
-        const reads = footprint(S);
-        for (writes) |W| {
+        var written: [writes.len][]const u8 = undefined;
+        for (writes, &written) |W, *table| {
             if (!isRowList(W.Args) or W.expect != .counted or W.expect.counted.otherwise != error.SetCountMiss)
                 @compileError("plan writes count their @rows: " ++ W.text);
-            const target = footprint(W)[0];
-            if (!target.key and target.owner != .interned) @compileError("a plan writes by Session key: " ++ W.text);
-            for (reads) |read| {
-                if (!read.key and std.mem.eql(u8, read.table, target.table))
-                    @compileError("a plan reads a written table only by its Session key: " ++ S.text);
-            }
+            table.* = targetOf(W.text);
         }
+        if (cohortError(S, &written)) |message| @compileError(message);
+        for (writes) |W| if (cohortError(W, &written)) |message| @compileError(message);
     }
 }
 
@@ -652,12 +647,16 @@ pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]co
             const lead = "rsql: a cohort member writes only its own Session's rows of the tables it names in writes, and this statement ";
             const touch = touches[0];
             switch (touch.owner) {
-                .interned => return null,
+                .interned => {
+                    if (!std.mem.startsWith(u8, S.text, "INSERT ")) return lead ++ "changes " ++ touch.table ++ ", whose rows every Session shares: " ++ shown;
+                    return sharedReadError(touches[1..], written, shown);
+                },
                 .store, .config => return lead ++ "writes " ++ touch.table ++ ", which no Session owns: " ++ shown,
                 .parent => return lead ++ "writes " ++ touch.table ++ ", whose rows a parent row owns: " ++ shown,
                 .sessions => if (schema.owningColumn(touch.table) == null) return lead ++ "writes " ++ touch.table ++ ", whose rows name Sessions but no one Session owns: " ++ shown,
             }
             if (!inTables(written, touch.table)) return lead ++ "writes " ++ touch.table ++ ", which writes does not name: " ++ shown;
+            if (touch.key) return sharedReadError(touches[1..], written, shown);
             if (!touch.pinned()) return lead ++ "names two Sessions: " ++ shown;
             const own = for (touch.seeds, 0..) |seed, k| (if (seed) break k) else unreachable;
             for (touches[1..]) |read| {
@@ -666,18 +665,20 @@ pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]co
             }
             return null;
         }
-        const lead = "rsql: another cohort member may write this table, so a member reads only its own Session's rows of it, and this statement ";
-        var shared: [max_parameters + 1]bool = @splat(true);
-        shared[0] = false;
-        var first: ?[]const u8 = null;
-        for (touches) |touch| {
-            if (!inTables(written, touch.table) or touch.key) continue;
-            for (&shared, touch.seeds) |*each, seed| each.* = each.* and seed;
-            first = first orelse touch.table;
-            for (shared) |each| (if (each) break) else return lead ++ "reads " ++ touch.table ++ " without tying it to one Session parameter: " ++ shown;
-        }
-        return null;
+        return sharedReadError(touches, written, shown);
     }
+}
+
+fn sharedReadError(comptime touches: []const Touch, comptime written: []const []const u8, comptime shown: []const u8) ?[]const u8 {
+    const lead = "rsql: another cohort member may write this table, so a member reads only its own Session's rows of it, and this statement ";
+    var shared: [max_parameters + 1]bool = @splat(true);
+    shared[0] = false;
+    for (touches) |touch| {
+        if (!inTables(written, touch.table) or touch.key) continue;
+        for (&shared, touch.seeds) |*each, seed| each.* = each.* and seed;
+        for (shared) |each| (if (each) break) else return lead ++ "reads " ++ touch.table ++ " without tying it to one Session parameter: " ++ shown;
+    }
+    return null;
 }
 
 fn inTables(comptime tables: []const []const u8, comptime table: []const u8) bool {
@@ -803,7 +804,7 @@ fn visible(comptime queries: []const Query, comptime from: usize, comptime to: u
 fn joinsOn(comptime queries: []const Query, comptime ref: Ref, comptime column: []const u8, comptime partner: Ref, comptime referenced: []const u8) bool {
     const query = queries[ref.query];
     var terms: []const Expr = &.{};
-    for (query.sources) |source| if (source.on) |on| {
+    for (query.sources, 0..) |source, s| if (source.on) |on| if (source.join != .left or s == ref.source) {
         terms = terms ++ conjuncts(on);
     };
     if (query.where) |where| terms = terms ++ conjuncts(where);
@@ -1037,7 +1038,7 @@ pub const schema = struct {
         var changed = true;
         while (changed) {
             changed = false;
-            for (tables, &found) |table, *columns| for (table.foreign_keys) |key| {
+            for (tables, &found) |table, *columns| for (table.foreign_keys ++ table.owned_through) |key| {
                 const target = found[tableAt(key.references)];
                 for (key.columns, key.referenced) |column, referenced| {
                     if (!named(target, referenced) or named(columns.*, column)) continue;
@@ -1062,7 +1063,7 @@ pub const schema = struct {
         var changed = true;
         while (changed) {
             changed = false;
-            for (tables, &result) |table, *owner| if (owner.* == null) for (table.foreign_keys) |key| {
+            for (tables, &result) |table, *owner| if (owner.* == null) for (table.foreign_keys ++ table.owned_through) |key| {
                 const parent = result[tableAt(key.references)] orelse continue;
                 if (parent != .sessions and parent != .parent) continue;
                 owner.* = .parent;
@@ -1112,25 +1113,11 @@ pub const schema = struct {
     }
 
     pub fn referencesOf(comptime table: []const u8) []const statement_inputs.ForeignKey {
-        return comptime tables[tableAt(table)].foreign_keys;
+        return comptime tables[tableAt(table)].foreign_keys ++ tables[tableAt(table)].owned_through;
     }
 
     pub fn carriesSessions(comptime table: []const u8) bool {
-        return comptime session_ownership.get(table) orelse @compileError("schema: no table named " ++ table);
-    }
-
-    const session_ownership = blk: {
-        @setEvalBranchQuota(20_000);
-        var entries: [tables.len]struct { []const u8, bool } = undefined;
-        for (tables, &entries) |table, *entry| entry.* = .{ table.name, tableCarriesSessions(table) };
-        break :blk std.StaticStringMap(bool).initComptime(entries);
-    };
-
-    pub const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref" };
-
-    pub fn tableCarriesSessions(comptime table: Table) bool {
-        for (table.columns) |column| if (contains(&session_column_names, column.name)) return true;
-        return false;
+        return comptime owningColumn(table) != null;
     }
 
     pub fn lacks(comptime dialect: Dialect, comptime table: []const u8, comptime column: []const u8) bool {
@@ -1157,9 +1144,14 @@ pub const schema = struct {
 
     pub fn sessionColumns(comptime table: []const u8) []const []const u8 {
         comptime {
-            var columns: []const []const u8 = &.{};
-            for (session_column_names) |column| {
-                if (hasColumn(table, column)) columns = columns ++ .{column};
+            @setEvalBranchQuota(100_000);
+            const owning = owningColumn(table) orelse return &.{};
+            var columns: []const []const u8 = &.{owning};
+            for (session_references[tableAt(table)]) |column| {
+                if (std.mem.eql(u8, column, owning)) continue;
+                for (tables[tableAt(table)].columns) |each| if (std.mem.eql(u8, each.name, column) and each.read_by == .both) {
+                    columns = columns ++ .{column};
+                };
             }
             return columns;
         }
@@ -1711,10 +1703,7 @@ fn check(comptime kind: StatementKind, comptime sql: []const u8, comptime Args: 
         if (kind == .write and parsed.statement == .select) return .{ .refused = "rsql: a write is an INSERT, UPDATE or DELETE" };
         if (compoundError(kind, parsed, compound)) |message| return .{ .refused = message };
         if (parameterError(parsed.uses, Args)) |message| return .{ .refused = message };
-        const list: ?Ref = if (kind == .read and Args == KeyList and parsed.statement.select.first.sources.len > 0 and std.mem.eql(u8, parsed.statement.select.first.sources[0].table, "@keys"))
-            Ref{ .query = queryAt(parsed.queries, parsed.statement.select.first.query), .source = 0 }
-        else
-            rowSource(parsed.statement, parsed.queries);
+        const list = rowSource(parsed.statement, parsed.queries);
         if ((list != null) != isRowList(Args)) return .{ .refused = "rsql: @rows binds a RowList" };
         if (list) |source| {
             if (parsed.uses[0] != 1) return .{ .refused = "rsql: @rows binds its argument once" };
@@ -2931,55 +2920,8 @@ fn resolve(comptime queries: []const Query, comptime q: usize, comptime column: 
 fn tiedRefs(comptime queries: []const Query, comptime seed: ?usize) []const bool {
     comptime {
         @setEvalBranchQuota(1_000_000);
-        const refs = tableRefs(queries);
-        var tied: [refs.len]bool = @splat(false);
-        var changed = true;
-        while (changed) {
-            changed = false;
-            for (refs, &tied) |ref, *done| {
-                if (done.* or !schema.carriesSessions(queries[ref.query].sources[ref.source].table)) continue;
-                if (tiesRef(queries, refs, &tied, ref, seed)) {
-                    done.* = true;
-                    changed = true;
-                }
-            }
-        }
-        const result = tied;
-        return &result;
+        return ownerTies(queries, tableRefs(queries), seed).pinned;
     }
-}
-
-fn tiesRef(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: []const bool, comptime ref: Ref, comptime seed: ?usize) bool {
-    const query = queries[ref.query];
-    for (query.sources, 0..) |source, s| if (source.on) |on| if (source.join != .left or s == ref.source) {
-        for (conjuncts(on)) |term| if (equates(queries, refs, tied, ref, term, seed)) return true;
-    };
-    if (query.where) |where| for (conjuncts(where)) |term| if (equates(queries, refs, tied, ref, term, seed)) return true;
-    return false;
-}
-
-fn equates(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: []const bool, comptime ref: Ref, comptime term: Expr, comptime seed: ?usize) bool {
-    if (term != .equality) return false;
-    const column = schema.sessionColumns(queries[ref.query].sources[ref.source].table)[0];
-    const sides = term.equality.*;
-    for (sides, 0..) |side, which| {
-        if (side != .column or !std.mem.eql(u8, side.column.name, column)) continue;
-        const named = resolve(queries, ref.query, side.column) orelse continue;
-        if (named.query != ref.query or named.source != ref.source) continue;
-        switch (sides[1 - which]) {
-            .session => if (seed == null) return true,
-            .parameter => |k| if (seed == k) return true,
-            .column => |other| {
-                const partner = resolve(queries, ref.query, other) orelse continue;
-                if (partner.query == ref.query and partner.source == ref.source) continue;
-                const source = queries[partner.query].sources[partner.source];
-                if (source.defined or !schema.carriesSessions(source.table)) continue;
-                if (std.mem.eql(u8, other.name, schema.sessionColumns(source.table)[0]) and tied[refIndex(refs, partner)]) return true;
-            },
-            else => {},
-        }
-    }
-    return false;
 }
 
 fn ties(comptime where: Expr, comptime table: []const u8, comptime column: []const u8) bool {
@@ -3330,9 +3272,9 @@ fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles, compti
             const where = for (tokens[from..], from..) |token, i| {
                 if (token.is("WHERE")) break i;
             } else return .{ .refused = "an @rows update names its key" };
-            renderer.emit("UPDATE " ++ tokens[1].text ++ " JOIN ");
+            renderer.emit("UPDATE ");
             renderer.range(from + 1, where) catch return .{ .refused = renderer.message };
-            renderer.emit(" ON ");
+            renderer.emit(" STRAIGHT_JOIN " ++ tokens[1].text ++ " ON ");
             renderer.range(where + 1, tokens.len) catch return .{ .refused = renderer.message };
             renderer.emit(" ");
             renderer.range(2, from) catch return .{ .refused = renderer.message };
@@ -4442,6 +4384,7 @@ test "tableDigest moves with every field of a table, a column and an index, and 
             .primary_key = &.{"c"},
             .uniques = &.{&.{"c"}},
             .foreign_keys = &.{catalog.references("c", "u", &.{"d"})},
+            .owned_through = &.{catalog.references("c", "u", &.{"d"})},
             .checks = &.{.{ .int = 1 }},
             .relation_checks = &.{.{ .name = "r", .rule = .{ .int = 1 } }},
             .without_rowid = true,
@@ -5506,6 +5449,9 @@ test "SH-205 plan rows keep the action key separate from the ordinal and pin eac
         .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
     });
     comptime checkPlanRead(actions, .{guarded});
+    const mysql = comptime guarded.mysql.prepared();
+    try std.testing.expect(std.mem.startsWith(u8, mysql, "UPDATE JSON_TABLE("));
+    try std.testing.expect(std.mem.indexOf(u8, mysql, " STRAIGHT_JOIN action_operation ON ") != null);
     try std.testing.expect(comptime footprint(guarded)[0].key);
     try std.testing.expectEqualStrings("rsql: a set write pins its owning Session to @rows.session", comptime statementError(.write, update, Update, void).?);
     try std.testing.expectEqualStrings("rsql: no @rows column named other", comptime statementError(.write, update ++ " AND action_operation.session_ref=r.other", Update, void).?);
@@ -5523,7 +5469,7 @@ test "SH-205 a plan rejects a fan-out even when the join is pinned by Session" {
 }
 
 test "a footprint pins a row by its owning Session column, through a parent row's reference, or by the key list, and never by a link column" {
-    const Case = struct { sql: []const u8, kind: StatementKind = .read, table: []const u8, owner: schema.Owner, pinned: bool };
+    const Case = struct { sql: []const u8, kind: StatementKind = .read, table: []const u8, owner: schema.Owner, pinned: bool, at: ?usize = null };
     const cases = [_]Case{
         .{ .sql = "SELECT turn_id FROM turn WHERE session_ref=?1", .table = "turn", .owner = .sessions, .pinned = true },
         .{ .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .table = "turn", .owner = .sessions, .pinned = false },
@@ -5533,6 +5479,12 @@ test "a footprint pins a row by its owning Session column, through a parent row'
         .{ .sql = "SELECT c.session_ref FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1", .table = "session", .owner = .sessions, .pinned = false },
         .{ .sql = "SELECT k.id,t.turn_id FROM @keys(?1) k JOIN turn t ON t.session_ref=k.session", .table = "turn", .owner = .sessions, .pinned = true },
         .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .table = "content", .owner = .interned, .pinned = false },
+        .{ .sql = "SELECT v.action_id FROM action_value v JOIN action_operation a ON v.action_id=a.action_id AND a.session_ref=?1", .table = "action_value", .owner = .parent, .pinned = true, .at = 0 },
+        .{ .sql = "SELECT v.action_id FROM action_value v LEFT JOIN action_operation a ON v.action_id=a.action_id AND a.session_ref=?1", .table = "action_value", .owner = .parent, .pinned = false, .at = 0 },
+        .{ .sql = "SELECT v.action_id FROM action_value v LEFT JOIN action_operation a ON v.action_id=a.action_id AND a.session_ref=?1", .table = "action_operation", .owner = .sessions, .pinned = true, .at = 1 },
+        .{ .sql = "SELECT v.action_id FROM action_value v LEFT JOIN action_operation a ON v.action_id=a.action_id WHERE a.session_ref=?1", .table = "action_value", .owner = .parent, .pinned = false, .at = 0 },
+        .{ .sql = "SELECT v.action_id FROM action_operation a LEFT JOIN action_value v ON v.action_id=a.action_id WHERE a.session_ref=?1", .table = "action_value", .owner = .parent, .pinned = true, .at = 1 },
+        .{ .sql = "SELECT v.action_id FROM @keys(?1) k JOIN action_operation a ON a.session_ref=k.session JOIN action_value v ON v.action_id=a.action_id", .table = "action_value", .owner = .parent, .pinned = true },
     };
     inline for (cases) |case| {
         const S = struct {
@@ -5540,10 +5492,10 @@ test "a footprint pins a row by its owning Session column, through a parent row'
             pub const text = case.sql;
         };
         const touches = comptime footprint(S);
-        const last = touches[touches.len - 1];
-        try std.testing.expectEqualStrings(case.table, last.table);
-        try std.testing.expectEqual(case.owner, last.owner);
-        try std.testing.expectEqual(case.pinned, last.pinned());
+        const touch = touches[case.at orelse touches.len - 1];
+        try std.testing.expectEqualStrings(case.table, touch.table);
+        try std.testing.expectEqual(case.owner, touch.owner);
+        try std.testing.expectEqual(case.pinned, touch.pinned());
     }
 }
 
@@ -5562,6 +5514,35 @@ test "a cohort member neither writes nor reads a table whose rows name Sessions 
         const found = comptime cohortError(S, written);
         try std.testing.expect(std.mem.indexOf(u8, found.?, case.touches) != null);
     }
+}
+
+test "a cohort member never changes the rows of an interned table every Session shares, and inserts only what its own Session's rows say" {
+    const cases = .{
+        "UPDATE tool_record SET name=?1 WHERE tool_record_id=?2",
+        "UPDATE content SET private=1 FROM @rows(?1) r WHERE content.content_id=r.id",
+        "DELETE FROM content WHERE content_id=?1",
+    };
+    inline for (cases) |sql| {
+        const S = struct {
+            pub const kind = StatementKind.write;
+            pub const text = sql;
+        };
+        const found = comptime cohortError(S, &.{});
+        try std.testing.expect(std.mem.indexOf(u8, found.?, "whose rows every Session shares") != null);
+    }
+    const Foreign = struct {
+        pub const kind = StatementKind.write;
+        pub const text = "INSERT INTO tool_set(tool_set_id,digest,member_count) SELECT ?1,?2,attempt_ordinal FROM action_operation WHERE action_id=?3";
+    };
+    try std.testing.expect(std.mem.indexOf(u8, (comptime cohortError(Foreign, &.{"action_operation"})).?, "reads action_operation without tying it to one Session parameter") != null);
+    try std.testing.expectEqual(null, comptime cohortError(Foreign, &.{}));
+}
+
+test "a table's Session columns are its owning reference and the references both Sessions read" {
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "session_ref", "sender_session_ref" }), comptime schema.sessionColumns("admission"));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"session_ref"}), comptime schema.sessionColumns("session"));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{}), comptime schema.sessionColumns("session_inbox"));
+    try std.testing.expect(!comptime schema.carriesSessions("action_stop"));
 }
 
 test "a cohort member's write reads only its own Session's rows of written tables, never through the key list" {

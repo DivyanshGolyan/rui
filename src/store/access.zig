@@ -20,6 +20,7 @@ const readiness_rule = @import("../readiness_rule.zig");
 const tool_record = @import("../tool_record.zig");
 
 pub const Mode = pass_plan.Mode;
+pub const max_claims = @import("../obligation_rule.zig").max_chains;
 
 pub const Failure = engine.Failure;
 
@@ -413,8 +414,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         queued: u8 = 0,
         tail: if (mode == .survey) bool else void = if (mode == .survey) false else {},
         passes: TestCount = 0,
-        carried: bool = false,
-        overflowed: bool = false,
         claims: [if (reads_only or mode == .single) 0 else max_claims]Positions = undefined,
         claimed: u8 = 0,
         obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
@@ -437,7 +436,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         const max_taken = max_inserted;
         const max_pending_rows = 4;
 
-        const max_claims = change_ring.Touched.max;
         const max_sessions = 2;
 
         const Queued = struct {
@@ -510,25 +508,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.failure) |err| return err;
         }
 
-        pub fn sendCarried(a: *Self, tail: Tail) Failure!void {
-            comptime std.debug.assert(reads_only);
-            std.debug.assert(a.queued == 0);
-            if (@import("builtin").is_test) a.store.testing_content_work.rounds += 1;
-            if (@import("builtin").is_test) a.store.testingAccessPasses().* += 1;
-            var failure: ?Failure = null;
-            a.store.engine.startPass() catch |err| {
-                failure = err;
-            };
-            if (failure == null and !tail.step(tail.context)) failure = error.StatementFailed;
-            a.store.engine.finishPass() catch |err| {
-                failure = failure orelse err;
-            };
-            a.store.engine.discardBatch() catch |err| {
-                failure = failure orelse err;
-            };
-            if (failure) |err| return err;
-        }
-
         pub fn stepCarried(a: *Self) Error!void {
             comptime std.debug.assert(reads_only);
             defer {
@@ -551,15 +530,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn pass(a: *Self) void {
             a.passWith(null);
-        }
-
-        fn flushes(a: *Self) bool {
-            if (a.carried) {
-                a.overflowed = true;
-                return false;
-            }
-            a.pass();
-            return true;
         }
 
         fn passWith(a: *Self, tail: ?Tail) void {
@@ -629,7 +599,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn stopped(a: *Self, head: rsql.SessionHead) void {
-            const touched = &a.store.touched;
+            const touched = a.store.touchedSessions();
             touched.touch(&head.ref, head.workspace_key.get());
             touched.mark(&head.ref, .{ .controlled = true });
         }
@@ -658,13 +628,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             const controls = comptime session_facts.movesControl(S.sql);
-            if (comptime controls and S.session_fields.len == 0) a.store.touched.mark(null, .{ .controlled = true });
+            if (comptime controls and S.session_fields.len == 0) a.store.touchedSessions().mark(null, .{ .controlled = true });
             if (comptime session_facts.movesHead(S.sql)) if (a.heads_read) |heads| {
                 heads.movedRows();
             };
             inline for (S.session_fields) |field| {
                 a.touch(@field(args, field), moves);
-                a.store.touched.mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
+                a.store.touchedSessions().mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
             }
             _ = a.queueStatement(S, args, runWrite(S), target);
         }
@@ -866,9 +836,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             for (a.claims[0..a.claimed]) |*claim| if (try claim.sessionWrite()) |state| {
                 _ = a.queueStatement(record_state, &state, runWrite(record_state), .{ .none = {} });
             };
-            rsql.HeadsRead.tell(a.heads_read, &a.store.touched);
+            rsql.HeadsRead.tell(a.heads_read, a.store.touchedSessions());
             for (a.claims[0..a.claimed]) |*claim| {
-                a.store.touched.mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
+                a.store.touchedSessions().mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
                 if (a.heads_read) |heads| switch (claim.claim.write()) {
                     .set => |state| heads.wrote(&claim.head.ref, state, claim.bound.handed(state.unattempted, if (state.turn) |turn| turn.facts else null)),
                     .keep, .unknown => {},
@@ -878,7 +848,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime mode != .single) if (a.obligation_count != 0) {
                 try a.reconcileObligations();
             };
-            a.store.touched.mark(null, .{ .moved = a.readiness_moved });
+            a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (comptime mode != .single) {
                 const values = a.store.identities();
@@ -942,7 +912,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn touch(a: *Self, head: rsql.SessionHead, moved: bool) void {
-            const touched = &a.store.touched;
+            const touched = a.store.touchedSessions();
             touched.touch(&head.ref, head.workspace_key.get());
             if (reads_only or mode == .single) return;
             if (a.reconciling) return;
@@ -964,7 +934,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn obligationTouch(a: *Self, head: rsql.SessionHead) void {
-            const touched = &a.store.touched;
+            const touched = a.store.touchedSessions();
             touched.touch(&head.ref, head.workspace_key.get());
         }
 
@@ -1014,7 +984,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 return false;
             };
             if (statement != null) for (a.queue[0..a.queued]) |entry| if (pass_plan.flushBefore(0, max_queued, entry.statement == statement, true)) {
-                if (!a.flushes()) return false;
+                a.pass();
                 break;
             };
             const now = if (S.uses_now) store_core.transactionSecond(a.store) catch |err| {
@@ -1029,7 +999,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.failure = err;
                 return false;
             };
-            if (pass_plan.flushBefore(0, max_queued, false, fits)) if (!a.flushes()) return false;
+            if (pass_plan.flushBefore(0, max_queued, false, fits)) a.pass();
             const slot = a.reserve() orelse return false;
             slot.* = .{ .statement = statement, .run = runner, .target = target };
             a.store.engine.bind(statement, S, args, now) catch |err| {
@@ -1044,7 +1014,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn reserve(a: *Self) ?*Queued {
-            if (a.failure == null and pass_plan.flushBefore(a.queued, max_queued, false, true)) if (!a.flushes()) return null;
+            if (a.failure == null and pass_plan.flushBefore(a.queued, max_queued, false, true)) a.pass();
             if (a.failure != null) return null;
             return &a.queue[a.queued];
         }
@@ -1253,4 +1223,87 @@ test "a Positions ending queues its forward from the session ref to the Turn" {
     try std.testing.expectEqual(.ending, recorder.kind);
     try std.testing.expectEqual(@as(u64, 42), recorder.source_id);
     try std.testing.expectEqual(@as([*]const u8, &positions.head.ref), recorder.from.ptr);
+}
+
+test "SH-205 the set head write and record_state save the same Session claim" {
+    const testing = @import("testing.zig");
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var scalar: Store = undefined;
+            try testing.testingStore(case, &scalar, &tmp, std.testing.io);
+            defer scalar.close() catch unreachable;
+            const session = try testing.configureTestSession(&scalar, "heads");
+            var copy = std.testing.tmpDir(.{});
+            defer copy.cleanup();
+            var grouped: Store = undefined;
+            try testing.StoreFork.openCurrent(case, &scalar, &tmp, &grouped, &copy);
+            defer grouped.close() catch unreachable;
+
+            var claim = Positions.of(try loadClaimForTesting(&scalar, session.slice()), .{ .state = .idle });
+            claim.event(.{ .turn_opened = .{ .turn = 5, .operation = 7, .first_admission = 2, .input_cutoff = 2, .retry_start = false } });
+            claim.event(.{ .operation_opened = .{ .turn = 5, .operation = 7, .response = true } });
+            claim.event(.{ .input_admitted = .{ .admission = 11, .at = 13 } });
+            try compare(&scalar, &grouped, &claim);
+            for (0..2) |_| {
+                claim.event(.{ .call_proposed = .{ .operation = 7 } });
+                claim.event(.{ .call_bound = .{ .operation = 7 } });
+            }
+            try compare(&scalar, &grouped, &claim);
+            claim.event(.{ .call_backgrounded = .{ .operation = 7 } });
+            claim.event(.action_attempted);
+            try compare(&scalar, &grouped, &claim);
+            _ = try claim.take(3);
+            claim.history = .{ .entry = 17, .entry_parts = 1, .item = 19, .result = 23, .result_parts = 2 };
+            try compare(&scalar, &grouped, &claim);
+            _ = try claim.take(1);
+            claim.history = .{ .result = 29, .result_parts = 1 };
+            try compare(&scalar, &grouped, &claim);
+        }
+
+        fn loadClaimForTesting(self: *Store, session: []const u8) !rsql.SessionHead {
+            const entry = try store_core.enter(self, .none);
+            defer entry.release();
+            var read: Access(.read, error{}) = .open(&entry);
+            defer read.deinit();
+            const head = @import("tests.zig").TestingRound.head;
+            var loaded: head.Result = undefined;
+            read.read(head, .{ .session_ref = session }, &loaded);
+            try read.run();
+            return loaded.head;
+        }
+
+        fn writeClaimForTesting(self: *Store, claim: *Positions, change: ?HeadChange) !void {
+            const entry = try store_core.enter(self, .none);
+            defer entry.release();
+            var writer: Access(.single, error{SetCountMiss}) = .open(&entry);
+            defer writer.deinit();
+            var list: HeadChange.Statement.Args.Buffer = .{};
+            if (change) |row| {
+                var heads: rsql.HeadsRead = .{};
+                row.append(&list, &heads);
+                self.touchedSessions().touch(&claim.head.ref, claim.head.workspace_key.get());
+                writer.writeHeads(&list);
+            } else {
+                writer.write(record_state, (try claim.sessionWrite()).?);
+            }
+            try writer.end(.{}, writer.commit());
+        }
+
+        fn compare(scalar: *Store, grouped: *Store, claim: *Positions) !void {
+            const change = (try HeadChange.of(claim)).?;
+            try writeClaimForTesting(scalar, claim, null);
+            try writeClaimForTesting(grouped, claim, change);
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const expected = try testing.tableRows(scalar, arena.allocator(), "session_state");
+            const actual = try testing.tableRows(grouped, arena.allocator(), "session_state");
+            try std.testing.expectEqualDeep(expected, actual);
+            var head = claim.head;
+            head.next_position = .of(change.following);
+            claim.* = Positions.of(head, .{ .state = change.state });
+        }
+    }.run);
 }
