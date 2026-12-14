@@ -1,0 +1,119 @@
+[
+  {
+    "name": "chat-draft-images",
+    "size": "140x40",
+    "files": {
+      "png": "chat-draft-images@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ee465fe81f5e534fece7fc1769045c241404cb2e",
+    "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and \u2715 each where they fit, +N for the rest",
+    "cells_sha256": "2697b52b13bf341622ce0463bfdeea8039c4a7dcd0364d1d29ba4c532df0bb3d"
+  },
+  {
+    "name": "chat-draft-images",
+    "size": "46x30",
+    "files": {
+      "png": "chat-draft-images@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ee465fe81f5e534fece7fc1769045c241404cb2e",
+    "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and \u2715 each where they fit, +N for the rest",
+    "cells_sha256": "0c594f573c1dd93fabf7c5fb0960ea42dd84de1cf34657d21f0fa87ebaa56eec"
+  },
+  {
+    "name": "chat-image-viewer",
+    "size": "140x40",
+    "files": {
+      "png": "chat-image-viewer@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ee465fe81f5e534fece7fc1769045c241404cb2e",
+    "note": "a click on a draft image's tile opens it big over the cleared screen; the right arrow shows the next held image",
+    "cells_sha256": "11d6ea01fca341f3b513973e39965e87deafe158b389d5b41518f440ae791ef1"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "140x40",
+    "files": {
+      "png": "chat-history-images@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ee465fe81f5e534fece7fc1769045c241404cb2e",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "b17946dcb90ddc597da12d969a611e90a82715b6a93b9f1b44fe69bf1fea8c20"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "46x30",
+    "files": {
+      "png": "chat-history-images@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ee465fe81f5e534fece7fc1769045c241404cb2e",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "b6ec72b1feeebde0d3c15c2083ce0f76fb8451cc8986840ec1ff8941ecd23202"
+  },
+  {
+    "name": "chat-tool-image",
+    "size": "140x40",
+    "files": {
+      "png": "chat-tool-image@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ee465fe81f5e534fece7fc1769045c241404cb2e",
+    "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+    "cells_sha256": "110c1e2a65715e7a91ce4e23fe51a1bebe4bdaf1c4ad621137bb4d56eb92b70d"
+  },
+  {
+    "name": "chat-tool-image",
+    "size": "46x30",
+    "files": {
+      "png": "chat-tool-image@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ee465fe81f5e534fece7fc1769045c241404cb2e",
+    "note": "an opened read_image step whose result is an image: its tile draws in the step's output in place of the [Image 1] label, and the output text keeps no image label",
+    "cells_sha256": "07edccdaa25d291b66a4d497fb3731de92d8b1d3258fe9356922858438e9f526"
+  },
+  {
+    "name": "chat-image-tiles-keys",
+    "size": "140x40",
+    "files": {
+      "png": "chat-image-tiles-keys@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ee465fe81f5e534fece7fc1769045c241404cb2e",
+    "note": "the caret on the first line of a draft with three pasted images: Up selects the last tile, which draws its line and strong \u2715 and the key hint in the foot",
+    "cells_sha256": "916e9fff0fc82ded287119e5c20e8a07fdc539c7eba831ca83dcc083ad21fd85"
+  },
+  {
+    "name": "chat-image-tiles-keys",
+    "size": "46x30",
+    "files": {
+      "png": "chat-image-tiles-keys@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "ee465fe81f5e534fece7fc1769045c241404cb2e",
+    "note": "the caret on the first line of a draft with three pasted images: Up selects the last tile, which draws its line and strong \u2715 and the key hint in the foot",
+    "cells_sha256": "6aa91f57c4e3ab8aa2157679723609e2e23ba06dc26ca17177ddae8bcea6af08"
+  }
+]
