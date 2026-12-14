@@ -600,6 +600,62 @@ test "a small tool group's results arrive with its history row, and a group past
     }.run);
 }
 
+test "a tool group with a message among its calls, and one whose calls a page boundary splits from its history row, read their results with that row" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "group-split");
+            try submitTestMessage(&storage, &tmp, "group-split-input", "group-split-key", session.slice(), "tools");
+            var binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const message = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"t\"}]}";
+            const first = "{\"type\":\"function_call\",\"id\":\"i0\",\"name\":\"unknown\",\"call_id\":\"call-0\",\"arguments\":\"{}\"}";
+            const second = "{\"type\":\"function_call\",\"id\":\"i1\",\"name\":\"unknown\",\"call_id\":\"call-1\",\"arguments\":\"{}\"}";
+            const groups = [_][]const []const u8{&.{ message, first }} ++ @as([6][]const []const u8, @splat(&.{ first, message, second }));
+            for (groups) |items| {
+                try settleItemsForTesting(&storage, &tmp, binding, items, "t");
+                binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            }
+            var view: TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            while (!try view.validateOutputsStep()) {}
+            var group: usize = 0;
+            var after: u64 = 0;
+            while (true) {
+                var bytes: usize = 1 << 20;
+                var items: usize = 1 << 20;
+                const entry = switch (try view.nextEntryStep(after, &bytes, &items)) {
+                    .pending => continue,
+                    .ready => |served| served orelse break,
+                };
+                after = entry.position;
+                if (entry.kind != .tool_results) continue;
+                var results: usize = 0;
+                const reading = ViewRounds.start(&storage);
+                while (try view.nextToolResult()) |result| {
+                    var text: [256]u8 = undefined;
+                    var out = std.Io.Writer.fixed(&text);
+                    try readTestingContent(&view, result.call_id, &out);
+                    var expected: [16]u8 = undefined;
+                    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "call-{d}", .{results}), out.buffered());
+                    results += 1;
+                }
+                try std.testing.expectEqual(groups[group].len - 1, results);
+                try std.testing.expectEqual(@as(u16, 0), reading.taken().rounds);
+                try std.testing.expectEqual(@as(u16, 0), reading.taken().content_rounds);
+                group += 1;
+            }
+            try std.testing.expectEqual(groups.len, group);
+        }
+    }.run);
+}
+
 test "a tool walk longer than a page reads the rest from its next member, in order" {
     try store_testing.forEachEngine(struct {
         const count = 40;
