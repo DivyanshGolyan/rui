@@ -192,3 +192,32 @@ class WireCostTest(unittest.TestCase):
             path.write_bytes(record(2, 1, uneven, [slot('Admit', 6, 11, [0, 6])]))
             with self.assertRaisesRegex(ValueError, 'reconcile with passes'):
                 mysql_cost.wire_delta(before, mysql_cost.read_wire(Path(tmp), 77), 5, 10)
+
+    def test_cohort_counters_report_chats_per_cohort_with_partial_cohorts_at_their_size(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+
+        def slot(name, runs, trips, per_pass, cohorts):
+            words = list(struct.unpack('=7Q', name.encode().ljust(56, b'\0')))
+            return words + [runs, trips, 0] + per_pass + [0] * (18 - len(per_pass)) + cohorts + [0] * (18 - len(cohorts))
+
+        def record(passes, slots):
+            counts = [41, 401, 10, 6, 5, 2_000_000, 6, 3, 1] + [0] * 63 if passes else [0] * 72
+            reasons = [0] * 12 + [4, 0, 0, 3, 2, 1] if passes else [0] * 18
+            tail = [0, 0, passes] + [passes] + [0] * 17 + [passes] + [0] * 17 + [passes] + [0] * 17
+            tail += [n for words in slots for n in words] + [0] * (46 * (64 - len(slots)))
+            return struct.pack(f'={1 + 72 + 18 + len(tail)}Q', 5, *counts, *reasons, *tail)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '77.mysql'
+            path.write_bytes(record(0, []))
+            before = mysql_cost.read_wire(Path(tmp), 77)
+            cohorts = [0, 2, 0, 1] + [0] * 12 + [3]
+            path.write_bytes(record(6, [slot('AdmitNextBash', 2 + 3 + 48, 12, [0, 2, 0, 1] + [0] * 12 + [3], cohorts)]))
+            cost = mysql_cost.wire_delta(before, mysql_cost.read_wire(Path(tmp), 77), 5, 10)
+            self.assertEqual(cost['transitions']['AdmitNextBash']['members_per_cohort'], cohorts + [0])
+            row = mysql_cost.per_call(cost, 5)
+            self.assertEqual(row['cohorts_AdmitNextBash_per_call'], 1.2)
+            self.assertEqual(row['cohort_AdmitNextBash_mean'], 8.83)
+            self.assertEqual((row['cohort_AdmitNextBash_p50'], row['cohort_AdmitNextBash_p95']), (3, 16))

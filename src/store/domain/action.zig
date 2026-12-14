@@ -363,10 +363,10 @@ const bash_launch: LaunchColumns = .{
 };
 
 fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
-    return ReadyActionRead(from, scope, Args, .{ .columns = "", .joins = "" }, ReadyActionRow);
+    return ReadyActionRead(from, scope, Args, runner_ready_sql, .{ .columns = "", .joins = "" }, ReadyActionRow);
 }
 
-fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime launch: LaunchColumns, comptime Row: type) type {
+fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime runner: []const u8, comptime launch: LaunchColumns, comptime Row: type) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
@@ -376,7 +376,7 @@ fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, compti
             "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++
             "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
             content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ launch.joins ++
-            "WHERE " ++ scope ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " " ++
+            "WHERE " ++ scope ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner ++ " " ++
             "ORDER BY action.action_id LIMIT 1",
         .Args = Args,
         .Row = Row,
@@ -386,8 +386,21 @@ fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, compti
 const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
 const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 });
 pub const next_ready_action_sql = next_ready_action.sql;
-const next_ready_bash = ReadyActionRead(" @index(action_operation_ready)", runnerIs(.bash) ++ " AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool }, bash_launch, BashReadyRow);
-const ready_bash_at = ReadyActionRead("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 }, bash_launch, BashReadyRow);
+const oldest_ready_bash = NextReadyAction(" @index(action_operation_ready)", runnerIs(.bash) ++ " AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
+
+pub const OldestBash = oldest_ready_bash.Result;
+
+pub fn queueOldestBash(a: anytype, capacity: Capacity, oldest: *OldestBash) void {
+    const work = capacity.workInput();
+    a.read(oldest_ready_bash, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open }, oldest);
+}
+
+pub fn oldestBashPick(oldest: *const OldestBash) ?ready_set.ActionPick {
+    const found = &(oldest.* orelse return null);
+    if (found.arguments_gone) return null;
+    return .{ .session = found.session.ref, .key = found.action_id.get(), .lane = .bash, .gone = false };
+}
+const ready_bash_of = ReadyActionRead("", "action.action_id=?3 AND action.session_ref=?4 AND ", struct { slot_free: bool, bash_open: bool, action_id: u64, session: []const u8 }, "?2=1 AND " ++ runnerIs(.bash), bash_launch, BashReadyRow);
 
 fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Result) void {
     const work = capacity.workInput();
@@ -804,7 +817,10 @@ pub const AdmitNextBash = struct {
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { io: std.Io, timeout_ms: u64, capacity: Capacity, picks: ?Picks, out: *ActionExecutionInput, generation: u64 };
+    pub const cohort: transition.Cohort = .session;
+    pub const writes: []const []const u8 = &.{"action_operation"};
+    pub const Input = struct { offer: BashOffer, io: std.Io, capacity: Capacity, pick: Pick };
+    pub const Pick = struct { session: change_ring.Id, action_id: u64 };
     pub const Result = ?ActionAttemptAdmission;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -815,45 +831,41 @@ pub const AdmitNextBash = struct {
     found: store_access.Found = .pending,
     missed: bool = false,
 
+    pub fn session(input: *const Input) []const u8 {
+        return &input.pick.session;
+    }
+
     pub fn step(t: *AdmitNextBash, r: *transition.Round(AdmitNextBash), ran: ?rounds.At) !transition.Next(AdmitNextBash) {
         if (ran == null) {
             const work = t.input.capacity.workInput();
-            const picked = if (t.input.picks) |picks| picks.call else null;
-            if (t.input.picks != null and picked == null) return .{ .done = null };
-            t.row.workspace = t.offer().workspace();
-            if (picked) |action_id|
-                r.readInto(ready_bash_at, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open, .action_id = action_id }, &t.row, &t.found)
-            else
-                r.readInto(next_ready_bash, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open }, &t.row, &t.found);
+            t.row.workspace = t.input.offer.workspace();
+            r.readInto(ready_bash_of, .{ .slot_free = work.hasCredit(), .bash_open = work.bash_open, .action_id = t.input.pick.action_id, .session = &t.input.pick.session }, &t.row, &t.found);
             return .{ .round = .candidate };
         }
-        const present = t.found.get();
-        t.missed = t.input.picks != null and !present;
-        if (!present or t.row.runner != .bash or t.row.arguments_gone) return .{ .done = null };
+        t.missed = !t.found.get();
+        if (t.missed) return .{ .done = null };
         const found = &t.row;
+        if (found.runner != .bash or found.arguments_gone) return .{ .done = null };
         const fields = try reads_domain.certifiedFields(found);
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
-        try t.offer().prepare(t.input.io, .{
+        const offer = t.input.offer;
+        try offer.prepare(t.input.io, .{
             .turn_id = found.turn_id.get(),
             .parent_operation_id = found.parent_operation_id.get(),
             .action_id = found.action_id.get(),
         }, found.session, .{ .length = arguments.length, .digest = arguments.digest }, rsql.Positive.optional(found.bash_timeout_override_ms), found.message_cutoff);
         try queueAttempt(r, .{
             .action_id = found.action_id.get(),
-            .timeout_ms = t.input.out.timeout_ms,
-            .sender_handle = t.input.out.sender_handle.slice(),
+            .timeout_ms = offer.out.timeout_ms,
+            .sender_handle = offer.out.sender_handle.slice(),
             .session = found.session,
         });
         if (r.faults().attempt_before_commit) return error.InjectedAttemptCommitFailure;
         return .commit;
     }
 
-    fn offer(t: *const AdmitNextBash) BashOffer {
-        return .{ .out = t.input.out, .generation = t.input.generation, .timeout_ms = t.input.timeout_ms };
-    }
-
     pub fn committed(t: *const AdmitNextBash) Result {
-        return t.offer().admission();
+        return t.input.offer.admission();
     }
 };
 

@@ -7,14 +7,13 @@ _V2_CAUSES = (
 )
 _PASS_CAUSES = ('pass_idle', 'pass_cap', 'pass_ending', 'pass_redo')
 _V3_CAUSES = tuple('pass_idle' if name == 'pass_end' else name for name in _V2_CAUSES) + _PASS_CAUSES[1:]
-_CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES, 4: _V3_CAUSES}
+_CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES, 4: _V3_CAUSES, 5: _V3_CAUSES}
 WIDTHS = ('model_completion', 'model_admission', 'bash_admission')
 _BUCKETS = 18
 _SLOTS = 64
 _NAME_WORDS = 7
-_SLOT_WORDS = _NAME_WORDS + 3 + _BUCKETS
-_PASS_WORDS = 3 + len(WIDTHS) * _BUCKETS + _SLOTS * _SLOT_WORDS
-_PASS_WORDS_BY_VERSION = {4: _PASS_WORDS}
+_SLOT_WORDS_BY_VERSION = {4: _NAME_WORDS + 3 + _BUCKETS, 5: _NAME_WORDS + 3 + 2 * _BUCKETS}
+_PASS_WORDS_BY_VERSION = {version: 3 + len(WIDTHS) * _BUCKETS + _SLOTS * words for version, words in _SLOT_WORDS_BY_VERSION.items()}
 _PARSE_OPTIMIZE = {
     'stage/sql/starting', 'stage/sql/optimizing', 'stage/sql/statistics', 'stage/sql/preparing',
 }
@@ -114,7 +113,9 @@ def _slot_name(words):
 
 
 def _pass_delta(before, after, round_trips):
-    if len(before) != _PASS_WORDS or len(after) != _PASS_WORDS:
+    slot_words = next((words for version, words in _SLOT_WORDS_BY_VERSION.items()
+                       if len(after) == _PASS_WORDS_BY_VERSION[version]), None)
+    if slot_words is None or len(before) != len(after):
         raise ValueError('Unexpected size of MySQL pass counters')
     numbers = [end - start for start, end in zip(before[:3], after[:3], strict=True)]
     start = 3 + len(WIDTHS) * _BUCKETS
@@ -126,19 +127,21 @@ def _pass_delta(before, after, round_trips):
     if any(sum(histogram) != passes for histogram in ready.values()):
         raise ValueError('MySQL ready widths do not reconcile with passes')
     transitions = {}
-    for at in range(start, _PASS_WORDS, _SLOT_WORDS):
-        old, new = before[at:at + _SLOT_WORDS], after[at:at + _SLOT_WORDS]
+    for at in range(start, len(after), slot_words):
+        old, new = before[at:at + slot_words], after[at:at + slot_words]
         name = _slot_name(new[:_NAME_WORDS])
         if not name:
             continue
         if any(old[:_NAME_WORDS]) and old[:_NAME_WORDS] != new[:_NAME_WORDS]:
             raise ValueError('MySQL transition slots changed during benchmark')
         runs, trips = new[7] - old[7], new[8] - old[8]
-        per_pass = [end - begin for begin, end in zip(old[10:], new[10:], strict=True)]
-        if min(runs, trips, *per_pass) < 0:
+        counts = [end - begin for begin, end in zip(old[10:], new[10:], strict=True)]
+        if min(runs, trips, *counts) < 0:
             raise ValueError('MySQL transition counters reset during benchmark')
         if runs:
-            transitions[name] = {'runs': runs, 'trips': trips, 'runs_per_pass': per_pass}
+            transitions[name] = {'runs': runs, 'trips': trips, 'runs_per_pass': counts[:_BUCKETS]}
+            if len(counts) > _BUCKETS:
+                transitions[name]['members_per_cohort'] = counts[_BUCKETS:]
     if sum(t['trips'] for t in transitions.values()) > round_trips:
         raise ValueError('MySQL transition trips exceed all round trips')
     return {'redos': rewinds, 'group_rollbacks': rollbacks, 'passes': passes, 'ready_per_pass': ready,
@@ -147,8 +150,9 @@ def _pass_delta(before, after, round_trips):
 
 def wire_delta(before, after, calls, commits):
     passes = None
-    if len(after) == 72 + len(_V3_CAUSES) + _PASS_WORDS:
-        cut = len(after) - _PASS_WORDS
+    pass_words = next((words for words in _PASS_WORDS_BY_VERSION.values() if len(after) == 72 + len(_V3_CAUSES) + words), 0)
+    if pass_words:
+        cut = len(after) - pass_words
         passes = before[cut:], after[cut:]
         before, after = before[:cut], after[:cut]
     changes = [end - start for start, end in zip(before, after, strict=True)]
@@ -206,6 +210,12 @@ def _passes(cost, calls):
             continue
         row[f'trips_{name}_per_call'] = round(counts['trips'] / calls, 3)
         row[f'same_pass_{name}_p95'] = percentile(counts['runs_per_pass'][1:], 95) + 1
+        cohorts = counts.get('members_per_cohort', [])
+        if sum(cohorts):
+            row[f'cohorts_{name}_per_call'] = round(sum(cohorts) / calls, 3)
+            row[f'cohort_{name}_mean'] = round(sum(size * n for size, n in enumerate(cohorts)) / sum(cohorts), 2)
+            row[f'cohort_{name}_p50'] = percentile(cohorts, 50)
+            row[f'cohort_{name}_p95'] = percentile(cohorts, 95)
     row['trips_outside_transitions_per_call'] = round((cost['round_trips'] - traced) / calls, 3)
     return row
 

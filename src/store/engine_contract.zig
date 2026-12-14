@@ -137,6 +137,7 @@ const TestingCohortDating = struct {
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = null;
     pub const cohort: transition.Cohort = .session;
+    pub const writes: []const []const u8 = &.{"session"};
     pub const Input = struct {
         session: []const u8,
         revision: u64,
@@ -2542,10 +2543,11 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     try std.testing.expect(replies.keep(storage.decidePermission(&allow, .{})) == .accepted);
     try meter.stop(.decidePermission);
+    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     meter.start();
     var input: ActionExecutionInput = undefined;
     const action = (try replies.keep(storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}, &input))).?.permit.binding;
-    try meter.stop(.admitNextBash);
+    try meter.stop(.admitBash);
     _ = replies.keep(&input);
     meter.start();
     try std.testing.expect((try replies.keep(storage.publishActionValue(input.sender_handle.slice(), "budget-value", "value"))) == .accepted);
@@ -2649,6 +2651,8 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
     try meter.stop(.tryAdmitNextModelRetry);
+    storage.identities().ready.distrust();
+    storage.identities().survey.kept = .none;
     meter.start();
     _ = try replies.keep(storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
     try meter.stop(.dispatchWork);

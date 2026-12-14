@@ -29,8 +29,10 @@ It enables server-wide Performance Schema stage timers. See docs/verification/ga
 The same counters say how wide a batch of chats at one step could be. Each loop pass samples the chats ready for
 each step: ready_<step>_p50/p95 over passes that had any (17 means more than 16), ready_<step>_busy_share the share
 of passes that had any. trips_<transition>_per_call and same_pass_<transition>_p95 (runs of it in one pass) come from
-the transition driver; trips_outside_transitions_per_call is the rest. redos_per_call and group_rollbacks_per_call
-count rewound passes and held groups rolled back.
+the transition driver; trips_outside_transitions_per_call is the rest. A transition that runs in cohorts also reports
+cohorts_<transition>_per_call and the chats admitted per cohort: cohort_<transition>_mean, _p50 and _p95, where a
+partial cohort counts at its real size. redos_per_call and group_rollbacks_per_call count rewound passes and held
+groups rolled back.
 
 Run on an otherwise idle Linux machine with 4 or more CPUs: the Host gets the lower half of
 the CPUs and this script the upper half. Compare base and head on the same machine only.

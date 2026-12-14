@@ -930,6 +930,10 @@ pub fn noteTransition(self: *Mysql, name: []const u8, trips_before: u64) void {
     if (metrics.enabled) self.state.counters.ran(name, self.state.counters.round_trips - trips_before);
 }
 
+pub fn noteCohort(self: *Mysql, name: []const u8, members: usize, trips_before: u64) void {
+    if (metrics.enabled) self.state.counters.ranCohort(name, members, self.state.counters.round_trips - trips_before);
+}
+
 pub fn notePass(self: *Mysql, widths: std.enums.EnumArray(metrics.Width, usize)) void {
     if (metrics.enabled) self.state.counters.passed(widths);
 }
