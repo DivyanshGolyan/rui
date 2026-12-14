@@ -471,7 +471,7 @@ fn writeRowValue(comptime name: []const u8, comptime Value: type, value: Value, 
 fn rowKind(comptime name: []const u8, comptime Field: type) RowKind {
     const Value = Plain(Field);
     if (std.mem.eql(u8, name, "session") and Value == change_ring.Id) return .session;
-    if (isRowText(Value) or @import("../bounded.zig").isBounded(Value)) return .text;
+    if (isRowText(Value) or statement_inputs.isBounded(Value)) return .text;
     if (Value == u64 or Value == i64 or Value == u32 or Value == u8 or Value == bool) return .number;
     if (@typeInfo(Value) == .@"enum") return .tag;
     if (@typeInfo(Value) == .array and @typeInfo(Value).array.child == u8) return .binary;
