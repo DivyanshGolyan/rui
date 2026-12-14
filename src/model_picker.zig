@@ -1,3 +1,4 @@
+const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const fuzzy = @import("fuzzy_match.zig");
 const glyphs = @import("widgets/glyphs.zig");
@@ -171,7 +172,7 @@ pub const Query = struct {
     }
 };
 
-pub const max_limit_note = 2 * connection.max_name_bytes + 40;
+pub const max_limit_note = 2 * connection_display.max_bytes + 40;
 
 pub fn limitNote(buffer: *[max_limit_note]u8, serving: Providers, provider: connection.Name, limited: Providers, unicode: bool) ?[]const u8 {
     if (!limited.contains(provider)) return null;
@@ -179,8 +180,8 @@ pub fn limitNote(buffer: *[max_limit_note]u8, serving: Providers, provider: conn
         if (!name.eql(provider) and !limited.contains(name)) break name;
     } else null;
     var out: std.Io.Writer = .fixed(buffer);
-    out.print("limit reached on {s}", .{provider.slice()}) catch unreachable;
-    if (other) |name| out.print(" {s} try {s}", .{ glyphs.of(unicode).dot, name.slice() }) catch unreachable;
+    out.print("limit reached on {s}", .{connection_display.title(&provider)}) catch unreachable;
+    if (other) |name| out.print(" {s} try {s}", .{ glyphs.of(unicode).dot, connection_display.title(&name) }) catch unreachable;
     return out.buffered();
 }
 

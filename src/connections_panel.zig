@@ -1,3 +1,4 @@
+const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const duration_text = @import("duration_text.zig");
@@ -11,7 +12,7 @@ const Panel = @import("widgets/Panel.zig");
 const Check = @import("model_refresh_state.zig").Check;
 
 pub const max_line = 96;
-const max_lines = projection.max_rows + 10;
+const max_lines = 2 * projection.max_rows + 10;
 const bar_cells = 8;
 
 pub const Host = union(enum) { none, running, done: []const u8 };
@@ -23,8 +24,8 @@ pub const Note = struct { check: Check = .idle };
 pub const Rows = struct {
     fields: [max_lines]Panel.Field = undefined,
     lines: [max_lines][max_line]u8 = undefined,
-    names: [projection.max_rows][connection.max_name_bytes]u8 = undefined,
-    labels: [projection.max_rows][connection.max_label_bytes]u8 = undefined,
+    names: [projection.max_rows][connection_display.max_bytes]u8 = undefined,
+    labels: [projection.max_rows][protocol.max_account_bytes]u8 = undefined,
     rights: [projection.max_rows][max_line]u8 = undefined,
     spans: [projection.max_rows]Panel.Block = undefined,
     len: usize = 0,
@@ -39,12 +40,16 @@ pub const Rows = struct {
         self.len += 1;
     }
 
-    pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
+    pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool, width: u16) []const Panel.Field {
         rows.len = 0;
         rows.span_count = entries.len;
+        var widest: usize = 0;
+        for (entries) |*row| widest = @max(widest, connection_display.title(&row.name).len);
         for (entries, 0..) |row, index| {
-            const name = row.name.slice();
-            const label = row.label();
+            const first = rows.len;
+            const builtin = connection_display.builtin(row.name);
+            const name = builtin orelse row.name.slice();
+            const label = if (builtin == null) row.label() else if (row.loaded) |fact| if (fact.account) |*account| account.slice() else "" else "";
             @memcpy(rows.names[index][0..name.len], name);
             @memcpy(rows.labels[index][0..label.len], label);
             rows.fields[rows.len] = .{ .label = rows.names[index][0..name.len], .value = rows.labels[index][0..label.len] };
@@ -59,8 +64,15 @@ pub const Rows = struct {
             } else {
                 rows.fields[rows.len].right = statusText(row.status(), row.saved != null);
             }
-            rows.spans[index] = .{ .first = rows.len, .end = rows.len + 1 };
             rows.len += 1;
+            const field = &rows.fields[first];
+            if (field.right != null and rowCells(field.*) + widest - name.len > width) {
+                rows.fields[rows.len] = .{ .label = "", .value = "", .right = field.right, .right_attention = field.right_attention };
+                field.right = null;
+                field.right_attention = false;
+                rows.len += 1;
+            }
+            rows.spans[index] = .{ .first = first, .end = rows.len };
         }
         return rows.fields[0..rows.len];
     }
@@ -232,10 +244,10 @@ fn text(field: Panel.Field, buffer: []u8) []const u8 {
 
 fn buildServed(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
     var entries: [projection.max_rows]projection.Row = undefined;
-    return rows.build(projection.join(&entries, null, facts), notes, now, unicode);
+    return rows.build(projection.join(&entries, null, facts), notes, now, unicode, 100);
 }
 
-test "SUI-183 each connection is one row: its name, its kind, and at the right its usage, check or status, lit only when a window is used up" {
+test "SUI-183 each connection that fits is one row: its name, its kind, and at the right its usage, check or status, lit only when a window is used up" {
     const now: u64 = 1_800_000_000;
     const week: protocol.UsageWindow = .{ .used_percent = 47.4, .minutes = 10080, .reset_at = now + 3 * 86400 + 4 * 3600 + 59 };
     const full: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 300, .reset_at = now + 7 * 60 };
@@ -413,4 +425,42 @@ test "the list ends with Add connection, then the Host group with Restart Host, 
         if (rows.add_row) |at| try std.testing.expectEqualStrings("|", text(all[at], &buffer));
         if (rows.restart_row) |at| try std.testing.expectEqualStrings("Host|", text(all[at - 1], &buffer));
     }
+}
+
+test "Connections keep each ChatGPT method, public account and usage in one selectable block" {
+    const usage: protocol.UsageReading = .{ .observed_at = 10, .primary = .{ .used_percent = 100, .minutes = 300, .reset_at = null }, .secondary = null };
+    const facts = [_]protocol.ConnectionFact{
+        signedIn(served("codex", "ChatGPT (device code)", .chatgpt_device, usage), "ada@example.com"),
+        signedIn(served("chatgpt", "ChatGPT", .chatgpt_plan, usage), "ben@example.com"),
+        served("work", "Work plan", .chatgpt_plan, null),
+    };
+    var entries: [projection.max_rows]projection.Row = undefined;
+    var rows: Rows = .{};
+    for ([_]u16{ 34, 100 }) |width| {
+        const fields = rows.build(projection.join(&entries, null, &facts), &.{}, 10, true, width);
+        const blocks = rows.blocks();
+        try std.testing.expectEqual(3, blocks.len);
+        for (blocks[0..2], [_][]const u8{ connection_display.title(&facts[0].name), connection_display.title(&facts[1].name) }, facts[0..2]) |block, title, fact| {
+            try std.testing.expectEqualStrings(title, fields[block.first].label);
+            try std.testing.expectEqualStrings(fact.account.?.slice(), fields[block.first].value);
+            try std.testing.expectEqualStrings("5h 100%", fields[block.end - 1].right.?);
+            try std.testing.expect(fields[block.end - 1].right_attention);
+            try std.testing.expectEqual(if (width == 34) @as(usize, 2) else 1, block.end - block.first);
+        }
+        try std.testing.expectEqualStrings("work", fields[blocks[2].first].label);
+        try std.testing.expectEqualStrings("Work plan", fields[blocks[2].first].value);
+    }
+}
+
+test "Connections wrap a saved status before the widest ChatGPT title displaces another connection's label" {
+    const facts = [_]protocol.ConnectionFact{served("codex", "ChatGPT (device code)", .chatgpt_device, null)};
+    var saved: @import("host_start.zig").SavedConnections = .{ .len = 1 };
+    saved.entries[0] = .{ .name = connection.Name.parse("pty-gateway").?, .label = try .from("PTY Gateway"), .credential = .keyless, .revision = @splat(0) };
+    var entries: [projection.max_rows]projection.Row = undefined;
+    var rows: Rows = .{};
+    const fields = rows.build(projection.join(&entries, &saved, &facts), &.{}, 0, true, 40);
+    const block = rows.blocks()[1];
+    try std.testing.expectEqualStrings("PTY Gateway", fields[block.first].value);
+    try std.testing.expectEqual(null, fields[block.first].right);
+    try std.testing.expectEqualStrings("Saved, not active", fields[block.end - 1].right.?);
 }

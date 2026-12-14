@@ -1,3 +1,4 @@
+const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
@@ -70,8 +71,7 @@ fn signOutForRow(row: connection_projection.Row) ?SignOutTarget {
 
 fn pendingSignOut(target: SignOutTarget) []const u8 {
     return switch (target) {
-        .device_code => "Signing out locally from Codex",
-        .browser => "Signing out locally from ChatGPT",
+        inline else => |method| comptime "Signing out of " ++ method.provider().facts().sign_in_title.?,
     };
 }
 
@@ -156,7 +156,7 @@ pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     if (self.shown.open == .mcp) return .{ .title = self.mcp.title(), .leave = "esc" };
     if (self.startupModelOpen()) return .{ .title = "Choose model", .leave = "type a model ID · esc" };
     if (self.connection_editor) |editor| return .{ .title = editor.title(), .leave = "esc" };
-    if (self.connection_info) |*info| return .{ .title = if (info.confirm_sign_out != null) "Sign out?" else info.name.slice(), .leave = "esc" };
+    if (self.connection_info) |*info| return .{ .title = if (info.confirm_sign_out != null) "Sign out?" else connection_display.title(&info.name), .leave = "esc" };
     return if (self.shown.connectionsOpen() and self.drawn.live != 0) .{ .title = edges.title, .leave = "tab · esc" } else edges;
 }
 
@@ -841,7 +841,7 @@ const SignOutStatus = chatgpt_plan_login.Ended.Status;
 
 fn signOutWords(status: SignOutStatus, comptime name: []const u8) []const u8 {
     return switch (status) {
-        .cleared => name ++ " local sign-in cleared.",
+        .cleared => name ++ " cleared locally.",
         .absent => name ++ " was already signed out locally.",
         .unconfirmed => name ++ " revocation unconfirmed. Local sign-in cleared. Disconnect Rui in ChatGPT settings to end it there.",
         .unlocated => name ++ " local sign-in path unavailable.",
@@ -867,8 +867,7 @@ const LocalSignOut = union(enum) {
 
     fn note(target: SignOutTarget, status: SignOutStatus) []const u8 {
         return switch (target) {
-            .device_code => signOutWords(status, "Codex"),
-            .browser => signOutWords(status, "ChatGPT"),
+            inline else => |method| signOutWords(status, method.provider().facts().sign_in_title.?),
         };
     }
 
@@ -1182,7 +1181,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const live = self.liveButtons();
     self.drawn.live = live;
     const fields = if (list.len != 0 or self.fetched.facts != null or self.fetched.saved != null)
-        self.connection_rows.build(list, self.readNotes(loaded, &self.drawn.notes), if (self.fetched.facts) |snapshot| snapshot.now else self.clock(), caps.unicode)
+        self.connection_rows.build(list, self.readNotes(loaded, &self.drawn.notes), if (self.fetched.facts) |snapshot| snapshot.now else self.clock(), caps.unicode, ctx.max.width.?)
     else
         self.connection_rows.placeholder(&unavailable_rows);
     self.drawn.restart = self.restartView();
@@ -2729,7 +2728,7 @@ test "Connections Sign out confirms the drawn connection once and retains its re
     fixture.snapshot = .{ .facts = protocol.connectionsOfRoutes(.{ .codex = .unserved, .chatgpt = .chatgpt_plan, .openai = .unserved }), .now = 1 };
     try page.widget().handleEvent(&events, .tick);
     try press(&page, &events, vaxis.Key.enter);
-    try std.testing.expectEqualStrings("codex", page.edgeLabels().title);
+    try std.testing.expectEqualStrings(SignOutTarget.device_code.provider().facts().sign_in_title.?, page.edgeLabels().title);
 
     try clickSignOutControl(&page, &events, "Sign out");
     const question = try signOutPageText(&page, a);
@@ -2752,7 +2751,7 @@ test "Connections Sign out confirms the drawn connection once and retains its re
     try std.testing.expect(escape(&page));
     _ = try signOutPageText(&page, a);
     try press(&page, &events, vaxis.Key.enter);
-    try std.testing.expectEqualStrings("chatgpt", page.edgeLabels().title);
+    try std.testing.expectEqualStrings(SignOutTarget.browser.provider().facts().sign_in_title.?, page.edgeLabels().title);
     try clickSignOutControl(&page, &events, "Sign out");
     try std.testing.expectEqual(@as(usize, 1), fixture.sign_out_calls);
     page.updateConnections(.{ .signed_out = .{ .target = .browser, .result = .{ .browser = .revoked } } });
@@ -2769,7 +2768,7 @@ test "Connections Sign out confirms the drawn connection once and retains its re
     page.select(.connections);
     try press(&page, &events, vaxis.Key.enter);
     const reopened = try signOutPageText(&page, a);
-    try std.testing.expect(std.mem.indexOf(u8, reopened, "Codex local sign-in cleared.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reopened, LocalSignOut.note(.device_code, .cleared)) != null);
 }
 
 test "Connections Sign out keeps the browser action available after warnings and failures" {
