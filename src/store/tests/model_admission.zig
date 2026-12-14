@@ -2388,7 +2388,7 @@ test "settling a Bash result and admitting its continuation in one entry answers
         fn settle(storage: *Store, binding: ActionAttemptBinding, chained: bool, rerun: bool, faults: Faults) !Answer {
             var answered: Answer = .{ .outcome = null, .admitted = null, .failure = null, .fenced = false, .digest = undefined };
             if (chained) {
-                if (storage.settleActionAttemptAdmitting(binding, .succeeded, .{ .value = .{ .text = "done" } }, faults)) |settled| {
+                if (settle_admit.settleActionAttemptAdmitting(storage, binding, .succeeded, .{ .value = .{ .text = "done" } }, faults)) |settled| {
                     answered.outcome = settled.settlement.outcome;
                     answered.admitted = if (settled.admission) |admission| admission.permit.binding else null;
                 } else |err| answered.failure = err;
@@ -2404,3 +2404,4 @@ test "settling a Bash result and admitting its continuation in one entry answers
         }
     }.run);
 }
+const settle_admit = @import("../settle_admit.zig");

@@ -31,6 +31,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../Store.zig"),
         @embedFile("../access.zig"),
         @embedFile("../opening.zig"),
+        @embedFile("../settle_admit.zig"),
         @embedFile("../archive_tests.zig"),
         @embedFile("../pin_tests.zig"),
         @embedFile("../retry_tests.zig"),

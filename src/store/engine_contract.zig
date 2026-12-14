@@ -2146,7 +2146,7 @@ fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store
     const bash = if (direct) |launched| launched.permit.binding else (try storage.admitNextBash(capacity, 1234, .{}, &input)).?.permit.binding;
     _ = replies.keep(&input);
     sample.start();
-    const settled = try replies.keep(storage.settleActionAttemptAdmitting(bash, .succeeded, .{ .value = .{ .text = "Bash succeeded." } }, .{}));
+    const settled = try replies.keep(settle_admit.settleActionAttemptAdmitting(&storage, bash, .succeeded, .{ .value = .{ .text = "Bash succeeded." } }, .{}));
     try sample.stop(.settleActionAttemptAdmitting);
     meter.measured.set(.settleActionAttemptAdmitting, sample.measured.get(.settleActionAttemptAdmitting));
     try std.testing.expect(settled.settlement.outcome == .effect);
@@ -3745,3 +3745,4 @@ test "a Store never issues an identity again after a database team deletes each 
         }
     }.run);
 }
+const settle_admit = @import("settle_admit.zig");

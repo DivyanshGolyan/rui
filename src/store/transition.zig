@@ -343,7 +343,7 @@ fn drive(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
     while (true) switch (try T.step(t, &round, core.last)) {
         .round => |at| try runRound(T, core, at),
         .commit => if (T.commit == .none) unreachable else switch (round_order.ending(T.commit, .commit, .none)) {
-            .commit => return commitRun(T, t, core),
+            .commit => return commitRun(T, t, core, null),
             else => unreachable,
         },
         .done => |result| {
@@ -380,11 +380,7 @@ noinline fn runRound(comptime T: type, core: *CoreFor(T), at: T.rounds.At) !void
     core.last = at;
 }
 
-noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
-    return commitCarrying(T, t, core, null);
-}
-
-fn commitCarrying(comptime T: type, t: *T, core: *CoreFor(T), carry: ?*store_access.Carry) !T.Result {
+noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T), carry: ?*store_access.Carry) !T.Result {
     if (@FieldType(CoreFor(T), "reader") != void) std.debug.assert(core.reader.queued == 0);
     std.debug.assert(core.raw == null);
     const follow = if (comptime @hasDecl(T, "follow")) T.follow(t) else @as(?*store_access.Unfollowed, null);
@@ -476,11 +472,11 @@ fn driveHanding(comptime A: type, a: *A, core: *CoreFor(A), comptime B: type, li
     while (true) switch (try A.step(a, &round, core.last)) {
         .round => |at| try runRound(A, core, at),
         .commit => {
-            if (!A.handOff(a, link.b)) return commitRun(A, a, core);
+            if (!A.handOff(a, link.b)) return commitRun(A, a, core, null);
             link.handed = true;
             var carry = link.carry();
             const batches = core.writer.store.engine.batches();
-            const settled = commitCarrying(A, a, core, if (batches) &carry else null);
+            const settled = commitRun(A, a, core, if (batches) &carry else null);
             link.carried = carry.carried;
             if (settled) |_| {} else |_| link.handed = false;
             return settled;

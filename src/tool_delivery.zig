@@ -32,8 +32,8 @@ pub fn deliver(database: *store.Store, delivery: Delivery, code: store.ActionRes
     };
 }
 
-pub fn deliverContinuing(database: *store.Store, attempt: AttemptDelivery, code: store.ActionResolutionCode, value: Value, faults: store.Faults) !store.Store.SettledThenAdmitted {
-    return database.settleActionAttemptAdmitting(attempt.binding, code, .{ .value = value, .agents_md = attempt.agents_md }, faults);
+pub fn deliverContinuing(database: *store.Store, attempt: AttemptDelivery, code: store.ActionResolutionCode, value: Value, faults: store.Faults) !store.SettledThenAdmitted {
+    return store.settleActionAttemptAdmitting(database, attempt.binding, code, .{ .value = value, .agents_md = attempt.agents_md }, faults);
 }
 
 test "core runners use the shared settlement boundary" {

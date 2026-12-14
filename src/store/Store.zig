@@ -893,7 +893,11 @@ pub const Store = struct {
         return &owned.queue;
     }
 
-    fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
+    pub fn releaseScratch(self: *Store) void {
+        self.scratch_use = .none;
+    }
+
+    pub fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
         std.debug.assert(self.queue().owned());
         std.debug.assert(self.scratch_use == .none or self.scratch_use == use);
         self.scratch_use = use;
@@ -1721,7 +1725,7 @@ pub const Store = struct {
         return self.watchedFrom(try self.admitModelAttemptHeld(admission_kind, faults, start, preparation));
     }
 
-    fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
+    pub fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
         var admission = result orelse return null;
         if (admission.watch) |*watch| watch.generation = self.recordedGeneration();
         return admission;
@@ -1980,7 +1984,7 @@ pub const Store = struct {
         text: []const u8,
         parts: @import("../InputCapture.zig").Loan,
 
-        fn save(value: ActionValue, saving: *content_parts.Saving) !void {
+        pub fn save(value: ActionValue, saving: *content_parts.Saving) !void {
             saving.* = try .init(switch (value) {
                 .text => |text| .{ .text = .{ .slice = text } },
                 .parts => |captured| .{ .captured = captured },
@@ -2024,54 +2028,6 @@ pub const Store = struct {
         };
         var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
         return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant }, faults);
-    }
-
-    pub const SettledThenAdmitted = struct { settlement: ActionSettlement, admission: ?AttemptAdmission };
-
-    pub fn settleActionAttemptAdmitting(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !SettledThenAdmitted {
-        var settled = try self.queue().write(settleActionAttemptAdmittingHeld, .{ self, binding, code, result, faults });
-        settled.admission = self.watchedFrom(settled.admission);
-        return settled;
-    }
-
-    fn settleActionAttemptAdmittingHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !SettledThenAdmitted {
-        comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
-        const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
-        defer self.scratch_use = .none;
-        try result.value.save(saving);
-        const text = switch (result.value) {
-            .text => |text| text,
-            .parts => &.{},
-        };
-        const Admit = model_admission_domain.AdmitModel;
-        const pages = @import("../os/pages.zig");
-        const preparation = try pages.Mapped(model_admission_domain.AdmissionPreparation).map();
-        defer preparation.unmap();
-        preparation.value.init();
-        defer preparation.value.deinit();
-        const admission_scratch = try pages.Mapped(Admit.Scratch).map();
-        defer admission_scratch.unmap();
-        const entry = try enter(self, .fromControl(faults.control_trace));
-        defer entry.release();
-        var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
-        var settling: action_domain.SettleAttempt = .{ .input = .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant } };
-        var admit: Admit = .{ .input = .{
-            .entry = &entry,
-            .kind = .tool_continuation,
-            .pressure = .weighed,
-            .preparation = preparation.value,
-            .faults = faults,
-            .start = null,
-            .scratch = admission_scratch.value,
-        } };
-        const chained = try entry.finishTransaction(action_domain.SettleAttempt.Ordinary, faults, transition.runChained(&entry, action_domain.SettleAttempt, &settling, Admit, &admit, faults));
-        const then = chained.then orelse return .{ .settlement = chained.settled, .admission = null };
-        const admission = entry.finishTransaction(Ordinary.none || error{ CompactionDue, FloorPreparationRequired }, faults, then) catch |err| switch (err) {
-            error.CompactionDue, error.FloorPreparationRequired => null,
-            else => return err,
-        };
-        if (preparation.value.phase == .weighing) return .{ .settlement = chained.settled, .admission = null };
-        return .{ .settlement = chained.settled, .admission = admission };
     }
 
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {

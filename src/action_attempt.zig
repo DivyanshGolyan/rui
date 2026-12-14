@@ -71,7 +71,7 @@ pub const Resolution = union(enum) {
 
 pub const Delivered = enum { delivered, session_stop, lost, fenced };
 
-pub const Continued = struct { delivered: Delivered, admission: @FieldType(store.Store.SettledThenAdmitted, "admission") = null };
+pub const Continued = struct { delivered: Delivered, admission: @FieldType(store.SettledThenAdmitted, "admission") = null };
 
 pub const Launch = union(enum) {
     started,
@@ -194,12 +194,12 @@ pub const Attempt = struct {
         return settleBinding(self.parts, self.labels, self.binding, self.token, resolution);
     }
 
-    pub fn settleContinuing(self: *Attempt, resolution: Resolution) Continued {
+    pub fn settleContinuing(self: *Attempt, resolution: Resolution, continuing: bool) Continued {
         const result = switch (resolution) {
             .result => |value| value,
             .text, .fence => return .{ .delivered = self.settle(resolution) },
         };
-        return deliver(self.parts, self.binding, self.token, result.code, result.value, result.agents_md, result.retained, self.labels.result, true);
+        return deliver(self.parts, self.binding, self.token, result.code, result.value, result.agents_md, result.retained, self.labels.result, continuing);
     }
 
     pub fn handToServer(self: *Attempt, handle: store.ServerTaskHandle) !Closing {
@@ -248,7 +248,7 @@ fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?executio
     if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return .{ .delivered = .lost };
     const attempt: tool_delivery.AttemptDelivery = .{ .binding = binding, .agents_md = agents_md };
     const faults = parts.probes.storeFaults(.action_result);
-    const settled: store.Store.SettledThenAdmitted = if (continuing)
+    const settled: store.SettledThenAdmitted = if (continuing)
         tool_delivery.deliverContinuing(parts.store, attempt, code, value, faults) catch |err| return .{ .delivered = fenceAt(parts, phase, .{ .store = err }) }
     else
         .{ .settlement = (tool_delivery.deliver(parts.store, .{ .attempt = attempt }, code, value, faults) catch |err| return .{ .delivered = fenceAt(parts, phase, .{ .store = err }) }).attempt, .admission = null };
