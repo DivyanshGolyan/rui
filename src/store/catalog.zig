@@ -108,6 +108,7 @@ pub const Table = struct {
     primary_key: []const []const u8,
     uniques: []const []const []const u8 = &.{},
     foreign_keys: []const ForeignKey = &.{},
+    owned_through: []const ForeignKey = &.{},
     checks: []const r.Expr = &.{},
     relation_checks: []const struct { name: []const u8, rule: r.Expr } = &.{},
     without_rowid: bool = false,
@@ -475,7 +476,7 @@ const written_tables = blk: {
                 .{ .name = "context_base_operation", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
-            .foreign_keys = &.{references("session_ref", "session", session_reference)},
+            .owned_through = &.{references("session_ref", "session", session_reference)},
         },
         .{
             .name = "command",
@@ -913,8 +914,8 @@ const written_tables = blk: {
                 .{ .name = "extras_content_id", .type = .int },
             },
             .primary_key = &.{ "operation_id", "item_ordinal", "part_ordinal" },
+            .owned_through = &.{references("operation_id", "model_call", &.{"operation_id"})},
             .foreign_keys = &.{
-                references("operation_id", "model_call", &.{"operation_id"}),
                 references("text_content_id", "content", content_reference),
                 references("extras_content_id", "content", content_reference),
             },
@@ -932,7 +933,7 @@ const written_tables = blk: {
                 .{ .name = "item_parts", .text_role = .content, .type = .{ .text = .{ .min = 2, .max = 4096 } } },
             },
             .primary_key = &.{ "operation_id", "item_ordinal", "first_ordinal" },
-            .foreign_keys = &.{references("operation_id", "model_call", &.{"operation_id"})},
+            .owned_through = &.{references("operation_id", "model_call", &.{"operation_id"})},
             .without_rowid = true,
         },
         .{

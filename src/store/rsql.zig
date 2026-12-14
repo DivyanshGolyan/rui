@@ -877,7 +877,7 @@ pub const schema = struct {
         var changed = true;
         while (changed) {
             changed = false;
-            for (tables, &found) |table, *columns| for (table.foreign_keys) |key| {
+            for (tables, &found) |table, *columns| for (table.foreign_keys ++ table.owned_through) |key| {
                 const target = found[tableAt(key.references)];
                 for (key.columns, key.referenced) |column, referenced| {
                     if (!named(target, referenced) or named(columns.*, column)) continue;
@@ -902,7 +902,7 @@ pub const schema = struct {
         var changed = true;
         while (changed) {
             changed = false;
-            for (tables, &result) |table, *owner| if (owner.* == null) for (table.foreign_keys) |key| {
+            for (tables, &result) |table, *owner| if (owner.* == null) for (table.foreign_keys ++ table.owned_through) |key| {
                 const parent = result[tableAt(key.references)] orelse continue;
                 if (parent != .sessions and parent != .parent) continue;
                 owner.* = .parent;
@@ -952,7 +952,7 @@ pub const schema = struct {
     }
 
     pub fn referencesOf(comptime table: []const u8) []const statement_inputs.ForeignKey {
-        return comptime tables[tableAt(table)].foreign_keys;
+        return comptime tables[tableAt(table)].foreign_keys ++ tables[tableAt(table)].owned_through;
     }
 
     pub fn carriesSessions(comptime table: []const u8) bool {
