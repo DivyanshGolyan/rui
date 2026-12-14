@@ -610,24 +610,44 @@ fn PlanReader(comptime T: type) type {
     };
 }
 
+pub fn WriteRows(comptime statements: anytype) type {
+    var types: [statements.len]type = undefined;
+    for (statements, &types) |S, *Row| Row.* = if (store_access.HeadChange.isStatement(S)) ?store_access.HeadChange else ?S.Args.Row;
+    return @Tuple(&types);
+}
+
 pub fn Plan(comptime T: type) type {
     const lookups = if (@hasDecl(T, "lookups")) T.lookups else .{};
+    const Head = store_access.HeadChange;
+    const moves = comptime blk: {
+        @setEvalBranchQuota(2_000_000);
+        var changes = false;
+        var reconciles = false;
+        for (T.writes) |S| {
+            if (S == Head.AdmissionStatement) reconciles = true;
+            if (@import("domain/session_obligation.zig").moves(S.sql)) changes = true;
+        }
+        if (changes and !reconciles) @compileError("a plan cannot write an obligation input without reconciling Session obligations");
+        break :blk changes;
+    };
     comptime {
-        @setEvalBranchQuota(1_000_000);
-        rsql.checkPlanRead(T.Read, T.writes);
-        for (T.writes) |S| if (@import("domain/session_obligation.zig").moves(S.sql))
-            @compileError("a plan cannot write an obligation input without reconciling Session obligations: " ++ S.sql);
-        for (lookups) |S| rsql.checkPlanRead(S, T.writes);
+        @setEvalBranchQuota(10_000_000);
+        const writes = T.writes ++ if (moves) .{Head.ObligationStatement} else .{};
+        rsql.checkPlanRead(T.Read, writes);
+        for (lookups) |S| rsql.checkPlanRead(S, writes);
     }
     return struct {
         const Self = @This();
-        const Writer = store_access.AccessOn(pathOf(T), .write, error{SetCountMiss});
-        pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure };
+        const Guards = error{SetCountMiss} || if (@hasDecl(T, "Guards")) T.Guards else error{};
+        const Writer = store_access.AccessOn(pathOf(T), .write, Guards);
+        const Deferred = if (@hasDecl(T, "Deferred")) T.Deferred else noreturn;
+        pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure, deferred: Deferred };
         pub const Answer = struct {
-            verdict: union(enum) { committed: T.Result, declined, gone, failed: (T.Failure || error{ InvalidSession, SetCountMiss, StatementFailed, TooManyLookupKeys }) },
+            verdict: union(enum) { committed: T.Result, declined, gone, deferred: Deferred, failed: (T.Failure || Guards || error{ InvalidSession, StatementFailed, TooManyLookupKeys }) },
             effect: ?T.Effect = null,
         };
         pub const Options = struct {
+            first_read: ?*const T.Read.Row = null,
             cap: usize = cohort_max,
             credit: usize = cohort_max,
             before_commit: ?anyerror = null,
@@ -644,6 +664,7 @@ pub fn Plan(comptime T: type) type {
         lookup_rows: LookupRows,
         answers: [rsql.HeadsRead.capacity]Answer,
         lists: Lists,
+        obligations: if (moves) Head.ObligationStatement.Args.Buffer else void,
 
         const Lists = blk: {
             var types: [T.writes.len]type = undefined;
@@ -665,11 +686,7 @@ pub fn Plan(comptime T: type) type {
             for (lookups, &types) |S, *Match| Match.* = Matching(S.Row);
             break :blk @Tuple(&types);
         };
-        pub const Writes = blk: {
-            var types: [T.writes.len]type = undefined;
-            for (T.writes, &types) |S, *Row| Row.* = if (S == store_access.HeadChange.Statement) ?store_access.HeadChange else ?S.Args.Row;
-            break :blk @Tuple(&types);
-        };
+        pub const Writes = WriteRows(T.writes);
 
         fn read(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, writer: *Writer) !void {
             var keys: T.Read.Args.Buffer = .{};
@@ -709,41 +726,77 @@ pub fn Plan(comptime T: type) type {
         }
 
         fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer) !bool {
-            try plan.read(entry, inputs, writer);
+            if (options.first_read) |row| {
+                std.debug.assert(inputs.len == 1 and row.id == inputs[0].id and std.mem.eql(u8, &row.head.ref, &inputs[0].session));
+                plan.found[0] = row.*;
+                plan.answers[0] = .{ .verdict = .gone };
+            } else try plan.read(entry, inputs, writer);
             if (builtin.is_test) if (options.testing) |hook| try hook.afterRead(hook.context, inputs);
+            var counts: [T.writes.len]u64 = @splat(0);
+            var unknown: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty;
+            if (moves) plan.obligations = .{};
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
-                const row = plan.found[i] orelse continue;
+                const row = if (plan.found[i]) |*found| found else continue;
                 const head = writer.heads_read.?.find(&row.head.ref);
-                const decision = if (lookups.len == 0) T.decide(&row, input, head) else T.decide(&row, input, head, plan.matches(input.id));
+                const decision = if (lookups.len == 0) T.decide(row, input, head) else T.decide(row, input, head, plan.matches(input.id));
                 switch (decision) {
                     .gone => answer.* = .{ .verdict = .gone },
                     .declined => answer.* = .{ .verdict = .declined },
+                    .deferred => |reason| if (Deferred != noreturn) {
+                        answer.* = .{ .verdict = .{ .deferred = reason } };
+                        if (i == 0) return false;
+                    } else unreachable,
                     .failed => |err| answer.* = .{ .verdict = .{ .failed = err } },
                     .proceed => |decided| {
                         var values = decided;
                         if (comptime @hasField(T.Values, "contents")) try values.contents.save(writer);
                         var issued: T.Identities = undefined;
                         inline for (comptime std.meta.fieldNames(T.Identities)) |name| {
-                            @field(issued, name) = try writer.identity(@field(store_core.Identity, name));
+                            @field(issued, name) = if (@FieldType(T.Identities, name) == ?u64 and !T.needsIdentity(&values, name)) null else try writer.identity(@field(store_core.Identity, name));
                         }
                         entry.store.touchedSessions().touch(&row.head.ref, row.head.workspace_key.get());
-                        const writes = T.rows(&values, issued);
-                        inline for (writes, T.writes, 0..) |item, S, w| if (item) |value| {
-                            if (S == store_access.HeadChange.Statement) value.append(&plan.lists[w], writer.heads_read.?) else plan.lists[w].add(value);
+                        const batch = if (@hasDecl(T, "collect")) try T.collect(&values, issued, head) else .{
+                            .rows = T.rows(&values, issued),
+                            .counts = @as([T.writes.len]u64, @splat(1)),
+                            .result = T.result(values),
+                            .effect = T.effect(input, issued),
                         };
-                        answer.* = .{ .verdict = .{ .committed = T.result(values) }, .effect = T.effect(input, issued) };
+                        var reconciled = false;
+                        inline for (batch.rows, T.writes, 0..) |item, S, w| if (item) |value| {
+                            counts[w] = try std.math.add(u64, counts[w], batch.counts[w]);
+                            writer.stageRow(S, &plan.lists[w], value, batch.counts[w], inputs.len == 1);
+                            if (comptime Head.isStatement(S)) {
+                                if (moves) {
+                                    writer.openedCall(value.opened_call);
+                                    reconciled = true;
+                                    switch (value.obligation()) {
+                                        .unchanged => {},
+                                        .changed => |change| plan.obligations.add(change),
+                                        .unknown => unknown.set(i),
+                                    }
+                                }
+                            }
+                        };
+                        if (moves and !reconciled) return error.CorruptStore;
+                        answer.* = .{ .verdict = .{ .committed = batch.result }, .effect = batch.effect };
                     },
                 }
             }
             inline for (T.writes, 0..) |S, w| {
                 const list = &plan.lists[w];
                 if (list.count != 0) {
-                    if (S == store_access.HeadChange.Statement) writer.writeHeads(list) else writer.writeCount(S, list.args(), list.count);
+                    if (comptime Head.isStatement(S)) writer.writeHeads(list) else writer.writeCount(S, list.args(), counts[w]);
                 }
             }
+            if (moves) {
+                const list = &plan.obligations;
+                if (list.count != 0) writer.writeCount(Head.ObligationStatement, list.args(), list.count);
+                var it = unknown.iterator(.{});
+                while (it.next()) |i| writer.obligationsChanged(plan.found[i].?.head);
+            }
             if (writer.phase == .lazy) return false;
-            try writer.run();
+            try writer.stepQueued();
             if (options.before_commit) |fault| return fault;
             return true;
         }
@@ -784,20 +837,26 @@ pub fn Plan(comptime T: type) type {
                 for (selected.slice(), 0..) |index, i| plan.inputs[i] = inputs[index];
                 @memset(plan.found[0..selected.len], null);
                 inline for (0..T.writes.len) |w| plan.lists[w] = .{};
-                var writer = Writer.open(entry);
+                var writer = if (attempt == 0 and options.first_read != null) Writer.openKeepingHeads(entry) else Writer.open(entry);
+                var current = options;
+                if (attempt != 0) current.first_read = null;
                 defer writer.deinit();
-                const save = plan.stage(entry, plan.inputs[0..selected.len], options, &writer) catch |err| {
+                const save = plan.stage(entry, plan.inputs[0..selected.len], current, &writer) catch |err| {
                     try writer.abandon(options.faults);
-                    switch (err) {
-                        error.SetCountMiss, error.StatementFailed => |failure| {
-                            if (attempt == 0) continue;
-                            answers[selected.indices[0]] = .{ .verdict = .{ .failed = failure } };
-                            return selected;
-                        },
-                        else => return err,
-                    }
+                    if (err != error.StatementFailed and !store_core.Ordinary.contains(Guards, err)) return err;
+                    if (attempt == 0) continue;
+                    const answer = &answers[selected.indices[0]];
+                    answer.* = .{ .verdict = .{ .failed = @errorCast(err) } };
+                    if (@hasDecl(T, "refused")) answer.effect = T.refused(err, &plan.answers[0]);
+                    return selected;
                 };
-                if (save) try writer.end(options.faults, writer.commit());
+                if (save) {
+                    if (comptime @hasDecl(T, "follow")) {
+                        const follow = T.follow(plan.inputs[0], &plan.answers[0]);
+                        defer T.followed(follow, &plan.answers[0]);
+                        try writer.end(options.faults, writer.commitFollowed(follow));
+                    } else try writer.end(options.faults, writer.commit());
+                }
                 for (selected.slice(), 0..) |index, i| answers[index] = plan.answers[i];
                 return selected;
             }

@@ -1961,6 +1961,7 @@ pub const Store = struct {
             for (selected.slice()) |i| {
                 const at = free[i];
                 switch (answers[i].verdict) {
+                    .deferred => unreachable,
                     .committed => |launch| admissions.answers[at] = try launch.admit(inputs[i], admissions.outs[at]),
                     .declined => {},
                     .failed => |err| return err,
@@ -3169,7 +3170,7 @@ pub const Ordinary = struct {
         }
     }
 
-    fn contains(comptime Set: type, err: anyerror) bool {
+    pub fn contains(comptime Set: type, err: anyerror) bool {
         inline for (@typeInfo(Set).error_set.error_names.?) |name| {
             if (err == @field(anyerror, name)) return true;
         }
