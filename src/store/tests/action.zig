@@ -721,7 +721,7 @@ test "runner action seam covers selection admission input settlement stop and re
                 break :blk out;
             };
             const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
-            const write_rounds: u64 = if (case.rerun) 4 else 2;
+            const attempts: u64 = if (case.rerun) 2 else 1;
             inline for (.{ .bash, .mcp, .read_image, .github_pr_watch, .timer }) |runner| {
                 for (0..4) |scenario| {
                     var tmp = std.testing.tmpDir(.{});
@@ -810,7 +810,7 @@ test "runner action seam covers selection admission input settlement stop and re
                     } else if (scenario == 3) {
                         const resolve_rounds = storage.testing_content_work.rounds;
                         try storage.resolveAction(selected, .spawn_failed, expected_text, .{});
-                        if (runner == .bash) try std.testing.expectEqual(resolve_rounds + write_rounds, storage.testing_content_work.rounds);
+                        if (runner == .bash) try std.testing.expectEqual(resolve_rounds + 2 * attempts, storage.testing_content_work.rounds);
                     } else {
                         if (runner == .bash) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
                         const admission_rounds = storage.testing_content_work.rounds;
@@ -820,7 +820,7 @@ test "runner action seam covers selection admission input settlement stop and re
                         else
                             (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                         const redo_finds_oldest_bash: u64 = @intFromBool(case.rerun);
-                        if (runner == .bash) try std.testing.expectEqual(admission_rounds + write_rounds + redo_finds_oldest_bash, storage.testing_content_work.rounds);
+                        if (runner == .bash) try std.testing.expectEqual(admission_rounds + attempts * shared_fixtures.round_budgets.get(.admitBash) + redo_finds_oldest_bash, storage.testing_content_work.rounds);
                         try std.testing.expectEqual(selected.action_id, binding.action_id);
                         if (runner != .bash) try storage.readActionExecutionInput(runner, binding, &input);
                         try std.testing.expectEqualDeep(binding, input.binding);
