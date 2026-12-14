@@ -1037,12 +1037,27 @@ pub const SettingsRead = struct {
         out.session_affinity = hash.finalResult()[0..16].*;
     }
 
+    fn keepStoredBoundary(read: *SettingsRead) error{CorruptStore}!bool {
+        const view = read.view;
+        const known = known: {
+            const row = try read.stored.boundary() orelse break :known false;
+            try keepOutputBoundary(view, &row, requestBinding(read.out), .oracle);
+            break :known view.compound_inputs != null and read.stored.declaresKnown(view.tool_set_id, declarationAnchor(keysOf(view)));
+        };
+        if (known) return true;
+        view.output_frontier = 0;
+        view.compound_inputs = null;
+        view.outputs_validated = false;
+        view.current_declares = true;
+        return false;
+    }
+
     pub fn settle(read: *SettingsRead) !void {
         const view = read.view;
         _ = try model_settlement_domain.attemptKindOf(read.standing, view.binding);
         const count = if (read.first) read.initial.count else read.repeat.count;
         if (!try count.found()) return error.CorruptStore;
-        if (read.first and !try keepStoredBoundary(view, &read.stored, requestBinding(read.out))) {
+        if (read.first and !try read.keepStoredBoundary()) {
             if (read.ahead) |*ahead| {
                 ahead.batch.discard(view);
                 dropReadAhead(view);
@@ -1199,7 +1214,7 @@ const selected_base_sql = "CASE WHEN state.context_base_position=0 THEN NULL " +
 const anchor_sql = "(SELECT CASE WHEN count(*)=1 AND count(bag.content_id)=1 THEN min(anchor.session_position) END " ++
     "FROM model_output_item anchor @index(model_output_compaction_anchor) " ++
     content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)") ++
-    "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base") ++ ")";
+    "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base", null) ++ ")";
 
 const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("r")), "base.history_floor", "o.history_floor");
 const first_message_sql = "CASE WHEN coalesce(o.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
@@ -1207,7 +1222,7 @@ const first_message_sql = "CASE WHEN coalesce(o.history_floor,base.history_floor
 
 fn boundaryColumns(comptime compound: []const u8) []const u8 {
     return "o.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
-        "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
+        "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", null) ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
         "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
         first_message_sql ++ " AS first_message," ++ compound ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("o.session_ref", "o.tool_set_id", "o.admission_position", "0") ++ ") AS declares_after_previous," ++
@@ -1232,7 +1247,7 @@ const base_revision_join = "LEFT JOIN session_revision base_revision ON base_rev
 const base_oracle_sql = if (@import("builtin").is_test) "CASE WHEN state.context_base_position=0 THEN NULL ELSE " ++ saved_base_sql ++ " END" else "NULL";
 
 const stored_boundary_columns = "o.admission_position,state.context_base_position AS stored_base," ++ base_oracle_sql ++ " AS oracle_base,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
-    "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.joinedHostWroteSql("base", "base_revision") ++ " AS base_host," ++
+    "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", "base_revision") ++ " AS base_host," ++
     replay_wire.operationBindingAsSql("base_revision", "base") ++ ",CASE WHEN bag.content_id IS NOT NULL THEN anchor.session_position END AS anchor_position," ++
     first_message_sql ++ " AS first_message," ++ compound_oracle_sql ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
     "(SELECT previous.tool_set_id FROM model_call previous @index(model_call_admission) WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position" ++
@@ -1243,7 +1258,7 @@ const stored_boundary_columns = "o.admission_position,state.context_base_positio
 const stored_boundary_joins = "LEFT JOIN model_call base ON base.operation_id=state.context_base_operation AND base.admission_position<o.admission_position AND base.purpose=1 AND " ++
     store_schema.resolutionIs("base.resolution_code", .compacted) ++ " " ++ base_revision_join ++
     "LEFT JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=base.operation_id AND anchor.item_kind=" ++
-    compaction_writer.joinedItemKindSql("base", "base_revision") ++ " " ++ content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)");
+    compaction_writer.itemKindSql("base", "base_revision") ++ " " ++ content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)");
 
 const StoredBoundary = struct {
     admission_position: rsql.Positive,
@@ -1328,20 +1343,6 @@ const output_boundary = rsql.Read(.{
     }, Boundary),
     .cardinality = .each,
 });
-
-fn keepStoredBoundary(view: *RequestPage, stored: *const StoredBoundary, request: replay_binding.Binding) error{CorruptStore}!bool {
-    const known = known: {
-        const row = try stored.boundary() orelse break :known false;
-        try keepOutputBoundary(view, &row, request, .oracle);
-        break :known view.compound_inputs != null and stored.declaresKnown(view.tool_set_id, declarationAnchor(keysOf(view)));
-    };
-    if (known) return true;
-    view.output_frontier = 0;
-    view.compound_inputs = null;
-    view.outputs_validated = false;
-    view.current_declares = true;
-    return false;
-}
 
 fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.Binding, compound: Compound) error{CorruptStore}!void {
     const parts_before = if (row.first_parts) |first| first != 0 and first < row.admission_position.get() else true;
