@@ -336,7 +336,6 @@ pub const Adjacent = struct {
     boundary: ?u16 = null,
 
     pub fn step(self: *Adjacent, parser: *Parser, offset: u16, input: Input, delimiter: bool) ?u16 {
-        if (offset == TerminalText.max_link_bytes) return self.boundary orelse if (delimiter) offset else null;
         if (self.label) |start| {
             switch (parser.step(offset - start, input)) {
                 .match => return start,

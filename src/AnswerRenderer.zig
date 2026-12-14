@@ -768,9 +768,15 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
                 try self.finishBare(end);
                 return self.prose(byte);
             }
-            if (self.link == .bare and self.link_len == TerminalText.max_link_bytes) return self.dropLink(byte);
+            if (self.link_len == self.held.len) {
+                if (self.adjacent.boundary) |end| {
+                    try self.finishBare(end);
+                    return self.prose(byte);
+                }
+                if (self.link == .bare) return self.dropLink(byte);
+            }
             if (self.link == .local and ((self.link_len == 1 and ((self.held[0] == '~' and byte != '/') or
-                (self.held[0] == '/' and byte == '/'))) or self.link_len == TerminalText.max_link_bytes))
+                (self.held[0] == '/' and byte == '/'))) or self.link_len == self.held.len))
             {
                 try self.literalLink(.local_literal);
                 _ = self.inline_state.step(.{ .literal_byte = byte }, "");
@@ -1759,6 +1765,22 @@ test "content_link_render bare candidates retain brackets without consuming adja
         try expectSplitRendering(case[0], case[1]);
         try expectSplitRendering(case[0] ++ "[next](https://next.test)", case[1] ++ next);
         try expectSplitRendering(case[0] ++ "[two words](/x)", case[1] ++ comptime linked("file:///x", "two words"));
+    }
+}
+
+test "content_link_render adjacent Markdown has its own length budget" {
+    const limit = TerminalText.max_link_bytes;
+    const next = comptime linked("file:///x", "next link");
+    const short = comptime linked("file:///x", "next");
+    inline for (.{ 0, 3, 9 }) |spare| {
+        const url = "https://x/" ++ @as([limit - "https://x/".len - spare]u8, @splat('a'));
+        const path = "/" ++ @as([limit - "file:///".len - spare]u8, @splat('a'));
+        try expectRendered(url ++ "[next](/x)", comptime linked(url, url) ++ short);
+        try expectRendered(path ++ "[next](/x)", comptime linked("file://" ++ path, path) ++ short);
+        try expectRendered(url ++ "[next link](/x)", comptime linked(url, url) ++ next);
+        try expectRendered(path ++ "[next link](/x)", comptime linked("file://" ++ path, path) ++ next);
+        try expectRendered(url ++ "[123456789]", url ++ "[123456789]");
+        try expectRendered(path ++ "[123456789]", path ++ "[123456789]");
     }
 }
 
