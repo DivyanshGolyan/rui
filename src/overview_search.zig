@@ -86,7 +86,7 @@ pub const Event = union(enum) {
     typed: struct { text: []const u8, cursor: usize },
     key: Action,
     choose: Choice,
-    viewport: struct { top: usize, height: usize },
+    remaining: usize,
     answered: struct { work: Work, answer: Answer, at_ms: u64 = 0, upgrading: bool = false },
     retry,
     take_work,
@@ -210,7 +210,7 @@ pub const Search = struct {
                     }
                 }
             },
-            .viewport => |viewport| if (self.opened and viewport.top + viewport.height + 4 >= self.count * 2) {
+            .remaining => |count| if (self.opened and count <= 4) {
                 self.phase = self.more();
             },
             .answered => |answered| {
@@ -483,7 +483,7 @@ test "typing keeps the last query's rows on screen until the new query's first a
         for (case.shown, shown.rows) |want, got| try std.testing.expectEqual(want.target, got.target);
         try std.testing.expectEqual(@as(?usize, if (case.shown.len == 0) null else 0), shown.selected);
         if (case.answer == null) {
-            _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
+            _ = search.step(.{ .remaining = 0 });
             try std.testing.expect(search.step(.take_work).work == null);
         }
     }
@@ -556,19 +556,19 @@ test "overview search keeps distinct sessions across evicted pages and caps resu
         try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
         if (page == 3) {
             _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[15].target } });
-            _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
+            _ = search.step(.{ .remaining = 0 });
             work = search.step(.take_work).work.?;
             try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{first}, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
             try std.testing.expectEqual(@as(usize, 48), search.presentation().?.rows.len);
             work = search.step(.take_work).work.?;
         } else if (page + 1 < session_limit / rows.len) {
             _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[15].target } });
-            _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
+            _ = search.step(.{ .remaining = 0 });
             work = search.step(.take_work).work.?;
         }
     }
     try std.testing.expect(search.presentation().?.limited);
-    _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
+    _ = search.step(.{ .remaining = 0 });
     try std.testing.expect(search.step(.take_work).work == null);
     _ = search.step(.{ .key = .refresh });
     try std.testing.expect(search.presentation().?.limited);
@@ -614,12 +614,14 @@ test "overview search keeps the selected target when paging evicts rows" {
     for (&rows, 0..) |*row, index| {
         row.* = .{ .target = .{ .session = std.fmt.bytesToHex([_]u8{ @intCast(index), 0, 0 }, .lower), .position = index + 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
     }
-    try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
-    _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
+    try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = true } } } }).accepted);
+    _ = search.step(.{ .remaining = 0 });
     try std.testing.expect(search.step(.take_work).work == null);
     _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[63].target } });
     try std.testing.expectEqual(rows[63].destination(), search.step(.take_target).target.?);
-    _ = search.step(.{ .viewport = .{ .top = 999, .height = 1 } });
+    _ = search.step(.{ .remaining = 5 });
+    try std.testing.expect(search.step(.take_work).work == null);
+    _ = search.step(.{ .remaining = 4 });
     try std.testing.expect(search.step(.take_work).work != null);
     const shown = search.presentation().?;
     try std.testing.expectEqual(@as(usize, 48), shown.rows.len);
