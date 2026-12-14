@@ -1,5 +1,6 @@
 const std = @import("std");
 const Editor = @import("DraftEditor.zig");
+const keypress = @import("keypress.zig");
 const keymap = @import("keymap.zig");
 const slash_commands = @import("slash_commands.zig").conversation;
 const draft_recall = @import("draft_recall.zig");
@@ -69,6 +70,7 @@ pub const Landing = union(enum) {
     show: Found,
 };
 
+const Position = struct { length: usize, cursor: usize };
 const Stash = struct { bytes: [capacity]u8, length: usize, cursor: usize, images: Images };
 
 banks: [2][capacity]u8 = undefined,
@@ -78,6 +80,9 @@ drafts: draft_loan.State = .{},
 recall: draft_recall.Recall = .{},
 revision: u64 = 0,
 stash: ?Stash = null,
+undo_bytes: [capacity]u8 = undefined,
+undo_position: ?Position = null,
+paste_start: ?Position = null,
 
 pub fn init(self: *Self) void {
     self.* = .{};
@@ -136,7 +141,9 @@ fn tracked(self: *Self, comptime Outcome: type, comptime method: anytype, args: 
     const current = &self.editors[self.drafts.bank()];
     const edits = current.edits;
     const outcome = @call(.auto, method, .{current} ++ args);
-    if (current.edits != edits) self.changed();
+    if (current.edits != edits) {
+        if (current.pasting()) self.noteEdit() else self.changed();
+    }
     return outcome;
 }
 
@@ -187,14 +194,64 @@ pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void
 }
 
 pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, admits: Admits) Event(@TypeOf(keys).Action) {
+    if (event == .key_press and !pasting) {
+        if (self.isPasting()) {
+            _ = self.editor().blur();
+            self.finishPaste();
+        }
+        const key = event.key_press;
+        if (keypress.composerUndo(key)) return .{ .editor = self.undo() };
+        if (key.mods.ctrl) switch (keypress.classify(key)) {
+            .edit => |edit| switch (edit) {
+                .delete_to_line_start, .delete_to_line_end, .delete_word => return self.kill(keys, event, admits),
+                else => {},
+            },
+            else => {},
+        };
+    }
     if (event == .paste_start) {
+        self.finishPaste();
         _ = self.recall.update(.paste_started);
         self.settle();
+        const draft = self.composition();
+        self.paste_start = .{ .length = draft.bytes.len, .cursor = draft.cursor };
     }
     const outcome = self.tracked(keymap.Outcome(@TypeOf(keys).Action), Editor.appEvent, .{ keys, event, pasting });
-    if (outcome == .action and self.images().len != 0 and event == .key_press and @import("keypress.zig").named(event.key_press) == .ctrl_d)
+    if (event == .paste_end or event == .focus_out) self.finishPaste();
+    if (outcome == .action and self.images().len != 0 and event == .key_press and keypress.named(event.key_press) == .ctrl_d)
         return .{ .editor = .none };
     return self.accept(@TypeOf(keys).Action, outcome, admits);
+}
+
+fn kill(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, admits: Admits) Event(@TypeOf(keys).Action) {
+    const before = self.composition();
+    var scratch: [capacity]u8 = undefined;
+    @memcpy(scratch[0..before.bytes.len], before.bytes);
+    const outcome = self.tracked(keymap.Outcome(@TypeOf(keys).Action), Editor.appEvent, .{ keys, event, false });
+    if (self.composition().bytes.len < before.bytes.len) {
+        @memcpy(self.undo_bytes[0..before.bytes.len], scratch[0..before.bytes.len]);
+        self.undo_position = .{ .length = before.bytes.len, .cursor = before.cursor };
+    }
+    return self.accept(@TypeOf(keys).Action, outcome, admits);
+}
+
+fn finishPaste(self: *Self) void {
+    const start = self.paste_start orelse return;
+    self.paste_start = null;
+    const bytes = self.composition().bytes;
+    if (bytes.len <= start.length) return;
+    const added = bytes.len - start.length;
+    @memcpy(self.undo_bytes[0..start.cursor], bytes[0..start.cursor]);
+    @memcpy(self.undo_bytes[start.cursor..start.length], bytes[start.cursor + added ..]);
+    self.undo_position = start;
+}
+
+fn undo(self: *Self) Editor.KeyOutcome {
+    const position = self.undo_position orelse return .none;
+    if (!self.editor().takesInsertion()) return .none;
+    self.editor().restore(self.undo_bytes[0..position.length], position.cursor, null);
+    self.changed();
+    return .redraw;
 }
 
 pub fn typed(self: *Self, bytes: []const u8) Event(keymap.Key) {
@@ -359,6 +416,12 @@ pub fn deinit(self: *Self) void {
 }
 
 fn changed(self: *Self) void {
+    self.undo_position = null;
+    self.paste_start = null;
+    self.noteEdit();
+}
+
+fn noteEdit(self: *Self) void {
     self.dropStash();
     self.revision +%= 1;
     _ = self.recall.update(.edited);
@@ -456,6 +519,8 @@ pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
     const current = &self.editors[self.drafts.bank()];
     current.* = self.empty(self.drafts.bank());
     std.debug.assert(current.set(bank[0..length], length) == null);
+    self.undo_position = null;
+    self.paste_start = null;
     self.revision +%= 1;
     _ = self.recall.update(.{ .shows = found.at });
 }
@@ -1028,4 +1093,89 @@ test "quote insertion never moves an existing regional indicator suffix into the
     try std.testing.expectEqual(Editor.KeyOutcome.redraw, try self.insertQuote(gpa, self.insertionTarget().?, "🇦"));
     try std.testing.expectEqualStrings("> 🇦\n🇧 original suffix", self.composition().bytes);
     try std.testing.expectEqual(@as(usize, "> 🇦\n".len), self.composition().cursor);
+}
+
+test "composer undo restores the last kill and original Unicode caret once" {
+    const input = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(input);
+    input.init();
+    const original = "α betaTAIL";
+    const caret = "α beta".len;
+    for ([_][]const u8{ "\x1f", "\x1b[95;5u", "\x1b[45;6u", "\x1b[45:95;6u", "\x1b[27;5;95~", "\x1a", "\x1b[122;5u" }) |undo_key| {
+        errdefer std.debug.print("undo key {any}\n", .{undo_key});
+        for ([_][]const u8{ "\x15", "\x0b", "\x17" }, [_][]const u8{ "TAIL", "α beta", "α TAIL" }) |kill_key, remaining| {
+            input.restore(.{ .bytes = original, .cursor = caret });
+            _ = input.typed(kill_key);
+            try std.testing.expectEqualStrings(remaining, input.composition().bytes);
+            _ = input.typed("\x01\x15\x1b[200~\x1b[201~");
+            _ = input.typed(undo_key);
+            try std.testing.expectEqualStrings(original, input.composition().bytes);
+            try std.testing.expectEqual(caret, input.composition().cursor);
+            _ = input.typed("\x01");
+            _ = input.typed(undo_key);
+            try std.testing.expectEqual(0, input.composition().cursor);
+        }
+    }
+}
+
+test "composer undo treats a multiline paste or blur as one edit and preserves images" {
+    const input = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(input);
+    input.init();
+    defer input.deinit();
+    for ([_][]const u8{ "\x1b[201~", "\x1b[O" }) |end| {
+        input.restore(.{ .bytes = "leftTAIL", .cursor = 4 });
+        try input.addImage(try Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png")));
+        _ = input.typed("\x1b[200~α\rb");
+        _ = input.typed(end);
+        try std.testing.expectEqualStrings("leftα\nbTAIL", input.composition().bytes);
+        _ = input.typed("\x01\x1f");
+        try std.testing.expectEqualStrings("leftTAIL", input.composition().bytes);
+        try std.testing.expectEqual(4, input.composition().cursor);
+        try std.testing.expectEqual(1, input.images().len);
+    }
+}
+
+test "composer undo survives paste overflow after a partial insertion" {
+    const input = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(input);
+    input.init();
+    _ = input.typed("keep word\x17\x1b[200~partial");
+    const too_much: [capacity]u8 = @splat('x');
+    _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = &too_much } }, true, .{ .message = true, .command = true });
+    try std.testing.expectEqual(keymap.Refusal.paste_overflow, input.typed("\x1b[201~").editor.refused);
+    try std.testing.expectEqualStrings("keep ", input.composition().bytes);
+    _ = input.typed("\x1f");
+    try std.testing.expectEqualStrings("keep word", input.composition().bytes);
+}
+
+test "composer undo expires on typing, send, restore and recall" {
+    const input = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(input);
+    input.init();
+    _ = input.typed("keep word\x17x\x1f");
+    try std.testing.expectEqualStrings("keep x", input.composition().bytes);
+    const ticket = input.typed("\x17\r").message;
+    _ = input.typed("\x1f");
+    try std.testing.expect(input.draftEmpty());
+    try std.testing.expectEqualStrings("keep ", try input.message(ticket));
+    try input.release(ticket);
+    _ = input.typed("old\x15");
+    input.restore(.{ .bytes = "next", .cursor = 4 });
+    _ = input.typed("\x1f");
+    try std.testing.expectEqualStrings("next", input.composition().bytes);
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "recalled", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "history", 0);
+    const found: Found = .{ .at = .{ .position = 1, .end = 1 }, .length = 7 };
+    _ = input.typed("\x15");
+    input.press(true);
+    try std.testing.expectEqual(Landing{ .show = found }, input.land(input.nextStep().?, found));
+    try input.fill(io, file, found);
+    _ = input.typed("\x1f");
+    try std.testing.expectEqualStrings("history", input.composition().bytes);
 }
