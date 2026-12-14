@@ -276,16 +276,13 @@ pub const Connection = struct {
         self.assigned = 0;
     }
 
-    /// Opens room for a statement in the message head, after the settings and before every statement already
-    /// batched. The head runs first and its OKs are swallowed; an error there loses the connection.
     pub fn quietStatement(self: *Connection, len: usize) []u8 {
+        if (self.writer.end == 0) self.startMessage();
         const gap = self.openGap(self.head, len);
         self.quiet += 1;
         return gap;
     }
 
-    /// Opens room for one `@name=value` assignment in the head's one SET, starting the SET on first use.
-    /// Returns the variable's number in this message; the caller writes `@r<number>=value` into `into`.
     pub fn assignment(self: *Connection, len: usize) struct { number: u16, into: []u8 } {
         if (self.writer.end == 0) self.startMessage();
         const number = self.assigned + 1;
@@ -314,7 +311,6 @@ pub const Connection = struct {
     }
 
     fn openGap(self: *Connection, at: usize, len: usize) []u8 {
-        if (self.writer.end == 0) self.startMessage();
         std.debug.assert(self.stream_left == null and at >= prefix_len and at <= self.writer.end and len <= self.batchRoom());
         const end = self.writer.end;
         std.mem.copyBackwards(u8, self.send_buffer[at + len .. end + len], self.send_buffer[at..end]);
@@ -326,7 +322,6 @@ pub const Connection = struct {
         return self.send_buffer[at..][0..len];
     }
 
-    /// The head's SET as sent in the last message, for a re-send on a new connection.
     pub fn sentAssignments(self: *const Connection) []const u8 {
         return if (self.assign_last == 0) "" else self.send_buffer[self.assign_start .. self.assign_last + 1];
     }

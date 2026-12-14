@@ -58,8 +58,8 @@ pub fn writeHex(w: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!void {
     }
 }
 
-/// How a prepared statement's `?` keeps the meaning of the literal it replaces: text literals carry
-/// COLLATE utf8mb4_0900_bin and hex literals are binary strings, while Rui's columns are utf8mb4_unicode_ci.
+// MySQL: a prepared statement's `?` compares with the column's collation and type, so a placeholder names the
+// collation of the text literal it replaces and keeps a hex literal's binary string.
 pub const Placeholder = enum {
     plain,
     text,

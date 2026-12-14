@@ -1,10 +1,7 @@
-//! Server-side prepared statements for the MySQL Store's large reads. A pass stays one multi-statement
-//! message: its body runs `EXECUTE s<hash> USING @r1,...` where it ran the read's text, and the message head
-//! carries the read's values (`SET @r1=...`) and, once per connection, its `PREPARE`. The head runs first and
-//! the Connection swallows its OKs, so results, the fence and commit tails are read exactly as before.
 const std = @import("std");
 const rsql = @import("../rsql.zig");
 const literal = @import("../mysql_literal.zig");
+const schema = @import("../schema.zig");
 const Connection = @import("../wire/mysql_connection.zig").Connection;
 
 // MySQL: parsing and optimizing a statement costs about its text length, and a small read gains nothing
@@ -15,9 +12,6 @@ pub fn eligible(comptime S: type) bool {
     return S.kind == .read and textLength(S.mysql) >= min_text_bytes;
 }
 
-/// The connection generation a statement was last prepared on. A generation names one server connection's
-/// prepared set: it changes on every open and reconnect, and when a message holding a PREPARE is discarded
-/// unsent. A PREPARE that fails in the head loses the connection, so a matching generation means prepared.
 pub const Node = struct {
     name: []const u8,
     prepare: []const u8,
@@ -57,8 +51,6 @@ pub fn For(comptime S: type) type {
     };
 }
 
-/// Bytes a prepared read adds to the batch: its PREPARE when `generation` lacks it, its assignments and
-/// its EXECUTE.
 pub fn length(comptime S: type, args: *const S.Args, bound: literal.Bound, connection: *const Connection, generation: u64) literal.Error!usize {
     const P = For(S);
     var total: usize = if (P.prepared(generation)) 0 else P.prepare.len;
@@ -74,8 +66,6 @@ pub fn length(comptime S: type, args: *const S.Args, bound: literal.Bound, conne
     return total + execute;
 }
 
-/// Writes a prepared read into the message: a PREPARE in the head if `generation` lacks it, one assignment
-/// per slot into the head's SET, and the EXECUTE as the body statement.
 pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connection: *Connection, generation: u64) (std.Io.Writer.Error || literal.Error)!void {
     const P = For(S);
     if (!P.prepared(generation)) {
@@ -98,7 +88,6 @@ pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connec
     try w.writeByte(';');
 }
 
-/// Adds to the head a PREPARE for every statement `tail` executes, for re-sending it on a new connection.
 pub fn prepareTail(connection: *Connection, tail: []const u8, generation: u64) void {
     var at = registry;
     while (at) |node| : (at = node.next) {
@@ -151,9 +140,10 @@ fn preparedText(comptime template: rsql.Template, comptime Args: type) []const u
     }
 }
 
-// MySQL: the Store's sql_mode has NO_BACKSLASH_ESCAPES, so a quote is the only character a string literal escapes.
+// MySQL: under NO_BACKSLASH_ESCAPES a quote is the only character a string literal escapes.
 fn quoted(comptime text: []const u8) []const u8 {
     comptime {
+        std.debug.assert(std.mem.indexOf(u8, schema.mysql_sql_mode, "NO_BACKSLASH_ESCAPES") != null);
         @setEvalBranchQuota(1_000_000);
         const quotes = std.mem.count(u8, text, "'");
         if (quotes == 0) return text;

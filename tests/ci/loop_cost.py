@@ -81,8 +81,6 @@ STATEMENT_VERB = re.compile(r"\s*(SELECT|INSERT INTO|UPDATE|START TRANSACTION|CO
                             r"CREATE|ALTER|DROP|TRUNCATE|SHOW|USE)\b", re.I)
 FIRST_TABLE = {"SELECT": re.compile(r"\bFROM\s+`?(\w+)`?", re.I), "INSERT": re.compile(r"INSERT INTO\s+`?(\w+)`?", re.I),
                "UPDATE": re.compile(r"UPDATE\s+`?(\w+)`?", re.I)}
-# A prepared read runs as one EXECUTE; its message's parameter SET and its once-per-connection PREPARE are
-# counted apart (prepared_plumbing_per_call), the way schema setup is.
 PREPARED_PLUMBING = re.compile(r"\s*(PREPARE\b|SET\s+@`?r\d)", re.I)
 SCHEMA_VERBS = ("CREATE", "ALTER", "DROP", "TRUNCATE", "SHOW", "USE")
 TOOL_SLEEP_S = 2
