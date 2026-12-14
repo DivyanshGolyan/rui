@@ -18,6 +18,36 @@ pub const Node = struct {
     statement: ?*const Statement = null,
 };
 
+pub const Buffered = struct {
+    pub const capacity = 16;
+    entries: [capacity]u8 = undefined,
+    nodes: [capacity]*Node = undefined,
+    len: u8 = 0,
+
+    pub fn full(self: *const Buffered) bool {
+        return self.len == capacity;
+    }
+
+    pub fn leads(self: *const Buffered, entry: u8) bool {
+        return std.mem.findScalar(u8, self.entries[0..self.len], entry) != null;
+    }
+
+    fn holds(self: *const Buffered, node: *const Node) bool {
+        for (self.nodes[0..self.len]) |held| if (held == node) return true;
+        return false;
+    }
+
+    pub fn dropFrom(self: *Buffered, entry: u8) void {
+        while (self.len != 0 and self.entries[self.len - 1] >= entry) self.len -= 1;
+    }
+
+    pub fn sent(self: *Buffered, reading: *Buffered, generation: u64) void {
+        for (self.nodes[0..self.len]) |node| node.generation = generation;
+        reading.* = self.*;
+        self.len = 0;
+    }
+};
+
 pub const Statement = struct {
     name: []const u8,
     prepare: []const u8,
@@ -40,24 +70,26 @@ pub fn For(comptime S: type) type {
         const statement: Statement = .{ .name = name, .prepare = prepare };
         threadlocal var node: Node = .{};
 
-        pub fn prepared(generation: u64) bool {
-            return node.generation == generation;
+        pub fn preparing(generation: u64, building: *const Buffered) bool {
+            return node.generation != generation and !building.holds(&node);
         }
 
-        pub fn markPrepared(generation: u64) void {
+        fn buffer(building: *Buffered, entry: u8) void {
             if (node.statement == null) {
                 node.statement = &statement;
                 node.next = registry;
                 registry = &node;
             }
-            node.generation = generation;
+            building.entries[building.len] = entry;
+            building.nodes[building.len] = &node;
+            building.len += 1;
         }
     };
 }
 
-pub fn length(comptime S: type, args: *const S.Args, bound: literal.Bound, connection: *const Connection, generation: u64) literal.Error!usize {
+pub fn length(comptime S: type, args: *const S.Args, bound: literal.Bound, connection: *const Connection, preparing: bool) literal.Error!usize {
     const P = For(S);
-    var total: usize = if (P.prepared(generation)) 0 else P.prepare.len;
+    var total: usize = if (preparing) P.prepare.len else 0;
     var number = connection.nextAssignment();
     var execute: usize = "EXECUTE ".len + P.name.len + ";".len;
     inline for (S.mysql.slots, 0..) |slot, index| {
@@ -70,9 +102,8 @@ pub fn length(comptime S: type, args: *const S.Args, bound: literal.Bound, conne
     return total + execute;
 }
 
-pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connection: *Connection, generation: u64) (std.Io.Writer.Error || literal.Error)!void {
+pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connection: *Connection, preparing: bool, building: *Buffered, entry: u8) (std.Io.Writer.Error || literal.Error)!void {
     const P = For(S);
-    const preparing = !P.prepared(generation);
     var numbers: [S.mysql.slots.len]u16 = undefined;
     inline for (S.mysql.slots, 0..) |slot, index| {
         const value = try literal.slotValueLength(S.Args, slot, args, bound);
@@ -86,7 +117,7 @@ pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connec
     const w = connection.batch();
     if (preparing) {
         try w.writeAll(P.prepare);
-        P.markPrepared(generation);
+        P.buffer(building, entry);
     }
     try w.writeAll("EXECUTE " ++ P.name);
     for (numbers, 0..) |number, index| try w.print("{s}@r{d}", .{ if (index == 0) " USING " else ",", number });
@@ -179,7 +210,7 @@ fn join(comptime pieces: []const []const u8) []const u8 {
     }
 }
 
-test "a prepared read keeps each literal's meaning in its placeholder and quotes its text once" {
+test "a prepared read keeps each literal's meaning in its placeholder, quotes its text once, and counts as prepared only once its PREPARE is sent" {
     const filler = "/*" ++ &@as([min_text_bytes]u8, @splat('x')) ++ "*/";
     const S = struct {
         pub const kind: rsql.StatementKind = .read;
@@ -202,10 +233,21 @@ test "a prepared read keeps each literal's meaning in its placeholder and quotes
         P.prepare,
     );
     try std.testing.expectEqual(17, P.name.len);
-    try std.testing.expect(!P.prepared(1));
-    P.markPrepared(1);
-    try std.testing.expect(P.prepared(1));
-    try std.testing.expect(!P.prepared(2));
+    var building: Buffered = .{};
+    var reading: Buffered = .{};
+    try std.testing.expect(P.preparing(1, &building));
+    P.buffer(&building, 3);
+    try std.testing.expect(!P.preparing(1, &building));
+    building.dropFrom(3);
+    try std.testing.expect(P.preparing(1, &building));
+    P.buffer(&building, 2);
+    building.len = 0;
+    try std.testing.expect(P.preparing(1, &building));
+    P.buffer(&building, 2);
+    building.dropFrom(5);
+    building.sent(&reading, 1);
+    try std.testing.expect(!P.preparing(1, &building) and P.preparing(2, &building));
+    try std.testing.expect(reading.leads(2) and !reading.leads(3) and building.len == 0);
     const tail_execute = "EXECUTE " ++ P.name ++ " USING @r3;";
     try std.testing.expectEqual(P.prepare.len, tailPrepareLength("DO 1;" ++ tail_execute));
     try std.testing.expectEqual(0, tailPrepareLength("DO 1;"));
