@@ -269,20 +269,77 @@ const Destination = struct {
     }
 };
 
-pub fn addressEnds(byte: u8) bool {
-    return byte <= ' ' or byte >= 0x7f or std.mem.indexOfScalar(u8, "<>\"`[", byte) != null;
+pub fn validPath(path: []const u8, tilde: bool) bool {
+    if (tilde) {
+        if (!std.mem.startsWith(u8, path, "~/")) return false;
+    } else if (path.len == 0 or path[0] != '/' or std.mem.startsWith(u8, path, "//")) return false;
+    const view = std.unicode.Utf8View.init(path) catch return false;
+    var iterator = view.iterator();
+    while (iterator.nextCodepoint()) |scalar| if (TerminalText.isControl(scalar)) return false;
+    return true;
 }
 
-pub fn angleByte(address: []const u8, byte: u8) enum { hold, reject, match } {
-    if (byte == '>') return if (TerminalText.linkTarget(address)) .match else .reject;
+const file_prefix = "file:///";
+
+fn fileUri(uri: []const u8) bool {
+    if (uri.len <= file_prefix.len or uri.len > TerminalText.max_link_bytes or !std.mem.startsWith(u8, uri, file_prefix)) return false;
+    var path: [TerminalText.max_link_bytes]u8 = undefined;
+    var length: usize = 0;
+    var i: usize = file_prefix.len - 1;
+    while (i < uri.len) : (i += 1) {
+        var byte = uri[i];
+        if (byte == '%') {
+            if (uri.len - i < 3) return false;
+            const high = std.fmt.charToDigit(uri[i + 1], 16) catch return false;
+            const low = std.fmt.charToDigit(uri[i + 2], 16) catch return false;
+            byte = high * 16 + low;
+            if (byte == '/' or byte == '\\') return false;
+            i += 2;
+        } else if (!uriPlain(byte) and std.mem.indexOfScalar(u8, "!$&'()*+,;=:@", byte) == null) return false;
+        path[length] = byte;
+        length += 1;
+    }
+    return validPath(path[0..length], false);
+}
+
+pub fn uriPlain(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "/-._~", byte) != null;
+}
+
+pub const Address = struct {
+    bytes: []const u8,
+
+    pub fn parse(raw: []const u8, decoded: []const u8) ?Address {
+        if (TerminalText.linkTarget(decoded) or (std.mem.startsWith(u8, raw, file_prefix) and fileUri(decoded))) return .{ .bytes = decoded };
+        return null;
+    }
+};
+
+fn addressEnds(byte: u8) bool {
+    return byte <= ' ' or byte == 0x7f or std.mem.indexOfScalar(u8, "<>\"`[", byte) != null;
+}
+
+pub fn bareByte(prefix: []const u8, byte: u8) enum { hold, reject, end } {
+    inline for (.{ "http://", "https://", file_prefix }) |scheme| {
+        if (prefix.len >= scheme.len) {
+            if (std.ascii.startsWithIgnoreCase(prefix, scheme)) {
+                if (addressEnds(byte)) return .end;
+                return if (prefix.len == TerminalText.max_link_bytes) .reject else .hold;
+            }
+        } else if (std.ascii.startsWithIgnoreCase(scheme, prefix) and std.ascii.toLower(byte) == scheme[prefix.len]) return .hold;
+    }
+    return .reject;
+}
+
+pub fn angleByte(address: []const u8, byte: u8) union(enum) { hold, reject, match: Address } {
+    if (byte == '>') return .{ .match = Address.parse(address, address) orelse return .reject };
     if (addressEnds(byte) or address.len >= TerminalText.max_link_bytes) return .reject;
     return .hold;
 }
 
 pub const InlineLink = struct {
-    kind: enum { link, image, angle },
+    kind: union(enum) { link: []const u8, image, angle: Address },
     label: []const u8,
-    target: []const u8,
     end: usize,
 };
 
@@ -296,7 +353,7 @@ pub fn scan(bytes: []const u8, usage: Parser.Usage, final: bool) Scan {
             switch (angleByte(address, byte)) {
                 .hold => {},
                 .reject => return .rejected,
-                .match => return .{ .matched = .{ .kind = .angle, .label = address, .target = address, .end = offset + 1 } },
+                .match => |uri| return .{ .matched = .{ .kind = .{ .angle = uri }, .label = address, .end = offset + 1 } },
             }
         }
         return .pending_destination;
@@ -307,9 +364,8 @@ pub fn scan(bytes: []const u8, usage: Parser.Usage, final: bool) Scan {
             .hold => {},
             .reject => return .rejected,
             .match => |matched| return .{ .matched = .{
-                .kind = if (matched.kind == .image) .image else .link,
+                .kind = if (matched.kind == .image) .image else .{ .link = bytes[matched.target.start..matched.target.end] },
                 .label = bytes[matched.label.start..matched.label.end],
-                .target = bytes[matched.target.start..matched.target.end],
                 .end = offset + 1,
             } },
         }
