@@ -775,7 +775,6 @@ pub fn validateTimeout(timeout_ms: u64) error{InvalidActionTimeout}!void {
 pub const BashOffer = struct {
     timeout_ms: u64,
     out: *ActionExecutionInput,
-    generation: u64,
 
     pub fn workspace(offer: BashOffer) *Bounded(workspace_path.max_bytes) {
         offer.out.runner = .{ .bash = .{ .workspace = .{} } };
@@ -791,7 +790,7 @@ pub const BashOffer = struct {
         try out.sender_handle.set(&std.fmt.bytesToHex(random, .lower));
         out.arguments = arguments;
         out.timeout_ms = override orelse offer.timeout_ms;
-        out.runner.bash.watch = .{ .cutoff = cutoff, .session = session.ref, .generation = offer.generation };
+        out.runner.bash.watch = .{ .cutoff = cutoff, .session = session.ref };
     }
 
     pub fn admission(offer: BashOffer) ActionAttemptAdmission {
@@ -804,7 +803,7 @@ pub const AdmitNextBash = struct {
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { io: std.Io, timeout_ms: u64, capacity: Capacity, picks: ?Picks, out: *ActionExecutionInput, generation: u64 };
+    pub const Input = struct { io: std.Io, timeout_ms: u64, capacity: Capacity, picks: ?Picks, out: *ActionExecutionInput };
     pub const Result = ?ActionAttemptAdmission;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -849,7 +848,7 @@ pub const AdmitNextBash = struct {
     }
 
     fn offer(t: *const AdmitNextBash) BashOffer {
-        return .{ .out = t.input.out, .generation = t.input.generation, .timeout_ms = t.input.timeout_ms };
+        return .{ .out = t.input.out, .timeout_ms = t.input.timeout_ms };
     }
 
     pub fn committed(t: *const AdmitNextBash) Result {

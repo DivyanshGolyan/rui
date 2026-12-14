@@ -361,6 +361,7 @@ fn reachModel(run: *Run, point: test_pause.Point, binding: store_module.AttemptB
 const AttemptOwner = struct {
     token: execution.CustodyToken = undefined,
     binding: store_module.AttemptBinding = undefined,
+    watch: ?store_module.Watch = null,
     purpose: store_module.ModelOperationKind = undefined,
     decoded: store_module.ModelOperationKind = .assistant_response,
     model: model_refusals.Model = .{},
@@ -544,6 +545,7 @@ const bash_labels: action_attempt.Labels = .{
 const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
+    watch: ?store_module.Watch = null,
     purpose: ?store_module.ModelOperationKind = null,
     decoded: store_module.ModelOperationKind = .assistant_response,
     model: model_refusals.Model = .{},
@@ -3175,7 +3177,7 @@ fn admitNewAttempt(
         },
     };
     if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
-    return beginAdmittedAttempt(run, token, &admission.permit, preparation, admission.request_started);
+    return beginAdmittedAttempt(run, token, &admission, preparation);
 }
 
 fn admitRetryAttempt(
@@ -3196,23 +3198,24 @@ fn admitRetryAttempt(
         scanned.* = true;
         return .no_work;
     };
-    return beginAdmittedAttempt(run, token, &admission.permit, preparation, false);
+    return beginAdmittedAttempt(run, token, &admission, preparation);
 }
 
 fn beginAdmittedAttempt(
     run: *Run,
     token: execution.CustodyToken,
-    permit: *store_module.DispatchPermit,
+    admission: *store_module.AttemptAdmission,
     preparation: *model_adapter.Preparation,
-    started: bool,
 ) execution_turn.Admission {
     const slot = run.slots.at(token.index);
-    const binding = attachSlot(run, slot, token, permit) catch |err| {
+    const started = admission.request_started;
+    const binding = attachSlot(run, slot, token, &admission.permit) catch |err| {
         if (started) preparation.page.close();
         run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("custody attachment", err);
         return .admitted;
     };
+    slot.model_preparing.watch = admission.watch;
     if (!started) preparation.page.open(binding);
     var retained_scratch: ?named_scratch.Owner = null;
     preparation.init(
@@ -3481,7 +3484,7 @@ fn launchPreparedRequest(
         return;
     };
     moveSlot(run, slot, .provider, .{
-        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .decoded = owner.decoded, .model = owner.model },
+        .owner = .{ .token = token, .binding = binding, .watch = owner.watch, .purpose = owner.purpose.?, .decoded = owner.decoded, .model = owner.model },
         .rejection = served.credential.rejection(lease),
         .refusals = if (served.policy) |own| own.refusals else &.{},
     });
@@ -3569,6 +3572,7 @@ fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, t
     run.shared.probes.traceOperation("model_durable", binding);
     run.shared.store.withDispatchHandoff(
         binding,
+        active.owner.watch,
         ticket,
         .{ .shared = run.shared, .reactor = reactor, .transfer = &active.transfer },
         struct {
