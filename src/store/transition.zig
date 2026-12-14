@@ -573,6 +573,22 @@ pub fn form(ready: anytype, cap: usize, credit: usize) Selection {
     return selected;
 }
 
+pub fn Matching(comptime Row: type) type {
+    return struct {
+        rows: []const Row,
+        id: u64,
+        at: usize = 0,
+
+        pub fn next(m: *@This()) ?*const Row {
+            while (m.at < m.rows.len) {
+                m.at += 1;
+                if (m.rows[m.at - 1].id == m.id) return &m.rows[m.at - 1];
+            }
+            return null;
+        }
+    };
+}
+
 fn PlanReader(comptime T: type) type {
     return struct {
         found: []?T.Read.Row,
@@ -595,18 +611,20 @@ fn PlanReader(comptime T: type) type {
 }
 
 pub fn Plan(comptime T: type) type {
+    const lookups = if (@hasDecl(T, "lookups")) T.lookups else .{};
     comptime {
         @setEvalBranchQuota(1_000_000);
         rsql.checkPlanRead(T.Read, T.writes);
         for (T.writes) |S| if (@import("domain/session_obligation.zig").moves(S.sql))
             @compileError("a plan cannot write an obligation input without reconciling Session obligations: " ++ S.sql);
+        for (lookups) |S| rsql.checkPlanRead(S, T.writes);
     }
     return struct {
         const Self = @This();
         const Writer = store_access.AccessOn(pathOf(T), .write, error{SetCountMiss});
         pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure };
         pub const Answer = struct {
-            verdict: union(enum) { committed: T.Result, declined, gone, failed: (T.Failure || error{ InvalidSession, SetCountMiss, StatementFailed }) },
+            verdict: union(enum) { committed: T.Result, declined, gone, failed: (T.Failure || error{ InvalidSession, SetCountMiss, StatementFailed, TooManyLookupKeys }) },
             effect: ?T.Effect = null,
         };
         pub const Options = struct {
@@ -623,12 +641,28 @@ pub fn Plan(comptime T: type) type {
         inputs: [rsql.HeadsRead.capacity]T.Input,
         found: [rsql.HeadsRead.capacity]?T.Read.Row,
         buffer: if (@hasDecl(T, "ReadBuffer")) T.ReadBuffer else void,
+        lookup_rows: LookupRows,
         answers: [rsql.HeadsRead.capacity]Answer,
         lists: Lists,
 
         const Lists = blk: {
             var types: [T.writes.len]type = undefined;
             for (T.writes, &types) |S, *List| List.* = S.Args.Buffer;
+            break :blk @Tuple(&types);
+        };
+        pub const LookupKeys = blk: {
+            var types: [lookups.len]type = undefined;
+            for (lookups, &types) |S, *Keys| Keys.* = S.Args.Buffer;
+            break :blk @Tuple(&types);
+        };
+        const LookupRows = blk: {
+            var types: [lookups.len]type = undefined;
+            for (lookups, &types) |S, *Rows| Rows.* = S.Result;
+            break :blk @Tuple(&types);
+        };
+        pub const Matches = blk: {
+            var types: [lookups.len]type = undefined;
+            for (lookups, &types) |S, *Match| Match.* = Matching(S.Row);
             break :blk @Tuple(&types);
         };
         pub const Writes = blk: {
@@ -639,6 +673,8 @@ pub fn Plan(comptime T: type) type {
 
         fn read(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, writer: *Writer) !void {
             var keys: T.Read.Args.Buffer = .{};
+            var lookup_keys: LookupKeys = undefined;
+            inline for (0..lookups.len) |k| lookup_keys[k] = .{};
             for (inputs, 0..) |input, i| {
                 plan.answers[i] = .{ .verdict = .gone };
                 if (!@import("../session_id.zig").valid(&input.session)) {
@@ -650,6 +686,7 @@ pub fn Plan(comptime T: type) type {
                     @field(key, name) = @field(input, name);
                 }
                 keys.add(key);
+                if (lookups.len != 0) T.lookupKeys(&input, &lookup_keys);
             }
             if (keys.count == 0) return;
             var reader = store_access.AccessOn(pathOf(T), .read, error{}).open(entry);
@@ -658,8 +695,17 @@ pub fn Plan(comptime T: type) type {
             var rows: PlanReader(T) = .{ .found = plan.found[0..inputs.len], .inputs = inputs };
             if (@hasDecl(T, "ReadBuffer")) T.decodeInto(&rows.decoded, &plan.buffer);
             reader.readEach(T.Read, keys.args(), inputs.len + 1, &rows);
+            inline for (lookups, 0..) |S, k| {
+                plan.lookup_rows[k] = .{};
+                if (lookup_keys[k].count != 0) reader.read(S, lookup_keys[k].args(), &plan.lookup_rows[k]);
+            }
             try reader.run();
             if (rows.invalid) return error.CorruptStore;
+            inline for (0..lookups.len) |k| for (plan.lookup_rows[k].slice()) |row| {
+                for (inputs) |input| {
+                    if (input.id == row.id) break;
+                } else return error.CorruptStore;
+            };
         }
 
         fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer) !bool {
@@ -668,11 +714,15 @@ pub fn Plan(comptime T: type) type {
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
                 const row = plan.found[i] orelse continue;
-                switch (T.decide(&row, input, writer.heads_read.?.find(&row.head.ref))) {
+                const head = writer.heads_read.?.find(&row.head.ref);
+                const decision = if (lookups.len == 0) T.decide(&row, input, head) else T.decide(&row, input, head, plan.matches(input.id));
+                switch (decision) {
                     .gone => answer.* = .{ .verdict = .gone },
                     .declined => answer.* = .{ .verdict = .declined },
                     .failed => |err| answer.* = .{ .verdict = .{ .failed = err } },
-                    .proceed => |values| {
+                    .proceed => |decided| {
+                        var values = decided;
+                        if (comptime @hasField(T.Values, "contents")) try values.contents.save(writer);
                         var issued: T.Identities = undefined;
                         inline for (comptime std.meta.fieldNames(T.Identities)) |name| {
                             @field(issued, name) = try writer.identity(@field(store_core.Identity, name));
@@ -698,11 +748,35 @@ pub fn Plan(comptime T: type) type {
             return true;
         }
 
+        fn matches(plan: *const Self, id: u64) Matches {
+            var found: Matches = undefined;
+            inline for (0..lookups.len) |k| found[k] = .{ .rows = plan.lookup_rows[k].slice(), .id = id };
+            return found;
+        }
+
+        fn fit(inputs: []const T.Input, formed: Selection) Selection {
+            var used: [lookups.len]usize = @splat(0);
+            var fitted: Selection = .{};
+            for (formed.slice()) |index| {
+                const counts: [lookups.len]usize = T.lookupCounts(&inputs[index]);
+                inline for (lookups, 0..) |S, k| if (used[k] + counts[k] > S.Args.max) return fitted;
+                inline for (0..lookups.len) |k| used[k] += counts[k];
+                fitted.indices[fitted.len] = index;
+                fitted.len += 1;
+            }
+            return fitted;
+        }
+
         pub fn run(entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) !Selection {
             const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, cohort_max);
             for ([_]usize{ cap, 1 }, 0..) |limit, attempt| {
-                const selected = form(inputs, limit, options.credit);
-                if (selected.len == 0) return selected;
+                const formed = form(inputs, limit, options.credit);
+                const selected = if (lookups.len == 0) formed else fit(inputs, formed);
+                if (selected.len == 0) {
+                    if (formed.len == 0) return formed;
+                    answers[formed.indices[0]] = .{ .verdict = .{ .failed = error.TooManyLookupKeys } };
+                    return .{ .indices = formed.indices, .len = 1 };
+                }
                 std.debug.assert(answers.len >= inputs.len);
                 const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
                 defer if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), selected.len, trips);

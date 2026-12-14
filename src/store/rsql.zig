@@ -373,52 +373,49 @@ pub fn RowText(comptime capacity: usize) type {
 }
 
 pub fn RowList(comptime Item: type) type {
+    return RowListOf(Item, HeadsRead.capacity);
+}
+
+pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
     @setEvalBranchQuota(100_000);
     const fields = @typeInfo(Item).@"struct";
     const width = comptime blk: {
         var bytes: usize = 2;
         for (fields.field_names, fields.field_types) |name, Field| {
             schema.checkIdentifier(name);
-            bytes += 1 + switch (rowKind(name, Field)) {
-                .number => 20,
-                .session => 2 + @sizeOf(Field),
-                .binary => 2 + 2 * @sizeOf(Field),
-                .text => 2 + 2 * Field.max,
-            };
+            const field_width: usize = rowWidth(name, Field);
+            bytes += 1;
+            bytes += if (field_width < 4) 4 else field_width;
         }
         break :blk bytes;
     };
     return struct {
         pub const Row = Item;
+        pub const max = capacity;
         rows: []const u8,
 
         pub const Buffer = struct {
-            bytes: [1 + width * HeadsRead.capacity]u8 = undefined,
+            bytes: [1 + width * capacity]u8 = undefined,
             end: usize = 0,
             count: usize = 0,
 
             pub fn add(list: *Buffer, row: Item) void {
+                std.debug.assert(list.count < capacity);
                 var w = std.Io.Writer.fixed(list.bytes[list.end..]);
                 w.writeAll(if (list.count == 0) "[[" else ",[") catch unreachable;
                 inline for (fields.field_names, fields.field_types, 0..) |name, Field, i| {
                     if (i != 0) w.writeByte(',') catch unreachable;
                     const value = @field(row, name);
-                    switch (comptime rowKind(name, Field)) {
-                        .number => w.print("{d}", .{value}) catch unreachable,
-                        .session => w.print("\"{s}\"", .{&value}) catch unreachable,
-                        .binary => w.print("\"{x}\"", .{&value}) catch unreachable,
-                        .text => {
-                            std.debug.assert(value.bytes.len <= Field.max);
-                            w.print("\"{x}\"", .{value.bytes}) catch unreachable;
-                        },
-                    }
+                    if (comptime @typeInfo(Field) == .optional) {
+                        if (value) |present| writeRowValue(name, @TypeOf(present), present, &w) else w.writeAll("null") catch unreachable;
+                    } else writeRowValue(name, Field, value, &w);
                 }
                 w.writeByte(']') catch unreachable;
                 list.end += w.end;
                 list.count += 1;
             }
 
-            pub fn args(list: *Buffer) RowList(Item) {
+            pub fn args(list: *Buffer) RowListOf(Item, capacity) {
                 std.debug.assert(list.count > 0);
                 list.bytes[list.end] = ']';
                 return .{ .rows = list.bytes[0 .. list.end + 1] };
@@ -427,16 +424,62 @@ pub fn RowList(comptime Item: type) type {
     };
 }
 
-fn rowKind(comptime name: []const u8, comptime Field: type) enum { number, session, binary, text } {
-    if (@typeInfo(Field) == .@"struct" and @hasDecl(Field, "max") and Field == RowText(Field.max)) return .text;
-    if (std.mem.eql(u8, name, "session") and Field == change_ring.Id) return .session;
-    if (Field == u64 or Field == i64) return .number;
-    if (@typeInfo(Field) == .array and @typeInfo(Field).array.child == u8) return .binary;
+const RowKind = enum { number, session, binary, text, tag };
+
+fn isRowText(comptime Value: type) bool {
+    return @typeInfo(Value) == .@"struct" and @hasDecl(Value, "max") and Value == RowText(Value.max);
+}
+
+fn textMax(comptime Value: type) usize {
+    if (comptime isRowText(Value)) return Value.max;
+    return @sizeOf(@FieldType(Value, "bytes"));
+}
+
+fn Plain(comptime Field: type) type {
+    return if (@typeInfo(Field) == .optional) @typeInfo(Field).optional.child else Field;
+}
+
+fn rowWidth(comptime name: []const u8, comptime Field: type) usize {
+    const Value = Plain(Field);
+    return switch (rowKind(name, Field)) {
+        .number => 20,
+        .session => 2 + @sizeOf(Value),
+        .binary => 2 + 2 * @sizeOf(Value),
+        .text => 2 + 2 * textMax(Value),
+        .tag => blk: {
+            var longest: usize = 0;
+            for (std.meta.fieldNames(Value)) |tag| longest = @max(longest, tag.len);
+            break :blk 2 + longest;
+        },
+    };
+}
+
+fn writeRowValue(comptime name: []const u8, comptime Value: type, value: Value, w: *std.Io.Writer) void {
+    switch (comptime rowKind(name, Value)) {
+        .number => w.print("{d}", .{if (Value == bool) @intFromBool(value) else value}) catch unreachable,
+        .session => w.print("\"{s}\"", .{&value}) catch unreachable,
+        .binary => w.print("\"{x}\"", .{&value}) catch unreachable,
+        .text => {
+            const bytes = if (comptime isRowText(Value)) value.bytes else value.slice();
+            std.debug.assert(bytes.len <= textMax(Value));
+            w.print("\"{x}\"", .{bytes}) catch unreachable;
+        },
+        .tag => w.print("\"{s}\"", .{@tagName(value)}) catch unreachable,
+    }
+}
+
+fn rowKind(comptime name: []const u8, comptime Field: type) RowKind {
+    const Value = Plain(Field);
+    if (std.mem.eql(u8, name, "session") and Value == change_ring.Id) return .session;
+    if (isRowText(Value) or @import("../bounded.zig").isBounded(Value)) return .text;
+    if (Value == u64 or Value == i64 or Value == u32 or Value == u8 or Value == bool) return .number;
+    if (@typeInfo(Value) == .@"enum") return .tag;
+    if (@typeInfo(Value) == .array and @typeInfo(Value).array.child == u8) return .binary;
     @compileError("unsupported @rows column " ++ name ++ ": " ++ @typeName(Field));
 }
 
 fn isRowList(comptime Args: type) bool {
-    return Args != void and @hasDecl(Args, "Row") and Args == RowList(Args.Row);
+    return Args != void and @hasDecl(Args, "Row") and @hasDecl(Args, "max") and Args == RowListOf(Args.Row, Args.max);
 }
 
 fn rowMarker(comptime Args: type) ?ExpressionMarker {
@@ -451,18 +494,25 @@ fn rowMarker(comptime Args: type) ?ExpressionMarker {
         const sep = if (i == 0) "" else ",";
         const path = std.fmt.comptimePrint("'$[{d}]'", .{i});
         const kind = rowKind(name, Field);
+        const Value = Plain(Field);
         const sql_type = switch (kind) {
-            .number => if (Field == u64) "BIGINT UNSIGNED" else "BIGINT",
-            .session => std.fmt.comptimePrint("VARBINARY({d})", .{@sizeOf(Field)}),
-            .binary => std.fmt.comptimePrint("VARBINARY({d})", .{2 * @sizeOf(Field)}),
-            .text => std.fmt.comptimePrint("VARBINARY({d})", .{2 * Field.max}),
+            .number => if (Value == i64) "BIGINT" else "BIGINT UNSIGNED",
+            .session, .binary, .text => std.fmt.comptimePrint("VARBINARY({d})", .{rowWidth(name, Field) - 2}),
+            .tag => std.fmt.comptimePrint("VARCHAR({d}) CHARACTER SET utf8mb4", .{rowWidth(name, Field) - 2}),
         };
         columns = columns ++ sep ++ name ++ " " ++ sql_type ++ " PATH " ++ path;
         const extract = "json_extract(value," ++ path ++ ")";
-        const hex = kind == .binary or kind == .text;
-        binary = binary or hex;
-        sqlite = sqlite ++ sep ++ (if (kind == .text) "CAST(unhex(" ++ extract ++ ") AS TEXT)" else if (hex) "unhex(" ++ extract ++ ")" else extract) ++ " AS " ++ name;
-        mysql = mysql ++ sep ++ (if (hex) "UNHEX(" ++ name ++ ") AS " ++ name else name);
+        binary = binary or kind == .binary or kind == .text;
+        sqlite = sqlite ++ sep ++ switch (kind) {
+            .binary => "unhex(" ++ extract ++ ")",
+            .text => "CAST(unhex(" ++ extract ++ ") AS TEXT)",
+            .number, .session, .tag => extract,
+        } ++ " AS " ++ name;
+        mysql = mysql ++ sep ++ switch (kind) {
+            .binary => "UNHEX(" ++ name ++ ")",
+            .text => "UNHEX(" ++ name ++ ")",
+            .number, .session, .tag => name,
+        } ++ " AS " ++ name;
     }
     const relation = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(" ++ columns ++ "))";
     return .{
@@ -3293,7 +3343,18 @@ fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles, compti
             renderer.emit(" STRAIGHT_JOIN " ++ tokens[1].text ++ " ON ");
             renderer.range(where + 1, tokens.len) catch return .{ .refused = renderer.message };
             renderer.emit(" ");
-            renderer.range(2, from) catch return .{ .refused = renderer.message };
+            var depth: usize = 0;
+            var start: usize = 2;
+            for (tokens[2..from], 2..) |token, i| {
+                if (token.isSymbol("(")) depth += 1;
+                if (token.isSymbol(")")) depth -= 1;
+                const target = depth == 0 and token.kind == .word and (tokens[i - 1].is("SET") or tokens[i - 1].isSymbol(",")) and tokens[i + 1].isSymbol("=");
+                if (!target) continue;
+                renderer.range(start, i) catch return .{ .refused = renderer.message };
+                renderer.emit(" " ++ tokens[1].text ++ ".");
+                start = i;
+            }
+            renderer.range(start, from) catch return .{ .refused = renderer.message };
         } else renderer.range(0, tokens.len) catch return .{ .refused = renderer.message };
         renderer.endPart();
         return .{ .rendered = .{ .parts = renderer.parts.finish(), .slots = renderer.slots.finish() } };
