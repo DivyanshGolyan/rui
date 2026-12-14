@@ -563,6 +563,7 @@ pub const RequestPage = struct {
         page.results_end = 0;
         page.results_next = 0;
         page.results_complete = true;
+        page.results_prefetched = 0;
         page.batch.count = 0;
         page.held.count = 0;
         self.page = page;
@@ -1398,9 +1399,7 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
         view.active_tool_group_source_id = source;
         view.active_tool_group_count = 0;
         view.active_tool_group_item = null;
-        view.page.?.results_end = 0;
-        view.page.?.results_next = 0;
-        view.page.?.results_complete = false;
+        view.page.?.startGroup(ordinary.position);
         return ordinary;
     }
     if (ordinary.source_action) |source| {
@@ -1481,9 +1480,12 @@ const page_limit = std.fmt.comptimePrint("LIMIT {d}", .{entry_batch});
 
 fn entriesSql(comptime paging: Paging) []const u8 {
     const pages = switch (paging) {
-        .scan => "",
+        .scan => "WITH page_results AS (SELECT " ++ result_keys ++ "FROM model_call current " ++
+            "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position>?2 AND e.session_position<current.admission_position " ++ result_keys_where ++ ") ",
         .seek => "WITH page_entries AS (SELECT e.session_position AS page_position " ++ entry_from ++ entry_where ++ "ORDER BY e.session_position " ++ page_limit ++ ")," ++
-            "page_calls AS (SELECT earlier.operation_id AS page_operation " ++ call_from ++ call_where ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ") ",
+            "page_calls AS (SELECT earlier.operation_id AS page_operation " ++ call_from ++ call_where ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
+            "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
+            "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") ",
     };
     const entries = switch (paging) {
         .scan => entry_from ++ entry_columns_joins ++ entry_where,
@@ -1502,11 +1504,30 @@ fn entriesSql(comptime paging: Paging) []const u8 {
         "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",CASE WHEN e.entry_kind=7 THEN e.source_operation_id END AS group_source," ++
         "e.source_operation_id AS operation_id,e.source_item_ordinal AS item_ordinal,e.item_phase AS phase,e.item_omits_reasoning_text AS replay_omits_reasoning_text,e.item_part_count AS part_count,e.item_parts," ++
         "(SELECT p.first_ordinal FROM model_output_page p WHERE p.operation_id=e.source_operation_id AND p.item_ordinal=e.source_item_ordinal ORDER BY p.first_ordinal DESC LIMIT 1) AS last_page," ++
-        content_domain.emptyPrivateId("?7") ++ " AS empty_bag_id" ++ itemFieldColumns() ++ " " ++ entries ++ "UNION ALL " ++
+        content_domain.emptyPrivateId("?7") ++ " AS empty_bag_id" ++ itemFieldColumns() ++ ",NULL AS call_ordinal,NULL AS group_items,NULL AS action_gone " ++ entries ++ "UNION ALL " ++
         "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.session_ref", "earlier.tool_set_id", "earlier.admission_position", "?6") ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
-        nullColumns(3 + 6 * item_fields.len) ++ " " ++ calls ++ "ORDER BY 1 " ++ page_limit;
+        nullColumns(6 + 6 * item_fields.len) ++ " " ++ calls ++ "UNION ALL " ++ result_rows_sql ++ "ORDER BY 1,2,23 " ++ page_and_results_limit;
 }
+
+const result_entry_kind = 8;
+const page_and_results_limit = std.fmt.comptimePrint("LIMIT {d}", .{entry_batch + result_batch});
+
+const result_keys = "e.session_position AS result_position,item.source_item_ordinal AS result_ordinal ";
+const result_keys_where = "JOIN model_call source ON source.operation_id=e.source_operation_id AND source.session_ref=current.session_ref " ++
+    "JOIN conversation_entry item @index(conversation_entry_item) ON item.source_operation_id=source.operation_id AND item.source_item_ordinal>=0 " ++
+    "WHERE current.operation_id=?1 AND e.entry_kind=7 AND source.admission_position>?3 AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
+    "ORDER BY e.session_position,item.source_item_ordinal " ++ std.fmt.comptimePrint("LIMIT {d}", .{result_batch});
+
+const result_rows_sql = std.fmt.comptimePrint("SELECT page_result.result_position,{d},", .{result_entry_kind}) ++ content_domain.Field.columns("content", output_reference) ++
+    ",NULL,NULL,NULL,item.item_kind," ++ served_consistent_sql ++ nullColumns(7) ++ "," ++ pageBytesSql("content", "bytes") ++ ",source.operation_id,NULL,item.source_item_ordinal" ++
+    nullColumns(6 + 6 * 2) ++ "," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ nullColumns(6 * 3) ++
+    ",tool_call.call_ordinal,source.output_item_count,action.action_id IS NULL " ++
+    "FROM page_results page_result JOIN model_call current ON current.operation_id=?1 " ++
+    "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_result.result_position " ++
+    "JOIN model_call source ON source.operation_id=e.source_operation_id " ++
+    "JOIN conversation_entry item @index(conversation_entry_item) ON item.source_operation_id=source.operation_id AND item.source_item_ordinal=page_result.result_ordinal " ++
+    groupResultJoins("content");
 
 fn HistoricalEntries(comptime paging: Paging) type {
     return rsql.Read(.{
@@ -1585,6 +1606,9 @@ const EntryRow = struct {
     part_bag_private: ?bool,
     part_bag_form: ?u8,
     part_bag_bytes: ?InlineBytes,
+    call_ordinal: ?u64,
+    group_items: ?u64,
+    action_gone: ?bool,
 };
 
 fn declarationAnchor(keys: Keys) u64 {
@@ -1604,6 +1628,7 @@ fn keysOf(view: *const RequestPage) Keys {
 }
 
 fn dropReadAhead(view: *RequestPage) void {
+    if (view.page) |page| page.results_prefetched = 0;
     view.read_ahead = false;
     view.entries_end = 0;
     view.entries_done_after = null;
@@ -1636,6 +1661,14 @@ const EntryBatch = struct {
 
     pub fn visit(batch: *EntryBatch, row: *const EntryRow) bool {
         const view = batch.view;
+        if (row.entry_kind == result_entry_kind) {
+            view.page.?.prefetchResult(row) catch |err| {
+                batch.failure = err;
+                return false;
+            };
+            return true;
+        }
+        if (view.entries_end == entry_batch) return true;
         view.entries[view.entries_end] = historicalEntry(view, row) catch |err| {
             batch.failure = err;
             return false;
@@ -1693,6 +1726,7 @@ const BatchRead = struct {
         page.items_end = 0;
         page.parts_next = 0;
         page.parts_end = 0;
+        page.results_prefetched = 0;
         const operation = view.binding.operation_id;
         read.entries = .{ .view = view, .decoded = page.decoded(EntryRow) };
         a.readEach(HistoricalEntries(paging), .{
@@ -1703,13 +1737,14 @@ const BatchRead = struct {
             .base = keys.base,
             .anchor = declarationAnchor(keys),
             .empty_digest = content_domain.empty_content.digest,
-        }, entry_batch, &read.entries);
+        }, entry_batch + result_batch, &read.entries);
         read.ahead = if (walk) |wanted| !page.toolsReach(wanted, 0) else false;
         if (read.ahead) page.queueTools(a, view, keys, &read.tools, walk.?, 0);
     }
 
     fn discard(read: *const BatchRead, view: *RequestPage) void {
         view.entries_end = 0;
+        view.page.?.results_prefetched = 0;
         if (read.ahead) view.page.?.tools_walk = .{};
     }
 
@@ -1788,6 +1823,8 @@ const Page = struct {
     tools_from: u64,
     tools_complete: bool,
     results: [result_batch]Result,
+    result_positions: [result_batch]u64,
+    results_prefetched: usize,
     results_end: usize,
     results_next: usize,
     results_complete: bool,
@@ -1961,6 +1998,43 @@ const Page = struct {
         action_gone: bool,
     };
 
+    fn prefetchResult(page: *Page, row: *const EntryRow) error{CorruptStore}!void {
+        if (page.results_prefetched == result_batch) return error.CorruptStore;
+        page.result_positions[page.results_prefetched] = row.session_position.get();
+        page.results[page.results_prefetched] = .{
+            .item_ordinal = row.item_ordinal orelse return error.CorruptStore,
+            .is_call = row.item_kind == 3,
+            .items = row.group_items,
+            .call_ordinal = row.call_ordinal,
+            .served_consistent = row.consistent orelse return error.CorruptStore,
+            .call_id_ref = row.call_id_ref,
+            .call_id_length = row.call_id_length,
+            .call_id_digest = row.call_id_digest,
+            .call_id_private = row.call_id_private,
+            .call_id_form = row.call_id_form,
+            .output_ref = row.content_ref,
+            .output_length = row.content_length,
+            .output_digest = row.content_digest,
+            .output_private = row.content_private,
+            .output_form = row.content_form,
+            .action_gone = row.action_gone orelse return error.CorruptStore,
+        };
+        page.results_prefetched += 1;
+        page.keep(.batch, row.call_id_ref, &row.call_id_bytes);
+        page.keep(.batch, row.content_ref, &row.bytes);
+    }
+
+    fn startGroup(page: *Page, position: u64) void {
+        var start: usize = 0;
+        while (start < page.results_prefetched and page.result_positions[start] != position) start += 1;
+        var end = start;
+        while (end < page.results_prefetched and page.result_positions[end] == position) end += 1;
+        page.results_next = start;
+        page.results_end = end;
+        const items = if (end > start) page.results[start].items else null;
+        page.results_complete = items != null and end - start == items.?;
+    }
+
     fn store(page: *Page, comptime side: Side, row: anytype, out: anytype) void {
         const columns = @typeInfo(@TypeOf(row.*)).@"struct";
         const kept = @typeInfo(@TypeOf(out.*)).@"struct";
@@ -2050,6 +2124,7 @@ const Page = struct {
     };
 
     fn queueResults(page: *Page, a: *ReadAccess, view: *RequestPage, visitor: *Results) void {
+        page.results_prefetched = 0;
         page.results_end = 0;
         page.results_next = 0;
         visitor.* = .{ .page = page, .decoded = page.decoded(group_results.Row) };
@@ -2371,18 +2446,24 @@ fn readHistoricalToolResultHeld(
 
 const output_reference = rules.render(tool_fulfillment.content("tool_call", "action"));
 
+const served_consistent_sql = "coalesce(item.call_name_content_id=tool_call.name_content_id AND item.call_id_content_id=tool_call.call_id_content_id " ++
+    "AND item.call_arguments_content_id=tool_call.arguments_content_id,0)";
+
+fn groupResultJoins(comptime output: []const u8) []const u8 {
+    return "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=item.source_operation_id AND tool_call.item_ordinal=item.source_item_ordinal AND tool_call.item_kind=3 " ++
+        "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
+        content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join(output, output_reference);
+}
+
 const group_results = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT item.source_item_ordinal AS item_ordinal,item.item_kind=3 AS is_call,source.output_item_count AS items,tool_call.call_ordinal," ++
-        "coalesce(item.call_name_content_id=tool_call.name_content_id AND item.call_id_content_id=tool_call.call_id_content_id " ++
-        "AND item.call_arguments_content_id=tool_call.arguments_content_id,0) AS served_consistent," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
+        served_consistent_sql ++ " AS served_consistent," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ "," ++
         content_domain.Field.columns("output", output_reference) ++ "," ++ pageBytesSql("output", "output_bytes") ++ ",action.action_id IS NULL AS action_gone " ++
         "FROM model_call current " ++
         "CROSS JOIN model_call source ON source.operation_id=?2 AND source.session_ref=current.session_ref " ++
         "CROSS JOIN conversation_entry item @index(conversation_entry_item) ON item.source_operation_id=source.operation_id AND item.source_item_ordinal>=?3 " ++
-        "LEFT JOIN model_output_item tool_call ON tool_call.operation_id=item.source_operation_id AND tool_call.item_ordinal=item.source_item_ordinal AND tool_call.item_kind=3 " ++
-        "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
-        content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("output", output_reference) ++
+        groupResultJoins("output") ++
         "WHERE current.operation_id=?1 AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
         "ORDER BY item.source_item_ordinal LIMIT " ++ std.fmt.comptimePrint("{d}", .{result_batch}),
     .Args = struct { operation: u64, source: u64, from: u64 },
