@@ -1692,7 +1692,7 @@ pub const Store = struct {
             return .progress;
         };
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        const selected_attempt = try self.queue().write(admitModelAttemptHeld, .{ self, admission_kind, faults, start, preparation });
+        const selected_attempt = try self.queue().write(admitModelAttemptWatched, .{ self, admission_kind, faults, start, preparation });
         if (selected_attempt != null) {
             preparation.deinit();
             return .{ .done = selected_attempt };
@@ -1713,11 +1713,21 @@ pub const Store = struct {
         return entry.finish(error{}, read.step(&access));
     }
 
-    noinline fn admitModelAttemptHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    noinline fn admitModelAttemptWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
         if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
         defer if (faults.admission_timing) |timing| {
             timing.released_ns = Faults.AdmissionTiming.now(self.io);
         };
+        return self.watchedFrom(try self.admitModelAttemptHeld(admission_kind, faults, start, preparation));
+    }
+
+    fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
+        var admission = result orelse return null;
+        if (admission.watch) |*watch| watch.generation = self.recordedGeneration();
+        return admission;
+    }
+
+    fn admitModelAttemptHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
         const entry = try enter(self, .none);
         defer entry.release();
         const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
@@ -1809,11 +1819,22 @@ pub const Store = struct {
     }
 
     pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
-        return self.queue().write(admitNextBashHeld, .{ self, capacity, timeout_ms, faults, out });
+        return self.queue().write(admitNextBashWatched, .{ self, capacity, timeout_ms, faults, out });
+    }
+
+    fn admitNextBashWatched(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+        try action_domain.validateTimeout(timeout_ms);
+        return self.bashWatchedFrom(out, try self.admitNextBashHeld(capacity, timeout_ms, faults, out));
+    }
+
+    fn bashWatchedFrom(self: *Store, out: *ActionExecutionInput, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
+        if (result != null) if (out.runner.bash.watch) |*watch| {
+            watch.generation = self.recordedGeneration();
+        };
+        return result;
     }
 
     fn admitNextBashHeld(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
-        try action_domain.validateTimeout(timeout_ms);
         const entry = try enter(self, .none);
         defer entry.release();
         return entry.finishTransaction(Ordinary.none, faults, admitBashPicked(&entry, capacity, timeout_ms, faults, out));
@@ -1826,7 +1847,7 @@ pub const Store = struct {
         while (true) {
             const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
             const picks: ?action_domain.Picks = if (ready.trusted()) .{ .call = if (answers.call) |pick| pick.key else null, .declined = null } else null;
-            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out, .generation = store.recordedGeneration() } };
+            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out } };
             const outcome = transition.run(entry, action_domain.AdmitNextBash, &admission, faults);
             if (!admission.missed) return outcome;
             if (refreshed) {
@@ -1909,10 +1930,10 @@ pub const Store = struct {
         try handoff(context, watch);
     }
 
-    fn admissionStillHolds(self: *Store, session: *const change_ring.Id, since: u64) bool {
+    fn watchHolds(self: *Store, watch: attempt.Watch, hints: []const change_ring.Hint) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        for ([_]change_ring.Hint{ .control, .message }) |hint| if (changes.mayHave(session, since, changes.newest, hint, &self.touched)) return false;
+        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, &self.touched)) return false;
         return true;
     }
 
@@ -1921,7 +1942,7 @@ pub const Store = struct {
         defer entry.release();
         if (watch) |known| {
             if (ticket == null or !self.durable(ticket.?)) try self.settleHeld(.action_handoff);
-            if (self.admissionStillHolds(&known.session, known.generation)) return known;
+            if (self.watchHolds(known.watch(), &.{ .control, .message })) return known;
         }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2449,7 +2470,7 @@ pub const Store = struct {
         faults: Faults,
         scheduled: ?*?u64,
     ) !?AttemptAdmission {
-        return transition.apply(self, model_admission_domain.AdmitRetry, .{ .io = self.io, .active = active, .scheduled = scheduled }, faults);
+        return self.watchedFrom(try transition.apply(self, model_admission_domain.AdmitRetry, .{ .io = self.io, .active = active, .scheduled = scheduled }, faults));
     }
 
     pub fn readRequestPage(self: *Store, page: *RequestPage) !void {
@@ -2528,18 +2549,23 @@ pub const Store = struct {
     pub fn withDispatchHandoff(
         self: *Store,
         binding: AttemptBinding,
+        watch: ?attempt.Watch,
         ticket: Ticket,
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        try self.queue().callHeld(withDispatchHandoffHeld, .{ self, binding, ticket });
+        try self.queue().callHeld(withDispatchHandoffHeld, .{ self, binding, watch, ticket });
         defer self.queue().release();
         try handoff(context);
     }
 
-    fn withDispatchHandoffHeld(self: *Store, binding: AttemptBinding, ticket: Ticket) !void {
+    fn withDispatchHandoffHeld(self: *Store, binding: AttemptBinding, watch: ?attempt.Watch, ticket: Ticket) !void {
         const entry = try enter(self, .none);
         defer entry.release();
+        if (watch) |known| {
+            if (!self.durable(ticket)) try self.settleHeld(.model_handoff);
+            if (self.watchHolds(known, &.{.control})) return;
+        }
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
         if (!self.durable(ticket)) try self.settleHeld(.model_handoff);
     }
@@ -2699,14 +2725,25 @@ pub const Store = struct {
 
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
-        return self.queue().write(settleModelSuccessHeld, .{ self, binding, output, imported, faults, reservation });
+        return self.queue().write(settleModelSuccessWatched, .{ self, binding, output, imported, faults, reservation });
     }
 
     fn bashOffer(self: *Store, reserved: BashReservation) ?action_domain.BashOffer {
         const ready = &self.identities().ready;
-        const generation = self.recordedGeneration();
-        if (!ready.canStartBash(generation, reserved.capacity)) return null;
-        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .generation = generation };
+        if (!ready.canStartBash(self.recordedGeneration(), reserved.capacity)) return null;
+        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out };
+    }
+
+    fn settleModelSuccessWatched(
+        self: *Store,
+        binding: AttemptBinding,
+        output: *const ValidatedOutput,
+        imported: ?model_settlement_domain.ImportedItem,
+        faults: Faults,
+        reservation: ?BashReservation,
+    ) !?ActionAttemptAdmission {
+        const result = try self.settleModelSuccessHeld(binding, output, imported, faults, reservation);
+        return if (reservation) |reserved| self.bashWatchedFrom(reserved.out, result) else result;
     }
 
     fn settleModelSuccessHeld(
