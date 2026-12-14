@@ -24,6 +24,7 @@ pub fn RowFor(comptime Doc: type) type {
         document: *const Doc,
         cells: []const vaxis.Cell,
         line: ?usize,
+        carried: bool = false,
 
         pub fn spot(self: Self, col: i32) Spot {
             const end = self.document.origin + self.document.text().len;
@@ -39,14 +40,23 @@ pub fn RowFor(comptime Doc: type) type {
         }
 
         pub fn covered(self: Self, range: Range, columns: []bool) void {
+            @memset(columns, false);
+            self.include(range, columns);
+        }
+
+        fn include(self: Self, range: Range, columns: []bool) void {
+            if (range.from == range.to) return;
             if (self.line) |line| {
                 const at = self.document.origin + line;
-                if (line < self.document.text().len and self.document.text()[line] == '\n') return @memset(columns, range.covers(.{ .start = at, .end = at + 1 }));
+                if (line < self.document.text().len and self.document.text()[line] == '\n') {
+                    if (range.covers(.{ .start = at, .end = at + 1 })) @memset(columns, true);
+                    return;
+                }
             }
             var spots: Spots = .init(self);
             for (columns) |*column| {
                 const hit = spots.next().?;
-                column.* = hit.paint and range.covers(hit.spot);
+                if (hit.paint and range.covers(hit.spot)) column.* = true;
             }
         }
 
@@ -164,15 +174,25 @@ const Rectangle = struct {
     }
 };
 
-pub const Selection = union(enum) {
-    text: Range,
-    cells: Rectangle,
+const Subject = union(enum) { text: Range, cells: Rectangle };
+const empty_span: Range = .{ .from = 0, .to = 0 };
+pub const Lines = [2]Range;
+
+pub const Selection = struct {
+    before: Lines = @splat(empty_span),
+    body: Subject = .{ .text = empty_span },
+    after: Lines = @splat(empty_span),
+
+    pub fn ordered(document: anytype, before: Lines, range: Range, after: Lines) Selection {
+        const context: Context = .{ .before = hasText(&before), .after = hasText(&after) };
+        return .{ .before = before, .body = .{ .text = resolveText(document, range, context) }, .after = after };
+    }
 
     pub fn covered(self: Selection, row: anytype, grid: ?Grid.Row, columns: []bool) void {
         @memset(columns, false);
         if (grid) |band| {
             if (band.rule != .body) return;
-            switch (self) {
+            switch (self.body) {
                 .text => |range| for (band.glyphs) |glyph| {
                     if (range.covers(.{ .start = band.table + glyph.content.start, .end = band.table + glyph.content.end })) @memset(columns[glyph.x..][0..glyph.width], true);
                 },
@@ -182,7 +202,11 @@ pub const Selection = union(enum) {
                     }
                 },
             }
-        } else if (self == .text) row.covered(self.text, columns);
+        } else if (self.body == .text) {
+            if (!row.carried) row.include(self.body.text, columns);
+            for (self.before) |span| row.include(span, columns);
+            for (self.after) |span| row.include(span, columns);
+        }
     }
 };
 
@@ -200,11 +224,15 @@ pub fn valid(document: anytype, spot: Spot) bool {
 }
 
 pub fn selection(document: anytype, anchor: Spot, head: Spot) ?Selection {
+    return .{ .body = subject(document, anchor, head) orelse return null };
+}
+
+fn subject(document: anytype, anchor: Spot, head: Spot) ?Subject {
     if (!valid(document, anchor)) return null;
     if (anchor.field) |a| if (head.field) |b| {
         if (a.table == b.table) {
             if (a.fingerprint != b.fingerprint) return null;
-            if (a.row == b.row and a.column == b.column and a.handle == .text) return .{ .text = resolveText(document, .of(anchor, head), false) };
+            if (a.row == b.row and a.column == b.column and a.handle == .text) return .{ .text = resolveText(document, .of(anchor, head), .{}) };
             return .{ .cells = .{
                 .table = a.table,
                 .top = if (a.handle == .columns) 0 else @min(a.row, b.row),
@@ -215,17 +243,21 @@ pub fn selection(document: anytype, anchor: Spot, head: Spot) ?Selection {
         }
     };
     if (!valid(document, head)) return null;
-    return .{ .text = resolveText(document, .of(anchor, head), false) };
+    return .{ .text = resolveText(document, .of(anchor, head), .{}) };
 }
 
-pub fn resolveText(document: anytype, range: Range, continues: bool) Range {
+const Context = struct { before: bool = false, after: bool = false };
+
+fn resolveText(document: anytype, range: Range, context: Context) Range {
     var first = retained(document, range.from);
     var last = retained(document, range.to);
     const text = document.text();
-    if (!continues) {
+    if (!context.before) {
         while (first < last and (text[first] == '\n' or !document.selectable(first))) first += 1;
     }
-    while (first < last and (text[last - 1] == '\n' or !document.selectable(last - 1))) last -= 1;
+    if (!context.after) {
+        while (first < last and (text[last - 1] == '\n' or !document.selectable(last - 1))) last -= 1;
+    }
     return .{ .from = document.origin + first, .to = document.origin + last };
 }
 
@@ -298,7 +330,7 @@ const Export = struct {
         }
     }
 
-    fn grid(self: *Export, document: anytype, run: Run, selected: Selection) !void {
+    fn grid(self: *Export, document: anytype, run: Run, selected: Subject) !void {
         var cells: answer_grid.Cells = .{ .bytes = run.bytes };
         var count: usize = 0;
         while (cells.next(run)) |cell| count = @max(count, cell.column + 1);
@@ -367,48 +399,58 @@ const Export = struct {
         }
         if (start < to) try self.write(document, start, to, false);
     }
+
+    fn lines(self: *Export, document: anytype, spans: []const Range) !void {
+        for (spans) |span| {
+            if (span.from == span.to) continue;
+            if (self.bytes.items.len != 0 and self.bytes.items[self.bytes.items.len - 1] != '\n') try self.bytes.append(self.gpa, '\n');
+            try self.rangeText(document, span);
+        }
+    }
+
+    fn text(self: *Export, document: anytype, selected: Selection, gaps: []const Range) !void {
+        const range = selected.body.text;
+        try self.lines(document, &selected.before);
+        const before = self.bytes.items.len;
+        if (before != 0) try self.bytes.append(self.gpa, '\n');
+        const start = self.bytes.items.len;
+        var rest = range;
+        for (gaps) |gap| {
+            if (gap.from > rest.from) {
+                const part: Range = .{ .from = rest.from, .to = gap.from };
+                try self.rangeText(document, resolveText(document, part, .{ .before = self.bytes.items.len != 0, .after = gap.to < range.to or hasText(&selected.after) }));
+            }
+            rest.from = gap.to;
+        }
+        if (rest.from < rest.to) {
+            try self.rangeText(document, if (gaps.len == 0) rest else resolveText(document, rest, .{ .before = self.bytes.items.len != 0, .after = hasText(&selected.after) }));
+        }
+        if (self.bytes.items.len == start) self.bytes.items.len = before;
+        try self.lines(document, &selected.after);
+    }
 };
 
-const Parts = struct {
-    prefix: []const Range = &.{},
-    gaps: []const Range = &.{},
-};
+fn hasText(spans: []const Range) bool {
+    for (spans) |span| if (span.from < span.to) return true;
+    return false;
+}
 
-pub fn extract(gpa: std.mem.Allocator, document: anytype, selected: Selection, format: Format, parts: Parts) !Copy {
+pub fn extract(gpa: std.mem.Allocator, document: anytype, selected: Selection, format: Format, gaps: []const Range) !Copy {
     var out: Export = .{ .gpa = gpa, .format = format };
     defer out.bytes.deinit(gpa);
-    switch (selected) {
-        .text => |range| {
-            for (parts.prefix) |span| {
-                if (span.from == span.to) continue;
-                if (out.bytes.items.len != 0) try out.bytes.append(gpa, '\n');
-                try out.rangeText(document, span);
-            }
-            const prefix = out.bytes.items.len;
-            if (prefix != 0) try out.bytes.append(gpa, '\n');
-            const start = out.bytes.items.len;
-            var rest = range;
-            for (parts.gaps) |gap| {
-                if (gap.from > rest.from) {
-                    const part: Range = .{ .from = rest.from, .to = gap.from };
-                    try out.rangeText(document, if (gap.to >= range.to) resolveText(document, part, out.bytes.items.len != 0) else part);
-                }
-                rest.from = gap.to;
-            }
-            if (rest.from < rest.to) try out.rangeText(document, if (parts.gaps.len > 0 and out.bytes.items.len == 0) resolveText(document, rest, false) else rest);
-            if (out.bytes.items.len == start) out.bytes.items.len = prefix;
-        },
-        .cells => |rect| try out.grid(document, tableRun(document, rect.table) orelse return .nothing, selected),
+    switch (selected.body) {
+        .text => try out.text(document, selected, gaps),
+        .cells => |rect| try out.grid(document, tableRun(document, rect.table) orelse return .nothing, selected.body),
     }
-    if (out.bytes.items.len == 0 and selected == .text) return .nothing;
+    if (out.bytes.items.len == 0 and selected.body == .text) return .nothing;
     const bytes = try out.bytes.toOwnedSlice(gpa);
     var lines: usize = 1 + std.mem.count(u8, bytes, "\n");
-    if (selected == .text and std.mem.endsWith(u8, bytes, "\n")) lines -= 1;
+    if (selected.body == .text and std.mem.endsWith(u8, bytes, "\n")) lines -= 1;
     return .{ .text = .{ .bytes = bytes, .lines = lines } };
 }
 
 pub fn copy(gpa: std.mem.Allocator, document: anytype, range: Range) !Copy {
-    return extract(gpa, document, .{ .text = range }, .clipboard, .{});
+    return extract(gpa, document, .{ .body = .{ .text = range } }, .clipboard, &.{});
 }
 
 pub fn notice(result: Copy, buffer: *[64]u8) ?[]const u8 {
@@ -768,8 +810,8 @@ test "selection extraction frees a partially escaped table on allocation failure
             var doc: viewport.Sized(256, true) = .{};
             try doc.append(col ++ "A" ++ col ++ "B" ++ row ++ "one|two" ++ col ++ "three\\four\n");
             try doc.prepare();
-            const cells: Selection = .{ .cells = .{ .table = 0, .left = 0, .right = 1, .top = 0, .bottom = 1 } };
-            const result = try extract(gpa, &doc, cells, .quote, .{});
+            const cells: Subject = .{ .cells = .{ .table = 0, .left = 0, .right = 1, .top = 0, .bottom = 1 } };
+            const result = try extract(gpa, &doc, .{ .body = cells }, .quote, &.{});
             defer gpa.free(result.text.bytes);
             try std.testing.expectEqualStrings("| A | B |\n| --- | --- |\n| one\\|two | three\\\\four |", result.text.bytes);
         }

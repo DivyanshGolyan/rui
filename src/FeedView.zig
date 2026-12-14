@@ -964,7 +964,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 const cells = surface.buffer[row * self.size.width ..][0..self.size.width];
                 const grid = selecting.gridRow(self.drawn.grid, row);
                 const line = if (grid == null) self.window.selectionLine(self.layout(), position, self.presentation()) else position.offset;
-                selected.at(self.drawn.pinned, row).covered(Row{ .document = &self.window.document, .cells = cells, .line = line }, grid, columns);
+                selected.covered(Row{ .document = &self.window.document, .cells = cells, .line = line, .carried = self.drawn.pinned.carried(row) }, grid, columns);
                 selecting.highlight(cells, columns);
             }
         }
@@ -4050,6 +4050,10 @@ const SelectionWitness = struct {
                 var baseline = view;
                 baseline.selection = null;
                 initial = try testFrame(&baseline, alloc, width, height);
+                if (expected.scroll < 0) {
+                    _ = try testFrame(&view, alloc, width, height);
+                    try report(&view, &ctx, 32, end, 'M');
+                }
             }
             const held = try testFrame(&view, alloc, width, height);
             const masks = if (reverse) expected.reverse_highlight orelse expected.highlight else expected.highlight;
@@ -4430,6 +4434,16 @@ test "FeedView semantic selection orders pinned headings and the exposed body on
             .draft = if (tool) "> Run tests\n>   Output\n>   eight\n>   nine\n>   ten\n>   eleven\n> next\n> more\n> last\n> done\n" else "> first\n> seven\n>\n> nine\n> ten\n> eleven\n> next\n> more\n> last\n> done\n",
             .highlight = &.{ full, full, full, "####" },
             .reverse_highlight = original,
+        });
+        try window.prepend(&.{.{ .key = .{ .position = 9 }, .text = .{ .bytes = "alpha\nbravo\ncharlie\n\n" } }});
+        try SelectionWitness.checkWindow(window, at, 24, 4, .{
+            .from = .{ .x = if (tool) 2 else 17, .y = 0 },
+            .to = .{ .x = 0, .y = 0 },
+            .scroll = -100,
+            .text = if (tool) "alpha\nbravo\ncharlie\n\nRun" else "alpha\nbravo\ncharlie\n\nfir",
+            .draft = if (tool) "> alpha\n> bravo\n> charlie\n>\n> Run\n" else "> alpha\n> bravo\n> charlie\n>\n> fir\n",
+            .highlight = &.{ full, full, full, full },
+            .reverse_highlight = if (tool) &.{ "###", "", "", "" } else &.{ "...............###", "", "", "" },
         });
     };
 }

@@ -300,6 +300,8 @@ const FoldLine = struct { doc: FoldDoc, copied: ?Copied = null };
 const selecting = @import("transcript_selection.zig");
 const TextRange = @import("text_drag.zig").Range;
 const TextSpot = @import("text_drag.zig").Spot;
+const no_text: TextRange = .{ .from = 0, .to = 0 };
+const Lines = selecting.Lines;
 
 const Role = union(enum) {
     plain,
@@ -965,72 +967,103 @@ pub const Window = struct {
         key: Key = undefined,
         inserted: u64 = undefined,
         shown_end: usize = undefined,
-        lines: [2]TextRange = undefined,
+        lines: Lines = undefined,
         count: u2 = 0,
         body: ?usize = null,
+
+        pub fn carried(self: *const PinnedText, row: usize) bool {
+            return row < self.count and self.lines[row].from >= self.shown_end;
+        }
 
         pub fn at(self: PinnedText, row: usize) ?PinnedText {
             return if (row < self.count) self else null;
         }
+    };
 
-        fn index(self: *const PinnedText, hit: TextSpot, base: usize) usize {
+    const ProjectedPin = struct {
+        base: usize,
+        body: ?usize,
+        lines: Lines = @splat(no_text),
+        count: u2,
+
+        fn index(self: *const ProjectedPin, hit: TextSpot) ?usize {
             for (self.lines[0..self.count], 0..) |span, i| {
-                if (hit.start >= base + span.from and hit.end <= base + span.to) return i;
+                if (hit.start >= span.from and hit.end <= span.to) return i;
             }
-            return self.count;
+            return null;
+        }
+
+        fn clip(self: *const ProjectedPin, start: ?TextSpot, end: ?TextSpot) Lines {
+            const first = if (start) |hit| self.index(hit).? else 0;
+            const last = if (end) |hit| self.index(hit).? else self.count - 1;
+            var result: Lines = @splat(no_text);
+            for (first..last + 1) |i| result[i] = self.lines[i];
+            if (start) |hit| result[first].from = hit.start;
+            if (end) |hit| result[last].to = hit.end;
+            return result;
+        }
+
+        fn within(self: *const ProjectedPin, anchor: TextSpot, head: TextSpot) ?Lines {
+            const a = self.index(anchor) orelse return null;
+            const b = self.index(head) orelse return null;
+            if (a == b) {
+                var result: Lines = @splat(no_text);
+                result[a] = .of(anchor, head);
+                return result;
+            }
+            return if (a < b) self.clip(anchor, head) else self.clip(head, anchor);
         }
     };
 
-    pub const Selected = struct {
-        prefix: [2]TextRange = @splat(.{ .from = 0, .to = 0 }),
-        pinned: PinnedText = .{},
-        body: selecting.Selection,
-
-        pub fn at(self: *const Selected, current: PinnedText, row: usize) selecting.Selection {
-            if (row >= current.count) return self.body;
-            const span = current.lines[row];
-            if (row < self.pinned.count and current.key.order(self.pinned.key) == .eq and std.meta.eql(span, self.pinned.lines[row])) return .{ .text = self.prefix[row] };
-            return if (span.from < current.shown_end) self.body else .{ .text = .{ .from = 0, .to = 0 } };
-        }
-    };
-
-    pub fn extractSelection(self: *const Window, gpa: std.mem.Allocator, selected: Selected, layout: viewport.Layout, presentation: Presentation, format: selecting.Format) !selecting.Copy {
+    pub fn extractSelection(self: *const Window, gpa: std.mem.Allocator, selected: selecting.Selection, layout: viewport.Layout, presentation: Presentation, format: selecting.Format) !selecting.Copy {
         var storage: [entry_capacity]TextRange = undefined;
         const gaps = if (selected.body == .text) self.selectionGaps(selected.body.text, layout, presentation, &storage) else &.{};
-        return selecting.extract(gpa, &self.document, selected.body, format, .{ .prefix = selected.prefix[0..selected.pinned.count], .gaps = gaps });
+        return selecting.extract(gpa, &self.document, selected, format, gaps);
     }
 
-    pub fn selection(self: *const Window, anchor_pin: ?PinnedText, anchor: TextSpot, head_pin: ?PinnedText, head: TextSpot) ?Selected {
-        const pinned = anchor_pin orelse head_pin orelse return .{ .body = selecting.selection(&self.document, anchor, head) orelse return null };
+    fn projectPin(self: *const Window, pinned: PinnedText, hit: TextSpot) ?ProjectedPin {
         const index = self.indexOf(pinned.key) orelse return null;
         const entry = self.entries[index];
         if (entry.inserted != pinned.inserted or !self.tools.isOpen(entry.key.item()) or self.foldedInto(index) != null) return null;
-        const base = entry.offset;
-        const a = pinned.index(anchor, base);
-        const b = pinned.index(head, base);
-        const first = @min(a, b);
-        const last = @max(a, b);
-        if (first == pinned.count) return null;
-        const start = if (a <= b) anchor else head;
-        const end = if (a <= b) head else anchor;
-        var selected: Selected = .{ .pinned = pinned, .body = .{ .text = .{ .from = 0, .to = 0 } } };
-        for (first..@min(last + 1, pinned.count)) |i| {
-            const line = pinned.lines[i];
-            selected.prefix[i] = if (first == last) .of(start, end) else .{
-                .from = if (i == first) start.start else base + line.from,
-                .to = if (i == last) end.end else base + line.to,
-            };
+        var pin: ProjectedPin = .{ .base = entry.offset, .count = pinned.count, .body = if (pinned.body) |from| entry.offset + from else null };
+        for (pinned.lines[0..pinned.count], 0..) |span, i| pin.lines[i] = .{ .from = entry.offset + span.from, .to = entry.offset + span.to };
+        return if (pin.index(hit) != null) pin else null;
+    }
+
+    const Endpoint = struct {
+        hit: TextSpot,
+        pin: ?ProjectedPin,
+
+        fn order(self: Endpoint) u64 {
+            return if (self.pin) |pin| pin.body orelse pin.base else self.hit.start;
         }
-        if (last == pinned.count) {
-            const from = base + (pinned.body orelse return null);
-            if (!selecting.valid(&self.document, end)) return null;
-            if (end.end >= from) {
-                var continues = false;
-                for (selected.prefix[0..selected.pinned.count]) |span| continues = continues or span.from < span.to;
-                selected.body = .{ .text = selecting.resolveText(&self.document, .{ .from = from, .to = end.end }, continues) };
-            }
+    };
+
+    pub fn selection(self: *const Window, anchor_pin: ?PinnedText, anchor: TextSpot, head_pin: ?PinnedText, head: TextSpot) ?selecting.Selection {
+        if (anchor_pin == null and head_pin == null) return selecting.selection(&self.document, anchor, head);
+        if (!selecting.valid(&self.document, anchor) or !selecting.valid(&self.document, head)) return null;
+        const a: Endpoint = .{ .hit = anchor, .pin = if (anchor_pin) |pin| self.projectPin(pin, anchor) orelse return null else null };
+        const b: Endpoint = .{ .hit = head, .pin = if (head_pin) |pin| self.projectPin(pin, head) orelse return null else null };
+        for ([_]?ProjectedPin{ a.pin, b.pin }) |maybe| {
+            const pin = maybe orelse continue;
+            if (pin.within(anchor, head)) |lines| return .{ .before = lines };
         }
-        return selected;
+        const forward = a.order() < b.order() or (a.order() == b.order() and a.pin != null);
+        const first = if (forward) a else b;
+        const last = if (forward) b else a;
+        var before: Lines = @splat(no_text);
+        var after: Lines = @splat(no_text);
+        var from = first.hit.start;
+        var to = last.hit.end;
+        if (first.pin) |pin| {
+            before = pin.clip(first.hit, null);
+            from = pin.body orelse return null;
+        }
+        if (last.pin) |pin| {
+            after = pin.clip(null, last.hit);
+            to = if (from < pin.base) pin.base else pin.body orelse return null;
+        }
+        return .ordered(&self.document, before, .{ .from = from, .to = @max(from, to) }, after);
     }
 
     fn selectionGaps(self: *const Window, range: TextRange, layout: viewport.Layout, presentation: Presentation, storage: *[entry_capacity]TextRange) []const TextRange {
@@ -3230,7 +3263,10 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         const from = TextSpot.point(window.offsetOf(.{ .key = key, .offset = @intCast(pin.lines[0].from) }).?);
         const to = TextSpot.point(window.document.lineEnd(window.offsetOf(.{ .key = key, .offset = pin.body.? }).?));
         const normal = window.selection(null, .point(0), null, .point(window.document.length)).?;
-        try testing.expect(!normal.at(pinned, 0).text.covers(from));
+        var columns: [30]bool = undefined;
+        const row: selecting.RowFor(@TypeOf(window.document)) = .{ .document = &window.document, .cells = screen.cells[0..30], .line = from.start, .carried = pinned.carried(0) };
+        normal.covered(row, null, &columns);
+        try testing.expect(std.mem.indexOfScalar(bool, &columns, true) == null);
         const selected = window.selection(pin, from, null, to).?;
         const copy = try window.extractSelection(arena.allocator(), selected, layout, .{}, .clipboard);
         try testing.expectEqualStrings(if (case.pinned.len == 2) "Run tests\n  Output\n  eight" else "first\nseven", copy.text.bytes);
@@ -3239,4 +3275,53 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         window.trim(0, 1);
         try testing.expect(window.selection(pin, from, null, to) == null);
     }
+}
+
+test "feed_window pins bound text before and after their exposed body in source order" {
+    const fold = @import("tool_fold.zig");
+    const out = fold.output_marker;
+    const body = out ++ "  five\n" ++ out ++ "  six\n" ++ out ++ "  seven\n" ++ out ++ "  eight\n" ++ out ++ "  nine\n";
+    const lead = fold.heading_marker ++ "Run tests\n" ++ out ++ "  Output\n";
+    const layout: viewport.Layout = .{ .width = 30, .method = .unicode };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ true, false }) |first_carried| for ([_]bool{ true, false }) |last_carried| {
+        var window: Window = .{};
+        defer window.deinit();
+        var pins: [2]Window.PinnedText = @splat(.{});
+        var hits: [2]TextSpot = undefined;
+        for ([_]bool{ first_carried, last_carried }, 0..) |carried, i| {
+            var doc: viewport.Sized(512, true) = .{};
+            try doc.append(if (carried) body ++ "\x1b[0m" ++ @import("TerminalText.zig").body_off ++ lead else lead ++ body);
+            try doc.prepare();
+            const key: Key = .{ .position = i + 1, .piece = @intFromBool(carried) };
+            try window.append(&.{.{ .key = key, .text = Text.fromDocument(&doc), .head_lines = if (carried) 2 else 0, .pieces = if (carried) 2 else 1 }});
+            try window.tools.set(key.item(), .{ .open = true });
+            _ = window.heights(layout);
+            const visible: Feed.Visible = .{ .first = i, .line = if (carried) 1 else 3 };
+            var screen: TestScreen = .{};
+            try window.drawWith(visible, screen.window(30, 4), false, .{}, .{}, .{}, arena.allocator());
+            var rows = window.rowsWith(visible, layout, .{});
+            try testing.expectEqual(2, rows.pin.count);
+            for (0..3) |y| {
+                const position = rows.next().?.?;
+                rows.recordPin(&pins[i], y, position, screen.cells[y * 30 ..][0..30]);
+            }
+            const at = window.entries[i].offset + pins[i].lines[0].from + 2;
+            hits[i] = .{ .start = at, .end = at + 1 };
+        }
+        const earlier = TextSpot.point(std.mem.indexOf(u8, window.document.text(), "six").?);
+        for ([_]bool{ true, false }) |reverse| {
+            const a: usize = @intFromBool(reverse);
+            const b = 1 - a;
+            const both = window.selection(pins[a], hits[a], pins[b], hits[b]).?;
+            const within = if (reverse) window.selection(pins[0], hits[0], null, earlier).? else window.selection(null, earlier, pins[0], hits[0]).?;
+            for ([_]selecting.Format{ .clipboard, .quote }) |format| {
+                const across = try window.extractSelection(arena.allocator(), both, layout, .{}, format);
+                try testing.expectEqualStrings("n tests\n  Output\n  eight\n  nine\nRun", across.text.bytes);
+                const same = try window.extractSelection(arena.allocator(), within, layout, .{}, format);
+                try testing.expectEqualStrings("six\n  seven\nRun", same.text.bytes);
+            }
+        }
+    };
 }

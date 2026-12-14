@@ -206,7 +206,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
             const anchor = switch (selection.drag.release(at)) {
                 .copy => {
                     const selected = selecting.selection(self.props.document, selection.drag.anchor, selection.drag.head) orelse return;
-                    return self.copy(ctx, handler, try selecting.extract(ctx.alloc, self.props.document, selected, .clipboard, .{}));
+                    return self.copy(ctx, handler, try selecting.extract(ctx.alloc, self.props.document, selected, .clipboard, &.{}));
                 },
                 .none => return,
                 .click => |spot| spot,
