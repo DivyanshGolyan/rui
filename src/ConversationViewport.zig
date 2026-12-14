@@ -3118,3 +3118,33 @@ test "SUI-245 a sent bubble hugs its message's widest resident line after every 
     while (cluster.next()) |piece| control_cells += piece.cells;
     try Check.bubbles(&escaped, &.{ .{ .id = 0, .cells = control_cells + 60 }, .{ .id = 0, .cells = 59 } });
 }
+
+test "wrapped answer links keep complete addresses on each viewport row after reflow" {
+    const label = "abcdefghijklmnopqrstuvwxyz0123456789";
+    inline for (.{ "https://example.test/long%20file.gif", "file:///tmp/long%20file.gif" }) |uri| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .destination = .{ .viewport = .wcwidth } };
+        try renderer.feed("[" ++ label ++ "](" ++ uri ++ ")");
+        try renderer.finish();
+        var view: Sized(512, true) = .{};
+        try view.append(output.written());
+        try view.prepare();
+        const shown = (try view.shownText(std.testing.allocator, 0, view.length, label.len)).?;
+        defer std.testing.allocator.free(shown);
+        try std.testing.expectEqualStrings(label, shown);
+        for ([_]u16{ 9, 6, 12 }) |width| {
+            for (0..label.len / width) |row| {
+                var screen: TestScreen = undefined;
+                _ = view.draw(screen.window(width, 1), .{ .offset = 0, .row = @intCast(row) }, true, true, .{}, .{});
+                for (0..width) |col| {
+                    const cell = screen.screen.readCell(@intCast(col), 0).?;
+                    const index = row * width + col;
+                    try std.testing.expectEqualStrings(label[index..][0..1], cell.char.grapheme);
+                    try std.testing.expectEqualStrings(uri, cell.link.uri);
+                    try std.testing.expect(cell.style.ul_style == .single);
+                }
+            }
+        }
+    }
+}

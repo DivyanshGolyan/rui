@@ -3655,6 +3655,79 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     try decoratedRows();
 }
 
+test "SUI-112 FeedView long web and file links survive wrapping reflow and scrolling" {
+    const T = @import("TerminalText.zig");
+    const path = "dir/" ++ @as([180]u8, @splat('a')) ++ "%20name.X";
+    const web = "https://example.com/" ++ path;
+    const file = "file:///tmp/" ++ path;
+    const Actions = struct {
+        count: usize = 0,
+        fn open(raw: *anyopaque, _: *vxfw.EventContext, uri: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqualStrings(web, uri);
+            self.count += 1;
+        }
+        fn notice(_: *anyopaque, _: *vxfw.EventContext, _: []const u8) !void {}
+        fn scroll(_: *anyopaque, _: *vxfw.EventContext, _: bool) !void {}
+    };
+    const gpa = std.testing.allocator;
+    inline for (.{ web, file }) |uri| for ([_]bool{ false, true }) |bare| {
+        const window = try testWindow();
+        defer gpa.destroy(window);
+        var document: viewport.Sized(1024, true) = .{};
+        const label = @as([103]u8, @splat('L')) ++ "Z";
+        const visible_text: []const u8 = if (bare) uri else label;
+        const last_glyph = visible_text[visible_text.len - 1 ..];
+        var output = std.Io.Writer.Allocating.init(gpa);
+        defer output.deinit();
+        var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .destination = .{ .viewport = .unicode } };
+        try renderer.feed(if (bare) uri else "[" ++ label ++ "](" ++ uri ++ ")");
+        try renderer.finish();
+        try document.append(T.body_on);
+        try document.append(output.written());
+        try document.append(T.body_off ++ "\n");
+        try document.prepare();
+        try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document) }});
+        var anchor: Feed = .{};
+        var actions: Actions = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_external = Actions.open, .on_notice = Actions.notice, .on_scroll = Actions.scroll } };
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
+        defer ctx.cmds.deinit(gpa);
+        const actionable = comptime std.mem.eql(u8, uri, web);
+        for ([_]u16{ 17, 11, 11 }, 0..) |width, pass| {
+            if (pass == 2) view.scroll(-2);
+            const frame = try testFrame(&view, arena.allocator(), width, 4);
+            var saw_end = false;
+            var rows: usize = 0;
+            for (0..frame.size.height) |row| {
+                var linked = false;
+                for (0..width) |col| {
+                    const cell = frame.readCell(col, row);
+                    const glyph = cell.char.grapheme;
+                    if (std.mem.eql(u8, glyph, " ")) continue;
+                    if (std.mem.eql(u8, glyph, last_glyph)) saw_end = true;
+                    linked = true;
+                    errdefer std.debug.print("bare={} pass={} row={} col={} glyph={s}\n", .{ bare, pass, row, col, glyph });
+                    try std.testing.expectEqualStrings(uri, cell.link.uri);
+                    const at: Cell = .{ .row = @intCast(row), .col = @intCast(col) };
+                    try retryMouse(&view, &ctx, at, .motion);
+                    try std.testing.expectEqual(actionable, view.hover.pointing);
+                    const before = actions.count;
+                    try retryMouse(&view, &ctx, at, .press);
+                    try retryMouse(&view, &ctx, at, .release);
+                    view.reveal = .{};
+                    try std.testing.expectEqual(before + @intFromBool(actionable), actions.count);
+                }
+                rows += @intFromBool(linked);
+            }
+            try std.testing.expect(rows >= 2);
+            try std.testing.expectEqual(pass != 2, saw_end);
+        }
+    };
+}
+
 fn wideWrappedLinks() !void {
     const T = @import("TerminalText.zig");
     const Actions = struct {
