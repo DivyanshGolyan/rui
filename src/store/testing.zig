@@ -678,6 +678,10 @@ const entry_totals_from = "FROM conversation_entry e JOIN content c ON c.content
 const background_totals_from = "FROM action_operation a JOIN content c ON c.content_id=a.background_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NOT NULL";
 const result_totals_from = "FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NULL AND a.acceptance_position IS NOT NULL";
 
+const first_parts_backfill = "UPDATE session_state SET first_parts_position=coalesce((SELECT min(p) FROM (" ++
+    "SELECT e.session_position AS p FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=session_state.session_ref AND e.entry_kind=1 AND c.form<>0 " ++
+    "UNION ALL SELECT a.background_position " ++ background_totals_from ++ " AND c.form<>0 UNION ALL SELECT a.acceptance_position " ++ result_totals_from ++ " AND c.form<>0) parts),0)";
+
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
     const edits = &storage.identities().hand_edits;
@@ -733,6 +737,7 @@ fn rederiveHeads(storage: *Store) !void {
     }
     try syncStates(storage, arena);
     try rawExec(storage, history_totals_backfill, .{});
+    try rawExec(storage, first_parts_backfill, .{});
 }
 
 fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {

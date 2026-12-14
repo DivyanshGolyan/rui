@@ -1028,7 +1028,7 @@ test "INS-12 every public reader projects parts with their owner" {
             defer historical.close();
             var frozen: @import("../domain/historical.zig").HistoricalSettings = undefined;
             try historical.settings(&frozen);
-            try std.testing.expect(historical.page.compound_inputs);
+            try std.testing.expect(historical.page.compound_inputs.?);
             const message_entry = (try historical.nextEntry(0)).?;
             try std.testing.expect(message_entry.content == null);
             try historical.page.openMessage(message_entry.input.?);

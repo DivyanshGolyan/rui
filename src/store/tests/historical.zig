@@ -1111,7 +1111,7 @@ test "historical compound Cursor certifies complete manifests before yielding an
                 defer view.close();
                 var settings: HistoricalSettings = undefined;
                 try view.settings(&settings);
-                try std.testing.expect(view.page.compound_inputs);
+                try std.testing.expect(view.page.compound_inputs.?);
                 const message = (try view.nextEntry(0)).?;
                 try std.testing.expect(message.content == null);
                 const input = message.input.?;
@@ -1169,7 +1169,7 @@ fn expectSelectedCompound(storage: *Store, binding: AttemptBinding, expected: us
     defer view.close();
     var settings: HistoricalSettings = undefined;
     try view.settings(&settings);
-    try std.testing.expectEqual(expected != 0, view.page.compound_inputs);
+    try std.testing.expectEqual(expected != 0, view.page.compound_inputs.?);
     var position: u64 = 0;
     var found: usize = 0;
     while (try view.nextEntry(position)) |entry| {
@@ -1184,7 +1184,7 @@ fn compoundAt(storage: *Store, binding: AttemptBinding) !bool {
     view.open(storage, binding);
     defer view.close();
     _ = try view.coverage();
-    return view.page.compound_inputs;
+    return view.page.compound_inputs.?;
 }
 
 test "historical compound detection matches the full scan after Session state deletion" {

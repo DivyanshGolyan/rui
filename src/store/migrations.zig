@@ -2692,4 +2692,14 @@ pub const steps = [_]Step{
             "DELETE FROM model_output_page WHERE first_ordinal=0 AND EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_operation_id=model_output_page.operation_id AND e.source_item_ordinal=model_output_page.item_ordinal)",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN first_parts_position INTEGER NOT NULL DEFAULT 0 CHECK(first_parts_position>=0)",
+            "UPDATE session_state SET first_parts_position=coalesce((SELECT min(p) FROM (SELECT e.session_position AS p FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=session_state.session_ref AND e.entry_kind=1 AND c.form<>0 UNION ALL SELECT a.background_position FROM action_operation a JOIN content c ON c.content_id=a.background_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NOT NULL AND c.form<>0 UNION ALL SELECT a.acceptance_position FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NULL AND a.acceptance_position IS NOT NULL AND c.form<>0) parts),0)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN first_parts_position BIGINT NOT NULL DEFAULT 0 AFTER queue_first",
+            "UPDATE session_state SET first_parts_position=coalesce((SELECT min(p) FROM (SELECT e.session_position AS p FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=session_state.session_ref AND e.entry_kind=1 AND c.form<>0 UNION ALL SELECT a.background_position FROM action_operation a JOIN content c ON c.content_id=a.background_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NOT NULL AND c.form<>0 UNION ALL SELECT a.acceptance_position FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NULL AND a.acceptance_position IS NOT NULL AND c.form<>0) parts),0)",
+        },
+    },
 };
