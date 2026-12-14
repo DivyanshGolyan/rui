@@ -32,7 +32,7 @@ class PlanTest(unittest.TestCase):
             ('pull_request', False, ['test-store'], False, False, True),
             ('pull_request', False, ['server-delivery-integration'], False, False, False),
             ('pull_request', False, [], True, False, False),
-            ('pull_request', False, [], False, True, False),
+            ('pull_request', False, ['test-store'], False, True, False),
             ('pull_request', True, [], False, False, False),
             ('workflow_dispatch', False, [], False, False, False),
         ):
@@ -343,6 +343,16 @@ class PrMySqlMigrationTest(unittest.TestCase):
         output = plan(selection(), event_name='pull_request', draft=False, promotion=False,
                       change_kind=ChangeKind.NORMAL).outputs
         self.assertIs(output['pr_mysql_migration'], False)
+
+    def test_a_carried_store_target_needs_no_live_mysql_check(self):
+        source = dict(selection(), fast_targets=['test-logic', 'test-store'], mysql_migration=True,
+                      mysql_tests=['store.mysql_dialect_check.'])
+        output = plan(source, event_name='pull_request', draft=False, promotion=False,
+                      change_kind=ChangeKind.NORMAL, carried=['test-store']).outputs
+        self.assertEqual(output['targets'], ['test-logic'])
+        self.assertIs(output['pr_mysql_migration'], False)
+        self.assertEqual(output['pr_mysql_tests'], '')
+        self.assertIs(output['pr_fused'], True)
 
     def test_the_migration_change_disables_fusion_without_adding_targets(self):
         base = dict(selection(), fast_targets=['test-logic', 'test-store'])

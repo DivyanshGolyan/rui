@@ -101,9 +101,10 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         if not {'test', 'check', 'check-full'} & set(compile_targets):
             compile_targets = sorted(set(compile_targets) | {'test'})
     p['linux_compile_targets'] = compile_targets
+    live_mysql = pr_job and bool(p.get('mysql_migration', False)) and 'test-store' in p['targets']
     pr_fused = (ready_pr and pr_job and bool(p['targets']) and compile_targets == p['targets']
                 and not ISOLATED_EXECUTION_TARGETS.intersection(p['targets'])
-                and not p.get('mysql_migration', False))
+                and not live_mysql)
     linux_matrix = shards([] if pr_job else p['targets'], mysql_suites=p['mysql_suites'])
     if promotion:
         linux_matrix = pair_promotion_clients(linux_matrix)
@@ -111,8 +112,8 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
     outputs = dict(
         pr_job=pr_job,
         pr_fused=pr_fused,
-        pr_mysql_migration=pr_job and bool(p.get('mysql_migration', False)),
-        pr_mysql_tests=' '.join(p.get('mysql_tests', [])) if pr_job and p.get('mysql_migration', False) else '',
+        pr_mysql_migration=live_mysql,
+        pr_mysql_tests=' '.join(p.get('mysql_tests', [])) if live_mysql else '',
         pr_setup_targets=sorted(set(p['targets']) | set(compile_targets)) if pr_job else [],
         pr_unit_cache=pr_job and bool(compile_targets) and set(compile_targets) <= MAIN_UNIT_CACHE_TARGETS,
         change_kind=kind.value,
