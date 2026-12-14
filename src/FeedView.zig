@@ -3281,9 +3281,10 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
     defer ctx.cmds.deinit(std.testing.allocator);
 
+    const miss = Cell{ .row = 2, .col = 72 };
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .motion);
     try std.testing.expect(view.hover.pointing);
-    try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .motion);
+    try retryMouse(&view, &ctx, miss, .motion);
     try std.testing.expect(!view.hover.pointing);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .press);
     _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
@@ -3300,8 +3301,8 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
 
-    try retryMouse(&view, &ctx, .{ .row = 2, .col = 72 }, .press);
-    try retryMouse(&view, &ctx, .{ .row = 2, .col = 72 }, .release);
+    try retryMouse(&view, &ctx, miss, .press);
+    try retryMouse(&view, &ctx, miss, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
 
     const cell = Cell{ .row = 2, .col = 45 };
