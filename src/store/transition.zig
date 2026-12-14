@@ -17,6 +17,12 @@ pub const Pass = enum {
     wide,
 };
 
+pub const Cohort = enum { alone, session };
+
+fn cohortOf(comptime T: type) Cohort {
+    return if (@hasDecl(T, "cohort")) T.cohort else .alone;
+}
+
 pub fn rounds(comptime spec: anytype) type {
     const names = @typeInfo(@TypeOf(spec)).@"struct".field_names;
     var values: [names.len]u8 = undefined;
@@ -77,13 +83,17 @@ fn NextOf(comptime At: type, comptime commit: Commit, comptime Result: type) typ
 }
 
 pub fn Round(comptime T: type) type {
-    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T));
+    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T), cohortOf(T));
 }
 
-fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path) type {
+fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path, comptime cohort: Cohort) type {
     return struct {
         const Self = @This();
         core: *anyopaque,
+
+        fn own(comptime S: type) void {
+            if (cohort == .session) if (comptime rsql.cohortError(S)) |message| @compileError(message);
+        }
 
         fn get(r: *Self) *Core(R, commit, Guards, begin, pass, path) {
             return @ptrCast(@alignCast(r.core));
@@ -98,26 +108,31 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         }
 
         pub fn read(r: *Self, comptime S: type, args: S.Args, destination: *S.Result) void {
+            own(S);
             const core = r.get();
             if (core.inside()) core.writer.read(S, args, destination) else core.reader.read(S, args, destination);
         }
 
         pub fn readInto(r: *Self, comptime S: type, args: S.Args, row: *S.Row, found: *store_access.Found) void {
+            own(S);
             const core = r.get();
             if (core.inside()) core.writer.readInto(S, args, row, found) else core.reader.readInto(S, args, row, found);
         }
 
         pub fn readEach(r: *Self, comptime S: type, args: S.Args, limit: u64, visitor: anytype) void {
+            own(S);
             const core = r.get();
             if (core.inside()) core.writer.readEach(S, args, limit, visitor) else core.reader.readEach(S, args, limit, visitor);
         }
 
         pub fn readEachFrom(r: *Self, comptime S: type, args: *const S.Args, limit: u64, visitor: anytype) void {
+            own(S);
             const core = r.get();
             if (core.inside()) core.writer.readEachFrom(S, args, limit, visitor) else core.reader.readEachFrom(S, args, limit, visitor);
         }
 
         pub fn write(r: *Self, comptime S: type, args: S.Args) void {
+            own(S);
             writes("queues no write: " ++ S.sql);
             r.get().writer.write(S, args);
         }
@@ -144,6 +159,7 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         }
 
         pub fn writeCount(r: *Self, comptime S: type, args: S.Args, rows: u64) void {
+            own(S);
             writes("queues no write: " ++ S.sql);
             r.get().writer.writeCount(S, args, rows);
         }
