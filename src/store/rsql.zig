@@ -4129,6 +4129,7 @@ test "tableDigest moves with every field of a table, a column and an index, and 
             .primary_key = &.{"c"},
             .uniques = &.{&.{"c"}},
             .foreign_keys = &.{catalog.references("c", "u", &.{"d"})},
+            .owned_through = &.{catalog.references("c", "u", &.{"d"})},
             .checks = &.{.{ .int = 1 }},
             .relation_checks = &.{.{ .name = "r", .rule = .{ .int = 1 } }},
             .without_rowid = true,
