@@ -192,7 +192,7 @@ fn planDatingAnswers(case: *store_testing.Case) !void {
     const first = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{ref});
     const before = storage.identities().next.get(.content_id);
     const contents = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
-    try std.testing.expectEqual(inputs.len, try transition.applyGroup(&storage, T, &inputs, &answers, .{}));
+    try std.testing.expectEqual(inputs.len, (try transition.applyGroup(&storage, T, &inputs, &answers, .{})).len);
     try std.testing.expectEqual(first, answers[0].verdict.committed);
     try std.testing.expectEqual(before, answers[0].effect.?.content_id);
     try std.testing.expect(answers[1].verdict == .declined and answers[1].effect == null);
@@ -256,47 +256,70 @@ fn PlanTrial(comptime T: type, comptime Fixture: type) type {
     return struct {
         const Self = @This();
         const Answer = transition.Plan(T).Answer;
-        inputs: [plan_width]T.Input = undefined,
-        answers: [plan_width]Answer = undefined,
-        pending: [plan_width]bool = @splat(false),
-        offset: usize = 0,
+        ready: []T.Input,
+        states: []PlanState,
         attempts: usize = 0,
 
         fn afterRead(context: *anyopaque, storage: *Store, inputs: []const T.Input) !void {
             const trial: *Self = @ptrCast(@alignCast(context));
             trial.attempts += 1;
-            for (inputs, trial.offset..) |input, i| {
-                if (!trial.pending[i]) continue;
-                trial.pending[i] = false;
-                try Fixture.remove(storage, input);
+            for (inputs) |input| {
+                for (trial.ready, trial.states) |candidate, *state| {
+                    if (!std.mem.eql(u8, &candidate.session, &input.session)) continue;
+                    if (state.* == .deleted_between) {
+                        try Fixture.remove(storage, input);
+                        state.* = .deleted_before;
+                    }
+                    break;
+                }
             }
         }
 
-        fn run(trial: *Self, storage: *Store, states: []const PlanState, cap: usize, mutate: bool) !void {
-            for (states, 0..) |state, i| switch (state) {
-                .deleted_before => try Fixture.remove(storage, trial.inputs[i]),
-                .deleted_between => trial.pending[i] = true,
-                else => {},
+        fn apply(trial: *Self, storage: *Store, answers: []Answer) !transition.Selection {
+            return transition.applyGroup(storage, T, trial.ready, answers, .{
+                .testing = .{ .context = trial, .afterRead = afterRead },
+            });
+        }
+
+        fn compare(seed: *PlanSnapshot, serial: *Store, grouped: *Store, states: []const PlanState) !void {
+            var inputs: [plan_width]T.Input = undefined;
+            try Fixture.prepare(seed, states, inputs[0..states.len]);
+            var pending: [plan_width]PlanState = undefined;
+            @memcpy(pending[0..states.len], states);
+            var serial_states = pending;
+            var many: Self = .{ .ready = inputs[0..states.len], .states = pending[0..states.len] };
+            for (states, many.ready) |state, input| if (state == .deleted_before) {
+                try Fixture.remove(serial, input);
+                try Fixture.remove(grouped, input);
             };
-            while (trial.offset < states.len) {
-                const remaining = trial.inputs[trial.offset..states.len];
-                const width = try transition.applyGroup(storage, T, remaining, trial.answers[trial.offset..], .{
-                    .cap = cap,
-                    .testing = .{ .context = trial, .afterRead = afterRead, .force_conflict = mutate },
-                });
-                try std.testing.expect(width > 0 and width <= cap);
-                if (!mutate) for (remaining[0..width], 0..) |input, i| {
-                    for (remaining[0..i]) |earlier| try std.testing.expect(!std.mem.eql(u8, &input.session, &earlier.session));
-                };
-                trial.offset += width;
+            while (many.ready.len != 0) {
+                var answers: [plan_width]Answer = undefined;
+                const selected = try many.apply(grouped, &answers);
+                try std.testing.expect(selected.len > 0 and selected.len <= transition.cohort_max);
+                try std.testing.expectEqual(0, selected.indices[0]);
+                for (selected.slice()) |i| {
+                    for (many.ready[0..i]) |earlier| try std.testing.expect(!std.mem.eql(u8, &earlier.session, &many.ready[i].session));
+                    var one: Self = .{ .ready = many.ready[i..][0..1], .states = serial_states[i..][0..1] };
+                    var expected: [1]Answer = undefined;
+                    try std.testing.expectEqual(1, (try one.apply(serial, &expected)).len);
+                    try std.testing.expectEqualDeep(expected[0], answers[i]);
+                    if (many.states[i] == .deleted_before) try std.testing.expect(answers[i].verdict == .gone and answers[i].effect == null);
+                }
+                var left: usize = 0;
+                for (many.ready, many.states, 0..) |input, state, i| {
+                    if (std.mem.indexOfScalar(usize, selected.slice(), i) != null) continue;
+                    inputs[left] = input;
+                    pending[left] = state;
+                    serial_states[left] = serial_states[i];
+                    left += 1;
+                }
+                many.ready = inputs[0..left];
+                many.states = pending[0..left];
             }
-            for (states, trial.answers[0..states.len]) |state, answer| switch (state) {
-                .deleted_before, .deleted_between => try std.testing.expect(answer.verdict == .gone and answer.effect == null),
-                else => {},
-            };
             if (std.mem.allEqual(PlanState, states, .ready))
-                try std.testing.expectEqual(std.math.divCeil(usize, states.len, cap) catch unreachable, trial.attempts);
-            try std.testing.expect(!storage.isFenced());
+                try std.testing.expectEqual(std.math.divCeil(usize, states.len, transition.cohort_max) catch unreachable, many.attempts);
+            try std.testing.expect(!serial.isFenced() and !grouped.isFenced());
+            try std.testing.expect(try store_testing.samePlanState(serial, grouped));
         }
     };
 }
@@ -323,7 +346,7 @@ const PlanSnapshot = struct {
         seed.tmp.cleanup();
     }
 
-    fn compare(seed: *PlanSnapshot, comptime transitions: anytype, case: *store_testing.Case, states: []const PlanState, mutate: bool) !void {
+    fn compare(seed: *PlanSnapshot, comptime transitions: anytype, case: *store_testing.Case, states: []const PlanState) !void {
         inline for (transitions) |spec| {
             const T = spec[0];
             const Fixture = spec[1];
@@ -338,16 +361,7 @@ const PlanSnapshot = struct {
             try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &grouped, &grouped_tmp);
             defer grouped.close() catch unreachable;
 
-            var one: PlanTrial(T, Fixture) = .{};
-            try Fixture.prepare(seed, states, one.inputs[0..states.len]);
-            var many = one;
-            try one.run(&serial, states, 1, false);
-            try many.run(&grouped, states, transition.cohort_max, mutate);
-            const equal = try store_testing.samePlanState(&serial, &grouped);
-            for (one.answers[0..states.len], many.answers[0..states.len]) |a, b| {
-                if (!std.meta.eql(a.verdict, b.verdict) or !std.meta.eql(a.effect, b.effect)) return error.PlanDiffersFromSerial;
-            }
-            if (!equal) return error.PlanDiffersFromSerial;
+            try PlanTrial(T, Fixture).compare(seed, &serial, &grouped, states);
         }
     }
 };
@@ -360,27 +374,39 @@ fn planOracle(case: *store_testing.Case) !void {
     defer seed.close();
     const domain = comptime std.enums.values(PlanState);
     for (domain) |a| for (domain) |b| {
-        try seed.compare(testing_plans, case, &.{ a, b }, false);
-        for (domain) |c| try seed.compare(testing_plans, case, &.{ a, b, c }, false);
+        try seed.compare(testing_plans, case, &.{ a, b });
+        for (domain) |c| try seed.compare(testing_plans, case, &.{ a, b, c });
     };
     const ready: [plan_width]PlanState = @splat(.ready);
-    for ([_]usize{ 1, 2, 16, 17 }) |width| try seed.compare(testing_plans, case, ready[0..width], false);
+    for ([_]usize{ 1, 2, 16, 17 }) |width| try seed.compare(testing_plans, case, ready[0..width]);
 }
 
-fn planMutation(case: *store_testing.Case) !void {
+fn planDeferred(case: *store_testing.Case) !void {
+    const T = TestingCohortDating;
     var seed: PlanSnapshot = undefined;
     try seed.open(case, 2);
     defer seed.close();
-    const conflict = [_]PlanState{ .ready, .same };
-    try seed.compare(testing_plans, case, &conflict, false);
-    try std.testing.expectError(error.PlanDiffersFromSerial, seed.compare(testing_plans, case, &conflict, true));
+    const a: T.Input = .{ .session = seed.sessions[0] };
+    const b: T.Input = .{ .session = seed.sessions[1] };
+    const inputs = [_]T.Input{ a, a, b };
+    var answers: [3]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
+    const selected = try transition.applyGroup(&seed.storage, T, &inputs, &answers, .{});
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, selected.slice());
+    try std.testing.expectEqual(a.session, answers[0].effect.?.session);
+    try std.testing.expect(answers[1].verdict == .gone and answers[1].effect == null);
+    try std.testing.expectEqual(b.session, answers[2].effect.?.session);
+    try std.testing.expectEqual(answers[0].effect.?.content_id + 1, answers[2].effect.?.content_id);
 }
 
 const PlanFailure = struct {
     kind: enum { count, statement },
     faults: usize,
-    widths: [3]usize = @splat(0),
+    widths: [2]usize = @splat(0),
     attempts: usize = 0,
+
+    fn apply(fault: *PlanFailure, storage: *Store, inputs: []const TestingCohortDating.Input, answers: []transition.Plan(TestingCohortDating).Answer) !transition.Selection {
+        return transition.applyGroup(storage, TestingCohortDating, inputs, answers, .{ .testing = .{ .context = fault, .afterRead = afterRead } });
+    }
 
     fn afterRead(context: *anyopaque, storage: *Store, inputs: []const TestingCohortDating.Input) !void {
         const fault: *PlanFailure = @ptrCast(@alignCast(context));
@@ -388,7 +414,7 @@ const PlanFailure = struct {
         fault.widths[fault.attempts] = inputs.len;
         fault.attempts += 1;
         if (fault.attempts > fault.faults) return;
-        const session: []const u8 = &inputs[1].session;
+        const session: []const u8 = &inputs[0].session;
         switch (fault.kind) {
             .count => try store_testing.exec(storage, "UPDATE session_state SET next_position=next_position+1 WHERE session_ref=?1", .{session}),
             .statement => {
@@ -414,20 +440,17 @@ fn planRetries(case: *store_testing.Case) !void {
         const inserted = if (kind == .statement) faults else 0;
         var answers: [3]transition.Plan(T).Answer = undefined;
         var fault: PlanFailure = .{ .kind = kind, .faults = faults };
-        const width = try transition.applyGroup(storage, T, &inputs, &answers, .{ .testing = .{ .context = &fault, .afterRead = PlanFailure.afterRead } });
-        if (faults == 1) {
-            try std.testing.expectEqualSlices(usize, &.{ 3, 3 }, fault.widths[0..fault.attempts]);
-            try std.testing.expectEqual(3, width);
-        } else {
-            try std.testing.expectEqualSlices(usize, &.{ 3, 3, 1 }, fault.widths[0..fault.attempts]);
-            try std.testing.expectEqual(1, width);
-            for (width..inputs.len) |i| try std.testing.expectEqual(1, try transition.applyGroup(storage, T, inputs[i..], answers[i..], .{}));
+        const selected = try fault.apply(storage, &inputs, &answers);
+        try std.testing.expectEqualSlices(usize, &.{ 3, 1 }, fault.widths[0..fault.attempts]);
+        try std.testing.expectEqualSlices(usize, &.{0}, selected.slice());
+        const failed = @intFromBool(faults == 2);
+        if (failed == 1) {
+            try std.testing.expect(answers[0].verdict == .failed and answers[0].effect == null);
         }
-        for (answers, 0..) |answer, i| try std.testing.expectEqual(before + inserted + i, answer.effect.?.content_id);
-        try std.testing.expectEqual(contents + inserted + inputs.len, try store_testing.queryU64(storage, "SELECT count(*) FROM content", .{}));
-        try std.testing.expectEqual(faults == 2, storage.runsAlone());
-        try storage.closePass(.idle);
-        try std.testing.expect(!storage.runsAlone());
+        try std.testing.expectEqual(2, (try transition.applyGroup(storage, T, inputs[1..], answers[1..], .{})).len);
+        for (answers[failed..], 0..) |answer, i| try std.testing.expectEqual(before + inserted + i, answer.effect.?.content_id);
+        try std.testing.expectEqual(contents + inserted + inputs.len - failed, try store_testing.queryU64(storage, "SELECT count(*) FROM content", .{}));
+        try std.testing.expect(!storage.isFenced() and !storage.redoPending());
     };
 }
 
@@ -3338,7 +3361,11 @@ test "SH-205 plan publishes nothing when the server loses the keyed read" {
     try store_testing.forEachEngine(planLostRead);
 }
 
-test "SH-205 plan retries a count miss or statement error once before redoing the pass alone" {
+test "SH-205 plan fits the Store scratch reservation" {
+    try std.testing.expectEqual(6320, @sizeOf(transition.Plan(TestingCohortDating)));
+}
+
+test "SH-205 plan retries alone and a persistent failure leaves the next group at full width" {
     try store_testing.forEachEngine(planRetries);
 }
 
@@ -3346,8 +3373,8 @@ test "SH-205 plan oracle compares all ordered pairs, triples and boundary widths
     try store_testing.forEachEngine(planOracle);
 }
 
-test "SH-205 plan oracle detects two conflicting members forced into one group" {
-    try store_testing.forEachEngine(planMutation);
+test "SH-205 plan skips a repeated Session and answers the later member in place" {
+    try store_testing.forEachEngine(planDeferred);
 }
 
 test "SH-5 concurrent commands derive distinct ranks; a reused SQLite savepoint keeps earlier writes, and a MySQL Access that sent writes in a group rolls the group back" {

@@ -740,41 +740,21 @@ pub fn Members(comptime T: type) type {
     };
 }
 
-const Session = @import("../change_ring.zig").Id;
-
-pub const Key = struct {
-    session: Session,
-    link: ?Session = null,
-
-    fn claims(self: Key, session: Session) bool {
-        return std.mem.eql(u8, &self.session, &session) or if (self.link) |other| std.mem.eql(u8, &other, &session) else false;
-    }
-
-    fn conflicts(self: Key, earlier: Key) bool {
-        return earlier.claims(self.session) or if (self.link) |other| earlier.claims(other) else false;
-    }
-};
-
-const Selection = struct {
+pub const Selection = struct {
     indices: [rsql.HeadsRead.capacity]usize = undefined,
     len: usize = 0,
 
     pub fn slice(self: *const Selection) []const usize {
         return self.indices[0..self.len];
     }
-
-    pub fn orderedPrefix(self: *const Selection) usize {
-        for (self.slice(), 0..) |index, ordinal| if (index != ordinal) return ordinal;
-        return self.len;
-    }
 };
 
-pub fn form(ready: []const Key, cap: usize, credit: usize) Selection {
+pub fn form(ready: anytype, cap: usize, credit: usize) Selection {
     var selected: Selection = .{};
     const limit = @min(cap, credit, selected.indices.len);
     next: for (ready, 0..) |key, i| {
         if (selected.len == limit) break;
-        for (ready[0..i]) |earlier| if (key.conflicts(earlier)) continue :next;
+        for (ready[0..i]) |earlier| if (std.mem.eql(u8, &key.session, &earlier.session)) continue :next;
         selected.indices[selected.len] = i;
         selected.len += 1;
     }
@@ -806,9 +786,10 @@ pub fn Plan(comptime T: type) type {
     return struct {
         const Self = @This();
         const Writer = store_access.EdgeAccess(.write, error{SetCountMiss});
+        const Failure = T.Failure || error{ SetCountMiss, StatementFailed };
         pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure };
         pub const Answer = struct {
-            verdict: union(enum) { committed: T.Result, declined, gone, failed: T.Failure },
+            verdict: union(enum) { committed: T.Result, declined, gone, failed: Failure },
             effect: ?T.Effect = null,
         };
         pub const Options = struct {
@@ -818,14 +799,14 @@ pub fn Plan(comptime T: type) type {
             testing: if (builtin.is_test) ?struct {
                 context: *anyopaque,
                 afterRead: *const fn (*anyopaque, *Store, []const T.Input) anyerror!void,
-                force_conflict: bool = false,
             } else void = if (builtin.is_test) null else {},
         };
 
-        rows: T.Read.Result = undefined,
-        found: [cohort_max]?*const T.Read.Row = @splat(null),
-        answers: [cohort_max]Answer = undefined,
-        lists: [T.writes.len]KeyList = @splat(.{}),
+        inputs: [rsql.HeadsRead.capacity]T.Input,
+        rows: T.Read.Result,
+        found: [rsql.HeadsRead.capacity]?*const T.Read.Row,
+        answers: [rsql.HeadsRead.capacity]Answer,
+        lists: [T.writes.len]KeyList,
 
         fn read(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, writer: *Writer) !void {
             var keys: KeyList = .{};
@@ -880,41 +861,42 @@ pub fn Plan(comptime T: type) type {
             return true;
         }
 
-        fn run(entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) !usize {
-            var keys: [cohort_max]Key = undefined;
-            const window = inputs[0..@min(inputs.len, keys.len)];
-            for (window, 0..) |input, i| keys[i] = .{ .session = input.session };
-            const cap = if (entry.store.runsAlone()) @min(options.cap, 1) else options.cap;
-            const selected = form(keys[0..window.len], cap, options.credit);
-            var width = selected.orderedPrefix();
-            if (builtin.is_test) if (options.testing) |hook| {
-                if (hook.force_conflict) width = @min(window.len, cap, options.credit);
-            };
-            if (width == 0) return 0;
-            std.debug.assert(answers.len >= width);
-            var retried = false;
-            while (true) {
-                var plan: Self = .{};
+        fn run(entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) !Selection {
+            const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, cohort_max);
+            for ([_]usize{ cap, 1 }, 0..) |limit, attempt| {
+                const selected = form(inputs, limit, options.credit);
+                if (selected.len == 0) return selected;
+                std.debug.assert(answers.len >= inputs.len);
+                const plan = entry.store.reportScratch(Self);
+                for (selected.slice(), 0..) |index, i| plan.inputs[i] = inputs[index];
+                @memset(plan.found[0..selected.len], null);
+                for (&plan.lists) |*list| {
+                    list.end = 0;
+                    list.count = 0;
+                }
                 var writer = Writer.open(entry);
                 defer writer.deinit();
-                const save = plan.stage(entry, window[0..width], options, &writer) catch |err| {
+                const save = plan.stage(entry, plan.inputs[0..selected.len], options, &writer) catch |err| {
                     try writer.abandon(options.faults);
-                    if (err != error.SetCountMiss and err != error.StatementFailed) return err;
-                    if (retried and width == 1) return err;
-                    entry.store.groupRolledBack(if (retried) .repeated else .first);
-                    if (entry.store.runsAlone()) width = 1;
-                    retried = true;
-                    continue;
+                    switch (err) {
+                        error.SetCountMiss, error.StatementFailed => |failure| {
+                            if (attempt == 0) continue;
+                            answers[selected.indices[0]] = .{ .verdict = .{ .failed = failure } };
+                            return selected;
+                        },
+                        else => return err,
+                    }
                 };
                 if (save) try writer.end(options.faults, writer.commit());
-                @memcpy(answers[0..width], plan.answers[0..width]);
-                return width;
+                for (selected.slice(), 0..) |index, i| answers[index] = plan.answers[i];
+                return selected;
             }
+            unreachable;
         }
     };
 }
 
-pub fn applyGroup(self: *Store, comptime T: type, ready: []const T.Input, answers: []Plan(T).Answer, options: Plan(T).Options) !usize {
+pub fn applyGroup(self: *Store, comptime T: type, ready: []const T.Input, answers: []Plan(T).Answer, options: Plan(T).Options) !Selection {
     const entry = try store_core.enter(self, .fromControl(options.faults.control_trace));
     defer entry.release();
     return entry.finish(error{}, Plan(T).run(&entry, ready, answers, options));

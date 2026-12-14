@@ -26,11 +26,10 @@ test "a transition's rounds run in declared order and only a paged round repeats
 }
 
 test "SH-205 plan formation spends credit in order and never overtakes a conflicting deferred key" {
-    const Key = transition.Key;
+    const Key = struct { session: change_ring.Id };
     const a: Key = .{ .session = "000001".* };
     const b: Key = .{ .session = "000002".* };
     const c: Key = .{ .session = "000003".* };
-    const ab: Key = .{ .session = a.session, .link = b.session };
     const Case = struct { ready: []const Key, cap: usize = 2, credit: usize = 16, want: []const usize };
     for ([_]Case{
         .{ .ready = &.{}, .want = &.{} },
@@ -40,11 +39,9 @@ test "SH-205 plan formation spends credit in order and never overtakes a conflic
         .{ .ready = &.{ a, b, c }, .want = &.{ 0, 1 } },
         .{ .ready = &.{ a, b, c }, .credit = 1, .want = &.{0} },
         .{ .ready = &.{ a, a, b }, .want = &.{ 0, 2 } },
-        .{ .ready = &.{ a, ab, b, c }, .want = &.{ 0, 3 } },
+        .{ .ready = &.{ a, a, a, b, b, c }, .cap = 3, .want = &.{ 0, 3, 5 } },
     }) |case| {
         const selected = transition.form(case.ready, case.cap, case.credit);
         try std.testing.expectEqualSlices(usize, case.want, selected.slice());
-        const before_gap = if (case.want.len == 2 and case.want[1] > 1) 1 else case.want.len;
-        try std.testing.expectEqual(before_gap, selected.orderedPrefix());
     }
 }

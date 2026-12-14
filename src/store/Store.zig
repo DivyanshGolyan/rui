@@ -745,7 +745,7 @@ pub const Store = struct {
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
             .announcements = self.identities().admitted_len,
-            .alone = self.runsAlone(),
+            .alone = self.loss().runsAlone(),
         };
     }
 
@@ -792,17 +792,6 @@ pub const Store = struct {
 
     pub fn noteCohort(self: *Store, name: []const u8, members: usize, trips_before: u64) void {
         if (self.engine == .mysql) self.engine.mysql.noteCohort(name, members, trips_before);
-    }
-
-    pub fn runsAlone(self: *Store) bool {
-        return self.loss().loop_alone.load(.acquire) or self.loss().redo_alone;
-    }
-
-    pub fn groupRolledBack(self: *Store, replay: enum { first, repeated, held }) void {
-        switch (replay) {
-            .first => {},
-            .repeated, .held => self.loss().redo_alone = true,
-        }
     }
 
     pub fn passAlone(self: *Store, alone: bool) void {
@@ -3065,6 +3054,10 @@ const Loss = struct {
     rewind_pending: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
 
+    fn runsAlone(loss: *const Loss) bool {
+        return loss.loop_alone.load(.acquire) or loss.redo_alone;
+    }
+
     fn refusesEntry(loss: *const Loss, fenced: bool, admits: bool, loop_entry: bool) bool {
         if (fenced or !admits) return true;
         return loss.rewind_pending or (loop_entry and loss.redo.load(.acquire));
@@ -3199,6 +3192,10 @@ pub const Entry = struct {
         members.begin(entry, faults);
         defer members.release(entry);
         for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(entry, i, faults));
+    }
+
+    pub fn runsAlone(entry: *const Entry) bool {
+        return entry.store.loss().runsAlone();
     }
 
     pub fn holdCommit(entry: *const Entry) void {
@@ -3611,7 +3608,7 @@ fn settleBatch(context: *anyopaque) Queue.Settlement {
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
     if (self.engine == .mysql and self.engine.mysql.rewinds()) {
-        if (self.engine.mysql.rolledBackGroup()) self.groupRolledBack(.held);
+        if (self.engine.mysql.rolledBackGroup()) self.loss().redo_alone = true;
         self.loss().rewind_pending = true;
         self.loss().redo.store(true, .release);
         return err;
