@@ -580,7 +580,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
     return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
         compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
-        "s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id,catalog.host_tool_set_id AS host_tool_set_id,s_state.offer_key,s_state.offer_set," ++
+        "s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id,coalesce(catalog.host_tool_set_id,0) AS host_tool_set_id,s_state.offer_key,s_state.offer_set," ++
         (if (@import("builtin").is_test) tool_offer.stale_sql else "0") ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
@@ -861,7 +861,7 @@ const SelectedRow = struct {
     tool_set_id: rsql.Positive,
     loaded_tool_set_id: ?rsql.Positive,
     app_tool_set_id: ?rsql.Positive,
-    host_tool_set_id: ?u64,
+    host_tool_set_id: u64,
     offer_key: u64,
     offer_set: u64,
     offer_stale: bool,
@@ -924,6 +924,17 @@ const open_turn_context = SelectedContext(runnableCandidateSql(open_turn_eligibi
 const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql);
 
 const OfferCheckRow = struct { session: rsql.SessionHead, offer_stale: bool };
+
+const OfferCheck = struct {
+    row: OfferCheckRow = undefined,
+    found: store_access.Found = undefined,
+
+    fn stale(check: *const OfferCheck, admitting: rsql.SessionHead) error{ CorruptStore, SelectionChanged }!bool {
+        if (check.found != .found) return error.CorruptStore;
+        if (check.row.session.next_position != admitting.next_position) return error.SelectionChanged;
+        return check.row.offer_stale;
+    }
+};
 
 fn PickedContext(comptime scope: []const u8, comptime waiting: []const u8, comptime offer: OfferColumn) type {
     return rsql.Read(.{
@@ -1593,7 +1604,10 @@ pub const Opening = struct {
     skills: u64,
     weight: admission_rule.Weight,
     operation: OperationValues,
+    offer: ?OfferRecord = null,
 };
+
+pub const OfferRecord = struct { stored_key: u64, stored_set: u64, key: u64, set: u64 };
 
 pub const OperationValues = struct {
     revision: u64,
@@ -1639,6 +1653,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     const turn_id = opening.turn orelse try r.identity(.turn_id);
     const operation_id = try r.identity(.operation_id);
     const positions = try r.positions(session);
+    if (opening.offer) |offer| positions.writeOffer(offer.stored_key, offer.stored_set, offer.key, offer.set);
     if (opening.turn == null) {
         r.write(insert_turn, .{ .turn_id = turn_id, .session = session, .first_admission = opening.first_admission, .cutoff = opening.cutoff, .operation_id = operation_id });
         positions.event(.{ .turn_opened = .{ .turn = turn_id, .first_admission = opening.first_admission, .input_cutoff = opening.cutoff, .operation = operation_id, .retry_start = opening.retry_start } });
@@ -1823,7 +1838,7 @@ pub const AdmitModel = struct {
             floor: history_floor_domain.FloorSearch,
             inherited: history_floor_domain.InheritedFloor,
             offer: tool_offer.Freeze,
-            offer_check: struct { row: OfferCheckRow = undefined, found: store_access.Found = undefined },
+            offer_check: OfferCheck,
         },
     };
 
@@ -1849,9 +1864,6 @@ pub const AdmitModel = struct {
         reasoning_effort: ?model_capability.ReasoningEffort,
         shipped_context_window: u64,
         shipped_output_limit: u32,
-        tool_set_id: u64,
-        loaded_tool_set_id: ?u64,
-        app_tool_set_id: ?u64,
         offer: tool_offer.Offered,
         offer_key: u64,
         offer_set: u64,
@@ -1894,12 +1906,7 @@ pub const AdmitModel = struct {
                 t.floor = t.input.scratch.read.inherited.floor(replay_wire.bindingOf(t.input.scratch.wire, t.input.scratch.model.slice()));
                 return t.freeze(r);
             },
-            .offer_check => {
-                const check = &t.input.scratch.read.offer_check;
-                if (check.found != .found) return error.CorruptStore;
-                if (check.row.session.next_position != t.admitting.session.next_position) return error.SelectionChanged;
-                return t.offerFrom(r, check.row.offer_stale);
-            },
+            .offer_check => return t.offerFrom(r, try t.input.scratch.read.offer_check.stale(t.admitting.session)),
             .offer_project => {
                 try t.input.scratch.read.offer.intern(r);
                 return .{ .round = .offer_lookup };
@@ -2036,13 +2043,10 @@ pub const AdmitModel = struct {
                 .context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
                 .output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
             },
-            .tool_set_id = facts.tool_set_id.get(),
-            .loaded_tool_set_id = if (facts.loaded_tool_set_id) |id| id.get() else null,
-            .app_tool_set_id = if (facts.app_tool_set_id) |id| id.get() else null,
             .offer = .{
                 .allowed = facts.tool_set_id.get(),
                 .loaded = if (facts.loaded_tool_set_id) |id| id.get() else null,
-                .host = facts.host_tool_set_id orelse 0,
+                .host = facts.host_tool_set_id,
                 .app = if (facts.app_tool_set_id) |id| id.get() else 0,
             },
             .offer_key = facts.offer_key,
@@ -2072,8 +2076,7 @@ pub const AdmitModel = struct {
 
     fn freeze(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
         const admitting = &t.admitting;
-        if (admitting.offer.decided(admitting.offer_key, admitting.offer_set)) |offer| {
-            if (@import("builtin").is_test and admitting.offer_oracle == (offer == admitting.offer.loaded orelse admitting.offer.allowed)) return error.CorruptStore;
+        if (try admitting.offer.decided(admitting.offer_key, admitting.offer_set, admitting.offer_oracle)) |offer| {
             t.offer = offer;
             return t.queueAdmission(r);
         }
@@ -2085,20 +2088,18 @@ pub const AdmitModel = struct {
 
     fn offerFrom(t: *AdmitModel, r: *transition.Round(AdmitModel), stale: bool) !transition.Next(AdmitModel) {
         const admitting = &t.admitting;
-        if (tool_offer.Freeze.unchanged(admitting.tool_set_id, admitting.loaded_tool_set_id, stale)) |offer| {
+        if (tool_offer.Freeze.unchanged(admitting.offer.allowed, admitting.offer.loaded, stale)) |offer| {
             t.offer = offer;
             return t.queueAdmission(r);
         }
         t.input.scratch.read = .{ .offer = .{} };
-        t.input.scratch.read.offer.project(r, admitting.tool_set_id, admitting.loaded_tool_set_id, admitting.app_tool_set_id orelse 0);
+        t.input.scratch.read.offer.project(r, admitting.offer.allowed, admitting.offer.loaded, admitting.offer.app);
         return .{ .round = .offer_project };
     }
 
     fn queueAdmission(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
         const selection = &t.found.?;
         const admitting = &t.admitting;
-        const offer_key = admitting.offer.key();
-        if (offer_key != admitting.offer_key or t.offer != admitting.offer_set) (try r.positions(admitting.session)).writeOffer(offer_key, t.offer);
         const first_admission = selection.first_admission.get();
         const selected = if (admitting.compaction and !selection.session_retry) 0 else selection.selected;
         if (admitting.weighed) |guard| switch (guard) {
@@ -2114,6 +2115,7 @@ pub const AdmitModel = struct {
             },
         };
         const opened = try queueOpen(r, &.{
+            .offer = .{ .stored_key = admitting.offer_key, .stored_set = admitting.offer_set, .key = admitting.offer.key(), .set = t.offer },
             .session = admitting.session,
             .pending = admitting.pending,
             .turn = if (selection.turn_id) |existing| existing.get() else null,

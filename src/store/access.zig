@@ -123,8 +123,8 @@ pub const Positions = struct {
         self.context = .{ .text = text, .base_position = base_position, .new_base = new_base };
     }
 
-    pub fn writeOffer(self: *Positions, key: u64, set: u64) void {
-        self.offer = .{ .key = key, .set = set };
+    pub fn writeOffer(self: *Positions, stored_key: u64, stored_set: u64, key: u64, set: u64) void {
+        if (key != stored_key or set != stored_set) self.offer = .{ .key = key, .set = set };
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
