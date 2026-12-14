@@ -137,7 +137,7 @@ pub const TestingCohortDating = struct {
             " FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
         .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, revision: u64 }),
         .Row = struct { id: u64, matches: bool, head: rsql.SessionHead },
-        .cardinality = .{ .at_most = rsql.HeadsRead.capacity },
+        .cardinality = .each,
     });
     const positions = 2;
     const Payload = [@sizeOf(change_ring.Id) + @sizeOf(u64)]u8;
@@ -164,7 +164,7 @@ pub const TestingCohortDating = struct {
     pub const Result = u64;
     pub const Effect = struct { session: change_ring.Id, content_id: u64 };
 
-    pub fn decide(row: Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
+    pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
         if (input.revision == 0) return .{ .failed = error.TestingFailed };
         if (!row.matches) return .declined;
         var claim = store_access.Positions.of(row.head, found);
@@ -3478,7 +3478,8 @@ test "SH-205 plan publishes nothing when the server loses the keyed read" {
 }
 
 test "SH-205 plan fits the Store scratch reservation" {
-    try std.testing.expectEqual(33280, @sizeOf(transition.Plan(TestingCohortDating)));
+    try std.testing.expectEqual(43736, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
+    try std.testing.expectEqual(33272, @sizeOf(transition.Plan(TestingCohortDating)));
 }
 
 test "SH-205 plan retries alone and a persistent failure leaves the next group at full width" {

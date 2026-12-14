@@ -1923,7 +1923,8 @@ pub const Store = struct {
     fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         const store = entry.store;
         const ready = &store.identities().ready;
-        const cohort = store.reportScratch(transition.Members(action_domain.AdmitNextBash));
+        const T = action_domain.AdmitNextBash;
+        const Group = transition.Plan(T);
         var free: [transition.cohort_max]u8 = undefined;
         var free_len: usize = admissions.outs.len;
         for (free[0..free_len], 0..) |*at, i| at.* = @intCast(i);
@@ -1933,23 +1934,31 @@ pub const Store = struct {
             const surveyed = !ready.trusted();
             const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
             if (run.len == 0) return;
-            cohort.* = .{};
-            for (run, free[0..run.len]) |pick, at| std.debug.assert(cohort.add(.{
-                .offer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms },
-                .io = store.io,
-                .capacity = capacity,
-                .pick = .{ .session = pick.session, .action_id = pick.key },
-            }));
-            entry.finishCohort(action_domain.AdmitNextBash, cohort, faults);
-            var missed: usize = 0;
-            for (free[0..run.len], cohort.members[0..run.len], 0..) |at, *member, i| {
-                admissions.answers[at] = cohort.answer(i);
-                if (!member.missed) continue;
-                free[missed] = at;
-                missed += 1;
+            var inputs: [transition.cohort_max]T.Input = undefined;
+            var answers: [transition.cohort_max]Group.Answer = undefined;
+            for (run, free[0..run.len], 0..) |pick, at, i| {
+                const offer: action_domain.BashOffer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms };
+                inputs[i] = .{ .id = pick.key, .session = pick.session, .capacity = capacity, .timeout_ms = timeout_ms, .handle = try action_domain.BashOffer.sender(store.io), .workspace = offer.workspace() };
             }
-            if (missed == 0 or surveyed) return;
-            for (free[run.len..free_len]) |at| {
+            const selected = try Group.run(entry, inputs[0..run.len], &answers, .{ .faults = faults, .credit = free_len });
+            var missed: usize = 0;
+            for (selected.slice()) |i| {
+                const at = free[i];
+                switch (answers[i].verdict) {
+                    .committed => |launch| admissions.answers[at] = try launch.admit(inputs[i], admissions.outs[at]),
+                    .declined => {},
+                    .failed => |err| {
+                        admissions.answers[at] = err;
+                        if (err == error.CorruptStore) return err;
+                    },
+                    .gone => {
+                        free[missed] = at;
+                        missed += 1;
+                    },
+                }
+            }
+            if (missed == 0 or surveyed or !ready.trusted()) return;
+            for (free[selected.len..free_len]) |at| {
                 free[missed] = at;
                 missed += 1;
             }
@@ -1958,7 +1967,10 @@ pub const Store = struct {
                 ready.distrust();
                 continue;
             }
-            for (cohort.members[0..run.len]) |*member| if (member.missed) try refreshStale(entry, member.input.pick.session);
+            for (selected.slice()) |i| {
+                if (answers[i].verdict == .gone) try refreshStale(entry, inputs[i].session);
+                if (!ready.trusted()) return;
+            }
             refreshed = true;
         }
     }
@@ -3073,7 +3085,7 @@ const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
 const admission_scratch_bytes = 28448;
-const bash_cohort_bytes = 37696;
+const bash_cohort_bytes = 43736;
 const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes, bash_cohort_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
@@ -3188,18 +3200,8 @@ pub const Entry = struct {
     changes: i64,
     borrowed: if (@import("builtin").is_test) bool else void,
 
-    pub fn finishCohort(entry: *const Entry, comptime T: type, members: *transition.Members(T), faults: Faults) void {
-        members.begin(entry, faults);
-        defer members.release(entry);
-        for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(entry, i, faults));
-    }
-
     pub fn runsAlone(entry: *const Entry) bool {
         return entry.store.loss().runsAlone();
-    }
-
-    pub fn holdCommit(entry: *const Entry) void {
-        if (entry.store.engine == .mysql) entry.store.engine.mysql.state.armed = false;
     }
 
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {

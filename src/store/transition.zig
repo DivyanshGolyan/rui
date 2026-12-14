@@ -17,19 +17,6 @@ pub const Pass = enum {
     wide,
 };
 
-pub const Cohort = enum { alone, session };
-
-fn cohortOf(comptime T: type) Cohort {
-    return if (@hasDecl(T, "cohort")) T.cohort else .alone;
-}
-
-fn writtenOf(comptime T: type) ?[]const []const u8 {
-    if (cohortOf(T) != .session) return null;
-    if (!@hasDecl(T, "writes")) @compileError(@typeName(T) ++ " runs in a cohort, so it names the tables it writes in writes");
-    const all = T.writes ++ [_][]const u8{"session_state"};
-    return all;
-}
-
 pub fn rounds(comptime spec: anytype) type {
     const names = @typeInfo(@TypeOf(spec)).@"struct".field_names;
     var values: [names.len]u8 = undefined;
@@ -90,17 +77,13 @@ fn NextOf(comptime At: type, comptime commit: Commit, comptime Result: type) typ
 }
 
 pub fn Round(comptime T: type) type {
-    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T), writtenOf(T));
+    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T));
 }
 
-fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path, comptime written: ?[]const []const u8) type {
+fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path) type {
     return struct {
         const Self = @This();
         core: *anyopaque,
-
-        fn own(comptime S: type) void {
-            if (written) |tables| if (comptime rsql.cohortError(S, tables)) |message| @compileError(message);
-        }
 
         fn get(r: *Self) *Core(R, commit, Guards, begin, pass, path) {
             return @ptrCast(@alignCast(r.core));
@@ -115,31 +98,26 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         }
 
         pub fn read(r: *Self, comptime S: type, args: S.Args, destination: *S.Result) void {
-            own(S);
             const core = r.get();
             if (core.inside()) core.writer.read(S, args, destination) else core.reader.read(S, args, destination);
         }
 
         pub fn readInto(r: *Self, comptime S: type, args: S.Args, row: *S.Row, found: *store_access.Found) void {
-            own(S);
             const core = r.get();
             if (core.inside()) core.writer.readInto(S, args, row, found) else core.reader.readInto(S, args, row, found);
         }
 
         pub fn readEach(r: *Self, comptime S: type, args: S.Args, limit: u64, visitor: anytype) void {
-            own(S);
             const core = r.get();
             if (core.inside()) core.writer.readEach(S, args, limit, visitor) else core.reader.readEach(S, args, limit, visitor);
         }
 
         pub fn readEachFrom(r: *Self, comptime S: type, args: *const S.Args, limit: u64, visitor: anytype) void {
-            own(S);
             const core = r.get();
             if (core.inside()) core.writer.readEachFrom(S, args, limit, visitor) else core.reader.readEachFrom(S, args, limit, visitor);
         }
 
         pub fn write(r: *Self, comptime S: type, args: S.Args) void {
-            own(S);
             writes("queues no write: " ++ S.sql);
             r.get().writer.write(S, args);
         }
@@ -166,7 +144,6 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         }
 
         pub fn writeCount(r: *Self, comptime S: type, args: S.Args, rows: u64) void {
-            own(S);
             writes("queues no write: " ++ S.sql);
             r.get().writer.writeCount(S, args, rows);
         }
@@ -575,171 +552,6 @@ comptime {
     if (cohort_max == 0 or cohort_max > rsql.HeadsRead.capacity) @compileError("a cohort holds 1 to rsql.HeadsRead.capacity members");
 }
 
-fn checkCohort(comptime T: type) void {
-    if (cohortOf(T) != .session) @compileError(@typeName(T) ++ " runs in a cohort only once it declares cohort = .session");
-    if (T.commit != .transaction or T.begin != null or passOf(T) != .ordinary or T.round_budget != 2 or T.rounds.kinds.len != 1 or T.rounds.kinds[0] != .always)
-        @compileError(@typeName(T) ++ ": a cohort member reads in one round before its transaction opens, then commits");
-    if (!@hasDecl(T, "session")) @compileError(@typeName(T) ++ " names its member's Session with session(*const Input)");
-}
-
-pub fn Members(comptime T: type) type {
-    comptime check(T);
-    comptime checkCohort(T);
-    return struct {
-        const Self = @This();
-        const Reader = store_access.AccessOn(pathOf(T), .read, error{});
-        const Asked = anyerror!Next(T);
-        pub const Answer = anyerror!T.Result;
-
-        inputs: [cohort_max]T.Input = undefined,
-        len: u8 = 0,
-        trips: if (store_core.metrics_enabled) u64 else void = undefined,
-        members: [cohort_max]T = undefined,
-        readers: [cohort_max]Reader = undefined,
-        asked: [cohort_max]Asked = undefined,
-        carried: [cohort_max]anyerror!void = undefined,
-        answers: [cohort_max]Answer = undefined,
-        sending: [cohort_max]u8 = undefined,
-        sent: usize = 0,
-
-        pub fn add(self: *Self, input: T.Input) bool {
-            if (self.len == cohort_max) return false;
-            for (self.inputs[0..self.len]) |*held| if (std.mem.eql(u8, T.session(held), T.session(&input))) return false;
-            self.inputs[self.len] = input;
-            self.len += 1;
-            return true;
-        }
-
-        pub fn answer(self: *const Self, at: usize) Answer {
-            std.debug.assert(at < self.len);
-            return self.answers[at];
-        }
-
-        pub fn begin(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
-            if (comptime store_core.metrics_enabled) self.trips = entry.store.metricTrips();
-            entry.store.headsRead().* = .{};
-            if (self.len > 1) entry.holdCommit();
-            self.read(entry, faults);
-        }
-
-        fn read(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
-            for (0..self.len) |i| {
-                self.members[i] = .{ .input = self.inputs[i] };
-                self.readers[i].init(entry);
-                self.readers[i].heads_read = entry.store.headsRead();
-            }
-            if (entry.store.engine.batches()) {
-                self.stepShared(entry, faults);
-            } else for (0..self.len) |i| {
-                self.asked[i] = self.step(entry, i, null, faults);
-                self.carried[i] = self.readAlone(i);
-            }
-        }
-
-        pub fn settle(self: *Self, entry: *const store_core.Entry, i: usize, faults: Faults) Answer {
-            const raw: Answer = if (self.asked[i]) |next| switch (next) {
-                .round => |at| if (self.carried[i]) |_| self.finish(entry, i, at, faults) else |err| named(T, at, err, &self.readers[i]),
-                .done => |result| result,
-                .commit => unreachable,
-            } else |err| err;
-            if (comptime @hasDecl(T, "failed")) if (raw) |_| {} else |_| T.failed(&self.members[i]);
-            return raw;
-        }
-
-        pub fn release(self: *Self, entry: *const store_core.Entry) void {
-            if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), self.len, self.trips);
-            if (comptime @hasDecl(T, "deinit")) for (self.members[0..self.len]) |*t| t.deinit();
-            for (self.readers[0..self.len]) |*reader| reader.deinit();
-        }
-
-        // SQLite: a prepared statement holds one binding at a time, so each member reads before the next queues.
-        fn readAlone(self: *Self, i: usize) anyerror!void {
-            const next = self.asked[i] catch return;
-            if (next == .round) try self.readers[i].run();
-        }
-
-        fn stepShared(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
-            var from: usize = 0;
-            for (0..self.len) |i| {
-                self.readers[i].carried = bound(self.readers[from..i]);
-                self.asked[i] = self.step(entry, i, null, faults);
-                if (!self.readers[i].overflowed) continue;
-                self.share(entry, from, i + 1);
-                self.restart(entry, i);
-                from = i;
-                self.asked[i] = self.step(entry, i, null, faults);
-            }
-            self.share(entry, from, self.len);
-        }
-
-        fn bound(readers: []const Reader) bool {
-            for (readers) |*reader| if (reader.queued != 0) return true;
-            return false;
-        }
-
-        fn restart(self: *Self, entry: *const store_core.Entry, i: usize) void {
-            if (comptime @hasDecl(T, "deinit")) self.members[i].deinit();
-            self.members[i] = .{ .input = self.inputs[i] };
-            self.readers[i] = .{ .store = entry.store, .heads_read = entry.store.headsRead() };
-        }
-
-        fn share(self: *Self, entry: *const store_core.Entry, from: usize, to: usize) void {
-            var len: usize = 0;
-            for (from..to) |i| if (self.readers[i].queued == 0) {
-                self.carried[i] = if (self.readers[i].failure) |err| err else {};
-            } else {
-                self.carried[i] = {};
-                self.sending[len] = @intCast(i);
-                len += 1;
-            };
-            if (len == 0) return;
-            self.sent = len;
-            var sender: Reader = .{ .store = entry.store };
-            sender.sendCarried(.{ .context = self, .step = stepSent }) catch |err| {
-                for (self.sending[0..len]) |i| if (self.carried[i]) |_| {
-                    self.carried[i] = err;
-                } else |_| {};
-            };
-        }
-
-        fn stepSent(context: *anyopaque) bool {
-            const self: *Self = @ptrCast(@alignCast(context));
-            for (self.sending[0..self.sent]) |i| {
-                const reader = &self.readers[i];
-                const drained = reader.failure != null;
-                self.carried[i] = reader.stepCarried();
-                if (self.carried[i]) |_| {} else |_| if (!drained) return false;
-            }
-            return true;
-        }
-
-        noinline fn step(self: *Self, entry: *const store_core.Entry, i: usize, ran: ?T.rounds.At, faults: Faults) Asked {
-            var core: CoreFor(T) = undefined;
-            core.faults = faults;
-            core.last = ran;
-            core.raw = null;
-            core.reader = &self.readers[i];
-            core.writer = .openKeepingHeads(entry);
-            defer if (core.writer.queued != 0 or core.writer.phase == .opened) core.writer.deinit();
-            var r: Round(T) = .{ .core = &core };
-            const next = try T.step(&self.members[i], &r, ran);
-            std.debug.assert(core.writer.queued == 0);
-            return next;
-        }
-
-        noinline fn finish(self: *Self, entry: *const store_core.Entry, i: usize, at: T.rounds.At, faults: Faults) Answer {
-            var core: CoreFor(T) = undefined;
-            core.faults = faults;
-            core.last = at;
-            core.raw = null;
-            core.reader = &self.readers[i];
-            core.writer = .openKeepingHeads(entry);
-            defer core.writer.deinit();
-            return core.writer.end(faults, drive(T, &self.members[i], &core));
-        }
-    };
-}
-
 pub const Selection = struct {
     indices: [rsql.HeadsRead.capacity]usize = undefined,
     len: usize = 0,
@@ -761,6 +573,31 @@ pub fn form(ready: anytype, cap: usize, credit: usize) Selection {
     return selected;
 }
 
+fn keyId(input: anytype, index: usize) u64 {
+    return if (@hasField(@TypeOf(input), "id")) input.id else index;
+}
+
+fn PlanReader(comptime T: type) type {
+    return struct {
+        found: []?T.Read.Row,
+        inputs: []const T.Input,
+        decoded: T.Read.Row = undefined,
+        invalid: bool = false,
+
+        pub fn visit(reader: *@This(), row: *T.Read.Row) bool {
+            for (reader.inputs, 0..) |input, i| {
+                if (keyId(input, i) != row.id or !std.mem.eql(u8, &row.head.ref, &input.session)) continue;
+                if (reader.found[i] != null) break;
+                reader.found[i] = row.*;
+                if (@hasDecl(T, "ReadBuffer")) T.retain(&reader.found[i].?, input);
+                return true;
+            }
+            reader.invalid = true;
+            return false;
+        }
+    };
+}
+
 pub fn Plan(comptime T: type) type {
     comptime {
         rsql.checkPlanRead(T.Read, T.writes);
@@ -768,10 +605,9 @@ pub fn Plan(comptime T: type) type {
     return struct {
         const Self = @This();
         const Writer = store_access.AccessOn(pathOf(T), .write, error{SetCountMiss});
-        const Failure = T.Failure || error{ InvalidSession, SetCountMiss, StatementFailed };
         pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure };
         pub const Answer = struct {
-            verdict: union(enum) { committed: T.Result, declined, gone, failed: Failure },
+            verdict: union(enum) { committed: T.Result, declined, gone, failed: (T.Failure || error{ InvalidSession, SetCountMiss, StatementFailed }) },
             effect: ?T.Effect = null,
         };
         pub const Options = struct {
@@ -785,8 +621,8 @@ pub fn Plan(comptime T: type) type {
         };
 
         inputs: [rsql.HeadsRead.capacity]T.Input,
-        rows: T.Read.Result,
-        found: [rsql.HeadsRead.capacity]?*const T.Read.Row,
+        found: [rsql.HeadsRead.capacity]?T.Read.Row,
+        buffer: if (@hasDecl(T, "ReadBuffer")) T.ReadBuffer else void,
         answers: [rsql.HeadsRead.capacity]Answer,
         lists: Lists,
 
@@ -811,7 +647,7 @@ pub fn Plan(comptime T: type) type {
                 }
                 var key: T.Read.Args.Row = undefined;
                 inline for (comptime std.meta.fieldNames(T.Read.Args.Row)) |name| {
-                    @field(key, name) = if (comptime std.mem.eql(u8, name, "id")) i else @field(input, name);
+                    @field(key, name) = if (comptime std.mem.eql(u8, name, "id")) keyId(input, i) else @field(input, name);
                 }
                 keys.add(key);
             }
@@ -819,13 +655,11 @@ pub fn Plan(comptime T: type) type {
             var reader = store_access.AccessOn(pathOf(T), .read, error{}).open(entry);
             defer reader.deinit();
             reader.readHeadsFor(writer);
-            reader.read(T.Read, keys.args(), &plan.rows);
+            var rows: PlanReader(T) = .{ .found = plan.found[0..inputs.len], .inputs = inputs };
+            if (@hasDecl(T, "ReadBuffer")) T.decodeInto(&rows.decoded, &plan.buffer);
+            reader.readEach(T.Read, keys.args(), inputs.len + 1, &rows);
             try reader.run();
-            for (plan.rows.slice()) |*row| {
-                if (row.id >= inputs.len or plan.found[row.id] != null) return error.CorruptStore;
-                if (!std.mem.eql(u8, &row.head.ref, &inputs[row.id].session)) return error.CorruptStore;
-                plan.found[row.id] = row;
-            }
+            if (rows.invalid) return error.CorruptStore;
         }
 
         fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer) !bool {
@@ -834,7 +668,7 @@ pub fn Plan(comptime T: type) type {
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
                 const row = plan.found[i] orelse continue;
-                switch (T.decide(row.*, input, writer.heads_read.?.find(&row.head.ref))) {
+                switch (T.decide(&row, input, writer.heads_read.?.find(&row.head.ref))) {
                     .gone => answer.* = .{ .verdict = .gone },
                     .declined => answer.* = .{ .verdict = .declined },
                     .failed => |err| answer.* = .{ .verdict = .{ .failed = err } },
@@ -860,15 +694,18 @@ pub fn Plan(comptime T: type) type {
             }
             if (writer.phase == .lazy) return false;
             try writer.run();
+            if (options.faults.attempt_before_commit) return error.InjectedAttemptCommitFailure;
             return true;
         }
 
-        fn run(entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) !Selection {
+        pub fn run(entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) !Selection {
             const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, cohort_max);
             for ([_]usize{ cap, 1 }, 0..) |limit, attempt| {
                 const selected = form(inputs, limit, options.credit);
                 if (selected.len == 0) return selected;
                 std.debug.assert(answers.len >= inputs.len);
+                const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
+                defer if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), selected.len, trips);
                 const plan = entry.store.reportScratch(Self);
                 for (selected.slice(), 0..) |index, i| plan.inputs[i] = inputs[index];
                 @memset(plan.found[0..selected.len], null);
