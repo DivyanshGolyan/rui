@@ -114,6 +114,7 @@ pub const TicketState = enum {
 };
 
 pub const Observed = command_reply.Observed;
+pub const metrics_enabled = @import("engine/mysql_metrics.zig").enabled;
 
 pub const Store = struct {
     io: std.Io,
@@ -743,6 +744,29 @@ pub const Store = struct {
         self.rewindLost();
         if (self.isFenced()) return error.StoreFenced;
         self.loss().redo.store(false, .release);
+    }
+
+    pub fn notePass(self: *Store, reactor: anytype) void {
+        if (!metrics_enabled or self.engine != .mysql) return;
+        const model_completions = if (reactor) |r| r.finishedModelCount() else 0;
+        self.queue().run(notePassHeld, .{ self, model_completions }) catch {};
+    }
+
+    fn notePassHeld(self: *Store, model_completions: usize) error{}!void {
+        const ready = &self.identities().ready;
+        self.engine.mysql.notePass(.init(.{
+            .model_completion = model_completions,
+            .model_admission = ready.modelsReady(),
+            .bash_admission = ready.actionsReady(.bash),
+        }));
+    }
+
+    pub fn metricTrips(self: *const Store) u64 {
+        return if (self.engine == .mysql) self.engine.mysql.roundTrips() else 0;
+    }
+
+    pub fn noteTransition(self: *Store, name: []const u8, trips_before: u64) void {
+        if (self.engine == .mysql) self.engine.mysql.noteTransition(name, trips_before);
     }
 
     pub fn passAlone(self: *Store, alone: bool) void {

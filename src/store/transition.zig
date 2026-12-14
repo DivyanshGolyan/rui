@@ -6,6 +6,7 @@ const store_access = @import("access.zig");
 const Store = store_core.Store;
 const Faults = store_core.Faults;
 const rsql = @import("rsql.zig");
+const metrics = @import("engine/mysql_metrics.zig");
 
 pub const Kind = round_order.Kind;
 pub const Path = store_access.Path;
@@ -302,6 +303,8 @@ fn check(comptime T: type) void {
 
 pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, faults: Faults) !T.Result {
     comptime check(T);
+    const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
+    defer if (comptime store_core.metrics_enabled) entry.store.noteTransition(comptime metrics.transitionName(T), trips);
     const State = CoreFor(T);
     var core: State = undefined;
     core.faults = faults;

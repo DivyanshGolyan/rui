@@ -147,3 +147,48 @@ class WireCostTest(unittest.TestCase):
             row = mysql_cost.per_call(cost, 5)
             for name, value in [('idle', 0.8), ('cap', 0.6), ('ending', 0.4), ('redo', 0.2), ('end', 2)]:
                 self.assertEqual(row[f'commit_pass_{name}_per_call'], value)
+
+    def test_pass_counters_report_ready_widths_trips_per_transition_and_redos(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+
+        def slot(name, runs, trips, per_pass):
+            words = list(struct.unpack('=7Q', name.encode().ljust(56, b'\0')))
+            return words + [runs, trips, 9] + per_pass + [0] * (18 - len(per_pass))
+
+        def record(rewinds, rollbacks, widths, slots, started=True):
+            counts = [41, 401, 10, 6, 5, 2_000_000, 6, 3, 1] + [0] * 63 if started else [0] * 72
+            reasons = [0] * 12 + [4, 0, 0, 3, 2, 1] if started else [0] * 18
+            tail = [rewinds, rollbacks, sum(widths[0])] + [n for histogram in widths for n in histogram]
+            tail += [n for words in slots for n in words] + [0] * (28 * (64 - len(slots)))
+            return struct.pack(f'={1 + 72 + 18 + len(tail)}Q', 4, *counts, *reasons, *tail)
+
+        empty = [[0] * 18] * 3
+        widths = [[8, 2] + [0] * 16, [5, 3, 1, 1] + [0] * 14, [0] * 5 + [6, 4] + [0] * 11]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '77.mysql'
+            path.write_bytes(record(0, 0, empty, [slot('Admit', 1, 1, [0, 1])], started=False))
+            before = mysql_cost.read_wire(Path(tmp), 77)
+            path.write_bytes(record(2, 1, widths, [slot('Admit', 6, 11, [0, 6]), slot('SettleAttempt', 4, 8, [0, 0, 2])]))
+            after = mysql_cost.read_wire(Path(tmp), 77)
+            cost = mysql_cost.wire_delta(before, after, 5, 10)
+            self.assertEqual(cost['transitions']['Admit'], {'runs': 5, 'trips': 10, 'runs_per_pass': [0, 5] + [0] * 16})
+            row = mysql_cost.per_call(cost, 5)
+            self.assertEqual(row['redos_per_call'], 0.4)
+            self.assertEqual(row['group_rollbacks_per_call'], 0.2)
+            self.assertEqual(row['passes_per_call'], 2)
+            self.assertEqual(row['ready_model_completion_busy_share'], 0.2)
+            self.assertEqual((row['ready_model_admission_p50'], row['ready_model_admission_p95']), (1, 3))
+            self.assertEqual((row['ready_bash_admission_p50'], row['ready_bash_admission_p95']), (5, 6))
+            self.assertEqual(row['trips_SettleAttempt_per_call'], 1.6)
+            self.assertEqual(row['same_pass_SettleAttempt_p95'], 2)
+            self.assertEqual(row['trips_outside_transitions_per_call'], 4.6)
+            moved = record(2, 1, widths, [slot('Other', 6, 11, [1, 5])])
+            path.write_bytes(moved)
+            with self.assertRaisesRegex(ValueError, 'slots changed'):
+                mysql_cost.wire_delta(before, mysql_cost.read_wire(Path(tmp), 77), 5, 10)
+            uneven = [widths[0], widths[1][:-1] + [1], widths[2]]
+            path.write_bytes(record(2, 1, uneven, [slot('Admit', 6, 11, [0, 6])]))
+            with self.assertRaisesRegex(ValueError, 'reconcile with passes'):
+                mysql_cost.wire_delta(before, mysql_cost.read_wire(Path(tmp), 77), 5, 10)
