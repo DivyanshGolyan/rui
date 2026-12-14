@@ -199,8 +199,12 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
+        return entry.finish(error{StaleAttemptBinding}, readAttemptHead(&access, binding));
+    }
+
+    fn readAttemptHead(access: *ReadAccess, binding: AttemptBinding) !rsql.SessionHead {
         var standing: model_settlement_domain.AttemptSession = .{};
-        standing.queue(&access, binding);
+        standing.queue(access, binding);
         try access.run();
         return standing.session(binding);
     }
