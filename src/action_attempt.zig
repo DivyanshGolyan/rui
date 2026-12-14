@@ -71,6 +71,8 @@ pub const Resolution = union(enum) {
 
 pub const Delivered = enum { delivered, session_stop, lost, fenced };
 
+pub const Continued = struct { delivered: Delivered, admission: @FieldType(store.SettledThenAdmitted, "admission") = null };
+
 pub const Launch = union(enum) {
     started,
     authority: anyerror,
@@ -192,6 +194,14 @@ pub const Attempt = struct {
         return settleBinding(self.parts, self.labels, self.binding, self.token, resolution);
     }
 
+    pub fn settleContinuing(self: *Attempt, resolution: Resolution, continuing: bool) Continued {
+        const result = switch (resolution) {
+            .result => |value| value,
+            .text, .fence => return .{ .delivered = self.settle(resolution) },
+        };
+        return deliver(self.parts, self.binding, self.token, result.code, result.value, result.agents_md, result.retained, self.labels.result, continuing);
+    }
+
     pub fn handToServer(self: *Attempt, handle: store.ServerTaskHandle) !Closing {
         try self.parts.store.handActionToServer(self.binding, handle, self.parts.probes.storeFaults(.action_result));
         const claimed = self.parts.custody.claimTerminalDelivery(self.token);
@@ -226,24 +236,27 @@ pub const Held = struct {
 
 fn settleBinding(parts: Parts, labels: Labels, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, resolution: Resolution) Delivered {
     return switch (resolution) {
-        .text => |text| deliver(parts, binding, custody, text.code, .{ .text = text.text }, &.{}, null, labels.failure),
-        .result => |result| deliver(parts, binding, custody, result.code, result.value, result.agents_md, result.retained, labels.result),
+        .text => |text| deliver(parts, binding, custody, text.code, .{ .text = text.text }, &.{}, null, labels.failure, false).delivered,
+        .result => |result| deliver(parts, binding, custody, result.code, result.value, result.agents_md, result.retained, labels.result, false).delivered,
         .fence => |fence| fenceAt(parts, fence.phase, fence.fault),
     };
 }
 
-fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, code: store.ActionResolutionCode, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
+fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, code: store.ActionResolutionCode, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8, continuing: bool) Continued {
     var kept = false;
     defer if (retained) |result_value| result_value.settleRetention(kept);
-    if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return .lost;
-    const settlement = tool_delivery.deliver(parts.store, .{ .attempt = .{ .binding = binding, .agents_md = agents_md } }, code, value, parts.probes.storeFaults(.action_result)) catch |err| {
-        return fenceAt(parts, phase, .{ .store = err });
-    };
-    kept = settlement.attempt.kept;
-    return switch (settlement.attempt.outcome) {
+    if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return .{ .delivered = .lost };
+    const attempt: tool_delivery.AttemptDelivery = .{ .binding = binding, .agents_md = agents_md };
+    const faults = parts.probes.storeFaults(.action_result);
+    const settled: store.SettledThenAdmitted = if (continuing)
+        tool_delivery.deliverContinuing(parts.store, attempt, code, value, faults) catch |err| return .{ .delivered = fenceAt(parts, phase, .{ .store = err }) }
+    else
+        .{ .settlement = (tool_delivery.deliver(parts.store, .{ .attempt = attempt }, code, value, faults) catch |err| return .{ .delivered = fenceAt(parts, phase, .{ .store = err }) }).attempt, .admission = null };
+    kept = settled.settlement.kept;
+    return .{ .delivered = switch (settled.settlement.outcome) {
         .effect => .delivered,
         .session_stop => .session_stop,
-    };
+    }, .admission = settled.admission };
 }
 
 fn fenceAt(parts: Parts, phase: []const u8, fault: result_fault.Failure) Delivered {

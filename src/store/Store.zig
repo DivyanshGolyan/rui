@@ -913,7 +913,11 @@ pub const Store = struct {
         return &owned.queue;
     }
 
-    fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
+    pub fn releaseScratch(self: *Store) void {
+        self.scratch_use = .none;
+    }
+
+    pub fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
         std.debug.assert(self.queue().owned());
         std.debug.assert(self.scratch_use == .none or self.scratch_use == use);
         self.scratch_use = use;
@@ -1741,7 +1745,7 @@ pub const Store = struct {
         return self.watchedFrom(try self.admitModelAttemptHeld(admission_kind, faults, start, preparation));
     }
 
-    fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
+    pub fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
         var admission = result orelse return null;
         if (admission.watch) |*watch| watch.generation = self.recordedGeneration();
         return admission;
@@ -2000,7 +2004,7 @@ pub const Store = struct {
         text: []const u8,
         parts: @import("../InputCapture.zig").Loan,
 
-        fn save(value: ActionValue, saving: *content_parts.Saving) !void {
+        pub fn save(value: ActionValue, saving: *content_parts.Saving) !void {
             saving.* = try .init(switch (value) {
                 .text => |text| .{ .text = .{ .slice = text } },
                 .parts => |captured| .{ .captured = captured },
@@ -3251,7 +3255,7 @@ const BatchExecutor = struct {
         if (store.engine != .mysql) return store.engine.control(.commit);
         try store.engine.mysql.queueCommit();
         var closing: GroupCommit = .{ .engine = &store.engine };
-        commitWithSurvey(store, &closing, null);
+        commitWithSurvey(store, &closing, null, null);
         if (closing.failure) |err| return err;
         if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
@@ -3308,10 +3312,11 @@ pub fn commitsWithWrites(self: *Store) bool {
     return inline_commit;
 }
 
-pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
+pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype, carry: ?*store_access.Carry) void {
     const kept = &self.identities().survey;
     const surveyed = kept.asked != .never;
-    if (!surveyed and follow == null) return writer.passCommit(null);
+    var both: [2]store_access.Tail = undefined;
+    if (!surveyed and follow == null) return writer.passCommit(store_access.carriedAfter(null, carry, &both));
     kept.kept = .none;
     self.engine.markTail();
     var reads: store_access.Access(.survey, error{}) = .{ .store = self, .tail = true };
@@ -3331,9 +3336,9 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     };
     if (reads.failure != null) {
         self.engine.dropTail();
-        return writer.passCommit(null);
+        return writer.passCommit(store_access.carriedAfter(null, carry, &both));
     }
-    writer.passCommit(reads.asTail());
+    writer.passCommit(store_access.carriedAfter(reads.asTail(), carry, &both));
     if (writer.failure != null) return ready.distrust();
     if (reads.failure) |err| {
         ready.distrust();
