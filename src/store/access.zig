@@ -1225,6 +1225,27 @@ test "a Positions ending queues its forward from the session ref to the Turn" {
     try std.testing.expectEqual(@as([*]const u8, &positions.head.ref), recorder.from.ptr);
 }
 
+test "a Bash action started at binding leaves the same head as a later attempt" {
+    var recorded = Positions.of(.{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(3) }, .{ .state = .idle });
+    recorded.event(.{ .turn_opened = .{ .turn = 5, .operation = 7, .first_admission = 2, .input_cutoff = 2, .retry_start = false } });
+    recorded.event(.{ .operation_opened = .{ .turn = 5, .operation = 7, .response = true } });
+    for (0..2) |earlier| {
+        recorded.event(.{ .call_proposed = .{ .operation = 7 } });
+        recorded.event(.{ .call_recorded = .{ .operation = 7, .rejected = false } });
+        var direct = recorded;
+        direct.actionBound(7, 11 + earlier, .bash, true, true);
+        recorded.actionBound(7, 11 + earlier, .bash, true, false);
+        const saved = (try HeadChange.of(&recorded)).?;
+        var deferred = Positions.of(saved.head, .{ .state = saved.state });
+        deferred.event(.action_attempted);
+        const expected = (try HeadChange.of(&deferred)).?;
+        try std.testing.expectEqual(earlier + 1, expected.state.open_actions);
+        try std.testing.expectEqual(earlier, expected.state.unattempted);
+        try std.testing.expectEqualDeep(expected, (try HeadChange.of(&direct)).?);
+        try std.testing.expectEqual(earlier, direct.bound.count);
+    }
+}
+
 test "SH-205 the set head write and record_state save the same Session claim" {
     const testing = @import("testing.zig");
     try testing.forEachEngine(struct {
