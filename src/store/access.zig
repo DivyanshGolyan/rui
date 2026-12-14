@@ -35,6 +35,7 @@ pub const Positions = struct {
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
     context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
+    offer: ?struct { key: u64, set: u64 } = null,
     history: history_totals.Totals = .{},
 
     pub fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
@@ -71,7 +72,7 @@ pub const Positions = struct {
         if (@import("builtin").is_test and self.claim == .unread_moved) @panic("a write moved the head of a Session no read of its Access found");
         const write = self.claim.write();
         if (write == .unknown) return error.CorruptStore;
-        if (self.taken == 0 and write == .keep and self.effort == .keep and self.context == null and std.meta.eql(self.history, history_totals.Totals{})) return null;
+        if (self.taken == 0 and write == .keep and self.effort == .keep and self.context == null and self.offer == null and std.meta.eql(self.history, history_totals.Totals{})) return null;
         const expected = self.head.next_position.get();
         const next = expected + self.taken;
         const open: session_state.Open = if (write == .set) session_state.openOf(write.set) else .none;
@@ -102,6 +103,9 @@ pub const Positions = struct {
             .result_bytes = self.history.result,
             .result_parts = self.history.result_parts,
             .new_base = if (self.context) |context| context.new_base else 0,
+            .writes_offer = self.offer != null,
+            .offer_key = if (self.offer) |offer| offer.key else 0,
+            .offer_set = if (self.offer) |offer| offer.set else 0,
         };
     }
 
@@ -118,6 +122,10 @@ pub const Positions = struct {
 
     pub fn writeContext(self: *Positions, text: []const u8, base_position: u64, new_base: u64) void {
         self.context = .{ .text = text, .base_position = base_position, .new_base = new_base };
+    }
+
+    pub fn writeOffer(self: *Positions, stored_key: u64, stored_set: u64, key: u64, set: u64) void {
+        if (key != stored_key or set != stored_set) self.offer = .{ .key = key, .set = set };
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -214,7 +222,8 @@ const record_state = rsql.Write(.{
         "history_entry_bytes=history_entry_bytes+?19,history_entry_parts=history_entry_parts+?20,history_item_bytes=history_item_bytes+?21," ++
         "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23,queue_first=CASE WHEN ?6 THEN ?24 ELSE queue_first END," ++
         "first_parts_position=CASE WHEN first_parts_position=0 AND ?20+?23<>0 THEN ?8 ELSE first_parts_position END," ++
-        "context_base_operation=CASE WHEN ?25<>0 THEN ?25 ELSE context_base_operation END " ++
+        "context_base_operation=CASE WHEN ?25<>0 THEN ?25 ELSE context_base_operation END," ++
+        "offer_key=CASE WHEN ?26 THEN ?27 ELSE offer_key END,offer_set=CASE WHEN ?26 THEN ?28 ELSE offer_set END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -242,6 +251,9 @@ const record_state = rsql.Write(.{
         result_parts: u64,
         queue_first: ?u64,
         new_base: u64,
+        writes_offer: bool,
+        offer_key: u64,
+        offer_set: u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -1225,6 +1237,27 @@ test "a Positions ending queues its forward from the session ref to the Turn" {
     try std.testing.expectEqual(@as([*]const u8, &positions.head.ref), recorder.from.ptr);
 }
 
+test "a Bash action started at binding leaves the same head as a later attempt" {
+    var recorded = Positions.of(.{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(3) }, .{ .state = .idle });
+    recorded.event(.{ .turn_opened = .{ .turn = 5, .operation = 7, .first_admission = 2, .input_cutoff = 2, .retry_start = false } });
+    recorded.event(.{ .operation_opened = .{ .turn = 5, .operation = 7, .response = true } });
+    for (0..2) |earlier| {
+        recorded.event(.{ .call_proposed = .{ .operation = 7 } });
+        recorded.event(.{ .call_recorded = .{ .operation = 7, .rejected = false } });
+        var direct = recorded;
+        direct.actionBound(7, 11 + earlier, .bash, true, true);
+        recorded.actionBound(7, 11 + earlier, .bash, true, false);
+        const saved = (try HeadChange.of(&recorded)).?;
+        var deferred = Positions.of(saved.head, .{ .state = saved.state });
+        deferred.event(.action_attempted);
+        const expected = (try HeadChange.of(&deferred)).?;
+        try std.testing.expectEqual(earlier + 1, expected.state.open_actions);
+        try std.testing.expectEqual(earlier, expected.state.unattempted);
+        try std.testing.expectEqualDeep(expected, (try HeadChange.of(&direct)).?);
+        try std.testing.expectEqual(earlier, direct.bound.count);
+    }
+}
+
 test "SH-205 the set head write and record_state save the same Session claim" {
     const testing = @import("testing.zig");
     try testing.forEachEngine(struct {
@@ -1241,6 +1274,18 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             var grouped: Store = undefined;
             try testing.StoreFork.openCurrent(case, &scalar, &tmp, &grouped, &copy);
             defer grouped.close() catch unreachable;
+
+            var clock = std.testing.io.vtable.*;
+            clock.now = struct {
+                fn now(userdata: ?*anyopaque, source: std.Io.Clock) std.Io.Timestamp {
+                    if (source == .real) return .{ .nanoseconds = 2_000_000_000 * std.time.ns_per_s };
+                    return std.testing.io.vtable.now(userdata, source);
+                }
+            }.now;
+            scalar.io.vtable = &clock;
+            defer scalar.io = std.testing.io;
+            grouped.io.vtable = &clock;
+            defer grouped.io = std.testing.io;
 
             var claim = Positions.of(try loadClaimForTesting(&scalar, session.slice()), .{ .state = .idle });
             claim.event(.{ .turn_opened = .{ .turn = 5, .operation = 7, .first_admission = 2, .input_cutoff = 2, .retry_start = false } });
@@ -1271,11 +1316,12 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             const head = @import("tests.zig").TestingRound.head;
             var loaded: head.Result = undefined;
             read.read(head, .{ .session_ref = session }, &loaded);
-            try read.run();
+            try entry.finish(store_core.Ordinary.none, read.run());
             return loaded.head;
         }
 
         fn writeClaimForTesting(self: *Store, claim: *Positions, change: ?HeadChange) !void {
+            const scalar = if (change == null) try claim.sessionWrite() else null;
             const entry = try store_core.enter(self, .none);
             defer entry.release();
             var writer: Access(.single, error{SetCountMiss}) = .open(&entry);
@@ -1287,9 +1333,9 @@ test "SH-205 the set head write and record_state save the same Session claim" {
                 self.touchedSessions().touch(&claim.head.ref, claim.head.workspace_key.get());
                 writer.writeHeads(&list);
             } else {
-                writer.write(record_state, (try claim.sessionWrite()).?);
+                writer.write(record_state, scalar.?);
             }
-            try writer.end(.{}, writer.commit());
+            return entry.finish(store_core.Ordinary.none, writer.end(.{}, writer.commit()));
         }
 
         fn compare(scalar: *Store, grouped: *Store, claim: *Positions) !void {

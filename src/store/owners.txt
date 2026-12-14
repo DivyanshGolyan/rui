@@ -9,7 +9,7 @@ model_fact config
 session sessions session_ref parent_ref creator_ref app_lane
 session_model_choice sessions session_ref
 session_state sessions session_ref
-command sessions session_ref
+command sessions target session_ref
 session_revision sessions session_ref
 admission sessions session_ref sender_session_ref
 action_value parent

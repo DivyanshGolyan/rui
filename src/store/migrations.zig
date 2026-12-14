@@ -2742,4 +2742,14 @@ pub const steps = [_]Step{
             "UPDATE session_state SET context_base_operation=coalesce((SELECT min(m.operation_id) FROM model_call m WHERE m.session_ref=session_state.session_ref AND m.admission_position=session_state.context_base_position AND m.purpose=1 AND m.resolution_code='compacted'),0) WHERE context_base_position<>0",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN offer_key INTEGER NOT NULL DEFAULT 0 CHECK(offer_key>=0)",
+            "ALTER TABLE session_state ADD COLUMN offer_set INTEGER NOT NULL DEFAULT 0 CHECK(offer_set>=0)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN offer_key BIGINT NOT NULL DEFAULT 0 AFTER context_base_operation",
+            "ALTER TABLE session_state ADD COLUMN offer_set BIGINT NOT NULL DEFAULT 0 AFTER offer_key",
+        },
+    },
 };

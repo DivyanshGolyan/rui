@@ -710,9 +710,11 @@ test "new attachments invalidate saved ancestors and deep trees forget ring cove
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const root = try configureTestSession(&storage, "attach-root");
-            const unrelated = try configureTestSession(&storage, "attach-unrelated");
+            _ = try configureTestSession(&storage, "attach-unrelated");
             var parent = root;
-            for (0..5) |depth| {
+            var chain: [change_ring.Touched.max + 2]change_ring.Id = undefined;
+            chain[0] = root.slice()[0..change_ring.id_bytes].*;
+            for (2..chain.len + 1) |count| {
                 var request: protocol.ActivityPage = .{};
                 try request.session.set(root.slice());
                 var page: protocol.ActivityFacts = undefined;
@@ -721,21 +723,31 @@ test "new attachments invalidate saved ancestors and deep trees forget ring cove
                 const listing = try TestingListing.read(&storage, &tmp, .{});
                 var key: [32]u8 = undefined;
                 var command: wire_request.ConfigureCommand = .{};
-                try command.key.set(try std.fmt.bufPrint(&key, "attach-{d}", .{depth}));
+                try command.key.set(try std.fmt.bufPrint(&key, "attach-{d}", .{count}));
                 command.configuration = try testingAgentSpec(&.{}, "ask");
                 command.configuration.parent.state = .value;
                 try command.configuration.parent.value.set(parent.slice());
                 parent = (try storage.configure(&command, .{})).accepted.session;
+                chain[count - 1] = parent.slice()[0..change_ring.id_bytes].*;
                 request.position = page.end;
                 request.since = before;
                 try storage.activityPage(&request, &page);
                 try std.testing.expect(!page.not_modified);
                 try std.testing.expect(page.work.work.state == .idle);
-                const changed = try TestingListing.read(&storage, &tmp, .{ .since = listing.since });
-                if (depth < 3) {
-                    try std.testing.expectEqual(protocol.ListDelta.changed, changed.delta);
-                    try std.testing.expectEqual(depth + 2, changed.count);
-                    for (changed.references[0..changed.count]) |ref| try std.testing.expect(!std.mem.eql(u8, &ref, unrelated.slice()));
+                var changed = try TestingListing.read(&storage, &tmp, .{ .since = listing.since });
+                if (count <= change_ring.Touched.max) {
+                    std.mem.sort(change_ring.Id, chain[0..count], {}, testingIdLess);
+                    var remaining = chain[0..count];
+                    while (true) {
+                        try std.testing.expectEqual(protocol.ListDelta.changed, changed.delta);
+                        const size = @min(remaining.len, protocol.session_list_page_size);
+                        try changed.expectReferences(remaining[0..size]);
+                        remaining = remaining[size..];
+                        const next = changed.next orelse break;
+                        try std.testing.expect(remaining.len != 0);
+                        changed = try TestingListing.read(&storage, &tmp, next);
+                    }
+                    try std.testing.expectEqual(0, remaining.len);
                 } else {
                     try std.testing.expectEqual(protocol.ListDelta.full, changed.delta);
                 }

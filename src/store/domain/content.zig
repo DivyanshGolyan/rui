@@ -321,7 +321,7 @@ pub const lookup_content = rsql.Read(.{
 });
 
 pub fn byDigestsSql(comptime digests: []const u8) []const u8 {
-    return "SELECT content_id,digest,byte_length,private FROM content WHERE digest IN (" ++ digests ++ ")";
+    return "SELECT content_id,digest,byte_length,private,form FROM content WHERE digest IN (" ++ digests ++ ")";
 }
 
 const insert_content = rsql.Write(.{
@@ -423,6 +423,48 @@ pub fn importSequential(a: anytype, value: *Import, bytes: []const u8) !u64 {
     const slot = try acquireSlot(a, value, .sequential);
     if (!slot.existing) a.writeContent(@intCast(slot.id), bytes);
     return @intCast(slot.id);
+}
+
+pub const plan_keys = 32;
+
+pub const PlanLookup = rsql.Read(.{
+    .sql = "SELECT k.id,k.slot,c.content_id FROM @rows(?1) k JOIN content c ON c.digest=k.digest AND c.byte_length=k.length AND c.private=k.private",
+    .Args = rsql.RowListOf(struct { id: u64, slot: u64, digest: [32]u8, length: u64, private: u64 }, plan_keys),
+    .Row = struct { id: u64, slot: u64, content_id: rsql.Positive },
+    .cardinality = .{ .at_most = plan_keys },
+});
+
+pub fn Interning(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        imports: [capacity]Import = undefined,
+        bytes: [capacity][]const u8 = undefined,
+        ids: [capacity]u64 = undefined,
+        len: usize = 0,
+
+        pub fn add(self: *Self, bytes: []const u8, private: bool) usize {
+            self.imports[self.len] = .ofBytes(bytes, private);
+            self.bytes[self.len] = bytes;
+            self.len += 1;
+            return self.len - 1;
+        }
+
+        pub fn keys(self: *const Self, id: u64, list: *PlanLookup.Args.Buffer) void {
+            for (self.imports[0..self.len], 0..) |value, slot| list.add(.{ .id = id, .slot = slot, .digest = value.digest, .length = value.length, .private = @intFromBool(value.private) });
+        }
+
+        pub fn found(self: *Self, rows: anytype) error{CorruptStore}!void {
+            var matching = rows;
+            while (matching.next()) |row| {
+                if (row.slot >= self.len or self.imports[row.slot].found != null) return error.CorruptStore;
+                self.imports[row.slot].found = .{ .content_id = row.content_id };
+            }
+        }
+
+        pub fn save(self: *Self, a: anytype) !void {
+            for (self.imports[0..self.len], self.bytes[0..self.len], self.ids[0..self.len]) |*value, bytes, *id| id.* = try importBytes(a, value, bytes);
+        }
+    };
 }
 
 pub fn openContentIdentity(self: *Store, reference: ContentReference, private: bool) !ContentLocation {

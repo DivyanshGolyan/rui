@@ -580,7 +580,8 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
     return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
         compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
-        "s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id," ++ tool_offer.stale_sql ++ " AS offer_stale," ++
+        "s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id,coalesce(catalog.host_tool_set_id,0) AS host_tool_set_id,s_state.offer_key,s_state.offer_set," ++
+        (if (@import("builtin").is_test) tool_offer.stale_sql else "0") ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
         compaction_writer.hostWroteSql("current", null) ++ " AS latest_host," ++
@@ -588,7 +589,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         session_facts.instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
         "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts," ++
         "s_state.effort_binding,s_state.effort_revision,s_state.effort_first,s_state.effort_last,s_state.effort_override," ++
-        "catalog.slot IS NOT NULL AS catalog_known,catalog_fact.context_window AS catalog_context_window,catalog_fact.output_limit AS catalog_output_limit";
+        "catalog.catalog_generation IS NOT NULL AS catalog_known,catalog_fact.context_window AS catalog_context_window,catalog_fact.output_limit AS catalog_output_limit";
 }
 
 fn factsJoinsSql(comptime session: []const u8) []const u8 {
@@ -596,7 +597,7 @@ fn factsJoinsSql(comptime session: []const u8) []const u8 {
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1) " ++
         "LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision " ++
-        "LEFT JOIN store catalog ON catalog.slot=1 AND catalog.catalog_generation IS NOT NULL " ++
+        "LEFT JOIN store catalog ON catalog.slot=1 " ++
         "LEFT JOIN model_fact catalog_fact ON catalog_fact.generation=catalog.catalog_generation AND catalog_fact.model_id=s.model";
 }
 
@@ -860,6 +861,9 @@ const SelectedRow = struct {
     tool_set_id: rsql.Positive,
     loaded_tool_set_id: ?rsql.Positive,
     app_tool_set_id: ?rsql.Positive,
+    host_tool_set_id: u64,
+    offer_key: u64,
+    offer_set: u64,
     offer_stale: bool,
     latest_turn: ?rsql.Positive,
     latest_active: bool,
@@ -1579,7 +1583,10 @@ pub const Opening = struct {
     skills: u64,
     weight: admission_rule.Weight,
     operation: OperationValues,
+    offer: ?OfferRecord = null,
 };
+
+pub const OfferRecord = struct { stored_key: u64, stored_set: u64, key: u64, set: u64 };
 
 pub const OperationValues = struct {
     revision: u64,
@@ -1625,6 +1632,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     const turn_id = opening.turn orelse try r.identity(.turn_id);
     const operation_id = try r.identity(.operation_id);
     const positions = try r.positions(session);
+    if (opening.offer) |offer| positions.writeOffer(offer.stored_key, offer.stored_set, offer.key, offer.set);
     if (opening.turn == null) {
         r.write(insert_turn, .{ .turn_id = turn_id, .session = session, .first_admission = opening.first_admission, .cutoff = opening.cutoff, .operation_id = operation_id });
         positions.event(.{ .turn_opened = .{ .turn = turn_id, .first_admission = opening.first_admission, .input_cutoff = opening.cutoff, .operation = operation_id, .retry_start = opening.retry_start } });
@@ -1833,10 +1841,10 @@ pub const AdmitModel = struct {
         reasoning_effort: ?model_capability.ReasoningEffort,
         shipped_context_window: u64,
         shipped_output_limit: u32,
-        tool_set_id: u64,
-        loaded_tool_set_id: ?u64,
-        app_tool_set_id: ?u64,
-        offer_stale: bool,
+        offer: tool_offer.Offered,
+        offer_key: u64,
+        offer_set: u64,
+        offer_oracle: bool,
         compaction: bool,
         weighed: ?PressureGuard,
         effort: effort_facts.Plan,
@@ -2011,10 +2019,15 @@ pub const AdmitModel = struct {
                 .context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
                 .output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
             },
-            .tool_set_id = facts.tool_set_id.get(),
-            .loaded_tool_set_id = if (facts.loaded_tool_set_id) |id| id.get() else null,
-            .app_tool_set_id = if (facts.app_tool_set_id) |id| id.get() else null,
-            .offer_stale = facts.offer_stale,
+            .offer = .{
+                .allowed = facts.tool_set_id.get(),
+                .loaded = if (facts.loaded_tool_set_id) |id| id.get() else null,
+                .host = facts.host_tool_set_id,
+                .app = if (facts.app_tool_set_id) |id| id.get() else 0,
+            },
+            .offer_key = facts.offer_key,
+            .offer_set = facts.offer_set,
+            .offer_oracle = facts.offer_stale,
             .compaction = purpose == .compaction,
             .weighed = weighed,
             .effort = effortPlan(facts),
@@ -2039,12 +2052,12 @@ pub const AdmitModel = struct {
 
     fn freeze(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
         const admitting = &t.admitting;
-        if (tool_offer.Freeze.unchanged(admitting.tool_set_id, admitting.loaded_tool_set_id, admitting.offer_stale)) |offer| {
+        if (try admitting.offer.decided(admitting.offer_key, admitting.offer_set, admitting.offer_oracle)) |offer| {
             t.offer = offer;
             return t.queueAdmission(r);
         }
         t.input.scratch.read = .{ .offer = .{} };
-        t.input.scratch.read.offer.project(r, admitting.tool_set_id, admitting.loaded_tool_set_id, admitting.app_tool_set_id orelse 0);
+        t.input.scratch.read.offer.project(r, admitting.offer.allowed, admitting.offer.loaded, admitting.offer.app);
         return .{ .round = .offer_project };
     }
 
@@ -2066,6 +2079,7 @@ pub const AdmitModel = struct {
             },
         };
         const opened = try queueOpen(r, &.{
+            .offer = .{ .stored_key = admitting.offer_key, .stored_set = admitting.offer_set, .key = admitting.offer.key(), .set = t.offer },
             .session = admitting.session,
             .pending = admitting.pending,
             .turn = if (selection.turn_id) |existing| existing.get() else null,
