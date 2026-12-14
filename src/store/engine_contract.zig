@@ -445,7 +445,9 @@ fn planRetries(case: *store_testing.Case) !void {
         try std.testing.expectEqualSlices(usize, &.{0}, selected.slice());
         const failed = @intFromBool(faults == 2);
         if (failed == 1) {
-            try std.testing.expect(answers[0].verdict == .failed and answers[0].effect == null);
+            const expected = if (kind == .count) error.SetCountMiss else error.StatementFailed;
+            try std.testing.expectEqual(expected, answers[0].verdict.failed);
+            try std.testing.expect(answers[0].effect == null);
         }
         try std.testing.expectEqual(2, (try transition.applyGroup(storage, T, inputs[1..], answers[1..], .{})).len);
         for (answers[failed..], 0..) |answer, i| try std.testing.expectEqual(before + inserted + i, answer.effect.?.content_id);
