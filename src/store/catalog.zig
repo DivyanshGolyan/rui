@@ -222,7 +222,6 @@ pub const tables = blk: {
     break :blk stamped;
 };
 
-
 fn hasColumn(comptime table: Table, comptime name: []const u8) bool {
     for (table.columns) |column| if (std.mem.eql(u8, column.name, name)) return true;
     return false;
@@ -1135,4 +1134,3 @@ test "retry rules render the SQL the store runs, bare or under an alias" {
         comptime r.render(retryExhausted("o")),
     );
 }
-
