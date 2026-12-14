@@ -747,7 +747,8 @@ test "a child's model request admitted before its attached parent's stop never r
             try std.testing.expect(spawned == .accepted);
             const child = spawned.accepted.session;
             try submitTestMessage(&storage, &tmp, "handoff-child-task", "handoff-child-task", child.slice(), "work");
-            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const admitted = (try storage.admitNextModelAttempt(.{})).?;
+            const binding = admitted.permit.binding;
             var stop = try completeSessionStop("handoff-parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try std.testing.expect((try storage.nextOwedStop()) != null);
@@ -757,12 +758,85 @@ test "a child's model request admitted before its attached parent's stop never r
                 }
             };
             var calls: usize = 0;
-            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, try storage.durableTicket(), &calls, Launch.run));
+            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run));
             try applyOwedStops(&storage);
-            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, try storage.durableTicket(), &calls, Launch.run));
+            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run));
             try std.testing.expectEqual(@as(usize, 0), calls);
         }
     }.run);
+}
+
+test "a model handoff trusts its admission until a control may have reached its Session, and then answers as its read does" {
+    const Between = enum { nothing, message, session_stop, parent_stop, interrupt, failed, retried, ring_forgot, fenced };
+    inline for (comptime std.enums.values(Between)) |between| {
+        try store_testing.forEachEngine(struct {
+            fn run(case: *store_testing.Case) !void {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const parent = try configureTestSession(&storage, "watch-parent");
+                var spawn: wire_request.ConfigureCommand = .{};
+                try spawn.key.set("watch-child");
+                spawn.configuration = try shared_fixtures.testingAgentSpec(&.{}, "ask");
+                spawn.configuration.parent.state = .value;
+                try spawn.configuration.parent.value.set(parent.slice());
+                spawn.configuration.model.state = .value;
+                try spawn.configuration.model.value.set("model-a");
+                const spawned = try storage.configure(&spawn, .{});
+                try std.testing.expect(spawned == .accepted);
+                const child = spawned.accepted.session;
+                try submitTestMessage(&storage, &tmp, "watch-task", "watch-task", child.slice(), "work");
+                const admitted = (try storage.admitNextModelAttempt(.{})).?;
+                const binding = admitted.permit.binding;
+                switch (between) {
+                    .nothing, .fenced => {},
+                    .message => try submitTestMessage(&storage, &tmp, "watch-later", "watch-later", child.slice(), "more"),
+                    .session_stop => {
+                        var stop = try shared_fixtures.completeSessionStop("watch-stop", child.slice());
+                        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    },
+                    .parent_stop => {
+                        var stop = try shared_fixtures.completeSessionStop("watch-parent-stop", parent.slice());
+                        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    },
+                    .interrupt => {
+                        var interrupt = try shared_fixtures.completeModelInterruption("watch-interrupt", child.slice(), binding);
+                        try std.testing.expect(storage.interruptModel(&interrupt, .{}) == .accepted);
+                    },
+                    .failed => try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "watch-failed" }, .ordinary, .{}),
+                    .retried => {
+                        try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "watch-temporary" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                        try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+                        _ = (try shared_fixtures.admitRetryForTesting(&storage)).?;
+                    },
+                    .ring_forgot => {
+                        const changes = storage.lockChanges();
+                        changes.forget(changes.newest + 1);
+                        storage.unlockChanges();
+                    },
+                }
+                const ticket = try storage.durableTicket();
+                if (between == .fenced) store_core.fence(&storage, error.CorruptStore) catch {};
+                const Launch = struct {
+                    fn run(calls: *usize) !void {
+                        calls.* += 1;
+                    }
+                };
+                var read_calls: usize = 0;
+                const read = storage.withDispatchHandoff(binding, null, ticket, &read_calls, Launch.run);
+                var watched_calls: usize = 0;
+                const rounds = TwinRounds.start(&storage);
+                const watched = storage.withDispatchHandoff(binding, admitted.watch, ticket, &watched_calls, Launch.run);
+                if (read) |_| try watched else |err| try std.testing.expectError(err, watched);
+                try std.testing.expectEqual(read_calls, watched_calls);
+                const trusted = between == .nothing or between == .message;
+                if (trusted) try std.testing.expectEqual(@as(u16, 0), rounds.taken()) else if (between != .fenced) try std.testing.expect(rounds.taken() > 0);
+                try std.testing.expectEqual(between != .fenced and (trusted or between == .ring_forgot), read_calls == 1);
+            }
+        }.run);
+    }
 }
 
 test "a tree stop owes every descendant below Sessions that already owe a stop, in the same save, and records nothing for those Sessions" {

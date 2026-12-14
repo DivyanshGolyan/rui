@@ -280,6 +280,7 @@ pub const DispatchPermit = attempt.DispatchPermit;
 
 pub const AttemptAdmission = struct {
     permit: DispatchPermit,
+    watch: attempt.Watch,
     request_started: bool = false,
 };
 
@@ -2112,7 +2113,7 @@ pub const AdmitModel = struct {
     pub fn committed(t: *const AdmitModel) Result {
         const started = t.opened and t.input.start.?.start.view.read != null;
         if (t.opened and !started) t.input.start.?.start.view.close();
-        return .{ .permit = .{ .binding = t.binding }, .request_started = started };
+        return .{ .permit = .{ .binding = t.binding }, .watch = .{ .session = t.admitting.session.ref }, .request_started = started };
     }
 
     pub fn failed(t: *AdmitModel) void {
@@ -2306,7 +2307,7 @@ pub const AdmitRetry = struct {
             .turn_id = chosen.turn_id.get(),
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = chosen.attempt_ordinal.get() + 1,
-        } } };
+        } }, .watch = .{ .session = chosen.session.ref } };
     }
 
     pub fn declined(_: *const AdmitRetry, _: Declined) Result {
