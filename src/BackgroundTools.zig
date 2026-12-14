@@ -124,7 +124,7 @@ fn drawStop(self: *Self, line: vaxis.Window, y: u16, action: u64, enabled: bool,
     const stop = stopWords(self.caps.unicode);
     const offered = enabled and line.width >= line.gwidth(stop);
     const label = if (stopping)
-        if (line.width >= stop_width) "stopping" else if (self.caps.drawsUnicode()) "stop…" else "stop..."
+        if (line.width >= stop_width) "stopping" else glyphs.text(self.caps.drawsUnicode(), "stop…")
     else if (!offered)
         "widen"
     else if (footer and line.width >= "Enter stop".len)
