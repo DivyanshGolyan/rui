@@ -2437,3 +2437,15 @@ test "nested angle links follow inner link priority outside images and code" {
     }
     try expectRendered("[see <file://host/a>](/outer)", comptime linked(outer, "see <file://host/a>"));
 }
+
+test "nested angle candidates consume every byte of intervening image destinations" {
+    inline for (.{ "</img>", "a`b", "img \"title\"" }) |destination| {
+        const label = "<https://a/![x](" ++ destination ++ ")>";
+        try expectRendered("[" ++ label ++ "](/outer)", comptime linked("file:///outer", "<https://a/x>"));
+    }
+    const invalid_image = "<https://a/![x](bad title)>";
+    try expectRendered("[" ++ invalid_image ++ "](/outer)", comptime linked("file:///outer", invalid_image));
+    inline for (.{ "https://a/![x](img)", "https://a/![x]foo" }) |address| {
+        try expectRendered("[<" ++ address ++ ">](/outer)", "[" ++ comptime linked(address, address) ++ "](" ++ linked("file:///outer", "/outer") ++ ")");
+    }
+}

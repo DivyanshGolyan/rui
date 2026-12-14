@@ -24,6 +24,7 @@ pub const Parser = struct {
     kind: Kind,
     usage: Usage,
     label: Label = .{},
+    angle_start: ?u16 = null,
     phase: union(enum) { image_mark, label, tail: Tail },
 
     pub fn start(opener: u8, usage: Usage) ?Parser {
@@ -38,6 +39,14 @@ pub const Parser = struct {
         const offset: u16 = @intCast(retained.len);
         const byte = input.byte;
         const in_label = self.inLabel();
+        if (self.angle_start) |begin| switch (angleByte(retained[begin..], byte)) {
+            .hold => {},
+            .reject => self.angle_start = null,
+            .match => {
+                self.angle_start = null;
+                if (self.label.settlePending(.link, self.kind)) return .reject;
+            },
+        };
         if (in_label and byte == '`') {
             if (input.suffix) |suffix| self.label.useCodeLookahead(suffix);
         }
@@ -78,11 +87,12 @@ pub const Parser = struct {
                 }
             },
         }
-        switch (self.label.push(retained, byte)) {
-            .autolink => if (self.label.settlePending(.link, self.kind)) return .reject,
+        switch (self.label.push(byte)) {
+            .open_angle => self.angle_start = offset + 1,
             .hold => {},
             .reject => return .reject,
             .close_root => {
+                self.angle_start = null;
                 if (self.usage == .top_level and self.kind == .link and offset == self.labelStart()) return .reject;
                 self.phase = .{ .tail = .{ .close = .{ .root = offset } } };
                 return .{ .hold = .replay_at_limit };
@@ -119,30 +129,19 @@ const Label = struct {
     depth: u7 = 0,
     image_levels: u64 = 0,
     pending_links: u64 = 0,
-    angle_start: ?u16 = null,
     image_marker: bool = false,
     code: Code = .{},
     escaped: bool = false,
     literal_ticks: bool = false,
 
-    const Result = union(enum) { hold, autolink, close_root, close_nested: Parser.Kind, reject };
+    const Result = union(enum) { hold, open_angle, close_root, close_nested: Parser.Kind, reject };
 
     fn useCodeLookahead(self: *Label, suffix: []const u8) void {
         if (self.code.active() or self.escaped or self.literal_ticks) return;
         self.literal_ticks = Code.matchingEnd(suffix) == null;
     }
 
-    fn push(self: *Label, retained: []const u8, byte: u8) Result {
-        if (self.angle_start) |start| switch (angleByte(retained[start..], byte)) {
-            .hold => {},
-            .reject => self.angle_start = null,
-            .match => {
-                self.angle_start = null;
-                self.image_marker = false;
-                self.escaped = false;
-                return .autolink;
-            },
-        };
+    fn push(self: *Label, byte: u8) Result {
         if (self.literal_ticks and byte == '`') return .hold;
         self.literal_ticks = false;
         if (byte == '`' and !self.escaped) {
@@ -158,7 +157,7 @@ const Label = struct {
         self.image_marker = !escaped and byte == '!';
         if (escaped) return .hold;
         switch (byte) {
-            '<' => self.angle_start = @intCast(retained.len + 1),
+            '<' => return .open_angle,
             '[' => {
                 if (self.depth == 64) return .reject;
                 const bit: u64 = @as(u64, 1) << @as(u6, @intCast(self.depth));
