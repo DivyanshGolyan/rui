@@ -200,7 +200,7 @@ pub const Windows = struct {
     }
 };
 
-pub const ReadIntent = union(enum) { range, stream: ?u64 };
+pub const ReadIntent = union(enum) { range, stream: ?u64, request };
 
 pub const ContentWindow = struct {
     content_id: i64,
@@ -218,6 +218,7 @@ pub const ContentWindow = struct {
         const may_prefetch = switch (intent) {
             .range => false,
             .stream => |encoded| @max(reference.length, encoded orelse 0) > 1024 * 1024,
+            .request => true,
         };
         return .{ .content_id = content_id, .reference = reference, .may_prefetch = may_prefetch };
     }

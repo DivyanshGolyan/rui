@@ -285,7 +285,7 @@ pub const AttemptAdmission = struct {
 };
 
 const latest_turn = rsql.Read(.{
-    .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWroteSql("current") ++ " AS host " ++
+    .sql = "SELECT current.purpose,current.resolution_code,current.operation_id,latest.outcome_code IS NULL AS active,latest.first_admission_id," ++ replay_wire.operationBindingSql("r") ++ "," ++ compaction_writer.hostWroteSql("current", null) ++ " AS host " ++
         "FROM turn latest @index(turn_session_latest) LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "WHERE latest.session_ref=?1 ORDER BY latest.turn_id DESC LIMIT 1",
@@ -477,7 +477,7 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
         "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
             "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
             "FROM model_call b @index(model_call_compaction_bases) CROSS JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
-            "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b") ++ "),0)))",
+            "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b", null) ++ "),0)))",
         "(SELECT coalesce(sum(c.byte_length),0) FROM model_call o @index(model_call_context_history) " ++
             "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref AND tool_call.item_kind=3 " ++
             content_domain.Field.joinStored("c", "tool_call.rejection_content_id") ++ "WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
@@ -516,7 +516,7 @@ fn changedSinceBaseSql(comptime session: []const u8, comptime boundary: []const 
 }
 
 const base_columns_sql = "base.admission_position AS base_position," ++
-    "base.history_floor AS base_floor," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host";
+    "base.history_floor AS base_floor," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWroteSql("base", null) ++ " AS base_host";
 const base_revision_join_sql = " LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision ";
 
 pub const context_changed = rsql.Read(.{
@@ -583,7 +583,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         "s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id," ++ tool_offer.stale_sql ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
-        compaction_writer.hostWroteSql("current") ++ " AS latest_host," ++
+        compaction_writer.hostWroteSql("current", null) ++ " AS latest_host," ++
         operation_effort.choiceRevisionSql("s") ++ " AS effort_source_revision," ++
         session_facts.instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
         "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts," ++
@@ -607,7 +607,7 @@ fn contextCtesSql(comptime scope: []const u8) []const u8 {
         "measured AS (SELECT since.changed," ++ base_columns_sql ++
         ",saved.uncached,saved.cache_read,saved.cache_write,saved.output,saved.usage_position,saved.result_admission,saved.usage_floor," ++
         "usage_base.admission_position AS usage_base_position," ++
-        "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ "," ++ compaction_writer.hostWroteSql("usage_base") ++ " AS usage_base_host " ++
+        "usage_base.history_floor AS usage_base_floor," ++ replay_wire.operationBindingAsSql("usage_revision", "usage_base") ++ "," ++ compaction_writer.hostWroteSql("usage_base", null) ++ " AS usage_base_host " ++
         "FROM context_session context CROSS JOIN since LEFT JOIN base ON 1" ++ base_revision_join_sql ++
         "LEFT JOIN latest_usage saved ON 1 LEFT JOIN model_call usage_base ON usage_base.operation_id=" ++
         compaction_writer.newestBaseSql(session, "saved.result_admission") ++

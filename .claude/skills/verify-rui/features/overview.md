@@ -16,6 +16,10 @@ Capture the states listed below with `$V frames FULLSHA --only wide-launch,narro
 
 Frame states: `wide-launch`, `narrow-launch`, `quiet-person`, `quiet-overview`, `quiet-sidebar`, `quiet-sidebar-expanded`, `start-empty`, `start`, `list-hover`, `settings-hover`, `start-busy`, `overview-printable-ignored`, `search-open`, `search-typed`, `search-names`, `search-lands-tool`, `long-labels`, `many-sessions`, `many-sessions-middle`, `many-sessions-end`, `many-sessions-pinned-end`, `chat-no-new-session`, `chat-sidebar-rows`, `sidebar-resize-start`, `sidebar-resize-wide`, `sidebar-resize`, `focus-chat`, `left-to-list`, `focus-list-A`, `list-to-chat`, `sidebar-tab-click-leave`, `sidebar-new-click-leave`
 
+Open a message match and compare the same reply after typing in the composer. The highlight should disappear without moving the reply.
+
+Frame states: `search-lands-message`, `search-edit-after-landing`
+
 Compare 140×40 with 46×30. Check pinned actions at the middle and end of a long list. Compare the caret and selected row before Left and after Enter; the open chat's messages must stay in place. Hover must leave the selected row unchanged.
 
 Run the ordered browsing fixture with `$V frames FULLSHA --only focus-seed-earlier,focus-browse-wide,focus-browse-narrow`. The seed finishes the alternate chat earlier so newest-first ordering is deterministic. Down only moves the highlight at both widths: wide keeps the open chat's feed beside the highlighted alternate row, and narrow shows the selected list row with neither chat's feed nor an **enter open** hint visible.

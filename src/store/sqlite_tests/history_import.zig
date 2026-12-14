@@ -784,7 +784,7 @@ test "an imported item counts once none of its calls waits on a result, rejected
     try store_testing.forEachEngine(rejectedCallsLeaveNothingToWaitOn);
 }
 
-const host_wrote_sql = std.fmt.comptimePrint("SELECT {s} FROM model_call o WHERE o.operation_id=?1", .{compaction_writer.hostWroteSql("o")});
+const host_wrote_sql = std.fmt.comptimePrint("SELECT {s} FROM model_call o WHERE o.operation_id=?1", .{compaction_writer.hostWroteSql("o", null)});
 
 fn hostWrote(storage: *Store, operation: u64) !bool {
     return 0 != try store_testing.queryU64(storage, host_wrote_sql, .{operation});
