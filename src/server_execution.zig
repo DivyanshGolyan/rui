@@ -13,6 +13,7 @@ const tool_record = @import("tool_record.zig");
 const server_read_image = @import("server_read_image.zig");
 const action_attempt = @import("action_attempt.zig");
 const bash = @import("bash.zig");
+const bash_lanes = @import("bash_lanes.zig");
 const codecs = @import("codecs.zig");
 const execution = @import("execution.zig");
 const credential_queue = @import("credential_queue.zig");
@@ -532,7 +533,7 @@ const BashPreparingSlot = struct {
     admitted: ?store_module.MessageCutoff = null,
 };
 
-const BashStage = enum { queued, preparing, parked };
+const BashStage = bash_lanes.Stage;
 
 const BashLane = struct {
     input: store_module.ActionExecutionInput,
@@ -548,16 +549,28 @@ fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.Pre
     };
 }
 
+const BashLanes = bash_lanes.Lanes(store_module.cohort_max);
+
+const BashLaneUses = struct {
+    uses: [store_module.cohort_max]bash_lanes.Use = undefined,
+    slots: [store_module.cohort_max]*ExecutionSlot = undefined,
+    len: usize = 0,
+
+    fn of(run: *Run) BashLaneUses {
+        var found: BashLaneUses = .{};
+        var walk = run.slots.each(.bash_preparing);
+        while (walk.next()) |slot| {
+            found.uses[found.len] = .{ .lane = slot.bash_preparing.lane, .stage = slot.bash_preparing.stage };
+            found.slots[found.len] = slot;
+            found.len += 1;
+        }
+        return found;
+    }
+};
+
 fn freeBashLanes(run: *Run, into: *[store_module.cohort_max]u8) []u8 {
-    var used: std.StaticBitSet(store_module.cohort_max) = .empty;
-    var walk = run.slots.each(.bash_preparing);
-    while (walk.next()) |slot| used.set(slot.bash_preparing.lane);
-    var free: usize = 0;
-    for (0..store_module.cohort_max) |lane| if (!used.isSet(lane)) {
-        into[free] = @intCast(lane);
-        free += 1;
-    };
-    return into[0..free];
+    const found = BashLaneUses.of(run);
+    return BashLanes.free(found.uses[0..found.len], into);
 }
 
 const bash_labels: action_attempt.Labels = .{
@@ -2786,16 +2799,9 @@ fn queueBashAttempt(run: *Run, workspace: *Workspace, lane: u8, attempt: action_
 }
 
 fn startOldestBash(run: *Run, workspace: *Workspace) void {
-    var oldest: ?*ExecutionSlot = null;
-    var walk = run.slots.each(.bash_preparing);
-    while (walk.next()) |slot| switch (slot.bash_preparing.stage) {
-        .preparing => return,
-        .parked => {},
-        .queued => if (oldest == null) {
-            oldest = slot;
-        },
-    };
-    if (oldest) |slot| prepareBashAttempt(run, workspace, slot);
+    const found = BashLaneUses.of(run);
+    const next = BashLanes.nextToPrepare(found.uses[0..found.len]) orelse return;
+    prepareBashAttempt(run, workspace, found.slots[next]);
 }
 
 fn prepareBashAttempt(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) void {
@@ -4049,7 +4055,9 @@ fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module
             if (coverNextCall(run)) {
                 const parts = run.execution.attempts(run.shared.store, probes, run.settings.background_after_ms);
                 var free: [store_module.cohort_max]u8 = undefined;
-                const lane = freeBashLanes(run, &free)[0];
+                const lanes = freeBashLanes(run, &free);
+                std.debug.assert(lanes.len != 0);
+                const lane = lanes[0];
                 const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_lanes[lane].input);
                 probes.traceOperation(if (attempt != null) "bash_direct" else "bash_offer_declined", binding);
                 return if (attempt) |admitted| .{ .attempt = admitted, .lane = lane } else null;
