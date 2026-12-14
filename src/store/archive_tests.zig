@@ -1378,7 +1378,7 @@ test "MySQL plans a page's settings rows through the Session key, with no base-t
                 try expectFirstMessageSeek(plan);
             }
             {
-                const plan = try mysql_testing.plan(&storage, report_domain.first_message.made_from.sql, .{store.leaf.slice()}, &buffer);
+                const plan = try mysql_testing.planStatement(&storage, report_domain.first_message, .{store.leaf.slice()}, &buffer);
                 errdefer std.debug.print("MySQL plan for Current's first Message:\n{s}", .{plan});
                 try expectNoScan(plan, &.{});
                 try std.testing.expect(std.mem.indexOf(u8, plan, "-> Sort") == null);
