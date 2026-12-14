@@ -1242,17 +1242,7 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             try testing.StoreFork.openCurrent(case, &scalar, &tmp, &grouped, &copy);
             defer grouped.close() catch unreachable;
 
-            const head = @import("tests.zig").TestingRound.head;
-            var loaded: head.Result = undefined;
-            {
-                const entry = try store_core.enter(&scalar, .none);
-                defer entry.release();
-                var read: Access(.read, error{}) = .open(&entry);
-                defer read.deinit();
-                read.read(head, .{ .session_ref = session.slice() }, &loaded);
-                try read.run();
-            }
-            var claim = Positions.of(loaded.head, .{ .state = .idle });
+            var claim = Positions.of(try loadClaimForTesting(&scalar, session.slice()), .{ .state = .idle });
             claim.event(.{ .turn_opened = .{ .turn = 5, .operation = 7, .first_admission = 2, .input_cutoff = 2, .retry_start = false } });
             claim.event(.{ .operation_opened = .{ .turn = 5, .operation = 7, .response = true } });
             claim.event(.{ .input_admitted = .{ .admission = 11, .at = 13 } });
@@ -1273,24 +1263,39 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             try compare(&scalar, &grouped, &claim);
         }
 
+        fn loadClaimForTesting(self: *Store, session: []const u8) !rsql.SessionHead {
+            const entry = try store_core.enter(self, .none);
+            defer entry.release();
+            var read: Access(.read, error{}) = .open(&entry);
+            defer read.deinit();
+            const head = @import("tests.zig").TestingRound.head;
+            var loaded: head.Result = undefined;
+            read.read(head, .{ .session_ref = session }, &loaded);
+            try read.run();
+            return loaded.head;
+        }
+
+        fn writeClaimForTesting(self: *Store, claim: *Positions, change: ?HeadChange) !void {
+            const entry = try store_core.enter(self, .none);
+            defer entry.release();
+            var writer: Access(.single, error{SetCountMiss}) = .open(&entry);
+            defer writer.deinit();
+            var list: HeadChange.Statement.Args.Buffer = .{};
+            if (change) |row| {
+                var heads: rsql.HeadsRead = .{};
+                row.append(&list, &heads);
+                self.touchedSessions().touch(&claim.head.ref, claim.head.workspace_key.get());
+                writer.writeHeads(&list);
+            } else {
+                writer.write(record_state, (try claim.sessionWrite()).?);
+            }
+            try writer.end(.{}, writer.commit());
+        }
+
         fn compare(scalar: *Store, grouped: *Store, claim: *Positions) !void {
             const change = (try HeadChange.of(claim)).?;
-            var list: HeadChange.Statement.Args.Buffer = .{};
-            var heads: rsql.HeadsRead = .{};
-            change.append(&list, &heads);
-            for ([_]*Store{ scalar, grouped }) |storage| {
-                const entry = try store_core.enter(storage, .none);
-                defer entry.release();
-                var writer: Access(.single, error{SetCountMiss}) = .open(&entry);
-                defer writer.deinit();
-                if (storage == scalar) {
-                    writer.write(record_state, (try claim.sessionWrite()).?);
-                } else {
-                    storage.touchedSessions().touch(&claim.head.ref, claim.head.workspace_key.get());
-                    writer.writeHeads(&list);
-                }
-                try writer.end(.{}, writer.commit());
-            }
+            try writeClaimForTesting(scalar, claim, null);
+            try writeClaimForTesting(grouped, claim, change);
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const expected = try testing.tableRows(scalar, arena.allocator(), "session_state");
