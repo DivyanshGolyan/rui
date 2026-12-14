@@ -713,37 +713,67 @@ fn focusOwner(self: *const Self) ?FocusOwner {
 fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
     self.focus_frame = .{};
     self.pointer_regions = @splat(null);
+    const capacity = std.enums.values(app_input.Target).len;
+    var candidates: [2 + capacity]Candidate = undefined;
+    var sidebar: usize = 0;
     if (layout.showsList()) {
-        const list = if (layout.split) self.list else self.overview;
-        if (focus_place.find(surface, list)) |rect| self.appendFocus(surface, .{ .target = .list, .widget = list }, rect);
-        if (self.settings_control) |control| if (focus_place.find(surface, control)) |rect| self.appendFocus(surface, .{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context }, rect);
+        candidates[0] = .{ .target = .list, .widget = if (layout.split) self.list else self.overview };
+        sidebar = 1;
+        if (self.settings_control) |control| {
+            candidates[1] = .{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context };
+            sidebar = 2;
+        }
     }
+    var count = sidebar;
     if (self.focusOwner()) |owner| {
-        var candidates: [std.enums.values(app_input.Target).len]Candidate = undefined;
-        const projection = owner.candidates(owner.context, &candidates);
+        const projection = owner.candidates(owner.context, candidates[sidebar..][0..capacity]);
         self.focus_frame.markModal(projection.modal);
-        const Placed = struct { candidate: Candidate, rect: focus_place.Rect };
-        var placed: [std.enums.values(app_input.Target).len]Placed = undefined;
-        var count: usize = 0;
-        for (candidates[0..projection.len]) |candidate| if (focus_place.find(surface, candidate.widget)) |rect| {
-            placed[count] = .{ .candidate = candidate, .rect = rect };
-            count += 1;
-        };
-        const Order = struct {
-            fn less(_: void, a: Placed, b: Placed) bool {
-                return a.rect.before(b.rect);
-            }
-        };
-        std.mem.sort(Placed, placed[0..count], {}, Order.less);
-        for (placed[0..count]) |item| self.appendFocus(surface, item.candidate, item.rect);
+        count += projection.len;
+    }
+
+    var regions: [candidates.len]?PointerRegion = undefined;
+    resolveRegions(surface, candidates[0..count], regions[0..count]);
+    for (candidates[0..sidebar], regions[0..sidebar]) |candidate, region| {
+        self.appendFocus(candidate, region orelse continue);
+    }
+
+    const Placed = struct {
+        candidate: Candidate,
+        region: PointerRegion,
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return a.region.bounds.before(b.region.bounds);
+        }
+    };
+    var buffer: [capacity]Placed = undefined;
+    var placed = std.ArrayList(Placed).initBuffer(&buffer);
+    for (candidates[sidebar..count], regions[sidebar..count]) |candidate, region| {
+        placed.appendAssumeCapacity(.{ .candidate = candidate, .region = region orelse continue });
+    }
+    std.mem.sort(Placed, placed.items, {}, Placed.less);
+    for (placed.items) |item| self.appendFocus(item.candidate, item.region);
+}
+
+fn resolveRegions(surface: vxfw.Surface, candidates: []const Candidate, regions: []?PointerRegion) void {
+    const capacity = 2 + std.enums.values(app_input.Target).len;
+    var bounds: [capacity]?focus_place.Rect = undefined;
+    var covers: [capacity]?focus_place.Rect = @splat(null);
+    var buffer: [2 * capacity]focus_place.Request = undefined;
+    var requests = std.ArrayList(focus_place.Request).initBuffer(&buffer);
+    for (candidates, 0..) |candidate, i| {
+        requests.appendAssumeCapacity(.{ .widget = candidate.widget, .result = &bounds[i] });
+        if (candidate.pointer_cover) |cover| requests.appendAssumeCapacity(.{ .widget = cover, .result = &covers[i] });
+    }
+    focus_place.resolve(surface, requests.items);
+    for (regions, 0..) |*region, i| {
+        region.* = if (bounds[i]) |rect| .{ .bounds = rect, .cover = covers[i] } else null;
     }
 }
 
-fn appendFocus(self: *Self, surface: vxfw.Surface, candidate: Candidate, bounds: focus_place.Rect) void {
+fn appendFocus(self: *Self, candidate: Candidate, region: PointerRegion) void {
     if (std.mem.indexOfScalar(app_input.Target, self.focus_frame.slice(), candidate.target) != null) return;
     const index = self.focus_frame.count();
     self.drawn_focus[index] = candidate;
-    self.pointer_regions[index] = .{ .bounds = bounds, .cover = if (candidate.pointer_cover) |cover| focus_place.find(surface, cover) else null };
+    self.pointer_regions[index] = region;
     self.focus_frame.append(candidate.target);
 }
 
@@ -1887,7 +1917,7 @@ test "Root focus projection excludes nested clipped controls and clips negative 
             const self: *@This() = @ptrCast(@alignCast(raw));
             out[0] = .{ .target = .input, .widget = self.controls[0] };
             out[1] = .{ .target = .model, .widget = self.controls[1] };
-            out[2] = .{ .target = .effort, .widget = self.controls[2] };
+            out[2] = .{ .target = .effort, .widget = self.controls[2], .pointer_cover = self.controls[0] };
             return .{ .len = 3 };
         }
     };
@@ -1916,6 +1946,16 @@ test "Root focus projection excludes nested clipped controls and clips negative 
     root.projectFocus(surface, .{ .split = false, .pane = .session });
     try std.testing.expectEqualSlices(app_input.Target, &.{.effort}, root.focus_frame.slice());
     try std.testing.expectEqual(focus_place.Rect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.pointer_regions[0].?.bounds);
+    try std.testing.expect(root.pointer_regions[0].?.contains(0, 2));
+    controls[0].origin.col = 3;
+    root.list = fixtures[1].widget();
+    root.settings_control = fixtures[4].widget();
+    root.projectFocus(surface, .{ .split = true, .pane = .session });
+    try std.testing.expectEqualSlices(app_input.Target, &.{ .list, .settings_row, .effort, .input }, root.focus_frame.slice());
+    try std.testing.expect(root.pointer_regions[2].?.contains(0, 1));
+    try std.testing.expect(!root.pointer_regions[2].?.contains(0, 2));
+    try std.testing.expect(root.pointer_regions[3].?.contains(0, 2));
+    controls[0].origin.col = 4;
     root.list = fixtures[2].widget();
     root.settings_control = fixtures[3].widget();
     root.session_focus = null;
