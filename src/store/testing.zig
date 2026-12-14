@@ -994,6 +994,40 @@ fn sqliteField(statement: *sqlite.c.sqlite3_stmt, column: c_int, arena: std.mem.
     };
 }
 
+pub fn samePlanState(left: *Store, right: *Store) !bool {
+    const dialect: @import("catalog.zig").Dialect = if (left.engine == .mysql) .mysql else .sqlite;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (@import("schema.zig").tables) |table| {
+        if (!table.engines.on(dialect)) continue;
+        defer _ = arena.reset(.retain_capacity);
+        const a = try planRows(left, arena.allocator(), table.name);
+        const b = try planRows(right, arena.allocator(), table.name);
+        if (a.len != b.len) return false;
+        for (a, b) |first, second| if (!std.mem.eql(u8, first, second)) return false;
+    }
+    return std.meta.eql(left.identities().next, right.identities().next);
+}
+
+fn planRows(storage: *Store, arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
+    const table = try tableRows(storage, arena, name);
+    const rows = try arena.alloc([]const u8, table.rows.len);
+    for (rows, table.rows) |*encoded, row| {
+        var bytes: std.ArrayList(u8) = .empty;
+        for (table.names, row) |column, field| {
+            if (std.mem.eql(u8, column, "commit_seq") or std.mem.endsWith(u8, column, "_at") or
+                std.mem.endsWith(u8, column, "_at_ms") or contains(&clock_columns, column)) continue;
+            if (field) |value| {
+                try appendLength(arena, &bytes, value.len);
+                try bytes.appendSlice(arena, value);
+            } else try appendLength(arena, &bytes, std.math.maxInt(usize));
+        }
+        encoded.* = bytes.items;
+    }
+    std.mem.sort([]const u8, rows, {}, lessBytes);
+    return rows;
+}
+
 pub fn logicalDigest(storage: *Store, mask_link_id: bool) ![32]u8 {
     const schema = @import("schema.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
