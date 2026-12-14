@@ -1211,31 +1211,55 @@ pub const KeyList = struct {
         return null;
     }
 
+    const margin = 1;
+    const key_gap = 3;
+    const right_gap = 2;
+
+    pub const Column = struct {
+        key: usize = 0,
+
+        pub fn include(self: *Column, ctx: vxfw.DrawContext, label: []const u8) void {
+            self.key = @max(self.key, ctx.stringWidth(label));
+        }
+
+        fn valueStart(self: Column, field: Field, single: bool) usize {
+            return if (single and field.label.len == 0) margin else margin + self.key + key_gap;
+        }
+
+        fn width(self: Column, ctx: vxfw.DrawContext, field: Field, single: bool) usize {
+            const right: usize = if (field.right) |text| right_gap + ctx.stringWidth(text) else 0;
+            return self.valueStart(field, single) + ctx.stringWidth(field.value) + right;
+        }
+
+        pub fn wrapRight(self: Column, ctx: vxfw.DrawContext, field: *Field) ?Field {
+            const right = field.right orelse return null;
+            if (self.width(ctx, field.*, true) <= ctx.max.width.?) return null;
+            const next: Field = .{ .label = "", .value = "", .right = right, .right_attention = field.right_attention };
+            field.right = null;
+            field.right_attention = false;
+            return next;
+        }
+    };
+
     fn drawReference(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *KeyList = @ptrCast(@alignCast(raw));
         const available = ctx.max.size();
-        var key_widths = [_]usize{ 0, 0 };
+        var layout: [2]Column = @splat(.{});
         var value_widths = [_]usize{ 0, 0 };
         for (self.fields, 0..) |field, index| {
             const column = index % 2;
-            key_widths[column] = @max(key_widths[column], ctx.stringWidth(field.label));
+            layout[column].include(ctx, field.label);
             value_widths[column] = @max(value_widths[column], ctx.stringWidth(field.value));
         }
-        const margin = 1;
-        const key_gap = 3;
         const column_gap = 2;
-        const left_width = margin + key_widths[0] + key_gap + value_widths[0];
-        const right_width = margin + key_widths[1] + key_gap + value_widths[1];
+        const left_width = margin + layout[0].key + key_gap + value_widths[0];
+        const right_width = margin + layout[1].key + key_gap + value_widths[1];
         const columns: usize = if (!self.single_column and self.blocks.len == 0 and self.fields.len > 1 and left_width + column_gap + right_width <= available.width) 2 else 1;
-        if (columns == 1) key_widths[0] = @max(key_widths[0], key_widths[1]);
-        if (self.single_column) key_widths = .{ key_widths[0], 0 };
+        if (columns == 1) layout[0].key = @max(layout[0].key, layout[1].key);
         self.total_rows = (self.fields.len + columns - 1) / columns;
         var natural: usize = if (columns == 2) left_width + column_gap + right_width else 0;
         if (columns == 1) for (self.fields) |field| {
-            const key = if (self.single_column and field.label.len == 0) 0 else key_widths[0];
-            const gap: usize = if (self.single_column and field.label.len == 0) 0 else key_gap;
-            const right: usize = if (field.right) |text| 2 + ctx.stringWidth(text) else 0;
-            natural = @max(natural, margin + key + gap + ctx.stringWidth(field.value) + right);
+            natural = @max(natural, layout[0].width(ctx, field, self.single_column));
         };
         if (self.buttons) |buttons| for (buttons.rows) |button_row| {
             var row_width: usize = button_row.col;
@@ -1276,13 +1300,11 @@ pub const KeyList = struct {
             const name_end = paintTo(ctx, surface, field.label, label, row, tinted(self.strong, tint), limit);
             var value_limit = limit;
             if (field.right) |right| {
-                const right_start = @max(size.width -| @as(u16, @intCast(ctx.stringWidth(right))), name_end +| 2);
+                const right_start = @max(size.width -| @as(u16, @intCast(ctx.stringWidth(right))), name_end +| right_gap);
                 _ = paintTo(ctx, surface, right, right_start, row, tinted(if (field.right_attention) self.attention else self.style.quiet, tint), size.width);
-                value_limit = @min(limit, right_start -| 2);
+                value_limit = @min(limit, right_start -| right_gap);
             }
-            const own_key = if (self.single_column and field.label.len == 0) 0 else key_widths[column];
-            const gap: usize = if (self.single_column and field.label.len == 0) 0 else key_gap;
-            const value: u16 = @intCast(@min(start + margin + own_key + gap, value_limit));
+            const value: u16 = @intCast(@min(start + layout[column].valueStart(field, self.single_column), value_limit));
             _ = paintTo(ctx, surface, field.value, value, row, tinted(self.style.ground, tint), value_limit);
             if (self.buttons) |buttons| for (buttons.rows) |button_row| {
                 if (button_row.row == index) try self.drawButtons(ctx, surface, buttons, button_row, row, tinted(self.style.ground, tint), &placed);

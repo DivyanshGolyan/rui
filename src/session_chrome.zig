@@ -1,3 +1,4 @@
+const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const session_line = @import("session_line.zig");
 const glyphs = @import("widgets/glyphs.zig");
@@ -319,7 +320,7 @@ pub fn send(status: ?Say, in_flight: bool) Send {
     return if (said.words.len == 0) .{} else if (in_flight) .{ .progress = said } else .{ .needs = said };
 }
 
-pub const facts_bytes = @import("model_capability.zig").max_model_bytes + @import("connection.zig").max_name_bytes + text_cut.max_mark_bytes + session_line.max_effort_bytes + 3 * glyphs.get(.unicode).separator.len + @import("session_archive.zig").State.longest_badge;
+pub const facts_bytes = @import("model_capability.zig").max_model_bytes + connection_display.max_bytes + text_cut.max_mark_bytes + session_line.max_effort_bytes + 3 * glyphs.get(.unicode).separator.len + @import("session_archive.zig").State.longest_badge;
 
 pub const facts_right_bytes = @max(session_line.Context.footer_bytes, @import("protocol.zig").max_workspace_bytes + 1);
 

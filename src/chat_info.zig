@@ -1,3 +1,4 @@
+const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
@@ -247,7 +248,7 @@ fn bind(self: *Self) void {
         .{ .label = "Allowed tools", .value = "", .tail = info_rows.tail(self.rows, 2) },
         .{ .label = "Folder", .value = if (self.read.ready) self.read.session.workspace.slice() else "unavailable", .selectable = false },
         .{ .label = "Model", .value = if (draft) |choice| choice.model else if (self.read.ready) self.read.session.model.slice() else "unavailable", .tail = info_rows.tail(self.rows, model_row) },
-        .{ .label = "Connection", .value = if (self.props.draft) |*choice| choice.connection.slice() else "", .tail = info_rows.tail(self.rows, account_row), .visible = draft != null },
+        .{ .label = "Connection", .value = if (self.props.draft) |*choice| connection_display.title(&choice.connection) else "", .tail = info_rows.tail(self.rows, account_row), .visible = draft != null },
         .{ .label = "Context", .value = "", .selectable = false, .visible = self.read.ready and self.contextReading() != null },
     };
     self.actions = .{ "Rename", "Archive", if (self.props.copied) "Copied          " else "Copy last answer" };
@@ -347,7 +348,7 @@ fn openConnections(self: *Self, draft: DraftChoice) void {
     self.account_choices = .{};
     if (draft.served.contains(draft.connection)) self.account_choices.insert(draft.connection) catch unreachable;
     self.account_choices.unionWith(&draft.served) catch unreachable;
-    for (self.account_choices.slice(), 0..) |*name, at| self.account_labels[at] = name.slice();
+    for (self.account_choices.slice(), 0..) |*name, at| self.account_labels[at] = connection_display.title(name);
     self.panel.openChoice(self.account_labels[0..self.account_choices.len], if (self.account_choices.contains(draft.connection)) 0 else null);
 }
 
@@ -2550,4 +2551,35 @@ test "SUI-181 Chat info skips the connection choice for an admitted Session" {
     try press(&page, &ctx, vaxis.Key.down);
     try std.testing.expectEqual(rename_row, page.panel.cursor.selected);
     try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
+}
+
+test "Chat info selects the original connection behind each ChatGPT method and named account" {
+    const Choose = struct {
+        fn save(raw: *anyopaque, edit: DraftEdit) !void {
+            const fixture: *Fixture = @ptrCast(@alignCast(raw));
+            fixture.session.provider = edit.connection;
+            fixture.save_calls += 1;
+        }
+    };
+    const names = [_]connection.Name{ provider_route.nameOf(.chatgpt), provider_route.nameOf(.codex), connection.Name.parse("work").? };
+    for ([_]u16{ 46, 99 }) |width| for (names, 0..) |name, index| {
+        var fixture: Fixture = .{};
+        fixture.init();
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
+        page.backend.choose_draft = Choose.save;
+        page.props.draft = .{ .connection = names[0], .model = "model", .effort = null, .served = .of(&names) };
+        page.refresh();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        _ = try dump(&page, arena.allocator(), width, 20);
+        page.panel.cursor.selected = account_row;
+        try press(&page, &ctx, vaxis.Key.enter);
+        const shown = try dump(&page, arena.allocator(), width, 20);
+        for (&names) |*item| try std.testing.expect(std.mem.indexOf(u8, shown, connection_display.title(item)) != null);
+        for (0..index) |_| try press(&page, &ctx, vaxis.Key.down);
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(1, fixture.save_calls);
+        try std.testing.expect(fixture.session.provider.eql(name));
+    };
 }
