@@ -1,0 +1,41 @@
+[
+  {
+    "name": "search-names",
+    "size": "140x40",
+    "files": {
+      "png": "search-names@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7982fbc6e63389e8e8726054ef00e6b29d31cbb4",
+    "note": "A chat found by its name occupies one row with each matched word bold.",
+    "cells_sha256": "8c066c6c6c5ac111c80019a81f620d7081f58311e7bcc686e721d9a9fd9149d3"
+  },
+  {
+    "name": "search-names",
+    "size": "46x30",
+    "files": {
+      "png": "search-names@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7982fbc6e63389e8e8726054ef00e6b29d31cbb4",
+    "note": "A chat found by its name occupies one row with each matched word bold.",
+    "cells_sha256": "64509199c01a04a40ca6e3277c551a3e56eef934dc8411f345459aef8a503f84"
+  },
+  {
+    "name": "search-lands-tool",
+    "size": "140x40",
+    "files": {
+      "png": "search-lands-tool@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7982fbc6e63389e8e8726054ef00e6b29d31cbb4",
+    "note": "Enter on a search hit on a tool call (its description) lands on that tool row in the feed, selected and open in place; the results stay in the sidebar.",
+    "cells_sha256": "c64ade8b92d6ee4d221c28cdcfecdbccc63de057bf15136774dced2601be9baf"
+  }
+]
