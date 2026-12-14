@@ -32,6 +32,7 @@ const session_metadata = @import("../../session_metadata.zig");
 const content_domain = @import("content.zig");
 const model_settlement_domain = @import("model_settlement.zig");
 const tool_set = @import("tool_set.zig");
+const tool_offer = @import("tool_offer.zig");
 const app_tools = @import("../../tool_record.zig").app_tools;
 const skills_domain = @import("skills.zig");
 const history_import_domain = @import("history_import.zig");
@@ -668,7 +669,7 @@ const insert_session = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentConfiguration, workspace_digest: *const [32]u8, created_seq: u64, parent: ?*const [session_id.bytes]u8, creator: ?*const [session_id.bytes]u8, lane: ?Bounded(session_id.bytes)) void {
+pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentConfiguration, workspace_digest: *const [32]u8, created_seq: u64, parent: ?*const [session_id.bytes]u8, creator: ?*const [session_id.bytes]u8, lane: ?Bounded(session_id.bytes), host_tool_set: u64) void {
     var parent_ref: ?Bounded(session_id.bytes) = null;
     if (parent) |reference| {
         parent_ref = .{};
@@ -698,13 +699,14 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .discover_mcp = next.discover_mcp,
     });
     const state: session_state.State = if (parent == null) .idle else .in_tree;
-    a.write(insert_state, .{ .session = head, .detail = if (parent == null) session_state.detail.idle_text else session_state.detail.tree_text });
+    const offer = tool_offer.created(next.tool_set_id, next.loaded_tool_set_id, host_tool_set, lane == null and next.app_tool_set_id == null);
+    a.write(insert_state, .{ .session = head, .detail = if (parent == null) session_state.detail.idle_text else session_state.detail.tree_text, .offer_key = offer.key, .offer_set = offer.set });
     a.created(head, state);
 }
 
 const insert_state = rsql.Write(.{
-    .sql = "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail,effort_binding) VALUES(@session(?1),1,1,0,0,0,?2,0)",
-    .Args = struct { session: rsql.SessionHead, detail: []const u8 },
+    .sql = "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail,effort_binding,offer_key,offer_set) VALUES(@session(?1),1,1,0,0,0,?2,0,?3,?4)",
+    .Args = struct { session: rsql.SessionHead, detail: []const u8, offer_key: u64, offer_set: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -1588,7 +1590,7 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
     const parent = if (request.parent_creation == .standalone_agent) null else creator;
-    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, parent, creator, lane);
+    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, parent, creator, lane, request.tools.set_id);
     if (parent != null) (try a.positions(reads.inherited.head)).event(.child_started);
     writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);

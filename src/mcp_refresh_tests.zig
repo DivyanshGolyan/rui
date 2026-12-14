@@ -165,7 +165,7 @@ test "MCP offer projection covers identity changes removals additions and name n
                 try done(&storage, &tmp, again);
                 try std.testing.expect(!storage.isFenced());
             }
-            try std.testing.expectEqual(rounds.get(.unchanged) + @as(@TypeOf(rounds.get(.unchanged)), if (engine.rerun) 2 else 1), rounds.get(.builtins));
+            try std.testing.expectEqual(rounds.get(.builtins), rounds.get(.unchanged));
             try std.testing.expectEqual(rounds.get(.builtins), rounds.get(.unloaded));
             try std.testing.expect(rounds.get(.description) > rounds.get(.unchanged));
         }

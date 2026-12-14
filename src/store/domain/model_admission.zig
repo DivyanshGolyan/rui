@@ -900,8 +900,6 @@ const SelectedRow = struct {
 
 const no_range_sql = " AS waiting_id,NULL AS waiting_last,0 AS waiting_count,NULL AS first_retry,NULL AS waiting_second";
 
-const OfferColumn = enum { keyed, checked };
-
 fn selectedContextSql(comptime with: []const u8, comptime scope: []const u8, comptime waiting: []const u8) []const u8 {
     return "WITH " ++ with ++ "context_session AS (" ++ scope ++ ")" ++
         " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++
@@ -923,39 +921,20 @@ pub const selected_context_sql = selected_context.sql;
 const open_turn_context = SelectedContext(runnableCandidateSql(open_turn_eligibility_sql, ""));
 const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql);
 
-const OfferCheckRow = struct { session: rsql.SessionHead, offer_stale: bool };
-
-const OfferCheck = struct {
-    row: OfferCheckRow = undefined,
-    found: store_access.Found = undefined,
-
-    fn stale(check: *const OfferCheck, admitting: rsql.SessionHead) error{ CorruptStore, SelectionChanged }!bool {
-        if (check.found != .found) return error.CorruptStore;
-        if (check.row.session.next_position != admitting.next_position) return error.SelectionChanged;
-        return check.row.offer_stale;
-    }
-};
-
-fn PickedContext(comptime scope: []const u8, comptime waiting: []const u8, comptime offer: OfferColumn) type {
+fn PickedContext(comptime scope: []const u8, comptime waiting: []const u8) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = switch (offer) {
-            .keyed => selectedContextSql("", scope, waiting),
-            .checked => "WITH context_session AS (" ++ scope ++ ") SELECT " ++ rsql.session_head_columns ++ "," ++ tool_offer.stale_sql ++ " AS offer_stale " ++
-                "FROM context_session context JOIN session s ON s.session_ref=context.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref" ++ tool_offer.lane_join_sql,
-        },
+        .sql = selectedContextSql("", scope, waiting),
         .Args = PickedSession,
-        .Row = if (offer == .checked) OfferCheckRow else SelectedRow,
+        .Row = SelectedRow,
         .cardinality = .optional,
     });
 }
 
-const one_session_scope = "SELECT s.session_ref FROM session s WHERE s.session_ref=?1";
-const picked_continuation = PickedContext(one_session_scope, "CASE WHEN s_state.queue_first IS NOT NULL THEN " ++ session_facts.first_waiting_sql ++ " END" ++ no_range_sql, .keyed);
-const offer_checked = PickedContext(one_session_scope, "NULL" ++ no_range_sql, .checked);
+const picked_continuation = PickedContext("SELECT s.session_ref FROM session s WHERE s.session_ref=?1", "CASE WHEN s_state.queue_first IS NOT NULL THEN " ++ session_facts.first_waiting_sql ++ " END" ++ no_range_sql);
 const picked_context = PickedContext(session_facts.waiting_range_sql, "context.waiting_id,context.waiting_last,context.waiting_count,context.first_retry," ++
     "CASE WHEN context.first_retry=context.waiting_id THEN (SELECT min(m.admission_id) FROM admission m @index(admission_session_order) " ++
-    "WHERE m.session_ref=context.session_ref AND m.turn_id IS NULL AND m.admission_id>context.waiting_id) END AS waiting_second", .keyed);
+    "WHERE m.session_ref=context.session_ref AND m.turn_id IS NULL AND m.admission_id>context.waiting_id) END AS waiting_second");
 
 fn queuePicked(reader: anytype, kind: ModelAdmissionKind, session: *const change_ring.Id, facts: *SelectedRow, found: *store_access.Found) void {
     switch (kind) {
@@ -1804,7 +1783,6 @@ pub const AdmitModel = struct {
         .floor_page = .{ .paged, error.CorruptStore },
         .dropped = .{ .branch, error.CorruptStore },
         .inherited = .{ .branch, error.CorruptStore },
-        .offer_check = .{ .branch, error.CorruptStore, .{.{ offer_checked, error.SessionReadFailed }} },
         .offer_project = .{.branch},
         .offer_lookup = .{.branch},
         .offer_intern = .{.branch},
@@ -1838,7 +1816,6 @@ pub const AdmitModel = struct {
             floor: history_floor_domain.FloorSearch,
             inherited: history_floor_domain.InheritedFloor,
             offer: tool_offer.Freeze,
-            offer_check: OfferCheck,
         },
     };
 
@@ -1906,7 +1883,6 @@ pub const AdmitModel = struct {
                 t.floor = t.input.scratch.read.inherited.floor(replay_wire.bindingOf(t.input.scratch.wire, t.input.scratch.model.slice()));
                 return t.freeze(r);
             },
-            .offer_check => return t.offerFrom(r, try t.input.scratch.read.offer_check.stale(t.admitting.session)),
             .offer_project => {
                 try t.input.scratch.read.offer.intern(r);
                 return .{ .round = .offer_lookup };
@@ -2077,18 +2053,6 @@ pub const AdmitModel = struct {
     fn freeze(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
         const admitting = &t.admitting;
         if (try admitting.offer.decided(admitting.offer_key, admitting.offer_set, admitting.offer_oracle)) |offer| {
-            t.offer = offer;
-            return t.queueAdmission(r);
-        }
-        t.input.scratch.read = .{ .offer_check = .{} };
-        const check = &t.input.scratch.read.offer_check;
-        r.readInto(offer_checked, .{ .session = &admitting.session.ref }, &check.row, &check.found);
-        return .{ .round = .offer_check };
-    }
-
-    fn offerFrom(t: *AdmitModel, r: *transition.Round(AdmitModel), stale: bool) !transition.Next(AdmitModel) {
-        const admitting = &t.admitting;
-        if (tool_offer.Freeze.unchanged(admitting.offer.allowed, admitting.offer.loaded, stale)) |offer| {
             t.offer = offer;
             return t.queueAdmission(r);
         }
