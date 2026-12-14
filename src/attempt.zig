@@ -6,6 +6,7 @@ pub const ActionAttemptBinding = struct {
     turn_id: u64,
     parent_operation_id: u64,
     action_id: u64,
+    session: [@import("change_ring.zig").id_bytes]u8,
 };
 
 pub const ActionDispatchPermit = DispatchPermitOf(ActionAttemptBinding);

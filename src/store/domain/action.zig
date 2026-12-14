@@ -662,7 +662,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
         .timer => .{ .timer = readyAction(found) },
         .core => .{
             .action = .{
-                .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
+                .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get(), .session = found.session.ref },
                 .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
                 .calling_connection = found.calling_connection,
                 .calling_model = found.calling_model,
@@ -823,7 +823,7 @@ pub const BashLaunch = struct {
 };
 
 test "a Bash action launch requires bytes and preserves the certified arguments and cutoff" {
-    const binding: ActionAttemptBinding = .{ .turn_id = 3, .parent_operation_id = 5, .action_id = 7 };
+    const binding: ActionAttemptBinding = .{ .turn_id = 3, .parent_operation_id = 5, .action_id = 7, .session = "000001".* };
     const arguments: activity_read.ProposalFieldReference = .{ .length = 11, .digest = @splat(17) };
     for ([_]?u64{ null, 23 }) |override| {
         const launch = try BashLaunch.of(binding, arguments, 13, 0, override, 19, 29);
@@ -922,6 +922,7 @@ pub const AdmitNextBash = struct {
             .turn_id = row.turn_id.get(),
             .parent_operation_id = row.parent_operation_id.get(),
             .action_id = row.id,
+            .session = row.head.ref,
         }, arguments, content.get(), row.arguments_form, rsql.Positive.optional(row.bash_timeout_override_ms), input.timeout_ms, row.message_cutoff) catch |err| return .{ .failed = err };
         var positions = store_access.Positions.of(row.head, found);
         positions.event(.action_attempted);
@@ -1534,7 +1535,7 @@ pub const ResolveSelected = struct {
         const found = if (t.facts) |*row| row else return .commit;
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const content_id = try content_domain.importBytes(r, &t.content, t.input.text);
-        try queueResolution(r, .{ .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, t.input.code, content_id, t.content.sized(), .call_line, found.background);
+        try queueResolution(r, .{ .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get(), .session = found.session.ref }, found.session, t.input.code, content_id, t.content.sized(), .call_line, found.background);
         try t.final_input.admit(r, &found.session, t.input.selected.action_id, content_id, t.content.sized(), .{ .background = found.background, .stopped = false });
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -1578,7 +1579,7 @@ pub const AdmitSelected = struct {
 
     pub fn committed(t: *const AdmitSelected) Result {
         const found = t.facts orelse return null;
-        return .{ .permit = .{ .binding = .{ .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() } } };
+        return .{ .permit = .{ .binding = .{ .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get(), .session = found.session.ref } } };
     }
 };
 const mcp_input = rsql.Read(.{

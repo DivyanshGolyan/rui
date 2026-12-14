@@ -2015,6 +2015,7 @@ const Settlement = struct {
                 .turn_id = s.binding.turn_id,
                 .parent_operation_id = s.binding.operation_id,
                 .action_id = action_id,
+                .session = s.session.ref,
             }, arguments, call.content_ids[2] orelse return error.CorruptOutputMetadata, call.arguments_form, action.timeout_ms, bash.timeout_ms, s.message_cutoff);
             try bash.fill(try action_domain.BashOffer.sender(s.io), s.session.ref, launch);
             s.started = true;

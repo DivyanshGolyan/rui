@@ -3099,7 +3099,7 @@ const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
 const admission_scratch_bytes = 28448;
-const bash_cohort_bytes = 43736;
+const bash_cohort_bytes = 43864;
 const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes, bash_cohort_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 

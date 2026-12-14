@@ -1,5 +1,6 @@
 const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
+const session_id = @import("../../session_id.zig");
 const action_receipt = @import("../../action_receipt.zig");
 const tool_defs = @import("../../tool_record.zig");
 const limits = @import("../../mcp_task_limits.zig");
@@ -95,7 +96,7 @@ pub const Open = struct {
 };
 
 const open_tasks = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,action.task_server AS server,action.task_id,action.task_ttl_ms AS ttl_ms," ++
+    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,action.session_ref,action.task_server AS server,action.task_id,action.task_ttl_ms AS ttl_ms," ++
         "action.task_poll_interval_ms AS poll_interval_ms,action.task_handed_at AS handed_at " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.action_id>?1 AND action.task_handed_at IS NOT NULL AND action.resolution_code IS NULL AND " ++ attempted_sql ++ " ORDER BY action.action_id",
@@ -104,6 +105,7 @@ const open_tasks = rsql.Read(.{
         action_id: rsql.Positive,
         parent_operation_id: rsql.Positive,
         turn_id: rsql.Positive,
+        session_ref: Bounded(session_id.bytes),
         server: Bounded(tool_defs.max_server_bytes),
         task_id: Bounded(max_task_id_bytes),
         ttl_ms: ?u64,
@@ -119,7 +121,7 @@ const Page = struct {
 
     pub fn visit(page: *Page, row: *const open_tasks.Row) bool {
         page.out[page.count] = .{
-            .binding = .{ .turn_id = row.turn_id.get(), .parent_operation_id = row.parent_operation_id.get(), .action_id = row.action_id.get() },
+            .binding = .{ .turn_id = row.turn_id.get(), .parent_operation_id = row.parent_operation_id.get(), .action_id = row.action_id.get(), .session = row.session_ref.bytes[0..session_id.bytes].* },
             .server = row.server,
             .task_id = row.task_id,
             .ttl_ms = row.ttl_ms,

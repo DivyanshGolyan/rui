@@ -140,7 +140,7 @@ test "a stale Action settlement leaves the Store byte-identical" {
     };
     const before = try Snapshot.take(&storage, tmp.dir);
     defer before.deinit();
-    const wrong_turn: ActionAttemptBinding = .{ .turn_id = open.turn_id + 1, .parent_operation_id = open.parent_operation_id, .action_id = open.action_id };
+    const wrong_turn: ActionAttemptBinding = .{ .turn_id = open.turn_id + 1, .parent_operation_id = open.parent_operation_id, .action_id = open.action_id, .session = open.session };
     for ([_]ActionAttemptBinding{ settled, wrong_turn }) |stale| {
         try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttempt(stale, .failed, "A stale result is never stored.", .{}));
     }

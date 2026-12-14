@@ -136,7 +136,7 @@ pub const ExpireOne = struct {
             const held = &(t.held orelse return error.ActionSelectionChanged);
             try action.endHeld(r, &t.final_input, action_id, held, t.completion, content_id, t.content.sized(), .indeterminate);
         } else {
-            try action.queueResolution(r, .{ .action_id = action_id, .parent_operation_id = waiting.parent_operation_id.get(), .turn_id = waiting.turn_id.get() }, waiting.session, .failed, content_id, t.content.sized(), .call_line, waiting.background);
+            try action.queueResolution(r, .{ .action_id = action_id, .parent_operation_id = waiting.parent_operation_id.get(), .turn_id = waiting.turn_id.get(), .session = waiting.session.ref }, waiting.session, .failed, content_id, t.content.sized(), .call_line, waiting.background);
             try t.final_input.admit(r, &waiting.session, action_id, content_id, t.content.sized(), .{ .background = waiting.background, .stopped = false });
         }
         app_call.endWait(r, action_id, waiting.session);
@@ -236,7 +236,7 @@ pub const Claimed = struct { binding: ActionAttemptBinding, session: rsql.Sessio
 
 fn claimedOf(held: @typeInfo(held_by_handle.Result).optional.child) !Claimed {
     return .{
-        .binding = .{ .action_id = held.action_id.get(), .parent_operation_id = held.parent_operation_id.get(), .turn_id = held.turn_id.get() },
+        .binding = .{ .action_id = held.action_id.get(), .parent_operation_id = held.parent_operation_id.get(), .turn_id = held.turn_id.get(), .session = held.session.ref },
         .session = held.session,
         .name = held.name orelse return error.CorruptStore,
     };
@@ -287,7 +287,7 @@ pub const ClaimNext = struct {
         const found = t.facts orelse return error.ActionSelectionChanged;
         try action.queueAttempt(r, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
         t.claimed = .{
-            .binding = .{ .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },
+            .binding = .{ .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get(), .session = found.session.ref },
             .session = found.session,
             .name = chosen.name,
         };

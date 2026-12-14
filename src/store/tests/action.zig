@@ -968,7 +968,7 @@ test "read_image exact permission frozen workspace capacity background and stop 
                 try std.testing.expect((try storage.nextAction(.read_image, .fromFree(1, false))) == null);
                 try std.testing.expect((try storage.nextAction(.bash, .fromFree(1, false))) == null);
                 try std.testing.expect((try storage.admitActionAttempt(forged, 1234, .{})) == null);
-                const unattempted: action_domain.ActionAttemptBinding = .{ .action_id = action_id, .parent_operation_id = model.operation_id, .turn_id = model.turn_id };
+                const unattempted: action_domain.ActionAttemptBinding = .{ .action_id = action_id, .session = session.slice()[0..6].*, .parent_operation_id = model.operation_id, .turn_id = model.turn_id };
                 var input: action_domain.ActionExecutionInput = undefined;
                 try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.read_image, unattempted, &input));
                 var allow: protocol.PermissionDecisionCommand = .{ .action_id = action_id, .decision = .allow_once };

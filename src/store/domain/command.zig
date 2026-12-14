@@ -1037,7 +1037,7 @@ pub const StartAgent = struct {
 
     input: Input,
     key_buffer: [idempotency_key.max_bytes]u8 = undefined,
-    key: []const u8 = &.{},
+    key_len: usize = 0,
     facts: action_domain.core_facts.Result = undefined,
     previous_choice: current_model_connection_matches.Result = null,
     creation: *configuration_domain.ConfigurationReads = undefined,
@@ -1053,6 +1053,10 @@ pub const StartAgent = struct {
         skills: skills_domain.SavingBound,
     } = undefined,
     admission_id: u64 = 0,
+
+    fn keyText(t: *const StartAgent) []const u8 {
+        return t.key_buffer[0..t.key_len];
+    }
 
     pub fn step(t: *StartAgent, r: *transition.Round(StartAgent), ran: ?rounds.At) !transition.Next(StartAgent) {
         const at = ran orelse return t.start(r);
@@ -1076,12 +1080,12 @@ pub const StartAgent = struct {
         r.resetDeclarations();
         const binding = t.input.binding;
         const configuration = t.input.configuration;
-        t.key = std.fmt.bufPrint(&t.key_buffer, "rui.core/start_agent/{d}", .{binding.action_id}) catch unreachable;
+        t.key_len = (std.fmt.bufPrint(&t.key_buffer, "rui.core/start_agent/{d}", .{binding.action_id}) catch unreachable).len;
         const names: action_domain.CoreNames = .of();
         r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
         if (t.input.choice) |choice| r.read(current_model_connection_matches, .{ .session = t.input.caller, .model = choice.model, .provider = choice.connection }, &t.previous_choice);
         t.later = .{ .taken = undefined };
-        lookupCommand(r, t.key, &t.later.taken);
+        lookupCommand(r, t.keyText(), &t.later.taken);
         configuration.parent.state = .value;
         try configuration.parent.value.set(t.input.caller);
         t.creation = &r.configuring().reads;
@@ -1198,7 +1202,7 @@ pub const StartAgent = struct {
         const text_id = try content_parts.Saving.saveBytes(r, &t.message, task, r.faults());
         const digest = sentDigest("rui/core/start_agent/v1", &content_string.digest(task));
         t.answer = .{ .accepted = true, .revision = applied.revision, .created = true };
-        t.admission_id = try admitFromSession(r, &t.facts.?.session, &applied.head, t.key, text_id, &digest, applied, &t.answer, skillTotals(t.input.captured), t.message.sized());
+        t.admission_id = try admitFromSession(r, &t.facts.?.session, &applied.head, t.keyText(), text_id, &digest, applied, &t.answer, skillTotals(t.input.captured), t.message.sized());
         t.later = .{ .skills = .of(t.admission_id, &applied.head, boundOf(t.input.captured)) };
         return t.saveSkills(r);
     }

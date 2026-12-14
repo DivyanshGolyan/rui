@@ -1378,7 +1378,7 @@ test "required Bash observations publish while optional stderr custody is held" 
             if (std.mem.eql(u8, phase, "inspection_captured") or std.mem.eql(u8, phase, "control_store_complete")) {
                 probes.traceSubject(phase, "command_key", "required");
             } else {
-                probes.traceAction(phase, .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 });
+                probes.traceAction(phase, .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3, .session = "000001".* });
             }
             const selected = if (plan == .bash_cleanup)
                 std.mem.startsWith(u8, phase, "cleanup_") or std.mem.eql(u8, phase, "inspection_captured")
@@ -1513,7 +1513,7 @@ fn unconfiguredRetryCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyer
 }
 
 fn unconfiguredBashCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyerror!void {
-    const binding: store_module.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
+    const binding: store_module.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3, .session = "000001".* };
     try dir.writeFile(std.testing.io, .{ .sub_path = "bash-gate", .data = "" });
     defer dir.deleteFile(std.testing.io, "bash-gate") catch {};
     try std.testing.expect(!probes.bashReclaimHeld(binding, true));
@@ -1522,7 +1522,7 @@ fn unconfiguredBashCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyerr
 }
 
 fn bashCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyerror!void {
-    const binding: store_module.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
+    const binding: store_module.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3, .session = "000001".* };
     try dir.writeFile(std.testing.io, .{ .sub_path = "bash-gate", .data = "" });
     try std.testing.expect(probes.bashReclaimHeld(binding, false));
     try std.testing.expect(probes.bashReclaimHeld(binding, true));
@@ -1545,7 +1545,7 @@ test "SH-128 each configured test hold traces once then asks for its delay, unco
     hold_vtable.sleep = HoldSleep.sleep;
     var hold_io = std.testing.io;
     hold_io.vtable = &hold_vtable;
-    const action: store_module.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
+    const action: store_module.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3, .session = "000001".* };
     const model: store_module.AttemptBinding = .{ .turn_id = 4, .operation_id = 5, .attempt_ordinal = 6 };
     for ([_]i64{ 0, 7 }) |delay_ms| {
         for ([_]HoldRow{

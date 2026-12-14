@@ -5291,6 +5291,7 @@ test "cleanup publication follows complete execution retirement" {
                 .turn_id = 3,
                 .parent_operation_id = 7,
                 .action_id = 11,
+                .session = "000001".*,
             } };
             run.slots.set(slot, .{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &permit) } });
             try std.testing.expect(slot.* == .bash_preparing);
@@ -5331,7 +5332,7 @@ test "cleanup publication follows complete execution retirement" {
     var scratch = bashScratch(&run);
     scratch.io = std.testing.io;
     var input: store_module.ActionExecutionInput = .{
-        .binding = .{ .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
+        .binding = .{ .action_id = 11, .parent_operation_id = 1, .turn_id = 1, .session = "000001".* },
         .session = .{},
         .sender_handle = .{},
         .runner = .{ .bash = .{ .workspace = workspace, .arguments = .{ .content_id = @intCast(arguments_location.content_id), .reference = arguments_location.reference } } },
@@ -5374,6 +5375,7 @@ test "cleanup publication follows complete execution retirement" {
         .turn_id = 3,
         .parent_operation_id = 7,
         .action_id = 11,
+        .session = "000001".*,
     } };
     const binding = try execution_state.custody.attach(token, &permit);
     try execution_state.custody.detach(token);
@@ -5694,6 +5696,7 @@ test "execution slots agree with custody across the complete population" {
         .turn_id = 1,
         .parent_operation_id = 1,
         .action_id = 2,
+        .session = "000001".*,
     } };
     const action_token = custody.reserve().?;
     const action_binding = try custody.attach(action_token, &action_permit);
@@ -6127,6 +6130,7 @@ test "closed Bash delivery retains its payload with detached custody" {
         .turn_id = 1,
         .parent_operation_id = 1,
         .action_id = 2,
+        .session = "000001".*,
     } };
     const binding = try execution_state.custody.attach(token, &permit);
     var slots_entries: [1]SlotTable.Entry = undefined;
@@ -6151,6 +6155,7 @@ test "closed Bash delivery retains its payload with detached custody" {
         .turn_id = 4,
         .parent_operation_id = 4,
         .action_id = 5,
+        .session = "000001".*,
     } };
     const second_binding = try execution_state.custody.attach(second, &second_permit);
     const bad = testEntries(2, .{
@@ -6182,6 +6187,7 @@ test "closed Bash payloads keep their typed binding identity" {
         .turn_id = 1,
         .parent_operation_id = 1,
         .action_id = 1,
+        .session = "000001".*,
     } };
     const first_token = custody.reserve().?;
     const first_binding = try custody.attach(first_token, &first_permit);
@@ -6189,6 +6195,7 @@ test "closed Bash payloads keep their typed binding identity" {
         .turn_id = 2,
         .parent_operation_id = 2,
         .action_id = 2,
+        .session = "000001".*,
     } };
     const second_token = custody.reserve().?;
     const second_binding = try custody.attach(second_token, &second_permit);
@@ -6323,6 +6330,7 @@ test "preparing slots belong to their live preparations" {
             .turn_id = 1,
             .parent_operation_id = 1,
             .action_id = 7,
+            .session = "000001".*,
         } } } },
     });
     try checkSharedPreparation(&bash_matched, null, &bash_preparation);
@@ -6898,6 +6906,7 @@ test "Host fences discard prepared Bash without settling and retain failed clean
                 .turn_id = 1,
                 .parent_operation_id = 1,
                 .action_id = 1,
+                .session = "000001".*,
             } };
             const binding = try execution_state.custody.attach(token, &permit);
             const file = try tmp.dir.createFile(std.testing.io, "suppressed-bash", .{});
@@ -7576,7 +7585,7 @@ test "aggregate custody reconciles MCP and slots and rejects tokens shared acros
     const model_binding = try custody.attach(model_token, &model_permit);
     const slots = testEntries(1, .{.{ .provider = .{ .owner = .{ .token = model_token, .binding = model_binding } } }});
     const action_token = custody.reserve().?;
-    var action_permit: store_module.ActionDispatchPermit = .{ .binding = .{ .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } };
+    var action_permit: store_module.ActionDispatchPermit = .{ .binding = .{ .turn_id = 3, .parent_operation_id = 4, .action_id = 5, .session = "000001".* } };
     const action_binding = try custody.attach(action_token, &action_permit);
     var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding } };
     var mcp: server_mcp.Calls = .{};

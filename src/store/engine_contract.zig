@@ -3755,7 +3755,7 @@ test "SH-205 plan publishes nothing when the server loses the keyed read" {
 }
 
 test "SH-205 plan fits the Store scratch reservation" {
-    try std.testing.expectEqual(43736, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
+    try std.testing.expectEqual(43864, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(33400, @sizeOf(transition.Plan(TestingCohortDating)));
 }
 
