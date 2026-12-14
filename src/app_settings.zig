@@ -1181,7 +1181,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const live = self.liveButtons();
     self.drawn.live = live;
     const fields = if (list.len != 0 or self.fetched.facts != null or self.fetched.saved != null)
-        self.connection_rows.build(list, self.readNotes(loaded, &self.drawn.notes), if (self.fetched.facts) |snapshot| snapshot.now else self.clock(), caps.unicode, ctx.max.width.?)
+        self.connection_rows.build(list, self.readNotes(loaded, &self.drawn.notes), if (self.fetched.facts) |snapshot| snapshot.now else self.clock(), caps.unicode, ctx)
     else
         self.connection_rows.placeholder(&unavailable_rows);
     self.drawn.restart = self.restartView();

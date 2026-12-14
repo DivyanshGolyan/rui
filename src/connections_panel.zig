@@ -40,11 +40,11 @@ pub const Rows = struct {
         self.len += 1;
     }
 
-    pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool, width: u16) []const Panel.Field {
+    pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool, ctx: vxfw.DrawContext) []const Panel.Field {
         rows.len = 0;
         rows.span_count = entries.len;
-        var widest: usize = 0;
-        for (entries) |*row| widest = @max(widest, connection_display.title(&row.name).len);
+        var column: Panel.KeyList.Column = .{};
+        for (entries) |*row| column.include(ctx, connection_display.title(&row.name));
         for (entries, 0..) |row, index| {
             const first = rows.len;
             const builtin = connection_display.builtin(row.name);
@@ -65,11 +65,8 @@ pub const Rows = struct {
                 rows.fields[rows.len].right = statusText(row.status(), row.saved != null);
             }
             rows.len += 1;
-            const field = &rows.fields[first];
-            if (field.right != null and rowCells(field.*) + widest - name.len > width) {
-                rows.fields[rows.len] = .{ .label = "", .value = "", .right = field.right, .right_attention = field.right_attention };
-                field.right = null;
-                field.right_attention = false;
+            if (column.wrapRight(ctx, &rows.fields[first])) |next| {
+                rows.fields[rows.len] = next;
                 rows.len += 1;
             }
             rows.spans[index] = .{ .first = first, .end = rows.len };
@@ -242,9 +239,13 @@ fn text(field: Panel.Field, buffer: []u8) []const u8 {
     return std.fmt.bufPrint(buffer, "{s}|{s}", .{ field.label, field.value }) catch unreachable;
 }
 
+fn testContext(width: u16) vxfw.DrawContext {
+    return .{ .arena = std.testing.allocator, .cell_arena = std.testing.allocator, .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} };
+}
+
 fn buildServed(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
     var entries: [projection.max_rows]projection.Row = undefined;
-    return rows.build(projection.join(&entries, null, facts), notes, now, unicode, 100);
+    return rows.build(projection.join(&entries, null, facts), notes, now, unicode, testContext(100));
 }
 
 test "SUI-183 each connection that fits is one row: its name, its kind, and at the right its usage, check or status, lit only when a window is used up" {
@@ -437,7 +438,7 @@ test "Connections keep each ChatGPT method, public account and usage in one sele
     var entries: [projection.max_rows]projection.Row = undefined;
     var rows: Rows = .{};
     for ([_]u16{ 34, 100 }) |width| {
-        const fields = rows.build(projection.join(&entries, null, &facts), &.{}, 10, true, width);
+        const fields = rows.build(projection.join(&entries, null, &facts), &.{}, 10, true, testContext(width));
         const blocks = rows.blocks();
         try std.testing.expectEqual(3, blocks.len);
         for (blocks[0..2], [_][]const u8{ connection_display.title(&facts[0].name), connection_display.title(&facts[1].name) }, facts[0..2]) |block, title, fact| {
@@ -452,15 +453,27 @@ test "Connections keep each ChatGPT method, public account and usage in one sele
     }
 }
 
-test "Connections wrap a saved status before the widest ChatGPT title displaces another connection's label" {
+test "Connections wrap a saved status exactly when it would clip the label beside the widest title" {
     const facts = [_]protocol.ConnectionFact{served("codex", "ChatGPT (device code)", .chatgpt_device, null)};
-    var saved: @import("host_start.zig").SavedConnections = .{ .len = 1 };
-    saved.entries[0] = .{ .name = connection.Name.parse("pty-gateway").?, .label = try .from("PTY Gateway"), .credential = .keyless, .revision = @splat(0) };
-    var entries: [projection.max_rows]projection.Row = undefined;
-    var rows: Rows = .{};
-    const fields = rows.build(projection.join(&entries, &saved, &facts), &.{}, 0, true, 40);
-    const block = rows.blocks()[1];
-    try std.testing.expectEqualStrings("PTY Gateway", fields[block.first].value);
-    try std.testing.expectEqual(null, fields[block.first].right);
-    try std.testing.expectEqualStrings("Saved, not active", fields[block.end - 1].right.?);
+    const Case = struct { label: []const u8, fits: u16, last: []const u8, offset: u16 };
+    for ([_]Case{
+        .{ .label = "AB", .fits = 46, .last = "B", .offset = 1 },
+        .{ .label = "東京", .fits = 48, .last = "京", .offset = 2 },
+    }) |case| for ([_]u16{ 40, 43, 44, 45, 46, 47, 48, 100 }) |width| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{ .width = width }, .max = .{ .width = width, .height = 3 }, .cell_size = .{} };
+        var saved: @import("host_start.zig").SavedConnections = .{ .len = 1 };
+        saved.entries[0] = .{ .name = connection.Name.parse("work").?, .label = try .from(case.label), .credential = .keyless, .revision = @splat(0) };
+        var entries: [projection.max_rows]projection.Row = undefined;
+        var rows: Rows = .{};
+        const fields = rows.build(projection.join(&entries, &saved, &facts), &.{}, 0, true, ctx);
+        var list: Panel.KeyList = .{ .fields = fields, .blocks = rows.blocks(), .single_column = true };
+        const surface = try list.widget().draw(ctx);
+        const block = rows.blocks()[1];
+        const status_row: u16 = if (width < case.fits) 2 else 1;
+        try std.testing.expectEqual(Panel.Block{ .first = 1, .end = status_row + 1 }, block);
+        try std.testing.expectEqualStrings(case.last, surface.readCell(25 + case.offset, 1).char.grapheme);
+        for ("Saved, not active", 0..) |byte, index| try std.testing.expectEqualStrings(&.{byte}, surface.readCell(@intCast(width - "Saved, not active".len + index), status_row).char.grapheme);
+    };
 }
