@@ -1158,7 +1158,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
         };
         run.shared.lifecycle.resetDispatchWake();
         run.shared.store.passAlone(run.slots.occupied <= 1);
-        if (store_module.metrics_enabled) run.shared.store.notePass(if (reactor) |r| r.finishedCount() else 0);
+        if (store_module.metrics_enabled) run.shared.store.notePass(if (reactor) |r| r.finishedModelCount() else 0);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
         const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
