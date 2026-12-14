@@ -81,7 +81,7 @@ STATEMENT_VERB = re.compile(r"\s*(SELECT|INSERT INTO|UPDATE|START TRANSACTION|CO
                             r"CREATE|ALTER|DROP|TRUNCATE|SHOW|USE)\b", re.I)
 FIRST_TABLE = {"SELECT": re.compile(r"\bFROM\s+`?(\w+)`?", re.I), "INSERT": re.compile(r"INSERT INTO\s+`?(\w+)`?", re.I),
                "UPDATE": re.compile(r"UPDATE\s+`?(\w+)`?", re.I)}
-PREPARED_PLUMBING = re.compile(r"\s*(PREPARE\b|SET\s+@`?r\d)", re.I)
+PREPARED_PLUMBING = re.compile(r"\s*(PREPARE\b|SET\s+@)", re.I)
 SCHEMA_VERBS = ("CREATE", "ALTER", "DROP", "TRUNCATE", "SHOW", "USE")
 TOOL_SLEEP_S = 2
 DELTA_BYTES = 4

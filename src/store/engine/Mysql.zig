@@ -72,7 +72,7 @@ pub const State = struct {
     unsent_prepare: bool = false,
     entries_bound: u8 = 0,
     entries_ended: u8 = 0,
-    prepare_leads: std.bit_set.IntegerBitSet(prepare_lead_capacity) = .initEmpty(),
+    prepare_leads: std.bit_set.IntegerBitSet(prepare_lead_capacity) = .empty,
     prepare_due: bool = false,
     io: std.Io = undefined,
     armed: bool = false,
@@ -603,7 +603,7 @@ fn sendPass(self: *Mysql) Failure!void {
 fn forgetEntries(s: *State) void {
     s.entries_bound = 0;
     s.entries_ended = 0;
-    s.prepare_leads = .initEmpty();
+    s.prepare_leads = .empty;
     s.prepare_due = false;
 }
 

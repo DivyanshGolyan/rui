@@ -13,11 +13,14 @@ pub fn eligible(comptime S: type) bool {
 }
 
 pub const Node = struct {
-    name: []const u8,
-    prepare: []const u8,
     generation: u64 = 0,
     next: ?*Node = null,
-    listed: bool = false,
+    statement: ?*const Statement = null,
+};
+
+pub const Statement = struct {
+    name: []const u8,
+    prepare: []const u8,
 };
 
 threadlocal var registry: ?*Node = null;
@@ -34,15 +37,16 @@ pub fn For(comptime S: type) type {
         const text = preparedText(S.mysql, S.Args);
         pub const name = nameOf(text);
         pub const prepare = "PREPARE " ++ name ++ " FROM '" ++ quoted(text) ++ "';";
-        threadlocal var node: Node = .{ .name = name, .prepare = prepare };
+        const statement: Statement = .{ .name = name, .prepare = prepare };
+        threadlocal var node: Node = .{};
 
         pub fn prepared(generation: u64) bool {
             return node.generation == generation;
         }
 
         pub fn markPrepared(generation: u64) void {
-            if (!node.listed) {
-                node.listed = true;
+            if (node.statement == null) {
+                node.statement = &statement;
                 node.next = registry;
                 registry = &node;
             }
@@ -93,9 +97,10 @@ pub fn prepareTail(connection: *Connection, tail: []const u8, generation: u64) v
     var at = registry;
     while (at) |node| : (at = node.next) {
         var executes: [64]u8 = undefined;
-        const needle = std.fmt.bufPrint(&executes, "EXECUTE {s}", .{node.name}) catch unreachable;
+        const listed = node.statement.?;
+        const needle = std.fmt.bufPrint(&executes, "EXECUTE {s}", .{listed.name}) catch unreachable;
         if (std.mem.indexOf(u8, tail, needle) == null) continue;
-        @memcpy(connection.quietStatement(node.prepare.len), node.prepare);
+        @memcpy(connection.quietStatement(listed.prepare.len), listed.prepare);
         node.generation = generation;
     }
 }
@@ -105,8 +110,9 @@ pub fn tailPrepareLength(tail: []const u8) usize {
     var at = registry;
     while (at) |node| : (at = node.next) {
         var executes: [64]u8 = undefined;
-        const needle = std.fmt.bufPrint(&executes, "EXECUTE {s}", .{node.name}) catch unreachable;
-        if (std.mem.indexOf(u8, tail, needle) != null) total += node.prepare.len;
+        const listed = node.statement.?;
+        const needle = std.fmt.bufPrint(&executes, "EXECUTE {s}", .{listed.name}) catch unreachable;
+        if (std.mem.indexOf(u8, tail, needle) != null) total += listed.prepare.len;
     }
     return total;
 }
