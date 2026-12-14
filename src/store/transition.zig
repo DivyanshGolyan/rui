@@ -593,6 +593,7 @@ pub fn Members(comptime T: type) type {
 
         inputs: [cohort_max]T.Input = undefined,
         len: u8 = 0,
+        trips: if (store_core.metrics_enabled) u64 else void = undefined,
         members: [cohort_max]T = undefined,
         readers: [cohort_max]Reader = undefined,
         asked: [cohort_max]Asked = undefined,
@@ -614,14 +615,11 @@ pub fn Members(comptime T: type) type {
             return self.answers[at];
         }
 
-        pub fn run(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
-            const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
-            defer if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), self.len, trips);
+        pub fn begin(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
+            if (comptime store_core.metrics_enabled) self.trips = entry.store.metricTrips();
             entry.store.headsRead().* = .{};
-            if (self.len > 1) store_core.holdCommit(entry.store);
+            if (self.len > 1) entry.holdCommit();
             self.read(entry, faults);
-            defer self.release();
-            for (0..self.len) |i| self.answers[i] = entry.finishTransaction(T.Ordinary, faults, self.settle(entry, i, faults));
         }
 
         fn read(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
@@ -638,7 +636,7 @@ pub fn Members(comptime T: type) type {
             }
         }
 
-        fn settle(self: *Self, entry: *const store_core.Entry, i: usize, faults: Faults) Answer {
+        pub fn settle(self: *Self, entry: *const store_core.Entry, i: usize, faults: Faults) Answer {
             const raw: Answer = if (self.asked[i]) |next| switch (next) {
                 .round => |at| if (self.carried[i]) |_| self.finish(entry, i, at, faults) else |err| named(T, at, err, &self.readers[i]),
                 .done => |result| result,
@@ -648,7 +646,8 @@ pub fn Members(comptime T: type) type {
             return raw;
         }
 
-        fn release(self: *Self) void {
+        pub fn release(self: *Self, entry: *const store_core.Entry) void {
+            if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), self.len, self.trips);
             if (comptime @hasDecl(T, "deinit")) for (self.members[0..self.len]) |*t| t.deinit();
             for (self.readers[0..self.len]) |*reader| reader.deinit();
         }
@@ -744,5 +743,5 @@ pub fn Members(comptime T: type) type {
 pub fn applyEach(self: *Store, comptime T: type, members: *Members(T), faults: Faults) error{StoreFenced}!void {
     const entry = try store_core.enter(self, .fromControl(faults.control_trace));
     defer entry.release();
-    members.run(&entry, faults);
+    entry.finishCohort(T, members, faults);
 }
