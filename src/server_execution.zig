@@ -253,7 +253,6 @@ const Run = struct {
     bash_places: Reserved(bash_paths.Places) = .empty,
     slots: SlotTable = .{},
     slot_changes: u64 = 0,
-    bash_order: u64 = 0,
 
     fn dispatchCapacity(self: *const Run) DispatchCapacity {
         var capacity = self.custody.dispatchCapacity(true);
@@ -528,7 +527,6 @@ const BashPreparedCleanupSlot = struct {
 const BashPreparingSlot = struct {
     attempt: action_attempt.Attempt,
     lane: u8 = 0,
-    order: u64 = 0,
     stage: BashStage = .queued,
     awaiting_sync: store_module.Ticket = 0,
     admitted: ?store_module.MessageCutoff = null,
@@ -2783,8 +2781,7 @@ fn admitBashAttempt(
 fn queueBashAttempt(run: *Run, workspace: *Workspace, lane: u8, attempt: action_attempt.Attempt) void {
     const slot = run.slots.at(attempt.token.index);
     std.debug.assert(slot.* == .free);
-    run.bash_order +%= 1;
-    moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt, .lane = lane, .order = run.bash_order, .admitted = workspace.bash_lanes[lane].input.runner.bash.watch });
+    moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt, .lane = lane, .admitted = workspace.bash_lanes[lane].input.runner.bash.watch });
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, attempt.binding);
 }
 
@@ -2794,7 +2791,7 @@ fn startOldestBash(run: *Run, workspace: *Workspace) void {
     while (walk.next()) |slot| switch (slot.bash_preparing.stage) {
         .preparing => return,
         .parked => {},
-        .queued => if (oldest == null or slot.bash_preparing.order < oldest.?.bash_preparing.order) {
+        .queued => if (oldest == null) {
             oldest = slot;
         },
     };
@@ -6410,11 +6407,26 @@ test "preparing slots belong to their live preparations" {
             .turn_id = 1,
             .parent_operation_id = 1,
             .action_id = 7,
-        } } } },
+        } }, .stage = .preparing } },
     });
     try checkSharedPreparation(&bash_matched, null, &bash_preparation);
     bash_matched[0].slot.bash_preparing.attempt.binding.action_id = 8;
     try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&bash_matched, null, &bash_preparation));
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&bash_matched, null, null));
+    var lanes = testEntries(3, .{
+        .{ .bash_preparing = bash_matched[0].slot.bash_preparing },
+        .{ .bash_preparing = bash_matched[0].slot.bash_preparing },
+        .{ .bash_preparing = bash_matched[0].slot.bash_preparing },
+    });
+    for (&lanes) |*lane| lane.slot.bash_preparing.attempt.binding.action_id = 7;
+    lanes[1].slot.bash_preparing.stage = .queued;
+    lanes[2].slot.bash_preparing.stage = .parked;
+    try checkSharedPreparation(&lanes, null, &bash_preparation);
+    lanes[1].slot.bash_preparing.stage = .preparing;
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&lanes, null, &bash_preparation));
+    lanes[1].slot.bash_preparing.stage = .queued;
+    lanes[0].slot.bash_preparing.stage = .parked;
+    try checkSharedPreparation(&lanes, null, null);
 
     try custody.detach(retoken);
     try custody.cleanupComplete(retoken);
