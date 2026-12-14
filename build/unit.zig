@@ -333,6 +333,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         .optimize = .ReleaseSafe,
     });
     const terminal = b.dependency("vaxis", .{ .target = target, .optimize = std.builtin.OptimizeMode.ReleaseSafe });
+    answer_renderer.addImport("url", product.addUrl(b));
     answer_renderer.addImport("terminal_width", terminal.module("gwidth"));
     answer_renderer.addImport("terminal_unicode", terminal.module("unicode"));
     renderer_allocation.root_module.addImport("AnswerRenderer", answer_renderer);
