@@ -23,12 +23,10 @@ on:
         required: false
         default: ''
       slot:
-        description: Run as a scheduled slot (fills a slot GitHub's scheduler dropped); takes no sha
+        description: Run as a scheduled slot; takes no sha
         type: boolean
         required: false
         default: false
-  schedule:
-    - cron: '45 */3 * * *'
 
 permissions:
   contents: read
@@ -68,19 +66,16 @@ jobs:
       - name: Name whether this run is a scheduled slot
         id: slot
         env:
-          EVENT: ${{ github.event_name }}
           SLOT: ${{ inputs.slot }}
           CHOSEN: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          scheduled=false
-          if [ "$EVENT" = schedule ] || [ "$SLOT" = true ]; then scheduled=true; fi
           if [ "$SLOT" = true ] && [ -n "$CHOSEN" ]; then
-            echo "::error title=slot takes no sha::a slot promotes main HEAD, as the schedule does; dispatch without slot to name a sha"
+            echo "::error title=slot takes no sha::a slot promotes main HEAD; dispatch without slot to name a sha"
             exit 1
           fi
-          echo "scheduled=$scheduled" >> "$GITHUB_OUTPUT"
-          echo "scheduled slot: $scheduled"
+          echo "scheduled=$SLOT" >> "$GITHUB_OUTPUT"
+          echo "scheduled slot: $SLOT"
       - name: Choose the commit and name the batch since stable
         id: batch
         env:
