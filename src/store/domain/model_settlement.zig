@@ -2009,7 +2009,7 @@ const Settlement = struct {
                 .turn_id = s.binding.turn_id,
                 .parent_operation_id = s.binding.operation_id,
                 .action_id = action_id,
-            }, s.session, .{ .length = arguments.length, .digest = arguments.digest }, action.timeout_ms, s.message_cutoff);
+            }, s.session, .{ .length = arguments.length, .digest = arguments.digest }, call.content_ids[2] orelse return error.CorruptOutputMetadata, action.timeout_ms, s.message_cutoff);
             s.started = true;
         }
         a.write(insert_action, .{

@@ -342,6 +342,8 @@ const BashReadyRow = struct {
     calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
     workspace: *Bounded(workspace_path.max_bytes),
     message_cutoff: u64,
+    arguments_content: ?rsql.Positive,
+    arguments_form: ?u8,
     consistent: bool,
     field_metadata: activity_read.FieldCertificate.Bytes,
     length0: ?u64,
@@ -357,7 +359,7 @@ const BashReadyRow = struct {
 
 const LaunchColumns = struct { columns: []const u8, joins: []const u8 };
 const bash_launch: LaunchColumns = .{
-    .columns = ",(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=action.session_ref AND permission.revision=action.permission_revision) AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff," ++
+    .columns = ",(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=action.session_ref AND permission.revision=action.permission_revision) AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
         reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
     .joins = content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id"),
 };
@@ -708,7 +710,7 @@ pub const ActionExecutionInput = struct {
     arguments: ContentReference,
     timeout_ms: u64,
     runner: union(enum) {
-        bash: struct { workspace: Bounded(workspace_path.max_bytes), watch: ?attempt.MessageCutoff = null },
+        bash: struct { workspace: Bounded(workspace_path.max_bytes), watch: ?attempt.MessageCutoff = null, arguments: content_domain.StoredContent },
         read_image: struct { workspace: Bounded(workspace_path.max_bytes) },
         github_pr_watch: struct { workspace: Bounded(workspace_path.max_bytes) },
         timer: struct { workspace: Bounded(workspace_path.max_bytes) },
@@ -777,11 +779,11 @@ pub const BashOffer = struct {
     out: *ActionExecutionInput,
 
     pub fn workspace(offer: BashOffer) *Bounded(workspace_path.max_bytes) {
-        offer.out.runner = .{ .bash = .{ .workspace = .{} } };
+        offer.out.runner = .{ .bash = .{ .workspace = .{}, .arguments = undefined } };
         return &offer.out.runner.bash.workspace;
     }
 
-    pub fn prepare(offer: BashOffer, io: std.Io, binding: ActionAttemptBinding, session: rsql.SessionHead, arguments: ContentReference, override: ?u64, cutoff: u64) !void {
+    pub fn prepare(offer: BashOffer, io: std.Io, binding: ActionAttemptBinding, session: rsql.SessionHead, arguments: ContentReference, arguments_content: u64, override: ?u64, cutoff: u64) !void {
         const out = offer.out;
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(io, &random);
@@ -791,6 +793,7 @@ pub const BashOffer = struct {
         out.arguments = arguments;
         out.timeout_ms = override orelse offer.timeout_ms;
         out.runner.bash.watch = .{ .cutoff = cutoff, .session = session.ref };
+        out.runner.bash.arguments = .{ .content_id = arguments_content, .reference = arguments };
     }
 
     pub fn admission(offer: BashOffer) ActionAttemptAdmission {
@@ -832,11 +835,13 @@ pub const AdmitNextBash = struct {
         const found = &t.row;
         const fields = try reads_domain.certifiedFields(found);
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
+        const arguments_content = found.arguments_content orelse return error.CorruptStore;
+        if (try @import("../../input_parts.zig").Form.decode(found.arguments_form orelse return error.CorruptStore) != .bytes) return error.CorruptStore;
         try t.offer().prepare(t.input.io, .{
             .turn_id = found.turn_id.get(),
             .parent_operation_id = found.parent_operation_id.get(),
             .action_id = found.action_id.get(),
-        }, found.session, .{ .length = arguments.length, .digest = arguments.digest }, rsql.Positive.optional(found.bash_timeout_override_ms), found.message_cutoff);
+        }, found.session, .{ .length = arguments.length, .digest = arguments.digest }, arguments_content.get(), rsql.Positive.optional(found.bash_timeout_override_ms), found.message_cutoff);
         try queueAttempt(r, .{
             .action_id = found.action_id.get(),
             .timeout_ms = t.input.out.timeout_ms,

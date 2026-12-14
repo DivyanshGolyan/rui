@@ -2827,6 +2827,10 @@ pub const Store = struct {
         return content_domain.openContentIdentity(self, reference, false);
     }
 
+    pub fn locate(self: *Store, stored: content_domain.StoredContent) ContentLocation {
+        return .{ .store = self, .content_id = @intCast(stored.content_id), .reference = stored.reference };
+    }
+
     pub fn readCoreArguments(self: *Store, input: *const CoreActionInput, bytes: []u8) !void {
         var reader: content_domain.ContentReader = undefined;
         reader.open(try self.openContent(input.arguments));
