@@ -145,6 +145,11 @@ pub const Field = union(enum) {
     }
 };
 
+pub const StoredContent = struct {
+    content_id: u64,
+    reference: ContentReference,
+};
+
 pub const ContentLocation = struct {
     store: *Store,
     content_id: i64,

@@ -1871,7 +1871,7 @@ pub const Store = struct {
         while (true) {
             const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
             const picks: ?action_domain.Picks = if (ready.trusted()) .{ .call = if (answers.call) |pick| pick.key else null, .declined = null } else null;
-            var admission: action_domain.AdmitNextBash = .{ .input = .{ .store = store, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out } };
+            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out } };
             const outcome = transition.run(entry, action_domain.AdmitNextBash, &admission, faults);
             if (!admission.missed) return outcome;
             if (refreshed) {
@@ -2758,7 +2758,7 @@ pub const Store = struct {
     fn bashOffer(self: *Store, reserved: BashReservation) ?action_domain.BashOffer {
         const ready = &self.identities().ready;
         if (!ready.canStartBash(self.recordedGeneration(), reserved.capacity)) return null;
-        return .{ .store = self, .timeout_ms = reserved.timeout_ms, .out = reserved.out };
+        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out };
     }
 
     fn settleModelSuccessWatched(
@@ -2800,6 +2800,10 @@ pub const Store = struct {
 
     pub fn openContent(self: *Store, reference: ContentReference) !ContentLocation {
         return content_domain.openContentIdentity(self, reference, false);
+    }
+
+    pub fn locate(self: *Store, stored: content_domain.StoredContent) ContentLocation {
+        return .{ .store = self, .content_id = @intCast(stored.content_id), .reference = stored.reference };
     }
 
     pub fn readCoreArguments(self: *Store, input: *const CoreActionInput, bytes: []u8) !void {

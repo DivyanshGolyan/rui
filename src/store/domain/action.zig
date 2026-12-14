@@ -710,7 +710,7 @@ pub const ActionExecutionInput = struct {
     arguments: ContentReference,
     timeout_ms: u64,
     runner: union(enum) {
-        bash: struct { workspace: Bounded(workspace_path.max_bytes), watch: ?attempt.MessageCutoff = null, arguments: content_domain.ContentLocation },
+        bash: struct { workspace: Bounded(workspace_path.max_bytes), watch: ?attempt.MessageCutoff = null, arguments: content_domain.StoredContent },
         read_image: struct { workspace: Bounded(workspace_path.max_bytes) },
         github_pr_watch: struct { workspace: Bounded(workspace_path.max_bytes) },
         timer: struct { workspace: Bounded(workspace_path.max_bytes) },
@@ -775,7 +775,6 @@ pub fn validateTimeout(timeout_ms: u64) error{InvalidActionTimeout}!void {
 }
 
 pub const BashOffer = struct {
-    store: *store_core.Store,
     timeout_ms: u64,
     out: *ActionExecutionInput,
 
@@ -794,7 +793,7 @@ pub const BashOffer = struct {
         out.arguments = arguments;
         out.timeout_ms = override orelse offer.timeout_ms;
         out.runner.bash.watch = .{ .cutoff = cutoff, .session = session.ref };
-        out.runner.bash.arguments = .{ .store = offer.store, .content_id = @intCast(arguments_content), .reference = arguments };
+        out.runner.bash.arguments = .{ .content_id = arguments_content, .reference = arguments };
     }
 
     pub fn admission(offer: BashOffer) ActionAttemptAdmission {
@@ -807,7 +806,7 @@ pub const AdmitNextBash = struct {
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = null;
-    pub const Input = struct { store: *store_core.Store, timeout_ms: u64, capacity: Capacity, picks: ?Picks, out: *ActionExecutionInput };
+    pub const Input = struct { io: std.Io, timeout_ms: u64, capacity: Capacity, picks: ?Picks, out: *ActionExecutionInput };
     pub const Result = ?ActionAttemptAdmission;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -838,7 +837,7 @@ pub const AdmitNextBash = struct {
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
         const arguments_content = found.arguments_content orelse return error.CorruptStore;
         if (try @import("../../input_parts.zig").Form.decode(found.arguments_form orelse return error.CorruptStore) != .bytes) return error.CorruptStore;
-        try t.offer().prepare(t.input.store.io, .{
+        try t.offer().prepare(t.input.io, .{
             .turn_id = found.turn_id.get(),
             .parent_operation_id = found.parent_operation_id.get(),
             .action_id = found.action_id.get(),
@@ -854,7 +853,7 @@ pub const AdmitNextBash = struct {
     }
 
     fn offer(t: *const AdmitNextBash) BashOffer {
-        return .{ .store = t.input.store, .out = t.input.out, .timeout_ms = t.input.timeout_ms };
+        return .{ .out = t.input.out, .timeout_ms = t.input.timeout_ms };
     }
 
     pub fn committed(t: *const AdmitNextBash) Result {
