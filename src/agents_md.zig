@@ -79,7 +79,7 @@ pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []
         };
         break :paths &.{try arena.dupe(u8, query.workspace.slice())};
     };
-    const directories = try governingDirectories(arena, io, paths);
+    const directories = try withFiles(arena, io, try governingDirectories(arena, io, paths));
     const batch_len = @min(directories.len, query_batch);
     const digests = try arena.alloc([32]u8, batch_len);
     const captured = try arena.alloc(store.Store.AgentsMdCaptured, batch_len);
@@ -117,6 +117,23 @@ fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8)
         }
     }
     return directories.items;
+}
+
+fn withFiles(arena: Allocator, io: std.Io, directories: []const []const u8) ![]const []const u8 {
+    var kept: std.ArrayList([]const u8) = .empty;
+    for (directories) |directory| {
+        if (try holdsFile(arena, io, directory)) try kept.append(arena, directory);
+    }
+    return kept.items;
+}
+
+fn holdsFile(arena: Allocator, io: std.Io, directory: []const u8) !bool {
+    const file_path = try std.fs.path.join(arena, &.{ directory, file_name });
+    const fd = std.posix.openat(std.posix.AT.FDCWD, file_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch return false;
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    defer file.close(io);
+    const stat = file.stat(io) catch return false;
+    return stat.kind == .file;
 }
 
 fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
@@ -479,7 +496,7 @@ test "agents md reads take the first unseen file, then stop between files at the
     try std.testing.expectEqualStrings(sub, past_plain[0].directory);
 }
 
-test "agents md unshown asks the Store about every directory a door visits, past one batch, from either door" {
+test "agents md unshown asks the Store about every directory holding a file that a door visits, past one batch, from either door" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -491,10 +508,11 @@ test "agents md unshown asks the Store about every directory a door visits, past
     const levels = query_batch + 44;
     const deep_relative = try arena.alloc(u8, levels * 2 - 1);
     for (deep_relative, 0..) |*byte, index| byte.* = if (index % 2 == 0) 'd' else '/';
-    try writeFixture(tmp.dir, try std.fs.path.join(arena, &.{ deep_relative, "AGENTS.md" }), "deep rules");
+    var level: usize = 1;
+    while (level <= levels) : (level += 1) try writeFixture(tmp.dir, try std.fs.path.join(arena, &.{ deep_relative[0 .. level * 2 - 1], "AGENTS.md" }), "rules");
     const root = try skills.fixturePath(arena, tmp.dir);
     const deep = try std.fs.path.join(arena, &.{ root, deep_relative });
-    try std.testing.expectEqual(@as(usize, levels + 1), (try governingDirectories(arena, io, &.{deep})).len);
+    try std.testing.expectEqual(@as(usize, levels + 1), (try withFiles(arena, io, try governingDirectories(arena, io, &.{deep}))).len);
 
     var database: store.Store = undefined;
     try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});
@@ -503,10 +521,29 @@ test "agents md unshown asks the Store about every directory a door visits, past
     const session = (try database.configure(&create, .{})).accepted.session;
     for ([_]?[]const []const u8{ &.{deep}, null }) |places| {
         const found = (try unshown(arena, io, &database, session.slice(), places, .{})).?;
-        try std.testing.expectEqual(@as(usize, 2), found.len);
+        try std.testing.expectEqual(@as(usize, levels + 1), found.len);
         try std.testing.expectEqualStrings(root, found[0].directory);
-        try std.testing.expectEqualStrings(deep, found[1].directory);
+        try std.testing.expectEqualStrings(deep, found[levels].directory);
     }
+}
+
+test "agents md unshown asks the Store nothing when no directory a door visits holds a file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "src/AGENTS.md/kept", "a directory named AGENTS.md");
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const src = try std.fs.path.join(arena, &.{ root, "src" });
+
+    var database: store.Store = undefined;
+    try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});
+    defer database.close() catch unreachable;
+    const found = (try unshown(arena, io, &database, "no-such-session", &.{src}, .{})).?;
+    try std.testing.expectEqual(@as(usize, 0), found.len);
 }
 
 test "agents md changed re-reads captured files: edited ones and removed ones come back, unchanged ones do not" {
