@@ -430,17 +430,25 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn shownText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize) ![]u8 {
+            return self.collectText(gpa, from, to, Self.selectable);
+        }
+
+        pub fn messageText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize) ![]u8 {
+            return self.collectText(gpa, from, to, Self.visibleByte);
+        }
+
+        fn collectText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize, comptime include: fn (*const Self, usize) bool) ![]u8 {
             comptime std.debug.assert(styled);
             const end = @min(to, self.text().len);
             const start = @min(from, end);
             var length: usize = 0;
             for (start..end) |index| {
-                if (self.selectable(index)) length += 1;
+                if (include(self, index)) length += 1;
             }
             const out = try gpa.alloc(u8, length);
             length = 0;
             for (start..end) |index| {
-                if (!self.selectable(index)) continue;
+                if (!include(self, index)) continue;
                 out[length] = if (TranscriptRun.tableMark(self.styles[index]) == .row) '\n' else if (self.bytes[index] == '\t') ' ' else self.bytes[index];
                 length += 1;
             }
@@ -457,11 +465,14 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return if (TerminalText.linkTarget(uri)) uri else null;
         }
 
+        fn visibleByte(self: *const Self, position: usize) bool {
+            return position < self.length and (!styled or (!isSidenote(self.styles[position]) and !self.textRun().hidden(position)));
+        }
+
         pub fn selectable(self: *const Self, position: usize) bool {
-            if (position >= self.length) return false;
+            if (!self.visibleByte(position)) return false;
             if (!styled) return true;
             const value = self.styles[position];
-            if (isSidenote(value) or self.textRun().hidden(position)) return false;
             const quoted = leader_bit | quoted_bit;
             if (value & quoted == quoted) return false;
             if (self.bytes[position] != ' ') return true;

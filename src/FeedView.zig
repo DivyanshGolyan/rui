@@ -964,14 +964,11 @@ fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now
             self.reveal.interrupt();
             const said = self.window.said(key) orelse return true;
             if (!said.whole) return true;
-            switch (try selecting.copy(ctx.alloc, &self.window.document, .{ .from = said.from, .to = said.to })) {
-                .text => |text| {
-                    defer ctx.alloc.free(text.bytes);
-                    try self.clipboard.text(ctx, text.bytes);
-                    self.reveal = step.state;
-                },
-                .nothing => {},
-            }
+            const bytes = try self.window.document.messageText(ctx.alloc, said.from, said.to);
+            defer ctx.alloc.free(bytes);
+            if (bytes.len == 0) return true;
+            try self.clipboard.text(ctx, bytes);
+            self.reveal = step.state;
         },
     }
     if (!std.meta.eql(before.mark, self.reveal.mark)) ctx.redraw = true;
@@ -2706,6 +2703,31 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
             for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings(message.text, command.copy_to_clipboard);
         }
     };
+}
+
+test "FeedView whole message copy keeps display leaders and table spacing independent of drag selection" {
+    const T = @import("TerminalText.zig");
+    const col = comptime T.TableMark.left.code();
+    const row = comptime T.TableMark.row.code();
+    const gpa = std.testing.allocator;
+    const window = try testWindow();
+    defer gpa.destroy(window);
+    defer window.deinit();
+    try appendQuoteTestRow(window, 1, "\n\n  answer\n" ++ T.gutter ++ "  code\n" ++ T.quoted_leader_on ++ "│" ++ T.leader_off ++ " note\n" ++ col ++ "A" ++ col ++ "B" ++ row ++ "x" ++ col ++ "y\n\n\n");
+    var anchor: Feed = .{};
+    var fixture: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+    var report: [32]u8 = undefined;
+    _ = try testFrame(&view, alloc, 20, 13);
+    try clickCell(&view, &ctx, &report, 2, 2);
+    _ = try testFrame(&view, alloc, 20, 13);
+    try clickCell(&view, &ctx, &report, 0, 12);
+    try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
+    for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("\n\n  answer\n    code\n│ note\n A B\nx y", command.copy_to_clipboard);
 }
 
 test "FeedView double-click never sends a collapsed message or its neighbor" {
