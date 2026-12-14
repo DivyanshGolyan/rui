@@ -51,6 +51,7 @@ pub fn RowFor(comptime Doc: type) type {
         const Spots = struct {
             row: Self,
             boundary: u64,
+            generated: bool = true,
             covered: usize = 0,
             cover: Hit = undefined,
             column: usize = 0,
@@ -64,10 +65,14 @@ pub fn RowFor(comptime Doc: type) type {
                 for (row.cells) |cell| {
                     const offset = document.cellOffset(cell) orelse continue;
                     if (document.selectable(offset)) {
+                        result.generated = false;
                         result.boundary = document.origin + offset;
                         break;
                     }
                 }
+                if (row.line) |line| if (line < document.text().len and document.text()[line] == '\n') {
+                    result.generated = false;
+                };
                 return result;
             }
 
@@ -86,7 +91,7 @@ pub fn RowFor(comptime Doc: type) type {
                     return self.cover;
                 }
                 if (self.column < self.covered) return self.cover;
-                return .{ .spot = Spot.point(self.boundary) };
+                return .{ .spot = Spot.point(self.boundary), .paint = !self.generated };
             }
         };
     };
@@ -103,7 +108,115 @@ fn retained(document: anytype, at: u64) usize {
     return @intCast(@min(at - document.origin, document.text().len));
 }
 
-pub fn resolve(document: anytype, range: Range) Range {
+const Grid = viewport.Grid;
+const Run = @import("TranscriptRun.zig");
+
+pub fn gridRow(rows: []const ?Grid.Row, y: usize) ?Grid.Row {
+    return if (y < rows.len) rows[y] else null;
+}
+
+pub fn gridSpot(row: Grid.Row, col: i32) Spot {
+    const first = row.fields[0];
+    const last = row.fields[row.fields.len - 1];
+    const left = @as(i32, first.left) - @intFromBool(row.bordered);
+    if (col < left) return .point(row.table + first.content.start);
+    if (col >= @as(i32, last.right) + @intFromBool(row.bordered)) return .point(row.table + last.content.end);
+    for (row.fields, 0..) |field, i| {
+        if (col > field.right) continue;
+        var hit: Spot = .point(row.table + field.content.end);
+        if (row.rule != .bottom) {
+            if (row.rule != .body or col < field.left) {
+                hit = .point(row.table + field.content.start);
+            } else for (row.glyphs) |glyph| {
+                if (glyph.x < field.left or glyph.x >= field.right) continue;
+                const start = row.table + glyph.content.start;
+                if (col < glyph.x) {
+                    hit = .point(start);
+                    break;
+                }
+                hit = if (col < glyph.x + glyph.width) .{ .start = start, .end = row.table + glyph.content.end } else .point(row.table + glyph.content.end);
+                if (hit.start != hit.end) break;
+            }
+        }
+        hit.field = .{
+            .table = row.table,
+            .fingerprint = row.fingerprint,
+            .row = row.index,
+            .column = @intCast(row.first + i),
+            .handle = if (row.rule == .top) .columns else if (col < first.left) .rows else .text,
+        };
+        return hit;
+    }
+    unreachable;
+}
+
+const Rectangle = struct {
+    table: u64,
+    top: u16,
+    bottom: u16,
+    left: u16,
+    right: u16,
+
+    fn includes(self: Rectangle, y: usize, x: usize) bool {
+        return y >= self.top and y <= self.bottom and x >= self.left and x <= self.right;
+    }
+};
+
+pub const Selection = union(enum) {
+    text: Range,
+    cells: Rectangle,
+
+    pub fn covered(self: Selection, row: anytype, grid: ?Grid.Row, columns: []bool) void {
+        @memset(columns, false);
+        if (grid) |band| {
+            if (band.rule != .body) return;
+            switch (self) {
+                .text => |range| for (band.glyphs) |glyph| {
+                    if (range.covers(.{ .start = band.table + glyph.content.start, .end = band.table + glyph.content.end })) @memset(columns[glyph.x..][0..glyph.width], true);
+                },
+                .cells => |rect| if (rect.table == band.table) {
+                    for (band.fields, 0..) |field, i| {
+                        if (rect.includes(band.index, band.first + i)) @memset(columns[field.left..field.right], true);
+                    }
+                },
+            }
+        } else if (self == .text) row.covered(self.text, columns);
+    }
+};
+
+fn tableRun(document: anytype, at: u64) ?Run {
+    const start = relative(document, at) orelse return null;
+    const run = document.textRun();
+    if (run.mark(start) == null) return null;
+    return run.slice(start, document.lineEnd(start));
+}
+
+pub fn valid(document: anytype, spot: Spot) bool {
+    const field = spot.field orelse return true;
+    const run = tableRun(document, field.table) orelse return false;
+    return run.fingerprint() == field.fingerprint and spot.start >= field.table and spot.end <= field.table + run.bytes.len;
+}
+
+pub fn selection(document: anytype, anchor: Spot, head: Spot) ?Selection {
+    if (!valid(document, anchor)) return null;
+    if (anchor.field) |a| if (head.field) |b| {
+        if (a.table == b.table) {
+            if (a.fingerprint != b.fingerprint) return null;
+            if (a.row == b.row and a.column == b.column and a.handle == .text) return .{ .text = resolve(document, .of(anchor, head)) };
+            return .{ .cells = .{
+                .table = a.table,
+                .top = if (a.handle == .columns) 0 else @min(a.row, b.row),
+                .bottom = if (a.handle == .columns) std.math.maxInt(u16) else @max(a.row, b.row),
+                .left = if (a.handle == .rows) 0 else @min(a.column, b.column),
+                .right = if (a.handle == .rows) std.math.maxInt(u16) else @max(a.column, b.column),
+            } };
+        }
+    };
+    if (!valid(document, head)) return null;
+    return .{ .text = resolve(document, .of(anchor, head)) };
+}
+
+fn resolve(document: anytype, range: Range) Range {
     var first = retained(document, range.from);
     var last = retained(document, range.to);
     const text = document.text();
@@ -166,18 +279,118 @@ pub const Copy = union(enum) {
     text: struct { bytes: []u8, lines: usize },
 };
 
-pub fn copy(gpa: std.mem.Allocator, document: anytype, range: Range) !Copy {
-    const from = retained(document, range.from);
-    const to = retained(document, range.to);
-    if (from >= to) return .nothing;
-    const bytes = try document.shownText(gpa, from, to);
-    if (bytes.len == 0) {
-        gpa.free(bytes);
-        return .nothing;
+pub const Format = enum { clipboard, quote };
+
+const Export = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    gpa: std.mem.Allocator,
+    format: Format,
+
+    fn write(self: *Export, document: anytype, start: usize, end: usize, escape: bool) !void {
+        for (start..end) |i| {
+            const byte = document.shownByte(i) orelse continue;
+            if (escape and (byte == '|' or byte == '\\')) try self.bytes.append(self.gpa, '\\');
+            try self.bytes.append(self.gpa, byte);
+        }
     }
+
+    fn grid(self: *Export, document: anytype, run: Run, selected: Selection) !void {
+        var cells: Grid.Cells = .{ .bytes = run.bytes };
+        var count: usize = 0;
+        while (cells.next(run)) |cell| count = @max(count, cell.column + 1);
+        const offset: usize = @intCast(run.origin - document.origin);
+        const pipes = self.format == .quote and (selected == .cells or (selected.text.from <= run.origin and selected.text.to >= run.origin + run.bytes.len));
+        cells = .{ .bytes = run.bytes };
+        var next = cells.next(run);
+        var y: usize = 0;
+        var started = false;
+        while (next != null) : (y += 1) {
+            var fields: usize = 0;
+            for (0..count) |x| {
+                const cell = if (next != null and next.?.column == x) next else null;
+                if (cell != null) next = cells.next(run);
+                const end = if (cell) |value| value.end else if (next) |value| value.start - 1 else run.bytes.len;
+                const start = if (cell) |value| value.start else end;
+                var from = start;
+                var to = end;
+                switch (selected) {
+                    .cells => |rect| if (!rect.includes(y, x)) continue,
+                    .text => |range| {
+                        if (start == end) {
+                            const point = run.origin + start;
+                            if (point < range.from or point > range.to) continue;
+                            if (cell == null and (fields == 0 or (point == range.to and range.from > run.origin))) continue;
+                        } else if (!range.covers(.{ .start = run.origin + start, .end = run.origin + end })) continue;
+                        from = @max(start, range.from -| run.origin);
+                        to = @min(end, range.to -| run.origin);
+                    },
+                }
+                if (fields == 0) {
+                    if (started) try self.bytes.append(self.gpa, '\n');
+                    started = true;
+                    if (pipes) try self.bytes.append(self.gpa, '|');
+                } else if (!pipes) try self.bytes.append(self.gpa, '\t');
+                if (pipes) try self.bytes.append(self.gpa, ' ');
+                try self.write(document, offset + from, offset + to, pipes);
+                if (pipes) try self.bytes.appendSlice(self.gpa, " |");
+                fields += 1;
+            }
+            if (pipes and y == 0 and fields > 0) {
+                try self.bytes.appendSlice(self.gpa, "\n|");
+                for (0..fields) |_| try self.bytes.appendSlice(self.gpa, " --- |");
+            }
+        }
+    }
+
+    fn rangeText(self: *Export, document: anytype, range: Range) !void {
+        const from = retained(document, range.from);
+        const to = retained(document, range.to);
+        if (from >= to) return;
+        try self.bytes.ensureTotalCapacity(self.gpa, to - from);
+        const run = document.textRun();
+        var start = from;
+        var search = from;
+        while (std.mem.indexOfScalarPos(u8, run.bytes[0..to], search, '\t')) |at| {
+            search = at + 1;
+            if (run.mark(at) == null) continue;
+            const line = if (std.mem.lastIndexOfScalar(u8, run.bytes[0..at], '\n')) |i| i + 1 else 0;
+            if (run.mark(line) == null) continue;
+            const end = document.lineEnd(at);
+            if (start < line) try self.write(document, start, line, false);
+            try self.grid(document, run.slice(line, end), .{ .text = range });
+            start = @min(end, to);
+            search = start;
+        }
+        if (start < to) try self.write(document, start, to, false);
+    }
+};
+
+pub fn extract(gpa: std.mem.Allocator, document: anytype, selected: Selection, format: Format, gaps: []const Range) !Copy {
+    var out: Export = .{ .gpa = gpa, .format = format };
+    defer out.bytes.deinit(gpa);
+    switch (selected) {
+        .text => |range| {
+            var rest = range;
+            for (gaps) |gap| {
+                if (gap.from > rest.from) {
+                    const part: Range = .{ .from = rest.from, .to = gap.from };
+                    try out.rangeText(document, if (gap.to >= range.to) resolve(document, part) else part);
+                }
+                rest.from = gap.to;
+            }
+            if (rest.from < rest.to) try out.rangeText(document, if (gaps.len > 0 and out.bytes.items.len == 0) resolve(document, rest) else rest);
+        },
+        .cells => |rect| try out.grid(document, tableRun(document, rect.table) orelse return .nothing, selected),
+    }
+    if (out.bytes.items.len == 0 and selected == .text) return .nothing;
+    const bytes = try out.bytes.toOwnedSlice(gpa);
     var lines: usize = 1 + std.mem.count(u8, bytes, "\n");
-    if (bytes[bytes.len - 1] == '\n') lines -= 1;
+    if (selected == .text and std.mem.endsWith(u8, bytes, "\n")) lines -= 1;
     return .{ .text = .{ .bytes = bytes, .lines = lines } };
+}
+
+pub fn copy(gpa: std.mem.Allocator, document: anytype, range: Range) !Copy {
+    return extract(gpa, document, .{ .text = range }, .clipboard, &.{});
 }
 
 pub fn notice(result: Copy, buffer: *[64]u8) ?[]const u8 {

@@ -3,6 +3,8 @@ const TranscriptRun = @import("TranscriptRun.zig");
 const Grid = @This();
 
 source: TranscriptRun,
+fingerprint: u64,
+projection: ?*@import("answer_grid.zig").Projection,
 window: vaxis.Window,
 top: i17,
 commit: bool,
@@ -11,7 +13,7 @@ base: vaxis.Style,
 colours: TranscriptRun.Colours,
 
 pub fn mark(self: Grid, at: usize) ?@import("TerminalText.zig").TableMark {
-    return TranscriptRun.tableMark(self.source.styles[at]);
+    return self.source.mark(at);
 }
 
 pub fn hidden(self: Grid, at: usize) bool {

@@ -297,6 +297,8 @@ const Copied = struct { at: usize, source: usize, len: usize };
 
 const FoldLine = struct { doc: FoldDoc, copied: ?Copied = null };
 
+const TextRange = @import("text_drag.zig").Range;
+
 const Role = union(enum) {
     plain,
     first: struct { group: tool_fold.Group, open: bool },
@@ -873,19 +875,24 @@ pub const Window = struct {
     }
 
     pub fn drawWith(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
-        _ = try self.drawWithPin(visible, window, colour, plain, colours, presentation, arena);
+        _ = try self.drawWithPin(visible, window, colour, plain, colours, presentation, arena, null);
     }
 
-    pub fn drawWithPin(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !?u16 {
+    pub fn drawWithPin(self: *const Window, visible: Feed.Visible, window: vaxis.Window, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !?u16 {
         window.fill(.{ .style = plain });
         if (window.width == 0 or window.height == 0 or visible.first >= self.count) return null;
         std.debug.assert(self.document.width_method == window.screen.width_method);
         const layout: viewport.Layout = .{ .width = window.width, .method = window.screen.width_method };
-        try self.drawRows(visible, window, layout, colour, plain, colours, presentation, arena);
-        return self.drawPin(self.pinOf(visible, layout, presentation), window, colour, plain, colours, presentation, arena);
+        try self.drawRows(visible, window, layout, colour, plain, colours, presentation, arena, projection);
+        const pin = self.pinOf(visible, layout, presentation);
+        if (projection) |map| {
+            const start: usize = @intCast(@min(window.y_off, map.rows.len));
+            @memset(map.rows[start..][0..@min(pin.count, window.height, map.rows.len - start)], null);
+        }
+        return self.drawPin(pin, window, colour, plain, colours, presentation, arena);
     }
 
-    fn drawRows(self: *const Window, visible: Feed.Visible, window: vaxis.Window, layout: viewport.Layout, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !void {
+    fn drawRows(self: *const Window, visible: Feed.Visible, window: vaxis.Window, layout: viewport.Layout, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !void {
         var row: i32 = @intCast(visible.pad);
         for (self.entries[visible.first..self.count], visible.first..) |entry, i| {
             const fold = self.foldFor(i, layout, presentation);
@@ -897,7 +904,7 @@ pub const Window = struct {
                     const skip = if (i == visible.first and line == visible.line) visible.row else 0;
                     if (row >= window.height) return;
                     const top: i17 = @intCast(row - @as(i32, @intCast(skip)));
-                    const height = try self.drawLine(window, entry, &fold, offset, top, colour, plain, colours, presentation, arena);
+                    const height = try self.drawLine(window, entry, &fold, offset, top, colour, plain, colours, presentation, arena, projection);
                     row += @as(i32, height) - @as(i32, @intCast(skip));
                     if (next == fold.shown_end) row += @as(i32, fold.gap);
                 }
@@ -914,7 +921,7 @@ pub const Window = struct {
             const point = self.pointAt(at.offset) orelse return null;
             const index = self.indexOf(point.key).?;
             const fold = self.foldFor(index, .{ .width = window.width, .method = window.screen.width_method }, presentation);
-            _ = try self.drawLine(line, self.entries[index], &fold, at.offset, -@as(i17, @intCast(at.row)), colour, plain, colours, presentation, arena);
+            _ = try self.drawLine(line, self.entries[index], &fold, at.offset, -@as(i17, @intCast(at.row)), colour, plain, colours, presentation, arena, null);
             if (!pin.mark) continue;
             for (0..line.width) |col| {
                 const cell = line.readCell(@intCast(col), 0) orelse break;
@@ -931,6 +938,28 @@ pub const Window = struct {
 
     pub fn fitDisplayCells(self: *const Window, screen: vaxis.Screen) void {
         self.document.fitDisplayCells(screen.buf, screen.width -| marker_cells);
+    }
+
+    pub fn selectionGaps(self: *const Window, range: TextRange, storage: *[entry_capacity]TextRange) []const TextRange {
+        var count: usize = 0;
+        for (self.entries[0..self.count], 0..) |entry, i| {
+            if (entry.offset >= range.to) break;
+            const end = entry.offset + entry.length;
+            if (end <= range.from) continue;
+            const start = switch (self.roleOf(i)) {
+                .first => |head| if (head.open) entry.shownEnd() else entry.offset,
+                .hidden => entry.offset,
+                else => entry.shownEnd(),
+            };
+            if (start >= range.to or start == end) continue;
+            if (count != 0 and storage[count - 1].to == start) {
+                storage[count - 1].to = end;
+            } else {
+                storage[count] = .{ .from = start, .to = end };
+                count += 1;
+            }
+        }
+        return storage[0..count];
     }
 
     pub fn selectionLine(self: *const Window, layout: viewport.Layout, position: viewport.Position, presentation: Presentation) usize {
@@ -950,18 +979,18 @@ pub const Window = struct {
         var screen: vaxis.Screen = .{ .width = @intCast(cells.len), .height = 1, .width_method = self.document.width_method, .buf = cells };
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = 1, .screen = &screen };
         const fold = self.foldFor(index, .{ .width = screen.width, .method = screen.width_method }, presentation);
-        _ = try self.drawLine(window, self.entries[index], &fold, position.offset, -@as(i17, position.row), false, .{}, .{}, presentation, arena);
+        _ = try self.drawLine(window, self.entries[index], &fold, position.offset, -@as(i17, position.row), false, .{}, .{}, presentation, arena, null);
     }
 
-    fn drawLine(self: *const Window, window: vaxis.Window, entry: Stored, fold: *const Fold, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !u16 {
+    fn drawLine(self: *const Window, window: vaxis.Window, entry: Stored, fold: *const Fold, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !u16 {
         var height: u16 = 0;
         const leads = fold.leads(entry, offset);
         if (leads) {
             if (fold.prefix) |prefix| height += try self.printHeld(FoldDoc, prefix, null, window, top, colour, plain, colours, arena);
             if (fold.first) |first| return height +| try self.printHeld(FoldDoc, first.doc, first.copied, window, top + height, colour, plain, colours, arena);
         }
-        if (leads or fold.inset == 0) return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena);
-        const rows = try self.printOwn(window.child(.{ .x_off = fold.inset }), entry, offset, top, colour, plain, colours, presentation, arena);
+        if (leads or fold.inset == 0) return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena, projection);
+        const rows = try self.printOwn(window.child(.{ .x_off = fold.inset }), entry, offset, top, colour, plain, colours, presentation, arena, projection);
         insetGround(window, top, rows, fold.inset);
         return rows;
     }
@@ -1006,8 +1035,8 @@ pub const Window = struct {
         };
     }
 
-    fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !u16 {
-        const height = self.document.printLineWithSuffix(window, top, offset, true, colour, plain, colours, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, window.width, presentation));
+    fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !u16 {
+        const height = self.document.printLineWithSuffix(window, top, offset, true, colour, plain, colours, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, window.width, presentation), projection);
         var note: NoteLine = .{};
         const note_height: u16 = if (note.init(self, entry, offset, presentation))
             try self.printHeld(@TypeOf(note.document), note.document, null, window, @intCast(top + height), colour, plain, colours, arena)
