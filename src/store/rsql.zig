@@ -365,57 +365,97 @@ pub fn Write(comptime spec: WriteSpec) type {
     return WriteFrom(statement_table, spec);
 }
 
-pub const SetSpec = union(enum) {
-    update: struct { table: []const u8, column: []const u8, increment: u64 = 0, guard: []const u8 },
-    content: u64,
-
-    fn statement(comptime spec: SetSpec, comptime dialect: Dialect) []const u8 {
-        return switch (spec) {
-            .update => |u| blk: {
-                const owner = schema.owningColumn(u.table) orelse @compileError("a set update needs a Session owner: " ++ u.table);
-                for (schema.keys(u.table)) |key| {
-                    for (key) |field| {
-                        if (!std.mem.eql(u8, field, owner) and !std.mem.eql(u8, field, u.guard)) break;
-                    } else break;
-                } else @compileError("a set guard and Session must identify one row: " ++ u.table);
-                const column = schemaColumn(u.table, u.column) orelse @compileError("unknown set update column: " ++ u.column);
-                const guard = schemaColumn(u.table, u.guard) orelse @compileError("unknown set guard: " ++ u.guard);
-                if (std.mem.eql(u8, u.column, owner) or (u.increment != 0 and column.type != .int) or guard.type != .int)
-                    @compileError("invalid set update columns: " ++ u.table);
-                const add = if (u.increment == 0) "" else std.fmt.comptimePrint("+{d}", .{u.increment});
-                break :blk "UPDATE " ++ u.table ++ " SET " ++ u.column ++ "=" ++ u.column ++ add ++
-                    " WHERE (" ++ owner ++ "," ++ u.guard ++ ") IN (SELECT k.session,k.id FROM @keys(?1) k)";
-            },
-            .content => |length| blk: {
-                const n = std.fmt.comptimePrint("{d}", .{length});
-                const payload = !schema.lacks(dialect, "content", "payload");
-                break :blk "INSERT INTO content(content_id,digest,byte_length,private" ++ (if (payload) ",payload" else "") ++
-                    ") SELECT k.id,unhex(k.digest)," ++ n ++ ",0" ++ (if (payload) ",zeroblob(" ++ n ++ ")" else "") ++ " FROM @digests(?1) k";
-            },
-        };
-    }
-};
-
-pub fn SetWrite(comptime spec: SetSpec) type {
-    const sqlite_text = comptime stamped(.sqlite, spec.statement(.sqlite));
-    const mysql_text = comptime stamped(.mysql, spec.statement(.mysql));
+pub fn RowList(comptime Item: type) type {
+    @setEvalBranchQuota(100_000);
+    const fields = @typeInfo(Item).@"struct";
+    const width = comptime blk: {
+        var bytes: usize = 2;
+        for (fields.field_names, fields.field_types) |name, Field| {
+            schema.checkIdentifier(name);
+            bytes += 1 + switch (rowKind(name, Field)) {
+                .number => 20,
+                .session => 2 + @sizeOf(Field),
+                .binary => 2 + 2 * @sizeOf(Field),
+            };
+        }
+        break :blk bytes;
+    };
     return struct {
-        pub const kind: StatementKind = .write;
-        pub const made_from = spec;
-        pub const Args = struct { keys: []const u8 };
-        pub const expect: Expect = .{ .counted = .{ .otherwise = error.SetCountMiss } };
-        pub const text = spec.statement(.sqlite);
-        pub const target = targetOf(text);
-        pub const sql = statementText(renderStatement(sqlite_text, 1));
-        pub const mysql = typedTemplate(mysql_text, @splat(.exact));
-        pub const sqlite_uses_now = marksNow(sqlite_text);
-        pub const uses_now = sqlite_uses_now or marksNow(mysql_text);
-        pub const session_fields: []const []const u8 = &.{};
+        pub const Row = Item;
+        rows: []const u8,
+
+        pub const Buffer = struct {
+            bytes: [1 + width * HeadsRead.capacity]u8 = undefined,
+            end: usize = 0,
+            count: usize = 0,
+
+            pub fn add(list: *Buffer, row: Item) void {
+                var w = std.Io.Writer.fixed(list.bytes[list.end..]);
+                w.writeAll(if (list.count == 0) "[[" else ",[") catch unreachable;
+                inline for (fields.field_names, fields.field_types, 0..) |name, Field, i| {
+                    if (i != 0) w.writeByte(',') catch unreachable;
+                    const value = @field(row, name);
+                    switch (comptime rowKind(name, Field)) {
+                        .number => w.print("{d}", .{value}) catch unreachable,
+                        .session => w.print("\"{s}\"", .{&value}) catch unreachable,
+                        .binary => w.print("\"{x}\"", .{&value}) catch unreachable,
+                    }
+                }
+                w.writeByte(']') catch unreachable;
+                list.end += w.end;
+                list.count += 1;
+            }
+
+            pub fn args(list: *Buffer) RowList(Item) {
+                std.debug.assert(list.count > 0);
+                list.bytes[list.end] = ']';
+                return .{ .rows = list.bytes[0 .. list.end + 1] };
+            }
+        };
     };
 }
 
-pub fn isSetWrite(comptime S: type) bool {
-    return @hasDecl(S, "made_from") and @TypeOf(S.made_from) == SetSpec and S == SetWrite(S.made_from);
+fn rowKind(comptime name: []const u8, comptime Field: type) enum { number, session, binary } {
+    if (std.mem.eql(u8, name, "session") and Field == change_ring.Id) return .session;
+    if (Field == u64 or Field == i64) return .number;
+    if (@typeInfo(Field) == .array and @typeInfo(Field).array.child == u8) return .binary;
+    @compileError("unsupported @rows column " ++ name ++ ": " ++ @typeName(Field));
+}
+
+fn isRowList(comptime Args: type) bool {
+    return Args != void and @hasDecl(Args, "Row") and Args == RowList(Args.Row);
+}
+
+fn rowMarker(comptime Args: type) ?ExpressionMarker {
+    @setEvalBranchQuota(100_000);
+    if (!isRowList(Args)) return null;
+    const fields = @typeInfo(Args.Row).@"struct";
+    var sqlite: []const u8 = "";
+    var mysql: []const u8 = "";
+    var columns: []const u8 = "";
+    var binary = false;
+    for (fields.field_names, fields.field_types, 0..) |name, Field, i| {
+        const sep = if (i == 0) "" else ",";
+        const path = std.fmt.comptimePrint("'$[{d}]'", .{i});
+        const kind = rowKind(name, Field);
+        const sql_type = switch (kind) {
+            .number => if (Field == u64) "BIGINT UNSIGNED" else "BIGINT",
+            .session => std.fmt.comptimePrint("VARBINARY({d})", .{@sizeOf(Field)}),
+            .binary => std.fmt.comptimePrint("VARBINARY({d})", .{2 * @sizeOf(Field)}),
+        };
+        columns = columns ++ sep ++ name ++ " " ++ sql_type ++ " PATH " ++ path;
+        const extract = "json_extract(value," ++ path ++ ")";
+        binary = binary or kind == .binary;
+        sqlite = sqlite ++ sep ++ (if (kind == .binary) "unhex(" ++ extract ++ ")" else extract) ++ " AS " ++ name;
+        mysql = mysql ++ sep ++ (if (kind == .binary) "UNHEX(" ++ name ++ ") AS " ++ name else name);
+    }
+    const relation = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(" ++ columns ++ "))";
+    return .{
+        .name = "rows",
+        .arity = 1,
+        .sqlite = "(SELECT " ++ sqlite ++ " FROM json_each(" ++ arg_a ++ "))",
+        .mysql = if (binary) "(SELECT " ++ mysql ++ " FROM " ++ relation ++ " j)" else relation,
+    };
 }
 
 pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
@@ -423,8 +463,8 @@ pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
         @setEvalBranchQuota(1_000_000);
         const parsed = accepted(.read, S.text, S.Args, S.Row, false);
         const root = parsed.statement.select.first;
-        if (root.sources.len < 2 or !std.mem.eql(u8, root.sources[0].table, "@keys"))
-            @compileError("a plan reads one relation rooted at @keys: " ++ S.text);
+        if (root.sources.len < 2 or !std.mem.eql(u8, root.sources[0].table, "@rows"))
+            @compileError("a plan reads one relation rooted at @rows: " ++ S.text);
         if (!pinsOneRow(root, 0)) @compileError("a plan joins at most one row per input key: " ++ S.text);
         const ordinal = root.results[0].value;
         if (parsed.uses[0] != 1 or ordinal != .column or !std.mem.eql(u8, ordinal.column.table orelse "", root.sources[0].alias) or !std.mem.eql(u8, ordinal.column.name, "id"))
@@ -435,7 +475,8 @@ pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
         }
         const reads = footprint(S);
         for (writes) |W| {
-            if (!isSetWrite(W)) @compileError("plan writes are generated set statements");
+            if (!isRowList(W.Args) or W.expect != .counted or W.expect.counted.otherwise != error.SetCountMiss)
+                @compileError("plan writes count their @rows: " ++ W.text);
             const target = footprint(W)[0];
             if (!target.key and target.owner != .interned) @compileError("a plan writes by Session key: " ++ W.text);
             for (reads) |read| {
@@ -466,8 +507,8 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
             .at_most => |max| Rows(Row, max),
             .each => void,
         };
-        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args)));
-        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(spec.sql, parsed.?.roles);
+        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(spec.sql, Args));
+        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(spec.sql, parsed.?.roles, Args);
         pub const uses_now = facts.uses_now;
         pub const single_row = facts.single_row;
         pub const simple = facts.simple;
@@ -483,7 +524,7 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
 
 fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
     const written = comptime stamped(.mysql, spec.sql);
-    const written_sqlite = comptime stamped(.sqlite, spec.sql);
+    const written_sqlite = comptime stamped(.sqlite, sqliteColumns(spec));
     const hit = comptime tableHit(table, .write, spec.sql, spec.Args, void, false);
     const parsed: ?Parsed = comptime if (hit == null) accepted(.write, written, spec.Args, void, false) else null;
     const facts: Facts = comptime if (hit) |found| found.facts else factsOf(parsed.?);
@@ -498,8 +539,8 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const expect = spec.expect;
         pub const guarded = facts.shape != .insert_row;
         pub const bound_columns = facts.bound;
-        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(written_sqlite, fieldCount(Args)));
-        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(written, parsed.?.roles);
+        pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(written_sqlite, Args));
+        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(written, parsed.?.roles, Args);
         pub const uses_now = facts.uses_now;
         pub const sqlite_uses_now = marksNow(written_sqlite);
         pub const simple = facts.simple;
@@ -546,12 +587,6 @@ pub const Touch = struct {
 pub fn footprint(comptime S: type) []const Touch {
     comptime {
         @setEvalBranchQuota(5000 * S.text.len + 1_000_000);
-        if (isSetWrite(S)) return &.{.{
-            .table = S.target,
-            .owner = schema.ownerOf(S.target),
-            .write = true,
-            .key = S.made_from == .update and schema.owningColumn(S.target) != null,
-        }};
         const parsed = switch (parse(S.text)) {
             .refused => |message| @compileError(message),
             .accepted => |accepted_parse| accepted_parse,
@@ -574,6 +609,7 @@ pub fn footprint(comptime S: type) []const Touch {
         var result: []const Touch = &touches;
         if (S.kind == .write) {
             var written: Touch = .{ .table = target, .owner = schema.ownerOf(target), .write = true };
+            written.key = writesByKey(parsed);
             const named = distinct(parsed.sessions);
             if (named.len == 1) written.seeds[named[0]] = true;
             result = .{written} ++ result;
@@ -692,7 +728,7 @@ fn ownerEquates(comptime queries: []const Query, comptime refs: []const Ref, com
                 const partner = resolve(queries, ref.query, other) orelse continue;
                 if (partner.query == ref.query and partner.source == ref.source) continue;
                 const source = queries[partner.query].sources[partner.source];
-                if (std.mem.eql(u8, source.table, "@keys")) {
+                if (std.mem.eql(u8, source.table, "@keys") or std.mem.eql(u8, source.table, "@rows")) {
                     if (std.mem.eql(u8, other.name, "session")) tie.keyed = true;
                     continue;
                 }
@@ -779,6 +815,23 @@ test "a write names the table it writes" {
     try std.testing.expectEqualStrings("session", comptime targetOf("UPDATE session SET head=?1"));
     try std.testing.expectEqualStrings("admission", comptime targetOf("DELETE FROM admission WHERE admission_id=?1"));
     try std.testing.expectEqualStrings("", comptime targetOf("SELECT 1"));
+}
+
+fn sqliteColumns(comptime spec: WriteSpec) []const u8 {
+    @setEvalBranchQuota(100_000);
+    if (!isRowList(spec.Args)) return spec.sql;
+    const tokens = tokenize(spec.sql);
+    const skips = switch (insertSkips(.sqlite, tokens)) {
+        .refused => |message| @compileError(message ++ ": " ++ spec.sql),
+        .skips => |found| found,
+    };
+    var text: []const u8 = "";
+    var start: usize = 0;
+    for (skips) |skip| {
+        text = text ++ spec.sql[start..tokens[skip[0]].start];
+        start = endOf(tokens[skip[1] - 1]);
+    }
+    return text ++ spec.sql[start..];
 }
 
 fn stamped(comptime dialect: Dialect, comptime sql: []const u8) []const u8 {
@@ -1385,6 +1438,7 @@ fn signature(comptime kind: StatementKind, comptime Args: type, comptime Row: ty
     comptime {
         var text: []const u8 = (if (kind == .read) "r" else "w") ++ (if (compound) "1" else "0") ++ ":";
         for (@typeInfo(Args).@"struct".field_types) |Field| text = text ++ (if (Field == SessionHead) "H" else ".");
+        if (rowMarker(Args)) |marker_spec| text = text ++ std.fmt.comptimePrint("{x}", .{std.hash.Wyhash.hash(0, marker_spec.mysql)});
         if (Row != void) {
             text = text ++ ":";
             const info = @typeInfo(Row).@"struct";
@@ -1568,7 +1622,7 @@ pub fn isStatement(comptime S: type) bool {
         if (@TypeOf(S.kind) != StatementKind) return false;
         return switch (S.kind) {
             .read => if (@TypeOf(S.made_from) == ReadSpec) S == Read(S.made_from) else @TypeOf(S.made_from) == PageSpec and S == Page(S.made_from),
-            .write => isSetWrite(S) or (@TypeOf(S.made_from) == WriteSpec and S == Write(S.made_from)),
+            .write => @TypeOf(S.made_from) == WriteSpec and S == Write(S.made_from),
         };
     }
 }
@@ -1632,6 +1686,16 @@ fn check(comptime kind: StatementKind, comptime sql: []const u8, comptime Args: 
         if (kind == .write and parsed.statement == .select) return .{ .refused = "rsql: a write is an INSERT, UPDATE or DELETE" };
         if (compoundError(kind, parsed, compound)) |message| return .{ .refused = message };
         if (parameterError(parsed.uses, Args)) |message| return .{ .refused = message };
+        const list = rowSource(parsed.statement, parsed.queries);
+        if ((list != null) != isRowList(Args)) return .{ .refused = "rsql: @rows binds a RowList" };
+        if (list) |source| {
+            if (parsed.uses[0] != 1) return .{ .refused = "rsql: @rows binds its argument once" };
+            const alias = parsed.queries[source.query].sources[source.source].alias;
+            for (parsed.columns) |column| {
+                if (std.mem.eql(u8, column.table orelse "", alias) and !@hasField(Args.Row, column.name))
+                    return .{ .refused = "rsql: no @rows column named " ++ column.name };
+            }
+        }
         const refusal: ?[]const u8 = switch (kind) {
             .read => if (readSessionError(parsed, Args)) |message| message else rowError(parsed.statement.select.first, Row),
             .write => sessionError(parsed, Args),
@@ -1655,6 +1719,7 @@ fn parseAs(comptime sql: []const u8, comptime fixture: bool) Checked {
         if (!fixture) p.bindRoles(statement, &roles) catch return .{ .refused = p.message };
         return .{ .accepted = .{
             .roles = roles,
+            .columns = p.columns,
             .statement = statement,
             .uses = p.uses,
             .sessions = p.sessions,
@@ -1666,7 +1731,41 @@ fn parseAs(comptime sql: []const u8, comptime fixture: bool) Checked {
     }
 }
 
+fn rowSource(comptime statement: Statement, comptime queries: []const Query) ?Ref {
+    const root = switch (statement) {
+        .select => |select| select.first.query,
+        .insert => |insert| if (insert.values == .select) insert.values.select.first.query else return null,
+        .update => |update| update.query,
+        .delete => return null,
+    };
+    const q = queryAt(queries, root);
+    const sources = queries[q].sources;
+    const index = if (statement == .update) 1 else 0;
+    if (sources.len <= index or !std.mem.eql(u8, sources[index].table, "@rows")) return null;
+    return .{ .query = q, .source = index };
+}
+
+fn writesByKey(comptime parsed: Parsed) bool {
+    const list = rowSource(parsed.statement, parsed.queries) orelse return false;
+    switch (parsed.statement) {
+        .update => {
+            const refs = tableRefs(parsed.queries);
+            return ownerTies(parsed.queries, refs, null).keyed[refIndex(refs, .{ .query = list.query, .source = 0 })];
+        },
+        .insert => |insert| {
+            const owner = schema.owningColumn(insert.table) orelse return false;
+            const at = (sessionSlot(insert.columns, owner) catch return false) orelse return false;
+            const core = insert.values.select.first;
+            return at < core.results.len and names(core.results[at].value, core.sources, list.source, "session");
+        },
+        else => return false,
+    }
+}
+
 fn unsimpleOf(comptime statement: Statement, comptime queries: []const Query) ?[]const u8 {
+    if (queries.len == 1) if (rowSource(statement, queries)) |fixed| {
+        if (pinsOneRow(queries[0], fixed.source)) return null;
+    };
     const own: usize = switch (statement) {
         .select => |select| if (select.compound) return "a compound SELECT" else 1,
         .insert => |insert| if (insert.values == .select) return "an INSERT ... SELECT" else 0,
@@ -1794,6 +1893,7 @@ const Roles = [max_parameters]Role;
 const Operand = struct { query: usize, column: Column, parameter: usize };
 
 const Parsed = struct {
+    columns: []const Column,
     roles: Roles,
     statement: Statement,
     uses: [max_parameters]usize,
@@ -2074,8 +2174,13 @@ const Parser = struct {
                 assigned = assigned ++ .{column};
                 if (!p.acceptSymbol(",")) break;
             }
+            var sources = writtenTable(target);
+            if (p.accept("FROM")) {
+                if (!std.mem.eql(u8, p.peek().text, "@rows")) return p.refuse("@rows");
+                sources = sources ++ .{try p.keyList(.cross)};
+            }
             const where = try p.writtenWhere();
-            p.close(opened, writtenTable(target), where);
+            p.close(opened, sources, where);
             break :update .{ .update = .{ .table = target, .assigned = assigned, .values = values, .where = where, .query = opened.id } };
         } else if (p.accept("DELETE")) delete: {
             try p.expect("FROM");
@@ -2208,7 +2313,7 @@ const Parser = struct {
     }
 
     fn source(p: *Parser, join: Join) Refused!Source {
-        if (p.peek().kind == .marker and std.mem.eql(u8, p.peek().text, "@keys")) return p.keyList(join);
+        if (p.peek().kind == .marker and (std.mem.eql(u8, p.peek().text, "@keys") or std.mem.eql(u8, p.peek().text, "@rows"))) return p.keyList(join);
         const written = try p.name();
         const defined = for (p.defined) |each| {
             if (std.mem.eql(u8, each, written)) break true;
@@ -2229,16 +2334,16 @@ const Parser = struct {
     }
 
     fn keyList(p: *Parser, join: Join) Refused!Source {
-        _ = p.next();
+        const list_name = p.next().text;
         try p.expectSymbol("(");
         const token = p.next();
-        if (token.kind != .parameter) return p.refuseWith("rsql: @keys takes one parameter, ?k, a JSON array of [id, session] pairs");
+        if (token.kind != .parameter) return p.refuseWith("rsql: " ++ list_name ++ " takes one JSON parameter");
         const k = try p.parameter(token);
         try p.expectSymbol(")");
         p.keys = p.keys ++ .{k};
         const alias = if (p.accept("AS")) try p.name() else try p.name();
         const on: ?Expr = if (p.accept("ON")) try p.expr() else null;
-        return .{ .table = "@keys", .alias = alias, .defined = true, .join = join, .on = on };
+        return .{ .table = list_name, .alias = alias, .defined = true, .join = join, .on = on };
     }
 
     fn expr(p: *Parser) Refused!Expr {
@@ -2618,6 +2723,14 @@ fn sessionError(comptime parsed: Parsed, comptime Args: type) ?[]const u8 {
             .select => unreachable,
             inline else => |written| written.table,
         };
+        if (rowSource(parsed.statement, parsed.queries) != null) {
+            if (parsed.statement == .insert and schema.ownerOf(table) == .interned) return null;
+            if (!writesByKey(parsed)) return "rsql: a set write pins its owning Session to @rows.session";
+            if (parsed.statement == .update) for (parsed.statement.update.assigned) |name| {
+                for (schema.sessionColumns(table)) |column| if (std.mem.eql(u8, name, column)) return "rsql: a set update cannot move a Session";
+            };
+            return null;
+        }
         const fields = @typeInfo(Args).@"struct".field_types;
         const heads = sessionFields(Args).len;
         if (!schema.carriesSessions(table)) {
@@ -2870,7 +2983,7 @@ fn returnsOneRow(comptime select: Select) bool {
     }
 }
 
-fn pinsOneRow(comptime core: Core, comptime fixed_source: ?usize) bool {
+fn pinsOneRow(comptime core: anytype, comptime fixed_source: ?usize) bool {
     comptime {
         @setEvalBranchQuota(100_000);
         const Term = struct { condition: Expr, only: ?usize };
@@ -2927,7 +3040,7 @@ fn names(comptime side: Expr, comptime sources: []const Source, comptime index: 
     return if (side.column.table) |table| std.mem.eql(u8, table, sources[index].alias) else sources.len == 1;
 }
 
-fn renderStatement(comptime sql: []const u8, comptime arguments: usize) [:0]const u8 {
+fn renderStatement(comptime sql: []const u8, comptime Args: type) [:0]const u8 {
     comptime {
         @setEvalBranchQuota(200 * sql.len + 10_000 + schema.objects_quota);
         var pieces: [3 * std.mem.countScalar(u8, sql, '@') + 1][]const u8 = undefined;
@@ -2946,9 +3059,19 @@ fn renderStatement(comptime sql: []const u8, comptime arguments: usize) [:0]cons
             const name_end = wordEnd(sql, index + 1);
             const name = sql[index + 1 .. name_end];
             if (std.mem.eql(u8, name, "now")) {
-                pieces[count..][0..2].* = .{ sql[start..index], std.fmt.comptimePrint("?{d}", .{arguments + 1}) };
+                pieces[count..][0..2].* = .{ sql[start..index], std.fmt.comptimePrint("?{d}", .{fieldCount(Args) + 1}) };
                 count += 2;
                 index = name_end;
+                start = index;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "rows")) {
+                const close = closingParenthesis(sql, name_end);
+                const relation = rowMarker(Args).?.sqlite;
+                const slot = std.mem.indexOfScalar(u8, relation, arg_a[0]).?;
+                pieces[count..][0..2].* = .{ sql[start..index], relation[0..slot] ++ sql[name_end + 1 .. close] ++ relation[slot + 1 ..] };
+                count += 2;
+                index = close + 1;
                 start = index;
                 continue;
             }
@@ -3040,12 +3163,6 @@ const expression_markers = [_]ExpressionMarker{
         .arity = 1,
         .sqlite = "(SELECT json_extract(value,'$[0]') AS id,json_extract(value,'$[1]') AS session FROM json_each(" ++ arg_a ++ "))",
         .mysql = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(id BIGINT UNSIGNED PATH '$[0]',session VARBINARY(64) PATH '$[1]'))",
-    },
-    .{
-        .name = "digests",
-        .arity = 1,
-        .sqlite = "(SELECT json_extract(value,'$[0]') AS id,json_extract(value,'$[1]') AS digest FROM json_each(" ++ arg_a ++ "))",
-        .mysql = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(id BIGINT UNSIGNED PATH '$[0]',digest VARBINARY(64) PATH '$[1]'))",
     },
     .{ .name = "json_int", .arity = 2, .sqlite = "json_extract(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_VALUE(" ++ arg_a ++ "," ++ arg_b ++ " RETURNING UNSIGNED)" },
     .{ .name = "json_length", .arity = 2, .sqlite = "json_array_length(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_LENGTH(" ++ arg_a ++ "," ++ arg_b ++ ")" },
@@ -3154,31 +3271,44 @@ pub const Template = struct {
 pub const MysqlRendering = union(enum) { refused: []const u8, rendered: Template };
 
 fn mysqlTemplate(comptime text: []const u8) Template {
-    return typedTemplate(text, @splat(.unknown));
+    return typedTemplate(text, @splat(.unknown), void);
 }
 
-fn typedTemplate(comptime text: []const u8, comptime roles: Roles) Template {
-    return switch (comptime renderMysqlWithRoles(text, roles)) {
+fn typedTemplate(comptime text: []const u8, comptime roles: Roles, comptime Args: type) Template {
+    return switch (comptime renderMysqlWithRoles(text, roles, rowMarker(Args))) {
         .refused => |message| @compileError(message ++ ": " ++ text),
         .rendered => |template| template,
     };
 }
 
 pub fn mysqlRendering(comptime text: []const u8) MysqlRendering {
-    return renderMysqlWithRoles(text, @splat(.unknown));
+    return renderMysqlWithRoles(text, @splat(.unknown), null);
 }
 
-fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles) MysqlRendering {
+fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles, comptime rows: ?ExpressionMarker) MysqlRendering {
     comptime {
         @setEvalBranchQuota(200 * text.len + 10_000);
         if (portabilityError(text, reserved_names_checked)) |message| return .{ .refused = message };
         const tokens = tokenize(text);
-        const skips = switch (lackedByMysql(tokens)) {
+        const skips = switch (insertSkips(.mysql, tokens)) {
             .refused => |message| return .{ .refused = message },
             .skips => |found| found,
         };
-        var renderer: MysqlRenderer = .{ .roles = roles, .text = text, .tokens = tokens, .skips = skips };
-        renderer.range(0, tokens.len) catch return .{ .refused = renderer.message };
+        var renderer: MysqlRenderer = .{ .roles = roles, .rows = rows, .text = text, .tokens = tokens, .skips = skips };
+        if (rows != null and tokens[0].is("UPDATE")) {
+            const from = for (tokens, 0..) |token, i| {
+                if (token.is("FROM")) break i;
+            } else return .{ .refused = "an @rows update joins its list" };
+            const where = for (tokens[from..], from..) |token, i| {
+                if (token.is("WHERE")) break i;
+            } else return .{ .refused = "an @rows update names its key" };
+            renderer.emit("UPDATE " ++ tokens[1].text ++ " JOIN ");
+            renderer.range(from + 1, where) catch return .{ .refused = renderer.message };
+            renderer.emit(" ON ");
+            renderer.range(where + 1, tokens.len) catch return .{ .refused = renderer.message };
+            renderer.emit(" ");
+            renderer.range(2, from) catch return .{ .refused = renderer.message };
+        } else renderer.range(0, tokens.len) catch return .{ .refused = renderer.message };
         renderer.endPart();
         return .{ .rendered = .{ .parts = renderer.parts.finish(), .slots = renderer.slots.finish() } };
     }
@@ -3198,7 +3328,6 @@ const functions = [_]struct { name: []const u8, arguments: ?usize, mysql: []cons
     .{ .name = "row_number", .arguments = 0, .mysql = "row_number" },
     .{ .name = "sum", .arguments = 1, .mysql = "sum" },
     .{ .name = "substr", .arguments = 3, .mysql = "SUBSTRING" },
-    .{ .name = "unhex", .arguments = 1, .mysql = "UNHEX" },
     .{ .name = "zeroblob", .arguments = 1, .mysql = "REPEAT", .leading = "X'00'," },
 };
 
@@ -3233,21 +3362,30 @@ pub fn expressionError(comptime text: []const u8, comptime bytes_columns: []cons
     }
 }
 
-fn lackedByMysql(comptime tokens: []const Token) union(enum) { refused: []const u8, skips: []const [2]usize } {
+fn insertSkips(comptime dialect: Dialect, comptime tokens: []const Token) union(enum) { refused: []const u8, skips: []const [2]usize } {
     comptime {
         if (tokens.len < 4 or !tokens[0].is("INSERT") or !tokens[1].is("INTO") or !tokens[3].isSymbol("(")) return .{ .skips = &.{} };
         const close = closingToken(tokens, 3, tokens.len) orelse return .{ .skips = &.{} };
         const columns = argumentRanges(tokens, 3, close);
         var lacked: []const usize = &.{};
         for (columns, 0..) |column, position| {
-            if (column[1] == column[0] + 1 and schema.lacks(.mysql, tokens[2].text, tokens[column[0]].text)) lacked = lacked ++ .{position};
+            if (column[1] == column[0] + 1 and schema.lacks(dialect, tokens[2].text, tokens[column[0]].text)) lacked = lacked ++ .{position};
         }
         if (lacked.len == 0) return .{ .skips = &.{} };
-        const refused = "rsql: an INSERT names a column MySQL's schema lacks, so it writes one row of VALUES";
-        if (close + 2 >= tokens.len or !tokens[close + 1].is("VALUES") or !tokens[close + 2].isSymbol("(")) return .{ .refused = refused };
-        const values_close = closingToken(tokens, close + 2, tokens.len) orelse return .{ .refused = refused };
-        if (values_close != tokens.len - 1) return .{ .refused = refused };
-        const values = argumentRanges(tokens, close + 2, values_close);
+        const refused = "rsql: an INSERT with engine-specific columns uses VALUES or SELECT from @rows";
+        if (close + 2 >= tokens.len) return .{ .refused = refused };
+        const values = if (tokens[close + 1].is("SELECT")) selected: {
+            for (tokens[close + 2 ..], close + 2..) |token, i| {
+                if (token.is("FROM") and i + 1 < tokens.len and std.mem.eql(u8, tokens[i + 1].text, "@rows"))
+                    break :selected argumentRanges(tokens, close + 1, i);
+            }
+            return .{ .refused = refused };
+        } else row: {
+            if (!tokens[close + 1].is("VALUES") or !tokens[close + 2].isSymbol("(")) return .{ .refused = refused };
+            const values_close = closingToken(tokens, close + 2, tokens.len) orelse return .{ .refused = refused };
+            if (values_close != tokens.len - 1) return .{ .refused = refused };
+            break :row argumentRanges(tokens, close + 2, values_close);
+        };
         if (values.len != columns.len) return .{ .refused = refused };
         if (lacked[0] == 0) return .{ .refused = "rsql: an INSERT's first column is on every engine" };
         var skips: []const [2]usize = &.{};
@@ -3275,6 +3413,7 @@ fn inIndexMysql(comptime alias: []const u8, comptime index: schema.Index) []cons
 }
 
 const MysqlRenderer = struct {
+    rows: ?ExpressionMarker,
     roles: Roles,
     text: []const u8,
     tokens: []const Token,
@@ -3389,7 +3528,7 @@ const MysqlRenderer = struct {
             try r.after(arguments);
             return end + 1;
         }
-        const kind = expressionMarker(name) orelse return r.refuse("rsql: unknown marker @" ++ name);
+        const kind = (if (std.mem.eql(u8, name, "rows")) r.rows else expressionMarker(name)) orelse return r.refuse("rsql: unknown marker @" ++ name);
         if (arguments.len != kind.arity) return r.refuse(std.fmt.comptimePrint("rsql: @{s} takes {d} arguments", .{ name, kind.arity }));
         var from: usize = 0;
         for (kind.mysql, 0..) |byte, index| {
@@ -4065,7 +4204,7 @@ test "MySQL's INSERT leaves out the columns only other engines have, with their 
     try std.testing.expectEqualStrings("INSERT INTO content(content_id,private) VALUES(1,0)", comptime mysqlRendering("INSERT INTO content(content_id,payload,private) VALUES(1,X'00',0)").rendered.parts[0]);
     try std.testing.expectEqualStrings("INSERT INTO content(content_id) VALUES(1)", comptime mysqlRendering("INSERT INTO content(content_id,payload) VALUES(1,X'')").rendered.parts[0]);
     try std.testing.expectEqualStrings(
-        "rsql: an INSERT names a column MySQL's schema lacks, so it writes one row of VALUES",
+        "rsql: an INSERT with engine-specific columns uses VALUES or SELECT from @rows",
         comptime mysqlRendering("INSERT INTO content(content_id,payload) SELECT content_id,X'' FROM content").refused,
     );
     try std.testing.expectEqualStrings("rsql: an INSERT's first column is on every engine", comptime mysqlRendering("INSERT INTO content(payload,content_id) VALUES(X'',1)").refused);
@@ -5324,8 +5463,31 @@ test "a cohort member writes only its own Session's rows of the tables it names,
     }
 }
 
+test "SH-205 plan rows keep the action key separate from the ordinal and pin each write to its Session" {
+    const actions = Read(.{
+        .sql = "SELECT k.id,a.action_id FROM @rows(?1) k JOIN action_operation a ON a.session_ref=k.session AND a.action_id=k.action_id",
+        .Args = RowList(struct { id: u64, session: change_ring.Id, action_id: u64 }),
+        .Row = struct { id: u64, action_id: u64 },
+        .cardinality = .{ .at_most = HeadsRead.capacity },
+    });
+    const Update = RowList(struct { session: change_ring.Id, action_id: u64, attempt: u64 });
+    const update = "UPDATE action_operation SET attempt_ordinal=r.attempt FROM @rows(?1) r WHERE action_operation.action_id=r.action_id";
+    const guarded = Write(.{
+        .sql = update ++ " AND action_operation.session_ref=r.session",
+        .Args = Update,
+        .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+    });
+    comptime checkPlanRead(actions, .{guarded});
+    try std.testing.expect(comptime footprint(guarded)[0].key);
+    try std.testing.expectEqualStrings("rsql: a set write pins its owning Session to @rows.session", comptime statementError(.write, update, Update, void).?);
+    try std.testing.expectEqualStrings("rsql: no @rows column named other", comptime statementError(.write, update ++ " AND action_operation.session_ref=r.other", Update, void).?);
+    var list: actions.Args.Buffer = .{};
+    list.add(.{ .id = 0, .session = "012345".*, .action_id = 42 });
+    try std.testing.expectEqualStrings("[[0,\"012345\",42]]", list.args().rows);
+}
+
 test "SH-205 a plan rejects a fan-out even when the join is pinned by Session" {
-    const root = "SELECT k.id FROM @keys(?1) k JOIN session s ON s.session_ref=k.session";
+    const root = "SELECT k.id FROM @rows(?1) k JOIN session s ON s.session_ref=k.session";
     const one = comptime parse(root ++ " LEFT JOIN session_state x ON x.session_ref=s.session_ref").accepted.statement.select.first;
     const many = comptime parse(root ++ " LEFT JOIN session_inbox i ON i.target_ref=s.session_ref").accepted.statement.select.first;
     try std.testing.expect(comptime pinsOneRow(one, 0));
@@ -5408,7 +5570,7 @@ test "one parameter cannot compare both exact text and content" {
 test "catalog text roles follow parameters across query scopes and rendered occurrences" {
     const sql = "SELECT s.created_seq FROM session s WHERE s.provider BETWEEN ?1 AND ?2 AND EXISTS (SELECT 1 FROM tool_record t WHERE t.name IN (?1,?3) AND @same(s.label,?4))";
     const roles = comptime parse(sql).accepted.roles;
-    const template = comptime typedTemplate(sql, roles);
+    const template = comptime typedTemplate(sql, roles, void);
     try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .exact = 0 }, .{ .exact = 1 }, .{ .exact = 0 }, .{ .exact = 2 }, .{ .argument = 3 } }), template.slots);
     try std.testing.expectEqual(Role.content, roles[3]);
 }

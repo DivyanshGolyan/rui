@@ -133,40 +133,70 @@ const TestingDating = struct {
 
 const TestingCohortDating = struct {
     pub const Read = rsql.Read(.{
-        .sql = "SELECT k.id,s.revision," ++ rsql.session_head_columns ++
-            " FROM @keys(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
-        .Args = struct { keys: []const u8 },
-        .Row = struct { id: u64, revision: u64, head: rsql.SessionHead },
+        .sql = "SELECT k.id,s.revision=k.revision AS matches," ++ rsql.session_head_columns ++
+            " FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
+        .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, revision: u64 }),
+        .Row = struct { id: u64, matches: bool, head: rsql.SessionHead },
         .cardinality = .{ .at_most = rsql.HeadsRead.capacity },
     });
     const positions = 2;
     const Payload = [@sizeOf(change_ring.Id) + @sizeOf(u64)]u8;
+    const Date = struct { session: change_ring.Id, expected_revision: u64 };
+    const Position = struct { session: change_ring.Id, previous: u64, following_position: u64 };
+    const counted: rsql.Expect = .{ .counted = .{ .otherwise = error.SetCountMiss } };
     pub const writes = .{
-        rsql.SetWrite(.{ .content = @sizeOf(Payload) }),
-        rsql.SetWrite(.{ .update = .{ .table = "session", .column = "label", .guard = "revision" } }),
-        rsql.SetWrite(.{ .update = .{ .table = "session_state", .column = "next_position", .increment = positions, .guard = "next_position" } }),
+        rsql.Write(.{
+            .sql = "INSERT INTO content(content_id,digest,byte_length,payload,head,private) SELECT r.content_id,r.digest,@octets(r.body),r.body,r.body,0 FROM @rows(?1) r",
+            .Args = rsql.RowList(struct { content_id: u64, digest: [32]u8, body: Payload }),
+            .plan_debt = .sqlite,
+            .expect = counted,
+        }),
+        rsql.Write(.{
+            .sql = "UPDATE session SET label=r.session FROM @rows(?1) r WHERE session.session_ref=r.session AND session.revision=r.expected_revision",
+            .Args = rsql.RowList(Date),
+            .expect = counted,
+        }),
+        rsql.Write(.{
+            .sql = "UPDATE session_state SET next_position=r.following_position FROM @rows(?1) r WHERE session_state.session_ref=r.session AND session_state.next_position=r.previous",
+            .Args = rsql.RowList(Position),
+            .expect = counted,
+        }),
     };
-    pub const Input = struct { session: change_ring.Id, revision: u64 = 1, expected: ?u64 = null };
+    pub const Input = struct { session: change_ring.Id, revision: u64 = 1, expected: ?u64 = null, date: bool = true };
     pub const Failure = error{ TestingFailed, SessionPositionExhausted };
-    pub const Values = struct { first: u64, digest: [32]u8 };
+    pub const Values = struct { position: Position, date: ?Date, digest: [32]u8, body: Payload };
     pub const Identities = struct { content_id: u64 };
     pub const Result = u64;
     pub const Effect = struct { session: change_ring.Id, content_id: u64 };
 
     pub fn decide(row: Read.Row, input: Input) transition.Plan(@This()).Decision {
         if (input.revision == 0) return .{ .failed = error.TestingFailed };
-        if (input.revision != row.revision) return .declined;
+        if (!row.matches) return .declined;
         var claim: store_access.Positions = .{ .head = row.head };
         const first = claim.take(positions) catch |err| return .{ .failed = err };
         if (input.expected) |expected| if (first != expected) return .declined;
+        const payload = body(input.session, first);
+        return .{ .proceed = .{
+            .position = .{ .session = input.session, .previous = first, .following_position = first + claim.taken },
+            .date = if (input.date) .{ .session = input.session, .expected_revision = input.revision } else null,
+            .digest = protocol.contentDigest(&payload),
+            .body = payload,
+        } };
+    }
+
+    fn body(session: change_ring.Id, first: u64) Payload {
         var payload: Payload = undefined;
-        @memcpy(payload[0..input.session.len], &input.session);
-        std.mem.writeInt(u64, payload[input.session.len..], first, .little);
-        return .{ .proceed = .{ .first = first, .digest = protocol.contentDigest(&payload) } };
+        @memcpy(payload[0..session.len], &session);
+        std.mem.writeInt(u64, payload[session.len..], first, .little);
+        return payload;
+    }
+
+    pub fn rows(values: Values, ids: Identities) transition.Plan(@This()).Writes {
+        return .{ .{ .content_id = ids.content_id, .digest = values.digest, .body = values.body }, values.date, values.position };
     }
 
     pub fn result(values: Values) Result {
-        return values.first;
+        return values.position.previous;
     }
 
     pub fn effect(input: Input, ids: Identities) Effect {
@@ -189,6 +219,7 @@ fn planDatingAnswers(case: *store_testing.Case) !void {
         const session = try configureTestSession(&storage, name);
         input.* = .{ .session = session.slice()[0..input.session.len].*, .revision = revision };
     }
+    inputs[4].date = false;
     const ref: []const u8 = &inputs[0].session;
     const first = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{ref});
     const before = storage.identities().next.get(.content_id);
@@ -201,8 +232,14 @@ fn planDatingAnswers(case: *store_testing.Case) !void {
     try std.testing.expect(answers[3].verdict.failed == error.TestingFailed and answers[3].effect == null);
     try std.testing.expectEqual(before + 1, answers[4].effect.?.content_id);
     try std.testing.expectEqual(before + 2, storage.identities().next.get(.content_id));
+    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE label=session_ref", .{}));
+    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE label=?1", .{ref}));
     try std.testing.expectEqual(contents + 2, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
     try std.testing.expectEqual(first + T.positions, try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{ref}));
+    for ([_]usize{ 0, 4 }) |i| {
+        const payload = T.body(inputs[i].session, answers[i].verdict.committed);
+        try expectContent(&storage, .{ .length = payload.len, .digest = protocol.contentDigest(&payload) }, &payload);
+    }
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -3408,7 +3445,7 @@ test "SH-205 plan publishes nothing when the server loses the keyed read" {
 }
 
 test "SH-205 plan fits the Store scratch reservation" {
-    try std.testing.expectEqual(6320, @sizeOf(transition.Plan(TestingCohortDating)));
+    try std.testing.expectEqual(5296, @sizeOf(transition.Plan(TestingCohortDating)));
 }
 
 test "SH-205 plan retries alone and a persistent failure leaves the next group at full width" {

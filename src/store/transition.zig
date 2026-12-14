@@ -761,31 +761,13 @@ pub fn form(ready: anytype, cap: usize, credit: usize) Selection {
     return selected;
 }
 
-const KeyList = struct {
-    bytes: [2 + rsql.HeadsRead.capacity * (20 + 64 + 6)]u8 = undefined,
-    end: usize = 0,
-    count: usize = 0,
-
-    fn add(list: *KeyList, id: u64, key: []const u8) void {
-        const pair = std.fmt.bufPrint(list.bytes[list.end..], "{c}[{d},\"{s}\"]", .{ @as(u8, if (list.count == 0) '[' else ','), id, key }) catch unreachable;
-        list.end += pair.len;
-        list.count += 1;
-    }
-
-    fn json(list: *KeyList) []const u8 {
-        std.debug.assert(list.count > 0);
-        list.bytes[list.end] = ']';
-        return list.bytes[0 .. list.end + 1];
-    }
-};
-
 pub fn Plan(comptime T: type) type {
     comptime {
         rsql.checkPlanRead(T.Read, T.writes);
     }
     return struct {
         const Self = @This();
-        const Writer = store_access.EdgeAccess(.write, error{SetCountMiss});
+        const Writer = store_access.AccessOn(pathOf(T), .write, error{SetCountMiss});
         const Failure = T.Failure || error{ InvalidSession, SetCountMiss, StatementFailed };
         pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure };
         pub const Answer = struct {
@@ -806,23 +788,38 @@ pub fn Plan(comptime T: type) type {
         rows: T.Read.Result,
         found: [rsql.HeadsRead.capacity]?*const T.Read.Row,
         answers: [rsql.HeadsRead.capacity]Answer,
-        lists: [T.writes.len]KeyList,
+        lists: Lists,
+
+        const Lists = blk: {
+            var types: [T.writes.len]type = undefined;
+            for (T.writes, &types) |S, *List| List.* = S.Args.Buffer;
+            break :blk @Tuple(&types);
+        };
+        pub const Writes = blk: {
+            var types: [T.writes.len]type = undefined;
+            for (T.writes, &types) |S, *Row| Row.* = ?S.Args.Row;
+            break :blk @Tuple(&types);
+        };
 
         fn read(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, writer: *Writer) !void {
-            var keys: KeyList = .{};
+            var keys: T.Read.Args.Buffer = .{};
             for (inputs, 0..) |input, i| {
                 plan.answers[i] = .{ .verdict = .gone };
                 if (!@import("../session_id.zig").valid(&input.session)) {
                     plan.answers[i].verdict = .{ .failed = error.InvalidSession };
                     continue;
                 }
-                keys.add(i, &input.session);
+                var key: T.Read.Args.Row = undefined;
+                inline for (comptime std.meta.fieldNames(T.Read.Args.Row)) |name| {
+                    @field(key, name) = if (comptime std.mem.eql(u8, name, "id")) i else @field(input, name);
+                }
+                keys.add(key);
             }
             if (keys.count == 0) return;
-            var reader = store_access.EdgeAccess(.read, error{}).open(entry);
+            var reader = store_access.AccessOn(pathOf(T), .read, error{}).open(entry);
             defer reader.deinit();
             reader.readHeadsFor(writer);
-            reader.read(T.Read, .{ .keys = keys.json() }, &plan.rows);
+            reader.read(T.Read, keys.args(), &plan.rows);
             try reader.run();
             for (plan.rows.slice()) |*row| {
                 if (row.id >= inputs.len or plan.found[row.id] != null) return error.CorruptStore;
@@ -834,7 +831,6 @@ pub fn Plan(comptime T: type) type {
         fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer) !bool {
             try plan.read(entry, inputs, writer);
             if (builtin.is_test) if (options.testing) |hook| try hook.afterRead(hook.context, entry.store, inputs);
-            var count: usize = 0;
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
                 const row = plan.found[i] orelse continue;
@@ -848,17 +844,17 @@ pub fn Plan(comptime T: type) type {
                             @field(issued, name) = try writer.identity(@field(store_core.Identity, name));
                         }
                         entry.store.touched.touch(&row.head.ref, row.head.workspace_key.get());
-                        inline for (T.writes, &plan.lists) |S, *list| switch (S.made_from) {
-                            .update => |u| list.add(if (@hasField(T.Read.Row, u.guard)) @field(row, u.guard) else @field(row.head, u.guard).get(), &row.head.ref),
-                            .content => list.add(issued.content_id, &std.fmt.bytesToHex(values.digest, .lower)),
-                        };
+                        const writes = T.rows(values, issued);
+                        inline for (writes, 0..) |item, w| if (item) |value| plan.lists[w].add(value);
                         answer.* = .{ .verdict = .{ .committed = T.result(values) }, .effect = T.effect(input, issued) };
-                        count += 1;
                     },
                 }
             }
-            if (count == 0) return false;
-            inline for (T.writes, &plan.lists) |S, *list| writer.writeCount(S, .{ .keys = list.json() }, count);
+            inline for (T.writes, 0..) |S, w| {
+                const list = &plan.lists[w];
+                if (list.count != 0) writer.writeCount(S, list.args(), list.count);
+            }
+            if (writer.phase == .lazy) return false;
             try writer.run();
             return true;
         }
@@ -872,10 +868,7 @@ pub fn Plan(comptime T: type) type {
                 const plan = entry.store.reportScratch(Self);
                 for (selected.slice(), 0..) |index, i| plan.inputs[i] = inputs[index];
                 @memset(plan.found[0..selected.len], null);
-                for (&plan.lists) |*list| {
-                    list.end = 0;
-                    list.count = 0;
-                }
+                inline for (0..T.writes.len) |w| plan.lists[w] = .{};
                 var writer = Writer.open(entry);
                 defer writer.deinit();
                 const save = plan.stage(entry, plan.inputs[0..selected.len], options, &writer) catch |err| {
