@@ -450,37 +450,44 @@ pub fn loopError(comptime S: type) ?[]const u8 {
 
 pub const cohort_shared_tables = [_][]const u8{ "content", "content_chunk" };
 
-pub fn cohortError(comptime S: type) ?[]const u8 {
+pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]const u8 {
     comptime {
         @setEvalBranchQuota(5000 * S.text.len + 1_000_000);
         const parsed = switch (parse(S.text)) {
             .refused => |message| return message,
             .accepted => |accepted_parse| accepted_parse,
         };
-        const lead = "rsql: a cohort transition touches only its own Session's rows, and this statement ";
         const shown = if (S.text.len > 160) S.text[0..160] ++ "..." else S.text;
         if (S.kind == .write) {
+            const lead = "rsql: a cohort member writes only its own Session's rows of the tables it names in writes, and this statement ";
             const table = targetOf(S.text);
             if (!schema.carriesSessions(table)) {
                 for (cohort_shared_tables) |shared| if (std.mem.eql(u8, shared, table)) return null;
                 return lead ++ "writes " ++ table ++ ", which no Session owns: " ++ shown;
             }
+            if (!inTables(written, table)) return lead ++ "writes " ++ table ++ ", which writes does not name: " ++ shown;
             if (distinct(parsed.sessions).len != 1) return lead ++ "names two Sessions: " ++ shown;
             return null;
         }
+        const lead = "rsql: another cohort member may write this table, so a member reads only its own Session's rows of it, and this statement ";
         const refs = tableRefs(parsed.queries);
-        var untied = firstUntied(parsed.queries, refs, null) orelse return null;
+        var untied = firstUntied(parsed.queries, refs, null, written) orelse return null;
         for (1..max_parameters + 1) |k| {
-            if (parsed.uses[k - 1] != 0) untied = firstUntied(parsed.queries, refs, tiedRefs(parsed.queries, k)) orelse return null;
+            if (parsed.uses[k - 1] != 0) untied = firstUntied(parsed.queries, refs, tiedRefs(parsed.queries, k), written) orelse return null;
         }
         return lead ++ "reads " ++ untied ++ " without tying it to one Session parameter: " ++ shown;
     }
 }
 
-fn firstUntied(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: ?[]const bool) ?[]const u8 {
+fn inTables(comptime tables: []const []const u8, comptime table: []const u8) bool {
+    for (tables) |named| if (std.mem.eql(u8, named, table)) return true;
+    return false;
+}
+
+fn firstUntied(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: ?[]const bool, comptime written: []const []const u8) ?[]const u8 {
     for (refs, 0..) |ref, at| {
         const source = queries[ref.query].sources[ref.source];
-        if (source.defined or !schema.carriesSessions(source.table)) continue;
+        if (source.defined or !schema.carriesSessions(source.table) or !inTables(written, source.table)) continue;
         if (tied == null or !tied.?[at]) return source.table;
     }
     return null;
@@ -4901,15 +4908,20 @@ test "the per-call loop takes a simple statement or one marked as debt, and name
     );
 }
 
-test "a cohort statement reads and writes only rows tied to one Session, apart from shared content" {
+test "a cohort member writes only its own Session's rows of the tables it names, and reads those tables only for its own Session" {
+    const written: []const []const u8 = &.{ "turn", "model_call" };
     const cases = .{
         .{ .kind = StatementKind.read, .sql = "SELECT turn_id FROM turn WHERE session_ref=?1 AND turn_id=?2", .touches = null },
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.session_ref=t.session_ref AND o.operation_id=t.operation_id WHERE t.session_ref=?1", .touches = null },
         .{ .kind = StatementKind.read, .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .touches = null },
+        .{ .kind = StatementKind.read, .sql = "SELECT action_id FROM action_operation WHERE action_id=?1", .touches = null },
+        .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN command c ON c.action_id=?2 WHERE t.session_ref=?1", .touches = null },
         .{ .kind = StatementKind.read, .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .touches = "reads turn without tying it to one Session parameter" },
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND o.session_ref=?2", .touches = "reads turn without tying it to one Session parameter" },
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t WHERE t.session_ref=?1 AND EXISTS (SELECT 1 FROM model_call o WHERE o.operation_id=t.operation_id)", .touches = "reads model_call without tying it to one Session parameter" },
+        .{ .kind = StatementKind.read, .sql = "SELECT next_position FROM session_state WHERE next_position>?1", .touches = "reads session_state without tying it to one Session parameter" },
         .{ .kind = StatementKind.write, .sql = "UPDATE turn SET outcome_at=@now WHERE turn_id=?1 AND session_ref=@session(?2)", .touches = null },
+        .{ .kind = StatementKind.write, .sql = "UPDATE action_operation SET resolved_at=@now WHERE action_id=?1 AND session_ref=@session(?2)", .touches = "writes action_operation, which writes does not name" },
         .{ .kind = StatementKind.write, .sql = "UPDATE store SET commit_seq=?1 WHERE slot=1", .touches = "writes store, which no Session owns" },
     };
     inline for (cases) |case| {
@@ -4917,7 +4929,7 @@ test "a cohort statement reads and writes only rows tied to one Session, apart f
             pub const kind = case.kind;
             pub const text = case.sql;
         };
-        const found = comptime cohortError(S);
+        const found = comptime cohortError(S, written ++ [_][]const u8{"session_state"});
         const touches: ?[]const u8 = case.touches;
         if (touches) |part| {
             try std.testing.expect(std.mem.indexOf(u8, found.?, part) != null);

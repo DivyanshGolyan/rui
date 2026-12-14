@@ -23,6 +23,13 @@ fn cohortOf(comptime T: type) Cohort {
     return if (@hasDecl(T, "cohort")) T.cohort else .alone;
 }
 
+fn writtenOf(comptime T: type) ?[]const []const u8 {
+    if (cohortOf(T) != .session) return null;
+    if (!@hasDecl(T, "writes")) @compileError(@typeName(T) ++ " runs in a cohort, so it names the tables it writes in writes");
+    const all = T.writes ++ [_][]const u8{"session_state"};
+    return all;
+}
+
 pub fn rounds(comptime spec: anytype) type {
     const names = @typeInfo(@TypeOf(spec)).@"struct".field_names;
     var values: [names.len]u8 = undefined;
@@ -83,16 +90,16 @@ fn NextOf(comptime At: type, comptime commit: Commit, comptime Result: type) typ
 }
 
 pub fn Round(comptime T: type) type {
-    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T), cohortOf(T));
+    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T), writtenOf(T));
 }
 
-fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path, comptime cohort: Cohort) type {
+fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path, comptime written: ?[]const []const u8) type {
     return struct {
         const Self = @This();
         core: *anyopaque,
 
         fn own(comptime S: type) void {
-            if (cohort == .session) if (comptime rsql.cohortError(S)) |message| @compileError(message);
+            if (written) |tables| if (comptime rsql.cohortError(S, tables)) |message| @compileError(message);
         }
 
         fn get(r: *Self) *Core(R, commit, Guards, begin, pass, path) {
@@ -335,7 +342,7 @@ pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, fau
     defer if (T.commit != .none) core.writer.deinit();
     const result = drive(T, t, &core);
     if (comptime @hasDecl(T, "failed")) if (result) |_| {} else |_| T.failed(t);
-    if (T.commit != .none) return end(T, &core, result) else return result;
+    if (T.commit != .none) return core.writer.end(core.faults, result) else return result;
 }
 
 fn drive(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
@@ -347,7 +354,7 @@ fn drive(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
             else => unreachable,
         },
         .done => |result| {
-            if (comptime round_order.ending(T.commit, .done, .none) == .abandon_then_answer) try abandon(T, core);
+            if (comptime round_order.ending(T.commit, .done, .none) == .abandon_then_answer) try core.writer.abandon(core.faults);
             return result;
         },
     };
@@ -404,14 +411,6 @@ noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T), carry: ?*store
     return T.committed(t);
 }
 
-noinline fn abandon(comptime T: type, core: *CoreFor(T)) !void {
-    try core.writer.abandon(core.faults);
-}
-
-noinline fn end(comptime T: type, core: *CoreFor(T), result: anytype) @TypeOf(result) {
-    return core.writer.end(core.faults, result);
-}
-
 fn named(comptime T: type, at: T.rounds.At, err: anytype, access: anytype) (@TypeOf(err) || T.rounds.Error) {
     if (err == error.StatementFailed) if (T.rounds.failed(at, access)) |failed| return failed;
     return err;
@@ -463,7 +462,7 @@ pub noinline fn runChained(entry: *const store_core.Entry, comptime A: type, a: 
     defer link.close();
     const driven = driveHanding(A, a, &core, B, &link);
     if (comptime @hasDecl(A, "failed")) if (driven) |_| {} else |_| A.failed(a);
-    const settled = try end(A, &core, driven);
+    const settled = try core.writer.end(core.faults, driven);
     return .{ .settled = settled, .then = if (link.handed) link.finish() else null };
 }
 
@@ -482,7 +481,7 @@ fn driveHanding(comptime A: type, a: *A, core: *CoreFor(A), comptime B: type, li
             return settled;
         },
         .done => |result| {
-            if (comptime round_order.ending(A.commit, .done, .none) == .abandon_then_answer) try abandon(A, core);
+            if (comptime round_order.ending(A.commit, .done, .none) == .abandon_then_answer) try core.writer.abandon(core.faults);
             return result;
         },
     };
@@ -547,7 +546,7 @@ fn Link(comptime B: type) type {
         fn finish(link: *Self) anyerror!B.Result {
             const result = link.drive();
             if (comptime @hasDecl(B, "failed")) if (result) |_| {} else |_| B.failed(link.b);
-            return end(B, &link.core, result);
+            return link.core.writer.end(link.core.faults, result);
         }
 
         fn drive(link: *Self) anyerror!B.Result {
@@ -560,7 +559,7 @@ fn Link(comptime B: type) type {
                     return transition_drive(B, link.b, &link.core);
                 },
                 .done => |result| {
-                    if (comptime round_order.ending(B.commit, .done, .none) == .abandon_then_answer) try abandon(B, &link.core);
+                    if (comptime round_order.ending(B.commit, .done, .none) == .abandon_then_answer) try link.core.writer.abandon(link.core.faults);
                     return result;
                 },
                 .commit => unreachable,
@@ -571,7 +570,10 @@ fn Link(comptime B: type) type {
 
 const transition_drive = drive;
 
-pub const cohort_max = 8;
+pub const cohort_max = @import("build_options").cohort_width;
+comptime {
+    if (cohort_max == 0 or cohort_max > rsql.HeadsRead.capacity) @compileError("a cohort holds 1 to rsql.HeadsRead.capacity members");
+}
 
 fn checkCohort(comptime T: type) void {
     if (cohortOf(T) != .session) @compileError(@typeName(T) ++ " runs in a cohort only once it declares cohort = .session");
@@ -591,11 +593,14 @@ pub fn Members(comptime T: type) type {
 
         inputs: [cohort_max]T.Input = undefined,
         len: u8 = 0,
+        trips: if (store_core.metrics_enabled) u64 else void = undefined,
         members: [cohort_max]T = undefined,
         readers: [cohort_max]Reader = undefined,
         asked: [cohort_max]Asked = undefined,
         carried: [cohort_max]anyerror!void = undefined,
         answers: [cohort_max]Answer = undefined,
+        sending: [cohort_max]u8 = undefined,
+        sent: usize = 0,
 
         pub fn add(self: *Self, input: T.Input) bool {
             if (self.len == cohort_max) return false;
@@ -608,6 +613,13 @@ pub fn Members(comptime T: type) type {
         pub fn answer(self: *const Self, at: usize) Answer {
             std.debug.assert(at < self.len);
             return self.answers[at];
+        }
+
+        pub fn begin(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
+            if (comptime store_core.metrics_enabled) self.trips = entry.store.metricTrips();
+            entry.store.headsRead().* = .{};
+            if (self.len > 1) entry.holdCommit();
+            self.read(entry, faults);
         }
 
         fn read(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
@@ -624,7 +636,7 @@ pub fn Members(comptime T: type) type {
             }
         }
 
-        fn settle(self: *Self, entry: *const store_core.Entry, i: usize, faults: Faults) Answer {
+        pub fn settle(self: *Self, entry: *const store_core.Entry, i: usize, faults: Faults) Answer {
             const raw: Answer = if (self.asked[i]) |next| switch (next) {
                 .round => |at| if (self.carried[i]) |_| self.finish(entry, i, at, faults) else |err| named(T, at, err, &self.readers[i]),
                 .done => |result| result,
@@ -634,7 +646,8 @@ pub fn Members(comptime T: type) type {
             return raw;
         }
 
-        fn release(self: *Self) void {
+        pub fn release(self: *Self, entry: *const store_core.Entry) void {
+            if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), self.len, self.trips);
             if (comptime @hasDecl(T, "deinit")) for (self.members[0..self.len]) |*t| t.deinit();
             for (self.readers[0..self.len]) |*reader| reader.deinit();
         }
@@ -671,40 +684,34 @@ pub fn Members(comptime T: type) type {
         }
 
         fn share(self: *Self, entry: *const store_core.Entry, from: usize, to: usize) void {
-            var at: [cohort_max]usize = undefined;
             var len: usize = 0;
             for (from..to) |i| if (self.readers[i].queued == 0) {
                 self.carried[i] = if (self.readers[i].failure) |err| err else {};
             } else {
                 self.carried[i] = {};
-                at[len] = i;
+                self.sending[len] = @intCast(i);
                 len += 1;
             };
             if (len == 0) return;
-            var sent: Carried = .{ .members = self, .at = at[0..len] };
+            self.sent = len;
             var sender: Reader = .{ .store = entry.store };
-            sender.sendCarried(.{ .context = &sent, .step = Carried.step }) catch |err| {
-                for (at[0..len]) |i| if (self.carried[i]) |_| {
+            sender.sendCarried(.{ .context = self, .step = stepSent }) catch |err| {
+                for (self.sending[0..len]) |i| if (self.carried[i]) |_| {
                     self.carried[i] = err;
                 } else |_| {};
             };
         }
 
-        const Carried = struct {
-            members: *Self,
-            at: []const usize,
-
-            fn step(context: *anyopaque) bool {
-                const sent: *Carried = @ptrCast(@alignCast(context));
-                for (sent.at) |i| {
-                    const reader = &sent.members.readers[i];
-                    const drained = reader.failure != null;
-                    sent.members.carried[i] = reader.stepCarried();
-                    if (sent.members.carried[i]) |_| {} else |_| if (!drained) return false;
-                }
-                return true;
+        fn stepSent(context: *anyopaque) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            for (self.sending[0..self.sent]) |i| {
+                const reader = &self.readers[i];
+                const drained = reader.failure != null;
+                self.carried[i] = reader.stepCarried();
+                if (self.carried[i]) |_| {} else |_| if (!drained) return false;
             }
-        };
+            return true;
+        }
 
         noinline fn step(self: *Self, entry: *const store_core.Entry, i: usize, ran: ?T.rounds.At, faults: Faults) Asked {
             var core: CoreFor(T) = undefined;
@@ -728,7 +735,7 @@ pub fn Members(comptime T: type) type {
             core.reader = &self.readers[i];
             core.writer = .openKeepingHeads(entry);
             defer core.writer.deinit();
-            return end(T, &core, drive(T, &self.members[i], &core));
+            return core.writer.end(faults, drive(T, &self.members[i], &core));
         }
     };
 }
@@ -736,8 +743,5 @@ pub fn Members(comptime T: type) type {
 pub fn applyEach(self: *Store, comptime T: type, members: *Members(T), faults: Faults) error{StoreFenced}!void {
     const entry = try store_core.enter(self, .fromControl(faults.control_trace));
     defer entry.release();
-    entry.store.headsRead().* = .{};
-    members.read(&entry, faults);
-    defer members.release();
-    for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(&entry, i, faults));
+    entry.finishCohort(T, members, faults);
 }

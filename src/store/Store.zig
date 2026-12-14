@@ -57,6 +57,7 @@ const write_batch = @import("write_batch.zig");
 const CommitCause = write_batch.CommitCause;
 const pass_plan = @import("pass_plan.zig");
 const transition = @import("transition.zig");
+const ready_set = @import("../ready_set.zig");
 const Access = store_access.Access;
 const EdgeAccess = store_access.EdgeAccess;
 const ReadAccess = reads_domain.ReadAccess;
@@ -787,6 +788,10 @@ pub const Store = struct {
 
     pub fn noteTransition(self: *Store, name: []const u8, trips_before: u64) void {
         if (self.engine == .mysql) self.engine.mysql.noteTransition(name, trips_before);
+    }
+
+    pub fn noteCohort(self: *Store, name: []const u8, members: usize, trips_before: u64) void {
+        if (self.engine == .mysql) self.engine.mysql.noteCohort(name, members, trips_before);
     }
 
     pub fn passAlone(self: *Store, alone: bool) void {
@@ -1868,12 +1873,38 @@ pub const Store = struct {
     }
 
     pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
-        return self.queue().write(admitNextBashWatched, .{ self, capacity, timeout_ms, faults, out });
+        const outs = [_]*ActionExecutionInput{out};
+        var admissions: BashAdmissions = .{ .outs = &outs };
+        self.admitBash(capacity, timeout_ms, faults, &admissions) catch |err| {
+            _ = try admissions.answers[0];
+            return err;
+        };
+        return admissions.answers[0];
     }
 
-    fn admitNextBashWatched(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+    pub const BashAdmissions = struct {
+        pub const Answer = anyerror!?ActionAttemptAdmission;
+
+        outs: []const *ActionExecutionInput,
+        answers: [transition.cohort_max]Answer = undefined,
+
+        pub fn answered(admissions: *const BashAdmissions) []const Answer {
+            return admissions.answers[0..admissions.outs.len];
+        }
+    };
+
+    pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
+        std.debug.assert(admissions.outs.len != 0 and admissions.outs.len <= transition.cohort_max);
+        return self.queue().write(admitBashWatched, .{ self, capacity, timeout_ms, faults, admissions });
+    }
+
+    fn admitBashWatched(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
+        for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
         try action_domain.validateTimeout(timeout_ms);
-        return self.bashWatchedFrom(out, try self.admitNextBashHeld(capacity, timeout_ms, faults, out));
+        try self.admitBashHeld(capacity, timeout_ms, faults, admissions);
+        for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
+            if (answer.*) |result| answer.* = self.bashWatchedFrom(out, result) else |_| {}
+        }
     }
 
     fn bashWatchedFrom(self: *Store, out: *ActionExecutionInput, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
@@ -1883,29 +1914,63 @@ pub const Store = struct {
         return result;
     }
 
-    fn admitNextBashHeld(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+    fn admitBashHeld(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         const entry = try enter(self, .none);
         defer entry.release();
-        return entry.finishTransaction(Ordinary.none, faults, admitBashPicked(&entry, capacity, timeout_ms, faults, out));
+        return entry.finish(Ordinary.none, admitBashPicked(&entry, capacity, timeout_ms, faults, admissions));
     }
 
-    fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+    fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         const store = entry.store;
         const ready = &store.identities().ready;
+        const cohort = store.reportScratch(transition.Members(action_domain.AdmitNextBash));
+        var free: [transition.cohort_max]u8 = undefined;
+        var free_len: usize = admissions.outs.len;
+        for (free[0..free_len], 0..) |*at, i| at.* = @intCast(i);
         var refreshed = false;
-        while (true) {
-            const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
-            const picks: ?action_domain.Picks = if (ready.trusted()) .{ .call = if (answers.call) |pick| pick.key else null, .declined = null } else null;
-            var admission: action_domain.AdmitNextBash = .{ .input = .{ .io = store.io, .timeout_ms = timeout_ms, .capacity = capacity, .picks = picks, .out = out } };
-            const outcome = transition.run(entry, action_domain.AdmitNextBash, &admission, faults);
-            if (!admission.missed) return outcome;
+        while (free_len != 0) {
+            var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
+            const surveyed = !ready.trusted();
+            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
+            if (run.len == 0) return;
+            cohort.* = .{};
+            for (run, free[0..run.len]) |pick, at| std.debug.assert(cohort.add(.{
+                .offer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms },
+                .io = store.io,
+                .capacity = capacity,
+                .pick = .{ .session = pick.session, .action_id = pick.key },
+            }));
+            entry.finishCohort(action_domain.AdmitNextBash, cohort, faults);
+            var missed: usize = 0;
+            for (free[0..run.len], cohort.members[0..run.len], 0..) |at, *member, i| {
+                admissions.answers[at] = cohort.answer(i);
+                if (!member.missed) continue;
+                free[missed] = at;
+                missed += 1;
+            }
+            if (missed == 0 or surveyed) return;
+            for (free[run.len..free_len]) |at| {
+                free[missed] = at;
+                missed += 1;
+            }
+            free_len = missed;
             if (refreshed) {
                 ready.distrust();
                 continue;
             }
-            try refreshStale(entry, answers.call.?.session);
+            for (cohort.members[0..run.len]) |*member| if (member.missed) try refreshStale(entry, member.input.pick.session);
             refreshed = true;
         }
+    }
+
+    fn oldestBash(entry: *const Entry, capacity: action_domain.Capacity, into: []ready_set.ActionPick) ![]ready_set.ActionPick {
+        var access: ReadAccess = .open(entry);
+        defer access.deinit();
+        var oldest: action_domain.OldestBash = undefined;
+        action_domain.queueOldestBash(&access, capacity, &oldest);
+        try access.run();
+        into[0] = action_domain.oldestBashPick(&oldest) orelse return into[0..0];
+        return into[0..1];
     }
 
     pub fn admitActionAttempt(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
@@ -3004,13 +3069,14 @@ const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
 const admission_scratch_bytes = 28448;
-const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes);
+const bash_cohort_bytes = 37696;
+const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes, bash_cohort_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
 const accepted_settlement_growth = 20184;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 28328 or scratch_bytes != admission_scratch_bytes)
+    if (@sizeOf(command_domain.Configuring) > 28328 or scratch_bytes != bash_cohort_bytes)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -3117,6 +3183,16 @@ pub const Entry = struct {
     trace: EntryTrace,
     changes: i64,
     borrowed: if (@import("builtin").is_test) bool else void,
+
+    pub fn finishCohort(entry: *const Entry, comptime T: type, members: *transition.Members(T), faults: Faults) void {
+        members.begin(entry, faults);
+        defer members.release(entry);
+        for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(entry, i, faults));
+    }
+
+    pub fn holdCommit(entry: *const Entry) void {
+        if (entry.store.engine == .mysql) entry.store.engine.mysql.state.armed = false;
+    }
 
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {
         comptime Ordinary.produced(Expected, @TypeOf(result));

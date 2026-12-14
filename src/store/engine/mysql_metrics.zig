@@ -16,10 +16,11 @@ pub const Transition = extern struct {
     trips: u64 = 0,
     in_pass: u64 = 0,
     passes: [width_buckets]u64 = @splat(0),
+    cohorts: [width_buckets]u64 = @splat(0),
 };
 
 pub const Counters = extern struct {
-    version: u64 = 4,
+    version: u64 = 5,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -35,8 +36,23 @@ pub const Counters = extern struct {
     transitions: [transition_slots]Transition = @splat(.{}),
 
     pub fn ran(self: *Counters, name: []const u8, trips: u64) void {
+        const slot = self.slotOf(name);
+        slot.runs += 1;
+        slot.trips += trips;
+        slot.in_pass += 1;
+    }
+
+    pub fn ranCohort(self: *Counters, name: []const u8, members: usize, trips: u64) void {
+        const slot = self.slotOf(name);
+        slot.runs += members;
+        slot.trips += trips;
+        slot.in_pass += members;
+        slot.cohorts[bucket(members)] += 1;
+    }
+
+    fn slotOf(self: *Counters, name: []const u8) *Transition {
         const kept = name[0..@min(name.len, name_bytes)];
-        const slot = for (&self.transitions) |*slot| {
+        return for (&self.transitions) |*slot| {
             const held = std.mem.sliceTo(&slot.name, 0);
             if (held.len == 0) {
                 @memcpy(slot.name[0..kept.len], kept);
@@ -44,9 +60,6 @@ pub const Counters = extern struct {
             }
             if (std.mem.eql(u8, held, kept)) break slot;
         } else &self.transitions[transition_slots - 1];
-        slot.runs += 1;
-        slot.trips += trips;
-        slot.in_pass += 1;
     }
 
     pub fn passed(self: *Counters, widths: std.enums.EnumArray(Width, usize)) void {
@@ -128,6 +141,24 @@ test "MySQL metrics name a transition by its declaration, keeping a generic's ar
     try std.testing.expectEqualStrings("Width", transitionName(Width));
     const name = transitionName(std.EnumArray(Width, usize));
     try std.testing.expect(std.mem.startsWith(u8, name, "EnumArray("));
+}
+
+test "MySQL metrics count a cohort's members as runs, its trips once, and its size" {
+    var counters: Counters = .{};
+    const widths: std.enums.EnumArray(Width, usize) = .init(.{ .model_completion = 0, .model_admission = 0, .bash_admission = 5 });
+    counters.ranCohort("AdmitNextBash", 5, 2);
+    counters.ranCohort("AdmitNextBash", 1, 2);
+    counters.passed(widths);
+    counters.ranCohort("AdmitNextBash", 16, 3);
+    counters.passed(widths);
+    const admit = counters.transitions[0];
+    try std.testing.expectEqual(22, admit.runs);
+    try std.testing.expectEqual(7, admit.trips);
+    try std.testing.expectEqual(1, admit.passes[6]);
+    try std.testing.expectEqual(1, admit.passes[16]);
+    try std.testing.expectEqual(1, admit.cohorts[1]);
+    try std.testing.expectEqual(1, admit.cohorts[5]);
+    try std.testing.expectEqual(1, admit.cohorts[16]);
 }
 
 test "MySQL metrics count runs and trips per transition and how many of each ran in one pass" {
