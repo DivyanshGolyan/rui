@@ -102,6 +102,7 @@ pub const Handler = struct {
 pub const Opened = struct { digest: [32]u8, at: usize, count: usize };
 const Cell = text_drag.Cell;
 const Spot = struct {
+    pinned: ?Window.PinnedText = null,
     start: resident.Point,
     end: resident.Point,
     field: ?text_drag.Field = null,
@@ -390,7 +391,10 @@ fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?Spot {
     defer scratch.deinit();
     const cells = try scratch.allocator().alloc(vaxis.Cell, self.drawn.width);
     try self.window.paintRow(cells, line, self.presentation(), scratch.allocator());
-    return self.keyed((Row{ .document = &self.window.document, .cells = cells, .line = self.window.selectionLine(self.layout(), line, self.presentation()) }).spot(col));
+    const text: Row = .{ .document = &self.window.document, .cells = cells, .line = self.window.selectionLine(self.layout(), line, self.presentation()) };
+    var result = self.keyed(text.spot(col)) orelse return null;
+    result.pinned = self.drawn.pinned.at(row);
+    return result;
 }
 
 const Hit = union(enum) {
@@ -810,7 +814,7 @@ fn releaseLink(self: *Self, ctx: *vxfw.EventContext, handler: Handler, target: ?
 
 fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, head: text_drag.Spot) !void {
     self.reveal.interrupt();
-    const selected = self.window.selection(self.drawn.pinned, anchor, head) orelse return;
+    const selected = self.window.selection(held.anchor.pinned, anchor, held.head.pinned, head) orelse return;
     const result = try self.window.extractSelection(ctx.alloc, selected, self.layout(), self.presentation(), if (held.isQuote()) .quote else .clipboard);
     if (held.quoted()) |quoted| {
         switch (result) {
@@ -949,7 +953,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 .up => if (try self.spotAt(ctx.arena, .{ .row = -1, .col = held.pointer.col })) |spot| held.follow(spot),
                 .down => if (try self.spotAt(ctx.arena, .{ .row = self.size.height, .col = held.pointer.col })) |spot| held.follow(spot),
             }
-            const selected = self.window.selection(self.drawn.pinned, anchor, self.resolved(held.head).?) orelse {
+            const selected = self.window.selection(held.anchor.pinned, anchor, held.head.pinned, self.resolved(held.head).?) orelse {
                 _ = self.cancelSelection();
                 return surface;
             };
@@ -960,7 +964,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 const cells = surface.buffer[row * self.size.width ..][0..self.size.width];
                 const grid = selecting.gridRow(self.drawn.grid, row);
                 const line = if (grid == null) self.window.selectionLine(self.layout(), position, self.presentation()) else position.offset;
-                selected.at(row).covered(Row{ .document = &self.window.document, .cells = cells, .line = line }, grid, columns);
+                selected.at(self.drawn.pinned, row).covered(Row{ .document = &self.window.document, .cells = cells, .line = line }, grid, columns);
                 selecting.highlight(cells, columns);
             }
         }
@@ -3997,6 +4001,8 @@ const SelectionWitness = struct {
         text: []const u8,
         draft: []const u8,
         highlight: []const []const u8,
+        scroll: i32 = 0,
+        reverse_highlight: ?[]const []const u8 = null,
     };
 
     fn report(view: *Self, ctx: *vxfw.EventContext, code: u8, point: Point, end: u8) !void {
@@ -4028,13 +4034,26 @@ const SelectionWitness = struct {
             const alloc = arena.allocator();
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
             input.init();
-            const initial = try testFrame(&view, alloc, width, height);
+            anchor = .{ .anchor = at };
+            var initial = try testFrame(&view, alloc, width, height);
+            if (reverse and expected.scroll != 0) {
+                view.scroll(expected.scroll);
+                _ = try testFrame(&view, alloc, width, height);
+            }
             const start = if (reverse) expected.to else expected.from;
             const end = if (reverse) expected.from else expected.to;
             try report(&view, &ctx, if (quote) 8 else 0, start, 'M');
             try report(&view, &ctx, 32, end, 'M');
+            if (expected.scroll != 0) {
+                _ = try testFrame(&view, alloc, width, height);
+                if (reverse) anchor.apply(.{ .pin = at.at }) else view.scroll(expected.scroll);
+                var baseline = view;
+                baseline.selection = null;
+                initial = try testFrame(&baseline, alloc, width, height);
+            }
             const held = try testFrame(&view, alloc, width, height);
-            for (expected.highlight, 0..) |mask, y| {
+            const masks = if (reverse) expected.reverse_highlight orelse expected.highlight else expected.highlight;
+            for (masks, 0..) |mask, y| {
                 const actual = try alloc.alloc(u8, width);
                 for (actual, 0..) |*char, x| {
                     const index = y * width + x;
@@ -4353,7 +4372,7 @@ test "FeedView semantic selection orders pinned headings and the exposed body on
         var doc: viewport.Sized(512, true) = .{};
         const lead = if (tool) fold.heading_marker ++ "Run tests\n" ++ out ++ "  Output\n" else PendingText.user_message_resume ++ "first\n";
         if (!carried) try doc.append(lead);
-        try doc.append(if (tool) out ++ "  hidden\n" ++ out ++ "  behind\n" ++ out ++ "  covered\n" ++ out ++ "  eight\n" ++ out ++ "  nine\n" else PendingText.user_message_resume ++ "hidden\ncovered\nseven\n\nnine\nten\neleven\n");
+        try doc.append(if (tool) out ++ "  hidden\n" ++ out ++ "  behind\n" ++ out ++ "  covered\n" ++ out ++ "  eight\n" ++ out ++ "  nine\n" ++ out ++ "  ten\n" ++ out ++ "  eleven\n" else PendingText.user_message_resume ++ "hidden\ncovered\nseven\n\nnine\nten\neleven\n");
         if (carried) {
             try doc.append(reset);
             try doc.append(lead);
@@ -4390,6 +4409,27 @@ test "FeedView semantic selection orders pinned headings and the exposed body on
             .text = "first\n\nnine",
             .draft = "> first\n>\n> nine\n",
             .highlight = &.{ "...............#####", "########################", "###################", "" },
+        });
+        try window.append(&.{.{ .key = .{ .position = 11 }, .text = .{ .bytes = "next\nmore\nlast\ndone\n" } }});
+        const full = "########################";
+        const original: []const []const u8 = if (tool) &.{ "#########", "########", full, full } else &.{ "...............#####", "...............#########", full, full };
+        try SelectionWitness.checkWindow(window, at, 24, 4, .{
+            .from = .{ .x = 0, .y = 0 },
+            .to = .{ .x = 23, .y = 3 },
+            .scroll = 1,
+            .text = if (tool) "Run tests\n  Output\n  eight\n  nine\n  ten" else "first\nseven\n\nnine\nten",
+            .draft = if (tool) "> Run tests\n>   Output\n>   eight\n>   nine\n>   ten\n" else "> first\n> seven\n>\n> nine\n> ten\n",
+            .highlight = if (tool) &.{ "#########", "########", full, "#####" } else &.{ "...............#####", full, full, "##################" },
+            .reverse_highlight = original,
+        });
+        try SelectionWitness.checkWindow(window, at, 24, 4, .{
+            .from = .{ .x = 0, .y = 0 },
+            .to = .{ .x = 23, .y = 3 },
+            .scroll = 100,
+            .text = if (tool) "Run tests\n  Output\n  eight\n  nine\n  ten\n  eleven\nnext\nmore\nlast\ndone" else "first\nseven\n\nnine\nten\neleven\nnext\nmore\nlast\ndone",
+            .draft = if (tool) "> Run tests\n>   Output\n>   eight\n>   nine\n>   ten\n>   eleven\n> next\n> more\n> last\n> done\n" else "> first\n> seven\n>\n> nine\n> ten\n> eleven\n> next\n> more\n> last\n> done\n",
+            .highlight = &.{ full, full, full, "####" },
+            .reverse_highlight = original,
         });
     };
 }
