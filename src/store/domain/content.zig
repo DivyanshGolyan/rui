@@ -321,7 +321,7 @@ pub const lookup_content = rsql.Read(.{
 });
 
 pub fn byDigestsSql(comptime digests: []const u8) []const u8 {
-    return "SELECT content_id,digest,byte_length,private FROM content WHERE digest IN (" ++ digests ++ ")";
+    return "SELECT content_id,digest,byte_length,private,form FROM content WHERE digest IN (" ++ digests ++ ")";
 }
 
 const insert_content = rsql.Write(.{

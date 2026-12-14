@@ -3137,6 +3137,41 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
     }.run);
 }
 
+test "direct and deferred Bash admissions refuse a reused argument stored as parts" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            for ([_]bool{ true, false }) |direct| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, "reuse", "bypass");
+                const arguments = shared_fixtures.launch_arguments;
+                try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), arguments);
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const digest: store_testing.Blob = .{ .bytes = &protocol.contentDigest(arguments) };
+                try store_testing.exec(&storage, "UPDATE content SET form=1 WHERE digest=?1", .{digest});
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND form=1", .{digest}));
+                const available = action_domain.Capacity.fromFree(1, false);
+                _ = try storage.dispatchWork(false, available);
+                var input: action_domain.ActionExecutionInput = undefined;
+                const offered = if (direct) available else action_domain.Capacity.fromFree(0, false);
+                const settled = shared_fixtures.settleLaunchCall(&storage, &tmp, model, offered, .{}, &input, false);
+                if (direct) {
+                    try std.testing.expectError(error.CorruptStore, settled);
+                } else {
+                    try std.testing.expect(try settled == null);
+                    try std.testing.expectError(error.CorruptStore, storage.admitNextBash(available, 1234, .{}, &input));
+                }
+                try std.testing.expect(storage.isFenced());
+                try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal<>0", .{}));
+            }
+        }
+    }.run);
+}
+
 test "direct and deferred Bash admissions preserve the same input and never relaunch after reopen" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

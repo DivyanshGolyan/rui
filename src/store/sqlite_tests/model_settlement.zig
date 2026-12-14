@@ -228,7 +228,7 @@ fn digestReadsForTesting(storage: *Store) [4]i64 {
         const sql = std.mem.span(slot.sql.?);
         const kind: usize = if (std.mem.startsWith(u8, sql, "SELECT item_id_digest AS digest FROM model_output_item WHERE operation_id=?1"))
             0
-        else if (std.mem.startsWith(u8, sql, "SELECT content_id,digest,byte_length,private FROM content WHERE digest IN ("))
+        else if (std.mem.startsWith(u8, sql, "SELECT content_id,digest,byte_length,private,form FROM content WHERE digest IN ("))
             2
         else
             continue;

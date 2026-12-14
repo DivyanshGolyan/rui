@@ -789,6 +789,53 @@ pub fn validateTimeout(timeout_ms: u64) error{InvalidActionTimeout}!void {
     if (timeout_ms == 0 or timeout_ms > std.math.maxInt(i64)) return error.InvalidActionTimeout;
 }
 
+pub const BashLaunch = struct {
+    binding: ActionAttemptBinding,
+    arguments: ContentReference,
+    content: u64,
+    timeout_ms: u64,
+    cutoff: u64,
+
+    pub fn of(
+        binding: ActionAttemptBinding,
+        arguments: activity_read.ProposalFieldReference,
+        content: u64,
+        form: ?u8,
+        override: ?u64,
+        default_timeout_ms: u64,
+        cutoff: u64,
+    ) error{CorruptStore}!BashLaunch {
+        if (form != @backingInt(@import("../../input_parts.zig").Form.bytes)) return error.CorruptStore;
+        return .{
+            .binding = binding,
+            .arguments = .{ .length = arguments.length, .digest = arguments.digest },
+            .content = content,
+            .timeout_ms = override orelse default_timeout_ms,
+            .cutoff = cutoff,
+        };
+    }
+
+    pub fn admit(launch: BashLaunch, input: AdmitNextBash.Input, out: *ActionExecutionInput) !ActionAttemptAdmission {
+        const offer: BashOffer = .{ .timeout_ms = input.timeout_ms, .out = out };
+        try offer.fill(input.handle, input.session, launch);
+        return offer.admission();
+    }
+};
+
+test "a Bash action launch requires bytes and preserves the certified arguments and cutoff" {
+    const binding: ActionAttemptBinding = .{ .turn_id = 3, .parent_operation_id = 5, .action_id = 7 };
+    const arguments: activity_read.ProposalFieldReference = .{ .length = 11, .digest = @splat(17) };
+    for ([_]?u64{ null, 23 }) |override| {
+        const launch = try BashLaunch.of(binding, arguments, 13, 0, override, 19, 29);
+        try std.testing.expectEqualDeep(binding, launch.binding);
+        try std.testing.expectEqualDeep(ContentReference{ .length = arguments.length, .digest = arguments.digest }, launch.arguments);
+        try std.testing.expectEqual(13, launch.content);
+        try std.testing.expectEqual(override orelse 19, launch.timeout_ms);
+        try std.testing.expectEqual(29, launch.cutoff);
+        for ([_]?u8{ null, 1, 255 }) |form| try std.testing.expectError(error.CorruptStore, BashLaunch.of(binding, arguments, 13, form, override, 19, 29));
+    }
+}
+
 pub const BashOffer = struct {
     timeout_ms: u64,
     out: *ActionExecutionInput,
@@ -798,25 +845,21 @@ pub const BashOffer = struct {
         return &offer.out.runner.bash.workspace;
     }
 
-    pub fn prepare(offer: BashOffer, io: std.Io, binding: ActionAttemptBinding, session: rsql.SessionHead, arguments: ContentReference, arguments_content: u64, override: ?u64, cutoff: u64) !void {
-        try offer.fill(try sender(io), binding, session.ref, arguments, arguments_content, override orelse offer.timeout_ms, cutoff);
-    }
-
     pub fn sender(io: std.Io) ![32]u8 {
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(io, &random);
         return std.fmt.bytesToHex(random, .lower);
     }
 
-    fn fill(offer: BashOffer, handle: [32]u8, binding: ActionAttemptBinding, session: change_ring.Id, arguments: ContentReference, arguments_content: u64, timeout: u64, cutoff: u64) !void {
+    pub fn fill(offer: BashOffer, handle: [32]u8, session: change_ring.Id, launch: BashLaunch) !void {
         const out = offer.out;
-        out.binding = binding;
+        out.binding = launch.binding;
         try out.session.set(&session);
         try out.sender_handle.set(&handle);
-        out.arguments = arguments;
-        out.timeout_ms = timeout;
-        out.runner.bash.watch = .{ .cutoff = cutoff, .session = session };
-        out.runner.bash.arguments = .{ .content_id = arguments_content, .reference = arguments };
+        out.arguments = launch.arguments;
+        out.timeout_ms = launch.timeout_ms;
+        out.runner.bash.watch = .{ .cutoff = launch.cutoff, .session = session };
+        out.runner.bash.arguments = .{ .content_id = launch.content, .reference = launch.arguments };
     }
 
     pub fn admission(offer: BashOffer) ActionAttemptAdmission {
@@ -857,19 +900,7 @@ pub const AdmitNextBash = struct {
     pub const Identities = struct {};
     pub const Failure = error{CorruptStore};
     pub const Effect = void;
-    pub const Result = struct {
-        binding: ActionAttemptBinding,
-        arguments: ContentReference,
-        content: u64,
-        timeout_ms: u64,
-        cutoff: u64,
-
-        pub fn admit(launch: Result, input: Input, out: *ActionExecutionInput) !ActionAttemptAdmission {
-            const offer: BashOffer = .{ .timeout_ms = input.timeout_ms, .out = out };
-            try offer.fill(input.handle, launch.binding, input.session, launch.arguments, launch.content, launch.timeout_ms, launch.cutoff);
-            return offer.admission();
-        }
-    };
+    pub const Result = BashLaunch;
     pub const Values = struct { launch: Result, change: ?store_access.HeadChange, input: Input };
 
     pub fn decodeInto(row: *Read.Row, buffer: *ReadBuffer) void {
@@ -887,18 +918,15 @@ pub const AdmitNextBash = struct {
         const content = row.arguments_content orelse return .gone;
         const fields = reads_domain.certifiedFields(row) catch |err| return .{ .failed = err };
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return .{ .failed = error.CorruptStore };
-        const form = @import("../../input_parts.zig").Form.decode(row.arguments_form orelse return .{ .failed = error.CorruptStore }) catch |err| return .{ .failed = err };
-        if (form != .bytes) return .{ .failed = error.CorruptStore };
+        const launch = BashLaunch.of(.{
+            .turn_id = row.turn_id.get(),
+            .parent_operation_id = row.parent_operation_id.get(),
+            .action_id = row.id,
+        }, arguments, content.get(), row.arguments_form, rsql.Positive.optional(row.bash_timeout_override_ms), input.timeout_ms, row.message_cutoff) catch |err| return .{ .failed = err };
         var positions = store_access.Positions.of(row.head, found);
         positions.event(.action_attempted);
         return .{ .proceed = .{
-            .launch = .{
-                .binding = .{ .turn_id = row.turn_id.get(), .parent_operation_id = row.parent_operation_id.get(), .action_id = row.id },
-                .arguments = .{ .length = arguments.length, .digest = arguments.digest },
-                .content = content.get(),
-                .timeout_ms = rsql.Positive.optional(row.bash_timeout_override_ms) orelse input.timeout_ms,
-                .cutoff = row.message_cutoff,
-            },
+            .launch = launch,
             .change = store_access.HeadChange.of(&positions) catch |err| return .{ .failed = err },
             .input = input,
         } };
