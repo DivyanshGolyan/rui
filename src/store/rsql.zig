@@ -380,6 +380,7 @@ pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
                 .number => 20,
                 .session => 2 + @sizeOf(Field),
                 .binary => 2 + 2 * @sizeOf(Field),
+                .text => 2 + 2 * @sizeOf(@FieldType(Field, "bytes")),
             };
         }
         break :blk bytes;
@@ -405,6 +406,7 @@ pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
                         .number => w.print("{d}", .{value}) catch unreachable,
                         .session => w.print("\"{s}\"", .{&value}) catch unreachable,
                         .binary => w.print("\"{x}\"", .{&value}) catch unreachable,
+                        .text => w.print("\"{x}\"", .{value.slice()}) catch unreachable,
                     }
                 }
                 w.writeByte(']') catch unreachable;
@@ -421,8 +423,9 @@ pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
     };
 }
 
-fn rowKind(comptime name: []const u8, comptime Field: type) enum { number, session, binary } {
+fn rowKind(comptime name: []const u8, comptime Field: type) enum { number, session, binary, text } {
     if (std.mem.eql(u8, name, "session") and Field == change_ring.Id) return .session;
+    if (@import("../bounded.zig").isBounded(Field)) return .text;
     if (Field == u64 or Field == i64) return .number;
     if (@typeInfo(Field) == .array and @typeInfo(Field).array.child == u8) return .binary;
     @compileError("unsupported @rows column " ++ name ++ ": " ++ @typeName(Field));
@@ -448,12 +451,21 @@ fn rowMarker(comptime Args: type) ?ExpressionMarker {
             .number => if (Field == u64) "BIGINT UNSIGNED" else "BIGINT",
             .session => std.fmt.comptimePrint("VARBINARY({d})", .{@sizeOf(Field)}),
             .binary => std.fmt.comptimePrint("VARBINARY({d})", .{2 * @sizeOf(Field)}),
+            .text => std.fmt.comptimePrint("VARBINARY({d})", .{2 * @sizeOf(@FieldType(Field, "bytes"))}),
         };
         columns = columns ++ sep ++ name ++ " " ++ sql_type ++ " PATH " ++ path;
         const extract = "json_extract(value," ++ path ++ ")";
-        binary = binary or kind == .binary;
-        sqlite = sqlite ++ sep ++ (if (kind == .binary) "unhex(" ++ extract ++ ")" else extract) ++ " AS " ++ name;
-        mysql = mysql ++ sep ++ (if (kind == .binary) "UNHEX(" ++ name ++ ") AS " ++ name else name);
+        binary = binary or kind == .binary or kind == .text;
+        sqlite = sqlite ++ sep ++ switch (kind) {
+            .binary => "unhex(" ++ extract ++ ")",
+            .text => "CAST(unhex(" ++ extract ++ ") AS TEXT)",
+            .number, .session => extract,
+        } ++ " AS " ++ name;
+        mysql = mysql ++ sep ++ switch (kind) {
+            .binary => "UNHEX(" ++ name ++ ")",
+            .text => "CONVERT(UNHEX(" ++ name ++ ") USING utf8mb4)",
+            .number, .session => name,
+        } ++ " AS " ++ name;
     }
     const relation = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(" ++ columns ++ "))";
     return .{
@@ -3321,7 +3333,18 @@ fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles, compti
             renderer.emit(" ON ");
             renderer.range(where + 1, tokens.len) catch return .{ .refused = renderer.message };
             renderer.emit(" ");
-            renderer.range(2, from) catch return .{ .refused = renderer.message };
+            var depth: usize = 0;
+            var start: usize = 2;
+            for (tokens[2..from], 2..) |token, i| {
+                if (token.isSymbol("(")) depth += 1;
+                if (token.isSymbol(")")) depth -= 1;
+                const target = depth == 0 and token.kind == .word and (tokens[i - 1].is("SET") or tokens[i - 1].isSymbol(",")) and tokens[i + 1].isSymbol("=");
+                if (!target) continue;
+                renderer.range(start, i) catch return .{ .refused = renderer.message };
+                renderer.emit(" " ++ tokens[1].text ++ ".");
+                start = i;
+            }
+            renderer.range(start, from) catch return .{ .refused = renderer.message };
         } else renderer.range(0, tokens.len) catch return .{ .refused = renderer.message };
         renderer.endPart();
         return .{ .rendered = .{ .parts = renderer.parts.finish(), .slots = renderer.slots.finish() } };

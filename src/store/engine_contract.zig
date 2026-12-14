@@ -211,16 +211,16 @@ pub const TestingContentPlan = struct {
         .cardinality = .{ .at_most = rsql.HeadsRead.capacity },
     });
     pub const lookups = .{content_domain.PlanLookup};
-    const Instructions = struct { session: change_ring.Id, content_id: u64 };
+    const Instructions = struct { session: change_ring.Id, content_id: u64, label: Bounded(64) };
     pub const writes = .{rsql.Write(.{
-        .sql = "UPDATE session SET instructions_content_id=r.content_id FROM @rows(?1) r WHERE session.session_ref=r.session",
+        .sql = "UPDATE session SET instructions_content_id=r.content_id,label=r.label FROM @rows(?1) r WHERE session.session_ref=r.session",
         .Args = rsql.RowList(Instructions),
         .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
     })};
     const Bodies = content_domain.Interning(2);
-    pub const Input = struct { session: change_ring.Id, bodies: []const []const u8 };
-    pub const Failure = error{CorruptStore};
-    pub const Values = struct { session: change_ring.Id, contents: Bodies };
+    pub const Input = struct { session: change_ring.Id, bodies: []const []const u8, label: []const u8 = "interned" };
+    pub const Failure = error{ CorruptStore, ValueTooLong, InvalidUtf8 };
+    pub const Values = struct { session: change_ring.Id, contents: Bodies, label: Bounded(64) };
     pub const Identities = struct {};
     pub const Result = [2]u64;
     pub const Effect = struct {};
@@ -240,13 +240,13 @@ pub const TestingContentPlan = struct {
     }
 
     pub fn decide(_: Read.Row, input: Input, found: transition.Plan(@This()).Matches) transition.Plan(@This()).Decision {
-        var values: Values = .{ .session = input.session, .contents = bodies(&input) };
+        var values: Values = .{ .session = input.session, .contents = bodies(&input), .label = Bounded(64).from(input.label) catch |err| return .{ .failed = err } };
         values.contents.found(found[0]) catch |err| return .{ .failed = err };
         return .{ .proceed = values };
     }
 
     pub fn rows(values: Values, _: Identities) transition.Plan(@This()).Writes {
-        return .{.{ .session = values.session, .content_id = values.contents.ids[0] }};
+        return .{.{ .session = values.session, .content_id = values.contents.ids[0], .label = values.label }};
     }
 
     pub fn result(values: Values) Result {
@@ -276,9 +276,10 @@ fn planInterning(case: *store_testing.Case) !void {
     const existing = seed_answer[0].verdict.committed[0];
     try std.testing.expectEqual(contents + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
     const fresh = "interned once for the whole set";
+    const label = "a'b\"c\\é€😀";
     const inputs = [_]T.Input{
         .{ .session = sessions[0], .bodies = &.{ fresh, "interned before the set" } },
-        .{ .session = sessions[1], .bodies = &.{fresh} },
+        .{ .session = sessions[1], .bodies = &.{fresh}, .label = label },
         .{ .session = sessions[2], .bodies = &.{"interned before the set"} },
     };
     var answers: [inputs.len]transition.Plan(T).Answer = undefined;
@@ -291,6 +292,7 @@ fn planInterning(case: *store_testing.Case) !void {
     try expectContent(&storage, .{ .length = fresh.len, .digest = protocol.contentDigest(fresh) }, fresh);
     const ref: []const u8 = &sessions[1];
     try std.testing.expectEqual(shared, try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{ref}));
+    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND label=?2", .{ ref, label }));
     try std.testing.expect(!storage.isFenced());
 }
 
