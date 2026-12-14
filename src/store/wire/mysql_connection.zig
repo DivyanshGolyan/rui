@@ -118,6 +118,7 @@ pub const Connection = struct {
     context: ?tls.Context,
     session: ?tls.Session,
     tls_active: bool,
+    reply_due: bool,
     cipher_in: [tls.max_record_bytes]u8,
     cipher_len: usize,
     cipher_out: [tls.max_record_bytes]u8,
@@ -163,6 +164,7 @@ pub const Connection = struct {
         self.head = prefix_len;
         self.session = null;
         self.tls_active = false;
+        self.reply_due = false;
         self.cipher_len = 0;
         errdefer self.disconnect();
         self.client = try .init(.{
@@ -466,14 +468,19 @@ pub const Connection = struct {
                 else => return error.ConnectionLost,
             }
         }
+        if (bytes.len > 0) self.reply_due = true;
     }
 
     fn receiveRaw(self: *Connection, buffer: []u8) Error!usize {
         std.debug.assert(buffer.len > 0);
+        if (self.reply_due) try self.wait(std.c.POLL.IN);
         while (true) {
             const count = std.c.recv(self.fd, buffer.ptr, buffer.len, 0);
             switch (std.posix.errno(count)) {
-                .SUCCESS => return if (count == 0) error.ConnectionLost else @intCast(count),
+                .SUCCESS => {
+                    self.reply_due = false;
+                    return if (count == 0) error.ConnectionLost else @intCast(count);
+                },
                 .INTR => {},
                 .AGAIN => try self.wait(std.c.POLL.IN),
                 else => return error.ConnectionLost,
