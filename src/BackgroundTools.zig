@@ -7,6 +7,7 @@ const vxfw = vaxis.vxfw;
 const Caps = @import("terminal.zig").Caps;
 const background_list = @import("background_list.zig");
 const lit = @import("widgets/lit.zig");
+const List = @import("widgets/List.zig");
 const Hover = @import("widgets/Hover.zig");
 const RowInset = @import("widgets/RowInset.zig");
 const widget_style = @import("widget_style.zig");
@@ -70,8 +71,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const bounds = RowInset.bounds(width);
     if (bounds.width() == 0 or height == 0) return surface;
     const at = @min(self.state.at, shown.len - 1);
-    self.first = @min(self.first, at, shown.len - height);
-    if (at >= self.first + height) self.first = at + 1 - height;
+    self.first = @min(List.firstForSelection(self.first, at, height), shown.len - height);
     var screen: vaxis.Screen = undefined;
     const window = surface.window(ctx.withWidthMethod(self.caps.width), &screen);
     const selected = widget_style.of(self.caps, .{ .background = .selection });
@@ -147,11 +147,14 @@ test "background tools list scrolls at either edge and keeps the selection visib
     rows.add(.{ .action = 7, .words = try .from("Alpha"), .line = .{}, .since = 0 });
     rows.add(.{ .action = 8, .words = try .from("Beta"), .line = .{}, .since = 0 });
     rows.add(.{ .action = 9, .words = try .from("Charlie"), .line = .{}, .since = 0 });
-    var list: Self = .{ .state = &state, .rows = &rows };
+    const Ignore = struct {
+        fn stop(_: *anyopaque, _: *vxfw.EventContext, _: u64) !void {}
+    };
+    var list: Self = .{ .state = &state, .rows = &rows, .userdata = &state, .on_stop = Ignore.stop };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const selected = widget_style.of(list.caps, .{ .background = .selection });
-    const Step = struct { event: background_list.Event, height: u16, visible: []const u8, lit_row: usize };
+    const Step = struct { event: background_list.Event, height: u16, visible: []const u8, lit_row: usize, count: usize = 3 };
     for ([_]Step{
         .{ .event = .open, .height = 2, .visible = "AB", .lit_row = 0 },
         .{ .event = .down, .height = 2, .visible = "AB", .lit_row = 1 },
@@ -160,10 +163,17 @@ test "background tools list scrolls at either edge and keeps the selection visib
         .{ .event = .up, .height = 2, .visible = "AB", .lit_row = 0 },
         .{ .event = .down, .height = 1, .visible = "B", .lit_row = 0 },
         .{ .event = .rows, .height = 3, .visible = "ABC", .lit_row = 1 },
+        .{ .event = .down, .height = 2, .visible = "BC", .lit_row = 1 },
+        .{ .event = .rows, .height = 2, .visible = "AB", .lit_row = 1, .count = 2 },
+        .{ .event = .rows, .height = 2, .visible = "", .lit_row = 0, .count = 0 },
     }) |step| {
+        rows.len = step.count;
         _ = background_list.update(&state, rows.listed(), step.event);
         const surface = try list.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = step.height }, .cell_size = .{} });
+        try std.testing.expectEqual(step.visible.len, list.stop_count);
         for (step.visible, 0..) |initial, y| {
+            try std.testing.expectEqual(@as(u64, 7) + (initial - 'A'), list.stops[y].action);
+            try std.testing.expectEqual(@as(i17, @intCast(y)), list.stops[y].rect.row);
             try std.testing.expectEqualStrings(&.{initial}, surface.buffer[y * 60 + 2].char.grapheme);
             try std.testing.expectEqual(y == step.lit_row, surface.buffer[y * 60].style.eql(selected));
         }
