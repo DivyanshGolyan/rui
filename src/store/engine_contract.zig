@@ -211,9 +211,10 @@ pub const TestingContentPlan = struct {
         .cardinality = .{ .at_most = rsql.HeadsRead.capacity },
     });
     pub const lookups = .{content_domain.PlanLookup};
-    const Instructions = struct { session: change_ring.Id, content_id: u64, label: Bounded(64) };
+    const Effort = enum { low, xhigh };
+    const Instructions = struct { session: change_ring.Id, content_id: u64, label: Bounded(64), reservation: ?u64, effort: ?Effort };
     pub const writes = .{rsql.Write(.{
-        .sql = "UPDATE session SET instructions_content_id=r.content_id,label=r.label FROM @rows(?1) r WHERE session.session_ref=r.session",
+        .sql = "UPDATE session SET instructions_content_id=r.content_id,label=r.label,output_reservation=r.reservation,reasoning_effort=r.effort FROM @rows(?1) r WHERE session.session_ref=r.session",
         .Args = rsql.RowList(Instructions),
         .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
     })};
@@ -246,7 +247,8 @@ pub const TestingContentPlan = struct {
     }
 
     pub fn rows(values: Values, _: Identities) transition.Plan(@This()).Writes {
-        return .{.{ .session = values.session, .content_id = values.contents.ids[0], .label = values.label }};
+        const shared = values.contents.len == 1;
+        return .{.{ .session = values.session, .content_id = values.contents.ids[0], .label = values.label, .reservation = if (shared) 4096 else null, .effort = if (shared) .xhigh else null }};
     }
 
     pub fn result(values: Values) Result {
@@ -292,7 +294,9 @@ fn planInterning(case: *store_testing.Case) !void {
     try expectContent(&storage, .{ .length = fresh.len, .digest = protocol.contentDigest(fresh) }, fresh);
     const ref: []const u8 = &sessions[1];
     try std.testing.expectEqual(shared, try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{ref}));
-    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND label=?2", .{ ref, label }));
+    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND label=?2 AND output_reservation=4096 AND reasoning_effort='xhigh'", .{ ref, label }));
+    const first: []const u8 = &sessions[0];
+    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND output_reservation IS NULL AND reasoning_effort IS NULL", .{first}));
     try std.testing.expect(!storage.isFenced());
 }
 
