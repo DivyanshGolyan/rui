@@ -1457,7 +1457,7 @@ fn toolsEvent(self: *Self, event: background_list.Event) !void {
 fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
     switch (effect) {
         .take_keys => {
-            self.app_tools.stop_count = 0;
+            self.app_tools.clearTargets();
             self.pace.update(.poll_now);
         },
         .none, .restore_draft => {},

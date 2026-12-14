@@ -54,7 +54,7 @@ pub fn stopWords(unicode: bool) []const u8 {
 }
 
 pub fn frame(self: *Self, caps: Caps, now_s: u64, stopping: ToolsStopping) vxfw.Widget {
-    self.stop_count = 0;
+    self.clearTargets();
     self.caps = caps;
     self.now_s = now_s;
     self.stopping = stopping;
@@ -76,6 +76,11 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     for (self.stops[0..self.stop_count]) |stop| {
         if (stop.rect.contains(mouse.col, mouse.row)) return callback(self.userdata.?, ctx, stop.action);
     }
+}
+
+pub fn clearTargets(self: *Self) void {
+    self.stop_count = 0;
+    self.hover.targets = &.{};
 }
 
 pub fn offers(self: *const Self, action: u64) bool {
@@ -148,8 +153,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const layout = Layout.init(bounds.width(), self.on_stop != null);
     const footer = layout.footer and shown.len != 0 and ctx.max.height.? > 1;
     const height: u16 = @intCast(@min(shown.len, ctx.max.height.? - @as(u16, @intFromBool(footer))));
-    self.stop_count = 0;
-    self.hover.targets = &.{};
+    self.clearTargets();
     const plain = widget_style.of(self.caps, .{});
     const quiet = widget_style.of(self.caps, .{ .colour = .quiet });
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height + @as(u16, @intFromBool(footer)) });
