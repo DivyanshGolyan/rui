@@ -364,6 +364,14 @@ pub const Window = struct {
         };
     }
 
+    pub fn deinit(self: *Window) void {
+        self.tools.deinit();
+    }
+
+    pub fn expansions(self: *const Window) Tools.Read {
+        return self.tools.read();
+    }
+
     pub const Error = error{WindowFull};
 
     pub const HeldImages = struct {
@@ -464,7 +472,7 @@ pub const Window = struct {
     }
 
     pub fn toggle(self: *const Window, key: Key, part: ?tool_fold.Side) Tools.Shown {
-        return self.tools.read().shown(key).toggle(part);
+        return self.expansions().shown(key).toggle(part);
     }
 
     pub fn showTool(self: *Window, key: Key, open: bool, parts: tool_fold.Parts, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) (Error || std.mem.Allocator.Error)!?usize {
@@ -1537,7 +1545,7 @@ test "feed_window keeps each held row's image digests through append and replace
 
 test "feed_window showing a tool row sets its images: opened shows its output's, closed none" {
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&.{testEntry(10, "tool")});
     var output: Images = .{ .total = 1 };
     output.add(.{ .digest = @splat(7), .media = .{ .format = .png, .width = 4, .height = 3 } });
@@ -1552,7 +1560,7 @@ test "feed_window showing a tool row sets its images: opened shows its output's,
 
 test "feed_window showing a tool row keeps the marks of its new text, which open or close its parts" {
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&.{testEntry(10, "tool")});
     var prepared: viewport.Sized(256, true) = .{};
     try prepared.append("tool\n" ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ "\n");
@@ -1561,10 +1569,10 @@ test "feed_window showing a tool row keeps the marks of its new text, which open
     const part: View.Collapsed = .{ .position = 10, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } }, .part = .output };
     _ = try window.showTool(.{ .position = 10 }, true, .{ .output = true }, Text.fromDocument(&prepared), .{}, &.{.{ .offset = offset, .target = part }}, 1);
     try testing.expectEqualDeep(part, window.messageAt(.{ .key = .{ .position = 10 }, .offset = offset }).?);
-    try testing.expectEqual(tool_fold.Parts{ .output = true }, window.tools.read().shown(.{ .position = 10 }).parts);
+    try testing.expectEqual(tool_fold.Parts{ .output = true }, window.expansions().shown(.{ .position = 10 }).parts);
     _ = try window.showTool(.{ .position = 10 }, false, .{}, .{ .bytes = "tool" }, .{}, &.{}, 1);
     try testing.expectEqual(@as(?View.Collapsed, null), window.messageAt(.{ .key = .{ .position = 10 }, .offset = 0 }));
-    try testing.expectEqual(tool_fold.Parts{}, window.tools.read().shown(.{ .position = 10 }).parts);
+    try testing.expectEqual(tool_fold.Parts{}, window.expansions().shown(.{ .position = 10 }).parts);
 }
 
 test "feed_window finds a row's images from any offset inside its text, as a tool row's band line inside it" {
@@ -1677,7 +1685,7 @@ test "reveal replaces both page edges with the retained window" {
 
 test "feed_window open keys survive trimming either edge and reloading" {
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&.{ testEntry(10, "old tool"), testEntry(20, "middle"), testEntry(30, "new tool") });
     window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 10 }, .high = .{ .position = 30 }, .at_start = true, .at_end = true });
     for ([_]u64{ 10, 30 }) |position| try testing.expect((try window.showTool(.{ .position = position }, true, .{}, .{ .bytes = "tool open" }, .{}, &.{}, 1)) != null);
@@ -1700,7 +1708,7 @@ test "feed_window open keys survive trimming either edge and reloading" {
 
 test "feed_window expansion preferences survive closing and reopening beyond 64 rows" {
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     const key: Key = .{ .position = 1 };
     try window.append(&.{testEntry(1, "first")});
     for ([_]?tool_fold.Side{ null, .input, .output, null }) |side| {
@@ -1719,25 +1727,25 @@ test "feed_window expansion preferences survive closing and reopening beyond 64 
     try testing.expect(reopen.open);
     try testing.expectEqual(both, reopen.parts);
     _ = try window.showTool(key, reopen.open, reopen.parts, .{ .bytes = "both" }, .{}, &.{}, 1);
-    try testing.expectEqual(reopen, window.tools.read().shown(key));
+    try testing.expectEqual(reopen, window.expansions().shown(key));
 }
 
 test "feed_window allocation failure keeps the original tool text and preferences" {
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     window.tools.allocator = std.testing.failing_allocator;
     const key: Key = .{ .position = 1 };
     try window.append(&.{testEntry(1, "first")});
     try testing.expectError(error.OutOfMemory, window.showTool(key, true, .{ .input = true }, .{ .bytes = "open" }, .{}, &.{}, 1));
     try testing.expectEqualStrings("first\n", window.text(key).bytes);
-    try testing.expectEqual(Tools.Shown{}, window.tools.read().shown(key));
+    try testing.expectEqual(Tools.Shown{}, window.expansions().shown(key));
     try testing.expectError(error.OutOfMemory, window.toggleGroup(key));
     try testing.expect(!window.groupOpen(key));
 }
 
 test "feed_window showTool leaves the open state unchanged when the text does not fit" {
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     var large_a: [31744]u8 = undefined;
     var large_b: [31744]u8 = undefined;
     @memset(&large_a, 'x');
@@ -1901,7 +1909,7 @@ test "feed_window reads a long item's pieces as one item: no gaps inside it, one
 
 test "feed_window opening an item into pieces drops the rows below it; closing it drops its other pieces" {
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&.{ testEntry(10, "a\n"), testEntry(20, "tool\n"), testEntry(30, "b\n"), testEntry(40, "c\n") });
     window.at_end = true;
     try testing.expectEqual(@as(?usize, 1), try window.showTool(.{ .position = 20 }, true, .{ .output = true }, .{ .bytes = "tool open\n" }, .{}, &.{}, 4));
@@ -2107,7 +2115,7 @@ test "feed_window target capacity admits whole entries atomically across trim re
     const window = try testing.allocator.create(Window);
     defer testing.allocator.destroy(window);
     window.* = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     var prepared: viewport.Sized(1024, true) = .{};
     var targets: [16]MessageTarget = undefined;
     const reference: View.Collapsed = .{ .position = 1, .ordinal = 0, .content = .{ .text = .{ .length = 99, .digest = @splat(7) } } };
@@ -2148,7 +2156,7 @@ test "feed_window target capacity admits whole entries atomically across trim re
     try window.prepend(&.{.{ .key = .{ .position = 1 }, .text = Text.fromDocument(&prepared), .messages = &targets }});
     try testing.expectEqual(@as(usize, 512), window.target_count);
     try testing.expectEqual(@as(u64, 9000), window.messageAt(.{ .key = .{ .position = 1 }, .offset = 0 }).?.position);
-    window.tools.deinit();
+    window.deinit();
     window.initEmpty();
     try testing.expect(!window.tools.isOpen(next.key));
     try window.append(&.{.{ .key = .{ .position = 1 }, .text = Text.fromDocument(&prepared) }});
@@ -2366,7 +2374,7 @@ test "grouped activities share a gutter and only rows with details can open" {
     const layout: viewport.Layout = .{ .width = 28, .method = .unicode };
     for ([_]bool{ false, true }) |reverse| {
         var window: Window = .{};
-        defer window.tools.deinit();
+        defer window.deinit();
         const brief_entry: Entry = .{ .key = .{ .position = if (reverse) 2 else 1 }, .text = Text.fromDocument(&brief), .tight = true, .joins_group = true };
         const expandable_entry: Entry = .{ .key = .{ .position = if (reverse) 1 else 2 }, .text = Text.fromDocument(&expandable), .tight = true, .joins_group = true };
         try window.append(if (reverse) &.{ expandable_entry, brief_entry } else &.{ brief_entry, expandable_entry });
@@ -2410,7 +2418,7 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&entries);
     _ = window.heights(.{ .width = 40, .method = .unicode });
     try testing.expectEqual(@as(u1, 0), window.gapAfter(1));
@@ -2499,7 +2507,7 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
         const layout: viewport.Layout = .{ .width = width, .method = .unicode };
         for ([_]bool{ false, true }) |group_open| for ([_]bool{ false, true }) |step_open| {
             var window: Window = .{};
-            defer window.tools.deinit();
+            defer window.deinit();
             try window.append(&entries);
             if (group_open) try window.toggleGroup(.{ .position = 20 });
             if (step_open) try window.tools.set(.{ .position = 20 }, .{ .open = true });
@@ -2558,7 +2566,7 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
         const layout: viewport.Layout = .{ .width = width, .method = .unicode };
         const edit = if (step_open) Text.fromDocument(&edit_open) else Text.fromDocument(&edit_shut);
         var window: Window = .{};
-        defer window.tools.deinit();
+        defer window.deinit();
         try window.append(&.{
             .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
             .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
@@ -2568,7 +2576,7 @@ test "feed_window grouped step rows lie in the feed column: durations end at its
         try window.toggleGroup(.{ .position = 20 });
         if (step_open) try window.tools.set(edit_key, .{ .open = true });
         var plain: Window = .{};
-        defer plain.tools.deinit();
+        defer plain.deinit();
         try plain.append(&.{.{ .key = edit_key, .text = edit, .tight = true }});
         if (step_open) try plain.tools.set(edit_key, .{ .open = true });
 
@@ -2627,7 +2635,7 @@ test "feed_window group fold key survives trimming the rows above it" {
         .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     };
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&entries);
     try window.toggleGroup(.{ .position = 20 });
     window.trim(1, 0);
@@ -2680,7 +2688,7 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
     var storage: [128]u8 = undefined;
     for (pins) |pin| {
         var window: Window = .{};
-        defer window.tools.deinit();
+        defer window.deinit();
         try window.append(&.{user});
         try window.append(&steps);
         try window.append(&.{answer});
@@ -2783,7 +2791,7 @@ test "content_links SUI-26 rendered links wrap, hit and leave with their content
 
 test "an open Activity group follows its growing head and closes the old head" {
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     const target: Key = .{ .position = 201 };
     try window.append(&.{
         .{ .key = .{ .position = 200 }, .text = .{ .bytes = "first\n" }, .joins_group = true },
@@ -2803,7 +2811,7 @@ test "an open Activity group follows its growing head and closes the old head" {
 
 test "a staged page keeps open only the group its anchored row sits in while that group is open" {
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     const head: Key = .{ .position = 10 };
     const member: Key = .{ .position = 11 };
     const alone: Key = .{ .position = 12 };
@@ -2850,7 +2858,7 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
         .{ .key = .{ .position = 50 }, .text = Text.fromDocument(&lone), .tight = true, .at = 180 },
     };
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&entries);
     const at = struct {
         fn key(position: u64) Key {
@@ -2930,7 +2938,7 @@ test "feed_window a step's later lines sit under its words only when its step ro
     try long.append(fold.heading_marker ++ "Edit " ++ @as([step_heading_limit]u8, @splat('b')) ++ "\n" ++ fold.output_marker ++ "  edited\n");
     try long.prepare();
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&.{
         .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&short), .tight = true, .at = 110, .joins_group = true },
         .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&long), .tight = true, .at = 115, .joins_group = true },
@@ -2950,7 +2958,7 @@ test "feed_window pins an open tool's heading and part label over the top rows o
     const out = fold.output_marker;
     const key: Key = .{ .position = 10 };
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&.{testEntry(10, "tool")});
     var prepared: viewport.Sized(512, true) = .{};
     try prepared.append(fold.heading_marker ++ "Run tests\n" ++ out ++ "  Output\n" ++ out ++ "  one\n" ++ out ++ "  two\n" ++ out ++ "  three\n" ++ out ++ "  four\n" ++ out ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ " show less\n");
@@ -2987,7 +2995,7 @@ test "feed_window pins a sent message opened in place by its first line, marked 
     const TerminalText = @import("TerminalText.zig");
     const key: Key = .{ .position = 10 };
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     var prepared: viewport.Sized(512, true) = .{};
     try prepared.append(TerminalText.user_message_on ++ "first\nsecond\nthird\nfourth\n" ++ View.Mark.summary ++ "┄" ++ View.Mark.reset ++ " show less" ++ TerminalText.user_message_off ++ "\n");
     try prepared.prepare();
@@ -3026,7 +3034,7 @@ test "feed_window pins the first step of an open run by its own heading row, bel
     try edit.prepare();
     const read_key: Key = .{ .position = 20 };
     var window: Window = .{};
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.append(&.{
         .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
         .{ .key = read_key, .text = Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
@@ -3065,7 +3073,7 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         try prepared.append(case.head);
         try prepared.prepare();
         var window: Window = .{};
-        defer window.tools.deinit();
+        defer window.deinit();
         try window.append(&.{.{ .key = .{ .position = 10, .piece = 1 }, .text = Text.fromDocument(&prepared), .pieces = 3, .head_lines = @intCast(case.pinned.len) }});
         try window.tools.set(item, .{ .open = true });
         const layout: viewport.Layout = .{ .width = 30, .method = .unicode };

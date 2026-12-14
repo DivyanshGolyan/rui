@@ -3416,7 +3416,7 @@ test "peer activity joins settled work through the feed scan" {
     try std.testing.expectEqual(@as(u32, 1), closed[0].lines[0]);
     try std.testing.expectEqual(@as(usize, 0), closed[1].lines.len);
     try std.testing.expectEqual(@as(usize, 0), closed[2].lines.len);
-    defer window.tools.deinit();
+    defer window.deinit();
     try window.toggleGroup(entries[0].key);
     const opened = window.heights(layout);
     try std.testing.expectEqual(@as(u32, 2), opened[0].lines[0]);

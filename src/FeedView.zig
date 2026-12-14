@@ -1676,7 +1676,7 @@ test "FeedView open grouped step row keeps its selection background under the po
     for ([_]bool{ false, true }) |colour| {
         const window = try testWindow();
         defer std.testing.allocator.destroy(window);
-        defer window.tools.deinit();
+        defer window.deinit();
         try window.append(&.{
             .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
             .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
@@ -1758,7 +1758,7 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
             const place_doc = if (open) open_doc else closed_doc;
             const window = try testWindow();
             defer std.testing.allocator.destroy(window);
-            defer window.tools.deinit();
+            defer window.deinit();
             var place: viewport.Sized(256, true) = .{};
             try place.append(place_doc);
             try place.prepare();
@@ -1897,7 +1897,7 @@ test "FeedView steps fold: a click anywhere on a group's or step's heading row f
     };
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
-    defer window.tools.deinit();
+    defer window.deinit();
     const fold = @import("tool_fold.zig");
     var read: viewport.Sized(256, true) = .{};
     try read.append(fold.heading_marker ++ "Read the project configuration file\n");
@@ -1989,7 +1989,7 @@ test "FeedView an open step folds from anywhere on its heading row through the h
     const R = View.Mark.reset;
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
-    defer window.tools.deinit();
+    defer window.deinit();
     var read: viewport.Sized(256, true) = .{};
     try read.append(fold.heading_marker ++ "Read b.zig\n");
     try read.prepare();
@@ -2164,7 +2164,7 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     const fold = @import("tool_fold.zig");
     const window = try testWindow();
     defer gpa.destroy(window);
-    defer window.tools.deinit();
+    defer window.deinit();
     var read: viewport.Sized(256, true) = .{};
     try read.append(fold.heading_marker ++ "Read the project configuration file\n");
     try read.prepare();

@@ -264,7 +264,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null, .pieces = self.piecesRoom() },
-        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .expansions = self.screen.feed.tools.read() },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening.owing(), .queued_line = self.queue.lineAdmission(), .inspection_kind = self.inspection.kind(), .line_read = self.line.moment(), .provider = if (self.line.connectionName()) |name| name.* else null, .expansions = self.screen.feed.expansions() },
     };
 
     const job = &self.job;
@@ -3786,7 +3786,7 @@ fn feedKey(self: *Self, key: session_keys.FeedKey) ?[session_id.bytes]u8 {
         .toggle, .open, .close => {
             const at = current orelse return null;
             if (at.part) |side| if (window.partLine(at.key, side) != null) {
-                const open = window.tools.read().shown(at.key).parts.of(side);
+                const open = window.expansions().shown(at.key).parts.of(side);
                 if ((key == .open and open) or (key == .close and !open)) return null;
                 self.togglePart(at.key, side);
                 return null;
