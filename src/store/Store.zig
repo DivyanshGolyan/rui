@@ -805,10 +805,6 @@ pub const Store = struct {
         }
     }
 
-    pub fn holdCommit(self: *Store) void {
-        armRerun(self, false);
-    }
-
     pub fn passAlone(self: *Store, alone: bool) void {
         self.loss().loop_alone.store(alone, .release);
     }
@@ -1930,7 +1926,7 @@ pub const Store = struct {
                 .capacity = capacity,
                 .pick = .{ .session = pick.session, .action_id = pick.key },
             }));
-            cohort.run(entry, faults);
+            entry.finishCohort(action_domain.AdmitNextBash, cohort, faults);
             var missed: usize = 0;
             for (free[0..run.len], cohort.members[0..run.len], 0..) |at, *member, i| {
                 admissions.answers[at] = cohort.answer(i);
@@ -3169,6 +3165,16 @@ pub const Entry = struct {
     trace: EntryTrace,
     changes: i64,
     borrowed: if (@import("builtin").is_test) bool else void,
+
+    pub fn finishCohort(entry: *const Entry, comptime T: type, members: *transition.Members(T), faults: Faults) void {
+        members.begin(entry, faults);
+        defer members.release(entry);
+        for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(entry, i, faults));
+    }
+
+    pub fn holdCommit(entry: *const Entry) void {
+        if (entry.store.engine == .mysql) entry.store.engine.mysql.state.armed = false;
+    }
 
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {
         comptime Ordinary.produced(Expected, @TypeOf(result));
