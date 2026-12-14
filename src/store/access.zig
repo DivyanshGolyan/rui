@@ -299,6 +299,25 @@ pub fn EdgeAccess(comptime mode: Mode, comptime Guards: type) type {
     return AccessOn(.edge, mode, Guards);
 }
 
+pub fn sendCarried(store: *Store, tail: Tail) Failure!void {
+    if (@import("builtin").is_test) {
+        store.testing_content_work.rounds += 1;
+        store.testingAccessPasses().* += 1;
+    }
+    var failure: ?Failure = null;
+    store.engine.startPass() catch |err| {
+        failure = err;
+    };
+    if (failure == null) _ = tail.step(tail.context);
+    store.engine.finishPass() catch |err| {
+        failure = failure orelse err;
+    };
+    store.engine.discardBatch() catch |err| {
+        failure = failure orelse err;
+    };
+    if (failure) |err| return err;
+}
+
 pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type) type {
     return struct {
         const Self = @This();
@@ -419,7 +438,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 for (a.queue[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
                 a.queued = 0;
             }
-            if (a.failure) |err| return err;
+            if (a.failure) |err| {
+                for (a.queue[0..a.queued]) |*entry| a.store.engine.endStatement(entry.statement);
+                return err;
+            }
             for (a.queue[0..a.queued]) |*entry| {
                 entry.borrowed.check();
                 entry.run(a, entry) catch |err| {

@@ -509,12 +509,12 @@ pub fn Members(comptime T: type) type {
                 self.readers[i].carried = bound(self.readers[from..i]);
                 self.asked[i] = self.step(entry, i, null, faults);
                 if (!self.readers[i].overflowed) continue;
-                self.share(from, i + 1);
+                self.share(entry, from, i + 1);
                 self.restart(entry, i);
                 from = i;
                 self.asked[i] = self.step(entry, i, null, faults);
             }
-            self.share(from, self.len);
+            self.share(entry, from, self.len);
         }
 
         fn bound(readers: []const Reader) bool {
@@ -528,20 +528,23 @@ pub fn Members(comptime T: type) type {
             self.readers[i] = .{ .store = entry.store, .heads_read = entry.store.headsRead() };
         }
 
-        fn share(self: *Self, from: usize, to: usize) void {
+        fn share(self: *Self, entry: *const store_core.Entry, from: usize, to: usize) void {
             var at: [cohort_max]usize = undefined;
             var len: usize = 0;
-            for (from..to) |i| if (self.readers[i].queued != 0) {
+            for (from..to) |i| if (self.readers[i].queued == 0) {
+                self.carried[i] = if (self.readers[i].failure) |err| err else {};
+            } else {
+                self.carried[i] = error.StatementFailed;
                 at[len] = i;
                 len += 1;
             };
             if (len == 0) return;
-            var rest: Carried = .{ .members = self, .at = at[1..len] };
-            const tail: ?store_access.Tail = if (len == 1) null else .{ .context = &rest, .step = Carried.step };
-            self.carried[at[0]] = self.readers[at[0]].runCarrying(tail);
-            if (self.carried[at[0]]) |_| {} else |_| {
-                for (at[1..len]) |i| self.carried[i] = error.StatementFailed;
-            }
+            var sent: Carried = .{ .members = self, .at = at[0..len] };
+            store_access.sendCarried(entry.store, .{ .context = &sent, .step = Carried.step }) catch |err| {
+                for (at[0..len]) |i| if (self.carried[i]) |_| {} else |_| {
+                    self.carried[i] = err;
+                };
+            };
         }
 
         const Carried = struct {
@@ -549,13 +552,14 @@ pub fn Members(comptime T: type) type {
             at: []const usize,
 
             fn step(context: *anyopaque) bool {
-                const rest: *Carried = @ptrCast(@alignCast(context));
-                var clean = true;
-                for (rest.at) |i| {
-                    rest.members.carried[i] = if (clean) rest.members.readers[i].stepCarried() else error.StatementFailed;
-                    if (rest.members.carried[i]) |_| {} else |_| clean = false;
+                const sent: *Carried = @ptrCast(@alignCast(context));
+                for (sent.at) |i| {
+                    const reader = &sent.members.readers[i];
+                    const drained = reader.failure != null;
+                    sent.members.carried[i] = reader.stepCarried();
+                    if (sent.members.carried[i]) |_| {} else |_| if (!drained) return false;
                 }
-                return clean;
+                return true;
             }
         };
 
