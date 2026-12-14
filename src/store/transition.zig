@@ -383,11 +383,7 @@ noinline fn runRound(comptime T: type, core: *CoreFor(T), at: T.rounds.At) !void
 noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
     if (@FieldType(CoreFor(T), "reader") != void) std.debug.assert(core.reader.queued == 0);
     std.debug.assert(core.raw == null);
-    return commitWriter(T, t, &core.writer, core.faults);
-}
-
-fn commitWriter(comptime T: type, t: *T, writer: anytype, faults: Faults) !T.Result {
-    const committing = if (comptime @hasDecl(T, "follow")) writer.commitFollowed(T.follow(t)) else writer.commit();
+    const committing = if (comptime @hasDecl(T, "follow")) core.writer.commitFollowed(T.follow(t)) else core.writer.commit();
     committing catch |err| {
         const declined: ?T.Declined = if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0)
             declinedBy(T, err)
@@ -395,14 +391,14 @@ fn commitWriter(comptime T: type, t: *T, writer: anytype, faults: Faults) !T.Res
             null;
         switch (round_order.ending(T.commit, .commit, if (declined != null) .declined else .other)) {
             .declined_abandon_then_answer => if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0) {
-                try writer.abandon(faults);
+                try core.writer.abandon(core.faults);
                 return T.declined(t, declined.?);
             } else unreachable,
             .fail => return err,
             else => unreachable,
         }
     };
-    if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(writer.store, announcement);
+    if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(core.writer.store, announcement);
     return T.committed(t);
 }
 
@@ -540,7 +536,8 @@ pub fn Members(comptime T: type) type {
             };
             if (len == 0) return;
             var sent: Carried = .{ .members = self, .at = at[0..len] };
-            store_access.sendCarried(entry.store, .{ .context = &sent, .step = Carried.step }) catch |err| {
+            var sender: Reader = .{ .store = entry.store };
+            sender.sendCarried(.{ .context = &sent, .step = Carried.step }) catch |err| {
                 for (at[0..len]) |i| if (self.carried[i]) |_| {
                     self.carried[i] = err;
                 } else |_| {};

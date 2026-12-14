@@ -299,25 +299,6 @@ pub fn EdgeAccess(comptime mode: Mode, comptime Guards: type) type {
     return AccessOn(.edge, mode, Guards);
 }
 
-pub fn sendCarried(store: *Store, tail: Tail) Failure!void {
-    if (@import("builtin").is_test) {
-        store.testing_content_work.rounds += 1;
-        store.testingAccessPasses().* += 1;
-    }
-    var failure: ?Failure = null;
-    store.engine.startPass() catch |err| {
-        failure = err;
-    };
-    if (failure == null and !tail.step(tail.context)) failure = error.StatementFailed;
-    store.engine.finishPass() catch |err| {
-        failure = failure orelse err;
-    };
-    store.engine.discardBatch() catch |err| {
-        failure = failure orelse err;
-    };
-    if (failure) |err| return err;
-}
-
 pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type) type {
     return struct {
         const Self = @This();
@@ -430,6 +411,25 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (@import("builtin").is_test) a.store.testing_content_work.rounds += 1;
             a.passWith(tail);
             if (a.failure) |err| return err;
+        }
+
+        pub fn sendCarried(a: *Self, tail: Tail) Failure!void {
+            comptime std.debug.assert(reads_only);
+            std.debug.assert(a.queued == 0);
+            if (@import("builtin").is_test) a.store.testing_content_work.rounds += 1;
+            if (@import("builtin").is_test) a.store.testingAccessPasses().* += 1;
+            var failure: ?Failure = null;
+            a.store.engine.startPass() catch |err| {
+                failure = err;
+            };
+            if (failure == null and !tail.step(tail.context)) failure = error.StatementFailed;
+            a.store.engine.finishPass() catch |err| {
+                failure = failure orelse err;
+            };
+            a.store.engine.discardBatch() catch |err| {
+                failure = failure orelse err;
+            };
+            if (failure) |err| return err;
         }
 
         pub fn stepCarried(a: *Self) Error!void {
