@@ -534,16 +534,16 @@ pub fn Members(comptime T: type) type {
             for (from..to) |i| if (self.readers[i].queued == 0) {
                 self.carried[i] = if (self.readers[i].failure) |err| err else {};
             } else {
-                self.carried[i] = error.StatementFailed;
+                self.carried[i] = {};
                 at[len] = i;
                 len += 1;
             };
             if (len == 0) return;
             var sent: Carried = .{ .members = self, .at = at[0..len] };
             store_access.sendCarried(entry.store, .{ .context = &sent, .step = Carried.step }) catch |err| {
-                for (at[0..len]) |i| if (self.carried[i]) |_| {} else |_| {
+                for (at[0..len]) |i| if (self.carried[i]) |_| {
                     self.carried[i] = err;
-                };
+                } else |_| {};
             };
         }
 

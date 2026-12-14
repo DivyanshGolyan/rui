@@ -317,6 +317,34 @@ fn sh205_every_member_reader_settles(case: *store_testing.Case) !void {
     for (settled..shapes.len) |i| try std.testing.expectEqual(before[i], after[i]);
 }
 
+fn sh205_a_lost_shared_message_fails_every_member(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    if (storage.engine != .mysql) return;
+    const names = [_][]const u8{ "lost-a", "lost-b", "lost-c" };
+    var refs: [names.len][]const u8 = undefined;
+    var held: [names.len]@TypeOf(try configureTestSession(&storage, "x")) = undefined;
+    for (names, &held, &refs) |name, *session, *ref| {
+        session.* = try configureTestSession(&storage, name);
+        ref.* = session.slice();
+    }
+    var before: [names.len]u64 = undefined;
+    try cohortPositions(&storage, &refs, &before);
+    var together: transition.Members(TestingCohortDating) = .{};
+    for (refs) |ref| try std.testing.expect(together.add(.{ .session = ref, .revision = 1 }));
+    storage.engine.mysql.state.testing_drop = .next_pass;
+    try transition.applyEach(&storage, TestingCohortDating, &together, .{});
+    for (0..names.len) |i| try std.testing.expect(std.meta.isError(together.answer(i)));
+    try storage.close();
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    var after: [names.len]u64 = undefined;
+    try cohortPositions(&storage, &refs, &after);
+    try std.testing.expectEqualSlices(u64, &before, &after);
+}
+
 const TestingDatingState = struct {
     next_position: u64,
     contents: u64,
@@ -3169,6 +3197,14 @@ test "SH-205 every cohort member's reads settle once: an empty round answers, an
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             try sh205_every_member_reader_settles(case);
+        }
+    }.run);
+}
+
+test "SH-205 a shared message the server never answers fails every member, so none commits on a read it did not get" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try sh205_a_lost_shared_message_fails_every_member(case);
         }
     }.run);
 }

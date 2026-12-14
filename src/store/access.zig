@@ -308,7 +308,7 @@ pub fn sendCarried(store: *Store, tail: Tail) Failure!void {
     store.engine.startPass() catch |err| {
         failure = err;
     };
-    if (failure == null) _ = tail.step(tail.context);
+    if (failure == null and !tail.step(tail.context)) failure = error.StatementFailed;
     store.engine.finishPass() catch |err| {
         failure = failure orelse err;
     };
