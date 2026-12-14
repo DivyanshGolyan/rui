@@ -1,0 +1,184 @@
+[
+  {
+    "name": "settings-connections",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+    "cells_sha256": "cb65b32eb67495e3baf7607bcfbadd219d765bb53caaf39570cc64b5af453366"
+  },
+  {
+    "name": "settings-connections",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "Settings Connections reference: each served connection, its sign-in and usage rows; a connection with no usage windows shows none",
+    "cells_sha256": "a838df09792cf9289272f061b1b58aa3cfa9833d26e31240d43b2e1aa285add7"
+  },
+  {
+    "name": "settings-connections-saved",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-saved@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "Saving a keyless endpoint adds its own pending row, named from what was typed, while leaving the running Host and its original connection in place.",
+    "cells_sha256": "2964b7887bba1575b131a44cfef7cccb988ebb2b10918c47aa82b90af691b4bd"
+  },
+  {
+    "name": "settings-connections-saved",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-saved@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "Saving a keyless endpoint adds its own pending row, named from what was typed, while leaving the running Host and its original connection in place.",
+    "cells_sha256": "c04c1e263ca2dfd3aa58675892a78081e89fa3a9c0ef9c01a9b0de981da52843"
+  },
+  {
+    "name": "settings-connections-signed-in",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-signed-in@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "Settings Connections reference for a signed-in device-code connection: its row sums up each usage window's part used, read from the fixture's usage endpoint",
+    "cells_sha256": "bd9a1eb597b05dd43039c4009907fd6a322999df56e6b7c4c30f4c541729c816"
+  },
+  {
+    "name": "settings-connections-signed-in",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-signed-in@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "Settings Connections reference for a signed-in device-code connection: its row sums up each usage window's part used, read from the fixture's usage endpoint",
+    "cells_sha256": "01ea80e99b8dc604fa25ea561255349586df96c02572e2c595416cda43262008"
+  },
+  {
+    "name": "settings-connections-signed-in-open",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-signed-in-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "The signed-in device-code connection opened with Enter: its account email, each usage window's bar and part used, and when usage was read",
+    "cells_sha256": "33b6ad63c000408a80412d4e06e1e164ec8ddf3fed790647de726bb1c40cca64"
+  },
+  {
+    "name": "settings-connections-signed-in-open",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-signed-in-open@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "The signed-in device-code connection opened with Enter: its account email, each usage window's bar and part used, and when usage was read",
+    "cells_sha256": "dc06aea5523c4000b92762f44cfd982ed42499414bdc218895b0d39fbb115cfc"
+  },
+  {
+    "name": "settings-connections-reauth",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-reauth@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "The device-code account opens its own sign-in method and Escape returns to the same account.",
+    "cells_sha256": "7f98221738cba3fc8017862a410042928516342f6c70021d89184d486295e774"
+  },
+  {
+    "name": "settings-connections-reauth",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-reauth@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "The device-code account opens its own sign-in method and Escape returns to the same account.",
+    "cells_sha256": "d1a9bac4ade726825450c0798297f35d89bb2e87d244971c8d83a9823745b9d1"
+  },
+  {
+    "name": "settings-connections-sign-out",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-sign-out@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "The built-in device-code row asks before signing out of the local credential.",
+    "cells_sha256": "1865d1c6bce25cc2a9d79d1e5b6031edb03c007feefbfb323efbcb225695dacf"
+  },
+  {
+    "name": "settings-connections-sign-out",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-sign-out@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "The built-in device-code row asks before signing out of the local credential.",
+    "cells_sha256": "dcb28ea29fc881a38188cced9592dddaf0d66fee73acadcde10a0b2577aa5c9e"
+  },
+  {
+    "name": "settings-connections-signed-out",
+    "size": "140x40",
+    "files": {
+      "png": "settings-connections-signed-out@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "Keyboard confirmation signs out of the fixture credential. Escape first returns to the connection.",
+    "cells_sha256": "313ab2c13e1ee8fb9ff12afc35924bd37ba327b7205dd3136ded599bd6791e84"
+  },
+  {
+    "name": "settings-connections-signed-out",
+    "size": "46x30",
+    "files": {
+      "png": "settings-connections-signed-out@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "cf11d6ab2529ad827e147f2d0e45f3c6f549f6f5",
+    "note": "Keyboard confirmation signs out of the fixture credential. Escape first returns to the connection.",
+    "cells_sha256": "cba6cf75e4606a58d0b4f34171d96a22945b2c60485481f89a8a31d65e818fb5"
+  }
+]
