@@ -1243,7 +1243,8 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             return;
         },
         .list => |key| {
-            try self.runToolsEffect(background_list.press(&self.tools, self.tool_rows.listed(), key) orelse .none);
+            var actions: [background_list.max_rows]u64 = undefined;
+            try self.runToolsEffect(background_list.press(&self.tools, self.tool_rows.listed(), self.app_tools.offered(&actions), key) orelse .none);
             ctx.consumeAndRedraw();
             return;
         },
@@ -1451,12 +1452,16 @@ fn toolStopClick(raw: *anyopaque, ctx: *vxfw.EventContext, action: u64) !void {
 }
 
 fn toolsEvent(self: *Self, event: background_list.Event) !void {
-    try self.runToolsEffect(background_list.update(&self.tools, self.tool_rows.listed(), event));
+    var actions: [background_list.max_rows]u64 = undefined;
+    try self.runToolsEffect(background_list.update(&self.tools, self.tool_rows.listed(), self.app_tools.offered(&actions), event));
 }
 
 fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
     switch (effect) {
-        .take_keys => self.pace.update(.poll_now),
+        .take_keys => {
+            self.app_tools.clearTargets();
+            self.pace.update(.poll_now);
+        },
         .none, .restore_draft => {},
         .stop => |action| _ = try self.converseAdmission(.{ .stop_action = action }),
     }
@@ -13326,6 +13331,43 @@ test "SUI-19 message and composer layout" {
     };
 }
 
+test "SUI-248 narrow background tools only stop a tool identified in the last frame" {
+    var overview: ArchiveOverview = .{ .state = undefined };
+    try overview.init();
+    defer overview.deinit();
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    held.size = .{ .width = 16, .height = 10 };
+    held.self.lender = overview.lender();
+    held.self.line = .{ .read = .{ .revision = 1, .end = 1 }, .model = try .from("model"), .background = 2 };
+    held.self.tool_rows.add(.{ .action = 7, .words = try .from("Build"), .line = .{}, .since = 1 });
+    held.self.tool_rows.add(.{ .action = 9, .words = try .from("Test"), .line = .{}, .since = 1 });
+    var ctx = held.context();
+    try @import("Chip.zig").activate(&held.self.chrome.tools, &ctx);
+    const narrow = try held.shown();
+    errdefer std.debug.print("{s}\n", .{narrow});
+    try std.testing.expect(std.mem.indexOf(u8, narrow, "Build") != null);
+    try std.testing.expect(std.mem.indexOf(u8, narrow, "Test") != null);
+    try held.keys("\x1b[B");
+    _ = try held.shown();
+    const tools = &held.self.app_tools;
+    try std.testing.expectEqual(@as(usize, 1), tools.stop_count);
+    const click = tools.stops[0].rect;
+    try tools.widget().handleEvent(&ctx, .{ .mouse = .{ .col = @intCast(click.col), .row = @intCast(click.row), .button = .left, .type = .press, .mods = .{} } });
+    try std.testing.expectEqual(@as(usize, 1), overview.action_stops);
+    try std.testing.expectEqual(@as(u64, 9), overview.stopped_action);
+    try held.keys("\x1b[A");
+    held.size.width = 14;
+    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "widen") != null);
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(usize, 1), overview.action_stops);
+    held.size.width = 20;
+    try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Build") != null);
+    try held.keys("\r");
+    try std.testing.expectEqual(@as(usize, 2), overview.action_stops);
+    try std.testing.expectEqual(@as(u64, 7), overview.stopped_action);
+}
+
 test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; every chat over it shows the stop until the Host answers" {
     var overview: ArchiveOverview = .{ .state = undefined };
     try overview.init();
@@ -13348,12 +13390,12 @@ test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; 
             _ = try held.shown();
             const tools = &held.self.app_tools;
             var actions: [background_list.max_rows]u64 = undefined;
-            for (tools.stops[0..tools.stop_count], 0..) |offer, at| actions[at] = offer.action;
-            return std.testing.allocator.dupe(u64, actions[0..tools.stop_count]);
+            return std.testing.allocator.dupe(u64, tools.offered(&actions));
         }
     };
     const held = try Chat.open(overview.lender());
     defer held.destroy();
+    _ = try held.shown();
     try held.keys("\r\r");
     try std.testing.expectEqual(@as(usize, 1), overview.action_stops);
     try std.testing.expectEqual(@as(u64, 7), overview.stopped_action);
