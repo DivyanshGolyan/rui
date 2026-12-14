@@ -746,17 +746,18 @@ pub const Store = struct {
         self.loss().redo.store(false, .release);
     }
 
-    pub fn notePass(self: *Store, model_completions: usize) void {
+    pub fn notePass(self: *Store, reactor: anytype) void {
         if (!metrics_enabled or self.engine != .mysql) return;
+        const model_completions = if (reactor) |r| r.finishedModelCount() else 0;
         self.queue().run(notePassHeld, .{ self, model_completions }) catch {};
     }
 
     fn notePassHeld(self: *Store, model_completions: usize) error{}!void {
-        const set = &self.identities().ready.set;
+        const ready = &self.identities().ready;
         self.engine.mysql.notePass(.init(.{
             .model_completion = model_completions,
-            .model_admission = set.modelsReady(),
-            .bash_admission = set.actionsReady(.bash),
+            .model_admission = ready.modelsReady(),
+            .bash_admission = ready.actionsReady(.bash),
         }));
     }
 
