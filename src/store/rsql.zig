@@ -366,6 +366,10 @@ pub fn Write(comptime spec: WriteSpec) type {
 }
 
 pub fn RowList(comptime Item: type) type {
+    return RowListOf(Item, HeadsRead.capacity);
+}
+
+pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
     @setEvalBranchQuota(100_000);
     const fields = @typeInfo(Item).@"struct";
     const width = comptime blk: {
@@ -382,14 +386,16 @@ pub fn RowList(comptime Item: type) type {
     };
     return struct {
         pub const Row = Item;
+        pub const max = capacity;
         rows: []const u8,
 
         pub const Buffer = struct {
-            bytes: [1 + width * HeadsRead.capacity]u8 = undefined,
+            bytes: [1 + width * capacity]u8 = undefined,
             end: usize = 0,
             count: usize = 0,
 
             pub fn add(list: *Buffer, row: Item) void {
+                std.debug.assert(list.count < capacity);
                 var w = std.Io.Writer.fixed(list.bytes[list.end..]);
                 w.writeAll(if (list.count == 0) "[[" else ",[") catch unreachable;
                 inline for (fields.field_names, fields.field_types, 0..) |name, Field, i| {
@@ -406,7 +412,7 @@ pub fn RowList(comptime Item: type) type {
                 list.count += 1;
             }
 
-            pub fn args(list: *Buffer) RowList(Item) {
+            pub fn args(list: *Buffer) RowListOf(Item, capacity) {
                 std.debug.assert(list.count > 0);
                 list.bytes[list.end] = ']';
                 return .{ .rows = list.bytes[0 .. list.end + 1] };
@@ -423,7 +429,7 @@ fn rowKind(comptime name: []const u8, comptime Field: type) enum { number, sessi
 }
 
 fn isRowList(comptime Args: type) bool {
-    return Args != void and @hasDecl(Args, "Row") and Args == RowList(Args.Row);
+    return Args != void and @hasDecl(Args, "Row") and @hasDecl(Args, "max") and Args == RowListOf(Args.Row, Args.max);
 }
 
 fn rowMarker(comptime Args: type) ?ExpressionMarker {

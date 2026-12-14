@@ -203,6 +203,97 @@ pub const TestingCohortDating = struct {
     }
 };
 
+pub const TestingContentPlan = struct {
+    pub const Read = rsql.Read(.{
+        .sql = "SELECT k.id," ++ rsql.session_head_columns ++ " FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
+        .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
+        .Row = struct { id: u64, head: rsql.SessionHead },
+        .cardinality = .{ .at_most = rsql.HeadsRead.capacity },
+    });
+    pub const lookups = .{content_domain.PlanLookup};
+    const Instructions = struct { session: change_ring.Id, content_id: u64 };
+    pub const writes = .{rsql.Write(.{
+        .sql = "UPDATE session SET instructions_content_id=r.content_id FROM @rows(?1) r WHERE session.session_ref=r.session",
+        .Args = rsql.RowList(Instructions),
+        .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+    })};
+    const Bodies = content_domain.Interning(2);
+    pub const Input = struct { session: change_ring.Id, bodies: []const []const u8 };
+    pub const Failure = error{CorruptStore};
+    pub const Values = struct { session: change_ring.Id, contents: Bodies };
+    pub const Identities = struct {};
+    pub const Result = [2]u64;
+    pub const Effect = struct {};
+
+    fn bodies(input: *const Input) Bodies {
+        var list: Bodies = .{};
+        for (input.bodies) |body| _ = list.add(body, false);
+        return list;
+    }
+
+    pub fn lookupCounts(input: *const Input) [1]usize {
+        return .{input.bodies.len};
+    }
+
+    pub fn lookupKeys(input: *const Input, id: usize, keys: *transition.Plan(@This()).LookupKeys) void {
+        bodies(input).keys(id, &keys[0]);
+    }
+
+    pub fn decide(_: Read.Row, input: Input, found: transition.Plan(@This()).Matches) transition.Plan(@This()).Decision {
+        var values: Values = .{ .session = input.session, .contents = bodies(&input) };
+        values.contents.found(found[0]) catch |err| return .{ .failed = err };
+        return .{ .proceed = values };
+    }
+
+    pub fn rows(values: Values, _: Identities) transition.Plan(@This()).Writes {
+        return .{.{ .session = values.session, .content_id = values.contents.ids[0] }};
+    }
+
+    pub fn result(values: Values) Result {
+        return .{ values.contents.ids[0], if (values.contents.len > 1) values.contents.ids[1] else 0 };
+    }
+
+    pub fn effect(_: Input, _: Identities) Effect {
+        return .{};
+    }
+};
+
+fn planInterning(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const T = TestingContentPlan;
+    var sessions: [4]change_ring.Id = undefined;
+    for (&sessions, [_][]const u8{ "intern-a", "intern-b", "intern-c", "intern-d" }) |*session, name| {
+        const ref = try configureTestSession(&storage, name);
+        session.* = ref.slice()[0..session.len].*;
+    }
+    const contents = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
+    var seed_answer: [1]transition.Plan(T).Answer = undefined;
+    _ = try transition.applyGroup(&storage, T, &.{.{ .session = sessions[3], .bodies = &.{"interned before the set"} }}, &seed_answer, .{});
+    const existing = seed_answer[0].verdict.committed[0];
+    try std.testing.expectEqual(contents + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
+    const fresh = "interned once for the whole set";
+    const inputs = [_]T.Input{
+        .{ .session = sessions[0], .bodies = &.{ fresh, "interned before the set" } },
+        .{ .session = sessions[1], .bodies = &.{fresh} },
+        .{ .session = sessions[2], .bodies = &.{"interned before the set"} },
+    };
+    var answers: [inputs.len]transition.Plan(T).Answer = undefined;
+    try std.testing.expectEqual(inputs.len, (try transition.applyGroup(&storage, T, &inputs, &answers, .{})).len);
+    const shared = answers[0].verdict.committed[0];
+    try std.testing.expectEqual(existing, answers[0].verdict.committed[1]);
+    try std.testing.expectEqual(shared, answers[1].verdict.committed[0]);
+    try std.testing.expectEqual(existing, answers[2].verdict.committed[0]);
+    try std.testing.expectEqual(contents + 2, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
+    try expectContent(&storage, .{ .length = fresh.len, .digest = protocol.contentDigest(fresh) }, fresh);
+    const ref: []const u8 = &sessions[1];
+    try std.testing.expectEqual(shared, try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{ref}));
+    try std.testing.expect(!storage.isFenced());
+}
+
 fn planDatingAnswers(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3499,6 +3590,10 @@ test "SH-205 plan oracle compares all ordered pairs, triples and boundary widths
 
 test "SH-205 widths one and sixteen fit the scalar read, write and commit trips" {
     try store_testing.forEachEngine(planTrips);
+}
+
+test "SH-205 plan members intern content once per set and reuse rows the lookup found" {
+    try store_testing.forEachEngine(planInterning);
 }
 
 test "SH-205 plan skips a repeated Session and answers the later member in place" {
