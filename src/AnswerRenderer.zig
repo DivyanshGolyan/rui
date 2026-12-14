@@ -84,6 +84,7 @@ table_header: bool = false,
 link: Link = .none,
 link_len: usize = 0,
 inline_link: MarkdownLink.Parser = undefined,
+adjacent: MarkdownLink.Adjacent = .{},
 label_style: LabelStyle = .none,
 link_neighbor: LinkNeighbor = .start,
 fence_len: usize = 0,
@@ -757,21 +758,19 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
                 },
             }
         },
-        .bare => switch (MarkdownLink.bareByte(self.held[0..self.link_len], byte)) {
-            .hold => {},
-            .reject => return self.dropLink(byte),
-            .end => {
-                try self.showBare();
-                return self.prose(byte);
-            },
-        },
-        .local => {
-            if (localEnds(byte)) {
-                try self.showBare();
+        .bare, .local => {
+            const delimiter = if (self.link == .local) localEnds(byte) else switch (MarkdownLink.bareByte(self.held[0..self.link_len], byte)) {
+                .hold => false,
+                .reject => return self.dropLink(byte),
+                .end => true,
+            };
+            if (self.adjacent.step(&self.inline_link, @intCast(self.link_len), input, delimiter)) |end| {
+                try self.finishBare(end);
                 return self.prose(byte);
             }
-            if ((self.link_len == 1 and ((self.held[0] == '~' and byte != '/') or
-                (self.held[0] == '/' and byte == '/'))) or self.link_len == TerminalText.max_link_bytes)
+            if (self.link == .bare and self.link_len == TerminalText.max_link_bytes) return self.dropLink(byte);
+            if (self.link == .local and ((self.link_len == 1 and ((self.held[0] == '~' and byte != '/') or
+                (self.held[0] == '/' and byte == '/'))) or self.link_len == TerminalText.max_link_bytes))
             {
                 try self.literalLink(.local_literal);
                 _ = self.inline_state.step(.{ .literal_byte = byte }, "");
@@ -823,7 +822,7 @@ fn endLink(self: *Renderer) !void {
     var replayed_with_lookahead = false;
     while (self.link != .none) {
         switch (self.link) {
-            .bare, .local => try self.showBare(),
+            .bare, .local => try self.finishBare(self.adjacent.boundary orelse self.link_len),
             .local_literal => self.moveLink(.end),
             .markdown => switch (self.inline_link.finish(self.held[0..self.link_len], replayed_with_lookahead)) {
                 .lookahead => {
@@ -850,6 +849,7 @@ fn recoverLabel(self: *Renderer) !void {
 
 fn startLink(self: *Renderer, event: LinkEvent, opener: u8) void {
     self.moveLink(event);
+    self.adjacent = .{};
     self.held[0] = opener;
     self.link_len = 1;
 }
@@ -880,13 +880,21 @@ fn dropHeld(self: *Renderer, mode: LinkMode) !void {
     }
 }
 
+fn finishBare(self: *Renderer, end: usize) !void {
+    const bytes = self.held[0..self.link_len];
+    self.link_len = end;
+    const tail = bytes[self.link_len..];
+    try self.showBare();
+    try self.proseSlice(tail);
+}
+
 fn showBare(self: *Renderer) !void {
     const length = self.link_len;
-    const end = trimmedEnd(self.held[0..length], 1, if (self.link == .local) ".,:;!?'\"]" else ".,:;!?'\"*_~]");
+    const end = trimmedEnd(self.held[0..length], 1, if (self.link == .local) ".,:;!?'\"" else ".,:;!?'\"*");
     const label = self.held[0..end];
     const target: Target = switch (self.link) {
         .local => .{ .local = self.localParts(label) orelse return self.literalLink(.end) },
-        .bare => .{ .address = MarkdownLink.Address.parse(label, label) orelse return self.dropHeld(.replay) },
+        .bare => .{ .address = MarkdownLink.Address.parse(label, label) orelse return self.literalLink(.end) },
         else => unreachable,
     };
     self.releaseHeld(.end);
@@ -898,16 +906,18 @@ fn showBare(self: *Renderer) !void {
 
 fn trimmedEnd(bytes: []const u8, minimum: usize, punctuation: []const u8) usize {
     var end = bytes.len;
-    var unopened = @as(isize, @intCast(std.mem.count(u8, bytes, ")"))) - @as(isize, @intCast(std.mem.count(u8, bytes, "(")));
-    var braces = @as(isize, @intCast(std.mem.count(u8, bytes, "}"))) - @as(isize, @intCast(std.mem.count(u8, bytes, "{")));
+    const opens = "({[";
+    const closes = ")}]";
+    var excess: [opens.len]isize = @splat(0);
+    for (bytes) |byte| {
+        if (std.mem.indexOfScalar(u8, opens, byte)) |index| excess[index] -= 1;
+        if (std.mem.indexOfScalar(u8, closes, byte)) |index| excess[index] += 1;
+    }
     while (end > minimum) : (end -= 1) {
         const last = bytes[end - 1];
-        if (last == '}' and braces > 0) {
-            braces -= 1;
-            continue;
-        }
-        if (last == ')' and unopened > 0) {
-            unopened -= 1;
+        if (std.mem.indexOfScalar(u8, closes, last)) |index| {
+            if (excess[index] <= 0) break;
+            excess[index] -= 1;
             continue;
         }
         if (std.mem.indexOfScalar(u8, punctuation, last) == null) break;
@@ -973,7 +983,7 @@ fn writeEncoded(out: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 fn localEnds(byte: u8) bool {
-    return byte == ' ' or byte == '\t' or std.mem.indexOfScalar(u8, "<>\"`[", byte) != null;
+    return byte == ' ' or byte == '\t' or std.mem.indexOfScalar(u8, "<>\"`", byte) != null;
 }
 
 fn showText(self: *Renderer, label: []const u8, target: ?Target) !void {
@@ -1709,6 +1719,55 @@ test "content_link_render rejected destinations release emphasis before followin
             try expectRendered(marker ++ "[ok](" ++ target ++ ") " ++ input, linked_prefix ++ " " ++ expected);
         }
     }
+}
+
+test "content_link_render IPv6 web targets survive every feed split" {
+    inline for (.{ "http://[::1]", "http://[::1]?q=1#two", "HTTPS://[2001:db8::1]:8080/a(b)", "https://[::ffff:192.0.2.1]/" }) |url| {
+        const expected_link = comptime linked(url, url);
+        try expectSplitRendering(url, expected_link);
+        try expectSplitRendering("(" ++ url ++ ").", "(" ++ expected_link ++ ").");
+        try expectSplitRendering("<" ++ url ++ ">", expected_link);
+        try expectSplitRendering("[dev](" ++ url ++ ")", comptime linked(url, "dev"));
+    }
+    inline for (.{ "http://[::1", "http://[bad]", "http://[]", "http://[::1]oops", "http://[::1]:99999", "http://[v1.test]", "http://[fe80::1%25eth0]", "https://?query", "https://#anchor" }) |bad| {
+        try expectSplitRendering(bad, bad);
+        try expectSplitRendering("[dev](" ++ bad ++ ")", "[dev](" ++ bad ++ ")");
+        try expectSplitRendering("<" ++ bad ++ ">", "<" ++ bad ++ ">");
+    }
+}
+
+test "content_link_render bare web punctuation preserves complete targets" {
+    inline for (.{ "https://example.org/~", "https://example.org/?id=a_", "https://example.org/~user/a_~", "https://example.org/?a[]=1", "https://example.org/?a[]", "file:///tmp/x_", "file:///tmp/x~" }) |url| {
+        const expected_link = comptime linked(url, url);
+        try expectSplitRendering(url, expected_link);
+        try expectSplitRendering("(" ++ url ++ ").", "(" ++ expected_link ++ ").");
+        try expectSplitRendering("(" ++ url ++ "]);", "(" ++ expected_link ++ "]);");
+        try expectSplitRendering("<" ++ url ++ ">", expected_link);
+        try expectSplitRendering("[x](" ++ url ++ ")", comptime linked(url, "x"));
+    }
+}
+
+test "content_link_render bare candidates retain brackets without consuming adjacent links" {
+    const next = comptime linked("https://next.test", "next");
+    inline for (.{
+        .{ "https://example.test/café", "https://example.test/café" },
+        .{ "https://example.test/?a[]=1", comptime linked("https://example.test/?a[]=1", "https://example.test/?a[]=1") },
+        .{ "http://[::1]", comptime linked("http://[::1]", "http://[::1]") },
+        .{ "/tmp/a[1].gif", comptime linked("file:///tmp/a%5B1%5D.gif", "/tmp/a[1].gif") },
+        .{ "/tmp/a[1]", comptime linked("file:///tmp/a%5B1%5D", "/tmp/a[1]") },
+    }) |case| {
+        try expectSplitRendering(case[0], case[1]);
+        try expectSplitRendering(case[0] ++ "[next](https://next.test)", case[1] ++ next);
+        try expectSplitRendering(case[0] ++ "[two words](/x)", case[1] ++ comptime linked("file:///x", "two words"));
+    }
+}
+
+test "content_link_render unresolved bracket never activates a shorter target" {
+    const follow = " " ++ comptime linked("https://next.test", "next");
+    inline for (.{ "https://example.test[bad", "http://[::1", "http://[::1]oops" }) |bad| {
+        try expectSplitRendering(bad ++ " [next](https://next.test)", bad ++ follow);
+    }
+    try expectSplitRendering("/tmp/a[1 [next](https://next.test)", comptime linked("file:///tmp/a%5B1", "/tmp/a[1") ++ follow);
 }
 
 test "content_link_render delimiter ownership for bare paths and URLs" {

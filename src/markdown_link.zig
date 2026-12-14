@@ -316,7 +316,7 @@ pub const Address = struct {
 };
 
 fn addressEnds(byte: u8) bool {
-    return byte <= ' ' or byte == 0x7f or std.mem.indexOfScalar(u8, "<>\"`[", byte) != null;
+    return byte <= ' ' or byte == 0x7f or std.mem.indexOfScalar(u8, "<>\"`", byte) != null;
 }
 
 pub fn bareByte(prefix: []const u8, byte: u8) enum { hold, reject, end } {
@@ -324,12 +324,40 @@ pub fn bareByte(prefix: []const u8, byte: u8) enum { hold, reject, end } {
         if (prefix.len >= scheme.len) {
             if (std.ascii.startsWithIgnoreCase(prefix, scheme)) {
                 if (addressEnds(byte)) return .end;
-                return if (prefix.len == TerminalText.max_link_bytes) .reject else .hold;
+                return .hold;
             }
         } else if (std.ascii.startsWithIgnoreCase(scheme, prefix) and std.ascii.toLower(byte) == scheme[prefix.len]) return .hold;
     }
     return .reject;
 }
+
+pub const Adjacent = struct {
+    label: ?u16 = null,
+    boundary: ?u16 = null,
+
+    pub fn step(self: *Adjacent, parser: *Parser, offset: u16, input: Input, delimiter: bool) ?u16 {
+        if (offset == TerminalText.max_link_bytes) return self.boundary orelse if (delimiter) offset else null;
+        if (self.label) |start| {
+            switch (parser.step(offset - start, input)) {
+                .match => return start,
+                .hold => {
+                    if (delimiter and self.boundary == null) self.boundary = offset;
+                    return null;
+                },
+                .reject => {
+                    if (self.boundary) |end| return end;
+                    self.label = null;
+                },
+            }
+        }
+        if (delimiter) return offset;
+        if (input.byte == '[') {
+            self.label = offset;
+            parser.* = Parser.start('[', .top_level).?;
+        }
+        return null;
+    }
+};
 
 pub fn angleByte(address: []const u8, byte: u8) union(enum) { hold, reject, match: Address } {
     if (byte == '>') return .{ .match = Address.parse(address, address) orelse return .reject };

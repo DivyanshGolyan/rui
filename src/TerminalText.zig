@@ -69,7 +69,12 @@ pub fn linkTarget(uri: []const u8) bool {
         uri["http://".len..]
     else
         return false;
-    if (rest.len == 0 or rest[0] == '/') return false;
+    const authority = rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
+    if (authority.len == 0) return false;
+    if (std.mem.indexOfAny(u8, authority, "[]") != null) {
+        if (authority[0] != '[') return false;
+        _ = @import("url").parseHostPort(authority, 80) catch return false;
+    }
     for (uri) |byte| if (byte <= ' ' or byte >= 0x7f) return false;
     return true;
 }
