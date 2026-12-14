@@ -3022,7 +3022,7 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot, workspace: ?*Workspace
     if (continuation) |token| {
         if (continued.admission) |admitted| {
             var admission = admitted;
-            _ = beginAdmittedAttempt(run, token, &admission.permit, &workspace.?.model_preparation, admission.request_started);
+            _ = beginAdmittedAttempt(run, token, &admission, &workspace.?.model_preparation);
         } else run.custody.releaseUnused(token) catch unreachable;
     }
     run.shared.probes.traceAction("bash_result_returned", binding);

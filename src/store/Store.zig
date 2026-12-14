@@ -2029,7 +2029,9 @@ pub const Store = struct {
     pub const SettledThenAdmitted = struct { settlement: ActionSettlement, admission: ?AttemptAdmission };
 
     pub fn settleActionAttemptAdmitting(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !SettledThenAdmitted {
-        return self.queue().write(settleActionAttemptAdmittingHeld, .{ self, binding, code, result, faults });
+        var settled = try self.queue().write(settleActionAttemptAdmittingHeld, .{ self, binding, code, result, faults });
+        settled.admission = self.watchedFrom(settled.admission);
+        return settled;
     }
 
     fn settleActionAttemptAdmittingHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !SettledThenAdmitted {
