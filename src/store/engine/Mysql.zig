@@ -869,6 +869,7 @@ pub fn appendCommit(self: *Mysql) bool {
     s.committing = true;
     if (track_groups) s.group.sending(.with_writes);
     s.inline_commit = .buffered;
+    s.entries_bound +|= 1;
     return true;
 }
 
@@ -1098,6 +1099,7 @@ pub fn chunkFits(self: *Mysql, id: u64, index: u64, n: usize, now: i64) bool {
 pub fn beginChunk(self: *Mysql, id: u64, index: u64, now: i64) Failure!*std.Io.Writer {
     try self.check();
     try self.appendControls();
+    self.state.entries_bound +|= 1;
     const w = self.state.connection.batch();
     w.print(content.insert_prefix, .{ id, index, now, now }) catch return error.BindFailed;
     return w;
@@ -1106,6 +1108,7 @@ pub fn beginChunk(self: *Mysql, id: u64, index: u64, now: i64) Failure!*std.Io.W
 pub fn beginHead(self: *Mysql, row: *const engine.ContentRow, now: i64) Failure!*std.Io.Writer {
     try self.check();
     try self.appendControls();
+    self.state.entries_bound +|= 1;
     const w = self.state.connection.batch();
     content.writeHeadPrefix(w, row, now) catch return error.BindFailed;
     return w;
