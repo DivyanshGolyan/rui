@@ -33,7 +33,7 @@ pub const Positions = struct {
     messaged: bool = false,
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
-    context: ?struct { text: []const u8, base_position: u64 } = null,
+    context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
     history: history_totals.Totals = .{},
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
@@ -100,6 +100,7 @@ pub const Positions = struct {
             .item_bytes = self.history.item,
             .result_bytes = self.history.result,
             .result_parts = self.history.result_parts,
+            .new_base = if (self.context) |context| context.new_base else 0,
         };
     }
 
@@ -114,8 +115,8 @@ pub const Positions = struct {
         self.history.entry_parts += weight.parts;
     }
 
-    pub fn writeContext(self: *Positions, text: []const u8, base_position: u64) void {
-        self.context = .{ .text = text, .base_position = base_position };
+    pub fn writeContext(self: *Positions, text: []const u8, base_position: u64, new_base: u64) void {
+        self.context = .{ .text = text, .base_position = base_position, .new_base = new_base };
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -143,7 +144,8 @@ const record_state = rsql.Write(.{
         "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END," ++
         "history_entry_bytes=history_entry_bytes+?19,history_entry_parts=history_entry_parts+?20,history_item_bytes=history_item_bytes+?21," ++
         "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23,queue_first=CASE WHEN ?6 THEN ?24 ELSE queue_first END," ++
-        "first_parts_position=CASE WHEN first_parts_position=0 AND ?20+?23<>0 THEN ?8 ELSE first_parts_position END " ++
+        "first_parts_position=CASE WHEN first_parts_position=0 AND ?20+?23<>0 THEN ?8 ELSE first_parts_position END," ++
+        "context_base_operation=CASE WHEN ?25<>0 THEN ?25 ELSE context_base_operation END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -170,6 +172,7 @@ const record_state = rsql.Write(.{
         result_bytes: u64,
         result_parts: u64,
         queue_first: ?u64,
+        new_base: u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

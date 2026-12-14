@@ -376,15 +376,14 @@ class BinarySourceSelectionTest(unittest.TestCase):
 
 
 class WorkflowEntrypointsTest(unittest.TestCase):
-    def test_only_promote_is_scheduled_and_only_promote_branches_on_it(self):
+    def test_no_workflow_uses_a_native_schedule(self):
         workflows = sorted(Path(".github/workflows").glob("*.y*ml"))
         self.assertTrue(workflows)
         for path in workflows:
             with self.subTest(workflow=path.name):
-                scheduled = re.findall(r"(?m)^\s*schedule\s*:", path.read_text())
-                self.assertEqual(len(scheduled), path.name == "promote.yml")
-                if path.name != "promote.yml":
-                    self.assertNotRegex(path.read_text(), r"github\.event_name\s*==\s*[\"']schedule[\"']")
+                text = path.read_text()
+                self.assertNotRegex(text, r"(?m)^\s*schedule\s*:")
+                self.assertNotRegex(text, r"github\.event_name\s*==\s*[\"']schedule[\"']")
 
     def test_no_workflow_triggers_on_pull_request_target(self):
         # GitHub: the default Actions policy refuses pull_request_target on public repositories,

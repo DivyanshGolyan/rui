@@ -1706,6 +1706,42 @@ test "an admission's commit reads the first history round from where its caller 
     }.run);
 }
 
+test "a request reads a history item larger than its page in one content round, whatever window its caller reads in" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "large-config");
+            var large: [40 * 1024]u8 = undefined;
+            for (&large, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
+            try submitTestMessage(&storage, &tmp, "large", "large", session.slice(), &large);
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var view: TestingPage = undefined;
+            var settings: HistoricalSettings = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            try view.settings(&settings);
+            while (!try view.validateOutputsStep()) {}
+            var position: TestingHistoryCursor = .{ .position = 0 };
+            var rendered: [48 * 1024]u8 = undefined;
+            var found = false;
+            while (try position.next(&view)) |entry| {
+                if (entry.kind == .operation) continue;
+                const rounds = ViewRounds.start(&storage);
+                const text = try renderTestingEntry(&view, entry, &rendered);
+                if (text.len != large.len) continue;
+                try std.testing.expectEqualStrings(&large, text);
+                try std.testing.expectEqual(1, rounds.taken().content_rounds);
+                found = true;
+            }
+            try std.testing.expect(found);
+        }
+    }.run);
+}
+
 test "model admission skips Sessions of a provider the Host does not serve" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
