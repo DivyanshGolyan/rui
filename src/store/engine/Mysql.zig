@@ -70,6 +70,10 @@ pub const State = struct {
     connection_id: u64 = 0,
     generation: u64 = 0,
     unsent_prepare: bool = false,
+    entries_bound: u8 = 0,
+    entries_ended: u8 = 0,
+    prepare_leads: std.bit_set.IntegerBitSet(prepare_lead_capacity) = .initEmpty(),
+    prepare_due: bool = false,
     io: std.Io = undefined,
     armed: bool = false,
     rerunnable: bool = false,
@@ -112,6 +116,7 @@ const Joined = enum {
     }
 };
 const unserved: provider_route.Served = .{};
+const prepare_lead_capacity = 128;
 
 const Login = struct {
     address: enum { unix_socket, tcp_tls, tcp_encrypted_only, tcp },
@@ -403,7 +408,11 @@ pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
     const n = try literal.length(S.mysql, S.Args, args, bound);
     if (self.state.long_query) return false;
     const room = self.state.connection.batchRoom();
-    if (comptime prepared.eligible(S)) if (try prepared.length(S, args, bound, &self.state.connection, self.state.generation) <= room) return true;
+    if (comptime prepared.eligible(S)) {
+        const s = self.state;
+        if ((prepared.For(S).prepared(s.generation) or s.entries_bound < prepare_lead_capacity) and
+            try prepared.length(S, args, bound, &s.connection, s.generation) <= room) return true;
+    }
     return self.state.connection.batchLen() == 0 or n + 1 <= room;
 }
 
@@ -474,14 +483,27 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
     try self.appendControls();
     if (comptime track_groups and S.kind == .write) self.state.group.bind(S.text);
     const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
+    const s = self.state;
+    const entry = s.entries_bound;
     if (comptime prepared.eligible(S)) {
-        const s = self.state;
-        if (try prepared.length(S, args, bound, &s.connection, s.generation) <= s.connection.batchRoom()) {
-            if (!prepared.For(S).prepared(s.generation)) s.unsent_prepare = true;
+        const preparing = !prepared.For(S).prepared(s.generation);
+        if ((!preparing or entry < prepare_lead_capacity) and
+            try prepared.length(S, args, bound, &s.connection, s.generation) <= s.connection.batchRoom())
+        {
+            if (preparing) {
+                s.unsent_prepare = true;
+                s.prepare_leads.set(entry);
+            }
             prepared.write(S, args, bound, &s.connection, s.generation) catch return error.BindFailed;
+            s.entries_bound +|= 1;
             return;
         }
     }
+    try self.bindText(S, args, bound);
+    s.entries_bound +|= 1;
+}
+
+fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.Bound) Failure!void {
     const n = try literal.length(S.mysql, S.Args, args, bound);
     if (n + 1 > self.state.connection.batchRoom()) {
         if (self.state.connection.batchLen() != 0) {
@@ -574,6 +596,28 @@ fn sendPass(self: *Mysql) Failure!void {
         if (commit) self.committed();
     }
     self.state.statement_done = false;
+    self.state.entries_ended = 0;
+    self.state.prepare_due = self.state.prepare_leads.isSet(0);
+}
+
+fn forgetEntries(s: *State) void {
+    s.entries_bound = 0;
+    s.entries_ended = 0;
+    s.prepare_leads = .initEmpty();
+    s.prepare_due = false;
+}
+
+fn stepPrepare(self: *Mysql) Failure!void {
+    if (!self.state.prepare_due) return;
+    self.state.prepare_due = false;
+    switch (try self.next()) {
+        .ok => {},
+        .err => |err| {
+            self.state.statement_done = true;
+            return self.serverError(err);
+        },
+        else => return error.CorruptStore,
+    }
 }
 
 pub fn drain(self: *Mysql) Failure!void {
@@ -601,6 +645,7 @@ fn committed(self: *Mysql) void {
 
 pub fn finishPass(self: *Mysql) Failure!void {
     defer {
+        forgetEntries(self.state);
         self.state.commit_out = false;
         self.state.long_query = false;
         self.state.prefix_results = 0;
@@ -629,6 +674,7 @@ pub fn discardBatch(self: *Mysql) Failure!void {
         self.state.unsent_prepare = false;
     }
     self.state.connection.discardBatch();
+    forgetEntries(self.state);
     self.state.commit_out = false;
     self.state.long_query = false;
     self.state.prefix_results = 0;
@@ -642,6 +688,7 @@ pub fn discard(_: *Mysql, _: ?engine.Statement) void {}
 pub fn nextRow(self: *Mysql) Failure!bool {
     try self.check();
     if (self.state.statement_done) return false;
+    try self.stepPrepare();
     while (true) switch (try self.next()) {
         .columns => |n| {
             if (n > self.state.kinds.len) return error.CorruptStore;
@@ -682,6 +729,13 @@ pub fn stepWrite(self: *Mysql) Failure!u64 {
     }
 }
 pub fn endStatement(self: *Mysql) void {
+    defer {
+        self.state.entries_ended +|= 1;
+        self.state.prepare_due = self.state.entries_ended < prepare_lead_capacity and self.state.prepare_leads.isSet(self.state.entries_ended);
+    }
+    if (!self.state.statement_done) self.stepPrepare() catch |err| {
+        if (self.state.pass_failure == null and err != error.StoreConnectionLost) self.state.pass_failure = err;
+    };
     if (!self.state.statement_done) {
         while (!self.state.connection.isReady()) {
             const event = self.next() catch |err| {
@@ -909,6 +963,7 @@ fn sendAgain(self: *Mysql, reads: ?[]const u8, assignments: ?[]const u8) Failure
     if (set.len + prepared.tailPrepareLength(text) + text.len > s.connection.batchRoom()) return self.lost();
     if (set.len != 0) @memcpy(s.connection.quietStatement(set.len), set);
     prepared.prepareTail(&s.connection, text, s.generation);
+    s.prepare_due = s.entries_ended < prepare_lead_capacity and s.prepare_leads.isSet(s.entries_ended);
     s.connection.batch().writeAll(text) catch return self.lost();
     s.connection.sendBatch() catch return self.lost();
 }

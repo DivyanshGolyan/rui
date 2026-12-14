@@ -68,10 +68,7 @@ pub fn length(comptime S: type, args: *const S.Args, bound: literal.Bound, conne
 
 pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connection: *Connection, generation: u64) (std.Io.Writer.Error || literal.Error)!void {
     const P = For(S);
-    if (!P.prepared(generation)) {
-        @memcpy(connection.quietStatement(P.prepare.len), P.prepare);
-        P.markPrepared(generation);
-    }
+    const preparing = !P.prepared(generation);
     var numbers: [S.mysql.slots.len]u16 = undefined;
     inline for (S.mysql.slots, 0..) |slot, index| {
         const value = try literal.slotValueLength(S.Args, slot, args, bound);
@@ -83,6 +80,10 @@ pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connec
         numbers[index] = room.number;
     }
     const w = connection.batch();
+    if (preparing) {
+        try w.writeAll(P.prepare);
+        P.markPrepared(generation);
+    }
     try w.writeAll("EXECUTE " ++ P.name);
     for (numbers, 0..) |number, index| try w.print("{s}@r{d}", .{ if (index == 0) " USING " else ",", number });
     try w.writeByte(';');
