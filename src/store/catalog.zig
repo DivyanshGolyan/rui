@@ -109,6 +109,7 @@ pub const Table = struct {
     uniques: []const []const []const u8 = &.{},
     foreign_keys: []const ForeignKey = &.{},
     owned_through: []const ForeignKey = &.{},
+    owner: ?[]const u8 = null,
     checks: []const r.Expr = &.{},
     relation_checks: []const struct { name: []const u8, rule: r.Expr } = &.{},
     without_rowid: bool = false,
@@ -514,6 +515,8 @@ const written_tables = blk: {
             },
             .primary_key = &.{"command_seq"},
             .uniques = &.{&.{"command_key"}},
+            .owned_through = &.{references("target", "session", session_reference)},
+            .owner = "target",
             .foreign_keys = &.{
                 references("primary_content_id", "content", content_reference),
                 references("secondary_content_id", "content", content_reference),
