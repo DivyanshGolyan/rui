@@ -5,8 +5,21 @@ const prefix = @import("build_options").store_metrics_prefix;
 
 pub const enabled = @import("../wire/mysql_connection.zig").metrics_enabled;
 
+pub const Width = enum { model_completion, model_admission, bash_admission };
+pub const width_buckets = 18;
+pub const transition_slots = 64;
+pub const name_bytes = 56;
+
+pub const Transition = extern struct {
+    name: [name_bytes]u8 = @splat(0),
+    runs: u64 = 0,
+    trips: u64 = 0,
+    in_pass: u64 = 0,
+    passes: [width_buckets]u64 = @splat(0),
+};
+
 pub const Counters = extern struct {
-    version: u64 = 3,
+    version: u64 = 4,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -15,6 +28,40 @@ pub const Counters = extern struct {
     query_ns: u64 = 0,
     groups: [66]u64 = @splat(0),
     causes: [std.enums.values(Cause).len]u64 = @splat(0),
+    rewinds: u64 = 0,
+    group_rollbacks: u64 = 0,
+    passes: u64 = 0,
+    widths: [std.enums.values(Width).len][width_buckets]u64 = @splat(@splat(0)),
+    transitions: [transition_slots]Transition = @splat(.{}),
+
+    pub fn ran(self: *Counters, name: []const u8, trips: u64) void {
+        const kept = name[0..@min(name.len, name_bytes)];
+        const slot = for (&self.transitions) |*slot| {
+            const held = std.mem.sliceTo(&slot.name, 0);
+            if (held.len == 0) {
+                @memcpy(slot.name[0..kept.len], kept);
+                break slot;
+            }
+            if (std.mem.eql(u8, held, kept)) break slot;
+        } else &self.transitions[transition_slots - 1];
+        slot.runs += 1;
+        slot.trips += trips;
+        slot.in_pass += 1;
+    }
+
+    pub fn passed(self: *Counters, widths: std.enums.EnumArray(Width, usize)) void {
+        self.passes += 1;
+        for (std.enums.values(Width)) |width| self.widths[@backingInt(width)][bucket(widths.get(width))] += 1;
+        for (&self.transitions) |*slot| {
+            if (slot.in_pass == 0) continue;
+            slot.passes[bucket(slot.in_pass)] += 1;
+            slot.in_pass = 0;
+        }
+    }
+
+    fn bucket(count: usize) usize {
+        return @min(count, width_buckets - 1);
+    }
 
     pub fn create(io: std.Io) !*Counters {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -67,6 +114,58 @@ pub const Group = struct {
         self.* = .{};
     }
 };
+
+pub fn transitionName(comptime T: type) []const u8 {
+    const full = @typeName(T);
+    const plain = full[0..comptime std.mem.indexOfScalar(u8, full, '(') orelse full.len];
+    const start = if (comptime std.mem.lastIndexOfScalar(u8, plain, '.')) |dot| dot + 1 else 0;
+    return full[start..];
+}
+
+test "MySQL metrics name a transition by its declaration, keeping a generic's arguments" {
+    const Plain = struct {};
+    try std.testing.expectEqualStrings("Plain", transitionName(Plain));
+    try std.testing.expectEqualStrings("Width", transitionName(Width));
+    const name = transitionName(std.EnumArray(Width, usize));
+    try std.testing.expect(std.mem.startsWith(u8, name, "EnumArray("));
+}
+
+test "MySQL metrics count runs and trips per transition and how many of each ran in one pass" {
+    var counters: Counters = .{};
+    const widths: std.enums.EnumArray(Width, usize) = .init(.{ .model_completion = 0, .model_admission = 3, .bash_admission = 40 });
+    counters.ran("SettleAttempt", 2);
+    counters.ran("SettleAttempt", 2);
+    counters.ran("Admit", 1);
+    counters.passed(widths);
+    counters.passed(widths);
+    counters.ran("SettleAttempt", 3);
+    counters.passed(widths);
+    const settle = counters.transitions[0];
+    try std.testing.expectEqualStrings("SettleAttempt", std.mem.sliceTo(&settle.name, 0));
+    try std.testing.expectEqual(3, settle.runs);
+    try std.testing.expectEqual(7, settle.trips);
+    try std.testing.expectEqual(0, settle.in_pass);
+    try std.testing.expectEqual(1, settle.passes[1]);
+    try std.testing.expectEqual(1, settle.passes[2]);
+    try std.testing.expectEqual(1, counters.transitions[1].passes[1]);
+    try std.testing.expectEqual(3, counters.passes);
+    try std.testing.expectEqual(3, counters.widths[@backingInt(Width.model_completion)][0]);
+    try std.testing.expectEqual(3, counters.widths[@backingInt(Width.model_admission)][3]);
+    try std.testing.expectEqual(3, counters.widths[@backingInt(Width.bash_admission)][width_buckets - 1]);
+}
+
+test "MySQL metrics fold transitions past the last slot into it and cut long names" {
+    var counters: Counters = .{};
+    var name: [8]u8 = undefined;
+    for (0..transition_slots + 2) |at| counters.ran(std.fmt.bufPrint(&name, "T{d}", .{at}) catch unreachable, 1);
+    try std.testing.expectEqual(3, counters.transitions[transition_slots - 1].runs);
+    const long: [name_bytes + 9]u8 = @splat('L');
+    var fresh: Counters = .{};
+    fresh.ran(&long, 1);
+    fresh.ran(&long, 1);
+    try std.testing.expectEqual(2, fresh.transitions[0].runs);
+    try std.testing.expectEqual(name_bytes, std.mem.sliceTo(&fresh.transitions[0].name, 0).len);
+}
 
 test "MySQL metrics include zero-call groups and distinguish overflow from a full group" {
     var counters: Counters = .{};

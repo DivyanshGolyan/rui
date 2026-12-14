@@ -494,6 +494,7 @@ fn rollBackGroup(self: *Mysql) Failure!void {
     _ = self.stepWrite() catch return self.lost();
     s.endTransaction();
     s.rerunnable = false;
+    if (metrics.enabled) s.counters.group_rollbacks += 1;
     s.failure = error.GroupRolledBack;
     return error.GroupRolledBack;
 }
@@ -917,7 +918,20 @@ pub fn rewind(self: *Mysql) bool {
     if (!self.rewinds()) return false;
     if (mysql_commit.rewindReconnects(commitFacts(s), s.replaced) and !self.reconnectUnsaved()) return false;
     self.forgetLostTransaction();
+    if (metrics.enabled) s.counters.rewinds += 1;
     return true;
+}
+
+pub fn roundTrips(self: *const Mysql) u64 {
+    return if (metrics.enabled) self.state.counters.round_trips else 0;
+}
+
+pub fn noteTransition(self: *Mysql, name: []const u8, trips_before: u64) void {
+    if (metrics.enabled) self.state.counters.ran(name, self.state.counters.round_trips - trips_before);
+}
+
+pub fn notePass(self: *Mysql, widths: std.enums.EnumArray(metrics.Width, usize)) void {
+    if (metrics.enabled) self.state.counters.passed(widths);
 }
 
 fn reconnectUnsaved(self: *Mysql) bool {

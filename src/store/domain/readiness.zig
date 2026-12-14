@@ -345,6 +345,14 @@ pub const Ready = struct {
         ready.* = .{};
     }
 
+    pub fn modelsReady(ready: *const Ready) usize {
+        return ready.set.modelsReady();
+    }
+
+    pub fn actionsReady(ready: *const Ready, lane: ready_set.Lane) usize {
+        return ready.set.actionsReady(lane);
+    }
+
     pub fn trusted(ready: *const Ready) bool {
         return ready.through != null;
     }

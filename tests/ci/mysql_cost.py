@@ -7,7 +7,14 @@ _V2_CAUSES = (
 )
 _PASS_CAUSES = ('pass_idle', 'pass_cap', 'pass_ending', 'pass_redo')
 _V3_CAUSES = tuple('pass_idle' if name == 'pass_end' else name for name in _V2_CAUSES) + _PASS_CAUSES[1:]
-_CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES}
+_CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES, 4: _V3_CAUSES}
+WIDTHS = ('model_completion', 'model_admission', 'bash_admission')
+_BUCKETS = 18
+_SLOTS = 64
+_NAME_WORDS = 7
+_SLOT_WORDS = _NAME_WORDS + 3 + _BUCKETS
+_PASS_WORDS = 3 + len(WIDTHS) * _BUCKETS + _SLOTS * _SLOT_WORDS
+_PASS_WORDS_BY_VERSION = {4: _PASS_WORDS}
 _PARSE_OPTIMIZE = {
     'stage/sql/starting', 'stage/sql/optimizing', 'stage/sql/statistics', 'stage/sql/preparing',
 }
@@ -95,14 +102,55 @@ def read_wire(directory, pid):
     version, = struct.unpack_from('=Q', data)
     if version not in _CAUSES_BY_VERSION:
         raise ValueError('Unsupported MySQL counter version')
-    words = 73 + len(_CAUSES_BY_VERSION[version])
+    words = 73 + len(_CAUSES_BY_VERSION[version]) + _PASS_WORDS_BY_VERSION.get(version, 0)
     record = struct.Struct(f'={words}Q')
     if len(data) != record.size:
         raise ValueError('Unexpected size of MySQL connection counters')
     return record.unpack(data)[1:]
 
 
+def _slot_name(words):
+    return struct.pack(f'={_NAME_WORDS}Q', *words).rstrip(b'\0').decode(errors='replace')
+
+
+def _pass_delta(before, after, round_trips):
+    if len(before) != _PASS_WORDS or len(after) != _PASS_WORDS:
+        raise ValueError('Unexpected size of MySQL pass counters')
+    numbers = [end - start for start, end in zip(before[:3], after[:3], strict=True)]
+    start = 3 + len(WIDTHS) * _BUCKETS
+    widths = [end - begin for begin, end in zip(before[3:start], after[3:start], strict=True)]
+    if min(numbers + widths) < 0:
+        raise ValueError('MySQL pass counters reset during benchmark')
+    rewinds, rollbacks, passes = numbers
+    ready = {name: widths[i * _BUCKETS:(i + 1) * _BUCKETS] for i, name in enumerate(WIDTHS)}
+    if any(sum(histogram) != passes for histogram in ready.values()):
+        raise ValueError('MySQL ready widths do not reconcile with passes')
+    transitions = {}
+    for at in range(start, _PASS_WORDS, _SLOT_WORDS):
+        old, new = before[at:at + _SLOT_WORDS], after[at:at + _SLOT_WORDS]
+        name = _slot_name(new[:_NAME_WORDS])
+        if not name:
+            continue
+        if any(old[:_NAME_WORDS]) and old[:_NAME_WORDS] != new[:_NAME_WORDS]:
+            raise ValueError('MySQL transition slots changed during benchmark')
+        runs, trips = new[7] - old[7], new[8] - old[8]
+        per_pass = [end - begin for begin, end in zip(old[10:], new[10:], strict=True)]
+        if min(runs, trips, *per_pass) < 0:
+            raise ValueError('MySQL transition counters reset during benchmark')
+        if runs:
+            transitions[name] = {'runs': runs, 'trips': trips, 'runs_per_pass': per_pass}
+    if sum(t['trips'] for t in transitions.values()) > round_trips:
+        raise ValueError('MySQL transition trips exceed all round trips')
+    return {'redos': rewinds, 'group_rollbacks': rollbacks, 'passes': passes, 'ready_per_pass': ready,
+            'transitions': transitions}
+
+
 def wire_delta(before, after, calls, commits):
+    passes = None
+    if len(after) == 72 + len(_V3_CAUSES) + _PASS_WORDS:
+        cut = len(after) - _PASS_WORDS
+        passes = before[cut:], after[cut:]
+        before, after = before[:cut], after[:cut]
     changes = [end - start for start, end in zip(before, after, strict=True)]
     rounds, sql_bytes, confirmed, inline, opened, query_ns, *groups = changes[:72]
     causes = changes[72:]
@@ -121,6 +169,8 @@ def wire_delta(before, after, calls, commits):
               'calls_per_committed_group': groups[:-1]}
     if causes:
         result['commit_causes'] = dict(zip(names, causes, strict=True))
+    if passes:
+        result |= _pass_delta(*passes, rounds)
     return result
 
 
@@ -131,6 +181,33 @@ def percentile(groups, percent):
         if rank <= 0:
             return calls
     raise ValueError('No committed groups')
+
+
+def _busy(histogram):
+    return [0, *histogram[1:]]
+
+
+def _passes(cost, calls):
+    if 'passes' not in cost:
+        return {}
+    row = {'redos_per_call': round(cost['redos'] / calls, 4),
+           'group_rollbacks_per_call': round(cost['group_rollbacks'] / calls, 4),
+           'passes_per_call': round(cost['passes'] / calls, 3)}
+    for name, histogram in cost['ready_per_pass'].items():
+        busy = _busy(histogram)
+        row[f'ready_{name}_busy_share'] = round(sum(busy) / cost['passes'], 3) if cost['passes'] else 0
+        if sum(busy):
+            row[f'ready_{name}_p50'] = percentile(busy[1:], 50) + 1
+            row[f'ready_{name}_p95'] = percentile(busy[1:], 95) + 1
+    traced = 0
+    for name, counts in sorted(cost['transitions'].items(), key=lambda item: -item[1]['trips']):
+        traced += counts['trips']
+        if counts['runs'] / calls < 0.01:
+            continue
+        row[f'trips_{name}_per_call'] = round(counts['trips'] / calls, 3)
+        row[f'same_pass_{name}_p95'] = percentile(counts['runs_per_pass'][1:], 95) + 1
+    row['trips_outside_transitions_per_call'] = round((cost['round_trips'] - traced) / calls, 3)
+    return row
 
 
 def per_call(cost, calls):
@@ -148,4 +225,5 @@ def per_call(cost, calls):
         'inline_commits_per_call': round(cost['inline_commits'] / calls, 3),
         **{f'{key}_per_call': round(value / calls, 4) for key, value in cost.items()
            if key.startswith(('stage_', 'protocol_'))},
+        **_passes(cost, calls),
     }

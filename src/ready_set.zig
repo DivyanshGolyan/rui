@@ -173,6 +173,23 @@ pub const ReadySet = struct {
         return set.retry_waiting_ids.len > 0;
     }
 
+    pub fn modelsReady(set: *const ReadySet) usize {
+        var count: usize = 0;
+        for (set.sessions.slice()) |held| {
+            const row = &set.slots.items[held.slot].row;
+            if (row.provider == null) continue;
+            for (std.enums.values(ModelKind)) |kind| if (modelKey(row, kind) != null) {
+                count += 1;
+                break;
+            };
+        }
+        return count;
+    }
+
+    pub fn actionsReady(set: *const ReadySet, lane: Lane) usize {
+        return set.lanes[@backingInt(lane)].len;
+    }
+
     pub fn len(set: *const ReadySet) usize {
         var count = set.sessions.len;
         for (set.retrying_ids.slice()) |id| count += @intFromBool(set.rowOf(id) == null);
@@ -664,4 +681,29 @@ test "ready_set keeps no Slot for retry bits and gives back what a busy spell gr
     try std.testing.expectEqual(@as(usize, 0), set.slots.items.len);
     try std.testing.expect(set.retrying() and !set.retryWaiting());
     try std.testing.expectEqual(@as(usize, busy), set.len());
+}
+
+test "ready_set counts each chat ready for a model call once, whichever kinds name it" {
+    const Case = struct { row: Readiness, ready: usize };
+    const cases = [_]Case{
+        .{ .row = .{ .provider = 0, .message = 1 }, .ready = 1 },
+        .{ .row = .{ .provider = 0, .message = 2, .open_turn_message = 2 }, .ready = 1 },
+        .{ .row = .{ .provider = 0, .continuation = 3 }, .ready = 1 },
+        .{ .row = .{ .provider = 1, .message = 4, .open_turn_message = 4, .continuation = 5 }, .ready = 1 },
+        .{ .row = .{ .provider = null, .message = 6 }, .ready = 0 },
+        .{ .row = .{ .provider = 0, .declined = 7 }, .ready = 0 },
+    };
+    var set: ReadySet = .empty;
+    defer set.deinit(std.testing.allocator);
+    var total: usize = 0;
+    for (cases, 0..) |case, index| {
+        var alone: ReadySet = .empty;
+        defer alone.deinit(std.testing.allocator);
+        const session: Id = .{ 'w', 'i', 'd', 't', 'h', @intCast(index) };
+        try alone.apply(std.testing.allocator, session, case.row);
+        try std.testing.expectEqual(case.ready, alone.modelsReady());
+        try set.apply(std.testing.allocator, session, case.row);
+        total += case.ready;
+    }
+    try std.testing.expectEqual(total, set.modelsReady());
 }
