@@ -848,9 +848,7 @@ fn drawSplit(self: *Self, ctx: vxfw.DrawContext, pane: vxfw.Widget) std.mem.Allo
     self.sidebar.resize_lhs_edge = card;
     self.sidebar.divider = if (card) " " else "│";
     self.sidebar.style = if (card) @import("widget_style.zig").of(self.appCaps(), .{}) else .{};
-    const surface = try self.sidebar.widget().draw(ctx);
-    if (!self.input.onMain()) self.sidebar.hide();
-    return surface;
+    return self.sidebar.widget().draw(ctx);
 }
 
 fn dimInactive(self: *Self, child: vxfw.Surface) void {
@@ -961,17 +959,23 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const publishing = if (self.switching) |pending| pending.projection.showing() == .publish else false;
     const switching = if (self.switching) |pending| pending.projection.showing() == .held else false;
     const layout = self.chooseLayout(.background);
-    const pane = switch (layout.pane) {
-        .overview => self.overview,
-        .session => if (switching) self.switchingPane() else self.session.?,
-        .sign_in, .settings => unreachable,
+    const child = if (covering)
+        if (signing) try self.signInDialog(ctx) else try self.settingsDialog(ctx, size)
+    else blk: {
+        const pane = switch (layout.pane) {
+            .overview => self.overview,
+            .session => if (switching) self.switchingPane() else self.session.?,
+            .sign_in, .settings => unreachable,
+        };
+        if (!layout.split) break :blk try pane.draw(ctx);
+        const split = try self.drawSplit(ctx, pane);
+        if (!switching) self.dimInactive(split);
+        break :blk split;
     };
-    const child = if (layout.split) try self.drawSplit(ctx, pane) else try pane.draw(ctx);
-    if (layout.split and !covering and !switching) self.dimInactive(child);
     const chat_keys = self.input.chatKeys();
     const chat_cover: ?vxfw.Widget = if (switching or covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     if (chat_cover != null) self.sidebar.hide();
-    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.signInDialog(ctx) else try self.settingsDialog(ctx, size) };
+    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else child };
     if (!covering or signing) {
         self.settings_hold = .{};
         self.settings_page.retireFrame();
@@ -983,7 +987,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         self.input = before;
         session_shown = false;
     };
-    self.projectFocus(child, layout);
+    if (covering) {
+        self.focus_frame = .{};
+        self.pointer_regions = @splat(null);
+    } else self.projectFocus(child, layout);
     self.recordFrame(if (session_shown and self.switching == null) self.visibleSession() else if (!covering and layout.pane == .overview and size.width != 0 and size.height != 0) .list else .none);
     if (self.frame_drawn) |hook| hook.drawn(hook.context);
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
@@ -2242,4 +2249,40 @@ test "navigation waits for a matching successful draw and temporarily routes onl
     const returned = try root.widget().draw(ctx);
     try std.testing.expect(returned.children[0].surface.widget.eql(list.widget()));
     try std.testing.expect(root.switching == null and root.committed == .list and root.input.listFocused());
+}
+
+test "covered panes skip painting and resume at the resized width" {
+    const Pane = struct {
+        draws: usize = 0,
+        fn widget(self: *@This()) vxfw.Widget {
+            return .{ .userdata = self, .drawFn = drawPane };
+        }
+        fn drawPane(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.draws += 1;
+            return vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.max.size());
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var page: @import("SignIn.zig") = .{};
+    defer page.deinit();
+    var pane: Pane = .{};
+    var root: Self = .{ .overview = pane.widget(), .list = pane.widget(), .session = pane.widget(), .sign_in = page.widget() };
+    var ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 30 }, .cell_size = .{} };
+    for ([_]app_input.Layer{ .settings, .{ .sign_in = .{ .over = .settings } }, .{ .sign_in = .{ .over = .main } } }) |layer| {
+        root.input.layer = layer;
+        for ([_]u16{ 140, 60 }) |width| {
+            ctx.max.width = width;
+            const frame = try root.widget().draw(ctx);
+            try std.testing.expectEqual(width, frame.size.width);
+            try std.testing.expect(frame.children.len != 0);
+        }
+    }
+    const covered = pane.draws;
+    root.input.layer = .main;
+    const visible = try root.widget().draw(ctx);
+    try std.testing.expectEqual(@as(u16, 60), visible.children[0].surface.size.width);
+    try std.testing.expect(pane.draws > covered);
+    try std.testing.expectEqual(@as(usize, 0), covered);
 }

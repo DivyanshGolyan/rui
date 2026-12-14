@@ -2732,4 +2732,14 @@ pub const steps = [_]Step{
             "UPDATE session_state SET first_parts_position=coalesce((SELECT min(p) FROM (SELECT e.session_position AS p FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=session_state.session_ref AND e.entry_kind=1 AND c.form<>0 UNION ALL SELECT a.background_position FROM action_operation a JOIN content c ON c.content_id=a.background_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NOT NULL AND c.form<>0 UNION ALL SELECT a.acceptance_position FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NULL AND a.acceptance_position IS NOT NULL AND c.form<>0) parts),0)",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN context_base_operation INTEGER NOT NULL DEFAULT 0 CHECK(context_base_operation>=0)",
+            "UPDATE session_state SET context_base_operation=coalesce((SELECT min(m.operation_id) FROM model_call m WHERE m.session_ref=session_state.session_ref AND m.admission_position=session_state.context_base_position AND m.purpose=1 AND m.resolution_code='compacted'),0) WHERE context_base_position<>0",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN context_base_operation BIGINT NOT NULL DEFAULT 0 AFTER first_parts_position",
+            "UPDATE session_state SET context_base_operation=coalesce((SELECT min(m.operation_id) FROM model_call m WHERE m.session_ref=session_state.session_ref AND m.admission_position=session_state.context_base_position AND m.purpose=1 AND m.resolution_code='compacted'),0) WHERE context_base_position<>0",
+        },
+    },
 };

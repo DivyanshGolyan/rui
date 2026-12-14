@@ -12,6 +12,7 @@ const Self = @This();
 
 pub const heading = "MCP servers";
 pub const Backend = struct {
+    clipboard: *const @import("Clipboard.zig") = &.{},
     allocator: std.mem.Allocator,
     context: *anyopaque,
     submit: *const fn (*anyopaque, []const u8) anyerror!void,
@@ -330,9 +331,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, at: usize) !void {
             self.notice = "Browser unavailable. Use Copy URL.";
         },
         .copy => {
-            const bytes = try ctx.alloc.dupe(u8, self.link.?);
-            errdefer ctx.alloc.free(bytes);
-            try ctx.addCmd(.{ .copy_to_clipboard = bytes });
+            try backend.clipboard.text(ctx, self.link.?);
             self.notice = null;
         },
     }

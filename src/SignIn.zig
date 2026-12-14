@@ -45,6 +45,7 @@ const Paste = core.Paste;
 const Layout = @import("sign_in_layout.zig");
 const Hit = Layout.Hit;
 
+clipboard: *const @import("Clipboard.zig") = &.{},
 state: core.State = .{},
 init: ?std.process.Init = null,
 selectors: selection.Intent = .{},
@@ -564,9 +565,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effect: core.Effect) !void {
     }
 }
 fn copyClipboard(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
-    const bytes = try ctx.alloc.dupe(u8, text);
-    errdefer ctx.alloc.free(bytes);
-    try ctx.addCmd(.{ .copy_to_clipboard = bytes });
+    try self.clipboard.text(ctx, text);
     self.issue = "Sent to clipboard";
 }
 

@@ -113,8 +113,12 @@ fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.
         if (try creationReplay(store, command.key.slice(), configuration, inherited)) return prepared;
         prepared.* = try prepareCreation(allocator, scratch_allocator, io, creationWorkspace(configuration, inherited), home, text);
     } else {
-        if (try store.commandExists(command.key.slice())) return prepared;
-        prepared.captured = try bindTo(allocator, io, store, command.session.slice(), text);
+        var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{ .len = 0 };
+        switch (try store.messagePreflight(command.key.slice(), command.session.slice(), &workspace)) {
+            .replay, .session_gone => return prepared,
+            .fresh => {},
+        }
+        prepared.captured = try bindAt(allocator, io, store, command.session.slice(), &.{workspace.slice()}, text);
     }
     return prepared;
 }
@@ -128,7 +132,11 @@ pub fn prepareCreation(allocator: std.mem.Allocator, scratch_allocator: std.mem.
 }
 
 pub fn bindTo(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, text: Text) !?storage.MessageCapture {
-    const agents_md = try agents_md_chain.unshown(allocator, io, store, session, null, .{}) orelse return null;
+    return bindAt(allocator, io, store, session, null, text);
+}
+
+fn bindAt(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, places: ?[]const []const u8, text: Text) !?storage.MessageCapture {
+    const agents_md = try agents_md_chain.unshown(allocator, io, store, session, places, .{}) orelse return null;
     var any: AnyReference = .{};
     try eachReference(allocator, io, text, &any);
     if (!any.found) return with(null, agents_md);

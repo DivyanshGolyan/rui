@@ -47,26 +47,39 @@ pub const OpenError = Error || mysql.OptionsError || tls.ContextError || error{
     SystemResources,
 };
 
-const Answer = enum { deliver, settings_done, lost };
+const Answer = enum { deliver, settings_done, head_done, head_failed, lost };
+const Due = enum { none, settings, head };
 
-fn readAnswer(event: mysql.Event, settings_due: bool) Answer {
-    return if (!settings_due) .deliver else if (event == .ok) .settings_done else .lost;
+fn readAnswer(event: mysql.Event, due: Due) Answer {
+    return switch (due) {
+        .none => .deliver,
+        .settings => if (event == .ok) .settings_done else .lost,
+        .head => switch (event) {
+            .ok => .head_done,
+            .err => .head_failed,
+            else => .lost,
+        },
+    };
 }
 
-test "an answer swallows the settings' OK and loses the message on anything else first" {
+test "an answer swallows the settings' and head's OKs, delivers a head error as the message's, and loses it on anything else first" {
     const status: mysql.Status = .{ .in_transaction = false, .autocommit = true, ._unused = false, .more_results = false, ._index_and_cursor = 0, .no_backslash_escapes = false, ._rest = 0 };
     const ok: mysql.Event = .{ .ok = .{ .affected_rows = 0, .status = status } };
     const err: mysql.Event = .{ .err = .{ .code = 1213, .sql_state = "40001".*, .message = "" } };
-    const Case = struct { event: mysql.Event, due: bool, answer: Answer };
+    const Case = struct { event: mysql.Event, due: Due, answer: Answer };
     const cases = [_]Case{
-        .{ .event = ok, .due = true, .answer = .settings_done },
-        .{ .event = ok, .due = false, .answer = .deliver },
-        .{ .event = .{ .rows_end = status }, .due = false, .answer = .deliver },
-        .{ .event = .{ .rows_end = status }, .due = true, .answer = .lost },
-        .{ .event = err, .due = false, .answer = .deliver },
-        .{ .event = err, .due = true, .answer = .lost },
-        .{ .event = .row, .due = false, .answer = .deliver },
-        .{ .event = .row, .due = true, .answer = .lost },
+        .{ .event = ok, .due = .settings, .answer = .settings_done },
+        .{ .event = ok, .due = .none, .answer = .deliver },
+        .{ .event = .{ .rows_end = status }, .due = .none, .answer = .deliver },
+        .{ .event = .{ .rows_end = status }, .due = .settings, .answer = .lost },
+        .{ .event = err, .due = .none, .answer = .deliver },
+        .{ .event = err, .due = .settings, .answer = .lost },
+        .{ .event = .row, .due = .none, .answer = .deliver },
+        .{ .event = .row, .due = .settings, .answer = .lost },
+        .{ .event = ok, .due = .head, .answer = .head_done },
+        .{ .event = err, .due = .head, .answer = .head_failed },
+        .{ .event = .row, .due = .head, .answer = .lost },
+        .{ .event = .{ .rows_end = status }, .due = .head, .answer = .lost },
     };
     for (cases) |case| try std.testing.expectEqual(case.answer, readAnswer(case.event, case.due));
 }
@@ -115,6 +128,12 @@ pub const Connection = struct {
     settings_applied: bool,
     head: usize,
     settings_due: bool,
+    quiet: u16,
+    quiet_due: u16,
+    assign_end: usize,
+    assign_start: usize,
+    assign_last: usize,
+    assigned: u16,
     context: ?tls.Context,
     session: ?tls.Session,
     tls_active: bool,
@@ -161,6 +180,12 @@ pub const Connection = struct {
         self.settings_due = false;
         self.settings_applied = false;
         self.head = prefix_len;
+        self.quiet = 0;
+        self.quiet_due = 0;
+        self.assign_start = 0;
+        self.assign_end = 0;
+        self.assign_last = 0;
+        self.assigned = 0;
         self.session = null;
         self.tls_active = false;
         self.cipher_len = 0;
@@ -221,11 +246,17 @@ pub const Connection = struct {
                     if (metered) {
                         if (self.client.isReady()) if (self.meter) |*meter| meter.finish();
                     }
-                    switch (readAnswer(event, self.settings_due)) {
+                    const due: Due = if (self.settings_due) .settings else if (self.quiet_due != 0) .head else .none;
+                    switch (readAnswer(event, due)) {
                         .deliver => return event,
                         .settings_done => {
                             self.settings_due = false;
                             self.settings_applied = true;
+                        },
+                        .head_done => self.quiet_due -= 1,
+                        .head_failed => {
+                            self.quiet_due = 0;
+                            return event;
                         },
                         .lost => return error.ConnectionLost,
                     }
@@ -257,6 +288,59 @@ pub const Connection = struct {
         @memcpy(self.send_buffer[prefix_len..][0..settings.len], settings);
         self.head = prefix_len + settings.len;
         self.writer.end = self.head;
+        self.quiet = 0;
+        self.assign_end = 0;
+        self.assigned = 0;
+    }
+
+    pub fn quietStatement(self: *Connection, len: usize) []u8 {
+        if (self.writer.end == 0) self.startMessage();
+        const gap = self.openGap(self.head, len);
+        self.quiet += 1;
+        return gap;
+    }
+
+    pub fn assignment(self: *Connection, len: usize) struct { number: u16, into: []u8 } {
+        if (self.writer.end == 0) self.startMessage();
+        const number = self.assigned + 1;
+        if (self.assign_end == 0) {
+            const gap = self.quietStatement("SET ".len + len + 1);
+            @memcpy(gap[0..4], "SET ");
+            gap[gap.len - 1] = ';';
+            self.assign_start = self.head - gap.len;
+            self.assign_end = self.head - 1;
+            self.assigned = number;
+            return .{ .number = number, .into = gap[4 .. gap.len - 1] };
+        }
+        const gap = self.openGap(self.assign_end, len + 1);
+        gap[0] = ',';
+        self.assign_end += gap.len;
+        self.assigned = number;
+        return .{ .number = number, .into = gap[1..] };
+    }
+
+    pub fn assignmentLength(self: *const Connection, len: usize) usize {
+        return if (self.writer.end == 0 or self.assign_end == 0) "SET ".len + len + 1 else len + 1;
+    }
+
+    pub fn nextAssignment(self: *const Connection) u16 {
+        return if (self.writer.end == 0) 1 else self.assigned + 1;
+    }
+
+    fn openGap(self: *Connection, at: usize, len: usize) []u8 {
+        std.debug.assert(self.stream_left == null and at >= prefix_len and at <= self.writer.end and len <= self.batchRoom());
+        const end = self.writer.end;
+        std.mem.copyBackwards(u8, self.send_buffer[at + len .. end + len], self.send_buffer[at..end]);
+        self.writer.end = end + len;
+        if (self.head >= at) self.head += len;
+        inline for (.{ &self.commit_mark, &self.tail_mark }) |mark| {
+            if (mark.* >= at and mark.* <= end) mark.* += len;
+        }
+        return self.send_buffer[at..][0..len];
+    }
+
+    pub fn sentAssignments(self: *const Connection) []const u8 {
+        return if (self.assign_last == 0) "" else self.send_buffer[self.assign_start .. self.assign_last + 1];
     }
 
     pub fn limitBatch(self: *Connection, max_allowed_packet: u64) void {
@@ -320,7 +404,9 @@ pub const Connection = struct {
         self.writer.end = 0;
         self.send_buffer[0..prefix_len].* = self.client.query(end - prefix_len) catch unreachable;
         self.recordQuery(end - prefix_len);
-        self.settings_due = self.head != prefix_len;
+        self.settings_due = self.messageSettings().len != 0;
+        self.quiet_due = self.quiet;
+        self.assign_last = self.assign_end;
         try self.transmit(self.send_buffer[0..end]);
     }
 
@@ -332,6 +418,7 @@ pub const Connection = struct {
         self.recordQuery(len);
         self.startMessage();
         self.settings_due = self.head != prefix_len;
+        self.quiet_due = 0;
         self.stream_left = prefix_len + len;
         return &self.writer;
     }
@@ -1176,4 +1263,86 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
         if (case.loss != .peer_closed) try peer.join();
         try driven;
     }
+}
+
+test "head statements run after the settings and before the body, and only the body's answers are delivered" {
+    const allocator = std.testing.allocator;
+    const settings = "SET @s=1;";
+    const prepare = "PREPARE p FROM 'SELECT ?';";
+    const more = 0x08;
+    const sent = settings ++ "SET @r1=7,@r2=8;" ++ prepare ++ "DO 1;COMMIT;EXECUTE p USING @r1";
+    const packet = [_]u8{ sent.len + 1, 0, 0, 0, 3 } ++ sent.*;
+    const replies = statusOk(1, more) ++ statusOk(2, more) ++ statusOk(3, more) ++ okPacket(4, 1, true) ++
+        okPacket(5, 0, true) ++ okPacket(6, 2, false);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try tmpSocket(&tmp, &path_buffer);
+    var peer: Peer = try .unix(path, &(cached_login ++ [_]Peer.Step{ .{ .expect = &packet }, .{ .send = &replies }, .{ .expect = &quit } }));
+    try peer.start();
+    const connection = try allocator.create(Connection);
+    defer allocator.destroy(connection);
+    var transcript: Transcript = .init();
+    defer transcript.deinit();
+    const driven: anyerror!void = drive: {
+        openCached(connection, path, 10_000) catch |err| break :drive err;
+        defer connection.close();
+        connection.useSettings(settings);
+        const first = connection.assignment("@r1=7".len);
+        @memcpy(first.into, "@r1=7");
+        const w = connection.batch();
+        w.writeAll("DO 1;") catch |err| break :drive err;
+        connection.writeCommit() catch |err| break :drive err;
+        @memcpy(connection.quietStatement(prepare.len), prepare);
+        std.testing.expectEqual(2, connection.nextAssignment()) catch |err| break :drive err;
+        const second = connection.assignment("@r2=8".len);
+        @memcpy(second.into, "@r2=8");
+        w.writeAll("EXECUTE p USING @r1") catch |err| break :drive err;
+        std.testing.expectEqual(1, first.number) catch |err| break :drive err;
+        std.testing.expectEqual(2, second.number) catch |err| break :drive err;
+        std.testing.expectEqual("DO 1;COMMIT;EXECUTE p USING @r1".len, connection.batchLen()) catch |err| break :drive err;
+        connection.sendBatch() catch |err| break :drive err;
+        const tail = connection.copyCommitTail(allocator) orelse break :drive error.OutOfMemory;
+        defer allocator.free(tail);
+        std.testing.expectEqualStrings("EXECUTE p USING @r1", tail) catch |err| break :drive err;
+        std.testing.expectEqualStrings("SET @r1=7,@r2=8;", connection.sentAssignments()) catch |err| break :drive err;
+        transcript.untilReady(connection) catch |err| break :drive err;
+        std.testing.expectEqualStrings("ok 1 more\nok 0 more\nok 2", transcript.text.written()) catch |err| break :drive err;
+        std.testing.expectEqual(1, connection.nextAssignment()) catch |err| break :drive err;
+        break :drive {};
+    };
+    try peer.join();
+    try driven;
+}
+
+test "a head statement's error is the message's answer and ends it" {
+    const allocator = std.testing.allocator;
+    const settings = "SET @s=1;";
+    const prepare = "PREPARE p FROM 'SELECT ?';";
+    const sent = settings ++ prepare ++ "EXECUTE p";
+    const packet = [_]u8{ sent.len + 1, 0, 0, 0, 3 } ++ sent.*;
+    const replies = statusOk(1, 0x08) ++ [_]u8{ 9, 0, 0, 2, 0xff, 0x48, 0x04, '#', '4', '2', '0', '0', '0' };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try tmpSocket(&tmp, &path_buffer);
+    var peer: Peer = try .unix(path, &(cached_login ++ [_]Peer.Step{ .{ .expect = &packet }, .{ .send = &replies }, .{ .expect = &quit } }));
+    try peer.start();
+    const connection = try allocator.create(Connection);
+    defer allocator.destroy(connection);
+    var transcript: Transcript = .init();
+    defer transcript.deinit();
+    const driven: anyerror!void = drive: {
+        openCached(connection, path, 10_000) catch |err| break :drive err;
+        defer connection.close();
+        connection.useSettings(settings);
+        @memcpy(connection.quietStatement(prepare.len), prepare);
+        connection.batch().writeAll("EXECUTE p") catch |err| break :drive err;
+        connection.sendBatch() catch |err| break :drive err;
+        transcript.untilReady(connection) catch |err| break :drive err;
+        std.testing.expectEqualStrings("err 1096 42000 ", transcript.text.written()) catch |err| break :drive err;
+        break :drive {};
+    };
+    try peer.join();
+    try driven;
 }

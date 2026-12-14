@@ -62,6 +62,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../engine/mysql_content.zig"),
         @embedFile("../engine/mysql_metrics.zig"),
         @embedFile("../engine/mysql_open.zig"),
+        @embedFile("../engine/mysql_prepared.zig"),
         @embedFile("../engine/mysql_refusal.zig"),
         @embedFile("../domain/action.zig"),
         @embedFile("../domain/action_control.zig"),

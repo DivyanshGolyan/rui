@@ -1278,6 +1278,7 @@ pub const EntryPoint = enum {
     readToolPrefixes,
     readHostToolSetText,
     commandExists,
+    messagePreflight,
     readSkills,
     readAgentsMd,
     readAgentsMdLatest,
@@ -1379,6 +1380,7 @@ pub const EntryPoint = enum {
 
 pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .commandExists = 1,
+    .messagePreflight = 1,
     .readSkills = 2,
     .readAgentsMd = 1,
     .readAgentsMdLatest = 1,
@@ -1624,6 +1626,7 @@ pub const failed_purpose_operations_sql = "INSERT INTO model_call(operation_id,t
 test {
     _ = @import("engine/Mysql.zig");
     _ = @import("engine/mysql_content.zig");
+    _ = @import("engine/mysql_prepared.zig");
     _ = @import("mysql_testing.zig");
 }
 
