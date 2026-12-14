@@ -797,7 +797,7 @@ pub fn Plan(comptime T: type) type {
         };
         pub const Writes = blk: {
             var types: [T.writes.len]type = undefined;
-            for (T.writes, &types) |S, *Row| Row.* = ?S.Args.Row;
+            for (T.writes, &types) |S, *Row| Row.* = if (S == store_access.HeadChange.Statement) ?store_access.HeadChange else ?S.Args.Row;
             break :blk @Tuple(&types);
         };
 
@@ -834,7 +834,7 @@ pub fn Plan(comptime T: type) type {
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
                 const row = plan.found[i] orelse continue;
-                switch (T.decide(row.*, input)) {
+                switch (T.decide(row.*, input, writer.heads_read.?.find(&row.head.ref))) {
                     .gone => answer.* = .{ .verdict = .gone },
                     .declined => answer.* = .{ .verdict = .declined },
                     .failed => |err| answer.* = .{ .verdict = .{ .failed = err } },
@@ -844,15 +844,19 @@ pub fn Plan(comptime T: type) type {
                             @field(issued, name) = try writer.identity(@field(store_core.Identity, name));
                         }
                         entry.store.touched.touch(&row.head.ref, row.head.workspace_key.get());
-                        const writes = T.rows(values, issued);
-                        inline for (writes, 0..) |item, w| if (item) |value| plan.lists[w].add(value);
+                        const writes = T.rows(&values, issued);
+                        inline for (writes, T.writes, 0..) |item, S, w| if (item) |value| {
+                            if (S == store_access.HeadChange.Statement) value.append(&plan.lists[w], writer.heads_read.?) else plan.lists[w].add(value);
+                        };
                         answer.* = .{ .verdict = .{ .committed = T.result(values) }, .effect = T.effect(input, issued) };
                     },
                 }
             }
             inline for (T.writes, 0..) |S, w| {
                 const list = &plan.lists[w];
-                if (list.count != 0) writer.writeCount(S, list.args(), list.count);
+                if (list.count != 0) {
+                    if (S == store_access.HeadChange.Statement) writer.writeHeads(list) else writer.writeCount(S, list.args(), list.count);
+                }
             }
             if (writer.phase == .lazy) return false;
             try writer.run();

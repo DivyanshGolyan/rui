@@ -365,6 +365,13 @@ pub fn Write(comptime spec: WriteSpec) type {
     return WriteFrom(statement_table, spec);
 }
 
+pub fn RowText(comptime capacity: usize) type {
+    return struct {
+        pub const max = capacity;
+        bytes: []const u8,
+    };
+}
+
 pub fn RowList(comptime Item: type) type {
     @setEvalBranchQuota(100_000);
     const fields = @typeInfo(Item).@"struct";
@@ -376,6 +383,7 @@ pub fn RowList(comptime Item: type) type {
                 .number => 20,
                 .session => 2 + @sizeOf(Field),
                 .binary => 2 + 2 * @sizeOf(Field),
+                .text => 2 + 2 * Field.max,
             };
         }
         break :blk bytes;
@@ -399,6 +407,10 @@ pub fn RowList(comptime Item: type) type {
                         .number => w.print("{d}", .{value}) catch unreachable,
                         .session => w.print("\"{s}\"", .{&value}) catch unreachable,
                         .binary => w.print("\"{x}\"", .{&value}) catch unreachable,
+                        .text => {
+                            std.debug.assert(value.bytes.len <= Field.max);
+                            w.print("\"{x}\"", .{value.bytes}) catch unreachable;
+                        },
                     }
                 }
                 w.writeByte(']') catch unreachable;
@@ -415,7 +427,8 @@ pub fn RowList(comptime Item: type) type {
     };
 }
 
-fn rowKind(comptime name: []const u8, comptime Field: type) enum { number, session, binary } {
+fn rowKind(comptime name: []const u8, comptime Field: type) enum { number, session, binary, text } {
+    if (@typeInfo(Field) == .@"struct" and @hasDecl(Field, "max") and Field == RowText(Field.max)) return .text;
     if (std.mem.eql(u8, name, "session") and Field == change_ring.Id) return .session;
     if (Field == u64 or Field == i64) return .number;
     if (@typeInfo(Field) == .array and @typeInfo(Field).array.child == u8) return .binary;
@@ -442,12 +455,14 @@ fn rowMarker(comptime Args: type) ?ExpressionMarker {
             .number => if (Field == u64) "BIGINT UNSIGNED" else "BIGINT",
             .session => std.fmt.comptimePrint("VARBINARY({d})", .{@sizeOf(Field)}),
             .binary => std.fmt.comptimePrint("VARBINARY({d})", .{2 * @sizeOf(Field)}),
+            .text => std.fmt.comptimePrint("VARBINARY({d})", .{2 * Field.max}),
         };
         columns = columns ++ sep ++ name ++ " " ++ sql_type ++ " PATH " ++ path;
         const extract = "json_extract(value," ++ path ++ ")";
-        binary = binary or kind == .binary;
-        sqlite = sqlite ++ sep ++ (if (kind == .binary) "unhex(" ++ extract ++ ")" else extract) ++ " AS " ++ name;
-        mysql = mysql ++ sep ++ (if (kind == .binary) "UNHEX(" ++ name ++ ") AS " ++ name else name);
+        const hex = kind == .binary or kind == .text;
+        binary = binary or hex;
+        sqlite = sqlite ++ sep ++ (if (kind == .text) "CAST(unhex(" ++ extract ++ ") AS TEXT)" else if (hex) "unhex(" ++ extract ++ ")" else extract) ++ " AS " ++ name;
+        mysql = mysql ++ sep ++ (if (hex) "UNHEX(" ++ name ++ ") AS " ++ name else name);
     }
     const relation = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(" ++ columns ++ "))";
     return .{

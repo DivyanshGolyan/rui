@@ -36,7 +36,7 @@ pub const Positions = struct {
     context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
     history: history_totals.Totals = .{},
 
-    fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
+    pub fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
         return .{ .head = head, .claim = .of(found != null, if (found) |read| read.state else null) };
     }
 
@@ -133,6 +133,74 @@ pub const Positions = struct {
 
     pub fn queueEnding(self: *Positions, a: anytype, turn_id: u64) !void {
         try forward.queue(a, &self.head.ref, &self.head.ref, .ending, turn_id);
+    }
+};
+
+pub const HeadChange = struct {
+    pub const Statement = rsql.Write(.{
+        .sql = "UPDATE session_state SET state_version=state_version+1,next_position=r.following_position,detail=r.state_detail," ++
+            "open_turn_id=r.turn_id,open_call_id=r.call_id,open_action_count=r.action_count,turn_continues=r.continues,queue_first=nullif(r.queued,0)," ++
+            "history_entry_bytes=history_entry_bytes+r.entry_bytes,history_entry_parts=history_entry_parts+r.entry_parts,history_item_bytes=history_item_bytes+r.item_bytes," ++
+            "history_result_bytes=history_result_bytes+r.result_bytes,history_result_parts=history_result_parts+r.result_parts," ++
+            "first_parts_position=CASE WHEN first_parts_position=0 AND r.entry_parts+r.result_parts<>0 THEN r.previous ELSE first_parts_position END " ++
+            "FROM @rows(?1) r WHERE session_state.session_ref=r.session AND session_state.next_position=r.previous",
+        .Args = rsql.RowList(struct {
+            session: change_ring.Id,
+            previous: u64,
+            following_position: u64,
+            state_detail: rsql.RowText(session_state.detail.max_bytes),
+            turn_id: u64,
+            call_id: u64,
+            action_count: u64,
+            continues: u64,
+            queued: u64,
+            entry_bytes: u64,
+            entry_parts: u64,
+            item_bytes: u64,
+            result_bytes: u64,
+            result_parts: u64,
+        }),
+        .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+    });
+
+    head: rsql.SessionHead,
+    following: u64,
+    state: session_state.State,
+    history: history_totals.Totals,
+
+    pub fn of(positions: *const Positions) error{CorruptStore}!?HeadChange {
+        if (positions.effort != .keep or positions.context != null) return error.CorruptStore;
+        const state = switch (positions.claim.write()) {
+            .set => |state| state,
+            .keep => if (positions.taken == 0 and std.meta.eql(positions.history, history_totals.Totals{})) return null else switch (positions.claim) {
+                .folded => |pair| pair.state,
+                else => return error.CorruptStore,
+            },
+            .unknown => return error.CorruptStore,
+        };
+        return .{ .head = positions.head, .following = positions.head.next_position.get() + positions.taken, .state = state, .history = positions.history };
+    }
+
+    pub fn append(change: *const HeadChange, list: *Statement.Args.Buffer, heads: *rsql.HeadsRead) void {
+        const detail = session_state.detail.encode(change.state);
+        const open = session_state.openOf(change.state);
+        list.add(.{
+            .session = change.head.ref,
+            .previous = change.head.next_position.get(),
+            .following_position = change.following,
+            .state_detail = .{ .bytes = detail.slice() },
+            .turn_id = open.turn_id,
+            .call_id = open.call_id,
+            .action_count = open.action_count,
+            .continues = @intFromBool(open.continues),
+            .queued = open.queue_first orelse 0,
+            .entry_bytes = change.history.entry,
+            .entry_parts = change.history.entry_parts,
+            .item_bytes = change.history.item,
+            .result_bytes = change.history.result,
+            .result_parts = change.history.result_parts,
+        });
+        heads.wrote(&change.head.ref, change.state, null);
     }
 };
 
@@ -564,6 +632,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             const touched = &a.store.touched;
             touched.touch(&head.ref, head.workspace_key.get());
             touched.mark(&head.ref, .{ .controlled = true });
+        }
+
+        pub fn writeHeads(a: *Self, list: *HeadChange.Statement.Args.Buffer) void {
+            const S = HeadChange.Statement;
+            _ = a.queueStatement(S, &list.args(), runWrite(S), .{ .counted = list.count });
         }
 
         pub fn writeCount(a: *Self, comptime S: type, args: S.Args, rows: u64) void {
