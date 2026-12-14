@@ -1,0 +1,225 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "appcmds-conversation",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "appcmds-conversation",
+        "size": "140x40",
+        "files": {
+          "png": "appcmds-conversation@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "Untitled bounded panel shows the first commands and an overflow label",
+        "cells_sha256": "65f415c1bc2708bb0a4973e57203509a38465389a9c73a27e4fba0605da752a2"
+      }
+    },
+    {
+      "name": "appcmds-conversation",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "appcmds-conversation",
+        "size": "46x30",
+        "files": {
+          "png": "appcmds-conversation@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "Untitled bounded panel shows the first commands and an overflow label",
+        "cells_sha256": "39e6164583d24dc031e38989d226054488ab9d3085c686a06cbe45993f5a65eb"
+      }
+    },
+    {
+      "name": "chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat",
+        "size": "140x40",
+        "files": {
+          "png": "chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+        "cells_sha256": "bd15b705e9ad37a4f5e95f004ad5ef187b5074d66deb8ffdc24c0c3189b8cf9f"
+      }
+    },
+    {
+      "name": "chat",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat",
+        "size": "46x30",
+        "files": {
+          "png": "chat@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+        "cells_sha256": "e179dd63f65cca5be223f3c2a86ab46e17affc3d6860bbbfff759bd4a7bd59f0"
+      }
+    },
+    {
+      "name": "message-revealed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "message-revealed",
+        "size": "140x40",
+        "files": {
+          "png": "message-revealed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+        "cells_sha256": "ee4c4c7af14a7ae57c374509f4e70b964a7375f4c6a6064c4c68011b70824f60"
+      }
+    },
+    {
+      "name": "message-revealed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "message-revealed",
+        "size": "46x30",
+        "files": {
+          "png": "message-revealed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+        "cells_sha256": "1f547f266d431d4160a35e3dbfcd7738375f7d347ceb3312c31958066446552a"
+      }
+    },
+    {
+      "name": "chat-scrolled",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-scrolled",
+        "size": "140x40",
+        "files": {
+          "png": "chat-scrolled@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "11-conversation-scrolled",
+        "cells_sha256": "a3bb27f91d4ea40c566600d901e2b6fdf4902a384f8fc217bd9a3a1236747afe"
+      }
+    },
+    {
+      "name": "chat-scrolled",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-scrolled",
+        "size": "46x30",
+        "files": {
+          "png": "chat-scrolled@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "11-conversation-scrolled",
+        "cells_sha256": "8e3ea1836b4a9123f50133907264f96a406f8b3137649f10c640b70490fe9b91"
+      }
+    },
+    {
+      "name": "chat-info",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+        "cells_sha256": "a11180ddde281ad3921369d7dffac2dba36053689ff4d81ce106bbd9ee55cb70"
+      }
+    },
+    {
+      "name": "chat-info",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "Natural-height info leaves completed feed above retained input; numeric Context; one bottom footer",
+        "cells_sha256": "0c00c19fc1b03039268786c40698a9e64895c347fcb039aa44900dffdbc26e60"
+      }
+    },
+    {
+      "name": "chat-info-model",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-info-model",
+        "size": "140x40",
+        "files": {
+          "png": "chat-info-model@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "Inline Model grows into feed, not input; completed feed remains above; numeric Context; one bottom footer",
+        "cells_sha256": "a924625d0d6193e8171ac7cf37ce5f2fe9180be5e7069dbdc800b406f321f95e"
+      }
+    },
+    {
+      "name": "chat-info-model",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-info-model",
+        "size": "46x30",
+        "files": {
+          "png": "chat-info-model@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "b8b17a0dfb1df949f459c7fda50ff0fd2e96e5fe",
+        "note": "Inline Model grows into feed, not input; completed feed remains above; numeric Context; one bottom footer",
+        "cells_sha256": "55a4733c27b91ea724bf7e7c27ad89591c8fdb6cc5a049be1f9a058f1b7ba2be"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
