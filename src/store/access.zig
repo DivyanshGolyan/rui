@@ -363,6 +363,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.* = .{ .store = entry.store, .heads_read = headsOf(entry.store) };
         }
 
+        pub fn openKeepingHeads(entry: *const store_core.Entry) Self {
+            return .{ .store = entry.store, .heads_read = if (comptime keeps_heads) entry.store.headsRead() else null };
+        }
+
         fn headsOf(store: *Store) ?*rsql.HeadsRead {
             if (comptime !keeps_heads) return null;
             const heads = store.headsRead();
@@ -398,9 +402,30 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn run(a: *Self) Error!void {
+            return a.runCarrying(null);
+        }
+
+        pub fn runCarrying(a: *Self, tail: ?Tail) Error!void {
             if (@import("builtin").is_test) a.store.testing_content_work.rounds += 1;
-            a.pass();
+            a.passWith(tail);
             if (a.failure) |err| return err;
+        }
+
+        pub fn stepCarried(a: *Self) Error!void {
+            comptime std.debug.assert(reads_only);
+            defer {
+                for (a.queue[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
+                a.queued = 0;
+            }
+            if (a.failure) |err| return err;
+            for (a.queue[0..a.queued]) |*entry| {
+                entry.borrowed.check();
+                entry.run(a, entry) catch |err| {
+                    a.failure = err;
+                    return err;
+                };
+                a.store.engine.endStatement(entry.statement);
+            }
         }
 
         fn pass(a: *Self) void {
