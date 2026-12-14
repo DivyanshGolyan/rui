@@ -1742,6 +1742,32 @@ test "a request reads a history item larger than its page in one content round, 
     }.run);
 }
 
+test "an admission decides the tool offer from the Session's stored offer key, and the test build checks it against the stale rule" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "offer-config");
+            const items = [_][]const u8{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"};
+            try submitTestMessage(&storage, &tmp, "offer-0", "offer-0", session.slice(), "first");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expect(try store_testing.queryU64(&storage, "SELECT offer_key FROM session_state WHERE session_ref=?1", .{session.slice()}) != 0);
+            try std.testing.expectEqual(
+                try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call WHERE operation_id=?1", .{first.operation_id}),
+                try store_testing.queryU64(&storage, "SELECT offer_set FROM session_state WHERE session_ref=?1", .{session.slice()}),
+            );
+            try settleItemsForTesting(&storage, &tmp, first, &items, "answer");
+
+            try store_testing.exec(&storage, "UPDATE session_state SET offer_set=offer_set+1000 WHERE session_ref=?1", .{session.slice()});
+            try submitTestMessage(&storage, &tmp, "offer-1", "offer-1", session.slice(), "second");
+            try std.testing.expectError(error.CorruptStore, storage.admitNextModelAttempt(.{}));
+        }
+    }.run);
+}
+
 test "model admission skips Sessions of a provider the Host does not serve" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
