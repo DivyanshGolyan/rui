@@ -136,3 +136,32 @@ test "background tools list draws each tool's words, newest line, age and stop, 
     try std.testing.expect(!surface.buffer[0].style.eql(lit_style));
     try std.testing.expectEqual(@as(usize, 1), list.stop_count);
 }
+
+test "background tools list scrolls at either edge and keeps the selection visible on resize" {
+    var state: background_list.State = .{};
+    var rows: background_list.Rows = .{};
+    rows.add(.{ .action = 7, .words = try .from("Alpha"), .line = .{}, .since = 0 });
+    rows.add(.{ .action = 8, .words = try .from("Beta"), .line = .{}, .since = 0 });
+    rows.add(.{ .action = 9, .words = try .from("Charlie"), .line = .{}, .since = 0 });
+    var list: Self = .{ .state = &state, .rows = &rows };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const selected = widget_style.of(list.caps, .{ .background = .selection });
+    const Step = struct { event: background_list.Event, height: u16, visible: []const u8, lit_row: usize };
+    for ([_]Step{
+        .{ .event = .open, .height = 2, .visible = "AB", .lit_row = 0 },
+        .{ .event = .down, .height = 2, .visible = "AB", .lit_row = 1 },
+        .{ .event = .down, .height = 2, .visible = "BC", .lit_row = 1 },
+        .{ .event = .up, .height = 2, .visible = "BC", .lit_row = 0 },
+        .{ .event = .up, .height = 2, .visible = "AB", .lit_row = 0 },
+        .{ .event = .down, .height = 1, .visible = "B", .lit_row = 0 },
+        .{ .event = .rows, .height = 3, .visible = "ABC", .lit_row = 1 },
+    }) |step| {
+        _ = background_list.update(&state, rows.listed(), step.event);
+        const surface = try list.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = step.height }, .cell_size = .{} });
+        for (step.visible, 0..) |initial, y| {
+            try std.testing.expectEqualStrings(&.{initial}, surface.buffer[y * 60 + 2].char.grapheme);
+            try std.testing.expectEqual(y == step.lit_row, surface.buffer[y * 60].style.eql(selected));
+        }
+    }
+}
