@@ -560,7 +560,8 @@ const BashLaneUses = struct {
         var found: BashLaneUses = .{};
         var walk = run.slots.each(.bash_preparing);
         while (walk.next()) |slot| {
-            found.uses[found.len] = .{ .lane = slot.bash_preparing.lane, .stage = slot.bash_preparing.stage };
+            const use: bash_lanes.Use = .{ .lane = slot.bash_preparing.lane, .stage = slot.bash_preparing.stage };
+            found.uses[found.len] = use;
             found.slots[found.len] = slot;
             found.len += 1;
         }
