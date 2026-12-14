@@ -425,6 +425,7 @@ pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
         const root = parsed.statement.select.first;
         if (root.sources.len < 2 or !std.mem.eql(u8, root.sources[0].table, "@keys"))
             @compileError("a plan reads one relation rooted at @keys: " ++ S.text);
+        if (!pinsOneRow(root, 0)) @compileError("a plan joins at most one row per input key: " ++ S.text);
         const ordinal = root.results[0].value;
         if (parsed.uses[0] != 1 or ordinal != .column or !std.mem.eql(u8, ordinal.column.table orelse "", root.sources[0].alias) or !std.mem.eql(u8, ordinal.column.name, "id"))
             @compileError("a plan returns the ordinal of each key: " ++ S.text);
@@ -2865,11 +2866,11 @@ fn conjuncts(comptime condition: Expr) []const Expr {
 fn returnsOneRow(comptime select: Select) bool {
     comptime {
         if (select.compound) return false;
-        return select.limit_one or select.first.sources.len == 0 or pinsOneRow(select.first);
+        return select.limit_one or select.first.sources.len == 0 or pinsOneRow(select.first, null);
     }
 }
 
-fn pinsOneRow(comptime core: Core) bool {
+fn pinsOneRow(comptime core: Core, comptime fixed_source: ?usize) bool {
     comptime {
         @setEvalBranchQuota(100_000);
         const Term = struct { condition: Expr, only: ?usize };
@@ -2881,6 +2882,7 @@ fn pinsOneRow(comptime core: Core) bool {
             terms = terms ++ .{Term{ .condition = condition, .only = null }};
         };
         var pinned: [core.sources.len]bool = @splat(false);
+        if (fixed_source) |fixed| pinned[fixed] = true;
         var changed = true;
         while (changed) {
             changed = false;
@@ -5322,16 +5324,12 @@ test "a cohort member writes only its own Session's rows of the tables it names,
     }
 }
 
-test "SH-205 plans pin action writes by Session and action id and may read other tables" {
-    const actions = Read(.{
-        .sql = "SELECT k.id,a.action_id FROM @keys(?1) k JOIN action_operation a ON a.session_ref=k.session AND a.action_id=k.id LEFT JOIN session_inbox i ON i.target_ref=a.session_ref",
-        .Args = struct { keys: []const u8 },
-        .Row = struct { id: u64, action_id: u64 },
-        .cardinality = .{ .at_most = HeadsRead.capacity },
-    });
-    const update = SetWrite(.{ .update = .{ .table = "action_operation", .column = "attempt_ordinal", .increment = 1, .guard = "action_id" } });
-    comptime checkPlanRead(actions, .{update});
-    try std.testing.expect((comptime footprint(update))[0].key);
+test "SH-205 a plan rejects a fan-out even when the join is pinned by Session" {
+    const root = "SELECT k.id FROM @keys(?1) k JOIN session s ON s.session_ref=k.session";
+    const one = comptime parse(root ++ " LEFT JOIN session_state x ON x.session_ref=s.session_ref").accepted.statement.select.first;
+    const many = comptime parse(root ++ " LEFT JOIN session_inbox i ON i.target_ref=s.session_ref").accepted.statement.select.first;
+    try std.testing.expect(comptime pinsOneRow(one, 0));
+    try std.testing.expect(!comptime pinsOneRow(many, 0));
 }
 
 test "a footprint pins a row by its owning Session column, through a parent row's reference, or by the key list, and never by a link column" {

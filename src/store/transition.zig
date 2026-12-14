@@ -786,7 +786,7 @@ pub fn Plan(comptime T: type) type {
     return struct {
         const Self = @This();
         const Writer = store_access.EdgeAccess(.write, error{SetCountMiss});
-        const Failure = T.Failure || error{ SetCountMiss, StatementFailed };
+        const Failure = T.Failure || error{ InvalidSession, SetCountMiss, StatementFailed };
         pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure };
         pub const Answer = struct {
             verdict: union(enum) { committed: T.Result, declined, gone, failed: Failure },
@@ -811,9 +811,14 @@ pub fn Plan(comptime T: type) type {
         fn read(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, writer: *Writer) !void {
             var keys: KeyList = .{};
             for (inputs, 0..) |input, i| {
-                if (!@import("../session_id.zig").valid(&input.session)) return error.InvalidSession;
+                plan.answers[i] = .{ .verdict = .gone };
+                if (!@import("../session_id.zig").valid(&input.session)) {
+                    plan.answers[i].verdict = .{ .failed = error.InvalidSession };
+                    continue;
+                }
                 keys.add(i, &input.session);
             }
+            if (keys.count == 0) return;
             var reader = store_access.EdgeAccess(.read, error{}).open(entry);
             defer reader.deinit();
             reader.readHeadsFor(writer);
@@ -832,10 +837,7 @@ pub fn Plan(comptime T: type) type {
             var count: usize = 0;
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
-                const row = plan.found[i] orelse {
-                    answer.* = .{ .verdict = .gone };
-                    continue;
-                };
+                const row = plan.found[i] orelse continue;
                 switch (T.decide(row.*, input)) {
                     .gone => answer.* = .{ .verdict = .gone },
                     .declined => answer.* = .{ .verdict = .declined },

@@ -181,10 +181,11 @@ fn planDatingAnswers(case: *store_testing.Case) !void {
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const T = TestingCohortDating;
-    const revisions = [_]u64{ 1, 99, 0, 1 };
-    var inputs: [revisions.len]T.Input = undefined;
-    var answers: [revisions.len]transition.Plan(T).Answer = undefined;
-    for (&inputs, revisions, [_][]const u8{ "plan-a", "plan-b", "plan-c", "plan-d" }) |*input, revision, name| {
+    var inputs: [5]T.Input = undefined;
+    var answers: [inputs.len]transition.Plan(T).Answer = undefined;
+    inputs[2] = .{ .session = @splat('!') };
+    for ([_]usize{ 0, 1, 3, 4 }, [_]u64{ 1, 99, 0, 1 }, [_][]const u8{ "plan-a", "plan-b", "plan-c", "plan-d" }) |i, revision, name| {
+        const input = &inputs[i];
         const session = try configureTestSession(&storage, name);
         input.* = .{ .session = session.slice()[0..input.session.len].*, .revision = revision };
     }
@@ -196,8 +197,9 @@ fn planDatingAnswers(case: *store_testing.Case) !void {
     try std.testing.expectEqual(first, answers[0].verdict.committed);
     try std.testing.expectEqual(before, answers[0].effect.?.content_id);
     try std.testing.expect(answers[1].verdict == .declined and answers[1].effect == null);
-    try std.testing.expect(answers[2].verdict.failed == error.TestingFailed and answers[2].effect == null);
-    try std.testing.expectEqual(before + 1, answers[3].effect.?.content_id);
+    try std.testing.expect(answers[2].verdict.failed == error.InvalidSession and answers[2].effect == null);
+    try std.testing.expect(answers[3].verdict.failed == error.TestingFailed and answers[3].effect == null);
+    try std.testing.expectEqual(before + 1, answers[4].effect.?.content_id);
     try std.testing.expectEqual(before + 2, storage.identities().next.get(.content_id));
     try std.testing.expectEqual(contents + 2, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
     try std.testing.expectEqual(first + T.positions, try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{ref}));
