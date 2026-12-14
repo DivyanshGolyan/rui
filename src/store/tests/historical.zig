@@ -645,6 +645,41 @@ test "a history batch's items, parts and small contents cost no round after its 
     }.run);
 }
 
+test "an output item's first part reads its text and bag with its history batch" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "first-part-config");
+            try submitTestMessage(&storage, &tmp, "first-part-one", "first-part-one", session.slice(), "question");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const items = [_][]const u8{
+                "{\"type\":\"reasoning\",\"id\":\"r0\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thought\"}],\"encrypted_content\":\"sealed\"}",
+                "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"annotations\":[],\"logprobs\":[]}]}",
+            };
+            try settleItemsForTesting(&storage, &tmp, first, &items, "answer");
+            try submitTestMessage(&storage, &tmp, "first-part-two", "first-part-two", session.slice(), "follow-up");
+            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+
+            var view: TestingPage = undefined;
+            view.open(&storage, next);
+            defer view.close();
+            var cursor: TestingHistoryCursor = .{};
+            var rendered: [256]u8 = undefined;
+            try std.testing.expectEqualStrings("question", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+            const rounds = ViewRounds.start(&storage);
+            for ([_][]const u8{ "reasoning{\"id\":\"r0\",\"encrypted_content\":\"sealed\"}|summary.summary_text=thought", "message{\"id\":\"m0\"}|content.output_text=answer{\"annotations\":[],\"logprobs\":[]}", "follow-up" }) |expected|
+                try std.testing.expectEqualStrings(expected, try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+            try std.testing.expect((try cursor.next(&view)) == null);
+            try std.testing.expectEqual(@as(u16, 0), rounds.taken().rounds);
+            try std.testing.expectEqual(@as(u16, 0), rounds.taken().content_rounds);
+        }
+    }.run);
+}
+
 test "an output item with more parts than a page holds reads the rest from its next part" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

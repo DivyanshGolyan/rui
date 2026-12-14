@@ -1329,11 +1329,12 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     return ordinary;
 }
 
-const item_fields = [_][]const u8{ "bag", "name", "call_id", "arguments" };
+const item_fields = [_][]const u8{ "bag", "name", "call_id", "arguments", "part_text", "part_bag" };
+const item_field_references = .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id", "@json_int(e.item_parts,'$[0][4]')", "@json_int(e.item_parts,'$[0][5]')" };
 
 fn itemFieldColumns() []const u8 {
     comptime var sql: []const u8 = "";
-    inline for (item_fields, .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id" }) |field, reference|
+    inline for (item_fields, item_field_references) |field, reference|
         sql = sql ++ "," ++ content_domain.Field.columns(field, reference) ++ "," ++ pageBytesSql(field, field ++ "_bytes");
     return sql;
 }
@@ -1346,7 +1347,7 @@ fn nullColumns(comptime count: usize) []const u8 {
 
 fn itemFieldJoins() []const u8 {
     comptime var sql: []const u8 = "";
-    inline for (item_fields, .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id" }) |field, reference|
+    inline for (item_fields, item_field_references) |field, reference|
         sql = sql ++ content_domain.Field.join(field, reference);
     return sql;
 }
@@ -1442,6 +1443,18 @@ const historical_entries = rsql.Read(.{
         arguments_private: ?bool,
         arguments_form: ?u8,
         arguments_bytes: ?InlineBytes,
+        part_text_ref: ?rsql.Positive,
+        part_text_length: ?u64,
+        part_text_digest: ?[32]u8,
+        part_text_private: ?bool,
+        part_text_form: ?u8,
+        part_text_bytes: ?InlineBytes,
+        part_bag_ref: ?rsql.Positive,
+        part_bag_length: ?u64,
+        part_bag_digest: ?[32]u8,
+        part_bag_private: ?bool,
+        part_bag_form: ?u8,
+        part_bag_bytes: ?InlineBytes,
     },
     .cardinality = .each,
     .compound = true,
@@ -1652,7 +1665,7 @@ const Page = struct {
     results_next: usize,
     results_complete: bool,
     entry_bytes_count: usize,
-    batch: Shelf(entry_batch * 6 + part_batch * 2 + 1),
+    batch: Shelf(entry_batch * (2 + item_fields.len) + part_batch * 2 + 1),
     held: Shelf(tool_batch * 2),
     bytes: [arena_bytes]u8,
 
@@ -1743,6 +1756,29 @@ const Page = struct {
         arguments_digest: ?[32]u8,
         arguments_private: ?bool,
         arguments_form: ?u8,
+        part_text_ref: ?rsql.Positive,
+        part_text_length: ?u64,
+        part_text_digest: ?[32]u8,
+        part_text_private: ?bool,
+        part_text_form: ?u8,
+        part_bag_ref: ?rsql.Positive,
+        part_bag_length: ?u64,
+        part_bag_digest: ?[32]u8,
+        part_bag_private: ?bool,
+        part_bag_form: ?u8,
+
+        fn firstPart(item: *const Item, part: *Part) error{CorruptStore}!void {
+            const record = &part.record;
+            if (record.ordinal != 0) return;
+            if (item.part_text_ref) |id| if (record.text_content_id == id.get()) {
+                part.own = (try content_domain.Field.maybe(item, "part_text")).?;
+                part.own_read = true;
+            };
+            if (item.part_bag_ref) |id| if (record.extras_content_id == id.get()) {
+                part.bag = (try content_domain.Field.maybe(item, "part_bag")).?;
+                part.bag_read = true;
+            };
+        }
     };
 
     const Part = struct {
@@ -1750,6 +1786,14 @@ const Page = struct {
         record: packed_parts.Part,
         own: content_domain.Field = .unavailable,
         bag: content_domain.Field = .unavailable,
+        own_read: bool = false,
+        bag_read: bool = false,
+
+        fn known(part: *const Part, empty_bag: ?u64) bool {
+            const record = &part.record;
+            const text = record.text_content_id == null or part.own_read;
+            return text and ((record.text_length != null and record.extras_content_id == empty_bag) or part.bag_read);
+        }
     };
 
     const Tool = struct {
@@ -2097,7 +2141,9 @@ fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
             if (position < cursor.position or item.part_count == 0) continue;
             if (@min(item.part_count, packed_parts.capacity) > Page.part_batch - page.parts_end) break;
             const bytes = if (item.item_parts) |*value| value.slice() else break;
+            const first = page.parts_end;
             appendParts(page, position, 0, item.part_count, bytes) catch break;
+            try item.firstPart(&page.parts[first]);
             if (item.part_count > packed_parts.capacity) break;
         }
         if (page.parts_end == 0 or page.parts[0].position != cursor.position) return error.CorruptStore;
@@ -2111,8 +2157,7 @@ fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
     }
     if (view.inline_readers == 0) page.batch.count = page.entry_bytes_count;
     for (page.parts[0..page.parts_end]) |*part| {
-        const record = &part.record;
-        if (record.text_length == null or record.extras_content_id != page.empty_bag_id) break;
+        if (!part.known(page.empty_bag_id)) break;
     } else return;
     var args: part_content.Args = undefined;
     inline for (@typeInfo(part_content.Args).@"struct".field_names, 0..) |name, index| {
