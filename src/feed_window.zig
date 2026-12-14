@@ -297,7 +297,9 @@ const Copied = struct { at: usize, source: usize, len: usize };
 
 const FoldLine = struct { doc: FoldDoc, copied: ?Copied = null };
 
+const selecting = @import("transcript_selection.zig");
 const TextRange = @import("text_drag.zig").Range;
+const TextSpot = @import("text_drag.zig").Spot;
 
 const Role = union(enum) {
     plain,
@@ -314,6 +316,11 @@ const Fold = struct {
     first: ?FoldLine = null,
     inset: u16 = 0,
     lead: ?usize = null,
+
+    fn sourceEnd(fold: *const Fold, entry: Window.Stored) usize {
+        if (fold.first) |*first| if (first.copied == null) return entry.offset;
+        return fold.shown_end;
+    }
 
     fn leads(fold: *const Fold, entry: Window.Stored, offset: usize) bool {
         return offset == fold.lead orelse entry.offset;
@@ -830,6 +837,20 @@ pub const Window = struct {
         pin: Pin = .{},
         pinned: u2 = 0,
 
+        pub fn recordPin(self: *const Rows, pinned: *PinnedText, y: usize, position: viewport.Position, cells: []const vaxis.Cell) void {
+            if (self.pin.count == 0 or y > self.pin.count) return;
+            const entry = self.window.entries[self.index];
+            const row: selecting.RowFor(Document) = .{ .document = &self.window.document, .cells = cells, .line = position.offset };
+            const start = row.spot(0).start - entry.offset;
+            if (y == self.pin.count) {
+                pinned.body = @intCast(start);
+                return;
+            }
+            pinned.key = entry.key;
+            pinned.lines[y] = .{ .from = start, .to = row.spot(self.layout.width).end - entry.offset };
+            pinned.count += 1;
+        }
+
         pub fn next(self: *Rows) ?Row {
             const below = self.walk() orelse return null;
             if (self.pinned == self.pin.count) return below;
@@ -937,17 +958,73 @@ pub const Window = struct {
         self.document.fitDisplayCells(screen.buf, screen.width -| marker_cells);
     }
 
-    pub fn selectionGaps(self: *const Window, range: TextRange, storage: *[entry_capacity]TextRange) []const TextRange {
+    pub const PinnedText = struct {
+        key: Key = undefined,
+        lines: [2]TextRange = undefined,
+        count: u2 = 0,
+        body: ?usize = null,
+
+        fn index(self: *const PinnedText, hit: TextSpot, base: usize) usize {
+            for (self.lines[0..self.count], 0..) |span, i| {
+                if (hit.start >= base + span.from and hit.end <= base + span.to) return i;
+            }
+            return self.count;
+        }
+    };
+
+    pub const Selected = struct {
+        prefix: [2]TextRange = @splat(.{ .from = 0, .to = 0 }),
+        count: u2 = 0,
+        body: selecting.Selection,
+
+        pub fn at(self: *const Selected, row: usize) selecting.Selection {
+            return if (row < self.count) .{ .text = self.prefix[row] } else self.body;
+        }
+    };
+
+    pub fn extractSelection(self: *const Window, gpa: std.mem.Allocator, selected: Selected, layout: viewport.Layout, presentation: Presentation, format: selecting.Format) !selecting.Copy {
+        var storage: [entry_capacity]TextRange = undefined;
+        const gaps = if (selected.body == .text) self.selectionGaps(selected.body.text, layout, presentation, &storage) else &.{};
+        return selecting.extract(gpa, &self.document, selected.body, format, .{ .prefix = selected.prefix[0..selected.count], .gaps = gaps });
+    }
+
+    pub fn selection(self: *const Window, pinned: PinnedText, anchor: TextSpot, head: TextSpot) ?Selected {
+        const base = if (pinned.count == 0) 0 else self.offsetOf(.{ .key = pinned.key, .offset = 0 }) orelse return null;
+        const a = pinned.index(anchor, base);
+        const b = pinned.index(head, base);
+        const first = @min(a, b);
+        const last = @max(a, b);
+        if (first == pinned.count) return .{ .body = selecting.selection(&self.document, anchor, head) orelse return null, .count = pinned.count };
+        const start = if (a <= b) anchor else head;
+        const end = if (a <= b) head else anchor;
+        var selected: Selected = .{ .count = pinned.count, .body = .{ .text = .{ .from = 0, .to = 0 } } };
+        for (first..@min(last + 1, pinned.count)) |i| {
+            const line = pinned.lines[i];
+            selected.prefix[i] = if (first == last) .of(start, end) else .{
+                .from = if (i == first) start.start else base + line.from,
+                .to = if (i == last) end.end else base + line.to,
+            };
+        }
+        if (last == pinned.count) {
+            const from = base + (pinned.body orelse return null);
+            if (!selecting.valid(&self.document, end)) return null;
+            if (end.end >= from) {
+                var continues = false;
+                for (selected.prefix[0..selected.count]) |span| continues = continues or span.from < span.to;
+                selected.body = .{ .text = selecting.resolveText(&self.document, .{ .from = from, .to = end.end }, continues) };
+            }
+        }
+        return selected;
+    }
+
+    fn selectionGaps(self: *const Window, range: TextRange, layout: viewport.Layout, presentation: Presentation, storage: *[entry_capacity]TextRange) []const TextRange {
         var count: usize = 0;
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.offset >= range.to) break;
             const end = entry.offset + entry.length;
             if (end <= range.from) continue;
-            const start = switch (self.roleOf(i)) {
-                .first => |head| if (head.open) entry.shownEnd() else entry.offset,
-                .hidden => entry.offset,
-                else => entry.shownEnd(),
-            };
+            const fold = self.foldFor(i, layout, presentation);
+            const start = fold.sourceEnd(entry);
             if (start >= range.to or start == end) continue;
             if (count != 0 and storage[count - 1].to == start) {
                 storage[count - 1].to = end;
@@ -2546,6 +2623,12 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             while (walk.next() != null) counted += 1;
             try testing.expectEqual(total, counted);
             var rows = window.rowsWith(.{ .first = 0 }, layout, presentation);
+            const selected = window.selection(.{}, .point(0), .point(window.document.length)).?;
+            const expected = if (group_open) "user\nRead the project configuration file\nRun zig build\nEdit b.zig\nassistant" else "user\nassistant";
+            for ([_]selecting.Format{ .clipboard, .quote }) |format| {
+                const copied = try window.extractSelection(arena.allocator(), selected, layout, presentation, format);
+                try testing.expectEqualStrings(expected, copied.text.bytes);
+            }
             for (0..total + 1) |screen_row| {
                 try testing.expectEqual(window.positionAtWith(.{ .first = 0 }, @intCast(screen_row), layout, presentation), rows.next() orelse null);
             }
