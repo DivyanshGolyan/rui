@@ -82,7 +82,27 @@ fn lastLines(bytes: []const u8, lines: u2) usize {
 }
 
 pub const max_row_images = 8;
-pub const Image = @import("tile_layout.zig").Held;
+const tile_layout = @import("tile_layout.zig");
+const part_text = @import("part_text.zig");
+const Size = vaxis.vxfw.Size;
+pub const Image = tile_layout.Held;
+pub const Thumbnails = struct {
+    userdata: *anyopaque,
+    at: *const fn (*anyopaque, [32]u8) ?vaxis.Image,
+};
+
+const ImageStrip = struct {
+    strip: tile_layout.Strip,
+    sizes: [max_row_images]Size = undefined,
+    placements: [max_row_images]?vaxis.Image.Placement = @splat(null),
+    total: usize,
+    keep: usize = 0,
+
+    pub fn rows(self: *const ImageStrip) u16 {
+        return self.strip.height + 1;
+    }
+};
+
 pub const Images = struct {
     shown: [max_row_images]Image = undefined,
     count: u8 = 0,
@@ -96,6 +116,33 @@ pub const Images = struct {
         std.debug.assert(self.count < max_row_images);
         self.shown[self.count] = image;
         self.count += 1;
+    }
+
+    pub fn arrange(self: *const Images, room: u16, presentation: Presentation) ImageStrip {
+        const cell = presentation.cell;
+        const hook = if (cell.width != 0 and cell.height != 0) presentation.thumbnails else null;
+        const total = @max(self.total, self.count, 1);
+        const slots = if (self.count != 0) self.count else @min(total, max_row_images);
+        var result: ImageStrip = .{ .strip = undefined, .total = total };
+        var candidates: [max_row_images]Size = undefined;
+        for (result.sizes[0..slots], 0..) |*size, index| {
+            var buf: [part_text.max_compact_label_bytes]u8 = undefined;
+            size.* = .{ .width = @intCast(part_text.compactLabel(@intCast(index + 1), &buf).len), .height = 1 };
+            if (hook) |lookup| if (index < self.count) {
+                const image = self.shown[index];
+                const preview = tile_layout.preview(image.media.width, image.media.height, cell);
+                candidates[index] = if (preview.size.width < size.width) preview.size else size.*;
+                if (lookup.at(lookup.userdata, image.digest)) |known| {
+                    size.* = preview.size;
+                    result.placements[index] = .{ .img_id = known.id, .options = preview.options };
+                }
+            };
+        }
+        result.strip = tile_layout.pack(result.sizes[0..slots], total, room, .feed);
+        if (hook != null and self.count != 0) {
+            result.keep = tile_layout.pack(candidates[0..self.count], total, room, .feed).shown;
+        }
+        return result;
     }
 
     pub fn slice(self: *const Images) []const Image {
@@ -123,6 +170,8 @@ pub const Said = struct {
 pub const message_note_capacity = 64 + 4 * @import("outcome_code.zig").max_bytes;
 pub const MessageNote = struct { key: [36]u8, say: Say };
 pub const Presentation = struct {
+    cell: Size = .{},
+    thumbnails: ?Thumbnails = null,
     retry: ?RetryOffer = null,
     message_note: ?MessageNote = null,
     unicode: bool = true,
@@ -504,6 +553,11 @@ pub const Window = struct {
         return null;
     }
 
+    fn tileRows(self: *const Window, entry: Stored, offset: usize, width: u16, presentation: Presentation) u16 {
+        const band = self.document.tileBand(offset, width) orelse return 0;
+        return entry.images.arrange(band.text.width, presentation).rows();
+    }
+
     pub fn lineRows(self: *const Window, entry: Stored, fold: *const Fold, layout: viewport.Layout, offset: usize, presentation: Presentation) u16 {
         var rows: u16 = 0;
         const leads = fold.leads(entry, offset);
@@ -513,7 +567,7 @@ pub const Window = struct {
         }
         var inset = layout;
         if (!leads) inset.width -|= fold.inset;
-        const source = self.document.lineRowsWithSuffix(inset, offset, self.endingSuffix(entry, offset, presentation));
+        const source = self.document.lineRowsWithSuffix(inset, offset, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, inset.width, presentation));
         var note: NoteLine = .{};
         return rows +| source +| if (note.init(self, entry, offset, presentation)) note.document.lineRows(layout, 0) else 0;
     }
@@ -610,7 +664,7 @@ pub const Window = struct {
         const entry = self.entries[visible.first];
         const fold = self.foldFor(visible.first, layout, presentation);
         const lead = self.leadLine(entry) orelse return .{};
-        const pin = if (self.document.toolHeading(lead)) self.toolPin(visible, &fold, layout, lead) else self.messagePin(visible, lead);
+        const pin = if (self.document.toolHeading(lead)) self.toolPin(visible, &fold, layout, lead) else self.messagePin(visible, lead, layout, presentation);
         return if (pin.count != 0 and self.rowsLeft(visible, &fold, layout, presentation) > pin.count) pin else .{};
     }
 
@@ -648,10 +702,10 @@ pub const Window = struct {
         };
     }
 
-    fn messagePin(self: *const Window, visible: Feed.Visible, lead: usize) Pin {
+    fn messagePin(self: *const Window, visible: Feed.Visible, lead: usize, layout: viewport.Layout, presentation: Presentation) Pin {
         const entry = self.entries[visible.first];
         if (!self.openMessage(entry)) return .{};
-        const text_row = self.document.textRow(lead);
+        const text_row = self.document.textRow(lead, self.tileRows(entry, lead, layout.width, presentation));
         if (lead == entry.offset and visible.line == 0 and visible.row <= text_row) return .{};
         var mark: Point = .{ .key = entry.key, .offset = lead - entry.offset };
         for (self.targets[0..self.target_count]) |target| {
@@ -808,6 +862,15 @@ pub const Window = struct {
         self.document.fitDisplayCells(screen.buf, screen.width -| marker_cells);
     }
 
+    pub fn selectionLine(self: *const Window, layout: viewport.Layout, position: viewport.Position, presentation: Presentation) usize {
+        if (!self.document.tiled(position.offset)) return self.document.selectionLine(layout, position);
+        const point = self.pointAt(position.offset) orelse return position.offset;
+        const entry = self.entries[self.indexOf(point.key).?];
+        var inset = layout;
+        inset.width -|= self.lineInset(position.offset, layout, presentation);
+        return self.document.selectionLineWithTiles(inset, position, self.tileRows(entry, position.offset, inset.width, presentation));
+    }
+
     pub fn paintRow(self: *const Window, cells: []vaxis.Cell, position: viewport.Position, presentation: Presentation, arena: std.mem.Allocator) !void {
         @memset(cells, .{});
         if (cells.len == 0) return;
@@ -873,7 +936,7 @@ pub const Window = struct {
     }
 
     fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !u16 {
-        const height = self.document.printLineWithSuffix(window, top, offset, true, colour, plain, colours, self.endingSuffix(entry, offset, presentation));
+        const height = self.document.printLineWithSuffix(window, top, offset, true, colour, plain, colours, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, window.width, presentation));
         var note: NoteLine = .{};
         const note_height: u16 = if (note.init(self, entry, offset, presentation))
             try self.printHeld(@TypeOf(note.document), note.document, null, window, @intCast(top + height), colour, plain, colours, arena)

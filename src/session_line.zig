@@ -1,3 +1,4 @@
+const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const TerminalText = @import("TerminalText.zig");
 const Bounded = @import("bounded.zig").Bounded;
@@ -102,7 +103,7 @@ fn draftFacts(draft: Line.Draft, at: Line.Footer) Facts {
     const names = namesConnection(at.served, draft.connection.*);
     const capability = model_catalog.find(model_catalog.shipped, draft.model);
     return .{
-        .connection = if (names) draft.connection.slice() else null,
+        .connection = if (names) connection_display.title(draft.connection) else null,
         .choose_connection = names and !draft.pending,
         .choose_settings = !draft.pending,
         .model = if (draft.model.len == 0) "Choose model" else draft.model,
@@ -223,7 +224,7 @@ pub const Line = struct {
         if (at.draft) |draft| return draftFacts(draft, at);
         var shown = self.facts(at.home) orelse if (self.provider != null) Facts{ .model = self.model.slice(), .effort = self.effort } else return null;
         if (self.provider) |provider| if (namesConnection(at.served, provider)) {
-            shown.connection = self.provider.?.slice();
+            shown.connection = connection_display.title(&self.provider.?);
         };
         if (at.updating) {
             shown.model = "Updating…";
@@ -404,8 +405,8 @@ test "a draft's footer offers choices until its creation is under way, and shows
         .{ .model = "", .names = false, .effort = null, .pending = false, .ready = false, .facts = .{ .model = "Choose model", .folder = "/w", .home = "/h" } },
         .{ .model = "custom", .names = false, .effort = .high, .pending = false, .ready = false, .facts = .{ .model = "custom", .folder = "/w", .home = "/h" } },
         .{ .model = efforts, .names = false, .effort = .high, .pending = false, .ready = true, .facts = .{ .model = efforts, .effort = .high, .show_default_effort = true, .folder = "/w", .home = "/h" } },
-        .{ .model = efforts, .names = true, .effort = .low, .pending = true, .ready = false, .facts = .{ .connection = "codex", .choose_settings = false, .model = efforts, .effort = .low, .show_default_effort = true, .folder = "/w", .home = "/h" } },
-        .{ .model = "custom", .names = true, .effort = null, .pending = false, .ready = false, .facts = .{ .connection = "codex", .choose_connection = true, .model = "custom", .folder = "/w", .home = "/h" } },
+        .{ .model = efforts, .names = true, .effort = .low, .pending = true, .ready = false, .facts = .{ .connection = connection_display.title(&codex), .choose_settings = false, .model = efforts, .effort = .low, .show_default_effort = true, .folder = "/w", .home = "/h" } },
+        .{ .model = "custom", .names = true, .effort = null, .pending = false, .ready = false, .facts = .{ .connection = connection_display.title(&codex), .choose_connection = true, .model = "custom", .folder = "/w", .home = "/h" } },
         .{ .model = no_efforts, .names = false, .effort = .low, .pending = false, .ready = true, .facts = .{ .model = no_efforts, .effort = .low, .folder = "/w", .home = "/h" } },
     };
     for (cases, 0..) |case, row| {
@@ -438,7 +439,7 @@ test "the footer names a connection when more than one is served or the served o
         const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false }).?;
         try std.testing.expectEqualStrings("gpt", shown.model);
         try std.testing.expectEqual(@as(?ReasoningEffort, .high), shown.effort);
-        if (case.named) try std.testing.expectEqualStrings("codex", shown.connection.?) else try std.testing.expectEqual(@as(?[]const u8, null), shown.connection);
+        if (case.named) try std.testing.expectEqualStrings(connection_display.title(&codex), shown.connection.?) else try std.testing.expectEqual(@as(?[]const u8, null), shown.connection);
     }
 }
 

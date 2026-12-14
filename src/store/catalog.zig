@@ -62,6 +62,7 @@ pub const ColumnType = union(enum) {
 pub const Column = struct {
     name: []const u8,
     type: ColumnType,
+    text_role: ?enum { exact, content } = null,
     nullable: bool = false,
     default: ?[]const u8 = null,
     range: ?Range = null,
@@ -110,7 +111,17 @@ pub const Table = struct {
     engines: Engines = .all,
 };
 
+pub fn exactText(_: Table, column: Column) bool {
+    return switch (column.type) {
+        .tag => true,
+        .text => column.text_role == .exact,
+        .int, .flag, .bytes => false,
+    };
+}
+
 pub const Index = struct {
+    pub const Fixed = struct { column: []const u8, value: ?i64 };
+    mysql_fixed: []const Fixed = &.{},
     name: []const u8,
     table: []const u8,
     columns: []const []const u8,
@@ -126,14 +137,14 @@ pub fn references(comptime column: []const u8, comptime table: []const u8, compt
     return .{ .columns = &.{column}, .references = table, .referenced = referenced };
 }
 
-const provider_column: Column = .{ .name = "provider", .type = .{ .text = .{ .min = 1, .max = 16 } }, .check = r.of("@initial(provider,'a-z') AND @charset(provider,'a-z0-9_-')", .{}) };
-const codec_column: Column = .{ .name = "codec", .type = .{ .text = .{ .min = 3, .max = 40 } } };
+const provider_column: Column = .{ .name = "provider", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 16 } }, .check = r.of("@initial(provider,'a-z') AND @charset(provider,'a-z0-9_-')", .{}) };
+const codec_column: Column = .{ .name = "codec", .text_role = .exact, .type = .{ .text = .{ .min = 3, .max = 40 } } };
 const codec_options_column: Column = .{ .name = "codec_options", .type = .{ .bytes = .{ .min = 1, .max = 512 } }, .nullable = true };
 const tool_set_column: Column = .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } };
 const permission_mode_column: Column = .{ .name = "permission_mode", .type = .int, .range = .{ .min = 0, .max = 1 } };
 const compaction_trigger_column: Column = .{ .name = "compaction_trigger", .type = .int, .nullable = true, .range = .{ .min = 1 } };
 const reasoning_effort_column: Column = .{ .name = "reasoning_effort", .type = .{ .tag = &.{ "none", "low", "medium", "high", "xhigh", "max", "persistent" } }, .nullable = true };
-const label_column: Column = .{ .name = "label", .type = .{ .text = .{ .min = 1, .max = 100 } }, .nullable = true };
+const label_column: Column = .{ .name = "label", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = 100 } }, .nullable = true };
 
 pub const content_chunk_bytes = 128 * 1024;
 
@@ -161,18 +172,18 @@ const store_columns = blk: {
     var columns: []const Column = &.{
         .{ .name = "slot", .type = .int, .range = .{ .min = 1, .max = 1 } },
         .{ .name = "format", .type = .int, .range = .{ .min = 1 } },
-        .{ .name = "store_id", .type = .{ .text = .{ .min = 32, .max = 32 } }, .charset = "0123456789abcdef" },
-        .{ .name = "store_selector", .type = .{ .text = .{ .min = 1, .max = store_path.max_bytes } } },
+        .{ .name = "store_id", .text_role = .exact, .type = .{ .text = .{ .min = 32, .max = 32 } }, .charset = "0123456789abcdef" },
+        .{ .name = "store_selector", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = store_path.max_bytes } } },
         .{ .name = "epoch", .type = .int, .range = .{ .min = 0 } },
         .{ .name = "commit_seq", .type = .int, .range = .{ .min = 0 } },
     };
     for (issued_identities) |issued| columns = columns ++ .{Column{ .name = issued.mark(), .type = .int, .range = .{ .min = 0 } }};
     break :blk columns ++ &[_]Column{
         .{ .name = "host_tool_set_id", .type = .int, .nullable = true },
-        .{ .name = "catalog_etag", .type = .{ .text = .{ .min = 0, .max = 512 } }, .nullable = true },
+        .{ .name = "catalog_etag", .text_role = .exact, .type = .{ .text = .{ .min = 0, .max = 512 } }, .nullable = true },
         .{ .name = "catalog_generation", .type = .int, .nullable = true },
         .{ .name = "catalog_fetched_at", .type = .int, .nullable = true },
-        .{ .name = "corpus_generation", .type = .{ .text = .{ .min = 32, .max = 32 } }, .nullable = true },
+        .{ .name = "corpus_generation", .text_role = .exact, .type = .{ .text = .{ .min = 32, .max = 32 } }, .nullable = true },
         .{ .name = "corpus_indexed", .type = .int, .nullable = true },
         .{ .name = "corpus_initial", .type = .int, .nullable = true },
         .{ .name = "corpus_field", .type = .int, .nullable = true },
@@ -190,6 +201,10 @@ pub const tables = blk: {
     @setEvalBranchQuota(20_000);
     var stamped = written_tables;
     for (&stamped) |*table| {
+        for (table.columns) |column| {
+            if ((column.type == .text) != (column.text_role != null))
+                @compileError(table.name ++ "." ++ column.name ++ ": specify text_role exactly for text columns");
+        }
         const engines: Engines = if (streamsPayload(table.*)) .mysql else .all;
         for (stamp_columns) |name| {
             if (hasColumn(table.*, name)) continue;
@@ -272,16 +287,18 @@ const written_tables = blk: {
             .name = "tool_record",
             .columns = &.{
                 .{ .name = "tool_record_id", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "name", .type = .{ .text = .{ .min = 1, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
-                .{ .name = "remote_name", .type = .{ .text = .{ .min = 0, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
+                .{ .name = "name", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
+                .{ .name = "remote_name", .text_role = .exact, .type = .{ .text = .{ .min = 0, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
                 .{ .name = "owner", .type = .{ .tag = &.{ "rui", "provider", "mcp", "app", "imported" } } },
                 .{
                     .name = "server",
+                    .text_role = .exact,
                     .type = .{ .text = .{ .min = 0, .max = tool_defs.max_server_bytes } },
                     .check = r.of("@charset(server,'A-Za-z0-9_-') AND (owner='mcp' AND @octets(server)>0 OR owner<>'mcp' AND @octets(server)=0)", .{}),
                 },
                 .{
                     .name = "replay",
+                    .text_role = .exact,
                     .type = .{ .text = .{ .min = 0, .max = 6 } },
                     .check = r.of("replay IN ('','unsafe','safe') AND (owner='app' AND replay<>'' OR owner<>'app' AND replay='')", .{}),
                 },
@@ -314,7 +331,7 @@ const written_tables = blk: {
                 .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
                 .{ .name = "member_count", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "detail", .type = .{ .text = null }, .check = r.of("detail IS NULL OR @octets(detail)>=2", .{}), .nullable = true, .after_stamps = true },
+                .{ .name = "detail", .text_role = .content, .type = .{ .text = null }, .check = r.of("detail IS NULL OR @octets(detail)>=2", .{}), .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"tool_set_id"},
             .uniques = &.{&.{"digest"}},
@@ -336,7 +353,7 @@ const written_tables = blk: {
         .{
             .name = "model_fact",
             .columns = &.{
-                .{ .name = "model_id", .type = .{ .text = .{ .min = 1, .max = 256 } } },
+                .{ .name = "model_id", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
                 .{ .name = "context_window", .type = .int, .nullable = true },
                 .{ .name = "efforts", .type = .int, .range = .{ .min = 0, .max = 127 } },
                 .{ .name = "openai_listed", .type = .flag },
@@ -348,10 +365,10 @@ const written_tables = blk: {
         .{
             .name = "session",
             .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .charset = "0123456789abcdefghjkmnpqrstvwxyz" },
-                .{ .name = "workspace", .type = .{ .text = .{ .min = 1, .max = 4096 } } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = .{ .min = 6, .max = 6 } }, .charset = "0123456789abcdefghjkmnpqrstvwxyz" },
+                .{ .name = "workspace", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 4096 } } },
                 provider_column,
-                .{ .name = "model", .type = .{ .text = .{ .min = 1, .max = 256 } } },
+                .{ .name = "model", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
                 .{ .name = "instructions_content_id", .type = .int },
                 tool_set_column,
                 .{ .name = "loaded_tool_set_id", .type = .int, .nullable = true },
@@ -366,18 +383,18 @@ const written_tables = blk: {
                 .{ .name = "created_seq", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "workspace_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
                 .{ .name = "workspace_key", .type = .int },
-                .{ .name = "parent_ref", .type = .{ .text = null }, .nullable = true },
+                .{ .name = "parent_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true },
                 .{ .name = "obligation_since", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 } },
-                .{ .name = "creator_ref", .type = .{ .text = null }, .nullable = true, .sqlite_added = true, .check = r.of("creator_ref IS NULL OR creator_ref<>session_ref", .{}) },
+                .{ .name = "creator_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true, .sqlite_added = true, .check = r.of("creator_ref IS NULL OR creator_ref<>session_ref", .{}) },
                 .{ .name = "archive_seq", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 } },
                 .{ .name = "app_tool_set_id", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 1 } },
-                .{ .name = "app_lane", .type = .{ .text = null }, .nullable = true, .sqlite_added = true, .check = r.of("app_lane IS NULL OR @octets(app_lane)=6", .{}) },
-                .{ .name = "pin_command_key", .type = .{ .text = null }, .nullable = true },
+                .{ .name = "app_lane", .text_role = .exact, .type = .{ .text = null }, .nullable = true, .sqlite_added = true, .check = r.of("app_lane IS NULL OR @octets(app_lane)=6", .{}) },
+                .{ .name = "pin_command_key", .text_role = .exact, .type = .{ .text = null }, .nullable = true },
                 .{ .name = "compaction_default_derived", .type = .flag, .nullable = true },
                 .{ .name = "import_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
-                .{ .name = "import_source_system", .type = .{ .text = .{ .min = 1, .max = history_import.max_system_bytes } }, .nullable = true },
-                .{ .name = "import_source_version", .type = .{ .text = .{ .min = 1, .max = history_import.max_version_bytes } }, .nullable = true },
-                .{ .name = "import_source_id", .type = .{ .text = .{ .min = 1, .max = history_import.max_source_id_bytes } }, .nullable = true },
+                .{ .name = "import_source_system", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = history_import.max_system_bytes } }, .nullable = true },
+                .{ .name = "import_source_version", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = history_import.max_version_bytes } }, .nullable = true },
+                .{ .name = "import_source_id", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = history_import.max_source_id_bytes } }, .nullable = true },
                 .{ .name = "import_transcript_version", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "import_next_ordinal", .type = .int, .nullable = true, .range = .{ .min = 0 } },
                 .{ .name = "import_lost_calls", .type = .int, .nullable = true, .range = .{ .min = 0 } },
@@ -410,8 +427,8 @@ const written_tables = blk: {
         .{
             .name = "session_model_choice",
             .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = null } },
-                .{ .name = "model", .type = .{ .text = .{ .min = 1, .max = 256 } } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
+                .{ .name = "model", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
                 provider_column,
             },
             .primary_key = &.{ "session_ref", "model" },
@@ -421,20 +438,20 @@ const written_tables = blk: {
         .{
             .name = "session_state",
             .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = .{ .min = 6, .max = 6 } } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = .{ .min = 6, .max = 6 } } },
                 .{ .name = "state_version", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "next_position", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "open_turn_id", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "open_call_id", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "open_action_count", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "detail", .type = .{ .text = .{ .min = 7, .max = session_state.detail.max_bytes } }, .nullable = true, .after_stamps = true },
+                .{ .name = "detail", .text_role = .exact, .type = .{ .text = .{ .min = 7, .max = session_state.detail.max_bytes } }, .nullable = true, .after_stamps = true },
                 .{ .name = "turn_continues", .type = .flag, .default = "0", .after_stamps = true },
                 .{ .name = "effort_binding", .type = .int, .nullable = true, .range = .{ .min = 0 }, .after_stamps = true },
                 .{ .name = "effort_revision", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
                 .{ .name = "effort_first", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
                 .{ .name = "effort_last", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
                 .{ .name = "effort_override", .type = reasoning_effort_column.type, .nullable = true, .after_stamps = true },
-                .{ .name = "context", .type = .{ .text = .{ .min = 2, .max = session_context_max_bytes } }, .nullable = true, .after_stamps = true },
+                .{ .name = "context", .text_role = .content, .type = .{ .text = .{ .min = 2, .max = session_context_max_bytes } }, .nullable = true, .after_stamps = true },
                 .{ .name = "context_base_position", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
                 .{ .name = "prefix_seal", .type = .{ .bytes = .{ .min = prefix_seal.encoded_bytes, .max = prefix_seal.encoded_bytes } }, .nullable = true, .after_stamps = true },
                 .{ .name = "history_entry_bytes", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
@@ -449,14 +466,14 @@ const written_tables = blk: {
         .{
             .name = "command",
             .columns = &.{
-                .{ .name = "command_key", .type = .{ .text = .{ .max = 128 } } },
+                .{ .name = "command_key", .text_role = .exact, .type = .{ .text = .{ .max = 128 } } },
                 .{ .name = "kind", .type = .int, .range = .{ .min = 1, .max = 10 } },
-                .{ .name = "target", .type = .{ .text = .{ .max = 128 } } },
+                .{ .name = "target", .text_role = .exact, .type = .{ .text = .{ .max = 128 } } },
                 .{ .name = "input_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
                 .{ .name = "primary_content_id", .type = .int, .nullable = true, .holds = .value },
                 .{ .name = "secondary_content_id", .type = .int, .nullable = true },
                 .{ .name = "accepted", .type = .flag },
-                .{ .name = "code", .type = .{ .text = .{ .max = 96 } } },
+                .{ .name = "code", .text_role = .exact, .type = .{ .text = .{ .max = 96 } } },
                 .{ .name = "revision", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "created", .type = .flag },
                 .{ .name = "command_seq", .type = .int, .range = .{ .min = 1 } },
@@ -470,7 +487,7 @@ const written_tables = blk: {
                 .{ .name = "selection", .type = .{ .tag = &.{ "background", "final" } }, .nullable = true },
                 .{ .name = "selection_position", .type = .int, .nullable = true, .check = r.of("selection_position>0", .{}) },
                 .{ .name = "resolution_position", .type = .int, .nullable = true, .check = r.of("resolution_position>0", .{}) },
-                .{ .name = "session_ref", .type = .{ .text = null }, .nullable = true },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true },
                 .{ .name = "selected_turn_id", .type = .int, .nullable = true },
                 .{ .name = "stop_position", .type = .int, .nullable = true, .check = r.of("stop_position>0", .{}) },
                 .{ .name = "admission_cutoff", .type = .int, .nullable = true, .range = .{ .min = 0 } },
@@ -494,14 +511,14 @@ const written_tables = blk: {
         .{
             .name = "session_revision",
             .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "revision", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "command_key", .type = .{ .text = null } },
-                .{ .name = "workspace", .type = .{ .text = null } },
+                .{ .name = "command_key", .text_role = .exact, .type = .{ .text = null } },
+                .{ .name = "workspace", .text_role = .exact, .type = .{ .text = null } },
                 provider_column,
                 codec_column,
                 codec_options_column,
-                .{ .name = "model", .type = .{ .text = null } },
+                .{ .name = "model", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "instructions_content_id", .type = .int },
                 .{ .name = "instructions_updated", .type = .flag },
                 tool_set_column,
@@ -548,15 +565,15 @@ const written_tables = blk: {
             .name = "admission",
             .columns = &.{
                 .{ .name = "admission_id", .type = .int, .range = .{ .min = 1 }, .read_by = .both },
-                .{ .name = "session_ref", .type = .{ .text = null }, .read_by = .both },
-                .{ .name = "command_key", .type = .{ .text = null }, .read_by = .both },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null }, .read_by = .both },
+                .{ .name = "command_key", .text_role = .exact, .type = .{ .text = null }, .read_by = .both },
                 .{ .name = "turn_id", .type = .int, .nullable = true },
                 .{ .name = "admitted_at", .type = .int, .range = .{ .min = 1 }, .read_by = .both },
                 .{ .name = "retry_turn_id", .type = .int, .nullable = true },
                 .{ .name = "source_kind", .type = .int, .nullable = true, .range = .{ .min = 1, .max = 5 } },
                 .{ .name = "content_id", .type = .int, .nullable = true, .read_by = .both, .holds = .value },
                 .{ .name = "admission_position", .type = .int, .nullable = true, .check = r.of("admission_position>0", .{}) },
-                .{ .name = "sender_session_ref", .type = .{ .text = null }, .nullable = true, .read_by = .both },
+                .{ .name = "sender_session_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true, .read_by = .both },
                 .{ .name = "source_action_id", .type = .int, .nullable = true },
             },
             .primary_key = &.{"admission_id"},
@@ -585,8 +602,8 @@ const written_tables = blk: {
             .columns = &.{
                 .{ .name = "action_id", .type = .int },
                 .{ .name = "ordinal", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "handle", .type = .{ .text = .{ .min = 32, .max = 32 } }, .charset = "0-9a-f" },
-                .{ .name = "publication_key", .type = .{ .text = .{ .min = 1, .max = 128 } } },
+                .{ .name = "handle", .text_role = .exact, .type = .{ .text = .{ .min = 32, .max = 32 } }, .charset = "0-9a-f" },
+                .{ .name = "publication_key", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 128 } } },
                 .{ .name = "content_id", .type = .int },
                 .{ .name = "admission_id", .type = .int, .nullable = true },
                 .{ .name = "published_at", .type = .int, .range = .{ .min = 1 } },
@@ -600,16 +617,16 @@ const written_tables = blk: {
             .name = "turn",
             .columns = &.{
                 .{ .name = "turn_id", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "first_admission_id", .type = .int },
                 .{ .name = "input_cutoff", .type = .int, .check = r.of("input_cutoff>=first_admission_id", .{}) },
                 .{ .name = "operation_id", .type = .int },
-                .{ .name = "outcome_code", .type = .{ .text = .{ .min = 1, .max = 96 } }, .nullable = true },
+                .{ .name = "outcome_code", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 96 } }, .nullable = true },
                 .{ .name = "outcome_content_id", .type = .int, .nullable = true },
                 .{ .name = "outcome_position", .type = .int, .nullable = true, .check = r.of("outcome_position>0", .{}) },
                 .{ .name = "outcome_at", .type = .int, .default = "0", .range = .{ .min = 0 } },
-                .{ .name = "outcome_report_code", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_part_bytes } }, .nullable = true, .sqlite_added = true },
-                .{ .name = "outcome_report_message", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true, .sqlite_added = true },
+                .{ .name = "outcome_report_code", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_part_bytes } }, .nullable = true, .sqlite_added = true },
+                .{ .name = "outcome_report_message", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true, .sqlite_added = true },
                 .{ .name = "outcome_report_code_cut", .type = .flag, .default = "0", .sqlite_added = true },
                 .{ .name = "outcome_report_message_cut", .type = .flag, .default = "0", .sqlite_added = true },
                 .{ .name = "imported", .type = .flag, .nullable = true },
@@ -631,16 +648,16 @@ const written_tables = blk: {
             .name = "session_inbox",
             .columns = &.{
                 .{ .name = "inbox_id", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "target_ref", .type = .{ .text = null } },
-                .{ .name = "source_ref", .type = .{ .text = null } },
-                .{ .name = "kind", .type = .{ .text = .{ .min = 4, .max = 8 } }, .check = r.of("kind IN ('approval','ending','stop')", .{}) },
+                .{ .name = "target_ref", .text_role = .exact, .type = .{ .text = null } },
+                .{ .name = "source_ref", .text_role = .exact, .type = .{ .text = null } },
+                .{ .name = "kind", .text_role = .exact, .type = .{ .text = .{ .min = 4, .max = 8 } }, .check = r.of("kind IN ('approval','ending','stop')", .{}) },
                 .{ .name = "source_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "message_delivered", .type = .flag, .nullable = true },
                 .{ .name = "suppress_message", .type = .flag, .default = "0" },
                 .{ .name = "cause_position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "applied_at", .type = .int, .default = "0", .range = .{ .min = 0 } },
-                .{ .name = "outcome", .type = .{ .text = .{ .min = 4, .max = 7 } }, .nullable = true, .check = r.of("outcome IN ('applied','gone')", .{}) },
+                .{ .name = "outcome", .text_role = .exact, .type = .{ .text = .{ .min = 4, .max = 7 } }, .nullable = true, .check = r.of("outcome IN ('applied','gone')", .{}) },
             },
             .primary_key = &.{"inbox_id"},
             .uniques = &.{&.{ "target_ref", "kind", "source_id" }},
@@ -661,7 +678,7 @@ const written_tables = blk: {
             .columns = &.{
                 .{ .name = "operation_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "turn_id", .type = .int },
-                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "settings_revision", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "input_cutoff", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "admission_position", .type = .int, .range = .{ .min = 1 } },
@@ -673,17 +690,17 @@ const written_tables = blk: {
                 .{ .name = "attempt_ordinal", .type = .int, .check = r.of("attempt_ordinal BETWEEN 1 AND {maximum_attempts}", .{ .maximum_attempts = retry_policy.maximum_attempts }) },
                 .{ .name = "auth_refresh_claimed", .type = .flag, .default = "0" },
                 .{ .name = "retry_due_at_ms", .type = .int, .nullable = true, .range = .{ .min = 0 } },
-                .{ .name = "last_failure_code", .type = .{ .text = .{ .min = 1, .max = 96 } }, .nullable = true },
-                .{ .name = "resolution_code", .type = .{ .text = .{ .min = 1, .max = 96 } }, .nullable = true },
+                .{ .name = "last_failure_code", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 96 } }, .nullable = true },
+                .{ .name = "resolution_code", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 96 } }, .nullable = true },
                 .{ .name = "resolution_content_id", .type = .int, .nullable = true },
-                .{ .name = "response_id", .type = .{ .text = .{ .max = 256 } }, .nullable = true },
+                .{ .name = "response_id", .text_role = .exact, .type = .{ .text = .{ .max = 256 } }, .nullable = true },
                 .{ .name = "model_evidence", .type = .{ .bytes = .{ .min = 7, .max = 775 } }, .nullable = true },
-                .{ .name = "request_id", .type = .{ .text = .{ .max = 256 } }, .nullable = true },
+                .{ .name = "request_id", .text_role = .exact, .type = .{ .text = .{ .max = 256 } }, .nullable = true },
                 .{ .name = "usage_uncached_tokens", .type = .int, .nullable = true, .range = .{ .min = 0 } },
                 .{ .name = "usage_cache_read_tokens", .type = .int, .nullable = true, .range = .{ .min = 0 } },
                 .{ .name = "usage_cache_write_tokens", .type = .int, .nullable = true, .range = .{ .min = 0 } },
                 .{ .name = "usage_output_tokens", .type = .int, .nullable = true, .range = .{ .min = 0 } },
-                .{ .name = "interrupted_by_command_key", .type = .{ .text = null }, .nullable = true },
+                .{ .name = "interrupted_by_command_key", .text_role = .exact, .type = .{ .text = null }, .nullable = true },
                 .{ .name = "attempt_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "retry_scheduled_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "resolved_at", .type = .int, .default = "0", .range = .{ .min = 0 } },
@@ -699,8 +716,8 @@ const written_tables = blk: {
                 .{ .name = "first_event_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 0 } },
                 .{ .name = "context_window", .type = .int, .range = .{ .min = 0, .max = 4294967295 } },
                 .{ .name = "output_limit", .type = .int, .default = "32000", .sqlite_added = true, .range = .{ .min = 0, .max = 4294967295 } },
-                .{ .name = "refusal_report_code", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_part_bytes } }, .nullable = true },
-                .{ .name = "refusal_report_message", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true },
+                .{ .name = "refusal_report_code", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_part_bytes } }, .nullable = true },
+                .{ .name = "refusal_report_message", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true },
                 .{ .name = "refusal_report_code_cut", .type = .flag, .default = "0" },
                 .{ .name = "refusal_report_message_cut", .type = .flag, .default = "0" },
                 .{ .name = "import_ordinal", .type = .int, .nullable = true, .after_stamps = true },
@@ -726,13 +743,13 @@ const written_tables = blk: {
         .{
             .name = "context_capture",
             .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "sequence", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "kind", .type = .{ .tag = &.{ "skill", "agents_md" } } },
                 .{ .name = "admission_id", .type = .int, .nullable = true },
                 .{ .name = "position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
-                .{ .name = "name", .type = .{ .text = .{ .min = 1, .max = 64 } }, .nullable = true, .charset = "a-z0-9-" },
-                .{ .name = "directory", .type = .{ .text = .{ .min = 1, .max = 4096 } }, .nullable = true },
+                .{ .name = "name", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 64 } }, .nullable = true, .charset = "a-z0-9-" },
+                .{ .name = "directory", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = 4096 } }, .nullable = true },
                 .{ .name = "directory_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } }, .nullable = true },
                 .{ .name = "content_id", .type = .int },
                 .{ .name = "recorded_at", .type = .int, .range = .{ .min = 1 } },
@@ -752,7 +769,7 @@ const written_tables = blk: {
         .{
             .name = "conversation_entry",
             .columns = &.{
-                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "entry_ordinal", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "session_position", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "entry_kind", .type = .int, .range = .{ .min = 1, .max = 7 } },
@@ -777,7 +794,7 @@ const written_tables = blk: {
                 .{ .name = "call_name_content_id", .type = .int, .nullable = true },
                 .{ .name = "call_id_content_id", .type = .int, .nullable = true },
                 .{ .name = "call_arguments_content_id", .type = .int, .nullable = true },
-                .{ .name = "item_parts", .type = .{ .text = .{ .min = 2, .max = 4096 } }, .nullable = true, .after_stamps = true },
+                .{ .name = "item_parts", .text_role = .content, .type = .{ .text = .{ .min = 2, .max = 4096 } }, .nullable = true, .after_stamps = true },
                 .{ .name = "item_part_bytes", .type = .int, .nullable = true, .range = .{ .min = 0 }, .after_stamps = true },
             },
             .primary_key = &.{ "session_ref", "session_position" },
@@ -819,7 +836,7 @@ const written_tables = blk: {
             .columns = &.{
                 .{ .name = "operation_id", .type = .int },
                 .{ .name = "item_ordinal", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "session_position", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "item_kind", .type = .int, .range = .{ .min = 1, .max = 9 } },
                 .{ .name = "message_content_id", .type = .int, .nullable = true, .check = r.of("(message_content_id IS NOT NULL)=(item_kind=2)", .{}) },
@@ -836,8 +853,8 @@ const written_tables = blk: {
                 .{ .name = "name_content_id", .type = .int, .nullable = true },
                 .{ .name = "call_id_content_id", .type = .int, .nullable = true },
                 .{ .name = "arguments_content_id", .type = .int, .nullable = true },
-                .{ .name = "call_label", .type = .{ .text = .{ .min = 1, .max = 200 } }, .nullable = true },
-                .{ .name = "call_subject", .type = .{ .text = .{ .min = 1, .max = 6 } }, .nullable = true },
+                .{ .name = "call_label", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = 200 } }, .nullable = true },
+                .{ .name = "call_subject", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = 6 } }, .nullable = true },
                 .{ .name = "field_metadata", .type = .{ .bytes = .{ .min = 120, .max = 120 } }, .nullable = true },
                 .{ .name = "rejection_code", .type = .{ .tag = &.{ "unknown_tool", "invalid_arguments" } }, .nullable = true },
                 .{ .name = "rejection_content_id", .type = .int, .nullable = true },
@@ -897,7 +914,7 @@ const written_tables = blk: {
                 .{ .name = "operation_id", .type = .int },
                 .{ .name = "item_ordinal", .type = .int },
                 .{ .name = "first_ordinal", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "item_parts", .type = .{ .text = .{ .min = 2, .max = 4096 } } },
+                .{ .name = "item_parts", .text_role = .content, .type = .{ .text = .{ .min = 2, .max = 4096 } } },
             },
             .primary_key = &.{ "operation_id", "item_ordinal", "first_ordinal" },
             .without_rowid = true,
@@ -908,14 +925,14 @@ const written_tables = blk: {
                 .{ .name = "action_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "parent_operation_id", .type = .int },
                 .{ .name = "call_ordinal", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "tool_kind", .type = .int, .range = .{ .min = 1, .max = 1 } },
                 .{ .name = "permission_revision", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "authorized", .type = .flag },
                 .{ .name = "attempt_ordinal", .type = .int, .default = "0", .check = r.of("attempt_ordinal IN (0,1)", .{}) },
                 .{ .name = "bash_timeout_override_ms", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "attempt_timeout_ms", .type = .int, .nullable = true, .range = .{ .min = 1 } },
-                .{ .name = "sender_handle", .type = .{ .text = .{ .min = 32, .max = 32 } }, .nullable = true, .charset = "0-9a-f" },
+                .{ .name = "sender_handle", .text_role = .exact, .type = .{ .text = .{ .min = 32, .max = 32 } }, .nullable = true, .charset = "0-9a-f" },
                 .{
                     .name = "resolution_code",
                     .type = .{ .tag = &.{ "denied", "cancelled", "succeeded", "failed", "timed_out", "indeterminate", "storage_failed", "spawn_failed", "infrastructure_shutdown" } },
@@ -930,9 +947,9 @@ const written_tables = blk: {
                 .{ .name = "background_content_id", .type = .int, .nullable = true, .sqlite_added = true, .holds = .value },
                 .{ .name = "background_position", .type = .int, .nullable = true, .check = r.of("(background_content_id IS NULL AND background_position IS NULL) OR (background_content_id IS NOT NULL AND background_position IS NOT NULL AND background_position>0 AND (acceptance_position IS NULL OR background_position<acceptance_position))", .{}), .sqlite_added = true },
                 .{ .name = "background_at", .type = .int, .nullable = true, .check = r.of("(background_position IS NULL AND background_at IS NULL) OR (background_position IS NOT NULL AND background_at IS NOT NULL AND background_at>0)", .{}), .sqlite_added = true },
-                .{ .name = "outcome_text", .type = .{ .text = .{ .min = 0, .max = 200 } }, .nullable = true, .sqlite_added = true },
+                .{ .name = "outcome_text", .text_role = .content, .type = .{ .text = .{ .min = 0, .max = 200 } }, .nullable = true, .sqlite_added = true },
                 .{ .name = "outcome_link_at", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 0 } },
-                .{ .name = "outcome_link_session", .type = .{ .text = .{ .min = 1, .max = 128 } }, .nullable = true, .sqlite_added = true },
+                .{ .name = "outcome_link_session", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 128 } }, .nullable = true, .sqlite_added = true },
                 .{
                     .name = "outcome_completion",
                     .type = .int,
@@ -943,8 +960,8 @@ const written_tables = blk: {
                 .{ .name = "app_wait_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = tool_defs.min_app_wait_ms, .max = tool_defs.max_app_wait_ms } },
                 .{ .name = "app_wait_until", .type = .int, .nullable = true, .sqlite_added = true, .check = r.of("app_wait_until IS NULL OR (app_wait_ms IS NOT NULL AND app_wait_until>=0)", .{}) },
                 .{ .name = "app_restarts_left", .type = .int, .nullable = true, .sqlite_added = true, .check = r.of("app_restarts_left IS NULL OR (app_wait_ms IS NOT NULL AND app_restarts_left BETWEEN 0 AND " ++ std.fmt.comptimePrint("{d}", .{tool_defs.max_app_restart_limit}) ++ ")", .{}) },
-                .{ .name = "task_server", .type = .{ .text = .{ .min = 1, .max = tool_defs.max_server_bytes } }, .nullable = true, .sqlite_added = true },
-                .{ .name = "task_id", .type = .{ .text = .{ .min = 1, .max = @import("../mcp_task_limits.zig").max_task_id_bytes } }, .nullable = true, .sqlite_added = true },
+                .{ .name = "task_server", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = tool_defs.max_server_bytes } }, .nullable = true, .sqlite_added = true },
+                .{ .name = "task_id", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = @import("../mcp_task_limits.zig").max_task_id_bytes } }, .nullable = true, .sqlite_added = true },
                 .{ .name = "task_ttl_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 0 } },
                 .{ .name = "task_poll_interval_ms", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 0 } },
                 .{ .name = "task_handed_at", .type = .int, .nullable = true, .sqlite_added = true, .check = r.of("(task_handed_at IS NULL AND task_server IS NULL AND task_id IS NULL AND task_ttl_ms IS NULL AND task_poll_interval_ms IS NULL) OR (task_handed_at IS NOT NULL AND task_handed_at>0 AND task_server IS NOT NULL AND task_id IS NOT NULL)", .{}) },
@@ -972,7 +989,7 @@ const written_tables = blk: {
         .{
             .name = "action_stop",
             .columns = &.{
-                .{ .name = "stop_key", .type = .{ .text = .{ .max = 130 } } },
+                .{ .name = "stop_key", .text_role = .exact, .type = .{ .text = .{ .max = 130 } } },
                 .{ .name = "source_action_id", .type = .int },
                 .{ .name = "target_action_id", .type = .int },
             },
@@ -1037,8 +1054,8 @@ const written_indexes = [_]Index{
     .{ .name = "action_operation_open", .table = "action_operation", .columns = &.{ "resolved_at", "session_ref", "authorized", "action_id" } },
     .{ .name = "action_operation_ready", .table = "action_operation", .columns = &.{ "resolved_at", "attempt_ordinal", "authorized", "action_id" } },
     .{ .name = "action_operation_indeterminate", .table = "action_operation", .columns = &.{ "session_ref", "resolution_code", "parent_operation_id", "call_ordinal" } },
-    .{ .name = "model_output_call_order", .table = "model_output_item", .columns = &.{ "session_ref", "operation_id", "call_ordinal" }, .where = "call_ordinal IS NOT NULL" },
-    .{ .name = "model_output_call_results", .table = "model_output_item", .columns = &.{ "session_ref", "operation_id", "acceptance_position" }, .where = "acceptance_position IS NOT NULL" },
+    .{ .name = "model_output_call_order", .mysql_fixed = &.{.{ .column = "item_kind", .value = 3 }}, .table = "model_output_item", .columns = &.{ "session_ref", "operation_id", "call_ordinal" }, .where = "call_ordinal IS NOT NULL" },
+    .{ .name = "model_output_call_results", .mysql_fixed = &.{ .{ .column = "item_kind", .value = 3 }, .{ .column = "action_kind", .value = null } }, .table = "model_output_item", .columns = &.{ "session_ref", "operation_id", "acceptance_position" }, .where = "acceptance_position IS NOT NULL" },
     .{ .name = "model_output_call_acceptance", .table = "model_output_item", .columns = &.{ "session_ref", "acceptance_position" }, .where = "acceptance_position IS NOT NULL" },
     .{ .name = "model_call_open", .table = "model_call", .columns = &.{ "resolved_at", "session_ref", "operation_id" } },
     .{ .name = "model_call_retry", .table = "model_call", .columns = &.{ "resolved_at", "retry_due_at_ms", "operation_id" } },
@@ -1060,6 +1077,28 @@ const written_indexes = [_]Index{
     .{ .name = "turn_session_latest", .table = "turn", .columns = &.{ "session_ref", "turn_id DESC" } },
     .{ .name = "turn_outcome_position", .table = "turn", .columns = &.{ "session_ref", "outcome_position" } },
 };
+
+test "catalog text keys use exact comparison" {
+    for (tables) |table| {
+        try expectExactKey(table, table.primary_key);
+        for (table.uniques) |key| try expectExactKey(table, key);
+        for (table.foreign_keys) |key| try expectExactKey(table, key.columns);
+        for (indexes) |index| {
+            if (std.mem.eql(u8, index.table, table.name)) try expectExactKey(table, index.columns);
+        }
+    }
+}
+
+fn expectExactKey(table: Table, key: []const []const u8) !void {
+    for (key) |part| {
+        const name = part[0 .. std.mem.indexOfScalar(u8, part, ' ') orelse part.len];
+        for (table.columns) |column| {
+            if (!std.mem.eql(u8, column.name, name)) continue;
+            try std.testing.expectEqual(column.type == .text or column.type == .tag, exactText(table, column));
+            break;
+        } else return error.UnknownKeyColumn;
+    }
+}
 
 test "retry rules render the SQL the store runs, bare or under an alias" {
     const max = retry_policy.maximum_attempts;

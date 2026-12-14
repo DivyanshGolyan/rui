@@ -6048,7 +6048,7 @@
         }
       ],
       "expect": [
-        "codex",
+        "ChatGPT (device code)",
         "Restart Host"
       ],
       "absent": [
@@ -6244,7 +6244,7 @@
         {"wait": "Saved, not active"},
         {"wait": "Connection saved."}
       ],
-      "expect": ["codex", "pty-gateway", "PTY Gateway", "Saved, not active"],
+      "expect": ["ChatGPT (device code)", "pty-gateway", "PTY Gateway", "Saved, not active"],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
@@ -6326,7 +6326,7 @@
         {"keys": ["Tab", "Enter"]},
         {"wait": "Removal saved."}
       ],
-      "expect": ["codex", "Removal saved."],
+      "expect": ["ChatGPT (device code)", "Removal saved."],
       "absent": ["pty-gateway"],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
@@ -6383,7 +6383,7 @@
         }
       ],
       "expect": [
-        "codex",
+        "ChatGPT (device code)",
         "no model list to check",
         "Kind"
       ],
@@ -6446,7 +6446,7 @@
         }
       ],
       "expect": [
-        "codex",
+        "ChatGPT (device code)",
         "application-owned Host",
         "tab · esc"
       ],
@@ -6506,7 +6506,8 @@
         }
       ],
       "expect": [
-        "codex",
+        "ChatGPT (device code)",
+        "ada@example.com",
         "7d 47%",
         "5h 100%"
       ],
@@ -6664,9 +6665,9 @@
         {"mouse": {"at": "Sign out", "do": "click"}},
         {"wait": "Sign out?"},
         {"keys": ["Tab", "Enter"]},
-        {"wait": "Codex local sign-in cleared."}
+        {"wait": "locally."}
       ],
-      "expect": ["Codex local sign-in cleared."],
+      "expect": ["ChatGPT (device code) cleared", "locally."],
       "absent": ["Sign out?"],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },

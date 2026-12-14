@@ -49,16 +49,19 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             try std.fmt.allocPrint(ctx.arena, "{s}{s}esc", .{ remove, dot }),
     };
     const label = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{self.props.at + 1});
-    const image = if (self.props.image != null and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and room.width != 0 and room.height != 0) self.props.image.? else null;
-    const shown: vxfw.Size = if (image) |picture| tile_layout.fitted(picture.width, picture.height, ctx.cell_size, room) else .{ .width = @intCast(@min(label.len, room.width)), .height = @min(1, room.height) };
+    const fit = if (self.props.image) |image| fit: {
+        if (ctx.cell_size.width == 0 or ctx.cell_size.height == 0 or room.width == 0 or room.height == 0) break :fit null;
+        break :fit tile_layout.fitted(image.width, image.height, ctx.cell_size, room);
+    } else null;
+    const shown: vxfw.Size = if (fit) |picture| picture.size else .{ .width = @intCast(@min(label.len, room.width)), .height = @min(1, room.height) };
     const edges = @max(ctx.stringWidth(title) + 2, ctx.stringWidth(leave));
     const content = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = @intCast(@min(room.width, @max(shown.width, edges))), .height = shown.height });
     @memset(content.buffer, .{ .style = look.ground });
     if (content.size.width != 0 and content.size.height != 0) {
         const col = (content.size.width - shown.width) / 2;
-        if (image) |picture| {
+        if (fit) |picture| {
             const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
-            placement.* = .{ .img_id = picture.id, .options = .{ .size = .{ .cols = shown.width, .rows = shown.height } } };
+            placement.* = .{ .img_id = self.props.image.?.id, .options = picture.options };
             content.writeCell(col, 0, .{ .image = placement, .style = look.ground });
         } else {
             _ = @import("Chip.zig").print(content, ctx.withWidthMethod(.unicode), col, 0, label, look.quiet, content.size.width);
@@ -90,8 +93,12 @@ test "the viewer clears the screen and fits the shown image by its shape in the 
             try std.testing.expect(found == null);
             found = .{ .row = content.origin.row + @as(i17, @intCast(row)), .col = content.origin.col + @as(i17, @intCast(col)) };
             try std.testing.expectEqual(case.image.id, placed.img_id);
-            try std.testing.expectEqual(@as(?u16, case.fit.width), placed.options.size.?.cols);
-            try std.testing.expectEqual(@as(?u16, case.fit.height), placed.options.size.?.rows);
+            try std.testing.expect(placed.options.clip_region == null);
+            const fit = placed.options.size.?;
+            try std.testing.expect((fit.cols == null) != (fit.rows == null));
+            if (fit.cols) |cols| try std.testing.expectEqual(case.fit.width, cols);
+            if (fit.rows) |rows| try std.testing.expectEqual(case.fit.height, rows);
+            try std.testing.expectEqual(case.fit.height, content.surface.size.height);
         };
         try std.testing.expectEqual(case.at, found.?);
     }
