@@ -1,0 +1,80 @@
+[
+  {
+    "name": "fold-mixed-activity",
+    "size": "140x40",
+    "files": {
+      "png": "fold-mixed-activity@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d7ec84a5150c8de532b2cb660d42ede8733d4092",
+    "note": "The hosted web action and the local Bash call share the grouped row gutter",
+    "cells_sha256": "c18bf7467cbae6ce81dc78f66591a90221078eec975ac6b7b13d5178ea501b60"
+  },
+  {
+    "name": "fold-mixed-activity",
+    "size": "46x30",
+    "files": {
+      "png": "fold-mixed-activity@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d7ec84a5150c8de532b2cb660d42ede8733d4092",
+    "note": "The hosted web action and the local Bash call share the grouped row gutter",
+    "cells_sha256": "0a6bf2121a3a0df07d50a9728b3a3b971306a9e6fda92ebbeff7aa83f76b600d"
+  },
+  {
+    "name": "fold-tool-parts",
+    "size": "140x40",
+    "files": {
+      "png": "fold-tool-parts@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d7ec84a5150c8de532b2cb660d42ede8733d4092",
+    "note": "Clicks on the group's and the step's names open them; Input and Output are plain labels and Output's more-lines row opens Output, not Input",
+    "cells_sha256": "67345b8d437b050cd9ac4389980fa907e23f05a8dacf0ee7411108327ec1bec6"
+  },
+  {
+    "name": "tool-open",
+    "size": "46x30",
+    "files": {
+      "png": "tool-open@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d7ec84a5150c8de532b2cb660d42ede8733d4092",
+    "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "d6ff4d67b78bfc0bb7440ce9fb8cdb8b455d2fc9ffa6d1ac0e85f32a8ae29d73"
+  },
+  {
+    "name": "tool-open",
+    "size": "140x40",
+    "files": {
+      "png": "tool-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d7ec84a5150c8de532b2cb660d42ede8733d4092",
+    "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+    "cells_sha256": "c0516a25ad3d0ca334eb13c9aa0c48f0f5c67b6307930ecbaa1f1ef34563275e"
+  },
+  {
+    "name": "tool-output-open",
+    "size": "140x40",
+    "files": {
+      "png": "tool-output-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "d7ec84a5150c8de532b2cb660d42ede8733d4092",
+    "note": "Clicking the Output part's mark opens the whole output in place, ending in the mark that closes it",
+    "cells_sha256": "95c5800d0fb98912bfb98ab2232e177175f2976cfad82e6d196ea44ccab8f0b6"
+  }
+]
