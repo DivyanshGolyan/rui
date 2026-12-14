@@ -20,6 +20,11 @@ on:
         type: choice
         default: 'off'
         options: ['off', '0', '0.5', '1']
+      agents:
+        description: Agents for a mixed workload (default 1,000), for load curves
+        type: choice
+        default: '1000'
+        options: ['250', '500', '750', '1000', '1500']
       filter:
         description: Instead of a benchmark, run this Store test substring on both engines
         type: string
@@ -47,11 +52,12 @@ jobs:
           MYSQL_ADDED_RTT_MS: ${{ inputs.mysql_added_rtt_ms }}
           WORKLOAD: ${{ inputs.workload }}
           STORE_FILTER: ${{ inputs.filter }}
+          AGENTS: ${{ inputs.workload != 'bench' && inputs.workload != 'isolated-trace' && inputs.agents || '' }}
         run: |
           set -euo pipefail
           ulimit -n 65536
           export ZIG_LOCAL_PKG_DIR="$GITHUB_WORKSPACE/zig-pkg"
-          python3 -B tests/ci/store_linux.py "$HEAD_SHA" "$BASE_SHA" "$STORE_FILTER" "$RUNNER_TEMP/store-results" "$MYSQL_ADDED_RTT_MS" "$WORKLOAD"
+          python3 -B tests/ci/store_linux.py "$HEAD_SHA" "$BASE_SHA" "$STORE_FILTER" "$RUNNER_TEMP/store-results" "$MYSQL_ADDED_RTT_MS" "$WORKLOAD" "$AGENTS"
       - name: Keep raw measurements and revision identities
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

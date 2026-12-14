@@ -32,6 +32,7 @@ pub const Props = struct {
     thumbnails: ?Thumbnails = null,
     colour: bool = true,
     keys: bool = false,
+    draft_revision: u64 = 0,
 };
 
 const Look = struct {
@@ -63,6 +64,7 @@ look: Look = .{},
 hover: Hover = .{},
 size: vxfw.Size = .{},
 cell_size: vxfw.Size = .{},
+clipboard: *const @import("Clipboard.zig") = &.{},
 handler: ?Handler = null,
 selection: ?Selection = null,
 pressed_click: ClickTarget = .elsewhere,
@@ -70,6 +72,7 @@ retry_press: ?struct { cell: Cell, offer: u64 } = null,
 screen_origin: Origin = .{},
 tile_press: ?struct { cell: Cell, opened: Opened } = null,
 reveal: Reveal.State = .{},
+landing: ?struct { key: resident.Key, draft_revision: u64 } = null,
 drawn: Drawn = .{},
 tile_images: TileImages = .{},
 
@@ -163,6 +166,9 @@ pub fn widget(self: *Self) vxfw.Widget {
 }
 
 pub fn present(self: *Self, props: Props) void {
+    if (self.landing) |at| {
+        if (at.draft_revision != props.draft_revision) self.landing = null;
+    }
     self.props = props;
     self.look = .of(props.caps);
     self.size = .{};
@@ -783,12 +789,14 @@ fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Sel
                 defer ctx.alloc.free(text.bytes);
                 if (handler.quote) |quote| try quote.insert(handler.userdata, ctx, quoted.target, text.bytes);
             },
-            .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
             .nothing => {},
         }
         return;
     }
-    if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
+    if (result == .text) {
+        defer ctx.alloc.free(result.text.bytes);
+        try self.clipboard.text(ctx, result.text.bytes);
+    }
     var buffer: [64]u8 = undefined;
     if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
 }
@@ -930,6 +938,11 @@ pub fn selectedSpot(self: *const Self) ?Window.Spot {
     return .{ .key = at.key, .part = at.part };
 }
 
+pub fn land(self: *Self, key: resident.Key, exact: bool, draft_revision: u64) void {
+    self.landing = if (exact) .{ .key = key.item(), .draft_revision = draft_revision } else null;
+    self.select(.{ .key = key });
+}
+
 pub fn select(self: *Self, at: Window.Spot) void {
     self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = at.key, .part = at.part } }, 0).state;
     const line: ?u32 = if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.index else null else null;
@@ -962,10 +975,10 @@ fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now
             if (!said.whole) return true;
             switch (try selecting.copy(ctx.alloc, &self.window.document, .{ .from = said.from, .to = said.to })) {
                 .text => |text| {
-                    try ctx.addCmd(.{ .copy_to_clipboard = text.bytes });
+                    defer ctx.alloc.free(text.bytes);
+                    try self.clipboard.text(ctx, text.bytes);
                     self.reveal = step.state;
                 },
-                .too_large => if (self.handler) |handler| try handler.on_notice(handler.userdata, ctx, PendingText.clipboard_too_large),
                 .nothing => {},
             }
         },
@@ -980,7 +993,7 @@ fn drawReveal(self: *const Self, arena: std.mem.Allocator, win: vaxis.Window, ta
     const index = self.window.indexOf(key).?;
     const row = self.gapBelow(key, tail_gap and index + 1 == self.window.count) orelse return null;
     const time: []const u8 = if (said.time) |value| try arena.dupe(u8, &value) else "";
-    const mark: []const u8 = if (!said.whole) "" else if (self.reveal.done()) (if (self.look.unicode) "✓" else "copied") else (if (self.look.unicode) "⧉" else "copy");
+    const mark: []const u8 = if (!said.whole) "" else if (self.reveal.done()) (if (self.look.unicode) "✓" else "sent") else (if (self.look.unicode) "⧉" else "copy");
     const space: []const u8 = if (time.len != 0 and mark.len != 0) "  " else "";
     const mark_cells: u16 = @intCast(display_text.width(mark, .{ .viewport = self.look.method }));
     const cells: u16 = @intCast(time.len + space.len + mark_cells);
@@ -1013,9 +1026,9 @@ fn gapBelow(self: *const Self, key: resident.Key, before_tail: bool) ?u16 {
     return null;
 }
 
-fn actionRegion(self: *const Self, position: viewport.Position, pin: resident.Window.Pin, pin_caret: ?u16, cells: []const vaxis.Cell, row: usize) ?ActionRegion {
+fn actionRegion(self: *const Self, position: viewport.Position, source: ?resident.Point, pin: resident.Window.Pin, pin_caret: ?u16, cells: []const vaxis.Cell, row: usize) ?ActionRegion {
     const pinned = pin.clickAt(@intCast(row));
-    const point = pinned orelse self.window.pointAt(position.offset) orelse return null;
+    const point = pinned orelse source orelse return null;
     const full: Hover.Rect = .{ .row = @intCast(row), .width = @intCast(cells.len) };
     if (self.foldHit(position)) |hit| return .{
         .rect = full,
@@ -1074,12 +1087,18 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
     for (0..surface.size.height) |row| {
         const position = (rows.next() orelse break) orelse continue;
         const cells = surface.buffer[row * width ..][0..width];
-        const region = if (handler.on_action != null) self.actionRegion(position, rows.pin, if (row == 0) pin_caret else null, cells, row) else null;
+        const source = self.window.pointAt(position.offset);
+        if (self.landing) |at| if (source) |point| {
+            if (point.key.item().order(at.key) == .eq) for (cells) |*cell| {
+                cell.style.bg = self.look.selected_style.bg;
+                if (self.look.selected_style.reverse) cell.style.reverse = true;
+            };
+        };
+        const region = if (handler.on_action != null) self.actionRegion(position, source, rows.pin, if (row == 0) pin_caret else null, cells, row) else null;
         if (region) |action| {
             try actions.append(arena, action);
         } else if (handler.on_focus != null) {
-            const point = self.window.pointAt(position.offset);
-            if (point != null and self.window.messageSpan(point.?) == null) {
+            if (source != null and self.window.messageSpan(source.?) == null) {
                 const inset = self.window.lineInset(position.offset, self.layout(), self.presentation());
                 if (self.window.document.sentBand(position.offset, width -| inset)) |band|
                     try messages.append(arena, .{ .row = @intCast(row), .col = @as(i17, inset) + band.x, .width = band.width });
@@ -1676,6 +1695,7 @@ test "FeedView open grouped step row keeps its selection background under the po
     for ([_]bool{ false, true }) |colour| {
         const window = try testWindow();
         defer std.testing.allocator.destroy(window);
+        defer window.deinit();
         try window.append(&.{
             .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
             .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .joins_group = true },
@@ -1683,7 +1703,7 @@ test "FeedView open grouped step row keeps its selection background under the po
             .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
         });
         try window.toggleGroup(.{ .position = 20 });
-        try window.tools.setOpen(.{ .position = 30 }, true);
+        try window.tools.set(.{ .position = 30 }, .{ .open = true });
         var anchor: Feed = .{};
         var unused: u8 = 0;
         var view: Self = .{
@@ -1757,6 +1777,7 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
             const place_doc = if (open) open_doc else closed_doc;
             const window = try testWindow();
             defer std.testing.allocator.destroy(window);
+            defer window.deinit();
             var place: viewport.Sized(256, true) = .{};
             try place.append(place_doc);
             try place.prepare();
@@ -1770,7 +1791,7 @@ test "FeedView a wrapped tool step is one object under the pointer: its visible 
                 .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
             });
             try window.toggleGroup(.{ .position = 20 });
-            if (open) try window.tools.setOpen(.{ .position = 20 }, true);
+            if (open) try window.tools.set(.{ .position = 20 }, .{ .open = true });
             var anchor: Feed = .{};
             var unused: u8 = 0;
             var view: Self = .{
@@ -1895,6 +1916,7 @@ test "FeedView steps fold: a click anywhere on a group's or step's heading row f
     };
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
+    defer window.deinit();
     const fold = @import("tool_fold.zig");
     var read: viewport.Sized(256, true) = .{};
     try read.append(fold.heading_marker ++ "Read the project configuration file\n");
@@ -1986,6 +2008,7 @@ test "FeedView an open step folds from anywhere on its heading row through the h
     const R = View.Mark.reset;
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
+    defer window.deinit();
     var read: viewport.Sized(256, true) = .{};
     try read.append(fold.heading_marker ++ "Read b.zig\n");
     try read.prepare();
@@ -2010,7 +2033,7 @@ test "FeedView an open step folds from anywhere on its heading row through the h
         .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     });
     try window.toggleGroup(.{ .position = 20 });
-    try window.tools.setOpen(.{ .position = 30 }, true);
+    try window.tools.set(.{ .position = 30 }, .{ .open = true });
     var anchor: Feed = .{};
     var actions: Actions = .{};
     var view: Self = .{
@@ -2160,6 +2183,7 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     const fold = @import("tool_fold.zig");
     const window = try testWindow();
     defer gpa.destroy(window);
+    defer window.deinit();
     var read: viewport.Sized(256, true) = .{};
     try read.append(fold.heading_marker ++ "Read the project configuration file\n");
     try read.prepare();
@@ -2173,7 +2197,7 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
         .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
     });
     try window.toggleGroup(.{ .position = 20 });
-    try window.tools.setOpen(.{ .position = 30 }, true);
+    try window.tools.set(.{ .position = 30 }, .{ .open = true });
     const input = try gpa.create(SessionInput);
     defer gpa.destroy(input);
     var anchor: Feed = .{};
@@ -2697,6 +2721,38 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
             for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings(message.text, command.copy_to_clipboard);
         }
     };
+}
+
+test "FeedView double-click never sends a collapsed message or its neighbor" {
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var sent: viewport.Sized(256, true) = .{};
+    try sent.append(PendingText.user_message_on ++ View.Mark.sidenote ++ "09:05" ++ View.Mark.reset ++ PendingText.body_on ++ "hello" ++ PendingText.body_off ++ "\n" ++ View.Mark.summary ++ "┄ 4 more lines" ++ View.Mark.reset ++ PendingText.user_message_off ++ "\n");
+    try sent.prepare();
+    try window.append(&.{
+        .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
+        .{ .key = .{ .position = 2 }, .text = .{ .bytes = "unrelated answer\n" } },
+    });
+    var anchor: Feed = .{};
+    var fixture: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+    view.present(.{ .caps = .{ .width = .unicode } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+    var report: [32]u8 = undefined;
+    const frame = try testFrame(&view, alloc, 46, 12);
+    for (0..frame.size.height) |row| for (0..frame.size.width) |col| {
+        if (!std.mem.eql(u8, testCell(frame, row, col), "h")) continue;
+        for (0..2) |_| {
+            try clickCell(&view, &ctx, &report, @intCast(col), @intCast(row));
+            _ = try testFrame(&view, alloc, 46, 12);
+        }
+        try std.testing.expectEqual(0, clipboardCommands(&ctx));
+        return;
+    };
+    return error.MissingMessage;
 }
 
 test "FeedView reveal draws in the blank row under the last message, with or without an activity tail" {
@@ -3797,7 +3853,7 @@ fn wideWrappedLinks() !void {
             if (!std.mem.eql(u8, cell.char.grapheme, visible)) continue;
             const at: Cell = .{ .row = @intCast(i / width), .col = @intCast(i % width) };
             const spot = view.resolved((try view.spotAt(gpa, at)).?).?;
-            const copied = (try window.document.shownText(gpa, @intCast(spot.start), @intCast(spot.end), glyph.len)).?;
+            const copied = try window.document.shownText(gpa, @intCast(spot.start), @intCast(spot.end));
             defer gpa.free(copied);
             try std.testing.expectEqualStrings(glyph, copied);
             const linked = found == 0;

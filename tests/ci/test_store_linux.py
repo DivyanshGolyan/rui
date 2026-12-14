@@ -93,6 +93,14 @@ class StoreLinuxTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             linux.validate(run, 'mysql', lost=1, workload='mixed')
 
+    def test_load_curve_runs_validate_their_requested_agent_count(self):
+        run = self.mixed_run(9000) | {'agents': 500}
+        run['window']['agents'] = 500
+        linux.validate(run, 'mysql', workload='mixed', agents=500)
+        for agents in (None, 1000, 250):
+            with self.subTest(agents=agents), self.assertRaises(ValueError):
+                linux.validate(run, 'mysql', workload='mixed', agents=agents)
+
     def test_cross_connection_overlaps_account_for_excluded_samples(self):
         run = self.mixed_run(9000)
         run['window']['turnaround_ms']['bash']['n'] -= 1

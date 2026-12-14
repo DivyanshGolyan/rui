@@ -682,6 +682,9 @@ const first_parts_backfill = "UPDATE session_state SET first_parts_position=coal
     "SELECT e.session_position AS p FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=session_state.session_ref AND e.entry_kind=1 AND c.form<>0 " ++
     "UNION ALL SELECT a.background_position " ++ background_totals_from ++ " AND c.form<>0 UNION ALL SELECT a.acceptance_position " ++ result_totals_from ++ " AND c.form<>0) parts),0)";
 
+const base_operation_backfill = "UPDATE session_state SET context_base_operation=coalesce((SELECT min(m.operation_id) FROM model_call m WHERE m.session_ref=session_state.session_ref " ++
+    "AND m.admission_position=session_state.context_base_position AND m.purpose=1 AND m.resolution_code='compacted'),0) WHERE context_base_position<>0 AND context_base_operation=0";
+
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
     const edits = &storage.identities().hand_edits;
@@ -738,6 +741,7 @@ fn rederiveHeads(storage: *Store) !void {
     try syncStates(storage, arena);
     try rawExec(storage, history_totals_backfill, .{});
     try rawExec(storage, first_parts_backfill, .{});
+    try rawExec(storage, base_operation_backfill, .{});
 }
 
 fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {

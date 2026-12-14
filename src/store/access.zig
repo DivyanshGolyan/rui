@@ -33,7 +33,7 @@ pub const Positions = struct {
     messaged: bool = false,
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
-    context: ?struct { text: []const u8, base_position: u64 } = null,
+    context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
     history: history_totals.Totals = .{},
 
     fn of(head: rsql.SessionHead, found: ?rsql.HeadsRead.Found) Positions {
@@ -100,6 +100,7 @@ pub const Positions = struct {
             .item_bytes = self.history.item,
             .result_bytes = self.history.result,
             .result_parts = self.history.result_parts,
+            .new_base = if (self.context) |context| context.new_base else 0,
         };
     }
 
@@ -114,8 +115,8 @@ pub const Positions = struct {
         self.history.entry_parts += weight.parts;
     }
 
-    pub fn writeContext(self: *Positions, text: []const u8, base_position: u64) void {
-        self.context = .{ .text = text, .base_position = base_position };
+    pub fn writeContext(self: *Positions, text: []const u8, base_position: u64, new_base: u64) void {
+        self.context = .{ .text = text, .base_position = base_position, .new_base = new_base };
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -143,7 +144,8 @@ const record_state = rsql.Write(.{
         "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END," ++
         "history_entry_bytes=history_entry_bytes+?19,history_entry_parts=history_entry_parts+?20,history_item_bytes=history_item_bytes+?21," ++
         "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23,queue_first=CASE WHEN ?6 THEN ?24 ELSE queue_first END," ++
-        "first_parts_position=CASE WHEN first_parts_position=0 AND ?20+?23<>0 THEN ?8 ELSE first_parts_position END " ++
+        "first_parts_position=CASE WHEN first_parts_position=0 AND ?20+?23<>0 THEN ?8 ELSE first_parts_position END," ++
+        "context_base_operation=CASE WHEN ?25<>0 THEN ?25 ELSE context_base_operation END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -170,6 +172,7 @@ const record_state = rsql.Write(.{
         result_bytes: u64,
         result_parts: u64,
         queue_first: ?u64,
+        new_base: u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -269,7 +272,32 @@ pub const Tail = struct {
     step: *const fn (*anyopaque) bool,
 };
 
-const Unfollowed = struct {
+pub const Carry = struct {
+    context: *anyopaque,
+    queue: *const fn (*anyopaque) bool,
+    step: *const fn (*anyopaque) bool,
+    carried: bool = false,
+
+    pub fn queued(carry: *Carry) ?Tail {
+        carry.carried = carry.queue(carry.context);
+        return if (carry.carried) .{ .context = carry.context, .step = carry.step } else null;
+    }
+};
+
+pub fn carriedAfter(first: ?Tail, carry: ?*Carry, both: *[2]Tail) ?Tail {
+    const then = if (carry) |c| c.queued() else null;
+    const lead = first orelse return then;
+    const rest = then orelse return lead;
+    both.* = .{ lead, rest };
+    return .{ .context = both, .step = stepBoth };
+}
+
+fn stepBoth(context: *anyopaque) bool {
+    const both: *[2]Tail = @ptrCast(@alignCast(context));
+    return both[0].step(both[0].context) and both[1].step(both[1].context);
+}
+
+pub const Unfollowed = struct {
     pub fn queue(_: *Unfollowed, _: anytype) void {}
     pub fn followed(_: *Unfollowed) void {}
 };
@@ -706,6 +734,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn commitFollowed(a: *Self, follow: anytype) Error!void {
+            return a.commitCarrying(follow, null);
+        }
+
+        pub fn commitCarrying(a: *Self, follow: anytype, carry: ?*Carry) Error!void {
             comptime std.debug.assert(transacts or mode == .single);
             if (comptime @import("builtin").is_test) a.store.testing_content_work.rounds += 1;
             if (comptime mode == .single) if (a.failure == null and a.queued != 1)
@@ -716,7 +748,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.phase = .ended;
                 return;
             }
-            try a.finishWrites(follow);
+            try a.finishWrites(follow, carry);
             store_core.commit(a.store) catch |err| {
                 a.failure = err;
                 return err;
@@ -751,7 +783,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.transactional() and a.phase == .opened) @panic("a write Access neither committed nor abandoned its transaction");
         }
 
-        fn finishWrites(a: *Self, follow: anytype) Error!void {
+        fn finishWrites(a: *Self, follow: anytype, carry: ?*Carry) Error!void {
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             for (a.pending_rows) |row| if (row != null) {
@@ -779,8 +811,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 const values = a.store.identities();
                 if (identityMarks(values.taken.count() != 0, values.next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
             }
-            const commits = a.bindCommit();
-            if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
+            const commits = carry == null and a.bindCommit();
+            if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow, carry) else a.pass();
             a.claimed = 0;
             if (commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
             if (a.failure) |err| return err;

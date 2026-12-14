@@ -671,7 +671,8 @@ fn drawnOf(job: *const Job, key: Key, fold: View.Fold) Env.Drawn {
 
 fn foldOf(request: anytype, toggled: ?@FieldType(Target, "tool"), key: Key) View.Fold {
     if (toggled) |one| return if (one.open) .{ .open = one.parts } else .closed;
-    return if (request.opened.has(key)) .{ .open = feed_window.Tools.partsIn(request.parts, key) } else .closed;
+    const shown = request.expansions.shown(key);
+    return if (shown.open) .{ .open = shown.parts } else .closed;
 }
 
 fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
@@ -985,10 +986,6 @@ pub fn copyAnswer(raw: *anyopaque, task: *Task) !void {
         try directory.rename(temporary, directory, path, task.io);
         published = true;
         job.result.copied = .saved;
-        return;
-    }
-    if (answer_copy.beforeRead(copy, answer.content.bytes)) |copied| {
-        job.result.copied = copied;
         return;
     }
     try job.env.files.scratch.setLength(task.io, 0);
@@ -3286,10 +3283,9 @@ test "an open tool row shows its input and its output as parts, each whole when 
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
         var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
         var tools: feed_window.Tools = .{};
-        try tools.setOpen(.{ .position = 2, .ordinal = 1 }, case.open);
-        try tools.setParts(.{ .position = 2, .ordinal = 1 }, case.parts);
-        job.request.opened = tools.openRows();
-        job.request.parts = tools.openParts();
+        defer tools.deinit();
+        try tools.set(.{ .position = 2, .ordinal = 1 }, .{ .open = case.open, .parts = case.parts });
+        job.request.expansions = tools.read();
         try host.read(&job);
         try std.testing.expectEqual(@as(usize, 2), job.result.row_count);
         const row = job.result.rows[1];
@@ -3321,10 +3317,9 @@ test "every more-lines row an open tool draws opens its own part, its labels ope
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
         var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
         var tools: feed_window.Tools = .{};
-        try tools.setOpen(key, true);
-        try tools.setParts(key, parts);
-        job.request.opened = tools.openRows();
-        job.request.parts = tools.openParts();
+        defer tools.deinit();
+        try tools.set(key, .{ .open = true, .parts = parts });
+        job.request.expansions = tools.read();
         try host.read(&job);
         const row = job.result.rows[1];
         var document: @import("ConversationViewport.zig").Sized(8192, true) = .{};
@@ -3376,10 +3371,9 @@ test "an open tool part cut at the row limit still ends with its show less row, 
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
     var tools: feed_window.Tools = .{};
-    try tools.setOpen(.{ .position = 2, .ordinal = 1 }, true);
-    try tools.setParts(.{ .position = 2, .ordinal = 1 }, .{ .output = true });
-    job.request.opened = tools.openRows();
-    job.request.parts = tools.openParts();
+    defer tools.deinit();
+    try tools.set(.{ .position = 2, .ordinal = 1 }, .{ .open = true, .parts = .{ .output = true } });
+    job.request.expansions = tools.read();
     try host.read(&job);
     const row = job.result.rows[1];
     try std.testing.expect(row.length <= feed_window.row_capacity);
@@ -3418,6 +3412,7 @@ test "peer activity joins settled work through the feed scan" {
     try std.testing.expectEqual(@as(u32, 1), closed[0].lines[0]);
     try std.testing.expectEqual(@as(usize, 0), closed[1].lines.len);
     try std.testing.expectEqual(@as(usize, 0), closed[2].lines.len);
+    defer window.deinit();
     try window.toggleGroup(entries[0].key);
     const opened = window.heights(layout);
     try std.testing.expectEqual(@as(u32, 2), opened[0].lines[0]);

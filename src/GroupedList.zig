@@ -15,6 +15,7 @@ pub const Target = overview_view.Target;
 pub const Region = overview_view.Region;
 pub const Row = struct {
     segments: []const Segment,
+    excerpt: ?[]const Segment = null,
     heading: bool = false,
     date: bool = false,
     target: ?Target = null,
@@ -118,7 +119,9 @@ const Frame = struct {
         for (built.regions, regions) |region, *dest| {
             dest.* = .{ .start = region.start +| RowInset.left, .end = region.end +| RowInset.left, .target = region.target };
         }
-        const lines = try arena.dupe(List.Line, &.{segments});
+        const lines = try arena.alloc(List.Line, if (built.excerpt == null) 1 else 2);
+        lines[0] = segments;
+        if (built.excerpt) |excerpt| lines[1] = try widget_style.segments(arena, owner.props.caps, excerpt, shown);
         return .{ .lines = lines, .group_start = built.date, .target = built.target, .alternate_target = built.alternate_target, .regions = regions };
     }
 };

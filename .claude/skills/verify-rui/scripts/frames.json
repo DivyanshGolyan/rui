@@ -3597,6 +3597,41 @@
       ]
     },
     {
+      "name": "search-lands-message",
+      "note": "Opening a message match highlights the matching reply with the composer focused.",
+      "open": "overview",
+      "needs": ["start"],
+      "sizes": ["140x40", "75x28"],
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["C-s"]}, {"wait": "Search chat names"},
+        {"text": "capped"}, {"keys": ["Enter"]},
+        {"wait": "The retry loop sleeps"}
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"],
+      "expect_background": {"The retry loop sleeps": "#30374f", "What I changed": "#30374f"},
+      "expect": ["The retry loop sleeps", "What I changed"]
+    },
+    {
+      "name": "search-edit-after-landing",
+      "note": "Typing removes the highlight while the reply stays in view.",
+      "open": "overview",
+      "needs": ["start"],
+      "sizes": ["140x40", "75x28"],
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["C-s"]}, {"wait": "Search chat names"},
+        {"text": "capped"}, {"keys": ["Enter"]},
+        {"wait": "The retry loop sleeps"},
+        {"text": "Check the deadline"}, {"wait": "Check the deadline"}
+      ],
+      "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"],
+      "expect_background": {"The retry loop sleeps": "#1b2136", "What I changed": "#1b2136"},
+      "expect": ["The retry loop sleeps", "What I changed", "Check the deadline"]
+    },
+    {
       "name": "list-hover",
       "note": "Pointer over Release notes for 0.60; L2 SGR motion, selection unchanged",
       "open": "overview",
@@ -6776,7 +6811,7 @@
     },
     {
       "name": "search-names",
-      "note": "A chat found by its name is listed first, each matched word bold and \"Chat name\" under it.",
+      "note": "A chat found by its name occupies one row with each matched word bold.",
       "open": "overview",
       "needs": ["start"],
       "steps": [
@@ -6787,10 +6822,10 @@
         {"wait": "Schema migration"},
         {"mouse": {"at": "⌕", "do": "click"}},
         {"wait": "Search chat names, messages and tools"},
-        {"text": "schema migration"}, {"wait": "Chat name"}
+        {"text": "schema migration"}, {"wait": "▪ Schema migration"}
       ],
-      "expect": ["Schema migration", "Chat name"],
-      "absent": ["What shall we work on?", "No matching chats"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
+      "expect": ["▪ Schema migration"],
+      "absent": ["Chat name", "What shall we work on?", "No matching chats"], "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
       "name": "search-lands-tool",

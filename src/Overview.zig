@@ -359,6 +359,7 @@ restarted: ?@import("host_activation.zig").Category = null,
 restart_words: protocol.Bounded(64) = .{},
 caps: Caps,
 attention: *TerminalApp.Attention = undefined,
+clipboard: @import("Clipboard.zig") = .{},
 thumbnails: @import("composer_thumbnails.zig") = .{},
 images: @import("overview_images.zig") = .{},
 root: Root = undefined,
@@ -443,6 +444,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     Signals.cancellation.stopped.store(false, .release);
     var app: TerminalApp = undefined;
     self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
+    self.clipboard.out = self.attention.out;
     const ended = startup: {
         self.prepareLaunch(options.launchIntent()) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
@@ -877,7 +879,7 @@ fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!vo
 fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.search.presentation() != null) {
-        _ = self.search.step(.{ .viewport = .{ .top = top, .height = height } });
+        _ = self.search.step(.{ .remaining = view.Lines.sessionsFrom(&self.state, top + height) });
         ctx.redraw = true;
         return;
     }
@@ -1276,7 +1278,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = .of(&self.root), .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = .of(&self.root), .context = self, .leave = appSessionLeft, .clipboard = self.clipboard, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });
@@ -1335,10 +1337,7 @@ fn followNext(self: *Self, ctx: *vxfw.EventContext, from: ?view.Reference) !void
 
 fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const bytes = try self.init.gpa.alloc(u8, @intCast(length));
-    defer self.init.gpa.free(bytes);
-    if (try file.readPositionalAll(self.init.io, bytes, start) != bytes.len) return error.TruncatedDisplayScratch;
-    try self.attention.copy(self.init.gpa, bytes);
+    try @import("Clipboard.zig").file(self.attention.out, self.init.io, file, start, length);
 }
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -1835,7 +1834,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     };
     self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .frame_drawn = .{ .context = self, .drawn = frameDrawn }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled };
-    self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_named = addNamed, .on_close = closeSignIn, .caps = &self.caps };
+    self.sign_in = .{ .clipboard = &self.clipboard, .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_named = addNamed, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
     self.app_screen = .{ .content = &self.app_sessions, .input = self.bottomWidget(), .userdata = self, .on_event = appEvent };
@@ -2048,7 +2047,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .clipboard = &self.clipboard, .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -10170,11 +10169,12 @@ test "overview search box shows the terminal cursor at the caret and its hint on
     }
 }
 
-test "overview search lists a chat found by its name first, its matched word bold and \"Chat name\" under it" {
+test "overview search keeps title hits compact and selects a message with its excerpt" {
     for ([_]u16{ 46, 140 }) |width| {
         const rig = try openListed();
         defer rig.close();
         const overview = rig.overview;
+        overview.caps.depth = .direct;
         {
             var frame = try rig.shown(width, 24);
             defer frame.deinit();
@@ -10186,18 +10186,27 @@ test "overview search lists a chat found by its name first, its matched word bol
         try std.testing.expect(overview.acceptSearchPage(pending, .{ .rows = &.{ name, said }, .next = null, .catching_up = false }));
         var frame = try rig.shown(width, 24);
         defer frame.deinit();
-        const all = try frame.text();
-        const named = std.mem.indexOf(u8, all, "Schema cleanup").?;
-        const under = std.mem.indexOf(u8, all, "Chat name").?;
-        const other = std.mem.indexOf(u8, all, "Fix login").?;
-        try std.testing.expect(named < under and under < other);
-        try std.testing.expect(std.mem.indexOf(u8, all, "User · check the schema") != null);
         var row: u16 = 0;
-        while (std.mem.indexOf(u8, try frame.line(row), "Schema cleanup") == null) row += 1;
+        while (row < frame.screen.height and std.mem.indexOf(u8, try frame.line(row), "Schema cleanup") == null) row += 1;
+        try std.testing.expect(row + 2 < frame.screen.height);
+        try std.testing.expect(std.mem.indexOf(u8, try frame.line(row + 1), "Fix login") != null);
+        const excerpt = try frame.line(row + 2);
+        try std.testing.expect(std.mem.indexOf(u8, excerpt, "check the schema") != null);
+        try std.testing.expect(std.mem.indexOf(u8, excerpt, "User ·") == null);
         const line = try frame.line(row);
         const col: u16 = @intCast(try std.unicode.utf8CountCodepoints(line[0..std.mem.indexOf(u8, line, "Schema").?]));
         try std.testing.expect(frame.screen.readCell(col, row).?.style.bold);
         try std.testing.expect(!frame.screen.readCell(col + @as(u16, "Schema ".len), row).?.style.bold);
+        const tint = frame.screen.readCell(col, row).?.style.bg;
+        try std.testing.expect(!std.meta.eql(tint, frame.screen.readCell(col, row + 1).?.style.bg));
+        try std.testing.expect(try rig.press("\x1b[B") == null);
+        var selected = try rig.shown(width, 24);
+        defer selected.deinit();
+        try std.testing.expectEqualDeep(tint, selected.screen.readCell(col, row + 1).?.style.bg);
+        try std.testing.expectEqualDeep(tint, selected.screen.readCell(col, row + 2).?.style.bg);
+        try std.testing.expect(selected.screen.readCell(col + @as(u16, "check the ".len), row + 2).?.style.bold);
+        try std.testing.expect(try rig.click(col, row + 2, width, 24) == null);
+        try std.testing.expectEqualDeep(said.destination(), overview.takeSearchTarget().?);
     }
 }
 

@@ -1,4 +1,6 @@
 const std = @import("std");
+const ToolPresentation = @import("tool_presentation.zig").ToolPresentation;
+const text_cut = @import("text_cut.zig");
 const glyphs = @import("widgets/glyphs.zig");
 const duration_text = @import("duration_text.zig");
 const marks = @import("marks.zig").marks;
@@ -15,6 +17,24 @@ const ToolsStopping = @import("overview_view.zig").ToolsStopping;
 const Self = @This();
 
 const stop_gap = 2;
+const min_name = 8;
+const stop_width: u16 = "stopping".len;
+const age_width: u16 = duration_text.max_one_bytes;
+
+const Layout = struct {
+    names: u16,
+    ages: bool,
+    footer: bool,
+
+    fn init(width: u16, controls: bool) Layout {
+        const inline_width: u16 = if (controls) stop_width + stop_gap else 0;
+        const footer = controls and width < min_name + inline_width;
+        const ages = width >= min_name + inline_width + age_width + stop_gap;
+        const reserved: u16 = if (footer) 0 else inline_width;
+        const age_space: u16 = if (ages) age_width + stop_gap else 0;
+        return .{ .names = width - reserved - age_space, .ages = ages, .footer = footer };
+    }
+};
 
 state: *const background_list.State,
 rows: *const background_list.Rows,
@@ -34,6 +54,7 @@ pub fn stopWords(unicode: bool) []const u8 {
 }
 
 pub fn frame(self: *Self, caps: Caps, now_s: u64, stopping: ToolsStopping) vxfw.Widget {
+    self.clearTargets();
     self.caps = caps;
     self.now_s = now_s;
     self.stopping = stopping;
@@ -57,19 +78,90 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     }
 }
 
+pub fn clearTargets(self: *Self) void {
+    self.stop_count = 0;
+    self.hover.targets = &.{};
+}
+
+pub fn offered(self: *const Self, actions: *[background_list.max_rows]u64) []const u64 {
+    for (self.stops[0..self.stop_count], 0..) |target, index| actions[index] = target.action;
+    return actions[0..self.stop_count];
+}
+
+const Name = struct {
+    text: []const u8,
+    enabled: bool,
+
+    fn unique(self: *const Name, names: []const Name) bool {
+        for (names) |*other| {
+            if (other != self and std.mem.eql(u8, other.text, self.text)) return false;
+        }
+        return true;
+    }
+};
+
+fn visibleName(kept: []const u8, caps: Caps) bool {
+    return ToolPresentation.validDescription(kept) and text_cut.cells(kept, caps.width) > 0;
+}
+
+fn fitNames(self: *const Self, arena: std.mem.Allocator, names: []Name, width: u16) !void {
+    const rows = self.rows.shown();
+    const script = glyphs.Script.of(self.caps.drawsUnicode());
+    for (rows, names) |*row, *name| {
+        const words = std.mem.trim(u8, row.words.slice(), &std.ascii.whitespace);
+        const cut = text_cut.fit(words, width, .head, script, self.caps.width);
+        name.* = .{ .text = try cut.text(arena), .enabled = visibleName(cut.kept, self.caps) };
+    }
+    for (names) |*name| name.enabled = name.enabled and name.unique(names);
+    for (rows, names) |*row, *name| {
+        if (name.enabled) continue;
+        const id = try std.fmt.allocPrint(arena, " #{d}", .{row.action});
+        const words = std.mem.trim(u8, row.words.slice(), &std.ascii.whitespace);
+        const cut = text_cut.fit(words, width -| id.len, .head, script, self.caps.width);
+        if (!visibleName(cut.kept, self.caps)) continue;
+        name.* = .{ .text = try std.mem.concat(arena, u8, &.{ try cut.text(arena), id }), .enabled = true };
+    }
+    for (names) |*name| name.enabled = name.enabled and name.unique(names);
+}
+
+fn drawStop(self: *Self, line: vaxis.Window, y: u16, action: u64, enabled: bool, style: vaxis.Style, footer: bool) void {
+    const stopping = std.mem.indexOfScalar(u64, self.stopping.slice(), action) != null;
+    const stop = stopWords(self.caps.unicode);
+    const fits = enabled and line.width >= line.gwidth(stop);
+    const label = if (stopping)
+        if (line.width >= stop_width) "stopping" else glyphs.text(self.caps.drawsUnicode(), "stop…")
+    else if (!fits)
+        "widen"
+    else if (footer and line.width >= "Enter stop".len)
+        "Enter stop"
+    else
+        stop;
+    const cells = line.gwidth(label);
+    if (cells > line.width) return;
+    const col = if (footer) 0 else line.width - cells;
+    _ = line.child(.{ .x_off = @intCast(col) }).printSegment(.{ .text = label, .style = style }, .{ .wrap = .none });
+    if (!fits or stopping) return;
+    self.stops[self.stop_count] = .{ .rect = .{ .row = y, .col = @intCast(RowInset.left + col), .width = @intCast(cells), .height = 1 }, .action = action };
+    self.stop_count += 1;
+}
+
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const shown = self.rows.shown();
     const width = ctx.max.width.?;
-    const height: u16 = @intCast(@min(shown.len, ctx.max.height.?));
-    self.stop_count = 0;
-    self.hover.targets = &.{};
+    const bounds = RowInset.bounds(width);
+    const layout = Layout.init(bounds.width(), self.on_stop != null);
+    const footer = layout.footer and shown.len != 0 and ctx.max.height.? > 1;
+    const height: u16 = @intCast(@min(shown.len, ctx.max.height.? - @as(u16, @intFromBool(footer))));
+    self.clearTargets();
     const plain = widget_style.of(self.caps, .{});
     const quiet = widget_style.of(self.caps, .{ .colour = .quiet });
-    const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height });
+    const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height + @as(u16, @intFromBool(footer)) });
     @memset(surface.buffer, .{ .style = plain });
-    const bounds = RowInset.bounds(width);
     if (bounds.width() == 0 or height == 0) return surface;
+    var storage: [background_list.max_rows]Name = undefined;
+    const names = storage[0..shown.len];
+    try self.fitNames(ctx.arena, names, layout.names);
     const at = @min(self.state.at, shown.len - 1);
     self.first = @min(List.firstForSelection(self.first, at, height), shown.len - height);
     var screen: vaxis.Screen = undefined;
@@ -83,28 +175,25 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const faint = if (look == .cursor) selected_quiet else quiet;
         if (look == .cursor) @memset(surface.buffer[@as(usize, y) * width ..][0..width], .{ .style = ink });
         const line = window.child(.{ .x_off = @intCast(bounds.start), .y_off = y, .width = bounds.width(), .height = 1 });
-        var age_buffer: [duration_text.max_one_bytes]u8 = undefined;
-        const age = try ctx.arena.dupe(u8, duration_text.one(&age_buffer, self.now_s -| row.since));
-        const is_stopping = std.mem.indexOfScalar(u64, self.stopping.slice(), row.action) != null;
-        const stop = if (self.on_stop == null) "" else if (is_stopping) "stopping" else stopWords(self.caps.unicode);
-        const right_width = line.gwidth(age) + (if (stop.len == 0) 0 else stop_gap + line.gwidth(stop));
-        const right_col = bounds.width() -| right_width;
-        if (right_col > 0) {
-            const right = line.child(.{ .x_off = @intCast(right_col) });
+        const name = names[self.first + index];
+        if (self.on_stop != null and !layout.footer) self.drawStop(line, y, row.action, name.enabled, faint, false);
+        if (layout.ages) {
+            const age_end = layout.names + stop_gap + age_width;
+            var age_buffer: [duration_text.max_one_bytes]u8 = undefined;
+            const age = try ctx.arena.dupe(u8, duration_text.one(&age_buffer, self.now_s -| row.since));
+            const right = line.child(.{ .x_off = @intCast(age_end - age.len) });
             _ = right.printSegment(.{ .text = age, .style = faint }, .{ .wrap = .none });
-            const stop_col: u16 = @intCast(right_col + line.gwidth(age) + stop_gap);
-            _ = line.child(.{ .x_off = stop_col }).printSegment(.{ .text = stop, .style = faint }, .{ .wrap = .none });
-            if (stop.len != 0 and !is_stopping) {
-                self.stops[self.stop_count] = .{ .rect = .{ .row = y, .col = @intCast(bounds.start + stop_col), .width = @intCast(line.gwidth(stop)), .height = 1 }, .action = row.action };
-                self.stop_count += 1;
-            }
         }
-        const left = line.child(.{ .width = right_col -| stop_gap });
-        const said = left.printSegment(.{ .text = row.words.slice(), .style = ink }, .{ .wrap = .none });
+        const left = line.child(.{ .width = layout.names });
+        const said = left.printSegment(.{ .text = name.text, .style = ink }, .{ .wrap = .none });
         if (row.line.len != 0) {
             const after = said.col + 3;
             if (after < left.width) _ = left.child(.{ .x_off = said.col }).printSegment(.{ .text = try std.mem.concat(ctx.arena, u8, &.{ glyphs.of(self.caps.drawsUnicode()).separator, row.line.slice() }), .style = faint }, .{ .wrap = .none });
         }
+    }
+    if (footer and self.state.highlight == shown[at].action) {
+        const line = window.child(.{ .x_off = @intCast(bounds.start), .y_off = height, .width = bounds.width(), .height = 1 });
+        self.drawStop(line, height, shown[at].action, names[at].enabled, quiet, true);
     }
     return surface;
 }
@@ -114,8 +203,8 @@ test "background tools list draws each tool's words, newest line, age and stop, 
     var rows: background_list.Rows = .{};
     rows.add(.{ .action = 7, .words = try .from("Watch the release"), .line = try .from("3 of 10 built"), .since = 1000 });
     rows.add(.{ .action = 9, .words = try .from("Read the docs page"), .line = .{}, .since = 1700 });
-    _ = background_list.update(&state, rows.listed(), .open);
-    _ = background_list.update(&state, rows.listed(), .down);
+    _ = background_list.update(&state, rows.listed(), &.{}, .open);
+    _ = background_list.update(&state, rows.listed(), &.{}, .down);
     const Ignore = struct {
         fn stop(_: *anyopaque, _: *vxfw.EventContext, _: u64) !void {}
     };
@@ -133,12 +222,16 @@ test "background tools list draws each tool's words, newest line, age and stop, 
         text[y][x] = if (grapheme.len == 1) grapheme[0] else '#';
     };
     try std.testing.expect(std.mem.startsWith(u8, &text[0], "  Watch the release # 3 of 10 built"));
-    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, &text[0], " "), "12m  # stop"));
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, &text[0], " "), "12m    # stop"));
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, &text[1], " "), "20s  stopping"));
     const lit_style = widget_style.of(list.caps, .{ .background = .selection });
     try std.testing.expect(surface.buffer[60].style.eql(lit_style));
     try std.testing.expect(!surface.buffer[0].style.eql(lit_style));
-    try std.testing.expectEqual(@as(usize, 1), list.stop_count);
+    var actions: [background_list.max_rows]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{7}, list.offered(&actions));
+    try std.testing.expectEqualDeep(@as(?background_list.Effect, .none), background_list.press(&state, rows.listed(), list.offered(&actions), .enter));
+    list.clearTargets();
+    try std.testing.expectEqualDeep(background_list.Effect.none, background_list.update(&state, rows.listed(), list.offered(&actions), .{ .stop_row = 7 }));
 }
 
 test "background tools list scrolls at either edge and keeps the selection visible on resize" {
@@ -168,7 +261,7 @@ test "background tools list scrolls at either edge and keeps the selection visib
         .{ .event = .rows, .height = 2, .visible = "", .lit_row = 0, .count = 0 },
     }) |step| {
         rows.len = step.count;
-        _ = background_list.update(&state, rows.listed(), step.event);
+        _ = background_list.update(&state, rows.listed(), &.{}, step.event);
         const surface = try list.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = step.height }, .cell_size = .{} });
         try std.testing.expectEqual(step.visible.len, list.stop_count);
         for (step.visible, 0..) |initial, y| {
@@ -178,4 +271,33 @@ test "background tools list scrolls at either edge and keeps the selection visib
             try std.testing.expectEqual(y == step.lit_row, surface.buffer[y * 60].style.eql(selected));
         }
     }
+}
+
+test "background tools identify clipped names even when the matching row is offscreen" {
+    var state: background_list.State = .{};
+    var rows: background_list.Rows = .{};
+    rows.add(.{ .action = 7, .words = try .from("Monitor alpha"), .line = .{}, .since = 0 });
+    rows.add(.{ .action = 8, .words = try .from("Monitor beta"), .line = .{}, .since = 0 });
+    rows.add(.{ .action = 9, .words = try .from("\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}Build"), .line = .{}, .since = 0 });
+    _ = background_list.update(&state, rows.listed(), &.{}, .open);
+    const Ignore = struct {
+        fn stop(_: *anyopaque, _: *vxfw.EventContext, _: u64) !void {}
+    };
+    var list: Self = .{ .state = &state, .rows = &rows, .userdata = &state, .on_stop = Ignore.stop };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 12, .height = 2 }, .cell_size = .{} };
+    for ([_]u64{ 7, 8 }) |action| {
+        const surface = try list.widget().draw(ctx);
+        try std.testing.expectEqualStrings("#", surface.buffer[8].char.grapheme);
+        try std.testing.expectEqualStrings(if (action == 7) "7" else "8", surface.buffer[9].char.grapheme);
+        var actions: [background_list.max_rows]u64 = undefined;
+        try std.testing.expectEqualSlices(u64, &.{action}, list.offered(&actions));
+        try std.testing.expectEqual(@as(usize, 1), list.stop_count);
+        try std.testing.expect(list.stops[0].rect.row == 1);
+        _ = background_list.update(&state, rows.listed(), &.{}, .down);
+    }
+    const blank = try list.widget().draw(ctx);
+    try std.testing.expectEqualStrings("w", blank.buffer[14].char.grapheme);
+    try std.testing.expectEqual(@as(usize, 0), list.stop_count);
 }

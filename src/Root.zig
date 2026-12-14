@@ -713,37 +713,67 @@ fn focusOwner(self: *const Self) ?FocusOwner {
 fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
     self.focus_frame = .{};
     self.pointer_regions = @splat(null);
+    const capacity = std.enums.values(app_input.Target).len;
+    var candidates: [2 + capacity]Candidate = undefined;
+    var sidebar: usize = 0;
     if (layout.showsList()) {
-        const list = if (layout.split) self.list else self.overview;
-        if (focus_place.find(surface, list)) |rect| self.appendFocus(surface, .{ .target = .list, .widget = list }, rect);
-        if (self.settings_control) |control| if (focus_place.find(surface, control)) |rect| self.appendFocus(surface, .{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context }, rect);
+        candidates[0] = .{ .target = .list, .widget = if (layout.split) self.list else self.overview };
+        sidebar = 1;
+        if (self.settings_control) |control| {
+            candidates[1] = .{ .target = .settings_row, .widget = control, .activate = self.settings_activate, .activation_context = self.settings_activate_context };
+            sidebar = 2;
+        }
     }
+    var count = sidebar;
     if (self.focusOwner()) |owner| {
-        var candidates: [std.enums.values(app_input.Target).len]Candidate = undefined;
-        const projection = owner.candidates(owner.context, &candidates);
+        const projection = owner.candidates(owner.context, candidates[sidebar..][0..capacity]);
         self.focus_frame.markModal(projection.modal);
-        const Placed = struct { candidate: Candidate, rect: focus_place.Rect };
-        var placed: [std.enums.values(app_input.Target).len]Placed = undefined;
-        var count: usize = 0;
-        for (candidates[0..projection.len]) |candidate| if (focus_place.find(surface, candidate.widget)) |rect| {
-            placed[count] = .{ .candidate = candidate, .rect = rect };
-            count += 1;
-        };
-        const Order = struct {
-            fn less(_: void, a: Placed, b: Placed) bool {
-                return a.rect.before(b.rect);
-            }
-        };
-        std.mem.sort(Placed, placed[0..count], {}, Order.less);
-        for (placed[0..count]) |item| self.appendFocus(surface, item.candidate, item.rect);
+        count += projection.len;
+    }
+
+    var regions: [candidates.len]?PointerRegion = undefined;
+    resolveRegions(surface, candidates[0..count], regions[0..count]);
+    for (candidates[0..sidebar], regions[0..sidebar]) |candidate, region| {
+        self.appendFocus(candidate, region orelse continue);
+    }
+
+    const Placed = struct {
+        candidate: Candidate,
+        region: PointerRegion,
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return a.region.bounds.before(b.region.bounds);
+        }
+    };
+    var buffer: [capacity]Placed = undefined;
+    var placed = std.ArrayList(Placed).initBuffer(&buffer);
+    for (candidates[sidebar..count], regions[sidebar..count]) |candidate, region| {
+        placed.appendAssumeCapacity(.{ .candidate = candidate, .region = region orelse continue });
+    }
+    std.mem.sort(Placed, placed.items, {}, Placed.less);
+    for (placed.items) |item| self.appendFocus(item.candidate, item.region);
+}
+
+fn resolveRegions(surface: vxfw.Surface, candidates: []const Candidate, regions: []?PointerRegion) void {
+    const capacity = 2 + std.enums.values(app_input.Target).len;
+    var bounds: [capacity]?focus_place.Rect = undefined;
+    var covers: [capacity]?focus_place.Rect = @splat(null);
+    var buffer: [2 * capacity]focus_place.Request = undefined;
+    var requests = std.ArrayList(focus_place.Request).initBuffer(&buffer);
+    for (candidates, 0..) |candidate, i| {
+        requests.appendAssumeCapacity(.{ .widget = candidate.widget, .result = &bounds[i] });
+        if (candidate.pointer_cover) |cover| requests.appendAssumeCapacity(.{ .widget = cover, .result = &covers[i] });
+    }
+    focus_place.resolve(surface, requests.items);
+    for (regions, 0..) |*region, i| {
+        region.* = if (bounds[i]) |rect| .{ .bounds = rect, .cover = covers[i] } else null;
     }
 }
 
-fn appendFocus(self: *Self, surface: vxfw.Surface, candidate: Candidate, bounds: focus_place.Rect) void {
+fn appendFocus(self: *Self, candidate: Candidate, region: PointerRegion) void {
     if (std.mem.indexOfScalar(app_input.Target, self.focus_frame.slice(), candidate.target) != null) return;
     const index = self.focus_frame.count();
     self.drawn_focus[index] = candidate;
-    self.pointer_regions[index] = .{ .bounds = bounds, .cover = if (candidate.pointer_cover) |cover| focus_place.find(surface, cover) else null };
+    self.pointer_regions[index] = region;
     self.focus_frame.append(candidate.target);
 }
 
@@ -818,9 +848,7 @@ fn drawSplit(self: *Self, ctx: vxfw.DrawContext, pane: vxfw.Widget) std.mem.Allo
     self.sidebar.resize_lhs_edge = card;
     self.sidebar.divider = if (card) " " else "│";
     self.sidebar.style = if (card) @import("widget_style.zig").of(self.appCaps(), .{}) else .{};
-    const surface = try self.sidebar.widget().draw(ctx);
-    if (!self.input.onMain()) self.sidebar.hide();
-    return surface;
+    return self.sidebar.widget().draw(ctx);
 }
 
 fn dimInactive(self: *Self, child: vxfw.Surface) void {
@@ -931,17 +959,23 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const publishing = if (self.switching) |pending| pending.projection.showing() == .publish else false;
     const switching = if (self.switching) |pending| pending.projection.showing() == .held else false;
     const layout = self.chooseLayout(.background);
-    const pane = switch (layout.pane) {
-        .overview => self.overview,
-        .session => if (switching) self.switchingPane() else self.session.?,
-        .sign_in, .settings => unreachable,
+    const child = if (covering)
+        if (signing) try self.signInDialog(ctx) else try self.settingsDialog(ctx, size)
+    else blk: {
+        const pane = switch (layout.pane) {
+            .overview => self.overview,
+            .session => if (switching) self.switchingPane() else self.session.?,
+            .sign_in, .settings => unreachable,
+        };
+        if (!layout.split) break :blk try pane.draw(ctx);
+        const split = try self.drawSplit(ctx, pane);
+        if (!switching) self.dimInactive(split);
+        break :blk split;
     };
-    const child = if (layout.split) try self.drawSplit(ctx, pane) else try pane.draw(ctx);
-    if (layout.split and !covering and !switching) self.dimInactive(child);
     const chat_keys = self.input.chatKeys();
     const chat_cover: ?vxfw.Widget = if (switching or covering or layout.pane != .session or !chat_keys) null else if (self.session_focus) |owner| if (owner.cover) |cover| cover(owner.context) else null else null;
     if (chat_cover != null) self.sidebar.hide();
-    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else if (!covering) child else if (signing) try self.signInDialog(ctx) else try self.settingsDialog(ctx, size) };
+    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = if (chat_cover) |cover| try cover.draw(ctx) else child };
     if (!covering or signing) {
         self.settings_hold = .{};
         self.settings_page.retireFrame();
@@ -953,7 +987,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         self.input = before;
         session_shown = false;
     };
-    self.projectFocus(child, layout);
+    if (covering) {
+        self.focus_frame = .{};
+        self.pointer_regions = @splat(null);
+    } else self.projectFocus(child, layout);
     self.recordFrame(if (session_shown and self.switching == null) self.visibleSession() else if (!covering and layout.pane == .overview and size.width != 0 and size.height != 0) .list else .none);
     if (self.frame_drawn) |hook| hook.drawn(hook.context);
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
@@ -1887,7 +1924,7 @@ test "Root focus projection excludes nested clipped controls and clips negative 
             const self: *@This() = @ptrCast(@alignCast(raw));
             out[0] = .{ .target = .input, .widget = self.controls[0] };
             out[1] = .{ .target = .model, .widget = self.controls[1] };
-            out[2] = .{ .target = .effort, .widget = self.controls[2] };
+            out[2] = .{ .target = .effort, .widget = self.controls[2], .pointer_cover = self.controls[0] };
             return .{ .len = 3 };
         }
     };
@@ -1916,6 +1953,16 @@ test "Root focus projection excludes nested clipped controls and clips negative 
     root.projectFocus(surface, .{ .split = false, .pane = .session });
     try std.testing.expectEqualSlices(app_input.Target, &.{.effort}, root.focus_frame.slice());
     try std.testing.expectEqual(focus_place.Rect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.pointer_regions[0].?.bounds);
+    try std.testing.expect(root.pointer_regions[0].?.contains(0, 2));
+    controls[0].origin.col = 3;
+    root.list = fixtures[1].widget();
+    root.settings_control = fixtures[4].widget();
+    root.projectFocus(surface, .{ .split = true, .pane = .session });
+    try std.testing.expectEqualSlices(app_input.Target, &.{ .list, .settings_row, .effort, .input }, root.focus_frame.slice());
+    try std.testing.expect(root.pointer_regions[2].?.contains(0, 1));
+    try std.testing.expect(!root.pointer_regions[2].?.contains(0, 2));
+    try std.testing.expect(root.pointer_regions[3].?.contains(0, 2));
+    controls[0].origin.col = 4;
     root.list = fixtures[2].widget();
     root.settings_control = fixtures[3].widget();
     root.session_focus = null;
@@ -2202,4 +2249,40 @@ test "navigation waits for a matching successful draw and temporarily routes onl
     const returned = try root.widget().draw(ctx);
     try std.testing.expect(returned.children[0].surface.widget.eql(list.widget()));
     try std.testing.expect(root.switching == null and root.committed == .list and root.input.listFocused());
+}
+
+test "covered panes skip painting and resume at the resized width" {
+    const Pane = struct {
+        draws: usize = 0,
+        fn widget(self: *@This()) vxfw.Widget {
+            return .{ .userdata = self, .drawFn = drawPane };
+        }
+        fn drawPane(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.draws += 1;
+            return vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.max.size());
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var page: @import("SignIn.zig") = .{};
+    defer page.deinit();
+    var pane: Pane = .{};
+    var root: Self = .{ .overview = pane.widget(), .list = pane.widget(), .session = pane.widget(), .sign_in = page.widget() };
+    var ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 30 }, .cell_size = .{} };
+    for ([_]app_input.Layer{ .settings, .{ .sign_in = .{ .over = .settings } }, .{ .sign_in = .{ .over = .main } } }) |layer| {
+        root.input.layer = layer;
+        for ([_]u16{ 140, 60 }) |width| {
+            ctx.max.width = width;
+            const frame = try root.widget().draw(ctx);
+            try std.testing.expectEqual(width, frame.size.width);
+            try std.testing.expect(frame.children.len != 0);
+        }
+    }
+    const covered = pane.draws;
+    root.input.layer = .main;
+    const visible = try root.widget().draw(ctx);
+    try std.testing.expectEqual(@as(u16, 60), visible.children[0].surface.size.width);
+    try std.testing.expect(pane.draws > covered);
+    try std.testing.expectEqual(@as(usize, 0), covered);
 }
