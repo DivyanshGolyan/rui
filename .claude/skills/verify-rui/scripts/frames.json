@@ -3605,10 +3605,11 @@
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
-        {"keys": ["C-s"]}, {"wait": "Search chat names, messages and tools"},
+        {"keys": ["C-s"]}, {"wait": "Search chat names"},
         {"text": "capped"}, {"keys": ["Enter"]},
         {"wait": "The retry loop sleeps"}
       ],
+      "expect_background": {"The retry loop sleeps": "#30374f", "What I changed": "#30374f"},
       "expect": ["The retry loop sleeps", "What I changed"]
     },
     {
@@ -3620,11 +3621,12 @@
       "steps": [
         {"wait": "Chats  Archived"},
         {"wait": "What shall we work on?", "min_columns": 100},
-        {"keys": ["C-s"]}, {"wait": "Search chat names, messages and tools"},
+        {"keys": ["C-s"]}, {"wait": "Search chat names"},
         {"text": "capped"}, {"keys": ["Enter"]},
         {"wait": "The retry loop sleeps"},
         {"text": "Check the deadline"}, {"wait": "Check the deadline"}
       ],
+      "expect_background": {"The retry loop sleeps": "#1b2136", "What I changed": "#1b2136"},
       "expect": ["The retry loop sleeps", "What I changed", "Check the deadline"]
     },
     {
