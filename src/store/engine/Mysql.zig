@@ -363,6 +363,7 @@ pub fn next(self: *Mysql) Failure!wire.mysql.Event {
 
 fn serverError(self: *Mysql, err: wire.mysql.ServerError) Failure {
     self.state.last_error.keep(err);
+    self.state.generation = prepared.newGeneration();
     const code = err.code;
     if (self.state.inline_commit != .none) {
         self.state.inline_commit = .none;

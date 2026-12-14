@@ -47,26 +47,39 @@ pub const OpenError = Error || mysql.OptionsError || tls.ContextError || error{
     SystemResources,
 };
 
-const Answer = enum { deliver, settings_done, lost };
+const Answer = enum { deliver, settings_done, head_done, head_failed, lost };
+const Due = enum { none, settings, head };
 
-fn readAnswer(event: mysql.Event, settings_due: bool) Answer {
-    return if (!settings_due) .deliver else if (event == .ok) .settings_done else .lost;
+fn readAnswer(event: mysql.Event, due: Due) Answer {
+    return switch (due) {
+        .none => .deliver,
+        .settings => if (event == .ok) .settings_done else .lost,
+        .head => switch (event) {
+            .ok => .head_done,
+            .err => .head_failed,
+            else => .lost,
+        },
+    };
 }
 
-test "an answer swallows the settings' OK and loses the message on anything else first" {
+test "an answer swallows the settings' and head's OKs, delivers a head error as the message's, and loses it on anything else first" {
     const status: mysql.Status = .{ .in_transaction = false, .autocommit = true, ._unused = false, .more_results = false, ._index_and_cursor = 0, .no_backslash_escapes = false, ._rest = 0 };
     const ok: mysql.Event = .{ .ok = .{ .affected_rows = 0, .status = status } };
     const err: mysql.Event = .{ .err = .{ .code = 1213, .sql_state = "40001".*, .message = "" } };
-    const Case = struct { event: mysql.Event, due: bool, answer: Answer };
+    const Case = struct { event: mysql.Event, due: Due, answer: Answer };
     const cases = [_]Case{
-        .{ .event = ok, .due = true, .answer = .settings_done },
-        .{ .event = ok, .due = false, .answer = .deliver },
-        .{ .event = .{ .rows_end = status }, .due = false, .answer = .deliver },
-        .{ .event = .{ .rows_end = status }, .due = true, .answer = .lost },
-        .{ .event = err, .due = false, .answer = .deliver },
-        .{ .event = err, .due = true, .answer = .lost },
-        .{ .event = .row, .due = false, .answer = .deliver },
-        .{ .event = .row, .due = true, .answer = .lost },
+        .{ .event = ok, .due = .settings, .answer = .settings_done },
+        .{ .event = ok, .due = .none, .answer = .deliver },
+        .{ .event = .{ .rows_end = status }, .due = .none, .answer = .deliver },
+        .{ .event = .{ .rows_end = status }, .due = .settings, .answer = .lost },
+        .{ .event = err, .due = .none, .answer = .deliver },
+        .{ .event = err, .due = .settings, .answer = .lost },
+        .{ .event = .row, .due = .none, .answer = .deliver },
+        .{ .event = .row, .due = .settings, .answer = .lost },
+        .{ .event = ok, .due = .head, .answer = .head_done },
+        .{ .event = err, .due = .head, .answer = .head_failed },
+        .{ .event = .row, .due = .head, .answer = .lost },
+        .{ .event = .{ .rows_end = status }, .due = .head, .answer = .lost },
     };
     for (cases) |case| try std.testing.expectEqual(case.answer, readAnswer(case.event, case.due));
 }
@@ -233,13 +246,17 @@ pub const Connection = struct {
                     if (metered) {
                         if (self.client.isReady()) if (self.meter) |*meter| meter.finish();
                     }
-                    switch (readAnswer(event, self.settings_due or self.quiet_due != 0)) {
+                    const due: Due = if (self.settings_due) .settings else if (self.quiet_due != 0) .head else .none;
+                    switch (readAnswer(event, due)) {
                         .deliver => return event,
-                        .settings_done => if (self.settings_due) {
+                        .settings_done => {
                             self.settings_due = false;
                             self.settings_applied = true;
-                        } else {
-                            self.quiet_due -= 1;
+                        },
+                        .head_done => self.quiet_due -= 1,
+                        .head_failed => {
+                            self.quiet_due = 0;
+                            return event;
                         },
                         .lost => return error.ConnectionLost,
                     }
@@ -1292,6 +1309,38 @@ test "head statements run after the settings and before the body, and only the b
         transcript.untilReady(connection) catch |err| break :drive err;
         std.testing.expectEqualStrings("ok 1 more\nok 0 more\nok 2", transcript.text.written()) catch |err| break :drive err;
         std.testing.expectEqual(1, connection.nextAssignment()) catch |err| break :drive err;
+        break :drive {};
+    };
+    try peer.join();
+    try driven;
+}
+
+test "a head statement's error is the message's answer and ends it" {
+    const allocator = std.testing.allocator;
+    const settings = "SET @s=1;";
+    const prepare = "PREPARE p FROM 'SELECT ?';";
+    const sent = settings ++ prepare ++ "EXECUTE p";
+    const packet = [_]u8{ sent.len + 1, 0, 0, 0, 3 } ++ sent.*;
+    const replies = statusOk(1, 0x08) ++ [_]u8{ 9, 0, 0, 2, 0xff, 0x48, 0x04, '#', '4', '2', '0', '0', '0' };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try tmpSocket(&tmp, &path_buffer);
+    var peer: Peer = try .unix(path, &(cached_login ++ [_]Peer.Step{ .{ .expect = &packet }, .{ .send = &replies }, .{ .expect = &quit } }));
+    try peer.start();
+    const connection = try allocator.create(Connection);
+    defer allocator.destroy(connection);
+    var transcript: Transcript = .init();
+    defer transcript.deinit();
+    const driven: anyerror!void = drive: {
+        openCached(connection, path, 10_000) catch |err| break :drive err;
+        defer connection.close();
+        connection.useSettings(settings);
+        @memcpy(connection.quietStatement(prepare.len), prepare);
+        connection.batch().writeAll("EXECUTE p") catch |err| break :drive err;
+        connection.sendBatch() catch |err| break :drive err;
+        transcript.untilReady(connection) catch |err| break :drive err;
+        std.testing.expectEqualStrings("err 1096 42000 ", transcript.text.written()) catch |err| break :drive err;
         break :drive {};
     };
     try peer.join();
