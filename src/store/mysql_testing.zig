@@ -884,7 +884,6 @@ test "store.mysql live admission checks the index plan domain without pinning un
     try storage.close();
 
     inline for (schema.indexes) |index| {
-        if (comptime schema.mysqlIndexColumns(index) == null) continue;
         inline for (.{
             .{ .alter = "RENAME INDEX " ++ index.name ++ " TO renamed_probe", .restore = "RENAME INDEX renamed_probe TO " ++ index.name, .forceable_only = true },
             .{ .alter = "ALTER INDEX " ++ index.name ++ " INVISIBLE", .restore = "ALTER INDEX " ++ index.name ++ " VISIBLE", .forceable_only = false },
