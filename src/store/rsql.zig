@@ -3272,9 +3272,9 @@ fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles, compti
             const where = for (tokens[from..], from..) |token, i| {
                 if (token.is("WHERE")) break i;
             } else return .{ .refused = "an @rows update names its key" };
-            renderer.emit("UPDATE " ++ tokens[1].text ++ " JOIN ");
+            renderer.emit("UPDATE ");
             renderer.range(from + 1, where) catch return .{ .refused = renderer.message };
-            renderer.emit(" ON ");
+            renderer.emit(" STRAIGHT_JOIN " ++ tokens[1].text ++ " ON ");
             renderer.range(where + 1, tokens.len) catch return .{ .refused = renderer.message };
             renderer.emit(" ");
             renderer.range(2, from) catch return .{ .refused = renderer.message };
@@ -5449,6 +5449,9 @@ test "SH-205 plan rows keep the action key separate from the ordinal and pin eac
         .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
     });
     comptime checkPlanRead(actions, .{guarded});
+    const mysql = comptime guarded.mysql.prepared();
+    try std.testing.expect(std.mem.startsWith(u8, mysql, "UPDATE JSON_TABLE("));
+    try std.testing.expect(std.mem.indexOf(u8, mysql, " STRAIGHT_JOIN action_operation ON ") != null);
     try std.testing.expect(comptime footprint(guarded)[0].key);
     try std.testing.expectEqualStrings("rsql: a set write pins its owning Session to @rows.session", comptime statementError(.write, update, Update, void).?);
     try std.testing.expectEqualStrings("rsql: no @rows column named other", comptime statementError(.write, update ++ " AND action_operation.session_ref=r.other", Update, void).?);
