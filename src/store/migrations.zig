@@ -2722,4 +2722,14 @@ pub const steps = [_]Step{
             "ALTER TABLE turn DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci, MODIFY session_ref VARBINARY(6) NOT NULL, MODIFY outcome_code VARBINARY(96), MODIFY outcome_report_code VARBINARY(256), MODIFY outcome_report_message TEXT",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_state ADD COLUMN first_parts_position INTEGER NOT NULL DEFAULT 0 CHECK(first_parts_position>=0)",
+            "UPDATE session_state SET first_parts_position=coalesce((SELECT min(p) FROM (SELECT e.session_position AS p FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=session_state.session_ref AND e.entry_kind=1 AND c.form<>0 UNION ALL SELECT a.background_position FROM action_operation a JOIN content c ON c.content_id=a.background_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NOT NULL AND c.form<>0 UNION ALL SELECT a.acceptance_position FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NULL AND a.acceptance_position IS NOT NULL AND c.form<>0) parts),0)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_state ADD COLUMN first_parts_position BIGINT NOT NULL DEFAULT 0 AFTER queue_first",
+            "UPDATE session_state SET first_parts_position=coalesce((SELECT min(p) FROM (SELECT e.session_position AS p FROM conversation_entry e JOIN content c ON c.content_id=e.content_id WHERE e.session_ref=session_state.session_ref AND e.entry_kind=1 AND c.form<>0 UNION ALL SELECT a.background_position FROM action_operation a JOIN content c ON c.content_id=a.background_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NOT NULL AND c.form<>0 UNION ALL SELECT a.acceptance_position FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.session_ref=session_state.session_ref AND a.background_position IS NULL AND a.acceptance_position IS NOT NULL AND c.form<>0) parts),0)",
+        },
+    },
 };

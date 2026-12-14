@@ -99,7 +99,7 @@ fn expectHistory(storage: *core.Store, binding: core.AttemptBinding, parts: []co
     var settings: historical.HistoricalSettings = undefined;
     try view.settings(&settings);
     const compound = parts.len != 1 or parts[0].kind != .text;
-    try std.testing.expectEqual(compound, view.page.compound_inputs);
+    try std.testing.expectEqual(compound, view.page.compound_inputs.?);
     var position: u64 = 0;
     var results: usize = 0;
     var finals: usize = 0;
@@ -479,7 +479,7 @@ fn expectOldTextView(storage: *core.Store, binding: core.AttemptBinding) !void {
     defer view.close();
     var settings: historical.HistoricalSettings = undefined;
     try view.settings(&settings);
-    try std.testing.expect(!view.page.compound_inputs);
+    try std.testing.expect(!view.page.compound_inputs.?);
     var position: u64 = 0;
     var users: usize = 0;
     var results: usize = 0;

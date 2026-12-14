@@ -1086,7 +1086,7 @@ pub const Preparation = struct {
     fn loadSettings(self: *Preparation) !void {
         try self.page.settings(&self.settings);
         self.state.image_capability = model_catalog.imageCapability(self.settings.model.slice());
-        if (self.page.compound_inputs) {
+        if (self.page.compound_inputs.?) {
             self.state.memos = null;
             self.writer.encoded_limit = max_ordered_request_bytes;
         }
