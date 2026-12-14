@@ -110,7 +110,6 @@ def read_wire(directory, pid):
 
 
 def window_intervals(first, second, calls):
-    """Split one steady window's connection time per call into three intervals that add up to its wall time."""
     if calls <= 0:
         raise ValueError('Empty steady window')
     wall_ms = (second['at'] - first['at']) * 1000
