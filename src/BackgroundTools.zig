@@ -83,9 +83,9 @@ pub fn clearTargets(self: *Self) void {
     self.hover.targets = &.{};
 }
 
-pub fn offers(self: *const Self, action: u64) bool {
-    for (self.stops[0..self.stop_count]) |stop| if (stop.action == action) return true;
-    return false;
+pub fn offered(self: *const Self, actions: *[background_list.max_rows]u64) []const u64 {
+    for (self.stops[0..self.stop_count], 0..) |target, index| actions[index] = target.action;
+    return actions[0..self.stop_count];
 }
 
 const Name = struct {
@@ -127,10 +127,10 @@ fn fitNames(self: *const Self, arena: std.mem.Allocator, names: []Name, width: u
 fn drawStop(self: *Self, line: vaxis.Window, y: u16, action: u64, enabled: bool, style: vaxis.Style, footer: bool) void {
     const stopping = std.mem.indexOfScalar(u64, self.stopping.slice(), action) != null;
     const stop = stopWords(self.caps.unicode);
-    const offered = enabled and line.width >= line.gwidth(stop);
+    const fits = enabled and line.width >= line.gwidth(stop);
     const label = if (stopping)
         if (line.width >= stop_width) "stopping" else glyphs.text(self.caps.drawsUnicode(), "stop…")
-    else if (!offered)
+    else if (!fits)
         "widen"
     else if (footer and line.width >= "Enter stop".len)
         "Enter stop"
@@ -140,7 +140,7 @@ fn drawStop(self: *Self, line: vaxis.Window, y: u16, action: u64, enabled: bool,
     if (cells > line.width) return;
     const col = if (footer) 0 else line.width - cells;
     _ = line.child(.{ .x_off = @intCast(col) }).printSegment(.{ .text = label, .style = style }, .{ .wrap = .none });
-    if (!offered or stopping) return;
+    if (!fits or stopping) return;
     self.stops[self.stop_count] = .{ .rect = .{ .row = y, .col = @intCast(RowInset.left + col), .width = @intCast(cells), .height = 1 }, .action = action };
     self.stop_count += 1;
 }
@@ -203,8 +203,8 @@ test "background tools list draws each tool's words, newest line, age and stop, 
     var rows: background_list.Rows = .{};
     rows.add(.{ .action = 7, .words = try .from("Watch the release"), .line = try .from("3 of 10 built"), .since = 1000 });
     rows.add(.{ .action = 9, .words = try .from("Read the docs page"), .line = .{}, .since = 1700 });
-    _ = background_list.update(&state, rows.listed(), .open);
-    _ = background_list.update(&state, rows.listed(), .down);
+    _ = background_list.update(&state, rows.listed(), &.{}, .open);
+    _ = background_list.update(&state, rows.listed(), &.{}, .down);
     const Ignore = struct {
         fn stop(_: *anyopaque, _: *vxfw.EventContext, _: u64) !void {}
     };
@@ -227,7 +227,11 @@ test "background tools list draws each tool's words, newest line, age and stop, 
     const lit_style = widget_style.of(list.caps, .{ .background = .selection });
     try std.testing.expect(surface.buffer[60].style.eql(lit_style));
     try std.testing.expect(!surface.buffer[0].style.eql(lit_style));
-    try std.testing.expectEqual(@as(usize, 1), list.stop_count);
+    var actions: [background_list.max_rows]u64 = undefined;
+    try std.testing.expectEqualSlices(u64, &.{7}, list.offered(&actions));
+    try std.testing.expectEqualDeep(@as(?background_list.Effect, .none), background_list.press(&state, rows.listed(), list.offered(&actions), .enter));
+    list.clearTargets();
+    try std.testing.expectEqualDeep(background_list.Effect.none, background_list.update(&state, rows.listed(), list.offered(&actions), .{ .stop_row = 7 }));
 }
 
 test "background tools list scrolls at either edge and keeps the selection visible on resize" {
@@ -257,7 +261,7 @@ test "background tools list scrolls at either edge and keeps the selection visib
         .{ .event = .rows, .height = 2, .visible = "", .lit_row = 0, .count = 0 },
     }) |step| {
         rows.len = step.count;
-        _ = background_list.update(&state, rows.listed(), step.event);
+        _ = background_list.update(&state, rows.listed(), &.{}, step.event);
         const surface = try list.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = step.height }, .cell_size = .{} });
         try std.testing.expectEqual(step.visible.len, list.stop_count);
         for (step.visible, 0..) |initial, y| {
@@ -275,7 +279,7 @@ test "background tools identify clipped names even when the matching row is offs
     rows.add(.{ .action = 7, .words = try .from("Monitor alpha"), .line = .{}, .since = 0 });
     rows.add(.{ .action = 8, .words = try .from("Monitor beta"), .line = .{}, .since = 0 });
     rows.add(.{ .action = 9, .words = try .from("\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}\u{a0}Build"), .line = .{}, .since = 0 });
-    _ = background_list.update(&state, rows.listed(), .open);
+    _ = background_list.update(&state, rows.listed(), &.{}, .open);
     const Ignore = struct {
         fn stop(_: *anyopaque, _: *vxfw.EventContext, _: u64) !void {}
     };
@@ -287,10 +291,11 @@ test "background tools identify clipped names even when the matching row is offs
         const surface = try list.widget().draw(ctx);
         try std.testing.expectEqualStrings("#", surface.buffer[8].char.grapheme);
         try std.testing.expectEqualStrings(if (action == 7) "7" else "8", surface.buffer[9].char.grapheme);
-        try std.testing.expect(list.offers(action));
+        var actions: [background_list.max_rows]u64 = undefined;
+        try std.testing.expectEqualSlices(u64, &.{action}, list.offered(&actions));
         try std.testing.expectEqual(@as(usize, 1), list.stop_count);
         try std.testing.expect(list.stops[0].rect.row == 1);
-        _ = background_list.update(&state, rows.listed(), .down);
+        _ = background_list.update(&state, rows.listed(), &.{}, .down);
     }
     const blank = try list.widget().draw(ctx);
     try std.testing.expectEqualStrings("w", blank.buffer[14].char.grapheme);

@@ -1243,7 +1243,8 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             return;
         },
         .list => |key| {
-            try self.runToolsEffect(background_list.press(&self.tools, self.tool_rows.listed(), key) orelse .none);
+            var actions: [background_list.max_rows]u64 = undefined;
+            try self.runToolsEffect(background_list.press(&self.tools, self.tool_rows.listed(), self.app_tools.offered(&actions), key) orelse .none);
             ctx.consumeAndRedraw();
             return;
         },
@@ -1451,7 +1452,8 @@ fn toolStopClick(raw: *anyopaque, ctx: *vxfw.EventContext, action: u64) !void {
 }
 
 fn toolsEvent(self: *Self, event: background_list.Event) !void {
-    try self.runToolsEffect(background_list.update(&self.tools, self.tool_rows.listed(), event));
+    var actions: [background_list.max_rows]u64 = undefined;
+    try self.runToolsEffect(background_list.update(&self.tools, self.tool_rows.listed(), self.app_tools.offered(&actions), event));
 }
 
 fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
@@ -1461,9 +1463,7 @@ fn runToolsEffect(self: *Self, effect: background_list.Effect) !void {
             self.pace.update(.poll_now);
         },
         .none, .restore_draft => {},
-        .stop => |action| {
-            if (self.app_tools.offers(action)) _ = try self.converseAdmission(.{ .stop_action = action });
-        },
+        .stop => |action| _ = try self.converseAdmission(.{ .stop_action = action }),
     }
 }
 
@@ -13397,8 +13397,7 @@ test "SUI-248 Enter or a click on a row's stop asks the overview once per tool; 
             _ = try held.shown();
             const tools = &held.self.app_tools;
             var actions: [background_list.max_rows]u64 = undefined;
-            for (tools.stops[0..tools.stop_count], 0..) |offer, at| actions[at] = offer.action;
-            return std.testing.allocator.dupe(u64, actions[0..tools.stop_count]);
+            return std.testing.allocator.dupe(u64, tools.offered(&actions));
         }
     };
     const held = try Chat.open(overview.lender());
