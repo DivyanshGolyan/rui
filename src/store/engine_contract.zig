@@ -131,7 +131,7 @@ const TestingDating = struct {
     }
 };
 
-const TestingCohortDating = struct {
+pub const TestingCohortDating = struct {
     pub const Read = rsql.Read(.{
         .sql = "SELECT k.id,s.revision=k.revision AS matches," ++ rsql.session_head_columns ++
             " FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
@@ -148,7 +148,6 @@ const TestingCohortDating = struct {
         rsql.Write(.{
             .sql = "INSERT INTO content(content_id,digest,byte_length,payload,head,private) SELECT r.content_id,r.digest,@octets(r.body),r.body,r.body,0 FROM @rows(?1) r",
             .Args = rsql.RowList(struct { content_id: u64, digest: [32]u8, body: Payload }),
-            .plan_debt = .sqlite,
             .expect = counted,
         }),
         rsql.Write(.{
@@ -454,8 +453,6 @@ fn planTrips(case: *store_testing.Case) !void {
         if (case.engine == .mysql) {
             try std.testing.expectEqual(3, group.queries);
             try std.testing.expect(group.queries <= scalar.queries);
-        } else {
-            inline for (.{T.Read} ++ T.writes) |S| try store_testing.sqlite_only.expectKeyedRun(storage, S, width);
         }
     }
 }

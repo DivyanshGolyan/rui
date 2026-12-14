@@ -557,6 +557,14 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
 const simple_debt_message = "rsql: a simple statement owes the per-call loop nothing; drop .loop_debt: ";
 const plan_debt_message = "rsql: .plan_debt names a simple statement's plan; a statement that is not simple owes its shape first, as .loop_debt: ";
 
+pub fn sqlitePlanSource(comptime S: type) [:0]const u8 {
+    if (S.kind != .write or !isRowList(S.Args)) return S.sql;
+    const tokens = tokenize(S.sql);
+    if (!tokens[0].is("INSERT")) return S.sql;
+    // SQLite: EXPLAIN lists child scans behind FkIfZero for INSERT ... SELECT even when no foreign key needs repair.
+    return S.sql[tokens[closing(tokens, 3) + 1].start..];
+}
+
 pub fn loopError(comptime S: type) ?[]const u8 {
     comptime {
         if (S.simple or S.loop_debt) return null;

@@ -55,7 +55,8 @@ fn sqliteFault(comptime S: type, arena: std.mem.Allocator) !?Fault {
         try sqlite.exec(opened.?, schema.ddl(.sqlite));
         sqlite_planner = opened;
     }
-    const statement = try sqlite.prepare(sqlite_planner.?, "EXPLAIN QUERY PLAN " ++ S.sql);
+    const source = comptime @import("rsql.zig").sqlitePlanSource(S);
+    const statement = try sqlite.prepare(sqlite_planner.?, "EXPLAIN QUERY PLAN " ++ source);
     defer _ = c.sqlite3_finalize(statement);
     while (true) switch (c.sqlite3_step(statement)) {
         c.SQLITE_ROW => {
