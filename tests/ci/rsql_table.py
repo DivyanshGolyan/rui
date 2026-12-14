@@ -69,7 +69,7 @@ def literal(raw):
 def slot(text):
     if text == "n":
         return ".now"
-    kind = {"a": "argument", "s": "served", "m": "admits"}.get(text[0])
+    kind = {"a": "argument", "x": "exact", "s": "served", "m": "admits"}.get(text[0])
     if kind is None:
         raise ValueError(f"unknown rsql slot {text!r}")
     return ".{ .%s = %d }" % (kind, int(text[1:]))
