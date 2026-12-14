@@ -30,6 +30,6 @@ The scenario creates descendants through the real StartAgent provider and checks
 
 ## Gotchas
 
-Overview has no input. Typing text or `/` there does nothing. Left from an empty draft only moves to a list when that list is visible; Esc leaves the chat at either width.
+Overview has no input. Typing text or `/` there does nothing. At the start of a draft, Left focuses the list beside a wide chat or opens the overview in a narrow terminal. Check both after Alt-Up or Alt-Down. Esc from an empty composer returns to the previous chat.
 
 Source: [Overview](../../../../src/Overview.zig), [list rules](../../../../src/overview_view.zig), [pane focus](../../../../src/Root.zig).

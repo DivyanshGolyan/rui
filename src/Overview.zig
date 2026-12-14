@@ -1301,7 +1301,7 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
         _ = try self.event(.{ .prospect = .{ .left = .{ .empty = retained.empty() } } });
     };
     left.ended = outcome;
-    if (outcome == .returned or outcome == .new_session) switch (left.frontend.?.back(view.canHoldSend(&self.state))) {
+    if (outcome.staysInApp()) switch (left.frontend.?.back(view.canHoldSend(&self.state))) {
         .ended => |ended| left.ended = ended,
         .overview => |recovery| {
             if (recovery != .none) _ = try self.event(.{ .unconfirmed = .{ .reference = left.session, .recovery = recovery } });
@@ -1313,11 +1313,12 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
                 if (self.root.committed != .none) try self.root.beginSwitch(self.init.gpa, self.attention.vx, from);
             } else self.root.endSwitch();
             try self.root.closeSession(ctx);
+            if (outcome == .returned) return self.followNext(ctx, source);
+            self.follow = .{};
             if (outcome == .new_session) {
-                self.follow = .{};
                 return self.appNext(ctx, try self.event(.{ .clicked = .{ .target = .new_session } }));
             }
-            return self.followNext(ctx, source);
+            return;
         },
     };
     ctx.quit = true;

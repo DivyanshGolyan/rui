@@ -21,15 +21,15 @@ pub const Plan = union(enum) {
     back: Back,
 };
 
-pub const Back = struct { leave: bool };
+pub const Back = enum { latest, history, list };
 
 pub fn plan(action: Action, facts: Facts) Plan {
     return switch (action) {
         .recover => if (facts.upgrade != .active) .{ .refused = session_upgrade.refusal(facts.upgrade) } else .run,
-        .latest => .{ .back = .{ .leave = false } },
-        .close => if (facts.upgrade_takes_escape) .cancel_upgrade else .{ .close_menu = .{
+        .latest => .{ .back = .latest },
+        .close, .back_to_list => if (facts.upgrade_takes_escape) .cancel_upgrade else .{ .close_menu = .{
             .clears = facts.draft != .message,
-            .back = .{ .leave = facts.settled },
+            .back = if (!facts.settled) .latest else if (action == .back_to_list) .list else .history,
         } },
         else => .run,
     };
@@ -44,12 +44,14 @@ test "an Upgrade hold refuses only the actions that read the chat, and Escape go
         .{ .action = .stop, .facts = .{ .upgrade = .blocked }, .expected = .run },
         .{ .action = .archive, .facts = .{ .upgrade = .quiescing }, .expected = .run },
         .{ .action = .next, .facts = .{ .upgrade = .blocked, .upgrade_takes_escape = true }, .expected = .run },
-        .{ .action = .latest, .facts = .{ .upgrade_takes_escape = true, .settled = true }, .expected = .{ .back = .{ .leave = false } } },
+        .{ .action = .latest, .facts = .{ .upgrade_takes_escape = true, .settled = true }, .expected = .{ .back = .latest } },
         .{ .action = .close, .facts = .{ .upgrade = .quiescing, .upgrade_takes_escape = true, .settled = true }, .expected = .cancel_upgrade },
-        .{ .action = .close, .facts = .{}, .expected = .{ .close_menu = .{ .clears = false, .back = .{ .leave = false } } } },
-        .{ .action = .close, .facts = .{ .draft = .word }, .expected = .{ .close_menu = .{ .clears = true, .back = .{ .leave = false } } } },
-        .{ .action = .close, .facts = .{ .draft = .command }, .expected = .{ .close_menu = .{ .clears = true, .back = .{ .leave = false } } } },
-        .{ .action = .close, .facts = .{ .settled = true }, .expected = .{ .close_menu = .{ .clears = false, .back = .{ .leave = true } } } },
+        .{ .action = .close, .facts = .{}, .expected = .{ .close_menu = .{ .clears = false, .back = .latest } } },
+        .{ .action = .close, .facts = .{ .draft = .word }, .expected = .{ .close_menu = .{ .clears = true, .back = .latest } } },
+        .{ .action = .close, .facts = .{ .draft = .command }, .expected = .{ .close_menu = .{ .clears = true, .back = .latest } } },
+        .{ .action = .close, .facts = .{ .settled = true }, .expected = .{ .close_menu = .{ .clears = false, .back = .history } } },
+        .{ .action = .back_to_list, .facts = .{}, .expected = .{ .close_menu = .{ .clears = false, .back = .latest } } },
+        .{ .action = .back_to_list, .facts = .{ .settled = true }, .expected = .{ .close_menu = .{ .clears = false, .back = .list } } },
     };
     for (cases) |case| {
         errdefer std.debug.print("case {any}\n", .{case});
