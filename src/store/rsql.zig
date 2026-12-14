@@ -448,6 +448,44 @@ pub fn loopError(comptime S: type) ?[]const u8 {
     }
 }
 
+pub const cohort_shared_tables = [_][]const u8{ "content", "content_chunk" };
+
+pub fn cohortError(comptime S: type) ?[]const u8 {
+    comptime {
+        @setEvalBranchQuota(5000 * S.text.len + 1_000_000);
+        const parsed = switch (parse(S.text)) {
+            .refused => |message| return message,
+            .accepted => |accepted_parse| accepted_parse,
+        };
+        const lead = "rsql: a cohort transition touches only its own Session's rows, and this statement ";
+        const shown = if (S.text.len > 160) S.text[0..160] ++ "..." else S.text;
+        if (S.kind == .write) {
+            const table = targetOf(S.text);
+            if (!schema.carriesSessions(table)) {
+                for (cohort_shared_tables) |shared| if (std.mem.eql(u8, shared, table)) return null;
+                return lead ++ "writes " ++ table ++ ", which no Session owns: " ++ shown;
+            }
+            if (distinct(parsed.sessions).len != 1) return lead ++ "names two Sessions: " ++ shown;
+            return null;
+        }
+        const refs = tableRefs(parsed.queries);
+        var untied = firstUntied(parsed.queries, refs, null) orelse return null;
+        for (1..max_parameters + 1) |k| {
+            if (parsed.uses[k - 1] != 0) untied = firstUntied(parsed.queries, refs, tiedRefs(parsed.queries, k)) orelse return null;
+        }
+        return lead ++ "reads " ++ untied ++ " without tying it to one Session parameter: " ++ shown;
+    }
+}
+
+fn firstUntied(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: ?[]const bool) ?[]const u8 {
+    for (refs, 0..) |ref, at| {
+        const source = queries[ref.query].sources[ref.source];
+        if (source.defined or !schema.carriesSessions(source.table)) continue;
+        if (tied == null or !tied.?[at]) return source.table;
+    }
+    return null;
+}
+
 pub fn targetOf(comptime sql: []const u8) []const u8 {
     comptime {
         const rest = for ([_][]const u8{ "INSERT INTO ", "UPDATE ", "DELETE FROM " }) |lead| {
@@ -2224,7 +2262,7 @@ fn sessionError(comptime parsed: Parsed, comptime Args: type) ?[]const u8 {
         }
         if (heads != named.len) return "rsql: every SessionHead of Args is bound by its own @session(?k)";
         const refs = tableRefs(parsed.queries);
-        const tied = tiedRefs(parsed.queries);
+        const tied = tiedRefs(parsed.queries, null);
         const misplaced = "rsql: an UPDATE or DELETE names its Session as the conjunct " ++ columns[0] ++ "=@session(?k) of its WHERE";
         const refusal: ?[]const u8 = switch (parsed.statement) {
             .select => unreachable,
@@ -2371,7 +2409,7 @@ fn resolve(comptime queries: []const Query, comptime q: usize, comptime column: 
     return null;
 }
 
-fn tiedRefs(comptime queries: []const Query) []const bool {
+fn tiedRefs(comptime queries: []const Query, comptime seed: ?usize) []const bool {
     comptime {
         @setEvalBranchQuota(1_000_000);
         const refs = tableRefs(queries);
@@ -2381,7 +2419,7 @@ fn tiedRefs(comptime queries: []const Query) []const bool {
             changed = false;
             for (refs, &tied) |ref, *done| {
                 if (done.* or !schema.carriesSessions(queries[ref.query].sources[ref.source].table)) continue;
-                if (tiesRef(queries, refs, &tied, ref)) {
+                if (tiesRef(queries, refs, &tied, ref, seed)) {
                     done.* = true;
                     changed = true;
                 }
@@ -2392,16 +2430,16 @@ fn tiedRefs(comptime queries: []const Query) []const bool {
     }
 }
 
-fn tiesRef(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: []const bool, comptime ref: Ref) bool {
+fn tiesRef(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: []const bool, comptime ref: Ref, comptime seed: ?usize) bool {
     const query = queries[ref.query];
     for (query.sources, 0..) |source, s| if (source.on) |on| if (source.join != .left or s == ref.source) {
-        for (conjuncts(on)) |term| if (equates(queries, refs, tied, ref, term)) return true;
+        for (conjuncts(on)) |term| if (equates(queries, refs, tied, ref, term, seed)) return true;
     };
-    if (query.where) |where| for (conjuncts(where)) |term| if (equates(queries, refs, tied, ref, term)) return true;
+    if (query.where) |where| for (conjuncts(where)) |term| if (equates(queries, refs, tied, ref, term, seed)) return true;
     return false;
 }
 
-fn equates(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: []const bool, comptime ref: Ref, comptime term: Expr) bool {
+fn equates(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: []const bool, comptime ref: Ref, comptime term: Expr, comptime seed: ?usize) bool {
     if (term != .equality) return false;
     const column = schema.sessionColumns(queries[ref.query].sources[ref.source].table)[0];
     const sides = term.equality.*;
@@ -2410,7 +2448,8 @@ fn equates(comptime queries: []const Query, comptime refs: []const Ref, comptime
         const named = resolve(queries, ref.query, side.column) orelse continue;
         if (named.query != ref.query or named.source != ref.source) continue;
         switch (sides[1 - which]) {
-            .session => return true,
+            .session => if (seed == null) return true,
+            .parameter => |k| if (seed == k) return true,
             .column => |other| {
                 const partner = resolve(queries, ref.query, other) orelse continue;
                 if (partner.query == ref.query and partner.source == ref.source) continue;
@@ -4860,6 +4899,30 @@ test "the per-call loop takes a simple statement or one marked as debt, and name
             "reshape it, or mark it .loop_debt while the loop still needs it: " ++ join,
         comptime loopError(heavy).?,
     );
+}
+
+test "a cohort statement reads and writes only rows tied to one Session, apart from shared content" {
+    const cases = .{
+        .{ .kind = StatementKind.read, .sql = "SELECT turn_id FROM turn WHERE session_ref=?1 AND turn_id=?2", .touches = null },
+        .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.session_ref=t.session_ref AND o.operation_id=t.operation_id WHERE t.session_ref=?1", .touches = null },
+        .{ .kind = StatementKind.read, .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .touches = null },
+        .{ .kind = StatementKind.read, .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .touches = "reads turn without tying it to one Session parameter" },
+        .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND o.session_ref=?2", .touches = "reads turn without tying it to one Session parameter" },
+        .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t WHERE t.session_ref=?1 AND EXISTS (SELECT 1 FROM model_call o WHERE o.operation_id=t.operation_id)", .touches = "reads model_call without tying it to one Session parameter" },
+        .{ .kind = StatementKind.write, .sql = "UPDATE turn SET outcome_at=@now WHERE turn_id=?1 AND session_ref=@session(?2)", .touches = null },
+        .{ .kind = StatementKind.write, .sql = "UPDATE store SET commit_seq=?1 WHERE slot=1", .touches = "writes store, which no Session owns" },
+    };
+    inline for (cases) |case| {
+        const S = struct {
+            pub const kind = case.kind;
+            pub const text = case.sql;
+        };
+        const found = comptime cohortError(S);
+        const touches: ?[]const u8 = case.touches;
+        if (touches) |part| {
+            try std.testing.expect(std.mem.indexOf(u8, found.?, part) != null);
+        } else try std.testing.expectEqual(null, found);
+    }
 }
 
 test "one parameter cannot compare both exact text and content" {
