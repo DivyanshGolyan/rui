@@ -99,8 +99,6 @@ pub const ForeignKey = struct {
     referenced: []const []const u8,
 };
 
-/// Who owns a table's rows. `.sessions` rows belong to the Sessions their references reach (schema.sessionReferences);
-/// every other class names a table no Session owns.
 pub const Class = enum { sessions, interned, config, store };
 
 pub const Table = struct {
@@ -224,66 +222,6 @@ pub const tables = blk: {
     break :blk stamped;
 };
 
-pub const Owner = enum { sessions, parent, interned, config, store };
-
-/// Each table's columns that name a Session: session.session_ref, then every column a reference maps onto one.
-pub const session_references = blk: {
-    @setEvalBranchQuota(200_000);
-    var found: [tables.len][]const []const u8 = @splat(&.{});
-    found[tableAt("session")] = &.{"session_ref"};
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (tables, &found) |table, *columns| for (table.foreign_keys) |key| {
-            const target = found[tableAt(key.references)];
-            for (key.columns, key.referenced) |column, referenced| {
-                if (!named(target, referenced) or named(columns.*, column)) continue;
-                columns.* = columns.* ++ .{column};
-                changed = true;
-            }
-        };
-    }
-    const result = found;
-    break :blk result;
-};
-
-/// Who owns each table's rows: its own Session references, a parent row that has an owner through a reference, or its declared class.
-pub const owners = blk: {
-    @setEvalBranchQuota(200_000);
-    var result: [tables.len]?Owner = @splat(null);
-    for (tables, &result, session_references) |table, *owner, references_| {
-        if (table.class != .sessions) {
-            if (references_.len != 0) @compileError("schema: " ++ table.name ++ " names a Session, so it is class .sessions");
-            owner.* = @field(Owner, @tagName(table.class));
-        } else if (references_.len != 0) owner.* = .sessions;
-    }
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (tables, &result) |table, *owner| if (owner.* == null) for (table.foreign_keys) |key| {
-            const parent = result[tableAt(key.references)] orelse continue;
-            if (parent != .sessions and parent != .parent) continue;
-            owner.* = .parent;
-            changed = true;
-            break;
-        };
-    }
-    var owned: [tables.len]Owner = undefined;
-    for (tables, result, &owned) |table, owner, *each| each.* = owner orelse
-        @compileError("schema: no reference from " ++ table.name ++ " reaches a Session; declare its class");
-    const final = owned;
-    break :blk final;
-};
-
-pub fn tableAt(comptime name: []const u8) usize {
-    for (tables, 0..) |table, at| if (std.mem.eql(u8, table.name, name)) return at;
-    @compileError("schema: no table named " ++ name);
-}
-
-fn named(comptime columns: []const []const u8, comptime column: []const u8) bool {
-    for (columns) |each| if (std.mem.eql(u8, each, column)) return true;
-    return false;
-}
 
 fn hasColumn(comptime table: Table, comptime name: []const u8) bool {
     for (table.columns) |column| if (std.mem.eql(u8, column.name, name)) return true;
@@ -1198,21 +1136,3 @@ test "retry rules render the SQL the store runs, bare or under an alias" {
     );
 }
 
-
-/// One line per table: name, owner, and the columns that name a Session (the owning session_ref first when it has one).
-pub fn renderOwners() []const u8 {
-    comptime {
-        @setEvalBranchQuota(200_000);
-        var text: []const u8 = "";
-        for (tables, owners, session_references) |table, owner, columns| {
-            text = text ++ table.name ++ " " ++ @tagName(owner);
-            for (columns) |column| text = text ++ " " ++ column;
-            text = text ++ "\n";
-        }
-        return text;
-    }
-}
-
-test "every table's owner and Session references match owners.txt: a change to who owns rows shows in review" {
-    try std.testing.expectEqualStrings(@embedFile("owners.txt"), comptime renderOwners());
-}

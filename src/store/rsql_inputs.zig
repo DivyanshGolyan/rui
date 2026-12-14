@@ -3,6 +3,7 @@ const row_value = @import("row_value.zig");
 
 pub const Dialect = catalog.Dialect;
 pub const Table = catalog.Table;
+pub const ForeignKey = catalog.ForeignKey;
 pub const Column = catalog.Column;
 pub const Index = catalog.Index;
 pub const exactText = catalog.exactText;

@@ -1,6 +1,5 @@
 const std = @import("std");
 const statement_inputs = @import("rsql_inputs.zig");
-const catalog = @import("catalog.zig");
 const connection = statement_inputs.connection;
 const change_ring = statement_inputs.change_ring;
 const session_state = statement_inputs.session_state;
@@ -449,14 +448,11 @@ pub fn loopError(comptime S: type) ?[]const u8 {
     }
 }
 
-/// One table a statement touches, and how its rows are pinned to Sessions.
 pub const Touch = struct {
     table: []const u8,
     owner: schema.Owner,
     write: bool,
-    /// Rows match the key list's session per key row: each member's rows only.
     key: bool = false,
-    /// seeds[0]: pinned to an @session(?k); seeds[k]: pinned to Session parameter ?k by the row's owning Session column.
     seeds: [max_parameters + 1]bool = @splat(false),
 
     pub fn pinned(touch: Touch) bool {
@@ -466,7 +462,6 @@ pub const Touch = struct {
     }
 };
 
-/// Every table a statement reads or writes, from its parse and the catalog's owners: the one fact cohort proofs read.
 pub fn footprint(comptime S: type) []const Touch {
     comptime {
         @setEvalBranchQuota(5000 * S.text.len + 1_000_000);
@@ -501,7 +496,6 @@ pub fn footprint(comptime S: type) []const Touch {
     }
 }
 
-/// Members of one cohort share statements only if each touches its own Session's rows of the tables any member writes.
 pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]const u8 {
     comptime {
         const touches = footprint(S);
@@ -517,6 +511,11 @@ pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]co
             }
             if (!inTables(written, touch.table)) return lead ++ "writes " ++ touch.table ++ ", which writes does not name: " ++ shown;
             if (!touch.pinned()) return lead ++ "names two Sessions: " ++ shown;
+            const own = for (touch.seeds, 0..) |seed, k| (if (seed) break k) else unreachable;
+            for (touches[1..]) |read| {
+                if (!inTables(written, read.table) or read.seeds[0] or read.seeds[own]) continue;
+                return lead ++ "reads " ++ read.table ++ " beyond its own Session's rows: " ++ shown;
+            }
             return null;
         }
         const lead = "rsql: another cohort member may write this table, so a member reads only its own Session's rows of it, and this statement ";
@@ -540,7 +539,6 @@ fn inTables(comptime tables: []const []const u8, comptime table: []const u8) boo
 
 const Ties = struct { pinned: []const bool, keyed: []const bool };
 
-/// Which table references the seed pins by their owning Session column, directly or through a parent row's reference.
 fn ownerTies(comptime queries: []const Query, comptime refs: []const Ref, comptime seed: ?usize) Ties {
     comptime {
         var pinned: [refs.len]bool = @splat(false);
@@ -624,7 +622,6 @@ fn ownerEquates(comptime queries: []const Query, comptime refs: []const Ref, com
     return tie;
 }
 
-/// A row a parent owns is pinned when every column of one of its references equals the referenced column of a pinned parent row.
 fn parentTie(comptime queries: []const Query, comptime refs: []const Ref, comptime pinned: []const bool, comptime keyed: []const bool, comptime ref: Ref) Tie {
     const query = queries[ref.query];
     const table = query.sources[ref.source].table;
@@ -866,22 +863,91 @@ pub const schema = struct {
     pub const indexes = statement_inputs.indexes;
     pub const mysqlCanForceIndex = statement_inputs.mysqlCanForceIndex;
 
-    pub const Owner = catalog.Owner;
+    pub const Owner = enum { sessions, parent, interned, config, store };
 
-    pub fn ownerOf(comptime table: []const u8) Owner {
-        return comptime catalog.owners[catalog.tableAt(table)];
+    pub const session_references = blk: {
+        @setEvalBranchQuota(200_000);
+        var found: [tables.len][]const []const u8 = @splat(&.{});
+        found[tableAt("session")] = &.{"session_ref"};
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (tables, &found) |table, *columns| for (table.foreign_keys) |key| {
+                const target = found[tableAt(key.references)];
+                for (key.columns, key.referenced) |column, referenced| {
+                    if (!named(target, referenced) or named(columns.*, column)) continue;
+                    columns.* = columns.* ++ .{column};
+                    changed = true;
+                }
+            };
+        }
+        const result = found;
+        break :blk result;
+    };
+
+    pub const owners = blk: {
+        @setEvalBranchQuota(200_000);
+        var result: [tables.len]?Owner = @splat(null);
+        for (tables, &result, session_references) |table, *owner, references_| {
+            if (table.class != .sessions) {
+                if (references_.len != 0) @compileError("schema: " ++ table.name ++ " names a Session, so it is class .sessions");
+                owner.* = @field(Owner, @tagName(table.class));
+            } else if (references_.len != 0) owner.* = .sessions;
+        }
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (tables, &result) |table, *owner| if (owner.* == null) for (table.foreign_keys) |key| {
+                const parent = result[tableAt(key.references)] orelse continue;
+                if (parent != .sessions and parent != .parent) continue;
+                owner.* = .parent;
+                changed = true;
+                break;
+            };
+        }
+        var owned: [tables.len]Owner = undefined;
+        for (tables, result, &owned) |table, owner, *each| each.* = owner orelse
+            @compileError("schema: no reference from " ++ table.name ++ " reaches a Session; declare its class");
+        const final = owned;
+        break :blk final;
+    };
+
+    fn tableAt(comptime name: []const u8) usize {
+        for (tables, 0..) |table, at| if (std.mem.eql(u8, table.name, name)) return at;
+        @compileError("schema: no table named " ++ name);
     }
 
-    /// The Session that owns a row: its session_ref reference. A table whose references name Sessions only as links has none.
+    fn named(comptime columns: []const []const u8, comptime column: []const u8) bool {
+        for (columns) |each| if (std.mem.eql(u8, each, column)) return true;
+        return false;
+    }
+
+    fn renderOwners() []const u8 {
+        comptime {
+            @setEvalBranchQuota(200_000);
+            var text: []const u8 = "";
+            for (tables, owners, session_references) |table, owner, columns| {
+                text = text ++ table.name ++ " " ++ @tagName(owner);
+                for (columns) |column| text = text ++ " " ++ column;
+                text = text ++ "\n";
+            }
+            return text;
+        }
+    }
+
+    pub fn ownerOf(comptime table: []const u8) Owner {
+        return comptime owners[tableAt(table)];
+    }
+
     pub fn owningColumn(comptime table: []const u8) ?[]const u8 {
         comptime {
-            for (catalog.session_references[catalog.tableAt(table)]) |column| if (std.mem.eql(u8, column, "session_ref")) return column;
+            for (session_references[tableAt(table)]) |column| if (std.mem.eql(u8, column, "session_ref")) return column;
             return null;
         }
     }
 
-    pub fn referencesOf(comptime table: []const u8) []const catalog.ForeignKey {
-        return comptime catalog.tables[catalog.tableAt(table)].foreign_keys;
+    pub fn referencesOf(comptime table: []const u8) []const statement_inputs.ForeignKey {
+        return comptime tables[tableAt(table)].foreign_keys;
     }
 
     pub fn carriesSessions(comptime table: []const u8) bool {
@@ -4091,6 +4157,7 @@ test "the checker rejects entries rendered with different provider slots or stam
 }
 
 test "tableDigest moves with every field of a table, a column and an index, and with the table's indexes" {
+    const catalog = @import("catalog.zig");
     const fixture = struct {
         const column: catalog.Column = .{
             .name = "c",
@@ -5202,6 +5269,30 @@ test "a cohort member neither writes nor reads a table whose rows name Sessions 
         const found = comptime cohortError(S, written);
         try std.testing.expect(std.mem.indexOf(u8, found.?, case.touches) != null);
     }
+}
+
+test "a cohort member's write reads only its own Session's rows of written tables, never through the key list" {
+    const written: []const []const u8 = &.{ "turn", "session_state" };
+    const cases = .{
+        .{ .sql = "UPDATE turn SET outcome_at=(SELECT next_position FROM session_state x WHERE x.session_ref=@session(?1)) WHERE turn_id=?2 AND session_ref=@session(?1)", .touches = null },
+        .{ .sql = "UPDATE turn SET outcome_at=(SELECT max(x.next_position) FROM @keys(?3) k JOIN session_state x ON x.session_ref=k.session) WHERE turn_id=?2 AND session_ref=@session(?1)", .touches = "reads session_state beyond its own Session's rows" },
+        .{ .sql = "UPDATE turn SET outcome_at=(SELECT max(next_position) FROM session_state) WHERE turn_id=?2 AND session_ref=@session(?1)", .touches = "reads session_state beyond its own Session's rows" },
+    };
+    inline for (cases) |case| {
+        const S = struct {
+            pub const kind = StatementKind.write;
+            pub const text = case.sql;
+        };
+        const found = comptime cohortError(S, written);
+        const touches: ?[]const u8 = case.touches;
+        if (touches) |part| {
+            try std.testing.expect(std.mem.indexOf(u8, found.?, part) != null);
+        } else try std.testing.expectEqual(null, found);
+    }
+}
+
+test "every table's owner and Session references match owners.txt: a change to who owns rows shows in review" {
+    try std.testing.expectEqualStrings(@embedFile("owners.txt"), comptime schema.renderOwners());
 }
 
 test "one parameter cannot compare both exact text and content" {
