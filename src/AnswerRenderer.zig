@@ -764,7 +764,7 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
                 .reject => return self.dropLink(byte),
                 .end => true,
             };
-            if (self.adjacent.step(&self.inline_link, @intCast(self.link_len), input, delimiter)) |end| {
+            if (self.adjacent.step(&self.inline_link, self.held[0..self.link_len], input, delimiter)) |end| {
                 try self.finishBare(end);
                 return self.prose(byte);
             }
@@ -792,7 +792,7 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
             _ = self.inline_state.step(.{ .literal_byte = byte }, "");
             return self.safe(byte);
         },
-        .markdown => switch (self.inline_link.step(@intCast(self.link_len), input)) {
+        .markdown => switch (self.inline_link.step(self.held[0..self.link_len], input)) {
             .hold => |hold| if (self.link_len == self.held.len and hold == .literal_at_limit) {
                 try self.literalLink(.end);
                 return self.prose(byte);
@@ -2418,4 +2418,22 @@ test "local file URI rejects authorities, ambiguous paths and unsafe escapes" {
         const markdown = "[x](" ++ uri ++ ")";
         try expectRendered(markdown, markdown);
     }
+}
+
+test "nested angle links follow inner link priority outside images and code" {
+    const outer = "file:///outer";
+    inline for (.{ "https://a.example", "file:///tmp/inner%20link", "http://[::1]:8080/index" }) |address| {
+        const angle = "<" ++ address ++ ">";
+        const inner = comptime linked(address, address);
+        const tail = "](" ++ comptime linked(outer, "/outer") ++ ")";
+        try expectRendered("[see " ++ angle ++ "](/outer)", "[see " ++ inner ++ tail);
+        try expectRendered("**[see " ++ angle ++ "](/outer)**", "\x1b[1m[see " ++ TerminalText.link_open ++ address ++ TerminalText.link_end ++ "\x1b[0m\x1b[1m\x1b[4m" ++ address ++ "\x1b[0m\x1b[1m" ++ TerminalText.link_close ++ "](/outer)\x1b[0m");
+        try expectRendered("[see `unclosed " ++ angle ++ "](/outer)", "[see `unclosed " ++ inner ++ tail);
+        try expectRendered("![see " ++ angle ++ "](/image)", "see " ++ angle);
+        try expectRendered("[![see " ++ angle ++ "](/image)](/outer)", comptime linked(outer, "see " ++ angle));
+        try expectRendered("[![see " ++ angle ++ "] z](/outer)", "[![see " ++ inner ++ "] z" ++ tail);
+        try expectRendered("[\\" ++ angle ++ "](/outer)", comptime linked(outer, "\\" ++ angle));
+        try expectRendered("[`" ++ angle ++ "`](/outer)", TerminalText.link_open ++ outer ++ TerminalText.link_end ++ "\x1b[4m\x1b[0m\x1b[4m\x1b[94m" ++ angle ++ "\x1b[0m\x1b[4m\x1b[0m" ++ TerminalText.link_close);
+    }
+    try expectRendered("[see <file://host/a>](/outer)", comptime linked(outer, "see <file://host/a>"));
 }

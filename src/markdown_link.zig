@@ -34,7 +34,8 @@ pub const Parser = struct {
         };
     }
 
-    pub fn step(self: *Parser, offset: u16, input: Input) Outcome {
+    pub fn step(self: *Parser, retained: []const u8, input: Input) Outcome {
+        const offset: u16 = @intCast(retained.len);
         const byte = input.byte;
         const in_label = self.inLabel();
         if (in_label and byte == '`') {
@@ -77,7 +78,8 @@ pub const Parser = struct {
                 }
             },
         }
-        switch (self.label.push(byte)) {
+        switch (self.label.push(retained, byte)) {
+            .autolink => if (self.label.settlePending(.link, self.kind)) return .reject,
             .hold => {},
             .reject => return .reject,
             .close_root => {
@@ -117,19 +119,30 @@ const Label = struct {
     depth: u7 = 0,
     image_levels: u64 = 0,
     pending_links: u64 = 0,
+    angle_start: ?u16 = null,
     image_marker: bool = false,
     code: Code = .{},
     escaped: bool = false,
     literal_ticks: bool = false,
 
-    const Result = union(enum) { hold, close_root, close_nested: Parser.Kind, reject };
+    const Result = union(enum) { hold, autolink, close_root, close_nested: Parser.Kind, reject };
 
     fn useCodeLookahead(self: *Label, suffix: []const u8) void {
         if (self.code.active() or self.escaped or self.literal_ticks) return;
         self.literal_ticks = Code.matchingEnd(suffix) == null;
     }
 
-    fn push(self: *Label, byte: u8) Result {
+    fn push(self: *Label, retained: []const u8, byte: u8) Result {
+        if (self.angle_start) |start| switch (angleByte(retained[start..], byte)) {
+            .hold => {},
+            .reject => self.angle_start = null,
+            .match => {
+                self.angle_start = null;
+                self.image_marker = false;
+                self.escaped = false;
+                return .autolink;
+            },
+        };
         if (self.literal_ticks and byte == '`') return .hold;
         self.literal_ticks = false;
         if (byte == '`' and !self.escaped) {
@@ -145,6 +158,7 @@ const Label = struct {
         self.image_marker = !escaped and byte == '!';
         if (escaped) return .hold;
         switch (byte) {
+            '<' => self.angle_start = @intCast(retained.len + 1),
             '[' => {
                 if (self.depth == 64) return .reject;
                 const bit: u64 = @as(u64, 1) << @as(u6, @intCast(self.depth));
@@ -335,9 +349,10 @@ pub const Adjacent = struct {
     label: ?u16 = null,
     boundary: ?u16 = null,
 
-    pub fn step(self: *Adjacent, parser: *Parser, offset: u16, input: Input, delimiter: bool) ?u16 {
+    pub fn step(self: *Adjacent, parser: *Parser, retained: []const u8, input: Input, delimiter: bool) ?u16 {
+        const offset: u16 = @intCast(retained.len);
         if (self.label) |start| {
-            switch (parser.step(offset - start, input)) {
+            switch (parser.step(retained[start..], input)) {
                 .match => return start,
                 .hold => {
                     if (delimiter and self.boundary == null) self.boundary = offset;
@@ -387,7 +402,7 @@ pub fn scan(bytes: []const u8, usage: Parser.Usage, final: bool) Scan {
     }
     var parser = Parser.start(bytes[0], usage) orelse return .rejected;
     for (bytes[1..], 1..) |byte, offset| {
-        switch (parser.step(@intCast(offset), .{ .byte = byte, .suffix = if (final) bytes[offset..] else null })) {
+        switch (parser.step(bytes[0..offset], .{ .byte = byte, .suffix = if (final) bytes[offset..] else null })) {
             .hold => {},
             .reject => return .rejected,
             .match => |matched| return .{ .matched = .{
@@ -501,7 +516,7 @@ test "inline link transitions preserve destination and ancestry decisions" {
     for (cases) |case| {
         var parser = Parser.start(case.input[0], case.usage).?;
         for (case.input[1..], 1..) |byte, offset| {
-            switch (parser.step(@intCast(offset), .{ .byte = byte })) {
+            switch (parser.step(case.input[0..offset], .{ .byte = byte })) {
                 .hold => try std.testing.expect(offset + 1 < case.input.len),
                 .reject => {
                     try std.testing.expectEqual(null, case.label);
@@ -528,7 +543,7 @@ test "inline link recovery uses bounded lookahead once" {
     for (cases) |case| {
         var parser = Parser.start(case.input[0], .top_level).?;
         for (case.input[1..], 1..) |byte, offset| {
-            try std.testing.expect(parser.step(@intCast(offset), .{ .byte = byte }) == .hold);
+            try std.testing.expect(parser.step(case.input[0..offset], .{ .byte = byte }) == .hold);
         }
         try std.testing.expectEqual(case.outcome, parser.finish(case.input, false));
         try std.testing.expectEqual(if (case.outcome == .lookahead) .bare_web else case.outcome, parser.finish(case.input, true));
