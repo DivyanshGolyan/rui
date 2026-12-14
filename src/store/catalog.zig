@@ -99,8 +99,13 @@ pub const ForeignKey = struct {
     referenced: []const []const u8,
 };
 
+/// Who owns a table's rows. `.sessions` rows belong to the Sessions their references reach (schema.sessionReferences);
+/// every other class names a table no Session owns.
+pub const Class = enum { sessions, interned, config, store };
+
 pub const Table = struct {
     name: []const u8,
+    class: Class = .sessions,
     columns: []const Column,
     primary_key: []const []const u8,
     uniques: []const []const []const u8 = &.{},
@@ -219,6 +224,67 @@ pub const tables = blk: {
     break :blk stamped;
 };
 
+pub const Owner = enum { sessions, parent, interned, config, store };
+
+/// Each table's columns that name a Session: session.session_ref, then every column a reference maps onto one.
+pub const session_references = blk: {
+    @setEvalBranchQuota(200_000);
+    var found: [tables.len][]const []const u8 = @splat(&.{});
+    found[tableAt("session")] = &.{"session_ref"};
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (tables, &found) |table, *columns| for (table.foreign_keys) |key| {
+            const target = found[tableAt(key.references)];
+            for (key.columns, key.referenced) |column, referenced| {
+                if (!named(target, referenced) or named(columns.*, column)) continue;
+                columns.* = columns.* ++ .{column};
+                changed = true;
+            }
+        };
+    }
+    const result = found;
+    break :blk result;
+};
+
+/// Who owns each table's rows: its own Session references, a parent row that has an owner through a reference, or its declared class.
+pub const owners = blk: {
+    @setEvalBranchQuota(200_000);
+    var result: [tables.len]?Owner = @splat(null);
+    for (tables, &result, session_references) |table, *owner, references_| {
+        if (table.class != .sessions) {
+            if (references_.len != 0) @compileError("schema: " ++ table.name ++ " names a Session, so it is class .sessions");
+            owner.* = @field(Owner, @tagName(table.class));
+        } else if (references_.len != 0) owner.* = .sessions;
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (tables, &result) |table, *owner| if (owner.* == null) for (table.foreign_keys) |key| {
+            const parent = result[tableAt(key.references)] orelse continue;
+            if (parent != .sessions and parent != .parent) continue;
+            owner.* = .parent;
+            changed = true;
+            break;
+        };
+    }
+    var owned: [tables.len]Owner = undefined;
+    for (tables, result, &owned) |table, owner, *each| each.* = owner orelse
+        @compileError("schema: no reference from " ++ table.name ++ " reaches a Session; declare its class");
+    const final = owned;
+    break :blk final;
+};
+
+pub fn tableAt(comptime name: []const u8) usize {
+    for (tables, 0..) |table, at| if (std.mem.eql(u8, table.name, name)) return at;
+    @compileError("schema: no table named " ++ name);
+}
+
+fn named(comptime columns: []const []const u8, comptime column: []const u8) bool {
+    for (columns) |each| if (std.mem.eql(u8, each, column)) return true;
+    return false;
+}
+
 fn hasColumn(comptime table: Table, comptime name: []const u8) bool {
     for (table.columns) |column| if (std.mem.eql(u8, column.name, name)) return true;
     return false;
@@ -238,6 +304,7 @@ const written_tables = blk: {
     break :blk [_]Table{
         .{
             .name = "store",
+            .class = .store,
             .columns = store_columns,
             .primary_key = &.{"slot"},
             .foreign_keys = &.{
@@ -246,6 +313,7 @@ const written_tables = blk: {
         },
         .{
             .name = "content",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "content_id", .type = .int },
                 .{ .name = "digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
@@ -260,6 +328,7 @@ const written_tables = blk: {
         },
         .{
             .name = "content_chunk",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "content_id", .type = .int },
                 .{ .name = "chunk_index", .type = .int, .range = .{ .min = 0 } },
@@ -271,6 +340,7 @@ const written_tables = blk: {
         },
         .{
             .name = "content_part",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "content_id", .type = .int },
                 .{ .name = "ordinal", .type = .int, .range = .{ .min = 0 } },
@@ -285,6 +355,7 @@ const written_tables = blk: {
         },
         .{
             .name = "tool_record",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "tool_record_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "name", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
@@ -327,6 +398,7 @@ const written_tables = blk: {
         },
         .{
             .name = "tool_set",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
@@ -338,6 +410,7 @@ const written_tables = blk: {
         },
         .{
             .name = "tool_set_member",
+            .class = .interned,
             .columns = &.{
                 .{ .name = "tool_set_id", .type = .int },
                 .{ .name = "ordinal", .type = .int, .range = .{ .min = 0 } },
@@ -352,6 +425,7 @@ const written_tables = blk: {
         },
         .{
             .name = "model_fact",
+            .class = .config,
             .columns = &.{
                 .{ .name = "model_id", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
                 .{ .name = "context_window", .type = .int, .nullable = true },
@@ -463,6 +537,7 @@ const written_tables = blk: {
                 .{ .name = "first_parts_position", .type = .int, .default = "0", .range = .{ .min = 0 }, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
+            .foreign_keys = &.{references("session_ref", "session", session_reference)},
         },
         .{
             .name = "command",
@@ -901,6 +976,7 @@ const written_tables = blk: {
             },
             .primary_key = &.{ "operation_id", "item_ordinal", "part_ordinal" },
             .foreign_keys = &.{
+                references("operation_id", "model_call", &.{"operation_id"}),
                 references("text_content_id", "content", content_reference),
                 references("extras_content_id", "content", content_reference),
             },
@@ -918,6 +994,7 @@ const written_tables = blk: {
                 .{ .name = "item_parts", .text_role = .content, .type = .{ .text = .{ .min = 2, .max = 4096 } } },
             },
             .primary_key = &.{ "operation_id", "item_ordinal", "first_ordinal" },
+            .foreign_keys = &.{references("operation_id", "model_call", &.{"operation_id"})},
             .without_rowid = true,
         },
         .{
@@ -1119,4 +1196,23 @@ test "retry rules render the SQL the store runs, bare or under an alias" {
         std.fmt.comptimePrint("o.resolved_at=0 AND o.retry_due_at_ms=0 AND o.attempt_ordinal={d}", .{max}),
         comptime r.render(retryExhausted("o")),
     );
+}
+
+
+/// One line per table: name, owner, and the columns that name a Session (the owning session_ref first when it has one).
+pub fn renderOwners() []const u8 {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        var text: []const u8 = "";
+        for (tables, owners, session_references) |table, owner, columns| {
+            text = text ++ table.name ++ " " ++ @tagName(owner);
+            for (columns) |column| text = text ++ " " ++ column;
+            text = text ++ "\n";
+        }
+        return text;
+    }
+}
+
+test "every table's owner and Session references match owners.txt: a change to who owns rows shows in review" {
+    try std.testing.expectEqualStrings(@embedFile("owners.txt"), comptime renderOwners());
 }

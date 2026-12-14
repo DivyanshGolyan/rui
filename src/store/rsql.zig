@@ -1,5 +1,6 @@
 const std = @import("std");
 const statement_inputs = @import("rsql_inputs.zig");
+const catalog = @import("catalog.zig");
 const connection = statement_inputs.connection;
 const change_ring = statement_inputs.change_ring;
 const session_state = statement_inputs.session_state;
@@ -448,34 +449,87 @@ pub fn loopError(comptime S: type) ?[]const u8 {
     }
 }
 
-pub const cohort_shared_tables = [_][]const u8{ "content", "content_chunk" };
+/// One table a statement touches, and how its rows are pinned to Sessions.
+pub const Touch = struct {
+    table: []const u8,
+    owner: schema.Owner,
+    write: bool,
+    /// Rows match the key list's session per key row: each member's rows only.
+    key: bool = false,
+    /// seeds[0]: pinned to an @session(?k); seeds[k]: pinned to Session parameter ?k by the row's owning Session column.
+    seeds: [max_parameters + 1]bool = @splat(false),
 
-pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]const u8 {
+    pub fn pinned(touch: Touch) bool {
+        if (touch.key) return true;
+        for (touch.seeds) |seed| if (seed) return true;
+        return false;
+    }
+};
+
+/// Every table a statement reads or writes, from its parse and the catalog's owners: the one fact cohort proofs read.
+pub fn footprint(comptime S: type) []const Touch {
     comptime {
         @setEvalBranchQuota(5000 * S.text.len + 1_000_000);
         const parsed = switch (parse(S.text)) {
-            .refused => |message| return message,
+            .refused => |message| @compileError(message),
             .accepted => |accepted_parse| accepted_parse,
         };
+        const refs = tableRefs(parsed.queries);
+        var touches: [refs.len]Touch = undefined;
+        const target = if (S.kind == .write) targetOf(S.text) else "";
+        for (refs, &touches) |ref, *touch| {
+            const table = parsed.queries[ref.query].sources[ref.source].table;
+            touch.* = .{ .table = table, .owner = schema.ownerOf(table), .write = false };
+        }
+        for (0..max_parameters + 1) |seed| {
+            if (seed != 0 and parsed.uses[seed - 1] == 0) continue;
+            const tied = ownerTies(parsed.queries, refs, if (seed == 0) null else seed);
+            for (&touches, tied.pinned, tied.keyed) |*touch, pinned, keyed| {
+                touch.seeds[seed] = touch.seeds[seed] or pinned;
+                touch.key = touch.key or keyed;
+            }
+        }
+        var result: []const Touch = &touches;
+        if (S.kind == .write) {
+            var written: Touch = .{ .table = target, .owner = schema.ownerOf(target), .write = true };
+            const named = distinct(parsed.sessions);
+            if (named.len == 1) written.seeds[named[0]] = true;
+            result = .{written} ++ result;
+        }
+        const final = result[0..result.len].*;
+        return &final;
+    }
+}
+
+/// Members of one cohort share statements only if each touches its own Session's rows of the tables any member writes.
+pub fn cohortError(comptime S: type, comptime written: []const []const u8) ?[]const u8 {
+    comptime {
+        const touches = footprint(S);
         const shown = if (S.text.len > 160) S.text[0..160] ++ "..." else S.text;
         if (S.kind == .write) {
             const lead = "rsql: a cohort member writes only its own Session's rows of the tables it names in writes, and this statement ";
-            const table = targetOf(S.text);
-            if (!schema.carriesSessions(table)) {
-                for (cohort_shared_tables) |shared| if (std.mem.eql(u8, shared, table)) return null;
-                return lead ++ "writes " ++ table ++ ", which no Session owns: " ++ shown;
+            const touch = touches[0];
+            switch (touch.owner) {
+                .interned => return null,
+                .store, .config => return lead ++ "writes " ++ touch.table ++ ", which no Session owns: " ++ shown,
+                .parent => return lead ++ "writes " ++ touch.table ++ ", whose rows a parent row owns: " ++ shown,
+                .sessions => if (schema.owningColumn(touch.table) == null) return lead ++ "writes " ++ touch.table ++ ", whose rows name Sessions but no one Session owns: " ++ shown,
             }
-            if (!inTables(written, table)) return lead ++ "writes " ++ table ++ ", which writes does not name: " ++ shown;
-            if (distinct(parsed.sessions).len != 1) return lead ++ "names two Sessions: " ++ shown;
+            if (!inTables(written, touch.table)) return lead ++ "writes " ++ touch.table ++ ", which writes does not name: " ++ shown;
+            if (!touch.pinned()) return lead ++ "names two Sessions: " ++ shown;
             return null;
         }
         const lead = "rsql: another cohort member may write this table, so a member reads only its own Session's rows of it, and this statement ";
-        const refs = tableRefs(parsed.queries);
-        var untied = firstUntied(parsed.queries, refs, null, written) orelse return null;
-        for (1..max_parameters + 1) |k| {
-            if (parsed.uses[k - 1] != 0) untied = firstUntied(parsed.queries, refs, tiedRefs(parsed.queries, k), written) orelse return null;
+        var shared: [max_parameters + 1]bool = @splat(true);
+        shared[0] = false;
+        var first: ?[]const u8 = null;
+        for (touches) |touch| {
+            if (!inTables(written, touch.table) or touch.key) continue;
+            for (&shared, touch.seeds) |*each, seed| each.* = each.* and seed;
+            first = first orelse touch.table;
+            for (shared) |each| (if (each) break) else return lead ++ "reads " ++ touch.table ++ " without tying it to one Session parameter: " ++ shown;
         }
-        return lead ++ "reads " ++ untied ++ " without tying it to one Session parameter: " ++ shown;
+        return null;
     }
 }
 
@@ -484,13 +538,144 @@ fn inTables(comptime tables: []const []const u8, comptime table: []const u8) boo
     return false;
 }
 
-fn firstUntied(comptime queries: []const Query, comptime refs: []const Ref, comptime tied: ?[]const bool, comptime written: []const []const u8) ?[]const u8 {
-    for (refs, 0..) |ref, at| {
-        const source = queries[ref.query].sources[ref.source];
-        if (source.defined or !schema.carriesSessions(source.table) or !inTables(written, source.table)) continue;
-        if (tied == null or !tied.?[at]) return source.table;
+const Ties = struct { pinned: []const bool, keyed: []const bool };
+
+/// Which table references the seed pins by their owning Session column, directly or through a parent row's reference.
+fn ownerTies(comptime queries: []const Query, comptime refs: []const Ref, comptime seed: ?usize) Ties {
+    comptime {
+        var pinned: [refs.len]bool = @splat(false);
+        var keyed: [refs.len]bool = @splat(false);
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (refs, &pinned, &keyed) |ref, *pin, *key| {
+                if (pin.* and key.*) continue;
+                const found = ownerTie(queries, refs, &pinned, &keyed, ref, seed);
+                if (found.pinned and !pin.*) {
+                    pin.* = true;
+                    changed = true;
+                }
+                if (found.keyed and !key.*) {
+                    key.* = true;
+                    changed = true;
+                }
+            }
+        }
+        const p = pinned;
+        const k = keyed;
+        return .{ .pinned = &p, .keyed = &k };
     }
-    return null;
+}
+
+const Tie = struct { pinned: bool = false, keyed: bool = false };
+
+fn ownerTie(comptime queries: []const Query, comptime refs: []const Ref, comptime pinned: []const bool, comptime keyed: []const bool, comptime ref: Ref, comptime seed: ?usize) Tie {
+    const query = queries[ref.query];
+    var tie: Tie = .{};
+    for (query.sources, 0..) |source, s| if (source.on) |on| if (source.join != .left or s == ref.source) {
+        for (conjuncts(on)) |term| tie = merged(tie, ownerEquates(queries, refs, pinned, keyed, ref, term, seed));
+    };
+    if (query.where) |where| for (conjuncts(where)) |term| {
+        tie = merged(tie, ownerEquates(queries, refs, pinned, keyed, ref, term, seed));
+    };
+    const table = query.sources[ref.source].table;
+    if (schema.ownerOf(table) == .parent) tie = merged(tie, parentTie(queries, refs, pinned, keyed, ref));
+    return tie;
+}
+
+fn merged(a: Tie, b: Tie) Tie {
+    return .{ .pinned = a.pinned or b.pinned, .keyed = a.keyed or b.keyed };
+}
+
+fn ownerEquates(comptime queries: []const Query, comptime refs: []const Ref, comptime pinned: []const bool, comptime keyed: []const bool, comptime ref: Ref, comptime term: Expr, comptime seed: ?usize) Tie {
+    if (term != .equality) return .{};
+    const owning = schema.owningColumn(queries[ref.query].sources[ref.source].table) orelse return .{};
+    const sides = term.equality.*;
+    var tie: Tie = .{};
+    for (sides, 0..) |side, which| {
+        if (side != .column or !std.mem.eql(u8, side.column.name, owning)) continue;
+        const named = resolve(queries, ref.query, side.column) orelse continue;
+        if (named.query != ref.query or named.source != ref.source) continue;
+        switch (sides[1 - which]) {
+            .session => if (seed == null) {
+                tie.pinned = true;
+            },
+            .parameter => |k| if (seed == k) {
+                tie.pinned = true;
+            },
+            .column => |other| {
+                const partner = resolve(queries, ref.query, other) orelse continue;
+                if (partner.query == ref.query and partner.source == ref.source) continue;
+                const source = queries[partner.query].sources[partner.source];
+                if (std.mem.eql(u8, source.table, "@keys")) {
+                    if (std.mem.eql(u8, other.name, "session")) tie.keyed = true;
+                    continue;
+                }
+                if (source.defined) continue;
+                const theirs = schema.owningColumn(source.table) orelse continue;
+                if (!std.mem.eql(u8, other.name, theirs)) continue;
+                const at = refIndex(refs, partner);
+                tie.pinned = tie.pinned or pinned[at];
+                tie.keyed = tie.keyed or keyed[at];
+            },
+            else => {},
+        }
+    }
+    return tie;
+}
+
+/// A row a parent owns is pinned when every column of one of its references equals the referenced column of a pinned parent row.
+fn parentTie(comptime queries: []const Query, comptime refs: []const Ref, comptime pinned: []const bool, comptime keyed: []const bool, comptime ref: Ref) Tie {
+    const query = queries[ref.query];
+    const table = query.sources[ref.source].table;
+    var tie: Tie = .{};
+    for (schema.referencesOf(table)) |key| {
+        if (schema.ownerOf(key.references) != .sessions and schema.ownerOf(key.references) != .parent) continue;
+        for (refs, 0..) |partner, at| {
+            if (partner.query != ref.query and !visible(queries, ref.query, partner.query)) continue;
+            if (queries[partner.query].sources[partner.source].table.len == 0 or !std.mem.eql(u8, queries[partner.query].sources[partner.source].table, key.references)) continue;
+            if (!pinned[at] and !keyed[at]) continue;
+            const all = for (key.columns, key.referenced) |column, referenced| {
+                if (!joinsOn(queries, ref, column, partner, referenced)) break false;
+            } else true;
+            if (!all) continue;
+            tie.pinned = tie.pinned or pinned[at];
+            tie.keyed = tie.keyed or keyed[at];
+        }
+    }
+    return tie;
+}
+
+fn visible(comptime queries: []const Query, comptime from: usize, comptime to: usize) bool {
+    var at: ?usize = from;
+    while (at) |index| {
+        if (index == to) return true;
+        at = if (queries[index].parent) |parent| queryAt(queries, parent) else null;
+    }
+    return false;
+}
+
+fn joinsOn(comptime queries: []const Query, comptime ref: Ref, comptime column: []const u8, comptime partner: Ref, comptime referenced: []const u8) bool {
+    const query = queries[ref.query];
+    var terms: []const Expr = &.{};
+    for (query.sources) |source| if (source.on) |on| {
+        terms = terms ++ conjuncts(on);
+    };
+    if (query.where) |where| terms = terms ++ conjuncts(where);
+    for (terms) |term| {
+        if (term != .equality) continue;
+        const sides = term.equality.*;
+        if (sides[0] != .column or sides[1] != .column) continue;
+        for (0..2) |which| {
+            const mine = sides[which].column;
+            const theirs = sides[1 - which].column;
+            if (!std.mem.eql(u8, mine.name, column) or !std.mem.eql(u8, theirs.name, referenced)) continue;
+            const a = resolve(queries, ref.query, mine) orelse continue;
+            const b = resolve(queries, ref.query, theirs) orelse continue;
+            if (a.query == ref.query and a.source == ref.source and b.query == partner.query and b.source == partner.source) return true;
+        }
+    }
+    return false;
 }
 
 pub fn targetOf(comptime sql: []const u8) []const u8 {
@@ -680,6 +865,24 @@ pub const schema = struct {
     pub const tables = statement_inputs.tables;
     pub const indexes = statement_inputs.indexes;
     pub const mysqlCanForceIndex = statement_inputs.mysqlCanForceIndex;
+
+    pub const Owner = catalog.Owner;
+
+    pub fn ownerOf(comptime table: []const u8) Owner {
+        return comptime catalog.owners[catalog.tableAt(table)];
+    }
+
+    /// The Session that owns a row: its session_ref reference. A table whose references name Sessions only as links has none.
+    pub fn owningColumn(comptime table: []const u8) ?[]const u8 {
+        comptime {
+            for (catalog.session_references[catalog.tableAt(table)]) |column| if (std.mem.eql(u8, column, "session_ref")) return column;
+            return null;
+        }
+    }
+
+    pub fn referencesOf(comptime table: []const u8) []const catalog.ForeignKey {
+        return comptime catalog.tables[catalog.tableAt(table)].foreign_keys;
+    }
 
     pub fn carriesSessions(comptime table: []const u8) bool {
         return comptime session_ownership.get(table) orelse @compileError("schema: no table named " ++ table);
@@ -2476,10 +2679,6 @@ fn equates(comptime queries: []const Query, comptime refs: []const Ref, comptime
                 const partner = resolve(queries, ref.query, other) orelse continue;
                 if (partner.query == ref.query and partner.source == ref.source) continue;
                 const source = queries[partner.query].sources[partner.source];
-                if (std.mem.eql(u8, source.table, "@keys")) {
-                    if (std.mem.eql(u8, other.name, "session")) return true;
-                    continue;
-                }
                 if (source.defined or !schema.carriesSessions(source.table)) continue;
                 if (std.mem.eql(u8, other.name, schema.sessionColumns(source.table)[0]) and tied[refIndex(refs, partner)]) return true;
             },
@@ -3892,7 +4091,6 @@ test "the checker rejects entries rendered with different provider slots or stam
 }
 
 test "tableDigest moves with every field of a table, a column and an index, and with the table's indexes" {
-    const catalog = @import("catalog.zig");
     const fixture = struct {
         const column: catalog.Column = .{
             .name = "c",
@@ -4944,7 +5142,7 @@ test "a cohort member writes only its own Session's rows of the tables it names,
         .{ .kind = StatementKind.read, .sql = "SELECT action_id FROM action_operation WHERE action_id=?1", .touches = null },
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN command c ON c.action_id=?2 WHERE t.session_ref=?1", .touches = null },
         .{ .kind = StatementKind.read, .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .touches = "reads turn without tying it to one Session parameter" },
-        .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND o.session_ref=?2", .touches = "reads turn without tying it to one Session parameter" },
+        .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND o.session_ref=?2", .touches = "without tying it to one Session parameter" },
         .{ .kind = StatementKind.read, .sql = "SELECT t.turn_id FROM turn t WHERE t.session_ref=?1 AND EXISTS (SELECT 1 FROM model_call o WHERE o.operation_id=t.operation_id)", .touches = "reads model_call without tying it to one Session parameter" },
         .{ .kind = StatementKind.read, .sql = "SELECT next_position FROM session_state WHERE next_position>?1", .touches = "reads session_state without tying it to one Session parameter" },
         .{ .kind = StatementKind.read, .sql = "SELECT k.id,t.turn_id FROM @keys(?1) k JOIN turn t ON t.session_ref=k.session AND t.turn_id=k.id", .touches = null },
@@ -4963,6 +5161,48 @@ test "a cohort member writes only its own Session's rows of the tables it names,
         if (touches) |part| {
             try std.testing.expect(std.mem.indexOf(u8, found.?, part) != null);
         } else try std.testing.expectEqual(null, found);
+    }
+}
+
+test "a footprint pins a row by its owning Session column, through a parent row's reference, or by the key list, and never by a link column" {
+    const Case = struct { sql: []const u8, kind: StatementKind = .read, table: []const u8, owner: schema.Owner, pinned: bool };
+    const cases = [_]Case{
+        .{ .sql = "SELECT turn_id FROM turn WHERE session_ref=?1", .table = "turn", .owner = .sessions, .pinned = true },
+        .{ .sql = "SELECT turn_id FROM turn WHERE turn_id=?1", .table = "turn", .owner = .sessions, .pinned = false },
+        .{ .sql = "SELECT s.stop_key FROM action_operation a JOIN action_stop s ON s.target_action_id=a.action_id WHERE a.session_ref=?1", .table = "action_stop", .owner = .parent, .pinned = true },
+        .{ .sql = "SELECT stop_key FROM action_stop WHERE target_action_id=?1", .table = "action_stop", .owner = .parent, .pinned = false },
+        .{ .sql = "SELECT inbox_id FROM session_inbox WHERE target_ref=?1", .table = "session_inbox", .owner = .sessions, .pinned = false },
+        .{ .sql = "SELECT c.session_ref FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1", .table = "session", .owner = .sessions, .pinned = false },
+        .{ .sql = "SELECT k.id,t.turn_id FROM @keys(?1) k JOIN turn t ON t.session_ref=k.session", .table = "turn", .owner = .sessions, .pinned = true },
+        .{ .sql = "SELECT @payload(content) AS bytes FROM content WHERE content_id=?1", .table = "content", .owner = .interned, .pinned = false },
+    };
+    inline for (cases) |case| {
+        const S = struct {
+            pub const kind = case.kind;
+            pub const text = case.sql;
+        };
+        const touches = comptime footprint(S);
+        const last = touches[touches.len - 1];
+        try std.testing.expectEqualStrings(case.table, last.table);
+        try std.testing.expectEqual(case.owner, last.owner);
+        try std.testing.expectEqual(case.pinned, last.pinned());
+    }
+}
+
+test "a cohort member neither writes nor reads a table whose rows name Sessions only as links" {
+    const written: []const []const u8 = &.{"session_inbox"};
+    const cases = .{
+        .{ .kind = StatementKind.read, .sql = "SELECT inbox_id FROM session_inbox WHERE target_ref=?1", .touches = "reads session_inbox without tying it to one Session parameter" },
+        .{ .kind = StatementKind.write, .sql = "UPDATE session_inbox SET applied_at=@now WHERE inbox_id=?1", .touches = "writes session_inbox, whose rows name Sessions but no one Session owns" },
+        .{ .kind = StatementKind.write, .sql = "UPDATE action_stop SET stop_key=?2 WHERE stop_key=?1", .touches = "writes action_stop, whose rows a parent row owns" },
+    };
+    inline for (cases) |case| {
+        const S = struct {
+            pub const kind = case.kind;
+            pub const text = case.sql;
+        };
+        const found = comptime cohortError(S, written);
+        try std.testing.expect(std.mem.indexOf(u8, found.?, case.touches) != null);
     }
 }
 
