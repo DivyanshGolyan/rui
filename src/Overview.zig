@@ -877,7 +877,7 @@ fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!vo
 fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.search.presentation() != null) {
-        _ = self.search.step(.{ .viewport = .{ .top = top, .height = height } });
+        _ = self.search.step(.{ .remaining = view.Lines.sessionsFrom(&self.state, top + height) });
         ctx.redraw = true;
         return;
     }

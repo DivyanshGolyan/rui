@@ -4652,6 +4652,20 @@ fn searchPresentation(state: *const State) ?@import("overview_search.zig").Prese
     return if (state.search) |search| search.presentation() else null;
 }
 
+fn searchNotice(search: @import("overview_search.zig").Presentation) ?[]const u8 {
+    if (search.limited) return "Limit: 1024 sessions";
+    if (search.catching_up) return "Indexing · ctrl+r refresh";
+    return null;
+}
+
+fn searchNoticeLines(search: @import("overview_search.zig").Presentation) usize {
+    return @intFromBool(search.rows.len != 0 and searchNotice(search) != null);
+}
+
+fn searchCount(search: @import("overview_search.zig").Presentation) usize {
+    return @max(1, search.rows.len + searchNoticeLines(search));
+}
+
 const Headings = struct {
     const labels = [_][]const u8{ "Today", "Yesterday", "Previous 7 days", "Earlier" };
 
@@ -4675,7 +4689,7 @@ pub const Lines = struct {
     }
 
     pub fn count(state: *const State) usize {
-        if (searchPresentation(state)) |search| return search.lineCount();
+        if (searchPresentation(state)) |search| return searchCount(search);
         const rows = state.order.items.len;
         const lines = if (rows == 0) 0 else lineOf(state, rows - 1) + 1;
         return @max(1, lines + @intFromBool(loadingOlder(state)));
@@ -4699,13 +4713,13 @@ pub const Lines = struct {
         const search = searchPresentation(state) orelse return null;
         if (search.generation != choice.generation) return null;
         for (search.rows, 0..) |row, index| {
-            if (std.meta.eql(row.target, choice.target)) return search.lineOf(index);
+            if (std.meta.eql(row.target, choice.target)) return index + searchNoticeLines(search);
         }
         return null;
     }
 
     pub fn sessionsFrom(state: *const State, line: usize) usize {
-        if (searchPresentation(state)) |search| return search.rows.len -| (line -| search.lineOf(0));
+        if (searchPresentation(state)) |search| return search.rows.len -| (line -| searchNoticeLines(search));
         return state.order.items.len -| rowsBefore(state, line);
     }
 
@@ -4715,7 +4729,7 @@ pub const Lines = struct {
     }
 
     pub fn highlighted(state: *const State, focused: bool) ?usize {
-        if (searchPresentation(state)) |search| return if (search.selected) |index| search.lineOf(index) else null;
+        if (searchPresentation(state)) |search| return if (search.selected) |index| index + searchNoticeLines(search) else null;
         if (!focused) return named(state);
         return switch (state.cursor.selected) {
             .session => |ref| if (position(state, ref)) |row| lineOf(state, row) else null,
@@ -4767,15 +4781,14 @@ pub const Lines = struct {
 };
 
 fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentation, line: usize, width: u16, caps: Caps) error{OutOfMemory}!?Line {
-    const indexing = "Indexing · ctrl+r refresh";
-    if (line >= search.lineCount()) return null;
+    if (line >= searchCount(search)) return null;
     var built: Spans = .of(arena, caps, width);
     built.begin();
     if (search.rows.len == 0) {
         const message: []const u8 = switch (search.status) {
             .idle => "",
             .loading => "Searching…",
-            .ready => if (search.catching_up) indexing else "No matching chats",
+            .ready => if (search.catching_up) "Indexing · ctrl+r refresh" else "No matching chats",
             .building => "Search index is building",
             .failed => "Search failed",
             .unsupported => "Search is unavailable",
@@ -4783,13 +4796,9 @@ fn searchLine(arena: Allocator, search: @import("overview_search.zig").Presentat
         _ = try built.put(1, message, width -| 2, .{ .colour = .quiet });
         return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
     }
-    const notice = search.lineOf(0);
+    const notice = searchNoticeLines(search);
     if (line < notice) {
-        const message: []const u8 = switch (search.notice().?) {
-            .limit => "Limit: 1024 sessions",
-            .indexing => indexing,
-        };
-        _ = try built.put(1, message, width -| 2, .{ .colour = .quiet });
+        _ = try built.put(1, searchNotice(search).?, width -| 2, .{ .colour = .quiet });
         return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .heading = true };
     }
     const row = &search.rows[line - notice];
@@ -4904,7 +4913,7 @@ pub fn sessionsFrom(state: *const State, line: usize) usize {
 pub fn lineOfReference(state: *const State, reference: Reference) ?usize {
     if (searchPresentation(state)) |search| {
         for (search.rows, 0..) |row, index| {
-            if (std.mem.eql(u8, &row.target.session, &reference)) return search.lineOf(index);
+            if (std.mem.eql(u8, &row.target.session, &reference)) return index + searchNoticeLines(search);
         }
         return null;
     }
