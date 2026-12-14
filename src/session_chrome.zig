@@ -9,6 +9,7 @@ const marks = @import("marks.zig");
 const say_text = @import("testing/say_text.zig");
 
 pub const Say = marks.Say;
+pub const sent_to_clipboard = "Sent to clipboard";
 
 pub const Method = session_line.Method;
 
@@ -140,7 +141,7 @@ pub fn Notice(comptime capacity: usize) type {
         }
 
         pub fn showCopy(self: *Self, now_ms: u64, answers: NoticeAnswers) void {
-            self.show(Say.quiet("Sent to clipboard"), now_ms);
+            self.show(Say.quiet(sent_to_clipboard), now_ms);
             self.answers = answers;
         }
 

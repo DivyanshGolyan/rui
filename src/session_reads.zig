@@ -988,10 +988,6 @@ pub fn copyAnswer(raw: *anyopaque, task: *Task) !void {
         job.result.copied = .saved;
         return;
     }
-    if (answer_copy.beforeRead(copy, answer.content.bytes)) |copied| {
-        job.result.copied = copied;
-        return;
-    }
     try job.env.files.scratch.setLength(task.io, 0);
     var sink: Sink = .{ .io = task.io, .file = job.env.files.scratch, .code = if (copy == .code) .{} else null };
     if (try requests.readActivityContent(job.env.store, job.env.session, answer.position, answer.ordinal, answer.content, &sink)) |failure| return requests.failRead(failure);

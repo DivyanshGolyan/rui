@@ -57,10 +57,6 @@ pub fn writeBody(sink: anytype, bytes: []const u8) !void {
     } else try sink.feed(bytes);
 }
 
-pub const clipboard_limit = 100_000 / 4 * 3;
-
-pub const clipboard_too_large = "Too large for the clipboard · /copy file";
-
 pub fn linkTarget(uri: []const u8) bool {
     if (uri.len > max_link_bytes) return false;
     const rest = if (std.ascii.startsWithIgnoreCase(uri, "https://"))

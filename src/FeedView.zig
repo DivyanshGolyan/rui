@@ -63,6 +63,7 @@ look: Look = .{},
 hover: Hover = .{},
 size: vxfw.Size = .{},
 cell_size: vxfw.Size = .{},
+clipboard: *const @import("Clipboard.zig") = &.{},
 handler: ?Handler = null,
 selection: ?Selection = null,
 pressed_click: ClickTarget = .elsewhere,
@@ -783,12 +784,14 @@ fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Sel
                 defer ctx.alloc.free(text.bytes);
                 if (handler.quote) |quote| try quote.insert(handler.userdata, ctx, quoted.target, text.bytes);
             },
-            .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
             .nothing => {},
         }
         return;
     }
-    if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
+    if (result == .text) {
+        defer ctx.alloc.free(result.text.bytes);
+        try self.clipboard.text(ctx, result.text.bytes);
+    }
     var buffer: [64]u8 = undefined;
     if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
 }
@@ -962,10 +965,10 @@ fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now
             if (!said.whole) return true;
             switch (try selecting.copy(ctx.alloc, &self.window.document, .{ .from = said.from, .to = said.to })) {
                 .text => |text| {
-                    try ctx.addCmd(.{ .copy_to_clipboard = text.bytes });
+                    defer ctx.alloc.free(text.bytes);
+                    try self.clipboard.text(ctx, text.bytes);
                     self.reveal = step.state;
                 },
-                .too_large => if (self.handler) |handler| try handler.on_notice(handler.userdata, ctx, PendingText.clipboard_too_large),
                 .nothing => {},
             }
         },
@@ -980,7 +983,7 @@ fn drawReveal(self: *const Self, arena: std.mem.Allocator, win: vaxis.Window, ta
     const index = self.window.indexOf(key).?;
     const row = self.gapBelow(key, tail_gap and index + 1 == self.window.count) orelse return null;
     const time: []const u8 = if (said.time) |value| try arena.dupe(u8, &value) else "";
-    const mark: []const u8 = if (!said.whole) "" else if (self.reveal.done()) (if (self.look.unicode) "✓" else "copied") else (if (self.look.unicode) "⧉" else "copy");
+    const mark: []const u8 = if (!said.whole) "" else if (self.reveal.done()) (if (self.look.unicode) "✓" else "sent") else (if (self.look.unicode) "⧉" else "copy");
     const space: []const u8 = if (time.len != 0 and mark.len != 0) "  " else "";
     const mark_cells: u16 = @intCast(display_text.width(mark, .{ .viewport = self.look.method }));
     const cells: u16 = @intCast(time.len + space.len + mark_cells);
@@ -2704,6 +2707,38 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
     };
 }
 
+test "FeedView double-click never sends a collapsed message or its neighbor" {
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var sent: viewport.Sized(256, true) = .{};
+    try sent.append(PendingText.user_message_on ++ View.Mark.sidenote ++ "09:05" ++ View.Mark.reset ++ PendingText.body_on ++ "hello" ++ PendingText.body_off ++ "\n" ++ View.Mark.summary ++ "┄ 4 more lines" ++ View.Mark.reset ++ PendingText.user_message_off ++ "\n");
+    try sent.prepare();
+    try window.append(&.{
+        .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
+        .{ .key = .{ .position = 2 }, .text = .{ .bytes = "unrelated answer\n" } },
+    });
+    var anchor: Feed = .{};
+    var fixture: RetryClicks = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+    view.present(.{ .caps = .{ .width = .unicode } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+    var report: [32]u8 = undefined;
+    const frame = try testFrame(&view, alloc, 46, 12);
+    for (0..frame.size.height) |row| for (0..frame.size.width) |col| {
+        if (!std.mem.eql(u8, testCell(frame, row, col), "h")) continue;
+        for (0..2) |_| {
+            try clickCell(&view, &ctx, &report, @intCast(col), @intCast(row));
+            _ = try testFrame(&view, alloc, 46, 12);
+        }
+        try std.testing.expectEqual(0, clipboardCommands(&ctx));
+        return;
+    };
+    return error.MissingMessage;
+}
+
 test "FeedView reveal draws in the blank row under the last message, with or without an activity tail" {
     const T = @import("TerminalText.zig");
     for ([_]bool{ false, true }) |working| {
@@ -3802,7 +3837,7 @@ fn wideWrappedLinks() !void {
             if (!std.mem.eql(u8, cell.char.grapheme, visible)) continue;
             const at: Cell = .{ .row = @intCast(i / width), .col = @intCast(i % width) };
             const spot = view.resolved((try view.spotAt(gpa, at)).?).?;
-            const copied = (try window.document.shownText(gpa, @intCast(spot.start), @intCast(spot.end), glyph.len)).?;
+            const copied = try window.document.shownText(gpa, @intCast(spot.start), @intCast(spot.end));
             defer gpa.free(copied);
             try std.testing.expectEqualStrings(glyph, copied);
             const linked = found == 0;
