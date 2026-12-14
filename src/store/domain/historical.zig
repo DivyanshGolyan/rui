@@ -1330,7 +1330,7 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
 }
 
 const item_fields = [_][]const u8{ "bag", "name", "call_id", "arguments", "part_text", "part_bag" };
-const item_field_references = .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id", "@json_int(e.item_parts,'$[0][4]')", "@json_int(e.item_parts,'$[0][5]')" };
+const item_field_references = .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id", packed_parts.leadingReferenceSql("e.item_parts", .text_content_id), packed_parts.leadingReferenceSql("e.item_parts", .extras_content_id) };
 
 fn itemFieldColumns() []const u8 {
     comptime var sql: []const u8 = "";
@@ -1767,17 +1767,20 @@ const Page = struct {
         part_bag_private: ?bool,
         part_bag_form: ?u8,
 
-        fn firstPart(item: *const Item, part: *Part) error{CorruptStore}!void {
-            const record = &part.record;
-            if (record.ordinal != 0) return;
-            if (item.part_text_ref) |id| if (record.text_content_id == id.get()) {
-                part.own = (try content_domain.Field.maybe(item, "part_text")).?;
-                part.own_read = true;
-            };
-            if (item.part_bag_ref) |id| if (record.extras_content_id == id.get()) {
-                part.bag = (try content_domain.Field.maybe(item, "part_bag")).?;
-                part.bag_read = true;
-            };
+        fn leadingReferences(item: *const Item, parts: []Part) error{CorruptStore}!void {
+            const text = try content_domain.Field.maybe(item, "part_text");
+            const bag = try content_domain.Field.maybe(item, "part_bag");
+            for (parts) |*part| {
+                const record = &part.record;
+                if (text) |field| if (record.text_content_id == item.part_text_ref.?.get()) {
+                    part.own = field;
+                    part.own_read = true;
+                };
+                if (bag) |field| if (record.extras_content_id == item.part_bag_ref.?.get()) {
+                    part.bag = field;
+                    part.bag_read = true;
+                };
+            }
         }
     };
 
@@ -2143,7 +2146,7 @@ fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
             const bytes = if (item.item_parts) |*value| value.slice() else break;
             const first = page.parts_end;
             appendParts(page, position, 0, item.part_count, bytes) catch break;
-            try item.firstPart(&page.parts[first]);
+            try item.leadingReferences(page.parts[first..page.parts_end]);
             if (item.part_count > packed_parts.capacity) break;
         }
         if (page.parts_end == 0 or page.parts[0].position != cursor.position) return error.CorruptStore;

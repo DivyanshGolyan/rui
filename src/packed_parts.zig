@@ -59,6 +59,16 @@ pub fn encode(page: u64, parts: []const Part, buffer: *[max_bytes]u8) Error![]co
     return writer.buffered();
 }
 
+pub const Reference = enum { text_content_id, extras_content_id };
+
+pub fn leadingReferenceSql(comptime column: []const u8, comptime reference: Reference) []const u8 {
+    const index = switch (reference) {
+        .text_content_id => "4",
+        .extras_content_id => "5",
+    };
+    return "@json_int(" ++ column ++ ",'$[0][" ++ index ++ "]')";
+}
+
 pub fn decode(page: u64, bytes: []const u8, buffer: *[capacity]Part) Error![]const Part {
     if (bytes.len > max_bytes) return error.CorruptStore;
     var scratch: [256]u8 = undefined;
@@ -115,6 +125,17 @@ test "packed parts order sparse MySQL tuples and emit canonical JSON" {
     try std.testing.expectEqualDeep(@as([]const Part, &.{ first, last }), rows);
     var bytes: [max_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("[[0,1,1,0,null,1],[31,3,0,null,null,2]]", try encode(0, &.{ last, first }, &bytes));
+}
+
+test "a leading reference path names the first tuple's text and extras ids" {
+    var bytes: [max_bytes]u8 = undefined;
+    const encoded = try encode(0, &.{.{ .ordinal = 0, .array = 2, .kind = 3, .text_content_id = 7, .extras_content_id = 9 }}, &bytes);
+    const tuples = try std.json.parseFromSlice([]const [6]?u64, std.testing.allocator, encoded, .{});
+    defer tuples.deinit();
+    try std.testing.expectEqualStrings("@json_int(e.item_parts,'$[0][4]')", comptime leadingReferenceSql("e.item_parts", .text_content_id));
+    try std.testing.expectEqual(@as(?u64, 7), tuples.value[0][4]);
+    try std.testing.expectEqualStrings("@json_int(e.item_parts,'$[0][5]')", comptime leadingReferenceSql("e.item_parts", .extras_content_id));
+    try std.testing.expectEqual(@as(?u64, 9), tuples.value[0][5]);
 }
 
 test "packed parts split at ordinal 32 and retain every catalog shape" {
