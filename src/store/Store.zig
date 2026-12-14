@@ -2004,6 +2004,52 @@ pub const Store = struct {
         return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant }, faults);
     }
 
+    pub const SettledThenAdmitted = struct { settlement: ActionSettlement, admission: ?AttemptAdmission };
+
+    pub fn settleActionAttemptAdmitting(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !SettledThenAdmitted {
+        return self.queue().write(settleActionAttemptAdmittingHeld, .{ self, binding, code, result, faults });
+    }
+
+    fn settleActionAttemptAdmittingHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !SettledThenAdmitted {
+        comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
+        const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
+        defer self.scratch_use = .none;
+        try result.value.save(saving);
+        const text = switch (result.value) {
+            .text => |text| text,
+            .parts => &.{},
+        };
+        const Admit = model_admission_domain.AdmitModel;
+        const pages = @import("../os/pages.zig");
+        const preparation = try pages.Mapped(model_admission_domain.AdmissionPreparation).map();
+        defer preparation.unmap();
+        preparation.value.init();
+        defer preparation.value.deinit();
+        const admission_scratch = try pages.Mapped(Admit.Scratch).map();
+        defer admission_scratch.unmap();
+        const entry = try enter(self, .fromControl(faults.control_trace));
+        defer entry.release();
+        var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
+        var settling: action_domain.SettleAttempt = .{ .input = .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant } };
+        var admit: Admit = .{ .input = .{
+            .entry = &entry,
+            .kind = .tool_continuation,
+            .pressure = .weighed,
+            .preparation = preparation.value,
+            .faults = faults,
+            .start = null,
+            .scratch = admission_scratch.value,
+        } };
+        const chained = try entry.finishTransaction(action_domain.SettleAttempt.Ordinary, faults, transition.runChained(&entry, action_domain.SettleAttempt, &settling, Admit, &admit, faults));
+        const then = chained.then orelse return .{ .settlement = chained.settled, .admission = null };
+        const admission = entry.finishTransaction(Ordinary.none || error{ CompactionDue, FloorPreparationRequired }, faults, then) catch |err| switch (err) {
+            error.CompactionDue, error.FloorPreparationRequired => null,
+            else => return err,
+        };
+        if (preparation.value.phase == .weighing) return .{ .settlement = chained.settled, .admission = null };
+        return .{ .settlement = chained.settled, .admission = admission };
+    }
+
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
         if (!action_task_domain.validHandle(handle)) return error.InvalidActionTask;
         return self.queue().write(handActionToServerHeld, .{ self, binding, handle, faults });
@@ -3190,7 +3236,7 @@ const BatchExecutor = struct {
         if (store.engine != .mysql) return store.engine.control(.commit);
         try store.engine.mysql.queueCommit();
         var closing: GroupCommit = .{ .engine = &store.engine };
-        commitWithSurvey(store, &closing, null);
+        commitWithSurvey(store, &closing, null, null);
         if (closing.failure) |err| return err;
         if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
@@ -3247,10 +3293,11 @@ pub fn commitsWithWrites(self: *Store) bool {
     return inline_commit;
 }
 
-pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
+pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype, carry: ?*store_access.Carry) void {
     const kept = &self.identities().survey;
     const surveyed = kept.asked != .never;
-    if (!surveyed and follow == null) return writer.passCommit(null);
+    var both: [2]store_access.Tail = undefined;
+    if (!surveyed and follow == null) return writer.passCommit(store_access.carriedAfter(null, carry, &both));
     kept.kept = .none;
     self.engine.markTail();
     var reads: store_access.Access(.survey, error{}) = .{ .store = self, .tail = true };
@@ -3270,9 +3317,9 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
     };
     if (reads.failure != null) {
         self.engine.dropTail();
-        return writer.passCommit(null);
+        return writer.passCommit(store_access.carriedAfter(null, carry, &both));
     }
-    writer.passCommit(reads.asTail());
+    writer.passCommit(store_access.carriedAfter(reads.asTail(), carry, &both));
     if (writer.failure != null) return ready.distrust();
     if (reads.failure) |err| {
         ready.distrust();

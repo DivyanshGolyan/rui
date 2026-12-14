@@ -544,6 +544,7 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
 fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
+        .settleActionAttemptAdmitting => round_budgets.get(point) + @intFromBool(engine == .sqlite),
         else => round_budgets.get(point),
     };
 }
@@ -2027,8 +2028,14 @@ fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store
     try sample.stop(.settleModelSuccessForBash);
     meter.measured.set(.settleModelSuccessForBash, sample.measured.get(.settleModelSuccessForBash));
     if (!case.rerun) try std.testing.expect(direct != null);
-    if (direct == null) _ = (try storage.admitNextBash(capacity, 1234, .{}, &input)).?;
+    const bash = if (direct) |launched| launched.permit.binding else (try storage.admitNextBash(capacity, 1234, .{}, &input)).?.permit.binding;
     _ = replies.keep(&input);
+    sample.start();
+    const settled = try replies.keep(storage.settleActionAttemptAdmitting(bash, .succeeded, .{ .value = .{ .text = "Bash succeeded." } }, .{}));
+    try sample.stop(.settleActionAttemptAdmitting);
+    meter.measured.set(.settleActionAttemptAdmitting, sample.measured.get(.settleActionAttemptAdmitting));
+    try std.testing.expect(settled.settlement.outcome == .effect);
+    if (!case.rerun) try std.testing.expect(settled.admission != null);
 }
 
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {

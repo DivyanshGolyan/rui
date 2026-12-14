@@ -2325,7 +2325,7 @@ fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
                 made_progress = failBash(run, slot, "Bash process service", err) or made_progress;
             }
             if (active.delivery == .open and service.retired) {
-                completeBash(run, slot);
+                completeBash(run, slot, workspace);
                 made_progress = true;
             }
             if (active.delivery == .closed and service.retired) {
@@ -2995,7 +2995,7 @@ fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
     }
 }
 
-noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
+noinline fn completeBash(run: *Run, slot: *ExecutionSlot, workspace: ?*Workspace) void {
     const active = &slot.bash;
     const binding = active.attempt.binding;
     run.shared.probes.traceAction("bash_retired", binding);
@@ -3013,13 +3013,29 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution.session.slice(), &run.bash_places.usable()[active.attempt.token.index]);
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
-    const delivered = active.attempt.settle(.{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } });
+    const resolution: action_attempt.Resolution = .{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } };
+    const continuation = if (workspace) |room| continuationRoom(run, room) else null;
+    const continued = if (continuation != null) active.attempt.settleContinuing(resolution) else action_attempt.Continued{ .delivered = active.attempt.settle(resolution) };
+    const delivered = continued.delivered;
+    if (continuation) |token| {
+        if (continued.admission) |admitted| {
+            var admission = admitted;
+            _ = beginAdmittedAttempt(run, token, &admission.permit, &workspace.?.model_preparation, admission.request_started);
+        } else run.custody.releaseUnused(token) catch unreachable;
+    }
     run.shared.probes.traceAction("bash_result_returned", binding);
     switch (delivered) {
         .delivered, .session_stop => if (comptime test_pause.enabled) reachAction(run, .action_result_committed, binding),
         .lost, .fenced => {},
     }
     closeBashDelivery(run, slot);
+}
+
+fn continuationRoom(run: *Run, workspace: *Workspace) ?execution.CustodyToken {
+    if (!run.shared.lifecycle.launchAllowed() or workspace.model_admission.pending()) return null;
+    if (run.slots.count(.model_preparing) != 0 or run.slots.count(.model_authenticating) != 0) return null;
+    if (!coverNextCall(run)) return null;
+    return run.custody.reserve();
 }
 
 fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Places) []const store_module.AgentsMdCandidate {
@@ -5382,7 +5398,7 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         state: *Run,
         slot: *ExecutionSlot,
         fn run(self: *@This()) void {
-            completeBash(self.state, self.slot);
+            completeBash(self.state, self.slot, null);
         }
     };
     for ([_]enum { lost, fenced }{ .lost, .fenced }) |outcome| {

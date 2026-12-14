@@ -381,13 +381,18 @@ noinline fn runRound(comptime T: type, core: *CoreFor(T), at: T.rounds.At) !void
 }
 
 noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
-    if (@FieldType(CoreFor(T), "reader") != void) std.debug.assert(core.reader.queued == 0);
-    std.debug.assert(core.raw == null);
-    return commitWriter(T, t, &core.writer, core.faults);
+    return commitCarrying(T, t, core, null);
 }
 
-fn commitWriter(comptime T: type, t: *T, writer: anytype, faults: Faults) !T.Result {
-    const committing = if (comptime @hasDecl(T, "follow")) writer.commitFollowed(T.follow(t)) else writer.commit();
+fn commitCarrying(comptime T: type, t: *T, core: *CoreFor(T), carry: ?*store_access.Carry) !T.Result {
+    if (@FieldType(CoreFor(T), "reader") != void) std.debug.assert(core.reader.queued == 0);
+    std.debug.assert(core.raw == null);
+    return commitWriter(T, t, &core.writer, core.faults, carry);
+}
+
+fn commitWriter(comptime T: type, t: *T, writer: anytype, faults: Faults, carry: ?*store_access.Carry) !T.Result {
+    const follow = if (comptime @hasDecl(T, "follow")) T.follow(t) else @as(?*store_access.Unfollowed, null);
+    const committing = writer.commitCarrying(follow, carry);
     committing catch |err| {
         const declined: ?T.Declined = if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0)
             declinedBy(T, err)
@@ -395,6 +400,7 @@ fn commitWriter(comptime T: type, t: *T, writer: anytype, faults: Faults) !T.Res
             null;
         switch (round_order.ending(T.commit, .commit, if (declined != null) .declined else .other)) {
             .declined_abandon_then_answer => if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0) {
+                if (carry) |c| c.carried = false;
                 try writer.abandon(faults);
                 return T.declined(t, declined.?);
             } else unreachable,
@@ -432,6 +438,146 @@ pub fn apply(self: *Store, comptime T: type, input: T.Input, faults: Faults) !T.
     defer if (comptime @hasDecl(T, "deinit")) t.deinit();
     return entry.finishTransaction(T.Ordinary, faults, run(&entry, T, &t, faults));
 }
+
+pub fn Chained(comptime A: type, comptime B: type) type {
+    return struct { settled: A.Result, then: ?(anyerror!B.Result) };
+}
+
+fn checkChain(comptime A: type, comptime B: type) void {
+    if (A.commit != .transaction or B.commit != .transaction) @compileError("a chain runs two transactions");
+    const first = beginIndex(B) orelse @compileError(@typeName(B) ++ ": a chained phase opens with a read round outside its transaction");
+    if (first == 0 or B.rounds.kinds[0] != .always) @compileError(@typeName(B) ++ ": a chained phase opens with an .always read round outside its transaction");
+    if (!@hasDecl(A, "handOff")) @compileError(@typeName(A) ++ " says with handOff(*A, *B) whether its committed writes hand off to " ++ @typeName(B));
+}
+
+pub noinline fn runChained(entry: *const store_core.Entry, comptime A: type, a: *A, comptime B: type, b: *B, faults: Faults) !Chained(A, B) {
+    comptime check(A);
+    comptime check(B);
+    comptime checkChain(A, B);
+    const State = CoreFor(A);
+    var core: State = undefined;
+    var reader: if (@FieldType(State, "reader") != void) @typeInfo(@FieldType(State, "reader")).pointer.child else void = undefined;
+    if (@FieldType(State, "reader") != void) core.reader = &reader;
+    core.faults = faults;
+    core.last = null;
+    core.raw = null;
+    if (@FieldType(State, "reader") != void) core.reader.init(entry);
+    core.writer.init(entry);
+    if (@FieldType(State, "reader") != void) core.reader.readHeadsFor(&core.writer);
+    defer if (@FieldType(State, "reader") != void) core.reader.deinit();
+    defer core.writer.deinit();
+    var link: Link(B) = undefined;
+    link.open(entry, b, faults);
+    defer link.close();
+    const driven = driveHanding(A, a, &core, B, &link);
+    if (comptime @hasDecl(A, "failed")) if (driven) |_| {} else |_| A.failed(a);
+    const settled = try end(A, &core, driven);
+    return .{ .settled = settled, .then = if (link.handed) link.finish() else null };
+}
+
+fn driveHanding(comptime A: type, a: *A, core: *CoreFor(A), comptime B: type, link: *Link(B)) !A.Result {
+    var round: Round(A) = .{ .core = core };
+    while (true) switch (try A.step(a, &round, core.last)) {
+        .round => |at| try runRound(A, core, at),
+        .commit => {
+            if (!A.handOff(a, link.b)) return commitRun(A, a, core);
+            link.handed = true;
+            var carry = link.carry();
+            const batches = core.writer.store.engine.batches();
+            const settled = commitCarrying(A, a, core, if (batches) &carry else null);
+            link.carried = carry.carried;
+            if (settled) |_| {} else |_| link.handed = false;
+            return settled;
+        },
+        .done => |result| {
+            if (comptime round_order.ending(A.commit, .done, .none) == .abandon_then_answer) try abandon(A, core);
+            return result;
+        },
+    };
+}
+
+fn Link(comptime B: type) type {
+    return struct {
+        const Self = @This();
+        const State = CoreFor(B);
+
+        b: *B,
+        core: State,
+        reader: @typeInfo(@FieldType(State, "reader")).pointer.child,
+        handed: bool,
+        asked_first: bool,
+        carried: bool,
+        asked: anyerror!Next(B),
+        read: anyerror!void,
+
+        fn open(link: *Self, entry: *const store_core.Entry, b: *B, faults: Faults) void {
+            link.b = b;
+            link.handed = false;
+            link.asked_first = false;
+            link.carried = false;
+            link.asked = error.StatementFailed;
+            link.read = error.StatementFailed;
+            link.core.faults = faults;
+            link.core.last = null;
+            link.core.raw = null;
+            link.core.reader = &link.reader;
+            link.reader.init(entry);
+            link.core.writer = .openKeepingHeads(entry);
+            link.reader.readHeadsFor(&link.core.writer);
+        }
+
+        fn close(link: *Self) void {
+            link.reader.deinit();
+            if (link.core.writer.queued != 0 or link.core.writer.phase == .opened) link.core.writer.deinit();
+        }
+
+        fn carry(link: *Self) store_access.Carry {
+            return .{ .context = link, .queue = queue, .step = stepCarried };
+        }
+
+        fn queue(context: *anyopaque) bool {
+            const link: *Self = @ptrCast(@alignCast(context));
+            var round: Round(B) = .{ .core = &link.core };
+            link.asked_first = true;
+            link.asked = B.step(link.b, &round, null);
+            const next = link.asked catch null;
+            const queued = if (next) |asked| asked == .round else false;
+            if (!queued and link.reader.queued != 0) @panic("a chained phase queues its first round only when it asks for it");
+            return queued;
+        }
+
+        fn stepCarried(context: *anyopaque) bool {
+            const link: *Self = @ptrCast(@alignCast(context));
+            link.read = link.reader.stepCarried();
+            return if (link.read) |_| true else |_| false;
+        }
+
+        fn finish(link: *Self) anyerror!B.Result {
+            const result = link.drive();
+            if (comptime @hasDecl(B, "failed")) if (result) |_| {} else |_| B.failed(link.b);
+            return end(B, &link.core, result);
+        }
+
+        fn drive(link: *Self) anyerror!B.Result {
+            if (!link.asked_first) return transition_drive(B, link.b, &link.core);
+            switch (try link.asked) {
+                .round => |at| {
+                    std.debug.assert(link.carried);
+                    link.read catch |err| return named(B, at, err, link.core.reader);
+                    link.core.last = at;
+                    return transition_drive(B, link.b, &link.core);
+                },
+                .done => |result| {
+                    if (comptime round_order.ending(B.commit, .done, .none) == .abandon_then_answer) try abandon(B, &link.core);
+                    return result;
+                },
+                .commit => unreachable,
+            }
+        }
+    };
+}
+
+const transition_drive = drive;
 
 pub const cohort_max = 8;
 

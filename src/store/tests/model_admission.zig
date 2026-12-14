@@ -2238,3 +2238,60 @@ test "model admission rebuilds pending instructions and captures on reopen and p
         }
     }.run);
 }
+
+test "settling a Bash result and admitting its continuation in one entry answers as settling, then admitting, does" {
+    try store_testing.forEachEngine(struct {
+        const Case = enum { sole, first_of_two, second_of_two, stopped };
+        const Answer = struct { outcome: ActionSettlement.Outcome, admitted: ?AttemptBinding, digest: [32]u8 };
+
+        fn run(store_case: *store_testing.Case) !void {
+            for (std.enums.values(Case)) |case| {
+                const plain = try answer(store_case, case, false);
+                const chained = try answer(store_case, case, true);
+                errdefer std.debug.print("case {s}\n", .{@tagName(case)});
+                try std.testing.expectEqual(plain.outcome, chained.outcome);
+                try std.testing.expectEqual(plain.admitted, chained.admitted);
+                try std.testing.expectEqualSlices(u8, &plain.digest, &chained.digest);
+                try std.testing.expectEqual(case == .sole or case == .second_of_two, chained.admitted != null);
+            }
+        }
+
+        fn answer(store_case: *store_testing.Case, case: Case, chained: bool) !Answer {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "chain-settle", "bypass");
+            try submitTestMessage(&storage, &tmp, "chain-settle-input", "chain-settle-message", session.slice(), "run");
+            const model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            const capacity = action_domain.Capacity.fromFree(2, false);
+            var input: action_domain.ActionExecutionInput = undefined;
+            const pair = case != .sole;
+            const first = (try shared_fixtures.settleLaunchCall(&storage, &tmp, model, capacity, .{}, &input, pair) orelse
+                (try storage.admitNextBash(capacity, 1234, .{}, &input)).?).permit.binding;
+            if (case == .second_of_two) {
+                const second = (try storage.admitNextBash(capacity, 1234, .{}, &input)).?.permit.binding;
+                _ = try storage.settleActionAttempt(first, .succeeded, "first done", .{});
+                return settle(&storage, second, chained, store_case.rerun);
+            }
+            if (case == .stopped) {
+                var stop = try completeSessionStop("chain-settle-stop", session.slice());
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            }
+            return settle(&storage, first, chained, store_case.rerun);
+        }
+
+        fn settle(storage: *Store, binding: ActionAttemptBinding, chained: bool, rerun: bool) !Answer {
+            const outcome, const admitted = if (chained) settled: {
+                const settled = try storage.settleActionAttemptAdmitting(binding, .succeeded, .{ .value = .{ .text = "done" } }, .{});
+                break :settled .{ settled.settlement.outcome, if (settled.admission) |admission| admission.permit.binding else null };
+            } else settled: {
+                const settlement = try storage.settleActionAttempt(binding, .succeeded, "done", .{});
+                const admission = try storage.admitModelAttempt(.tool_continuation, .{});
+                break :settled .{ settlement.outcome, if (admission) |value| value.permit.binding else null };
+            };
+            return .{ .outcome = outcome, .admitted = admitted, .digest = try store_testing.logicalDigest(storage, rerun) };
+        }
+    }.run);
+}
