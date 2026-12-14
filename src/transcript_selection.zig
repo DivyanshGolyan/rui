@@ -154,7 +154,6 @@ pub const PeerHover = struct {
 
 pub const Copy = union(enum) {
     nothing,
-    too_large,
     text: struct { bytes: []u8, lines: usize },
 };
 
@@ -162,7 +161,7 @@ pub fn copy(gpa: std.mem.Allocator, document: anytype, range: Range) !Copy {
     const from = retained(document, range.from);
     const to = retained(document, range.to);
     if (from >= to) return .nothing;
-    const bytes = (try document.shownText(gpa, from, to, TerminalText.clipboard_limit)) orelse return .too_large;
+    const bytes = try document.shownText(gpa, from, to);
     if (bytes.len == 0) {
         gpa.free(bytes);
         return .nothing;
@@ -175,8 +174,7 @@ pub fn copy(gpa: std.mem.Allocator, document: anytype, range: Range) !Copy {
 pub fn notice(result: Copy, buffer: *[64]u8) ?[]const u8 {
     return switch (result) {
         .nothing => null,
-        .too_large => TerminalText.clipboard_too_large,
-        .text => |text| std.fmt.bufPrint(buffer, "Copied {d} line{s}", .{ text.lines, if (text.lines == 1) "" else "s" }) catch unreachable,
+        .text => |text| std.fmt.bufPrint(buffer, "Sent {d} line{s} to clipboard", .{ text.lines, if (text.lines == 1) "" else "s" }) catch unreachable,
     };
 }
 
@@ -277,7 +275,7 @@ test "SUI-145 transcript projection leaves generated padding unselected and pres
     try testing.expect(range.covers(.{ .start = 8, .end = 10 }));
 }
 
-test "a release copies the shown text with its line count, within the clipboard limit" {
+test "a release copies the shown text with its line count, across the retained document" {
     const gpa = std.testing.allocator;
     const document = try gpa.create(Document);
     defer gpa.destroy(document);
@@ -285,9 +283,9 @@ test "a release copies the shown text with its line count, within the clipboard 
     try document.append("one\ntwo\nthree\n");
     var buffer: [64]u8 = undefined;
     const cases = [_]struct { from: u64, to: u64, text: []const u8, notice: []const u8 }{
-        .{ .from = 0, .to = 3, .text = "one", .notice = "Copied 1 line" },
-        .{ .from = 0, .to = 4, .text = "one\n", .notice = "Copied 1 line" },
-        .{ .from = 2, .to = 9, .text = "e\ntwo\nt", .notice = "Copied 3 lines" },
+        .{ .from = 0, .to = 3, .text = "one", .notice = "Sent 1 line to clipboard" },
+        .{ .from = 0, .to = 4, .text = "one\n", .notice = "Sent 1 line to clipboard" },
+        .{ .from = 2, .to = 9, .text = "e\ntwo\nt", .notice = "Sent 3 lines to clipboard" },
     };
     for (cases) |case| {
         const result = try copy(gpa, document, .{ .from = case.from, .to = case.to });
@@ -303,14 +301,12 @@ test "a release copies the shown text with its line count, within the clipboard 
     defer gpa.free(across.text.bytes);
     try std.testing.expectEqualStrings("th", across.text.bytes);
     document.clear();
-    for (0..TerminalText.clipboard_limit / 1000) |_| try document.append(&@as([1000]u8, @splat('x')));
-    try document.append("y");
-    const whole = try copy(gpa, document, .{ .from = 0, .to = TerminalText.clipboard_limit });
+    for (0..150) |_| try document.append(&@as([1000]u8, @splat('x')));
+    try document.append("雪");
+    const whole = try copy(gpa, document, .{ .from = 0, .to = document.length });
     defer gpa.free(whole.text.bytes);
-    try std.testing.expectEqual(TerminalText.clipboard_limit, whole.text.bytes.len);
-    const over = try copy(gpa, document, .{ .from = 0, .to = TerminalText.clipboard_limit + 1 });
-    try std.testing.expectEqual(Copy.too_large, over);
-    try std.testing.expectEqualStrings("Too large for the clipboard · /copy file", notice(over, &buffer).?);
+    try std.testing.expectEqualStrings(document.text(), whole.text.bytes);
+    try std.testing.expectEqualStrings("Sent 1 line to clipboard", notice(whole, &buffer).?);
 }
 
 test "only a click on a peer's name opens its Session" {

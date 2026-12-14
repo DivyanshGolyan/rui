@@ -44,6 +44,7 @@ next: viewport.Position = .end,
 size: vxfw.Size = .{},
 hover: Hover = .{},
 more: bool = false,
+clipboard: *const @import("Clipboard.zig") = &.{},
 handler: ?Handler = null,
 selection: ?Selection = null,
 drawn: Drawn = .{},
@@ -202,7 +203,7 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
             self.selection = null;
             ctx.consumeAndRedraw();
             const anchor = switch (selection.drag.release(at)) {
-                .copy => |range| return copy(ctx, handler, try selecting.copy(ctx.alloc, self.props.document, range)),
+                .copy => |range| return self.copy(ctx, handler, try selecting.copy(ctx.alloc, self.props.document, range)),
                 .none => return,
                 .click => |spot| spot,
             };
@@ -219,8 +220,11 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
     }
 }
 
-fn copy(ctx: *vxfw.EventContext, handler: Handler, result: selecting.Copy) !void {
-    if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
+fn copy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, result: selecting.Copy) !void {
+    if (result == .text) {
+        defer ctx.alloc.free(result.text.bytes);
+        try self.clipboard.text(ctx, result.text.bytes);
+    }
     var buffer: [64]u8 = undefined;
     if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
 }
@@ -522,6 +526,36 @@ const Harness = struct {
     }
 };
 
+test "DocumentView sends only the selected lines across a large document" {
+    const gpa = std.testing.allocator;
+    const row = "0" ++ @as([79]u8, @splat('x')) ++ "\n";
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try text.writer.writeAll("prefix\n");
+    for (0..1000) |_| try text.writer.writeAll(row);
+    try text.writer.writeAll("end suffix\n");
+    const h = try Harness.init(text.written(), .{ .width = 90, .height = 3 });
+    defer h.deinit();
+    var output: std.Io.Writer.Allocating = .init(gpa);
+    defer output.deinit();
+    h.transcript.clipboard = &.{ .out = &output.writer };
+    h.document.top = .{};
+    _ = try h.frame();
+    try h.send(.press, 0, 1);
+    h.document.top = .{ .offset = "prefix\n".len + row.len * 998 };
+    _ = try h.frame();
+    try h.send(.drag, 2, 2);
+    try h.send(.release, 2, 2);
+    const selected = text.written()["prefix\n".len .. text.written().len - " suffix\n".len];
+    const encoder = std.base64.standard.Encoder;
+    const expected = try gpa.alloc(u8, encoder.calcSize(selected.len));
+    defer gpa.free(expected);
+    const frame = output.written();
+    try std.testing.expectEqual(expected.len + 9, frame.len);
+    try std.testing.expectEqualStrings(encoder.encode(expected, selected), frame[7 .. frame.len - 2]);
+    try std.testing.expectEqualStrings("Sent 1001 lines to clipboard", h.notices.items[0]);
+}
+
 test "a drag highlights the text it crosses, copies it once on release and clears" {
     const h = try Harness.init(TerminalText.leader_on ++ "›" ++ TerminalText.leader_off ++ " \x1b[2mfix the flaky store test\x1b[8m14:20\x1b[0m\n\nnext line\n", .{ .width = 16, .height = 4 });
     defer h.deinit();
@@ -534,13 +568,13 @@ test "a drag highlights the text it crosses, copies it once on release and clear
     try std.testing.expectEqualStrings("", h.copies(&copied));
     try h.send(.release, 3, 1);
     try std.testing.expectEqualStrings("the flaky st", h.copies(&copied));
-    try std.testing.expectEqualStrings("Copied 1 line", h.notices.items[0]);
+    try std.testing.expectEqualStrings("Sent 1 line to clipboard", h.notices.items[0]);
     const after = try h.frame();
     for (0..4) |index| try std.testing.expectEqualStrings("................", Harness.reversed(after, @intCast(index), &row));
     try h.drag(.{ 12, 3 }, .{ 0, 0 });
     try h.send(.release, 0, 0);
     try std.testing.expectEqualStrings("› fix the flaky store test\n\nnext line", h.copies(&copied));
-    try std.testing.expectEqualStrings("Copied 3 lines", h.notices.items[1]);
+    try std.testing.expectEqualStrings("Sent 3 lines to clipboard", h.notices.items[1]);
     try std.testing.expectEqual(@as(usize, 0), h.opened.items.len);
 }
 

@@ -429,7 +429,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             }
         }
 
-        pub fn shownText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize, most: usize) !?[]u8 {
+        pub fn shownText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize) ![]u8 {
             comptime std.debug.assert(styled);
             const end = @min(to, self.text().len);
             const start = @min(from, end);
@@ -437,7 +437,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             for (start..end) |index| {
                 if (self.selectable(index)) length += 1;
             }
-            if (length > most) return null;
             const out = try gpa.alloc(u8, length);
             length = 0;
             for (start..end) |index| {
@@ -1727,17 +1726,14 @@ test "shown text joins wrapped rows and leaves out times and link addresses" {
     try view.prepare();
     try std.testing.expect(view.lineRows(.{ .width = 16, .method = .unicode }, 0) > 1);
     const text = view.text();
-    const copied = (try view.shownText(std.testing.allocator, 0, text.len, 1000)).?;
+    const copied = try view.shownText(std.testing.allocator, 0, text.len);
     defer std.testing.allocator.free(copied);
     try std.testing.expectEqualStrings("› fix the flaky store test please\n← Received message from Plan\nlast", copied);
     const from = std.mem.indexOf(u8, text, "store").?;
     const to = std.mem.indexOf(u8, text, "ast").?;
-    const part = (try view.shownText(std.testing.allocator, from, to, 1000)).?;
+    const part = try view.shownText(std.testing.allocator, from, to);
     defer std.testing.allocator.free(part);
     try std.testing.expectEqualStrings("store test please\n← Received message from Plan\nl", part);
-    const exact = (try view.shownText(std.testing.allocator, from, to, part.len)).?;
-    std.testing.allocator.free(exact);
-    try std.testing.expectEqual(@as(?[]u8, null), try view.shownText(std.testing.allocator, from, to, part.len - 1));
     try std.testing.expect(!view.selectable(std.mem.indexOf(u8, text, "14:20").?));
     try std.testing.expect(view.selectable(from));
 }
@@ -2082,7 +2078,7 @@ test "answer grid wraps retained styled links inside aligned columns and copies 
     try doc.prepare();
     const start = std.mem.indexOf(u8, doc.text(), "alpha").?;
     const stop = std.mem.indexOf(u8, doc.text(), "tail").? + 4;
-    const copy = (try doc.shownText(std.testing.allocator, start, stop, 512)).?;
+    const copy = try doc.shownText(std.testing.allocator, start, stop);
     defer std.testing.allocator.free(copy);
     try std.testing.expectEqualStrings("alpha beta gamma 雪 9\ntail", copy);
     for ([_]u16{ 64, 24, 13, 8, 4, 1, 24 }) |width| {
@@ -2155,7 +2151,7 @@ test "rendered table headers restore quiet around inline styles and only linked 
             const expected: @TypeOf(value.foreground) = if (!colour or index == 5) null else if (index == 1) .user else .quiet;
             try std.testing.expectEqual(expected, value.foreground);
         }
-        const shown = (try view.shownText(std.testing.allocator, 0, view.length, 512)).?;
+        const shown = try view.shownText(std.testing.allocator, 0, view.length);
         defer std.testing.allocator.free(shown);
         try std.testing.expectEqualStrings("  Head code em link tail  N\n  plain                   z\n", shown);
     }
@@ -3130,7 +3126,7 @@ test "wrapped answer links keep complete addresses on each viewport row after re
         var view: Sized(512, true) = .{};
         try view.append(output.written());
         try view.prepare();
-        const shown = (try view.shownText(std.testing.allocator, 0, view.length, label.len)).?;
+        const shown = try view.shownText(std.testing.allocator, 0, view.length);
         defer std.testing.allocator.free(shown);
         try std.testing.expectEqualStrings(label, shown);
         for ([_]u16{ 9, 6, 12 }) |width| {

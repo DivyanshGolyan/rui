@@ -475,6 +475,7 @@ pub const HostAccess = struct {
 };
 
 pub const AppHooks = struct {
+    clipboard: *const @import("Clipboard.zig") = &.{},
     host: ?HostAccess = null,
     configure: ?reads.Configure = null,
     drafts: ?*session_drafts.Drafts = null,
@@ -586,6 +587,8 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
 
 pub fn attach(self: *Self, hooks: AppHooks) Root.Attachment {
     self.app_hooks = hooks;
+    self.app_content.clipboard = hooks.clipboard;
+    self.app_document.clipboard = hooks.clipboard;
     if (hooks.notice) |said| self.notice.update(.{ .post = said }) else self.notice.update(.withdraw);
     hooks.root.ownSessionFocus(.{ .context = self, .changed = focusChanged, .cancel_footer_choice = cancelFooterChoice, .hidden_frame = hiddenFrame, .cancel_pointer = cancelPointerSelection, .accepts_tab = acceptsTab, .modal = modalFocus, .cover = imageCover, .candidates = focusCandidates, .permission_selector = permissionSelector, .clipboard = .{ .target = clipboardTarget, .paste = pasteClipboard } });
     self.app_info = .{ .backend = self.infoBackend(), .home = self.home };
@@ -594,7 +597,7 @@ pub fn attach(self: *Self, hooks: AppHooks) Root.Attachment {
         self.input.restoreWithImages(draft.snapshot, draft.images);
     };
     self.screen.setWidth(self.viewCaps().measure());
-    self.app_preview = .{ .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_continue = appPreviewClick } };
+    self.app_preview = .{ .clipboard = hooks.clipboard, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_continue = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.app_tools = .{ .state = &self.tools, .rows = &self.tool_rows, .userdata = self, .on_stop = toolStopClick };
@@ -4948,7 +4951,6 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
     self.notice.update(.{ .post = switch (self.job.result.copied) {
         .no_answer => .quiet("No answer to copy"),
         .no_code => .quiet("No code block"),
-        .too_large => .quiet(TerminalText.clipboard_too_large),
         .clipboard => |range| {
             try self.app_hooks.copy(self.app_hooks.context, self.files.scratch, range.start, range.length);
             self.notice.update(.withdraw);
@@ -9049,7 +9051,6 @@ test "App Session copy notices are compact state phrases" {
     for ([_]struct { result: reads.Copied, words: []const u8 }{
         .{ .result = .no_answer, .words = "No answer to copy" },
         .{ .result = .no_code, .words = "No code block" },
-        .{ .result = .too_large, .words = TerminalText.clipboard_too_large },
         .{ .result = .saved, .words = "Saved to ./rui-k7m2qx-answer.md" },
         .{ .result = .{ .clipboard = .{ .start = 0, .length = 0 } }, .words = "Sent to clipboard" },
     }) |case| {
