@@ -4,6 +4,10 @@ const gwidth = @import("terminal_width");
 const Mark = @import("TerminalText.zig").TableMark;
 const cell_limit = @import("MarkdownBlock.zig").payload_limit;
 
+pub fn fingerprint(bytes: []const u8, styles: []const u16) u64 {
+    return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, bytes), std.mem.sliceAsBytes(styles));
+}
+
 const Column = struct {
     minimum: u16 = 1,
     preferred: u16 = 1,
@@ -33,86 +37,6 @@ pub const Cells = struct {
 };
 
 const Bounds = struct { start: u16, end: u16 };
-
-pub const Field = struct {
-    left: u16,
-    right: u16,
-    content: Bounds,
-};
-
-pub const Glyph = struct { x: u16, width: u16, content: Bounds };
-
-pub const Row = struct {
-    glyphs: []const Glyph,
-    fingerprint: u64,
-    table: u64,
-    index: u16,
-    first: u16,
-    fields: []const Field,
-    bordered: bool,
-    rule: enum { top, middle, bottom, body },
-};
-
-pub const Projection = struct {
-    arena: std.mem.Allocator,
-    rows: []?Row = &.{},
-    glyphs: []std.ArrayList(Glyph) = &.{},
-    failed: bool = false,
-
-    pub fn finish(self: Projection) ![]const ?Row {
-        if (self.failed) return error.OutOfMemory;
-        return self.rows;
-    }
-
-    fn glyph(self: *Projection, surface: anytype, row: u32, x: u16, width: u16, at: usize, len: usize) !void {
-        const window = surface.window;
-        if (self.glyphs.len == 0) {
-            self.glyphs = try self.arena.alloc(std.ArrayList(Glyph), window.screen.height);
-            @memset(self.glyphs, .empty);
-        }
-        const y = @as(i64, window.y_off) + surface.top + row;
-        try self.glyphs[@intCast(y)].append(self.arena, .{
-            .x = @intCast(window.x_off + x),
-            .width = width,
-            .content = .{ .start = @intCast(at), .end = @intCast(at + len) },
-        });
-    }
-
-    fn record(self: *Projection, surface: anytype, row: u32, height: u32, index: u16, first: usize, band: []const Column, frame: Frame, end: usize, last: bool) !void {
-        const window = surface.window;
-        const y = @as(i64, surface.top) + row;
-        const start = @max(0, y - frame.border);
-        const stop = @min(window.height, y + height + @intFromBool(last and frame.border != 0));
-        if (start >= stop) return;
-        if (self.rows.len == 0) {
-            self.rows = try self.arena.alloc(?Row, window.screen.height);
-            @memset(self.rows, null);
-        }
-        const fields = try self.arena.alloc(Field, band.len);
-        for (band, fields) |column, *field_| {
-            const x: u16 = @intCast(window.x_off + column.start);
-            field_.* = .{
-                .left = x - frame.pad,
-                .right = x + column.span + frame.pad,
-                .content = column.content orelse .{ .start = @intCast(end), .end = @intCast(end) },
-            };
-        }
-        var at: i64 = start;
-        while (at < stop) : (at += 1) {
-            const screen_row: usize = @intCast(window.y_off + at);
-            self.rows[screen_row] = .{
-                .fingerprint = surface.fingerprint,
-                .glyphs = if (self.glyphs.len == 0) &.{} else self.glyphs[screen_row].items,
-                .table = surface.source.origin,
-                .index = index,
-                .first = @intCast(first),
-                .fields = fields,
-                .bordered = frame.border != 0,
-                .rule = if (at < y) (if (index == 0) .top else .middle) else if (at == y + height) .bottom else .body,
-            };
-        }
-    }
-};
 
 const Frame = struct {
     border: u1,
@@ -194,12 +118,8 @@ fn rule(surface: anytype, columns: []const Column, row: u32, width: u16, frame: 
 }
 
 fn closeRow(surface: anytype, columns: []Column, row: u32, height: u32, width: u16, frame: Frame, index: u16, first: usize, end: usize, last: bool) void {
-    if (surface.projection) |map| {
-        map.record(surface, row, height, index, first, columns, frame, end, last) catch {
-            map.failed = true;
-        };
-        for (columns) |*column| column.content = null;
-    }
+    surface.projectRow(row, height, index, first, columns, frame, end, last);
+    for (columns) |*column| column.content = null;
     if (frame.border == 0) return;
     for (row..row + height) |y| {
         if (!surface.visible(@intCast(y))) continue;
@@ -228,9 +148,6 @@ fn field(bytes: []const u8, cell: Cell, column: Column, row: u32, header: bool, 
                 const glyph = cluster.bytes(text);
                 const occupied = glyphWidth(glyph, method, column.span);
                 surface.put(row + rows, x, glyph, occupied, at, header);
-                if (surface.projection) |map| map.glyph(surface, row + rows, x, occupied, at, glyph.len) catch {
-                    map.failed = true;
-                };
                 x += occupied;
             }
         }
@@ -288,7 +205,7 @@ pub fn layout(bytes: []const u8, width: u16, method: gwidth.Method, surface: any
                 height = 1;
             }
             if (cell.column < first or cell.column >= first + band.len) continue;
-            if (surface.projection != null) columns[cell.column].content = .{ .start = @intCast(cell.start), .end = @intCast(cell.end) };
+            columns[cell.column].content = .{ .start = @intCast(cell.start), .end = @intCast(cell.end) };
             height = @max(height, field(bytes, cell, columns[cell.column], row, header, method, surface));
         }
         closeRow(surface, band, row, height, width, frame, index, first, bytes.len, true);

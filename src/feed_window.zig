@@ -885,10 +885,7 @@ pub const Window = struct {
         const layout: viewport.Layout = .{ .width = window.width, .method = window.screen.width_method };
         try self.drawRows(visible, window, layout, colour, plain, colours, presentation, arena, projection);
         const pin = self.pinOf(visible, layout, presentation);
-        if (projection) |map| {
-            const start: usize = @intCast(@min(window.y_off, map.rows.len));
-            @memset(map.rows[start..][0..@min(pin.count, window.height, map.rows.len - start)], null);
-        }
+        if (projection) |map| map.hide(window, pin.count);
         return self.drawPin(pin, window, colour, plain, colours, presentation, arena);
     }
 

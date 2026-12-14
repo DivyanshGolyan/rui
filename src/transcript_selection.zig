@@ -109,6 +109,7 @@ fn retained(document: anytype, at: u64) usize {
 }
 
 const Grid = viewport.Grid;
+const answer_grid = @import("answer_grid.zig");
 const Run = @import("TranscriptRun.zig");
 
 pub fn gridRow(rows: []const ?Grid.Row, y: usize) ?Grid.Row {
@@ -194,7 +195,7 @@ fn tableRun(document: anytype, at: u64) ?Run {
 pub fn valid(document: anytype, spot: Spot) bool {
     const field = spot.field orelse return true;
     const run = tableRun(document, field.table) orelse return false;
-    return run.fingerprint() == field.fingerprint and spot.start >= field.table and spot.end <= field.table + run.bytes.len;
+    return answer_grid.fingerprint(run.bytes, run.styles) == field.fingerprint and spot.start >= field.table and spot.end <= field.table + run.bytes.len;
 }
 
 pub fn selection(document: anytype, anchor: Spot, head: Spot) ?Selection {
@@ -295,7 +296,7 @@ const Export = struct {
     }
 
     fn grid(self: *Export, document: anytype, run: Run, selected: Selection) !void {
-        var cells: Grid.Cells = .{ .bytes = run.bytes };
+        var cells: answer_grid.Cells = .{ .bytes = run.bytes };
         var count: usize = 0;
         while (cells.next(run)) |cell| count = @max(count, cell.column + 1);
         const offset: usize = @intCast(run.origin - document.origin);
@@ -727,4 +728,34 @@ fn testBandCopy() !void {
 test "SUI-34 user message bands retain padded rows and selectable source text" {
     try viewport.testBandPadding();
     try testBandCopy();
+}
+
+test "selection extraction ends at the final selected glyph of a ragged row" {
+    const col = comptime TerminalText.TableMark.left.code();
+    const row = comptime TerminalText.TableMark.row.code();
+    var doc: viewport.Sized(512, true) = .{};
+    try doc.append(col ++ "A" ++ col ++ "B" ++ col ++ "C" ++ row ++ TerminalText.link_open ++ "https://example.test" ++ TerminalText.link_end ++ "alpha beta gamma" ++ TerminalText.link_close ++ col ++ "雪" ++ col ++ "9" ++ row ++ "tail\n");
+    try doc.prepare();
+    const from = std.mem.indexOf(u8, doc.text(), "alpha").?;
+    const to = std.mem.indexOf(u8, doc.text(), "tail").? + 4;
+    const result = try copy(std.testing.allocator, &doc, .{ .from = from, .to = to });
+    defer std.testing.allocator.free(result.text.bytes);
+    try std.testing.expectEqualStrings("alpha beta gamma\t雪\t9\ntail", result.text.bytes);
+}
+
+test "selection extraction frees a partially escaped table on allocation failure" {
+    const Probe = struct {
+        fn quote(gpa: std.mem.Allocator) !void {
+            const col = comptime TerminalText.TableMark.left.code();
+            const row = comptime TerminalText.TableMark.row.code();
+            var doc: viewport.Sized(256, true) = .{};
+            try doc.append(col ++ "A" ++ col ++ "B" ++ row ++ "one|two" ++ col ++ "three\\four\n");
+            try doc.prepare();
+            const cells: Selection = .{ .cells = .{ .table = 0, .left = 0, .right = 1, .top = 0, .bottom = 1 } };
+            const result = try extract(gpa, &doc, cells, .quote, &.{});
+            defer gpa.free(result.text.bytes);
+            try std.testing.expectEqualStrings("| A | B |\n| --- | --- |\n| one\\|two | three\\\\four |", result.text.bytes);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.quote, .{});
 }
