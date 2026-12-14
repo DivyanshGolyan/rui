@@ -136,44 +136,6 @@ pub fn groupAround(entries: Rows, index: usize) ?Group {
     return .{ .first = first, .last = last, .count = count, .seconds = entries.row(last).at -| base };
 }
 
-pub fn Folds(comptime Key: type) type {
-    return struct {
-        const Self = @This();
-        pub const capacity = 64;
-        pub const Msg = union(enum) { toggle: Key };
-
-        keys: [capacity]Key = undefined,
-        count: usize = 0,
-
-        pub fn has(self: *const Self, key: Key) bool {
-            for (self.keys[0..self.count]) |item| if (std.meta.eql(item, key)) return true;
-            return false;
-        }
-
-        pub fn full(self: *const Self) bool {
-            return self.count == capacity;
-        }
-
-        pub fn update(self: Self, msg: Msg) error{Full}!Self {
-            var next = self;
-            switch (msg) {
-                .toggle => |key| {
-                    for (next.keys[0..next.count], 0..) |item, i| {
-                        if (!std.meta.eql(item, key)) continue;
-                        std.mem.copyForwards(Key, next.keys[i..], next.keys[i + 1 .. next.count]);
-                        next.count -= 1;
-                        return next;
-                    }
-                    if (next.full()) return error.Full;
-                    next.keys[next.count] = key;
-                    next.count += 1;
-                },
-            }
-            return next;
-        }
-    };
-}
-
 test "tool fold groups finished steps and splits on rows that are not steps" {
     const run = [_]Row{ .{ .at = 10, .joins_group = false }, .{ .at = 20, .joins_group = true }, .{ .at = 30, .joins_group = true }, .{ .at = 40, .joins_group = true }, .{ .at = 50, .joins_group = true }, .{ .at = 60, .joins_group = false } };
     const group = groupAround(Rows.of(run[0..]), 1).?;
@@ -223,17 +185,4 @@ test "tool fold skips placeholder rows inside a run and measures a top-edge grou
     try std.testing.expectEqual(@as(usize, 3), group.last);
     try std.testing.expectEqual(@as(u32, 3), group.count);
     try std.testing.expectEqual(@as(u64, 40), group.seconds);
-}
-
-test "tool fold open set toggles keys and refuses an open past capacity" {
-    var folds: Folds(u64) = .{};
-    folds = try folds.update(.{ .toggle = 7 });
-    try std.testing.expect(folds.has(7));
-    folds = try folds.update(.{ .toggle = 7 });
-    try std.testing.expect(!folds.has(7));
-    var key: u64 = 0;
-    while (!folds.full()) : (key += 1) folds = try folds.update(.{ .toggle = key });
-    try std.testing.expectError(error.Full, folds.update(.{ .toggle = 1000 }));
-    folds = try folds.update(.{ .toggle = 0 });
-    try std.testing.expect(!folds.has(0) and folds.has(1) and folds.count == Folds(u64).capacity - 1);
 }
