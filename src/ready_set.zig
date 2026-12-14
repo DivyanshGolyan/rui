@@ -173,6 +173,18 @@ pub const ReadySet = struct {
         return set.retry_waiting_ids.len > 0;
     }
 
+    pub fn modelsReady(set: *const ReadySet) usize {
+        var count: usize = 0;
+        for (set.models) |per_kind| for (per_kind) |vec| {
+            count += vec.len;
+        };
+        return count;
+    }
+
+    pub fn actionsReady(set: *const ReadySet, lane: Lane) usize {
+        return set.lanes[@backingInt(lane)].len;
+    }
+
     pub fn len(set: *const ReadySet) usize {
         var count = set.sessions.len;
         for (set.retrying_ids.slice()) |id| count += @intFromBool(set.rowOf(id) == null);
