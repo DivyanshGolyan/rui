@@ -1,0 +1,106 @@
+[
+  {
+    "name": "chat",
+    "size": "140x40",
+    "files": {
+      "png": "chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8d7e43a529421871e3ce3a8b6ed5042f8d556bc",
+    "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+    "cells_sha256": "98657f87a83371ee5c200c0d426806d3647021fc00c8d8f37ae228991d6ec777"
+  },
+  {
+    "name": "chat",
+    "size": "46x30",
+    "files": {
+      "png": "chat@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8d7e43a529421871e3ce3a8b6ed5042f8d556bc",
+    "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+    "cells_sha256": "c0ce16c6fb3ac5a49ba3a6213b60daaf5bdf40ea94593ab0cf4650697770f78e"
+  },
+  {
+    "name": "markdown",
+    "size": "140x40",
+    "files": {
+      "png": "markdown@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8d7e43a529421871e3ce3a8b6ed5042f8d556bc",
+    "note": "12b-markdown-code-table-link",
+    "cells_sha256": "91ace32919a727afd064cc05dd3b52a7c54b322f16e1099a9f693283ab91e292"
+  },
+  {
+    "name": "markdown",
+    "size": "46x30",
+    "files": {
+      "png": "markdown@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8d7e43a529421871e3ce3a8b6ed5042f8d556bc",
+    "note": "12b-markdown-code-table-link",
+    "cells_sha256": "c6869760325493b2502247a952c092ee02a44239d9c3e2f8564452b56f9b5330"
+  },
+  {
+    "name": "markdown-wrapped",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-wrapped@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8d7e43a529421871e3ce3a8b6ed5042f8d556bc",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "c6869760325493b2502247a952c092ee02a44239d9c3e2f8564452b56f9b5330"
+  },
+  {
+    "name": "markdown-wrapped",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-wrapped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8d7e43a529421871e3ce3a8b6ed5042f8d556bc",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "2e304fff4ab529ad94724e18fe5ba7fb0cfbbe4adb7ce7636cb11fd0ffcfa34c"
+  },
+  {
+    "name": "no-color",
+    "size": "140x40",
+    "files": {
+      "png": "no-color@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8d7e43a529421871e3ce3a8b6ed5042f8d556bc",
+    "note": "72-no-color: quiet one-line sidebar alongside the chat",
+    "cells_sha256": "b745149721f58c45d1b72770a41d537a6d99e5610863be7dbe762a0a8b3e739f"
+  },
+  {
+    "name": "no-color",
+    "size": "46x30",
+    "files": {
+      "png": "no-color@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "a8d7e43a529421871e3ce3a8b6ed5042f8d556bc",
+    "note": "72-no-color: quiet one-line sidebar alongside the chat",
+    "cells_sha256": "34223630f9783304e403f1cc9f726cdd9a2dd3a5702a8bae99bf78e4943a1482"
+  }
+]
