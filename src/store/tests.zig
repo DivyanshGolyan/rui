@@ -1622,6 +1622,7 @@ pub const failed_purpose_operations_sql = "INSERT INTO model_call(operation_id,t
 test {
     _ = @import("engine/Mysql.zig");
     _ = @import("engine/mysql_content.zig");
+    _ = @import("engine/mysql_prepared.zig");
     _ = @import("mysql_testing.zig");
 }
 

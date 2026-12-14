@@ -176,7 +176,9 @@ class TargetListTest(unittest.TestCase):
             ("INSERT INTO `model_output_item` ( `operation_id` ) VALUES (...)", False),
             ("SELECT `content_id` FROM `content` WHERE `digest` IN (...)", False),
             ("SAVEPOINT `rui_write`", False), ("SELECT ?", False),
-            ("CREATE TABLE `store` ( `slot` INT8 NOT NULL )", None), ("ALTER TABLE `turn` ADD COLUMN `x` INT8", None))
+            ("CREATE TABLE `store` ( `slot` INT8 NOT NULL )", None), ("ALTER TABLE `turn` ADD COLUMN `x` INT8", None),
+            ("SET @`r1` = ? , @`r2` = ?", None), ("SET @r1 = ?", None), ("PREPARE `s00ab` FROM ?", None),
+            ("SET NAMES `utf8mb4` COLLATE `utf8mb4_0900_bin`", False), ("EXECUTE `s00ab` USING @`r1`", False))
         for statement, expected in cases:
             with self.subTest(statement=statement[:60]):
                 self.assertIs(loop_cost.on_target_list(statement), expected)

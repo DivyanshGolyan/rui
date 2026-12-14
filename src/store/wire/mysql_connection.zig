@@ -115,6 +115,12 @@ pub const Connection = struct {
     settings_applied: bool,
     head: usize,
     settings_due: bool,
+    quiet: u16,
+    quiet_due: u16,
+    assign_end: usize,
+    assign_start: usize,
+    assign_last: usize,
+    assigned: u16,
     context: ?tls.Context,
     session: ?tls.Session,
     tls_active: bool,
@@ -161,6 +167,12 @@ pub const Connection = struct {
         self.settings_due = false;
         self.settings_applied = false;
         self.head = prefix_len;
+        self.quiet = 0;
+        self.quiet_due = 0;
+        self.assign_start = 0;
+        self.assign_end = 0;
+        self.assign_last = 0;
+        self.assigned = 0;
         self.session = null;
         self.tls_active = false;
         self.cipher_len = 0;
@@ -221,11 +233,13 @@ pub const Connection = struct {
                     if (metered) {
                         if (self.client.isReady()) if (self.meter) |*meter| meter.finish();
                     }
-                    switch (readAnswer(event, self.settings_due)) {
+                    switch (readAnswer(event, self.settings_due or self.quiet_due != 0)) {
                         .deliver => return event,
-                        .settings_done => {
+                        .settings_done => if (self.settings_due) {
                             self.settings_due = false;
                             self.settings_applied = true;
+                        } else {
+                            self.quiet_due -= 1;
                         },
                         .lost => return error.ConnectionLost,
                     }
@@ -257,6 +271,64 @@ pub const Connection = struct {
         @memcpy(self.send_buffer[prefix_len..][0..settings.len], settings);
         self.head = prefix_len + settings.len;
         self.writer.end = self.head;
+        self.quiet = 0;
+        self.assign_end = 0;
+        self.assigned = 0;
+    }
+
+    /// Opens room for a statement in the message head, after the settings and before every statement already
+    /// batched. The head runs first and its OKs are swallowed; an error there loses the connection.
+    pub fn quietStatement(self: *Connection, len: usize) []u8 {
+        const gap = self.openGap(self.head, len);
+        self.quiet += 1;
+        return gap;
+    }
+
+    /// Opens room for one `@name=value` assignment in the head's one SET, starting the SET on first use.
+    /// Returns the variable's number in this message; the caller writes `@r<number>=value` into `into`.
+    pub fn assignment(self: *Connection, len: usize) struct { number: u16, into: []u8 } {
+        if (self.writer.end == 0) self.startMessage();
+        const number = self.assigned + 1;
+        if (self.assign_end == 0) {
+            const gap = self.quietStatement("SET ".len + len + 1);
+            @memcpy(gap[0..4], "SET ");
+            gap[gap.len - 1] = ';';
+            self.assign_start = self.head - gap.len;
+            self.assign_end = self.head - 1;
+            self.assigned = number;
+            return .{ .number = number, .into = gap[4 .. gap.len - 1] };
+        }
+        const gap = self.openGap(self.assign_end, len + 1);
+        gap[0] = ',';
+        self.assign_end += gap.len;
+        self.assigned = number;
+        return .{ .number = number, .into = gap[1..] };
+    }
+
+    pub fn assignmentLength(self: *const Connection, len: usize) usize {
+        return if (self.writer.end == 0 or self.assign_end == 0) "SET ".len + len + 1 else len + 1;
+    }
+
+    pub fn nextAssignment(self: *const Connection) u16 {
+        return if (self.writer.end == 0) 1 else self.assigned + 1;
+    }
+
+    fn openGap(self: *Connection, at: usize, len: usize) []u8 {
+        if (self.writer.end == 0) self.startMessage();
+        std.debug.assert(self.stream_left == null and at >= prefix_len and at <= self.writer.end and len <= self.batchRoom());
+        const end = self.writer.end;
+        std.mem.copyBackwards(u8, self.send_buffer[at + len .. end + len], self.send_buffer[at..end]);
+        self.writer.end = end + len;
+        if (self.head >= at) self.head += len;
+        inline for (.{ &self.commit_mark, &self.tail_mark }) |mark| {
+            if (mark.* >= at and mark.* <= end) mark.* += len;
+        }
+        return self.send_buffer[at..][0..len];
+    }
+
+    /// The head's SET as sent in the last message, for a re-send on a new connection.
+    pub fn sentAssignments(self: *const Connection) []const u8 {
+        return if (self.assign_last == 0) "" else self.send_buffer[self.assign_start .. self.assign_last + 1];
     }
 
     pub fn limitBatch(self: *Connection, max_allowed_packet: u64) void {
@@ -320,7 +392,9 @@ pub const Connection = struct {
         self.writer.end = 0;
         self.send_buffer[0..prefix_len].* = self.client.query(end - prefix_len) catch unreachable;
         self.recordQuery(end - prefix_len);
-        self.settings_due = self.head != prefix_len;
+        self.settings_due = self.messageSettings().len != 0;
+        self.quiet_due = self.quiet;
+        self.assign_last = self.assign_end;
         try self.transmit(self.send_buffer[0..end]);
     }
 
@@ -332,6 +406,7 @@ pub const Connection = struct {
         self.recordQuery(len);
         self.startMessage();
         self.settings_due = self.head != prefix_len;
+        self.quiet_due = 0;
         self.stream_left = prefix_len + len;
         return &self.writer;
     }
@@ -1176,4 +1251,54 @@ test "a COMMIT tail is copied after a sent, lost or dropped batch" {
         if (case.loss != .peer_closed) try peer.join();
         try driven;
     }
+}
+
+test "head statements run after the settings and before the body, and only the body's answers are delivered" {
+    const allocator = std.testing.allocator;
+    const settings = "SET @s=1;";
+    const prepare = "PREPARE p FROM 'SELECT ?';";
+    const more = 0x08;
+    const sent = settings ++ "SET @r1=7,@r2=8;" ++ prepare ++ "DO 1;COMMIT;EXECUTE p USING @r1";
+    const packet = [_]u8{ sent.len + 1, 0, 0, 0, 3 } ++ sent.*;
+    const replies = statusOk(1, more) ++ statusOk(2, more) ++ statusOk(3, more) ++ okPacket(4, 1, true) ++
+        okPacket(5, 0, true) ++ okPacket(6, 2, false);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try tmpSocket(&tmp, &path_buffer);
+    var peer: Peer = try .unix(path, &(cached_login ++ [_]Peer.Step{ .{ .expect = &packet }, .{ .send = &replies }, .{ .expect = &quit } }));
+    try peer.start();
+    const connection = try allocator.create(Connection);
+    defer allocator.destroy(connection);
+    var transcript: Transcript = .init();
+    defer transcript.deinit();
+    const driven: anyerror!void = drive: {
+        openCached(connection, path, 10_000) catch |err| break :drive err;
+        defer connection.close();
+        connection.useSettings(settings);
+        const first = connection.assignment("@r1=7".len);
+        @memcpy(first.into, "@r1=7");
+        const w = connection.batch();
+        w.writeAll("DO 1;") catch |err| break :drive err;
+        connection.writeCommit() catch |err| break :drive err;
+        @memcpy(connection.quietStatement(prepare.len), prepare);
+        std.testing.expectEqual(2, connection.nextAssignment()) catch |err| break :drive err;
+        const second = connection.assignment("@r2=8".len);
+        @memcpy(second.into, "@r2=8");
+        w.writeAll("EXECUTE p USING @r1") catch |err| break :drive err;
+        std.testing.expectEqual(1, first.number) catch |err| break :drive err;
+        std.testing.expectEqual(2, second.number) catch |err| break :drive err;
+        std.testing.expectEqual("DO 1;COMMIT;EXECUTE p USING @r1".len, connection.batchLen()) catch |err| break :drive err;
+        connection.sendBatch() catch |err| break :drive err;
+        const tail = connection.copyCommitTail(allocator) orelse break :drive error.OutOfMemory;
+        defer allocator.free(tail);
+        std.testing.expectEqualStrings("EXECUTE p USING @r1", tail) catch |err| break :drive err;
+        std.testing.expectEqualStrings("SET @r1=7,@r2=8;", connection.sentAssignments()) catch |err| break :drive err;
+        transcript.untilReady(connection) catch |err| break :drive err;
+        std.testing.expectEqualStrings("ok 1 more\nok 0 more\nok 2", transcript.text.written()) catch |err| break :drive err;
+        std.testing.expectEqual(1, connection.nextAssignment()) catch |err| break :drive err;
+        break :drive {};
+    };
+    try peer.join();
+    try driven;
 }

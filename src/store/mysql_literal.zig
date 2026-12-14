@@ -58,6 +58,52 @@ pub fn writeHex(w: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!void {
     }
 }
 
+/// How a prepared statement's `?` keeps the meaning of the literal it replaces: text literals carry
+/// COLLATE utf8mb4_0900_bin and hex literals are binary strings, while Rui's columns are utf8mb4_unicode_ci.
+pub const Placeholder = enum {
+    plain,
+    text,
+    bytes,
+
+    pub fn sql(comptime p: Placeholder) []const u8 {
+        return switch (p) {
+            .plain => "?",
+            .text => "(?" ++ text_tail[1..] ++ ")",
+            .bytes => "CAST(? AS BINARY)",
+        };
+    }
+};
+
+pub fn placeholder(comptime Args: type, comptime slot: rsql.Slot) Placeholder {
+    return switch (slot) {
+        .argument, .exact => |index| valuePlaceholder(slot == .exact, ArgType(Args, index)),
+        .now => .plain,
+        .served, .admits => .bytes,
+    };
+}
+
+fn valuePlaceholder(comptime exact: bool, comptime T: type) Placeholder {
+    const string: Placeholder = if (exact) .bytes else .text;
+    if (T == []const u8 or T == rsql.SessionHead or T == connection.Name or isBounded(T)) return string;
+    if (T == rsql.Positive) return .plain;
+    if (T == rsql.Bytes) return .bytes;
+    return switch (@typeInfo(T)) {
+        .optional => |optional| valuePlaceholder(exact, optional.child),
+        .bool, .int => .plain,
+        .@"enum" => string,
+        .array => .bytes,
+        else => @compileError("rsql: " ++ @typeName(T) ++ " is not a typed statement value"),
+    };
+}
+
+pub fn slotValueLength(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, bound: Bound) Error!usize {
+    return slotLength(Args, slot, args, bound);
+}
+
+pub fn writeSlotValue(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, bound: Bound, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    return writeSlot(Args, slot, args, bound, w);
+}
+
 fn partsLength(comptime template: rsql.Template) usize {
     var total: usize = 0;
     for (template.parts) |part| total += part.len;
