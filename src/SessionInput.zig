@@ -200,7 +200,7 @@ pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxf
             self.finishPaste();
         }
         const key = event.key_press;
-        if (keypress.composerUndo(key)) return .{ .editor = self.undo() };
+        if (keypress.composerUndo(key)) return .{ .editor = if (self.undo()) .redraw else .none };
         if (key.mods.ctrl) switch (keypress.classify(key)) {
             .edit => |edit| switch (edit) {
                 .delete_to_line_start, .delete_to_line_end, .delete_word => return self.kill(keys, event, admits),
@@ -246,12 +246,12 @@ fn finishPaste(self: *Self) void {
     self.undo_position = start;
 }
 
-fn undo(self: *Self) Editor.KeyOutcome {
-    const position = self.undo_position orelse return .none;
-    if (!self.editor().takesInsertion()) return .none;
+fn undo(self: *Self) bool {
+    const position = self.undo_position orelse return false;
+    if (!self.editor().takesInsertion()) return false;
     self.editor().restore(self.undo_bytes[0..position.length], position.cursor, null);
     self.changed();
-    return .redraw;
+    return true;
 }
 
 pub fn typed(self: *Self, bytes: []const u8) Event(keymap.Key) {
@@ -1178,4 +1178,17 @@ test "composer undo expires on typing, send, restore and recall" {
     try input.fill(io, file, found);
     _ = input.typed("\x1f");
     try std.testing.expectEqualStrings("history", input.composition().bytes);
+}
+
+test "composer undo redraws the chat once after a deletion" {
+    const input = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(input);
+    input.init();
+    _ = input.typed("recover this\x15");
+    const keys = @import("tui_keys.zig").session;
+    const undo_key = @import("vaxis").vxfw.Event{ .key_press = .{ .codepoint = 'z', .mods = .{ .ctrl = true } } };
+    const admits = Admits{ .message = true, .command = true };
+    try std.testing.expect(input.appEvent(keys, undo_key, false, admits).editor == .redraw);
+    try std.testing.expectEqualStrings("recover this", input.composition().bytes);
+    try std.testing.expect(input.appEvent(keys, undo_key, false, admits).editor == .none);
 }
