@@ -9,8 +9,11 @@ pub fn instructionsSql(comptime session: []const u8, comptime revision: []const 
 }
 
 pub fn hostCompactsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session_revision hc WHERE hc.session_ref=" ++ session ++ " AND hc.revision=" ++ revision ++
-        " AND (hc.compaction_instructions_content_id IS NOT NULL OR hc.codec IN (" ++ summarizingCodecsSql() ++ ")))";
+    return "EXISTS(SELECT 1 FROM session_revision hc WHERE hc.session_ref=" ++ session ++ " AND hc.revision=" ++ revision ++ " AND " ++ revisionCompactsSql("hc") ++ ")";
+}
+
+fn revisionCompactsSql(comptime revision: []const u8) []const u8 {
+    return "(" ++ revision ++ ".compaction_instructions_content_id IS NOT NULL OR " ++ revision ++ ".codec IN (" ++ summarizingCodecsSql() ++ "))";
 }
 
 fn hostCompacts(codec: provider_name.Codec, has_instructions: bool) bool {
@@ -34,6 +37,11 @@ pub fn hostWroteSql(comptime base: []const u8) []const u8 {
     return "(" ++ base ++ ".import_ordinal IS NOT NULL OR " ++ hostCompactsSql(base ++ ".session_ref", base ++ ".settings_revision") ++ ")";
 }
 
+/// SQLite, MySQL: `codec IN (...)` is NULL when a LEFT JOIN found no revision row, where EXISTS reads false.
+pub fn joinedHostWroteSql(comptime base: []const u8, comptime revision: []const u8) []const u8 {
+    return "(" ++ base ++ ".import_ordinal IS NOT NULL OR coalesce(" ++ revisionCompactsSql(revision) ++ ",0))";
+}
+
 pub fn replaysSql(comptime base: []const u8, comptime producer: replay_wire.Side, comptime request: replay_wire.Side) []const u8 {
     return "(" ++ hostWroteSql(base) ++ " OR " ++ replay_wire.sameBindingSql(producer, request) ++ ")";
 }
@@ -46,7 +54,15 @@ pub fn newestBaseSql(comptime session: []const u8, comptime boundary: []const u8
 }
 
 pub fn itemKindSql(comptime base: []const u8) []const u8 {
-    return "CASE WHEN " ++ hostWroteSql(base) ++ " THEN 2 ELSE 4 END";
+    return itemKindOfSql(hostWroteSql(base));
+}
+
+pub fn joinedItemKindSql(comptime base: []const u8, comptime revision: []const u8) []const u8 {
+    return itemKindOfSql(joinedHostWroteSql(base, revision));
+}
+
+fn itemKindOfSql(comptime host_wrote: []const u8) []const u8 {
+    return "CASE WHEN " ++ host_wrote ++ " THEN 2 ELSE 4 END";
 }
 
 test "one rule says the Host writes a Session's compactions, and an import wrote the Operations it opened" {
@@ -60,6 +76,8 @@ test "one rule says the Host writes a Session's compactions, and an import wrote
     const instructions = comptime hostCompactsSql("base.session_ref", "base.settings_revision");
     try std.testing.expectEqualStrings("(base.import_ordinal IS NOT NULL OR " ++ instructions ++ ")", comptime hostWroteSql("base"));
     try std.testing.expectEqualStrings("CASE WHEN (base.import_ordinal IS NOT NULL OR " ++ instructions ++ ") THEN 2 ELSE 4 END", comptime itemKindSql("base"));
+    try std.testing.expectEqualStrings("CASE WHEN (base.import_ordinal IS NOT NULL OR coalesce((r.compaction_instructions_content_id IS NOT NULL OR " ++
+        "r.codec IN ('anthropic-messages/1','open-responses/1','openai-chat-completions/1')),0)) THEN 2 ELSE 4 END", comptime joinedItemKindSql("base", "r"));
     for ([_]bool{ false, true }) |imported| for ([_]bool{ false, true }) |has_instructions| {
         try std.testing.expectEqual(imported, hostWrote(imported, null, has_instructions));
         for (std.enums.values(provider_name.Codec)) |codec| {
