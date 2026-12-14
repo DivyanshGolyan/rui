@@ -12,7 +12,7 @@ const TerminalText = @import("TerminalText.zig");
 const session_id = @import("session_id.zig");
 const tool_fold = @import("tool_fold.zig");
 const display_text = @import("display_text.zig");
-const tile_layout = @import("tile_layout.zig");
+const label_band_rows = 2;
 pub const Document = Sized(capacity, true);
 pub const Method = gwidth.Method;
 
@@ -590,10 +590,14 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             };
         }
 
-        pub fn textRow(self: *const Self, offset: usize) u16 {
+        fn labelRows(self: *const Self, offset: usize) u16 {
+            return if (self.tiled(offset)) label_band_rows else 0;
+        }
+
+        pub fn textRow(self: *const Self, offset: usize, tile_rows: u16) u16 {
             const sent = styled and self.lineKind(offset, self.lineMarker(offset)) == .user_message;
             const top: u16 = @intFromBool(sent and self.lineHas(offset, user_start_bit));
-            return top + if (styled and self.lineHas(offset, tiles_bit)) tile_layout.band_rows else 0;
+            return top + tile_rows;
         }
 
         pub fn toolHeading(self: *const Self, offset: usize) bool {
@@ -726,10 +730,10 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn printLine(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours) u16 {
-            return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "");
+            return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "", self.labelRows(offset));
         }
 
-        pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8) u16 {
+        pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8, tile_rows: u16) u16 {
             const end = self.lineEnd(offset);
             if (styled and offset < end and TranscriptRun.tableMark(self.styles[offset]) != null) {
                 const grid: GridSurface = .{ .source = self.textRun().slice(offset, end), .window = window, .top = row, .commit = commit, .colour = colour and !colours.no_depth, .base = base, .colours = colours };
@@ -744,8 +748,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (styled and kind == .user_message) {
                 lower_cap = self.lineHas(offset, user_end_bit) or (after == self.length and self.style & user_message_bit != 0);
             }
-            const text_row = self.textRow(offset);
-            const tile_rows: u16 = if (styled and self.lineHas(offset, tiles_bit)) tile_layout.band_rows else 0;
+            const text_row = self.textRow(offset, tile_rows);
             const top = text_row != tile_rows;
             const band_row = row + @as(i17, @intFromBool(top));
             const body_row = row + @as(i17, @intCast(text_row));
@@ -904,13 +907,17 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn selectionLine(self: *const Self, layout: Layout, position: Position) usize {
+            return self.selectionLineWithTiles(layout, position, null);
+        }
+
+        pub fn selectionLineWithTiles(self: *const Self, layout: Layout, position: Position, tile_rows: ?u16) usize {
             if (!styled or position.offset >= self.length) return position.offset;
             const end = self.lineEnd(position.offset);
             const after = end + @intFromBool(end < self.length);
             var lower = false;
             for (self.styles[position.offset..after]) |value| lower = lower or value & user_end_bit != 0;
             if (after == self.length and self.style & user_message_bit != 0) lower = true;
-            return if (lower and position.row + 1 == self.lineRows(layout, position.offset)) end else position.offset;
+            return if (lower and position.row + 1 == self.lineRowsWithSuffix(layout, position.offset, "", tile_rows orelse self.labelRows(position.offset))) end else position.offset;
         }
 
         pub fn sentBand(self: *const Self, offset: usize, width: u16) ?Span {
@@ -948,13 +955,13 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn lineRows(self: *const Self, layout: Layout, offset: usize) u16 {
-            return self.lineRowsWithSuffix(layout, offset, "");
+            return self.lineRowsWithSuffix(layout, offset, "", self.labelRows(offset));
         }
 
-        pub fn lineRowsWithSuffix(self: *const Self, layout: Layout, offset: usize, suffix: []const u8) u16 {
+        pub fn lineRowsWithSuffix(self: *const Self, layout: Layout, offset: usize, suffix: []const u8, tile_rows: u16) u16 {
             if (@import("builtin").is_test) measured_lines += 1;
             var screen: vaxis.Screen = undefined;
-            return self.printLineWithSuffix(layout.measuring(&screen), 0, offset, false, false, .{}, .{}, suffix);
+            return self.printLineWithSuffix(layout.measuring(&screen), 0, offset, false, false, .{}, .{}, suffix, tile_rows);
         }
 
         pub fn draw(self: *const Self, window: vaxis.Window, from: Position, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours) struct { rows: usize, next: Position } {
@@ -2842,7 +2849,7 @@ test "a sent message with tiles reserves a tile band above its text at the full 
     try tiled.append(tiled_message);
     try tiled.prepare();
     const plain_rows = plain.lineRows(layout, 0);
-    try testing.expectEqual(plain_rows + tile_layout.band_rows, tiled.lineRows(layout, 0));
+    try testing.expectEqual(plain_rows + 2, tiled.lineRows(layout, 0));
 
     var cells: [20 * 12]vaxis.Cell = @splat(.{});
     var screen: vaxis.Screen = .{ .width = 20, .height = 12, .width_method = .unicode, .buf = cells[0..] };
@@ -2850,11 +2857,11 @@ test "a sent message with tiles reserves a tile band above its text at the full 
     window.fill(.{ .style = ground });
     const colours: Colours = .{ .user_band = band, .no_depth = false };
     const drawn = tiled.draw(window, .{}, true, true, ground, colours);
-    try testing.expectEqual(@as(usize, plain_rows + tile_layout.band_rows), drawn.rows);
-    for (1..1 + tile_layout.band_rows) |row| for (0..20) |column| {
+    try testing.expectEqual(@as(usize, plain_rows + 2), drawn.rows);
+    for (1..1 + 2) |row| for (0..20) |column| {
         try testing.expectEqual(band, screen.readCell(@intCast(column), @intCast(row)).?.style.bg);
     };
-    try testing.expectEqualStrings("o", screen.readCell(2, 1 + tile_layout.band_rows).?.char.grapheme);
+    try testing.expectEqualStrings("o", screen.readCell(2, 1 + 2).?.char.grapheme);
     try testing.expectEqualStrings(" ", screen.readCell(2, 1).?.char.grapheme);
 }
 

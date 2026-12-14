@@ -221,12 +221,23 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const side: u16 = if (boxed) box_side else 0;
     const inner: u16 = width - 2 * side;
     const held = self.draft == .shown and self.images != 0;
-    const pictured = held and ctx.cell_size.width != 0 and ctx.cell_size.height != 0 and height > 2 * rule + picture_rows and
-        for (self.thumbnails) |thumbnail| {
-            if (thumbnail != null) break true;
-        } else false;
+    var sizes: [max_tiles]vxfw.Size = undefined;
+    const candidates = if (held and ctx.cell_size.width != 0 and ctx.cell_size.height != 0) @min(self.images, max_tiles) else 0;
+    var first_picture: usize = candidates;
+    for (sizes[0..candidates], 0..) |*size, index| {
+        if (self.thumbnailAt(index)) |image| {
+            const preview = tile_layout.preview(image.width, image.height, ctx.cell_size);
+            size.* = preview.size;
+            self.openers[index].placement = .{ .img_id = image.id, .options = preview.options };
+            first_picture = @min(first_picture, index);
+        } else {
+            size.* = .{ .width = @intCast(labelWidth(index + 1)), .height = 1 };
+        }
+    }
+    const strip = tile_layout.pack(sizes[0..candidates], self.images, inner, .composer);
+    const pictured = first_picture < strip.shown and height > 2 * rule + strip.height + 1;
     const labelled = held and !pictured and height > 2 * rule + 1;
-    const image_rows: u16 = if (pictured) picture_rows else @intFromBool(labelled);
+    const image_rows: u16 = if (pictured) strip.height + 1 else @intFromBool(labelled);
     const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
     const text = if (self.draft == .hidden) try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = inner, .height = 0 }) else text_drawn.surface;
     const shown = if (self.draft == .hidden) @TypeOf(text_drawn.shown){} else text_drawn.shown;
@@ -292,36 +303,31 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var controls: [2 * max_tiles]vxfw.SubSurface = undefined;
     var controls_shown: usize = 0;
     if (pictured) {
-        const top = text_row - picture_rows;
-        var widths: [max_tiles]u16 = undefined;
-        const candidates = @min(self.images, max_tiles);
-        for (widths[0..candidates], 0..) |*cols, index| cols.* = tileWidth(self.thumbnailAt(index), index + 1, ctx.cell_size);
-        const tiles = tile_layout.tilesShown(widths[0..candidates], self.images, inner);
-        self.tiles_drawn = tiles;
-        self.lit = if (self.selected) |at| if (at < tiles) at else null else null;
+        const top = text_row - image_rows;
+        self.tiles_drawn = strip.shown;
+        self.lit = if (self.selected) |at| if (at < strip.shown) at else null else null;
         var column: u16 = side;
-        for (0..tiles) |index| {
-            if (self.thumbnailAt(index)) |image| {
-                const size = tile_layout.tileSize(image.width, image.height, ctx.cell_size);
+        for (sizes[0..strip.shown], 0..) |size, index| {
+            const row = top + strip.top(size.height);
+            if (self.thumbnailAt(index) != null) {
                 const opener = &self.openers[index];
                 opener.composer = self;
                 opener.index = index;
-                opener.placement = .{ .img_id = image.id, .options = .{ .size = .{ .cols = size.width, .rows = size.height } } };
                 opener.size = size;
                 opener.ground = widget_style.of(self.caps, .{});
-                controls[controls_shown] = .{ .origin = .{ .row = top, .col = column }, .surface = try opener.widget().draw(ctx), .z_index = 1 };
+                controls[controls_shown] = .{ .origin = .{ .row = row, .col = column }, .surface = try opener.widget().draw(ctx), .z_index = 1 };
                 controls_shown += 1;
             } else {
                 const tag = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{index + 1});
-                _ = window.child(.{ .x_off = column, .y_off = top + 1, .height = 1, .width = widths[index] }).printSegment(.{ .text = tag, .style = self.quiet }, .{ .wrap = .none });
+                _ = window.child(.{ .x_off = column, .y_off = row, .height = 1, .width = size.width }).printSegment(.{ .text = tag, .style = self.quiet }, .{ .wrap = .none });
             }
-            const cross_column = column + widths[index];
+            const cross_column = column + size.width;
             const lit = self.lit == index;
-            if (lit) for (0..widths[index]) |offset| surface.writeCell(@intCast(column + offset), @intCast(top + thumbnail_rows), .{
+            if (lit) for (0..size.width) |offset| surface.writeCell(@intCast(column + offset), text_row - 1, .{
                 .char = .{ .grapheme = if (self.ascii) "-" else "━", .width = 1 },
                 .style = widget_style.of(self.caps, .{ .colour = .ink }),
             });
-            column = cross_column + tile_gap;
+            column = cross_column + strip.gap;
             if (self.on_images == null) continue;
             const remover = &self.removers[index];
             remover.composer = self;
@@ -329,12 +335,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             remover.label = if (self.ascii) "x" else "✕";
             remover.style = widget_style.of(self.caps, .{ .colour = if (lit) .strong else .quiet });
             remover.hover = Hover.underlined(self.command_style);
-            controls[controls_shown] = .{ .origin = .{ .row = top, .col = cross_column }, .surface = try remover.widget().draw(ctx), .z_index = 1 };
+            controls[controls_shown] = .{ .origin = .{ .row = row, .col = cross_column }, .surface = try remover.widget().draw(ctx), .z_index = 1 };
             controls_shown += 1;
         }
-        if (tiles < self.images) {
-            const more = try std.fmt.allocPrint(ctx.arena, "+{d}", .{self.images - tiles});
-            _ = window.child(.{ .x_off = column, .y_off = top + 1, .height = 1, .width = (side + inner) -| column }).printSegment(.{ .text = more, .style = self.quiet }, .{ .wrap = .none });
+        if (strip.shown < self.images) {
+            const more = try std.fmt.allocPrint(ctx.arena, "+{d}", .{self.images - strip.shown});
+            _ = window.child(.{ .x_off = column, .y_off = top + strip.top(1), .height = 1, .width = (side + inner) -| column }).printSegment(.{ .text = more, .style = self.quiet }, .{ .wrap = .none });
         }
     }
     if (self.draft == .shown and self.images == 0 and self.editor.text().len == 0) _ = window.child(.{ .x_off = side, .y_off = text_row, .height = 1, .width = inner }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
@@ -373,15 +379,6 @@ fn labelsShown(count: usize, room: usize) usize {
 
 fn thumbnailAt(self: *const Self, index: usize) ?vaxis.Image {
     return if (index < self.thumbnails.len) self.thumbnails[index] else null;
-}
-
-const thumbnail_rows = tile_layout.thumbnail_rows;
-const picture_rows: u16 = thumbnail_rows + 1;
-const tile_gap = tile_layout.tile_gap;
-
-fn tileWidth(thumbnail: ?vaxis.Image, number: usize, cell: vxfw.Size) u16 {
-    const image = thumbnail orelse return @intCast(labelWidth(number));
-    return tile_layout.tileSize(image.width, image.height, cell).width;
 }
 
 const max_tiles = @import("composer_thumbnails.zig").max_tiles;
@@ -878,12 +875,17 @@ test "composer tiles replace the labels with a thumbnail or label and a ✕ each
     const wide: vaxis.Image = .init(7, 1920, 1080);
     const tall: vaxis.Image = .init(9, 100, 400);
     const thumbnails = [_]?vaxis.Image{ wide, null, tall };
-    const Placed = struct { col: u16, id: u32, cols: u16, rows: u16 };
-    const Case = struct { width: u16, height: u16, cell: vxfw.Size, thumbnails: []const ?vaxis.Image, pictured: []const Placed, crosses: []const u16 = &.{}, middle: []const u8 = "" };
+    const Placed = struct { row: u16 = 1, col: u16, id: u32, cols: u16, rows: u16 };
+    const Case = struct { rows: u16 = 3, width: u16, height: u16, cell: vxfw.Size, thumbnails: []const ?vaxis.Image, pictured: []const Placed, crosses: []const u16 = &.{}, middle: []const u8 = "" };
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const panorama: vaxis.Image = .init(10, 800, 100);
     const cases = [_]Case{
-        .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{ .{ .col = 2, .id = 7, .cols = 11, .rows = 3 }, .{ .col = 28, .id = 9, .cols = 2, .rows = 3 } }, .crosses = &.{ 13, 25, 30 }, .middle = "[Image 2]" },
+        .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{ .{ .col = 2, .id = 7, .cols = 11, .rows = 3 }, .{ .col = 28, .id = 9, .cols = 3, .rows = 3 } }, .crosses = &.{ 13, 25, 31 }, .middle = "[Image 2]" },
         .{ .width = 20, .height = 10, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{.{ .col = 2, .id = 7, .cols = 11, .rows = 3 }}, .crosses = &.{13}, .middle = "+2" },
+        .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &.{ panorama, null, tall }, .pictured = &.{ .{ .col = 2, .row = 2, .id = 10, .cols = 16, .rows = 1 }, .{ .col = 33, .id = 9, .cols = 3, .rows = 3 } }, .crosses = &.{ 18, 30, 36 }, .middle = "[Image 2]" },
+        .{ .width = 25, .height = 5, .cell = cell, .thumbnails = &.{ panorama, null, tall }, .rows = 1, .pictured = &.{.{ .col = 2, .id = 10, .cols = 16, .rows = 1 }}, .crosses = &.{18}, .middle = "+2" },
+        .{ .width = 16, .height = 10, .cell = cell, .thumbnails = &.{ panorama, null, tall }, .pictured = &.{} },
+        .{ .width = 19, .height = 10, .cell = cell, .thumbnails = &.{ null, panorama, tall }, .pictured = &.{} },
         .{ .width = 84, .height = 10, .cell = .{}, .thumbnails = &thumbnails, .pictured = &.{} },
         .{ .width = 84, .height = 10, .cell = cell, .thumbnails = &.{ null, null, null }, .pictured = &.{} },
         .{ .width = 84, .height = 5, .cell = cell, .thumbnails = &thumbnails, .pictured = &.{} },
@@ -899,27 +901,32 @@ test "composer tiles replace the labels with a thumbnail or label and a ✕ each
         const surface = try composer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = case.width, .height = case.height }, .cell_size = case.cell });
         var row_storage: [1024]u8 = undefined;
         if (case.pictured.len == 0) {
+            try std.testing.expectEqual(0, composer.tilesDrawn());
             try std.testing.expectEqual(4, surface.size.height);
             try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 1, 0, case.width, &row_storage), "[Image 1]") != null);
             try std.testing.expectEqual(0, surface.children.len);
             continue;
         }
-        try std.testing.expectEqual(3 + thumbnail_rows + 1, surface.size.height);
-        for (1..1 + thumbnail_rows) |row| try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, @intCast(row), 0, case.width, &row_storage), "[Image 1]") == null);
-        try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 2, 0, case.width, &row_storage), case.middle) != null);
+        try std.testing.expectEqual(4 + case.rows, surface.size.height);
+        for (1..1 + case.rows) |row| try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, @intCast(row), 0, case.width, &row_storage), "[Image 1]") == null);
+        try std.testing.expect(std.mem.indexOf(u8, rowCells(surface, 1 + (case.rows - 1) / 2, 0, case.width, &row_storage), case.middle) != null);
+        try std.testing.expectEqual(case.crosses.len, composer.tilesDrawn());
+        try std.testing.expectEqual(2 + case.rows, surface.cursor.?.row);
         var placed: usize = 0;
         var crossed: usize = 0;
         for (surface.children) |child| {
-            try std.testing.expectEqual(@as(i17, 1), child.origin.row);
             if (child.surface.readCell(0, 0).image) |image| {
                 const expected = case.pictured[placed];
                 placed += 1;
+                try std.testing.expectEqual(@as(i17, expected.row), child.origin.row);
                 try std.testing.expectEqual(@as(i17, expected.col), child.origin.col);
                 try std.testing.expectEqual(vxfw.Size{ .width = expected.cols, .height = expected.rows }, child.surface.size);
                 try std.testing.expectEqual(expected.id, image.img_id);
-                try std.testing.expectEqual(@as(?u16, expected.cols), image.options.size.?.cols);
-                try std.testing.expectEqual(@as(?u16, expected.rows), image.options.size.?.rows);
+                const source = case.thumbnails[crossed].?;
+                try std.testing.expectEqualDeep(tile_layout.preview(source.width, source.height, cell).options, image.options);
             } else {
+                const row = if (case.thumbnails[crossed] != null) case.pictured[placed - 1].row else 1 + (case.rows - 1) / 2;
+                try std.testing.expectEqual(@as(i17, row), child.origin.row);
                 try std.testing.expectEqual(@as(i17, case.crosses[crossed]), child.origin.col);
                 try std.testing.expectEqualStrings("✕", child.surface.readCell(0, 0).char.grapheme);
                 crossed += 1;
@@ -945,12 +952,12 @@ test "the selected tile draws its line on the reserved row under it with a stron
     }.act;
     const actions: ImageActions = .{ .userdata = &ignored, .removed = ignore, .opened = ignore };
     const draw_ctx: vxfw.DrawContext = .{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 84, .height = 10 }, .cell_size = .{ .width = 10, .height = 20 } };
-    const line_row = 1 + thumbnail_rows;
+    const line_row = 4;
     var composer: Self = .{ .editor = &editor };
 
     composer.present(.{ .caps = .{ .unicode = true }, .editor = &editor, .images = 3, .thumbnails = &thumbnails, .on_images = actions, .selected = 0 });
     const lit = try composer.widget().draw(draw_ctx);
-    try std.testing.expectEqual(3 + thumbnail_rows + 1, lit.size.height);
+    try std.testing.expectEqual(7, lit.size.height);
     try std.testing.expectEqual(3, composer.tilesDrawn());
     try std.testing.expect(composer.selecting());
     for (2..13) |col| try std.testing.expectEqualStrings("━", lit.readCell(col, line_row).char.grapheme);
@@ -963,7 +970,7 @@ test "the selected tile draws its line on the reserved row under it with a stron
         if (child.origin.col == 13) {
             removers += 1;
             try std.testing.expect(std.meta.eql(style, widget_style.of(composer.caps, .{ .colour = .strong })));
-        } else if (child.origin.col == 25 or child.origin.col == 30) {
+        } else if (child.origin.col == 25 or child.origin.col == 31) {
             removers += 1;
             try std.testing.expect(std.meta.eql(style, widget_style.of(composer.caps, .{ .colour = .quiet })));
         }
