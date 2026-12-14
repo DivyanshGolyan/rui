@@ -22,7 +22,7 @@ Correctness failures are fixed on the PR before it reaches `main`.
 
 ### Scheduled promotion
 
-[Promote](../../.github/workflows/promote.yml) runs every three hours and promotes main HEAD. GitHub's scheduler is best effort and drops slots; a watcher outside GitHub dispatches a missed one with `gh workflow run promote.yml --ref main -f slot=true`. A `slot` dispatch counts as scheduled and takes no `sha`. The batch job's `scheduled` output alone decides whether a run is scheduled.
+Cloudflare checks every three hours starting at 00:45 UTC (`45 */3 * * *`) whether to dispatch [Promote](../../.github/workflows/promote.yml). The equivalent dispatch command is `gh workflow run promote.yml --ref main -f slot=true`. A `slot=true` dispatch counts as scheduled, promotes main HEAD and takes no `sha`. The batch job's `scheduled` output alone decides whether a run is scheduled.
 
 The batch runs from `stable`, so a failing step's suspects are the commits since the last release.
 A HEAD with a red `main-qualified` record is not requalified; its scheduled run fails naming the red run. The way out is a fix merged to `main`, or, for a flake or infrastructure red, `gh run rerun <id> --failed` on that run, which rewrites the record.
