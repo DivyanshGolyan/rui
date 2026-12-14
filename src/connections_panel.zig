@@ -1,3 +1,4 @@
+const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const duration_text = @import("duration_text.zig");
@@ -11,7 +12,7 @@ const Panel = @import("widgets/Panel.zig");
 const Check = @import("model_refresh_state.zig").Check;
 
 pub const max_line = 96;
-const max_lines = projection.max_rows + 10;
+const max_lines = 2 * projection.max_rows + 10;
 const bar_cells = 8;
 
 pub const Host = union(enum) { none, running, done: []const u8 };
@@ -23,8 +24,8 @@ pub const Note = struct { check: Check = .idle };
 pub const Rows = struct {
     fields: [max_lines]Panel.Field = undefined,
     lines: [max_lines][max_line]u8 = undefined,
-    names: [projection.max_rows][connection.max_name_bytes]u8 = undefined,
-    labels: [projection.max_rows][connection.max_label_bytes]u8 = undefined,
+    names: [projection.max_rows][connection_display.max_bytes]u8 = undefined,
+    labels: [projection.max_rows][protocol.max_account_bytes]u8 = undefined,
     rights: [projection.max_rows][max_line]u8 = undefined,
     spans: [projection.max_rows]Panel.Block = undefined,
     len: usize = 0,
@@ -39,12 +40,16 @@ pub const Rows = struct {
         self.len += 1;
     }
 
-    pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
+    pub fn build(rows: *Rows, entries: []const projection.Row, notes: []const Note, now: u64, unicode: bool, ctx: vxfw.DrawContext) []const Panel.Field {
         rows.len = 0;
         rows.span_count = entries.len;
+        var column: Panel.KeyList.Column = .{};
+        for (entries) |*row| column.include(ctx, connection_display.title(&row.name));
         for (entries, 0..) |row, index| {
-            const name = row.name.slice();
-            const label = row.label();
+            const first = rows.len;
+            const builtin = connection_display.builtin(row.name);
+            const name = builtin orelse row.name.slice();
+            const label = if (builtin == null) row.label() else if (row.loaded) |fact| if (fact.account) |*account| account.slice() else "" else "";
             @memcpy(rows.names[index][0..name.len], name);
             @memcpy(rows.labels[index][0..label.len], label);
             rows.fields[rows.len] = .{ .label = rows.names[index][0..name.len], .value = rows.labels[index][0..label.len] };
@@ -59,8 +64,12 @@ pub const Rows = struct {
             } else {
                 rows.fields[rows.len].right = statusText(row.status(), row.saved != null);
             }
-            rows.spans[index] = .{ .first = rows.len, .end = rows.len + 1 };
             rows.len += 1;
+            if (column.wrapRight(ctx, &rows.fields[first])) |next| {
+                rows.fields[rows.len] = next;
+                rows.len += 1;
+            }
+            rows.spans[index] = .{ .first = first, .end = rows.len };
         }
         return rows.fields[0..rows.len];
     }
@@ -230,12 +239,16 @@ fn text(field: Panel.Field, buffer: []u8) []const u8 {
     return std.fmt.bufPrint(buffer, "{s}|{s}", .{ field.label, field.value }) catch unreachable;
 }
 
-fn buildServed(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
-    var entries: [projection.max_rows]projection.Row = undefined;
-    return rows.build(projection.join(&entries, null, facts), notes, now, unicode);
+fn testContext(width: u16) vxfw.DrawContext {
+    return .{ .arena = std.testing.allocator, .cell_arena = std.testing.allocator, .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} };
 }
 
-test "SUI-183 each connection is one row: its name, its kind, and at the right its usage, check or status, lit only when a window is used up" {
+fn buildServed(rows: *Rows, facts: []const protocol.ConnectionFact, notes: []const Note, now: u64, unicode: bool) []const Panel.Field {
+    var entries: [projection.max_rows]projection.Row = undefined;
+    return rows.build(projection.join(&entries, null, facts), notes, now, unicode, testContext(100));
+}
+
+test "SUI-183 each connection that fits is one row: its name, its kind, and at the right its usage, check or status, lit only when a window is used up" {
     const now: u64 = 1_800_000_000;
     const week: protocol.UsageWindow = .{ .used_percent = 47.4, .minutes = 10080, .reset_at = now + 3 * 86400 + 4 * 3600 + 59 };
     const full: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 300, .reset_at = now + 7 * 60 };
@@ -413,4 +426,54 @@ test "the list ends with Add connection, then the Host group with Restart Host, 
         if (rows.add_row) |at| try std.testing.expectEqualStrings("|", text(all[at], &buffer));
         if (rows.restart_row) |at| try std.testing.expectEqualStrings("Host|", text(all[at - 1], &buffer));
     }
+}
+
+test "Connections keep each ChatGPT method, public account and usage in one selectable block" {
+    const usage: protocol.UsageReading = .{ .observed_at = 10, .primary = .{ .used_percent = 100, .minutes = 300, .reset_at = null }, .secondary = null };
+    const facts = [_]protocol.ConnectionFact{
+        signedIn(served("codex", "ChatGPT (device code)", .chatgpt_device, usage), "ada@example.com"),
+        signedIn(served("chatgpt", "ChatGPT", .chatgpt_plan, usage), "ben@example.com"),
+        served("work", "Work plan", .chatgpt_plan, null),
+    };
+    var entries: [projection.max_rows]projection.Row = undefined;
+    var rows: Rows = .{};
+    for ([_]u16{ 34, 100 }) |width| {
+        const fields = rows.build(projection.join(&entries, null, &facts), &.{}, 10, true, testContext(width));
+        const blocks = rows.blocks();
+        try std.testing.expectEqual(3, blocks.len);
+        for (blocks[0..2], [_][]const u8{ connection_display.title(&facts[0].name), connection_display.title(&facts[1].name) }, facts[0..2]) |block, title, fact| {
+            try std.testing.expectEqualStrings(title, fields[block.first].label);
+            try std.testing.expectEqualStrings(fact.account.?.slice(), fields[block.first].value);
+            try std.testing.expectEqualStrings("5h 100%", fields[block.end - 1].right.?);
+            try std.testing.expect(fields[block.end - 1].right_attention);
+            try std.testing.expectEqual(if (width == 34) @as(usize, 2) else 1, block.end - block.first);
+        }
+        try std.testing.expectEqualStrings("work", fields[blocks[2].first].label);
+        try std.testing.expectEqualStrings("Work plan", fields[blocks[2].first].value);
+    }
+}
+
+test "Connections wrap a saved status exactly when it would clip the label beside the widest title" {
+    const facts = [_]protocol.ConnectionFact{served("codex", "ChatGPT (device code)", .chatgpt_device, null)};
+    const Case = struct { label: []const u8, fits: u16, last: []const u8, offset: u16 };
+    for ([_]Case{
+        .{ .label = "AB", .fits = 46, .last = "B", .offset = 1 },
+        .{ .label = "東京", .fits = 48, .last = "京", .offset = 2 },
+    }) |case| for ([_]u16{ 40, 43, 44, 45, 46, 47, 48, 100 }) |width| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{ .width = width }, .max = .{ .width = width, .height = 3 }, .cell_size = .{} };
+        var saved: @import("host_start.zig").SavedConnections = .{ .len = 1 };
+        saved.entries[0] = .{ .name = connection.Name.parse("work").?, .label = try .from(case.label), .credential = .keyless, .revision = @splat(0) };
+        var entries: [projection.max_rows]projection.Row = undefined;
+        var rows: Rows = .{};
+        const fields = rows.build(projection.join(&entries, &saved, &facts), &.{}, 0, true, ctx);
+        var list: Panel.KeyList = .{ .fields = fields, .blocks = rows.blocks(), .single_column = true };
+        const surface = try list.widget().draw(ctx);
+        const block = rows.blocks()[1];
+        const status_row: u16 = if (width < case.fits) 2 else 1;
+        try std.testing.expectEqual(Panel.Block{ .first = 1, .end = status_row + 1 }, block);
+        try std.testing.expectEqualStrings(case.last, surface.readCell(25 + case.offset, 1).char.grapheme);
+        for ("Saved, not active", 0..) |byte, index| try std.testing.expectEqualStrings(&.{byte}, surface.readCell(@intCast(width - "Saved, not active".len + index), status_row).char.grapheme);
+    };
 }

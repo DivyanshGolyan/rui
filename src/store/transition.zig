@@ -387,12 +387,8 @@ noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
 fn commitCarrying(comptime T: type, t: *T, core: *CoreFor(T), carry: ?*store_access.Carry) !T.Result {
     if (@FieldType(CoreFor(T), "reader") != void) std.debug.assert(core.reader.queued == 0);
     std.debug.assert(core.raw == null);
-    return commitWriter(T, t, &core.writer, core.faults, carry);
-}
-
-fn commitWriter(comptime T: type, t: *T, writer: anytype, faults: Faults, carry: ?*store_access.Carry) !T.Result {
     const follow = if (comptime @hasDecl(T, "follow")) T.follow(t) else @as(?*store_access.Unfollowed, null);
-    const committing = writer.commitCarrying(follow, carry);
+    const committing = core.writer.commitCarrying(follow, carry);
     committing catch |err| {
         const declined: ?T.Declined = if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0)
             declinedBy(T, err)
@@ -401,14 +397,14 @@ fn commitWriter(comptime T: type, t: *T, writer: anytype, faults: Faults, carry:
         switch (round_order.ending(T.commit, .commit, if (declined != null) .declined else .other)) {
             .declined_abandon_then_answer => if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0) {
                 if (carry) |c| c.carried = false;
-                try writer.abandon(faults);
+                try core.writer.abandon(core.faults);
                 return T.declined(t, declined.?);
             } else unreachable,
             .fail => return err,
             else => unreachable,
         }
     };
-    if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(writer.store, announcement);
+    if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(core.writer.store, announcement);
     return T.committed(t);
 }
 
@@ -618,29 +614,33 @@ pub fn Members(comptime T: type) type {
             return self.answers[at];
         }
 
-        fn run(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
+        fn read(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
             for (0..self.len) |i| {
                 self.members[i] = .{ .input = self.inputs[i] };
                 self.readers[i].init(entry);
                 self.readers[i].heads_read = entry.store.headsRead();
             }
-            defer for (self.readers[0..self.len]) |*reader| reader.deinit();
-            defer if (comptime @hasDecl(T, "deinit")) for (self.members[0..self.len]) |*t| t.deinit();
-            const batches = entry.store.engine.batches();
-            for (0..self.len) |i| {
+            if (entry.store.engine.batches()) {
+                self.stepShared(entry, faults);
+            } else for (0..self.len) |i| {
                 self.asked[i] = self.step(entry, i, null, faults);
-                if (!batches) self.carried[i] = self.readAlone(i);
+                self.carried[i] = self.readAlone(i);
             }
-            if (batches) self.share();
-            for (0..self.len) |i| {
-                const raw: Answer = if (self.asked[i]) |next| switch (next) {
-                    .round => |at| if (self.carried[i]) |_| self.finish(entry, i, at, faults) else |err| named(T, at, err, &self.readers[i]),
-                    .done => |result| result,
-                    .commit => unreachable,
-                } else |err| err;
-                if (comptime @hasDecl(T, "failed")) if (raw) |_| {} else |_| T.failed(&self.members[i]);
-                self.answers[i] = entry.finishTransaction(T.Ordinary, faults, raw);
-            }
+        }
+
+        fn settle(self: *Self, entry: *const store_core.Entry, i: usize, faults: Faults) Answer {
+            const raw: Answer = if (self.asked[i]) |next| switch (next) {
+                .round => |at| if (self.carried[i]) |_| self.finish(entry, i, at, faults) else |err| named(T, at, err, &self.readers[i]),
+                .done => |result| result,
+                .commit => unreachable,
+            } else |err| err;
+            if (comptime @hasDecl(T, "failed")) if (raw) |_| {} else |_| T.failed(&self.members[i]);
+            return raw;
+        }
+
+        fn release(self: *Self) void {
+            if (comptime @hasDecl(T, "deinit")) for (self.members[0..self.len]) |*t| t.deinit();
+            for (self.readers[0..self.len]) |*reader| reader.deinit();
         }
 
         // SQLite: a prepared statement holds one binding at a time, so each member reads before the next queues.
@@ -649,23 +649,49 @@ pub fn Members(comptime T: type) type {
             if (next == .round) try self.readers[i].run();
         }
 
-        fn share(self: *Self) void {
+        fn stepShared(self: *Self, entry: *const store_core.Entry, faults: Faults) void {
+            var from: usize = 0;
+            for (0..self.len) |i| {
+                self.readers[i].carried = bound(self.readers[from..i]);
+                self.asked[i] = self.step(entry, i, null, faults);
+                if (!self.readers[i].overflowed) continue;
+                self.share(entry, from, i + 1);
+                self.restart(entry, i);
+                from = i;
+                self.asked[i] = self.step(entry, i, null, faults);
+            }
+            self.share(entry, from, self.len);
+        }
+
+        fn bound(readers: []const Reader) bool {
+            for (readers) |*reader| if (reader.queued != 0) return true;
+            return false;
+        }
+
+        fn restart(self: *Self, entry: *const store_core.Entry, i: usize) void {
+            if (comptime @hasDecl(T, "deinit")) self.members[i].deinit();
+            self.members[i] = .{ .input = self.inputs[i] };
+            self.readers[i] = .{ .store = entry.store, .heads_read = entry.store.headsRead() };
+        }
+
+        fn share(self: *Self, entry: *const store_core.Entry, from: usize, to: usize) void {
             var at: [cohort_max]usize = undefined;
             var len: usize = 0;
-            for (0..self.len) |i| {
-                const next = self.asked[i] catch continue;
-                if (next == .round) {
-                    at[len] = i;
-                    len += 1;
-                }
-            }
+            for (from..to) |i| if (self.readers[i].queued == 0) {
+                self.carried[i] = if (self.readers[i].failure) |err| err else {};
+            } else {
+                self.carried[i] = {};
+                at[len] = i;
+                len += 1;
+            };
             if (len == 0) return;
-            var rest: Carried = .{ .members = self, .at = at[1..len] };
-            const tail: ?store_access.Tail = if (len == 1) null else .{ .context = &rest, .step = Carried.step };
-            self.carried[at[0]] = self.readers[at[0]].runCarrying(tail);
-            if (self.carried[at[0]]) |_| {} else |_| {
-                for (at[1..len]) |i| self.carried[i] = error.StatementFailed;
-            }
+            var sent: Carried = .{ .members = self, .at = at[0..len] };
+            var sender: Reader = .{ .store = entry.store };
+            sender.sendCarried(.{ .context = &sent, .step = Carried.step }) catch |err| {
+                for (at[0..len]) |i| if (self.carried[i]) |_| {
+                    self.carried[i] = err;
+                } else |_| {};
+            };
         }
 
         const Carried = struct {
@@ -673,13 +699,14 @@ pub fn Members(comptime T: type) type {
             at: []const usize,
 
             fn step(context: *anyopaque) bool {
-                const rest: *Carried = @ptrCast(@alignCast(context));
-                var clean = true;
-                for (rest.at) |i| {
-                    rest.members.carried[i] = if (clean) rest.members.readers[i].stepCarried() else error.StatementFailed;
-                    if (rest.members.carried[i]) |_| {} else |_| clean = false;
+                const sent: *Carried = @ptrCast(@alignCast(context));
+                for (sent.at) |i| {
+                    const reader = &sent.members.readers[i];
+                    const drained = reader.failure != null;
+                    sent.members.carried[i] = reader.stepCarried();
+                    if (sent.members.carried[i]) |_| {} else |_| if (!drained) return false;
                 }
-                return clean;
+                return true;
             }
         };
 
@@ -705,16 +732,7 @@ pub fn Members(comptime T: type) type {
             core.reader = &self.readers[i];
             core.writer = .openKeepingHeads(entry);
             defer core.writer.deinit();
-            var r: Round(T) = .{ .core = &core };
-            const result: Answer = switch (try T.step(&self.members[i], &r, at)) {
-                .round => unreachable,
-                .commit => commitRun(T, &self.members[i], &core),
-                .done => |result| done: {
-                    if (comptime round_order.ending(T.commit, .done, .none) == .abandon_then_answer) try abandon(T, &core);
-                    break :done result;
-                },
-            };
-            return end(T, &core, result);
+            return end(T, &core, drive(T, &self.members[i], &core));
         }
     };
 }
@@ -723,5 +741,7 @@ pub fn applyEach(self: *Store, comptime T: type, members: *Members(T), faults: F
     const entry = try store_core.enter(self, .fromControl(faults.control_trace));
     defer entry.release();
     entry.store.headsRead().* = .{};
-    members.run(&entry, faults);
+    members.read(&entry, faults);
+    defer members.release();
+    for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(&entry, i, faults));
 }

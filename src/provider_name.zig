@@ -3,6 +3,8 @@ const std = @import("std");
 pub const managed_endpoint = "https://chatgpt.com/backend-api/codex/responses";
 pub const api_endpoint = "https://api.openai.com/v1/responses";
 
+const device_title = "ChatGPT (device code)";
+
 pub const Provider = enum {
     codex,
     openai,
@@ -15,9 +17,9 @@ pub const Provider = enum {
 
     pub fn facts(self: Provider) Facts {
         return switch (self) {
-            .codex => .{ .endpoint = managed_endpoint, .codec = .@"openai-responses/2", .shown = "ChatGPT (device code)", .sign_in = "ChatGPT", .credential = .sign_in, .login = "rui auth login chatgpt --device-code", .model_list = .catalog, .usage = null, .runs_tools = &.{"web_search"}, .same_account = .chatgpt },
+            .codex => .{ .endpoint = managed_endpoint, .codec = .@"openai-responses/2", .shown = device_title, .sign_in_title = device_title, .sign_in = "ChatGPT", .credential = .sign_in, .login = "rui auth login chatgpt --device-code", .model_list = .catalog, .usage = null, .runs_tools = &.{"web_search"}, .same_account = .chatgpt },
             .openai => .{ .endpoint = api_endpoint, .codec = .@"openai-responses/2", .shown = "OpenAI", .sign_in = "API key", .credential = .api_key, .login = "rui auth login openai", .model_list = .live, .usage = null, .runs_tools = &.{"web_search"}, .same_account = null },
-            .chatgpt => .{ .endpoint = api_endpoint, .codec = .@"openai-responses/3", .shown = "ChatGPT", .sign_in = "ChatGPT", .credential = .sign_in, .login = "rui auth login chatgpt", .model_list = .live, .usage = "Manage usage: https://chatgpt.com/settings/usage", .runs_tools = &.{"web_search"}, .same_account = .codex },
+            .chatgpt => .{ .endpoint = api_endpoint, .codec = .@"openai-responses/3", .shown = "ChatGPT", .sign_in_title = "ChatGPT (browser)", .sign_in = "ChatGPT", .credential = .sign_in, .login = "rui auth login chatgpt", .model_list = .live, .usage = "Manage usage: https://chatgpt.com/settings/usage", .runs_tools = &.{"web_search"}, .same_account = .codex },
         };
     }
 };
@@ -26,6 +28,7 @@ pub const Facts = struct {
     endpoint: []const u8,
     codec: Codec,
     shown: []const u8,
+    sign_in_title: ?[]const u8 = null,
     sign_in: []const u8,
     credential: Credential,
     login: []const u8,

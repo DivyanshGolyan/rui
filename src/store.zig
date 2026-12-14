@@ -63,7 +63,6 @@ pub const ReadyAction = action_domain.ReadyAction;
 pub const unavailable_arguments_text = action_domain.unavailable_arguments_text;
 pub const CommandObservation = command_domain.CommandObservation;
 pub const Observed = store_core.Observed;
-pub const metrics_enabled = store_core.metrics_enabled;
 pub const ConfigureReply = configuration_domain.ConfigureReply;
 pub const PresetDecision = configuration_domain.PresetDecision;
 pub const ContentLocation = content_domain.ContentLocation;

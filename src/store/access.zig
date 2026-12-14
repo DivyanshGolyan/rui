@@ -142,7 +142,8 @@ const record_state = rsql.Write(.{
         "effort_first=CASE WHEN ?10 THEN ?13 ELSE effort_first END,effort_last=CASE WHEN ?10 THEN ?14 ELSE effort_last END,effort_override=CASE WHEN ?10 THEN ?15 ELSE effort_override END," ++
         "context=CASE WHEN ?16 THEN ?17 ELSE context END,context_base_position=CASE WHEN ?16 THEN ?18 ELSE context_base_position END," ++
         "history_entry_bytes=history_entry_bytes+?19,history_entry_parts=history_entry_parts+?20,history_item_bytes=history_item_bytes+?21," ++
-        "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23,queue_first=CASE WHEN ?6 THEN ?24 ELSE queue_first END " ++
+        "history_result_bytes=history_result_bytes+?22,history_result_parts=history_result_parts+?23,queue_first=CASE WHEN ?6 THEN ?24 ELSE queue_first END," ++
+        "first_parts_position=CASE WHEN first_parts_position=0 AND ?20+?23<>0 THEN ?8 ELSE first_parts_position END " ++
         "WHERE session_ref=@session(?1) AND next_position=?8",
     .Args = struct {
         session: rsql.SessionHead,
@@ -341,6 +342,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         queued: u8 = 0,
         tail: if (mode == .survey) bool else void = if (mode == .survey) false else {},
         passes: TestCount = 0,
+        carried: bool = false,
+        overflowed: bool = false,
         claims: [if (reads_only or mode == .single) 0 else max_claims]Positions = undefined,
         claimed: u8 = 0,
         obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
@@ -436,13 +439,35 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.failure) |err| return err;
         }
 
+        pub fn sendCarried(a: *Self, tail: Tail) Failure!void {
+            comptime std.debug.assert(reads_only);
+            std.debug.assert(a.queued == 0);
+            if (@import("builtin").is_test) a.store.testing_content_work.rounds += 1;
+            if (@import("builtin").is_test) a.store.testingAccessPasses().* += 1;
+            var failure: ?Failure = null;
+            a.store.engine.startPass() catch |err| {
+                failure = err;
+            };
+            if (failure == null and !tail.step(tail.context)) failure = error.StatementFailed;
+            a.store.engine.finishPass() catch |err| {
+                failure = failure orelse err;
+            };
+            a.store.engine.discardBatch() catch |err| {
+                failure = failure orelse err;
+            };
+            if (failure) |err| return err;
+        }
+
         pub fn stepCarried(a: *Self) Error!void {
             comptime std.debug.assert(reads_only);
             defer {
                 for (a.queue[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
                 a.queued = 0;
             }
-            if (a.failure) |err| return err;
+            if (a.failure) |err| {
+                for (a.queue[0..a.queued]) |*entry| a.store.engine.endStatement(entry.statement);
+                return err;
+            }
             for (a.queue[0..a.queued]) |*entry| {
                 entry.borrowed.check();
                 entry.run(a, entry) catch |err| {
@@ -455,6 +480,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn pass(a: *Self) void {
             a.passWith(null);
+        }
+
+        fn flushes(a: *Self) bool {
+            if (a.carried) {
+                a.overflowed = true;
+                return false;
+            }
+            a.pass();
+            return true;
         }
 
         fn passWith(a: *Self, tail: ?Tail) void {
@@ -904,7 +938,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 return false;
             };
             if (statement != null) for (a.queue[0..a.queued]) |entry| if (pass_plan.flushBefore(0, max_queued, entry.statement == statement, true)) {
-                a.pass();
+                if (!a.flushes()) return false;
                 break;
             };
             const now = if (S.uses_now) store_core.transactionSecond(a.store) catch |err| {
@@ -919,7 +953,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.failure = err;
                 return false;
             };
-            if (pass_plan.flushBefore(0, max_queued, false, fits)) a.pass();
+            if (pass_plan.flushBefore(0, max_queued, false, fits)) if (!a.flushes()) return false;
             const slot = a.reserve() orelse return false;
             slot.* = .{ .statement = statement, .run = runner, .target = target };
             a.store.engine.bind(statement, S, args, now) catch |err| {
@@ -934,7 +968,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn reserve(a: *Self) ?*Queued {
-            if (a.failure == null and pass_plan.flushBefore(a.queued, max_queued, false, true)) a.pass();
+            if (a.failure == null and pass_plan.flushBefore(a.queued, max_queued, false, true)) if (!a.flushes()) return null;
             if (a.failure != null) return null;
             return &a.queue[a.queued];
         }

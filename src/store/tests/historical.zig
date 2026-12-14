@@ -6,6 +6,7 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
+const packed_parts = @import("../../packed_parts.zig");
 const AttemptBinding = store_core.AttemptBinding;
 const HistoricalEntry = historical_domain.HistoricalEntry;
 const TestingReader = store_testing.TestingReader;
@@ -645,6 +646,98 @@ test "a history batch's items, parts and small contents cost no round after its 
     }.run);
 }
 
+test "an output item's first part reads its text and bag with its history batch" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "first-part-config");
+            try submitTestMessage(&storage, &tmp, "first-part-one", "first-part-one", session.slice(), "question");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const items = [_][]const u8{
+                "{\"type\":\"reasoning\",\"id\":\"r0\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"thought\"}],\"encrypted_content\":\"sealed\"}",
+                "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"annotations\":[],\"logprobs\":[]}]}",
+            };
+            try settleItemsForTesting(&storage, &tmp, first, &items, "answer");
+            try submitTestMessage(&storage, &tmp, "first-part-two", "first-part-two", session.slice(), "follow-up");
+            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+
+            var view: TestingPage = undefined;
+            view.open(&storage, next);
+            defer view.close();
+            var cursor: TestingHistoryCursor = .{};
+            var rendered: [256]u8 = undefined;
+            try std.testing.expectEqualStrings("question", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+            const rounds = ViewRounds.start(&storage);
+            for ([_][]const u8{ "reasoning{\"id\":\"r0\",\"encrypted_content\":\"sealed\"}|summary.summary_text=thought", "message{\"id\":\"m0\"}|content.output_text=answer{\"annotations\":[],\"logprobs\":[]}", "follow-up" }) |expected|
+                try std.testing.expectEqualStrings(expected, try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+            try std.testing.expect((try cursor.next(&view)) == null);
+            try std.testing.expectEqual(@as(u16, 0), rounds.taken().rounds);
+            try std.testing.expectEqual(@as(u16, 0), rounds.taken().content_rounds);
+        }
+    }.run);
+}
+
+test "an output item's parts that share its leading tuple's bag read it with the history batch, in either tuple order" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |reversed| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "shared-bag-config");
+                try submitTestMessage(&storage, &tmp, "shared-bag-one", "shared-bag-one", session.slice(), "question");
+                const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const items = [_][]const u8{
+                    "{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"one \",\"annotations\":[]},{\"type\":\"output_text\",\"text\":\"two\",\"annotations\":[]}]}",
+                };
+                try settleItemsForTesting(&storage, &tmp, first, &items, "one two");
+                if (reversed) {
+                    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                    defer arena.deinit();
+                    const entries = try store_testing.tableRows(&storage, arena.allocator(), "conversation_entry");
+                    const column = for (entries.names, 0..) |name, index| {
+                        if (std.mem.eql(u8, name, "item_parts")) break index;
+                    } else return error.TestUnexpectedResult;
+                    const canonical = for (entries.rows) |row| {
+                        if (row[column]) |value| break value;
+                    } else return error.TestUnexpectedResult;
+                    var decoded: [packed_parts.capacity]packed_parts.Part = undefined;
+                    const parts = try packed_parts.decode(0, canonical, &decoded);
+                    try std.testing.expectEqual(@as(usize, 2), parts.len);
+                    var buffer: [packed_parts.max_bytes]u8 = undefined;
+                    var writer = std.Io.Writer.fixed(&buffer);
+                    try writer.writeByte('[');
+                    for ([_]packed_parts.Part{ parts[1], parts[0] }, 0..) |part, index| {
+                        if (index != 0) try writer.writeByte(',');
+                        try std.json.Stringify.value(.{ part.ordinal, part.array, part.kind, part.text_length, part.text_content_id, part.extras_content_id }, .{}, &writer);
+                    }
+                    try writer.writeByte(']');
+                    try store_testing.exec(&storage, "UPDATE conversation_entry SET item_parts=?1 WHERE item_parts IS NOT NULL", .{writer.buffered()});
+                }
+                try submitTestMessage(&storage, &tmp, "shared-bag-two", "shared-bag-two", session.slice(), "follow-up");
+                const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+
+                var view: TestingPage = undefined;
+                view.open(&storage, next);
+                defer view.close();
+                var cursor: TestingHistoryCursor = .{};
+                var rendered: [256]u8 = undefined;
+                try std.testing.expectEqualStrings("question", try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+                const rounds = ViewRounds.start(&storage);
+                for ([_][]const u8{ "message{\"id\":\"m0\"}|content.output_text=one {\"annotations\":[]}|content.output_text=two{\"annotations\":[]}", "follow-up" }) |expected|
+                    try std.testing.expectEqualStrings(expected, try renderTestingEntry(&view, (try cursor.next(&view)).?, &rendered));
+                try std.testing.expectEqual(@as(u16, 0), rounds.taken().rounds);
+            }
+        }
+    }.run);
+}
+
 test "an output item with more parts than a page holds reads the rest from its next part" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1111,7 +1204,7 @@ test "historical compound Cursor certifies complete manifests before yielding an
                 defer view.close();
                 var settings: HistoricalSettings = undefined;
                 try view.settings(&settings);
-                try std.testing.expect(view.page.compound_inputs);
+                try std.testing.expect(view.page.compound_inputs.?);
                 const message = (try view.nextEntry(0)).?;
                 try std.testing.expect(message.content == null);
                 const input = message.input.?;
@@ -1169,7 +1262,7 @@ fn expectSelectedCompound(storage: *Store, binding: AttemptBinding, expected: us
     defer view.close();
     var settings: HistoricalSettings = undefined;
     try view.settings(&settings);
-    try std.testing.expectEqual(expected != 0, view.page.compound_inputs);
+    try std.testing.expectEqual(expected != 0, view.page.compound_inputs.?);
     var position: u64 = 0;
     var found: usize = 0;
     while (try view.nextEntry(position)) |entry| {
@@ -1184,7 +1277,7 @@ fn compoundAt(storage: *Store, binding: AttemptBinding) !bool {
     view.open(storage, binding);
     defer view.close();
     _ = try view.coverage();
-    return view.page.compound_inputs;
+    return view.page.compound_inputs.?;
 }
 
 test "historical compound detection matches the full scan after Session state deletion" {

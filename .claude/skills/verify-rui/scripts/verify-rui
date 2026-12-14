@@ -363,6 +363,8 @@ def fixture_answer(text, n, answers="echo"):
 
 [![Build `badge [details](/tmp/details)](img.svg)](https://example.com/a?x=1&amp;y=2 "Checks")
 
+Open [sample clip](file:///tmp/sample%20clip.gif).
+
 Read [`` a]`b `` guide](/tmp/guide).
 """
     if "top-level fence specimen" in text:

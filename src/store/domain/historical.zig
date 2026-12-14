@@ -229,7 +229,7 @@ pub const RequestPage = struct {
     inline_readers: usize = 0,
     ahead: ToolsAhead = .none,
     output_parts: ?OutputPartCursor = null,
-    compound_inputs: bool = false,
+    compound_inputs: ?bool = null,
     message_cursor: ?Mapped(content_parts.Cursor) = null,
 
     pub const ToolsAhead = enum { none, declared, all };
@@ -432,6 +432,7 @@ pub const RequestPage = struct {
         std.debug.assert(self.active);
         try self.allocatePage();
         _ = try self.ask(.{ .settings = out });
+        if (self.compound_inputs == null) _ = try self.ask(.{ .settings = out });
     }
 
     pub fn validateOutputsStep(self: *RequestPage) !bool {
@@ -820,7 +821,7 @@ fn historicalSettings(comptime first: bool) type {
             content_domain.Field.columns("instructions", "baseline.instructions_content_id") ++ "," ++ pageBytesSql("instructions", "instructions_bytes") ++ "," ++
             content_domain.Field.columns("output_schema", "r.output_schema_content_id") ++ "," ++
             content_domain.Field.columns("summary_instructions", "summary_instructions.content_id") ++
-            (if (first) "," ++ boundary_columns else " ") ++
+            (if (first) "," ++ boundaryColumns(compound_oracle_sql) else " ") ++
             "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state state ON state.session_ref=o.session_ref " ++
             "JOIN session_revision r ON r.session_ref=o.session_ref " ++
             "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
@@ -837,6 +838,7 @@ const historical_settings = historicalSettings(true);
 const settings_only = historicalSettings(false);
 
 fn settingsOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalSettings) !void {
+    if (view.output_frontier != null and view.compound_inputs == null) return compoundOf(a, view);
     var read: SettingsRead = .init(view, out, &a.store.selector);
     read.queue(a);
     try store_access.runAs(a, error.OperationReadFailed);
@@ -844,7 +846,15 @@ fn settingsOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalSettings) !voi
         _ = try model_settlement_domain.attemptKind(a, view.binding);
         return error.CorruptStore;
     }
-    return read.settle();
+    try read.settle();
+    if (view.compound_inputs == null) return compoundOf(a, view);
+}
+
+fn compoundOf(a: *ReadAccess, view: *RequestPage) !void {
+    var first: reads_domain.First(output_boundary.Row) = .{};
+    a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &first);
+    try store_access.runAs(a, error.CorruptStore);
+    view.compound_inputs = (first.row orelse return error.CorruptStore).compound_inputs;
 }
 
 pub const Start = struct {
@@ -1032,7 +1042,7 @@ pub const SettingsRead = struct {
         _ = try model_settlement_domain.attemptKindOf(read.standing, view.binding);
         const count = if (read.first) read.initial.count else read.repeat.count;
         if (!try count.found()) return error.CorruptStore;
-        if (read.first) try keepOutputBoundary(view, &read.boundary, requestBinding(read.out));
+        if (read.first) try keepOutputBoundary(view, &read.boundary, requestBinding(read.out), .oracle);
         if (read.ahead) |*ahead| ahead.settle(view);
     }
 };
@@ -1186,10 +1196,17 @@ const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.repla
 const first_message_sql = "CASE WHEN coalesce(o.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
     "FROM conversation_entry first @index(conversation_entry_activity_assistant) WHERE first.session_ref=o.session_ref AND first.entry_kind=1),0) END";
 
-const boundary_columns = "o.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
-    "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
-    "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
-    first_message_sql ++ " AS first_message," ++
+fn boundaryColumns(comptime compound: []const u8) []const u8 {
+    return "o.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
+        "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base") ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
+        "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
+        first_message_sql ++ " AS first_message," ++ compound ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("o.session_ref", "o.tool_set_id", "o.admission_position", "0") ++ ") AS declares_after_previous," ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("o.session_ref", "o.tool_set_id", "0", "0") ++ ") AS declares_alone," ++
+        "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position) AS previous_position ";
+}
+
+const compound_inputs_sql = "(" ++
     "EXISTS(SELECT 1 FROM conversation_entry message " ++
     "WHERE message.session_ref=o.session_ref AND message.entry_kind=1 AND message.session_position<o.admission_position " ++
     "AND " ++ content_domain.Field.isParts("message.content_id") ++ " AND (message.session_position>" ++ selected_floor_sql ++ " OR message.session_position=(" ++ first_message_sql ++ "))) OR " ++
@@ -1197,10 +1214,9 @@ const boundary_columns = "o.admission_position,base.operation_id,coalesce(base.a
     "LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
     "WHERE source.session_ref=o.session_ref AND source.admission_position>" ++ selected_floor_sql ++ " " ++
     "AND source.admission_position<o.admission_position AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
-    "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<o.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ ") AS compound_inputs," ++
-    "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("o.session_ref", "o.tool_set_id", "o.admission_position", "0") ++ ") AS declares_after_previous," ++
-    "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("o.session_ref", "o.tool_set_id", "0", "0") ++ ") AS declares_alone," ++
-    "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position) AS previous_position ";
+    "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<o.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ "))";
+const compound_oracle_sql = if (@import("builtin").is_test) compound_inputs_sql else "0";
+
 const boundary_joins = "LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++
     "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision ";
 
@@ -1217,10 +1233,13 @@ const Boundary = struct {
     anchor_position: ?rsql.Positive,
     first_message: u64,
     compound_inputs: bool,
+    first_parts: ?u64,
     declares_after_previous: bool,
     declares_alone: bool,
     previous_position: ?u64,
 };
+
+const Compound = enum { read, oracle };
 
 fn WithBoundary(comptime Head: type) type {
     const head = @typeInfo(Head).@"struct";
@@ -1234,7 +1253,7 @@ fn WithBoundary(comptime Head: type) type {
 
 const output_boundary = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ replay_wire.operationBindingAsSql("r", "current") ++ "," ++ boundary_columns ++
+    .sql = "SELECT " ++ replay_wire.operationBindingAsSql("r", "current") ++ "," ++ boundaryColumns(compound_inputs_sql) ++
         "FROM model_call o LEFT JOIN session_state state ON state.session_ref=o.session_ref " ++
         "JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
         boundary_joins ++ "WHERE o.operation_id=?1",
@@ -1247,8 +1266,12 @@ const output_boundary = rsql.Read(.{
     .cardinality = .each,
 });
 
-fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.Binding) error{CorruptStore}!void {
-    view.compound_inputs = row.compound_inputs;
+fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.Binding, compound: Compound) error{CorruptStore}!void {
+    const parts_before = if (row.first_parts) |first| first != 0 and first < row.admission_position.get() else true;
+    view.compound_inputs = switch (compound) {
+        .read => row.compound_inputs,
+        .oracle => if (parts_before) null else if (row.compound_inputs) return error.CorruptStore else false,
+    };
     view.output_boundary = row.admission_position.get();
     view.current_declares = .{ .after_previous = row.declares_after_previous, .alone = row.declares_alone, .previous_position = row.previous_position };
     view.selected_base = if (row.operation_id) |id| id.get() else 0;
@@ -1285,7 +1308,7 @@ fn checkOutputsStep(a: *ReadAccess, view: *RequestPage) !bool {
     try store_access.runAs(a, error.CorruptStore);
     const row = &(first.row orelse return error.CorruptStore);
     const request = replay_wire.bindingOf(replay_wire.wireOf(row.current_provider, row.current_codec), row.current_model.slice());
-    try keepOutputBoundary(view, row, request);
+    try keepOutputBoundary(view, row, request, .read);
     return view.outputs_validated;
 }
 
@@ -1329,11 +1352,12 @@ fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const 
     return ordinary;
 }
 
-const item_fields = [_][]const u8{ "bag", "name", "call_id", "arguments" };
+const item_fields = [_][]const u8{ "bag", "name", "call_id", "arguments", "part_text", "part_bag" };
+const item_field_references = .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id", packed_parts.leadingReferenceSql("e.item_parts", .text_content_id), packed_parts.leadingReferenceSql("e.item_parts", .extras_content_id) };
 
 fn itemFieldColumns() []const u8 {
     comptime var sql: []const u8 = "";
-    inline for (item_fields, .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id" }) |field, reference|
+    inline for (item_fields, item_field_references) |field, reference|
         sql = sql ++ "," ++ content_domain.Field.columns(field, reference) ++ "," ++ pageBytesSql(field, field ++ "_bytes");
     return sql;
 }
@@ -1346,7 +1370,7 @@ fn nullColumns(comptime count: usize) []const u8 {
 
 fn itemFieldJoins() []const u8 {
     comptime var sql: []const u8 = "";
-    inline for (item_fields, .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id" }) |field, reference|
+    inline for (item_fields, item_field_references) |field, reference|
         sql = sql ++ content_domain.Field.join(field, reference);
     return sql;
 }
@@ -1442,6 +1466,18 @@ const historical_entries = rsql.Read(.{
         arguments_private: ?bool,
         arguments_form: ?u8,
         arguments_bytes: ?InlineBytes,
+        part_text_ref: ?rsql.Positive,
+        part_text_length: ?u64,
+        part_text_digest: ?[32]u8,
+        part_text_private: ?bool,
+        part_text_form: ?u8,
+        part_text_bytes: ?InlineBytes,
+        part_bag_ref: ?rsql.Positive,
+        part_bag_length: ?u64,
+        part_bag_digest: ?[32]u8,
+        part_bag_private: ?bool,
+        part_bag_form: ?u8,
+        part_bag_bytes: ?InlineBytes,
     },
     .cardinality = .each,
     .compound = true,
@@ -1652,7 +1688,7 @@ const Page = struct {
     results_next: usize,
     results_complete: bool,
     entry_bytes_count: usize,
-    batch: Shelf(entry_batch * 6 + part_batch * 2 + 1),
+    batch: Shelf(entry_batch * (2 + item_fields.len) + part_batch * 2 + 1),
     held: Shelf(tool_batch * 2),
     bytes: [arena_bytes]u8,
 
@@ -1743,6 +1779,32 @@ const Page = struct {
         arguments_digest: ?[32]u8,
         arguments_private: ?bool,
         arguments_form: ?u8,
+        part_text_ref: ?rsql.Positive,
+        part_text_length: ?u64,
+        part_text_digest: ?[32]u8,
+        part_text_private: ?bool,
+        part_text_form: ?u8,
+        part_bag_ref: ?rsql.Positive,
+        part_bag_length: ?u64,
+        part_bag_digest: ?[32]u8,
+        part_bag_private: ?bool,
+        part_bag_form: ?u8,
+
+        fn leadingReferences(item: *const Item, parts: []Part) error{CorruptStore}!void {
+            const text = try content_domain.Field.maybe(item, "part_text");
+            const bag = try content_domain.Field.maybe(item, "part_bag");
+            for (parts) |*part| {
+                const record = &part.record;
+                if (text) |field| if (record.text_content_id == item.part_text_ref.?.get()) {
+                    part.own = field;
+                    part.own_read = true;
+                };
+                if (bag) |field| if (record.extras_content_id == item.part_bag_ref.?.get()) {
+                    part.bag = field;
+                    part.bag_read = true;
+                };
+            }
+        }
     };
 
     const Part = struct {
@@ -1750,6 +1812,14 @@ const Page = struct {
         record: packed_parts.Part,
         own: content_domain.Field = .unavailable,
         bag: content_domain.Field = .unavailable,
+        own_read: bool = false,
+        bag_read: bool = false,
+
+        fn known(part: *const Part, empty_bag: ?u64) bool {
+            const record = &part.record;
+            const text = record.text_content_id == null or part.own_read;
+            return text and ((record.text_length != null and record.extras_content_id == empty_bag) or part.bag_read);
+        }
     };
 
     const Tool = struct {
@@ -2097,7 +2167,9 @@ fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
             if (position < cursor.position or item.part_count == 0) continue;
             if (@min(item.part_count, packed_parts.capacity) > Page.part_batch - page.parts_end) break;
             const bytes = if (item.item_parts) |*value| value.slice() else break;
+            const first = page.parts_end;
             appendParts(page, position, 0, item.part_count, bytes) catch break;
+            try item.leadingReferences(page.parts[first..page.parts_end]);
             if (item.part_count > packed_parts.capacity) break;
         }
         if (page.parts_end == 0 or page.parts[0].position != cursor.position) return error.CorruptStore;
@@ -2111,8 +2183,7 @@ fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
     }
     if (view.inline_readers == 0) page.batch.count = page.entry_bytes_count;
     for (page.parts[0..page.parts_end]) |*part| {
-        const record = &part.record;
-        if (record.text_length == null or record.extras_content_id != page.empty_bag_id) break;
+        if (!part.known(page.empty_bag_id)) break;
     } else return;
     var args: part_content.Args = undefined;
     inline for (@typeInfo(part_content.Args).@"struct".field_names, 0..) |name, index| {

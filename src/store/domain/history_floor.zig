@@ -127,17 +127,20 @@ pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length
 
 const units = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT e.session_position AS start,input.content_id,input.form,input.digest,input.byte_length,coalesce(input.byte_length,0)+coalesce((SELECT sum(body.byte_length) FROM context_capture skill " ++
-        content_domain.Field.join("body", "skill.content_id") ++ "WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_call current " ++
-        "JOIN conversation_entry e @index(conversation_entry_activity_assistant) ON e.session_ref=current.session_ref " ++
-        content_domain.Field.join("input", "e.content_id") ++
-        "WHERE current.operation_id=?1 AND e.session_position<?2 AND e.session_position>?3 AND e.entry_kind=1 AND e.session_position!=?4 UNION ALL " ++
+    .sql = "WITH history_rows(start,content_id,form,digest,byte_length,size) AS (" ++
         "SELECT o.admission_position,NULL,(SELECT max(result.form) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++ "WHERE a.parent_operation_id=o.operation_id),NULL,NULL,(" ++ item_bytes_sql ++ " WHERE i.operation_id=o.operation_id)+" ++
         "coalesce((SELECT sum(result.byte_length) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++
         "WHERE a.parent_operation_id=o.operation_id),0) FROM model_call current " ++
         "JOIN model_call o @index(model_call_context_history) ON o.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND o.admission_position<?2 AND o.admission_position>?3 AND o.admission_position>?5 AND " ++
         store_schema.oneOf("o.resolution_code", &store_schema.accepted_resolutions) ++ " AND o.purpose=0 " ++
+        std.fmt.comptimePrint("ORDER BY 1 DESC LIMIT {d}) ", .{page_rows}) ++
+        "SELECT e.session_position AS start,input.content_id,input.form,input.digest,input.byte_length,coalesce(input.byte_length,0)+coalesce((SELECT sum(body.byte_length) FROM context_capture skill " ++
+        content_domain.Field.join("body", "skill.content_id") ++ "WHERE skill.admission_id=e.source_admission_id),0) AS size FROM model_call current " ++
+        "JOIN conversation_entry e @index(conversation_entry_activity_assistant) ON e.session_ref=current.session_ref " ++
+        content_domain.Field.join("input", "e.content_id") ++
+        "WHERE current.operation_id=?1 AND e.session_position<?2 AND e.session_position>?3 AND e.entry_kind=1 AND e.session_position!=?4 UNION ALL " ++
+        "SELECT start,content_id,form,digest,byte_length,size FROM history_rows " ++
         std.fmt.comptimePrint("ORDER BY 1 DESC LIMIT {d}", .{page_rows}),
     .Args = struct { operation: u64, below: u64, above: u64, first_message: u64, frontier: u64 },
     .Row = struct { start: rsql.Positive, content_id: ?u64, form: ?u8, digest: ?[32]u8, byte_length: ?u64, size: u64 },

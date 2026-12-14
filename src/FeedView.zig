@@ -21,7 +21,6 @@ const part_text = @import("part_text.zig");
 const Caps = @import("terminal.zig").Caps;
 const style = @import("widget_style.zig");
 const display_text = @import("display_text.zig");
-const tile_layout = @import("tile_layout.zig");
 const Reveal = @import("message_reveal.zig").Reveal(resident.Key, @import("tool_fold.zig").Side);
 
 pub const Props = struct {
@@ -63,6 +62,7 @@ props: Props = .{},
 look: Look = .{},
 hover: Hover = .{},
 size: vxfw.Size = .{},
+cell_size: vxfw.Size = .{},
 handler: ?Handler = null,
 selection: ?Selection = null,
 pressed_click: ClickTarget = .elsewhere,
@@ -76,10 +76,10 @@ tile_images: TileImages = .{},
 pub const max_tile_images = 32;
 const TileImages = struct {
     items: [max_tile_images]resident.Image = undefined,
-    tiles: [max_tile_images]Tile = undefined,
+    tiles: [max_tile_images]?Tile = undefined,
     len: usize = 0,
 };
-const Tile = struct { row: i32, col: i32, size: vxfw.Size, at: usize, count: usize, drawn: bool };
+const Tile = struct { row: i32, col: i32, size: vxfw.Size, at: usize, count: usize };
 
 pub const Handler = struct {
     userdata: *anyopaque,
@@ -174,7 +174,7 @@ pub fn retireFrame(self: *Self) void {
 }
 
 pub fn presentation(self: *const Self) resident.Presentation {
-    return .{ .retry = self.props.retry, .message_note = self.props.message_note, .unicode = self.props.caps.unicode };
+    return .{ .cell = self.cell_size, .thumbnails = self.props.thumbnails, .retry = self.props.retry, .message_note = self.props.message_note, .unicode = self.props.caps.unicode };
 }
 
 fn layout(self: *const Self) viewport.Layout {
@@ -360,7 +360,7 @@ fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?Spot {
     defer scratch.deinit();
     const cells = try scratch.allocator().alloc(vaxis.Cell, self.drawn.width);
     try self.window.paintRow(cells, line, self.presentation(), scratch.allocator());
-    return self.keyed((Row{ .document = &self.window.document, .cells = cells, .line = self.window.document.selectionLine(self.layout(), line) }).spot(col));
+    return self.keyed((Row{ .document = &self.window.document, .cells = cells, .line = self.window.selectionLine(self.layout(), line, self.presentation()) }).spot(col));
 }
 
 const Hit = union(enum) {
@@ -417,16 +417,13 @@ fn linkHit(self: *const Self, hit: ?Hit) ?LinkClick.Hit {
     return .{ .target = target.web, .freshness = .{ .quote = self.drawn.quote, .visible = self.drawn.visible } };
 }
 
-pub const Thumbnails = struct {
-    userdata: *anyopaque,
-    at: *const fn (*anyopaque, [32]u8) ?vaxis.Image,
-};
+pub const Thumbnails = resident.Thumbnails;
 
 pub fn tileImages(self: *const Self) []const resident.Image {
     return self.tile_images.items[0..self.tile_images.len];
 }
 
-fn keepTileImage(self: *Self, image: resident.Image, tile: Tile) void {
+fn keepTileImage(self: *Self, image: resident.Image, tile: ?Tile) void {
     if (self.tile_images.len == max_tile_images) return;
     self.tile_images.items[self.tile_images.len] = image;
     self.tile_images.tiles[self.tile_images.len] = tile;
@@ -434,21 +431,17 @@ fn keepTileImage(self: *Self, image: resident.Image, tile: Tile) void {
 }
 
 fn tileAt(self: *const Self, at: Cell) ?Opened {
-    for (self.tile_images.tiles[0..self.tile_images.len], self.tile_images.items[0..self.tile_images.len]) |tile, image| {
-        if (!tile.drawn) continue;
+    for (self.tile_images.tiles[0..self.tile_images.len], self.tile_images.items[0..self.tile_images.len]) |target, image| {
+        const tile = target orelse continue;
         const inside = at.row >= tile.row and at.row < tile.row + tile.size.height and at.col >= tile.col and at.col < tile.col + tile.size.width;
         if (inside) return .{ .digest = image.digest, .at = tile.at, .count = tile.count };
     }
     return null;
 }
 
-fn imagesAt(self: *const Self, offset: usize) ?resident.Images {
-    return self.window.imagesAt(offset);
-}
-
-fn bandOnScreen(band: []const ?viewport.Position, offset: usize, top: u16) bool {
-    if (band.len < tile_layout.band_rows) return false;
-    for (band[0..tile_layout.band_rows], 0..) |slot, index| {
+fn bandOnScreen(band: []const ?viewport.Position, offset: usize, top: u16, height: u16) bool {
+    if (band.len < height) return false;
+    for (band[0..height], 0..) |slot, index| {
         const at = slot orelse return false;
         if (at.offset != offset or at.row != top + @as(u16, @intCast(index))) return false;
     }
@@ -458,8 +451,7 @@ fn bandOnScreen(band: []const ?viewport.Position, offset: usize, top: u16) bool 
 fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.mem.Allocator.Error!void {
     self.tile_images.len = 0;
     if (self.size.width == 0 or self.size.height == 0) return;
-    const thumbnails = self.props.thumbnails;
-    const cell = ctx.cell_size;
+    const tile_presentation = self.presentation();
     const rows = try ctx.arena.alloc(?viewport.Position, self.size.height);
     @memset(rows, null);
     var iterator = self.laidRows();
@@ -467,44 +459,48 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     var tiles: std.ArrayList(vxfw.SubSurface) = .empty;
     for (rows, 0..) |first, r| {
         const at = first orelse continue;
-        const inset = self.window.lineInset(at.offset, self.layout(), self.presentation());
+        const inset = self.window.lineInset(at.offset, self.layout(), tile_presentation);
         const band = self.window.document.tileBand(at.offset, self.layout().width -| inset) orelse continue;
-        if (at.row != band.top or !bandOnScreen(rows[r..], at.offset, band.top)) continue;
-        var text = band.text;
-        text.x += inset;
-        const images = self.imagesAt(at.offset) orelse resident.Images{};
-        const held = images.slice();
-        const slots: usize = if (held.len > 0) held.len else @min(@max(images.total, 1), resident.max_row_images);
-        var widths: [resident.max_row_images]u16 = undefined;
-        for (widths[0..slots], 0..) |*cols, index| cols.* = slotSize(listedAt(held, index), index + 1, cell).width;
-        const shown = tile_layout.tilesShown(widths[0..slots], images.total, text.width);
-        var column: u16 = text.x;
-        for (0..shown) |index| {
-            const listed = listedAt(held, index);
-            const size = slotSize(listed, index + 1, cell);
-            const slot_column = column;
-            column += size.width + tile_layout.tile_gap;
-            var thumbnail: ?vaxis.Image = null;
-            if (listed) |image| if (cellSized(cell)) if (thumbnails) |hook| {
-                thumbnail = hook.at(hook.userdata, image.digest);
-                self.keepTileImage(image, .{ .row = @intCast(r), .col = slot_column, .size = size, .at = index, .count = images.total, .drawn = thumbnail != null });
-            };
-            if (thumbnail) |known| {
+        if (at.row < band.top) continue;
+        if (at.row != band.top and r != 0) {
+            if (rows[r - 1]) |previous| if (previous.offset == at.offset) continue;
+        }
+        const images = self.window.imagesAt(at.offset) orelse continue;
+        const arranged = images.arrange(band.text.width, tile_presentation);
+        const strip = arranged.strip;
+        if (at.row - band.top >= strip.height) continue;
+        const retained = images.slice()[0..arranged.keep];
+        if (!bandOnScreen(rows[r..], at.offset, band.top, arranged.rows())) {
+            for (retained) |image| self.keepTileImage(image, null);
+            continue;
+        }
+        var column: usize = @as(usize, band.text.x) + inset;
+        const end = column + band.text.width;
+        for (0..strip.shown) |index| {
+            const size = arranged.sizes[index];
+            const row = r + strip.top(size.height);
+            if (index < retained.len) self.keepTileImage(retained[index], if (arranged.placements[index] != null)
+                .{ .row = @intCast(row), .col = @intCast(column), .size = size, .at = index, .count = arranged.total }
+            else
+                null);
+            const slot_column: u16 = @intCast(column);
+            column += size.width + strip.gap;
+            if (arranged.placements[index]) |known| {
                 const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
-                placement.* = .{ .img_id = known.id, .options = .{ .size = .{ .cols = size.width, .rows = size.height } } };
+                placement.* = known;
                 const tile = try vxfw.Surface.init(ctx.cell_arena, tileWidget(self), size);
                 @memset(tile.buffer, .{ .style = self.look.style });
                 tile.writeCell(0, 0, .{ .image = placement, .style = self.look.style });
-                try tiles.append(ctx.arena, .{ .origin = .{ .row = @intCast(r), .col = slot_column }, .surface = tile, .z_index = 1 });
+                try tiles.append(ctx.arena, .{ .origin = .{ .row = @intCast(row), .col = slot_column }, .surface = tile, .z_index = 1 });
             } else {
                 const label = try ctx.arena.alloc(u8, part_text.max_compact_label_bytes);
-                const end = @as(usize, slot_column) + size.width + tile_layout.tile_gap;
-                self.writeText(surface, r + 1, slot_column, end, part_text.compactLabel(@intCast(index + 1), label));
+                self.writeText(surface, row, slot_column, end, part_text.compactLabel(@intCast(index + 1), label));
             }
         }
-        if (shown < images.total) {
-            const more = try std.fmt.allocPrint(ctx.arena, "+{d}", .{images.total - shown});
-            self.writeText(surface, r + 1, column, surface.size.width, more);
+        if (strip.shown < retained.len) for (retained[strip.shown..]) |image| self.keepTileImage(image, null);
+        if (strip.shown < arranged.total) {
+            const more = try std.fmt.allocPrint(ctx.arena, "+{d}", .{arranged.total - strip.shown});
+            self.writeText(surface, r + strip.top(1), column, end, more);
         }
     }
     if (tiles.items.len == 0) return;
@@ -512,24 +508,6 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
     @memcpy(merged[0..surface.children.len], surface.children);
     @memcpy(merged[surface.children.len..], tiles.items);
     surface.children = merged;
-}
-
-fn cellSized(cell: vxfw.Size) bool {
-    return cell.width != 0 and cell.height != 0;
-}
-
-fn listedAt(held: []const resident.Image, index: usize) ?resident.Image {
-    return if (index < held.len) held[index] else null;
-}
-
-fn slotSize(listed: ?resident.Image, number: usize, cell: vxfw.Size) vxfw.Size {
-    if (listed) |image| if (cellSized(cell)) return tile_layout.tileSize(image.media.width, image.media.height, cell);
-    return .{ .width = labelCols(number), .height = tile_layout.thumbnail_rows };
-}
-
-fn labelCols(number: usize) u16 {
-    var buf: [part_text.max_compact_label_bytes]u8 = undefined;
-    return @intCast(part_text.compactLabel(@intCast(number), &buf).len);
 }
 
 fn writeText(self: *const Self, surface: *vxfw.Surface, row: usize, column: usize, end: usize, text: []const u8) void {
@@ -866,6 +844,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const self: *Self = @ptrCast(@alignCast(raw));
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.max.size());
     self.size = surface.size;
+    self.cell_size = ctx.cell_size;
     if (self.selection) |*held| if (held.outdated(self.size, self.current(held))) {
         _ = self.cancelSelection();
     };
@@ -938,7 +917,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             for (0..self.size.height) |row| {
                 const position = (rows.next() orelse break) orelse continue;
                 const cells = surface.buffer[row * self.size.width ..][0..self.size.width];
-                (Row{ .document = &self.window.document, .cells = cells, .line = self.window.document.selectionLine(self.layout(), position) }).covered(range, columns);
+                (Row{ .document = &self.window.document, .cells = cells, .line = self.window.selectionLine(self.layout(), position, self.presentation()) }).covered(range, columns);
                 selecting.highlight(cells, columns);
             }
         }
@@ -3144,6 +3123,72 @@ test "tiles draw only when the whole band is on screen" {
     }
 }
 
+test "feed tiles reflow with the terminal and keep clicks, selection and scrolling aligned" {
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(PendingText.tiles_on ++ "short\n");
+    try document.prepare();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    var images: resident.Images = .{};
+    images.add(.{ .digest = @splat(1), .media = .{ .format = .png, .width = 8, .height = 1 } });
+    images.add(.{ .digest = @splat(2), .media = .{ .format = .png, .width = 100, .height = 400 } });
+    images.total = 2;
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document), .images = images }});
+    var anchor: Feed = .{};
+    var none: u8 = 0;
+    var view: Self = .{ .window = window, .anchor = &anchor };
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .none }, .thumbnails = .{ .userdata = &none, .at = TestThumbnails.at } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const mixed = try testFrameCell(&view, alloc, 21, 5, cell);
+    try std.testing.expectEqual(2, mixed.children.len);
+    const wide = mixed.children[0];
+    try std.testing.expectEqual(1, wide.origin.row);
+    try std.testing.expectEqual(1, wide.surface.size.height);
+    const size = wide.surface.buffer[0].image.?.options.size.?;
+    try std.testing.expectEqual(16, size.cols.?);
+    try std.testing.expect(size.rows == null);
+    const tall = mixed.children[1];
+    try std.testing.expectEqual(18, tall.origin.col);
+    try std.testing.expectEqual(0, tall.origin.row);
+    try std.testing.expectEqual(200, tall.surface.buffer[0].image.?.options.clip_region.?.height.?);
+    try std.testing.expect(view.tileAt(.{ .row = 0, .col = 0 }) == null);
+    try std.testing.expectEqual(1, view.tileAt(.{ .row = 2, .col = 20 }).?.at);
+    try expectTextAt(mixed, 4, 0, "short");
+
+    const compact = try testFrameCell(&view, alloc, 20, 5, cell);
+    try std.testing.expectEqual(1, compact.children.len);
+    try std.testing.expectEqual(2, compact.children[0].origin.row);
+    try expectTextAt(compact, 2, 18, "+1");
+    try std.testing.expect(view.tileAt(.{ .row = 2, .col = 18 }) == null);
+    try std.testing.expectEqual(0, view.tileAt(.{ .row = 2, .col = 15 }).?.at);
+    try expectTextAt(compact, 4, 0, "short");
+    const selected = (try view.spotAt(alloc, .{ .row = 4, .col = 2 })).?;
+    try std.testing.expectEqual(2, selected.start.offset);
+    const square = try testFrameCell(&view, alloc, 20, 5, .{ .width = 10, .height = 10 });
+    try std.testing.expectEqual(2, square.children[0].surface.size.height);
+    try std.testing.expectEqual(1, square.children[0].origin.row);
+    const narrow = try testFrameCell(&view, alloc, 10, 3, cell);
+    try std.testing.expectEqual(0, narrow.children.len);
+    try expectTextAt(narrow, 0, 0, "+2");
+    try expectTextAt(narrow, 2, 0, "short");
+
+    const clipped = try testFrameCell(&view, alloc, 21, 4, cell);
+    try std.testing.expectEqual(0, clipped.children.len);
+    try std.testing.expectEqual(2, view.tileImages().len);
+    try std.testing.expect(view.tileAt(.{ .row = 0, .col = 18 }) == null);
+    try expectTextAt(clipped, 3, 0, "short");
+    view.scroll(-1);
+    const scrolled = try testFrameCell(&view, alloc, 21, 4, cell);
+    try std.testing.expectEqual(2, scrolled.children.len);
+    view.scroll(1);
+    const restored = try testFrameCell(&view, alloc, 21, 4, cell);
+    try std.testing.expectEqual(0, restored.children.len);
+    try std.testing.expectEqualDeep(clipped.buffer, restored.buffer);
+}
+
 test "tiles past the room show whole tiles and a +N in the row beside them" {
     var document: viewport.Sized(512, true) = .{};
     try document.append(PendingText.tiles_on ++ PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
@@ -3161,14 +3206,14 @@ test "tiles past the room show whole tiles and a +N in the row beside them" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const frame = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
-    try std.testing.expectEqual(@as(usize, 4), frame.children.len);
-    for (frame.children, [_]u16{ 22, 33, 44, 55 }) |tile, col| {
+    try std.testing.expectEqual(@as(usize, 5), frame.children.len);
+    for (frame.children, [_]u16{ 22, 32, 42, 52, 62 }) |tile, col| {
         try std.testing.expectEqual(@as(u16, 1), tile.origin.row);
         try std.testing.expectEqual(col, tile.origin.col);
     }
-    try std.testing.expectEqualStrings("+", testCell(frame, 2, 66));
-    try std.testing.expectEqualStrings("2", testCell(frame, 2, 67));
-    try std.testing.expectEqualStrings(" ", testCell(frame, 2, 65));
+    try std.testing.expectEqualStrings("+", testCell(frame, 2, 72));
+    try std.testing.expectEqualStrings("1", testCell(frame, 2, 73));
+    try std.testing.expectEqualStrings(" ", testCell(frame, 2, 71));
 }
 
 test "a draw keeps the images whose tiles it showed until the next draw, and a draw without thumbnails keeps none" {
@@ -3189,11 +3234,11 @@ test "a draw keeps the images whose tiles it showed until the next draw, and a d
     defer arena.deinit();
     _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
     const kept = view.tileImages();
-    try std.testing.expectEqual(@as(usize, 4), kept.len);
-    for (kept, 1..5) |image, digest| try std.testing.expectEqual(@as(u8, @intCast(digest)), image.digest[0]);
+    try std.testing.expectEqual(@as(usize, 5), kept.len);
+    for (kept, 1..6) |image, digest| try std.testing.expectEqual(@as(u8, @intCast(digest)), image.digest[0]);
 
     view.present(.{ .caps = .{ .width = .unicode, .depth = .none } });
-    try std.testing.expectEqual(@as(usize, 4), view.tileImages().len);
+    try std.testing.expectEqual(@as(usize, 5), view.tileImages().len);
     _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
     try std.testing.expectEqual(@as(usize, 0), view.tileImages().len);
 }
@@ -3236,9 +3281,10 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
     defer ctx.cmds.deinit(std.testing.allocator);
 
+    const miss = Cell{ .row = 2, .col = 72 };
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .motion);
     try std.testing.expect(view.hover.pointing);
-    try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .motion);
+    try retryMouse(&view, &ctx, miss, .motion);
     try std.testing.expect(!view.hover.pointing);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .press);
     _ = try testFrameCell(&view, arena.allocator(), 80, 8, .{ .width = 10, .height = 20 });
@@ -3255,8 +3301,8 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
 
-    try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .press);
-    try retryMouse(&view, &ctx, .{ .row = 2, .col = 66 }, .release);
+    try retryMouse(&view, &ctx, miss, .press);
+    try retryMouse(&view, &ctx, miss, .release);
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
 
     const cell = Cell{ .row = 2, .col = 45 };
@@ -3307,10 +3353,10 @@ test "a history slot shows its tile, or its [Image N] label where no thumbnail i
             },
             .total = 2,
             .tiles = &.{22},
-            .labels = &.{.{ .col = 33, .number = 2 }},
+            .labels = &.{.{ .col = 32, .number = 2 }},
             .kept = 2,
         },
-        .{ .listed = &.{}, .total = 3, .labels = &.{ .{ .col = 22, .number = 1 }, .{ .col = 34, .number = 2 }, .{ .col = 46, .number = 3 } }, .kept = 0 },
+        .{ .listed = &.{}, .total = 3, .labels = &.{ .{ .col = 22, .number = 1 }, .{ .col = 33, .number = 2 }, .{ .col = 44, .number = 3 } }, .kept = 0 },
         .{ .listed = &.{}, .total = 0, .labels = &.{.{ .col = 22, .number = 1 }}, .kept = 0 },
     };
     for (cases) |case| {
@@ -3337,7 +3383,7 @@ test "a history slot shows its tile, or its [Image N] label where no thumbnail i
         }
         for (case.labels) |label| {
             var text: [part_text.max_compact_label_bytes]u8 = undefined;
-            try expectTextAt(frame, 2, label.col, part_text.compactLabel(label.number, &text));
+            try expectTextAt(frame, if (case.tiles.len == 0) 3 else 2, label.col, part_text.compactLabel(label.number, &text));
         }
         try std.testing.expectEqual(case.kept, view.tileImages().len);
     }
@@ -3382,9 +3428,9 @@ test "an opened tool output draws its tile over the band at its left edge and a 
     labelled.present(.{ .caps = .{ .width = .unicode, .depth = .none } });
     const label_frame = try testFrameCell(&labelled, arena.allocator(), 80, 5, .{ .width = 10, .height = 20 });
     try std.testing.expectEqual(@as(usize, 0), label_frame.children.len);
-    try std.testing.expectEqualStrings("[", testCell(label_frame, 1, 0));
-    try std.testing.expectEqualStrings("1", testCell(label_frame, 1, 7));
-    try std.testing.expectEqualStrings("]", testCell(label_frame, 1, 8));
+    try std.testing.expectEqualStrings("[", testCell(label_frame, 2, 0));
+    try std.testing.expectEqualStrings("1", testCell(label_frame, 2, 7));
+    try std.testing.expectEqualStrings("]", testCell(label_frame, 2, 8));
 }
 
 test "on a mixed row a label opens nothing, and the known tile opens once" {
@@ -3607,6 +3653,79 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     try std.testing.expect(!view.hover.pointing);
     try wideWrappedLinks();
     try decoratedRows();
+}
+
+test "SUI-112 FeedView long web and file links survive wrapping reflow and scrolling" {
+    const T = @import("TerminalText.zig");
+    const path = "dir/" ++ @as([180]u8, @splat('a')) ++ "%20name.X";
+    const web = "https://example.com/" ++ path;
+    const file = "file:///tmp/" ++ path;
+    const Actions = struct {
+        count: usize = 0,
+        fn open(raw: *anyopaque, _: *vxfw.EventContext, uri: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqualStrings(web, uri);
+            self.count += 1;
+        }
+        fn notice(_: *anyopaque, _: *vxfw.EventContext, _: []const u8) !void {}
+        fn scroll(_: *anyopaque, _: *vxfw.EventContext, _: bool) !void {}
+    };
+    const gpa = std.testing.allocator;
+    inline for (.{ web, file }) |uri| for ([_]bool{ false, true }) |bare| {
+        const window = try testWindow();
+        defer gpa.destroy(window);
+        var document: viewport.Sized(1024, true) = .{};
+        const label = @as([103]u8, @splat('L')) ++ "Z";
+        const visible_text: []const u8 = if (bare) uri else label;
+        const last_glyph = visible_text[visible_text.len - 1 ..];
+        var output = std.Io.Writer.Allocating.init(gpa);
+        defer output.deinit();
+        var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .destination = .{ .viewport = .unicode } };
+        try renderer.feed(if (bare) uri else "[" ++ label ++ "](" ++ uri ++ ")");
+        try renderer.finish();
+        try document.append(T.body_on);
+        try document.append(output.written());
+        try document.append(T.body_off ++ "\n");
+        try document.prepare();
+        try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document) }});
+        var anchor: Feed = .{};
+        var actions: Actions = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_external = Actions.open, .on_notice = Actions.notice, .on_scroll = Actions.scroll } };
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
+        defer ctx.cmds.deinit(gpa);
+        const actionable = comptime std.mem.eql(u8, uri, web);
+        for ([_]u16{ 17, 11, 11 }, 0..) |width, pass| {
+            if (pass == 2) view.scroll(-2);
+            const frame = try testFrame(&view, arena.allocator(), width, 4);
+            var saw_end = false;
+            var rows: usize = 0;
+            for (0..frame.size.height) |row| {
+                var linked = false;
+                for (0..width) |col| {
+                    const cell = frame.readCell(col, row);
+                    const glyph = cell.char.grapheme;
+                    if (std.mem.eql(u8, glyph, " ")) continue;
+                    if (std.mem.eql(u8, glyph, last_glyph)) saw_end = true;
+                    linked = true;
+                    errdefer std.debug.print("bare={} pass={} row={} col={} glyph={s}\n", .{ bare, pass, row, col, glyph });
+                    try std.testing.expectEqualStrings(uri, cell.link.uri);
+                    const at: Cell = .{ .row = @intCast(row), .col = @intCast(col) };
+                    try retryMouse(&view, &ctx, at, .motion);
+                    try std.testing.expectEqual(actionable, view.hover.pointing);
+                    const before = actions.count;
+                    try retryMouse(&view, &ctx, at, .press);
+                    try retryMouse(&view, &ctx, at, .release);
+                    view.reveal = .{};
+                    try std.testing.expectEqual(before + @intFromBool(actionable), actions.count);
+                }
+                rows += @intFromBool(linked);
+            }
+            try std.testing.expect(rows >= 2);
+            try std.testing.expectEqual(pass != 2, saw_end);
+        }
+    };
 }
 
 fn wideWrappedLinks() !void {

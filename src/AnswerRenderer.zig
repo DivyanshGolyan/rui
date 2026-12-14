@@ -653,6 +653,7 @@ fn proseByte(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io
         },
         '<' => return self.startLink(.start_autolink, byte),
         'h', 'H' => if (before.beforeWeb()) return self.startLink(.start_bare, byte),
+        'f' => if (mode == .normal and before.beforeLocal()) return self.startLink(.start_bare, byte),
         '/', '~' => if (mode == .normal and before.beforeLocal()) return self.startLink(.start_local, byte),
         else => {},
     }
@@ -680,9 +681,9 @@ fn renderInlineEmphasis(self: *Renderer, width: u3) !void {
             var scratch: [span_limit]u8 = undefined;
             const link = MarkdownLink.inlineAt(bytes, .top_level) orelse continue;
             const target: ?Target = switch (link.kind) {
-                .link => self.markdownTarget(link.target, &scratch) orelse continue,
+                .link => |raw| self.markdownTarget(raw, &scratch) orelse continue,
                 .image => null,
-                .angle => .{ .address = link.target },
+                .angle => |uri| .{ .address = uri },
             };
             try self.renderRetained(outer, start, pos);
             try self.renderEmphasizedLabel(outer, link, target);
@@ -747,31 +748,26 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
             switch (MarkdownLink.angleByte(target, byte)) {
                 .hold => {},
                 .reject => return self.dropLink(byte),
-                .match => {
+                .match => |uri| {
                     self.releaseHeld(.end);
-                    try self.openTarget(.{ .address = target });
+                    try self.openTarget(.{ .address = uri });
                     try self.safeSlice(target);
                     try self.finishLabel('>');
                     return;
                 },
             }
         },
-        .bare => {
-            const scheme: []const u8 = if (self.link_len > 4 and self.held[4] == ':') "http://" else "https://";
-            if (self.link_len == 4) {
-                if (byte != ':' and std.ascii.toLower(byte) != 's') return self.dropLink(byte);
-            } else if (self.link_len < scheme.len) {
-                if (std.ascii.toLower(byte) != scheme[self.link_len]) return self.dropLink(byte);
-            } else if (self.link_len == scheme.len and (byte == '/' or MarkdownLink.addressEnds(byte))) {
-                return self.dropLink(byte);
-            } else if (MarkdownLink.addressEnds(byte)) {
+        .bare => switch (MarkdownLink.bareByte(self.held[0..self.link_len], byte)) {
+            .hold => {},
+            .reject => return self.dropLink(byte),
+            .end => {
                 try self.showBare();
                 return self.prose(byte);
-            } else if (self.link_len == TerminalText.max_link_bytes) return self.dropLink(byte);
+            },
         },
         .local => {
             if (localEnds(byte)) {
-                try self.showLocal();
+                try self.showBare();
                 return self.prose(byte);
             }
             if ((self.link_len == 1 and ((self.held[0] == '~' and byte != '/') or
@@ -817,10 +813,9 @@ fn showMarkdownAddress(self: *Renderer, label: []const u8, raw: []const u8, clos
 
 fn markdownTarget(self: *const Renderer, raw: []const u8, scratch: []u8) ?Target {
     const target = MarkdownLink.decode(raw, scratch) orelse return null;
+    if (MarkdownLink.Address.parse(raw, target)) |address| return .{ .address = address };
     if (self.markdownLocalParts(target)) |parts| return .{ .local = parts };
-    if (TerminalText.linkTarget(target) or (self.destination == .viewport and session_id.fromLink(target) != null)) {
-        return .{ .address = target };
-    }
+    if (self.destination == .viewport and session_id.fromLink(target) != null) return .{ .session = target };
     return null;
 }
 
@@ -828,8 +823,7 @@ fn endLink(self: *Renderer) !void {
     var replayed_with_lookahead = false;
     while (self.link != .none) {
         switch (self.link) {
-            .bare => try self.showBare(),
-            .local => try self.showLocal(),
+            .bare, .local => try self.showBare(),
             .local_literal => self.moveLink(.end),
             .markdown => switch (self.inline_link.finish(self.held[0..self.link_len], replayed_with_lookahead)) {
                 .lookahead => {
@@ -887,13 +881,17 @@ fn dropHeld(self: *Renderer, mode: LinkMode) !void {
 }
 
 fn showBare(self: *Renderer) !void {
-    const end = trimmedEnd(self.held[0..self.link_len], "http://".len, ".,:;!?'\"*_~]");
-    const address = self.held[0..end];
-    if (!TerminalText.linkTarget(address)) return self.dropHeld(.replay);
     const length = self.link_len;
+    const end = trimmedEnd(self.held[0..length], 1, if (self.link == .local) ".,:;!?'\"]" else ".,:;!?'\"*_~]");
+    const label = self.held[0..end];
+    const target: Target = switch (self.link) {
+        .local => .{ .local = self.localParts(label) orelse return self.literalLink(.end) },
+        .bare => .{ .address = MarkdownLink.Address.parse(label, label) orelse return self.dropHeld(.replay) },
+        else => unreachable,
+    };
     self.releaseHeld(.end);
-    try self.openTarget(.{ .address = address });
-    try self.safeSlice(address);
+    try self.openTarget(target);
+    try self.safeSlice(label);
     try self.finishLabel(self.held[end - 1]);
     for (self.held[end..length]) |byte| try self.prose(byte);
 }
@@ -925,26 +923,14 @@ fn literalLink(self: *Renderer, event: LinkEvent) !void {
     _ = self.inline_state.step(.{ .literal_byte = self.held[length - 1] }, "");
 }
 
-fn showLocal(self: *Renderer) !void {
-    const length = self.link_len;
-    const end = trimmedEnd(self.held[0..length], 1, ".,:;!?'\"]");
-    const path = self.held[0..end];
-    const parts = self.localParts(path) orelse return self.literalLink(.end);
-    self.releaseHeld(.end);
-    try self.openTarget(.{ .local = parts });
-    try self.safeSlice(path);
-    try self.finishLabel(self.held[end - 1]);
-    for (self.held[end..length]) |byte| try self.prose(byte);
-}
-
 const LocalParts = struct { home: []const u8, tail: []const u8 };
 
 fn localParts(self: *const Renderer, path: []const u8) ?LocalParts {
     if (path.len == 0) return null;
     const tilde = path[0] == '~';
-    if (path.len <= @as(usize, if (tilde) 2 else 1) or !validPath(path, tilde)) return null;
+    if (path.len <= @as(usize, if (tilde) 2 else 1) or !MarkdownLink.validPath(path, tilde)) return null;
     var home = if (tilde) self.home else "";
-    if (tilde and !validPath(home, false)) return null;
+    if (tilde and !MarkdownLink.validPath(home, false)) return null;
     while (home.len > 0 and home[home.len - 1] == '/') home = home[0 .. home.len - 1];
     const tail = if (tilde) path[1..] else path;
     const home_bytes = encodedSize(home) orelse return null;
@@ -970,24 +956,10 @@ fn markdownLocalParts(self: *const Renderer, target: []const u8) ?LocalParts {
     return self.localParts(path);
 }
 
-fn validPath(path: []const u8, tilde: bool) bool {
-    if (tilde) {
-        if (!std.mem.startsWith(u8, path, "~/")) return false;
-    } else if (path.len == 0 or path[0] != '/' or std.mem.startsWith(u8, path, "//")) return false;
-    const view = std.unicode.Utf8View.init(path) catch return false;
-    var iterator = view.iterator();
-    while (iterator.nextCodepoint()) |scalar| if (TerminalText.isControl(scalar)) return false;
-    return true;
-}
-
-fn uriPlain(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or std.mem.indexOfScalar(u8, "/-._~", byte) != null;
-}
-
 fn encodedSize(bytes: []const u8) ?usize {
     var size: usize = 0;
     for (bytes) |byte| {
-        size += if (uriPlain(byte)) @as(usize, 1) else 3;
+        size += if (MarkdownLink.uriPlain(byte)) @as(usize, 1) else 3;
         if (size > TerminalText.max_link_bytes) return null;
     }
     return size;
@@ -996,7 +968,7 @@ fn encodedSize(bytes: []const u8) ?usize {
 fn writeEncoded(out: *std.Io.Writer, bytes: []const u8) !void {
     const hex = "0123456789ABCDEF";
     for (bytes) |byte| {
-        if (uriPlain(byte)) try out.writeByte(byte) else try out.writeAll(&.{ '%', hex[byte >> 4], hex[byte & 15] });
+        if (MarkdownLink.uriPlain(byte)) try out.writeByte(byte) else try out.writeAll(&.{ '%', hex[byte >> 4], hex[byte & 15] });
     }
 }
 
@@ -1041,20 +1013,19 @@ fn showLabel(self: *Renderer, bytes: []const u8, in_alt: bool) !void {
     }
 }
 
-const Target = union(enum) { local: LocalParts, address: []const u8 };
+const Target = union(enum) { local: LocalParts, address: MarkdownLink.Address, session: []const u8 };
 
 fn openTarget(self: *Renderer, target: Target) !void {
     try self.terminal_text.finish(self.out);
+    try self.out.writeAll(TerminalText.link_open);
     switch (target) {
         .local => |parts| {
-            try self.out.writeAll(TerminalText.link_open ++ "file://");
+            try self.out.writeAll("file://");
             try writeEncoded(self.out, parts.home);
             try writeEncoded(self.out, parts.tail);
         },
-        .address => |address| {
-            try self.out.writeAll(TerminalText.link_open);
-            try self.out.writeAll(address);
-        },
+        .address => |address| try self.out.writeAll(address.bytes),
+        .session => |uri| try self.out.writeAll(uri),
     }
     try self.out.writeAll(TerminalText.link_end);
     try self.setLabelStyle(.link);
@@ -1557,8 +1528,8 @@ test "content_link_render SUI-26 link targets and labels" {
     }
     {
         inline for (.{
-            "a/b x/tmp/a x~/a ./a ../a ~user/a //host/a ///tmp/a ftp://x/a httpx:/x file:///tmp/a",
-            "[label](file:///tmp/a)",
+            "a/b x/tmp/a x~/a ./a ../a ~user/a //host/a ///tmp/a ftp://x/a httpx:/x file://host/tmp/a",
+            "[label](file://host/tmp/a)",
             "\\/tmp/a \\~/a",
         }) |input| try expectRenderedHome(input, input, "/home/test");
         try expectRenderedHome("~user/a;/tmp/b //host/~/b /tmp/ok;", "~user/a;/tmp/b //host/~/b " ++ comptime linked("file:///tmp/ok", "/tmp/ok") ++ ";", "/home/test");
@@ -2336,4 +2307,34 @@ test "Setext headings use the same inline link and code rendering as ATX heading
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "https://example.test") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "draft title") == null);
     try expectSplitRendering(text ++ "\n===", writer.buffered());
+}
+
+test "local file URI keeps its encoded address for bare and labelled links" {
+    inline for (.{ "file:///tmp/clip%20%C3%A9.gif", "http://example.test/clip%20%C3%A9.gif", "https://example.test/clip%20%C3%A9.gif" }) |uri| {
+        try expectRendered("[sample clip](" ++ uri ++ ")", comptime linked(uri, "sample clip"));
+        try expectRendered(uri ++ ".", comptime linked(uri, uri) ++ ".");
+        try expectRendered("<" ++ uri ++ ">", comptime linked(uri, uri));
+        const start = "\x1b[1m" ++ TerminalText.link_open ++ uri ++ TerminalText.link_end ++ "\x1b[0m\x1b[1m\x1b[4m";
+        const end = "\x1b[0m\x1b[1m" ++ TerminalText.link_close ++ "\x1b[0m";
+        try expectRendered("**<" ++ uri ++ ">**", start ++ uri ++ end);
+        try expectRendered("**[clip](<" ++ uri ++ ">)**", start ++ "clip" ++ end);
+    }
+    try expectRendered("[clip](file:///tmp/a\\(b\\))", comptime linked("file:///tmp/a(b)", "clip"));
+    const numbered = "file:///tmp/a%25:12:3";
+    try expectRendered("[x](" ++ numbered ++ ")", comptime linked(numbered, "x"));
+    try expectRendered("[x](file:///tmp/a&amp;b)", comptime linked("file:///tmp/a&b", "x"));
+    try expectRendered("[x](file:///tmp/a&#10;b)", "[x](file:///tmp/a&#10;b)");
+    const limit = "file:///" ++ @as([TerminalText.max_link_bytes - "file:///".len]u8, @splat('a'));
+    try expectRendered(limit, comptime linked(limit, limit));
+    try expectRendered(limit ++ "a", limit ++ "a");
+}
+
+test "local file URI rejects authorities, ambiguous paths and unsafe escapes" {
+    inline for (.{ "file:///", "file:////host/a", "file://host/a", "file:///a%", "file:///a%GG", "file:///a%00", "file:///a%1B", "file:///a%2f", "file:///a%5C", "file:///a%C2%80", "file:///a%E2%80%AE", "file:///a%ff", "file:///a?q", "file:///a#b", "file:///aé", "https://example.test/aé" }) |uri| {
+        try expectRendered(uri, uri);
+        const angle = "<" ++ uri ++ ">";
+        try expectRendered(angle, angle);
+        const markdown = "[x](" ++ uri ++ ")";
+        try expectRendered(markdown, markdown);
+    }
 }
