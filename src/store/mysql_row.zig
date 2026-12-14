@@ -141,7 +141,7 @@ fn decodeHead(kinds: *const [rsql.session_head_names.len]Kind, source: anytype, 
 fn readState(kind: Kind, len: ?u32, source: anytype) !?session_state.State {
     const n = len orelse return null;
     var bytes: [session_state.detail.max_bytes]u8 = undefined;
-    if (kind != .other or n > bytes.len) return error.CorruptStore;
+    if (kind != .bytes or n > bytes.len) return error.CorruptStore;
     try readBytes(source, bytes[0..n]);
     return session_state.detail.decode(bytes[0..n]);
 }
@@ -279,7 +279,7 @@ test "a row decodes each field type, its values streamed in pieces" {
     };
     const events = [_]mysql.Event{
         integer_column, integer_column, integer_column, text_column, bytes_column, text_column,    integer_column, integer_column,
-        text_column,    text_column,    integer_column, text_column, bytes_column, integer_column, text_column,    text_column,
+        bytes_column,   bytes_column,   integer_column, text_column, bytes_column, integer_column, text_column,    text_column,
         text_column,
     } ++ testValue("9223372036854775807") ++ testValue("0") ++ testValue("1") ++ testValue("closed_for_good") ++ testValue("\x00\xff\x10") ++
         testValue("abc123") ++ testValue("7") ++ testValue("8") ++ testValue(session_state.detail.idle_text) ++ testValue("codex") ++ testValue("1") ++ testValue("é!") ++ testValue("") ++

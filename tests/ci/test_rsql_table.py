@@ -12,7 +12,8 @@ class RsqlTableTest(unittest.TestCase):
         self.assertEqual(slot("s2"), ".{ .served = 2 }")
         self.assertEqual(slot("m2"), ".{ .admits = 2 }")
         with self.assertRaises(ValueError):
-            slot("x1")
+            slot("z1")
+        self.assertEqual(slot("x1"), ".{ .exact = 1 }")
 
     def test_ci_84_statement_table_comparison(self):
         def table(inputs, statements, fixtures):

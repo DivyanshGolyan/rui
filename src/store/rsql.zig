@@ -367,7 +367,8 @@ pub fn Write(comptime spec: WriteSpec) type {
 
 fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
     const hit = comptime tableHit(table, .read, spec.sql, spec.Args, spec.Row, spec.compound);
-    const facts: Facts = comptime if (hit) |found| found.facts else factsOf(accepted(.read, spec.sql, spec.Args, spec.Row, spec.compound));
+    const parsed: ?Parsed = comptime if (hit == null) accepted(.read, spec.sql, spec.Args, spec.Row, spec.compound) else null;
+    const facts: Facts = comptime if (hit) |found| found.facts else factsOf(parsed.?);
     comptime {
         if (fillsInPlace(spec.Row) and spec.cardinality != .optional and spec.cardinality != .each)
             @compileError("rsql: a Row that points into its caller's memory is read .optional, with Access.readInto, or .each into its visitor's decoded row: " ++ spec.sql);
@@ -385,7 +386,7 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
             .each => void,
         };
         pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(spec.sql, fieldCount(Args)));
-        pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(spec.sql);
+        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(spec.sql, parsed.?.roles);
         pub const uses_now = facts.uses_now;
         pub const single_row = facts.single_row;
         pub const simple = facts.simple;
@@ -403,7 +404,8 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
     const written = comptime stamped(.mysql, spec.sql);
     const written_sqlite = comptime stamped(.sqlite, spec.sql);
     const hit = comptime tableHit(table, .write, spec.sql, spec.Args, void, false);
-    const facts: Facts = comptime if (hit) |found| found.facts else factsOf(accepted(.write, written, spec.Args, void, false));
+    const parsed: ?Parsed = comptime if (hit == null) accepted(.write, written, spec.Args, void, false) else null;
+    const facts: Facts = comptime if (hit) |found| found.facts else factsOf(parsed.?);
     comptime if (shapeExpectError(facts.shape, spec.expect)) |message| @compileError(message ++ ": " ++ spec.sql);
     comptime if (shapeDeleteError(facts.shape, @import("builtin").is_test)) |message| @compileError(message ++ ": " ++ spec.sql);
     comptime if (facts.simple and spec.loop_debt) @compileError(simple_debt_message ++ spec.sql);
@@ -416,7 +418,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const guarded = facts.shape != .insert_row;
         pub const bound_columns = facts.bound;
         pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(written_sqlite, fieldCount(Args)));
-        pub const mysql: Template = if (hit) |found| found.mysql else mysqlTemplate(written);
+        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(written, parsed.?.roles);
         pub const uses_now = facts.uses_now;
         pub const sqlite_uses_now = marksNow(written_sqlite);
         pub const simple = facts.simple;
@@ -751,27 +753,16 @@ pub const schema = struct {
         }
     }
 
-    pub fn leadingColumnName(comptime index: Index) []const u8 {
-        return leadingColumn(index);
-    }
-
     pub const MysqlIndexForm = enum {
-        leading,
+        filtered,
         plain_unique,
     };
 
     pub fn mysqlIndexForm(comptime index: Index) ?MysqlIndexForm {
         const where = index.where orelse return null;
-        if (!index.unique) return .leading;
+        if (!index.unique) return .filtered;
         for (index.columns) |column| if (std.mem.eql(u8, where, column ++ " IS NOT NULL")) return .plain_unique;
         @compileError("schema: MySQL keeps no partial unique index, so " ++ index.name ++ " may only skip rows whose key column IS NULL; state any other rule as a relation check");
-    }
-
-    pub fn leadingColumn(comptime index: Index) []const u8 {
-        const name = index.name ++ "_lead";
-        checkIdentifier(name);
-        if (name.len > 64) @compileError("schema: MySQL names are at most 64 characters: " ++ name);
-        return name;
     }
 
     pub fn contains(comptime choices: []const []const u8, comptime name: []const u8) bool {
@@ -816,7 +807,7 @@ fn keyOf(comptime texts: []const []const u8, comptime rendered: []const []const 
             if (token.is("WITH")) with = true;
             if (token.kind != .marker) continue;
             const hint = std.mem.eql(u8, token.text, "@index");
-            if (!hint and !std.mem.eql(u8, token.text, "@in_index") and !std.mem.eql(u8, token.text, "@seek")) continue;
+            if (!hint and !std.mem.eql(u8, token.text, "@in_index")) continue;
             const end = closingToken(tokens, at + 1, tokens.len).?;
             const arguments = argumentRanges(tokens, at + 1, end);
             const name = tokens[arguments[if (hint) 0 else 1][0]].text;
@@ -1131,6 +1122,7 @@ fn templateRecord(comptime mysql: Template) []const u8 {
         for (mysql.parts, 0..) |part, i| parts = parts ++ (if (i == 0) "" else "\x1e") ++ part;
         var slots: []const u8 = "";
         for (mysql.slots) |slot| slots = slots ++ switch (slot) {
+            .exact => |n| std.fmt.comptimePrint("x{d},", .{n}),
             .argument => |n| std.fmt.comptimePrint("a{d},", .{n}),
             .now => "n,",
             .served => |position| std.fmt.comptimePrint("s{d},", .{position}),
@@ -1149,10 +1141,14 @@ fn boundOf(comptime statement: Statement) []const BoundColumn {
         var found: []const BoundColumn = &.{};
         switch (statement) {
             .insert => |insert| switch (insert.values) {
-                .row => |row| for (insert.columns, row) |column, value| {
+                .row => |row| for (insert.columns, 0..) |column, i| {
+                    if (i >= row.len) break;
+                    const value = row[i];
                     if (value == .parameter) found = found ++ .{BoundColumn{ .arg = value.parameter, .table = insert.table, .column = column }};
                 },
-                .select => |select| for (insert.columns, select.first.results) |column, result| {
+                .select => |select| for (insert.columns, 0..) |column, i| {
+                    if (i >= select.first.results.len) break;
+                    const result = select.first.results[i];
                     if (result.value == .parameter) found = found ++ .{BoundColumn{ .arg = result.value.parameter, .table = insert.table, .column = column }};
                 },
             },
@@ -1254,7 +1250,10 @@ fn parseAs(comptime sql: []const u8, comptime fixture: bool) Checked {
         var p: Parser = .{ .tokens = tokenize(sql), .fixture = fixture };
         const statement = p.statement() catch return .{ .refused = p.message };
         if (readsWrittenTable(statement, p.queries)) return .{ .refused = written_read_message };
+        var roles: Roles = @splat(.unknown);
+        if (!fixture) p.bindRoles(statement, &roles) catch return .{ .refused = p.message };
         return .{ .accepted = .{
+            .roles = roles,
             .statement = statement,
             .uses = p.uses,
             .sessions = p.sessions,
@@ -1389,7 +1388,12 @@ fn statementText(comptime text: anytype) @TypeOf(text) {
     return text;
 }
 
+const Role = enum { unknown, exact, content };
+const Roles = [max_parameters]Role;
+const Operand = struct { query: usize, column: Column, parameter: usize };
+
 const Parsed = struct {
+    roles: Roles,
     statement: Statement,
     uses: [max_parameters]usize,
     sessions: []const usize,
@@ -1548,6 +1552,8 @@ const Parser = struct {
     compounds: usize = 0,
     defined: []const []const u8 = &.{},
     queries: []const Query = &.{},
+    explicit: []const BoundColumn = &.{},
+    operands: []const Operand = &.{},
     scope: ?usize = null,
     next_query: usize = 0,
     columns: []const Column = &.{},
@@ -1842,14 +1848,46 @@ const Parser = struct {
         return .other;
     }
 
+    fn compare(p: *Parser, a: Expr, b: Expr) void {
+        const query = p.scope orelse return;
+        const column, const value = if (a == .column) .{ a.column, b } else if (b == .column) .{ b.column, a } else return;
+        if (value == .parameter) p.operands = p.operands ++ .{Operand{ .query = query, .column = column, .parameter = value.parameter }};
+    }
+
+    fn bindRoles(p: *Parser, stmt: Statement, roles: *Roles) Refused!void {
+        for (p.sessions) |k| roles[k - 1] = .exact;
+        for (p.operands) |binding| {
+            const ref = resolve(p.queries, queryAt(p.queries, binding.query), binding.column) orelse continue;
+            const target = p.queries[ref.query].sources[ref.source];
+            if (!target.defined) try p.bindColumn(roles, target.table, binding.column.name, binding.parameter);
+        }
+        for (p.explicit ++ boundOf(stmt)) |bound| try p.bindColumn(roles, bound.table, bound.column, bound.arg);
+    }
+
+    fn bindColumn(p: *Parser, roles: *Roles, table_name: []const u8, field: []const u8, k: usize) Refused!void {
+        for (schema.tables) |table| {
+            if (!std.mem.eql(u8, table.name, table_name)) continue;
+            for (table.columns) |column| {
+                if (!std.mem.eql(u8, column.name, field)) continue;
+                if (column.type != .text and column.type != .tag) return;
+                const role: Role = if (statement_inputs.exactText(table, column)) .exact else .content;
+                const previous = &roles[k - 1];
+                if (previous.* != .unknown and previous.* != role) return p.refuseWith(std.fmt.comptimePrint("rsql: ?{d} mixes exact text and content", .{k}));
+                previous.* = role;
+                return;
+            }
+        }
+    }
+
     fn comparison(p: *Parser) Refused!Expr {
         var left = try p.relation();
         while (true) {
             if (p.acceptSymbol("=") or p.acceptSymbol("==")) {
                 const pair: [2]Expr = .{ left, try p.relation() };
+                p.compare(left, pair[1]);
                 left = .{ .equality = &pair };
             } else if (p.acceptSymbol("<>") or p.acceptSymbol("!=")) {
-                _ = try p.relation();
+                p.compare(left, try p.relation());
                 left = .other;
             } else if (p.accept("IS")) {
                 const negated = p.accept("NOT");
@@ -1859,15 +1897,17 @@ const Parser = struct {
             } else if (p.peek().is("BETWEEN") or (p.peek().is("NOT") and p.peekAt(1).is("BETWEEN"))) {
                 _ = p.accept("NOT");
                 try p.expect("BETWEEN");
-                _ = try p.relation();
+                p.compare(left, try p.relation());
                 try p.expect("AND");
-                _ = try p.relation();
+                p.compare(left, try p.relation());
                 left = .other;
             } else if (p.peek().is("IN") or (p.peek().is("NOT") and p.peekAt(1).is("IN"))) {
                 if (p.accept("NOT")) {}
                 try p.expect("IN");
                 try p.expectSymbol("(");
-                if (p.startsSelect()) _ = try p.select() else _ = try p.expressions();
+                if (p.startsSelect()) _ = try p.select() else {
+                    for (try p.expressions()) |value| p.compare(left, value);
+                }
                 try p.expectSymbol(")");
                 left = .other;
             } else return left;
@@ -1878,7 +1918,7 @@ const Parser = struct {
         const left = try p.sum();
         var related = false;
         while (p.acceptSymbol("<") or p.acceptSymbol("<=") or p.acceptSymbol(">") or p.acceptSymbol(">=")) {
-            _ = try p.sum();
+            p.compare(left, try p.sum());
             related = true;
         }
         return if (related) .other else left;
@@ -2031,18 +2071,6 @@ const Parser = struct {
             if (inIndexRefusal(index.text)) |message| return p.refuseWith(message);
             return .other;
         }
-        if (std.mem.eql(u8, marker_name, "seek")) {
-            try p.expectSymbol("(");
-            const alias = p.next();
-            try p.expectSymbol(",");
-            const index = p.next();
-            try p.expectSymbol(",");
-            _ = try p.expr();
-            try p.expectSymbol(")");
-            if (alias.kind != .word or index.kind != .word) return p.refuseWith("rsql: @seek takes an alias, an index name and a key");
-            if (seekRefusal(index.text)) |message| return p.refuseWith(message);
-            return .other;
-        }
         if (std.mem.eql(u8, marker_name, "session")) {
             try p.expectSymbol("(");
             const token = p.next();
@@ -2052,10 +2080,25 @@ const Parser = struct {
             p.sessions = p.sessions ++ .{k};
             return .{ .session = k };
         }
+        if (std.mem.eql(u8, marker_name, "operand")) {
+            try p.expectSymbol("(");
+            const table = try p.tableName();
+            try p.expectSymbol(".");
+            const field = try p.name();
+            try p.expectSymbol(",");
+            const token = p.next();
+            if (token.kind != .parameter) return p.refuseWith("rsql: @operand takes a column and a parameter");
+            const k = try p.parameter(token);
+            try p.expectSymbol(")");
+            if (!schema.hasColumn(table, field)) return p.refuseWith("rsql: no column " ++ table ++ "." ++ field);
+            p.explicit = p.explicit ++ .{BoundColumn{ .arg = k, .table = table, .column = field }};
+            return .{ .parameter = k };
+        }
         const arity = (expressionMarker(marker_name) orelse return p.refuseWith("rsql: unknown marker " ++ written)).arity;
         try p.expectSymbol("(");
         const arguments = try p.expressions();
         try p.expectSymbol(")");
+        if (arguments.len == 2 and (std.mem.eql(u8, marker_name, "same") or std.mem.eql(u8, marker_name, "distinct"))) p.compare(arguments[0], arguments[1]);
         if (arguments.len != arity) return p.refuseWith(std.fmt.comptimePrint("rsql: {s} takes {d} arguments", .{ written, arity }));
         return .other;
     }
@@ -2077,6 +2120,7 @@ const Parser = struct {
         }
         try p.expectSymbol(")");
         if (columns.len == 0 or columns.len != parameters.len) return p.refuseWith(refused);
+        for (columns, parameters) |column, k| p.compare(.{ .column = column }, .{ .parameter = k });
         return .{ .after = .{ .columns = columns, .parameters = parameters } };
     }
 };
@@ -2556,21 +2600,22 @@ const arg_set = "\x03";
 const served_slots = "\x04";
 const admits_slots = "\x05";
 const expression_markers = [_]ExpressionMarker{
+    .{ .name = "operand", .arity = 2, .sqlite = arg_b, .mysql = arg_b },
     .{ .name = "bytes", .arity = 1, .sqlite = "CAST(" ++ arg_a ++ " AS BLOB)", .mysql = "CAST(" ++ arg_a ++ " AS BINARY)" },
     .{ .name = "octets", .arity = 1, .sqlite = "length(CAST(" ++ arg_a ++ " AS BLOB))", .mysql = "OCTET_LENGTH(" ++ arg_a ++ ")" },
     .{
         .name = "charset",
         .arity = 2,
         .sqlite = "(" ++ arg_a ++ " NOT GLOB '*[^" ++ arg_set ++ "]*' AND length(" ++ arg_a ++ ")=length(CAST(" ++ arg_a ++ " AS BLOB)))",
-        .mysql = "(NOT REGEXP_LIKE(" ++ arg_a ++ ",'[^" ++ arg_set ++ "]','c'))",
+        .mysql = "(NOT REGEXP_LIKE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'[^" ++ arg_set ++ "]','c'))",
     },
-    .{ .name = "initial", .arity = 2, .sqlite = arg_a ++ " GLOB '[" ++ arg_set ++ "]*'", .mysql = "REGEXP_LIKE(" ++ arg_a ++ ",'^[" ++ arg_set ++ "]','c')" },
+    .{ .name = "initial", .arity = 2, .sqlite = arg_a ++ " GLOB '[" ++ arg_set ++ "]*'", .mysql = "REGEXP_LIKE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'^[" ++ arg_set ++ "]','c')" },
     .{ .name = "same", .arity = 2, .sqlite = "(" ++ arg_a ++ " IS " ++ arg_b ++ ")", .mysql = "(" ++ arg_a ++ " <=> " ++ arg_b ++ ")" },
     .{ .name = "distinct", .arity = 2, .sqlite = "(" ++ arg_a ++ " IS NOT " ++ arg_b ++ ")", .mysql = "(NOT (" ++ arg_a ++ " <=> " ++ arg_b ++ "))" },
     .{ .name = "count_where", .arity = 1, .sqlite = "count(*) FILTER (WHERE " ++ arg_a ++ ")", .mysql = "count(CASE WHEN " ++ arg_a ++ " THEN 1 END)" },
     .{ .name = "max_where", .arity = 2, .sqlite = "max(" ++ arg_a ++ ") FILTER (WHERE " ++ arg_b ++ ")", .mysql = "max(CASE WHEN " ++ arg_b ++ " THEN " ++ arg_a ++ " END)" },
     .{ .name = "list", .arity = 1, .sqlite = "group_concat(" ++ arg_a ++ ",',')", .mysql = "GROUP_CONCAT(" ++ arg_a ++ " SEPARATOR ',')" },
-    .{ .name = "json_list", .arity = 2, .sqlite = "json_group_array(" ++ arg_a ++ " ORDER BY " ++ arg_b ++ ")", .mysql = "CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(" ++ arg_a ++ ") ORDER BY " ++ arg_b ++ " SEPARATOR ','),']') AS JSON)" },
+    .{ .name = "json_list", .arity = 2, .sqlite = "json_group_array(" ++ arg_a ++ " ORDER BY " ++ arg_b ++ ")", .mysql = "CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(CONVERT(" ++ arg_a ++ " USING utf8mb4)) ORDER BY " ++ arg_b ++ " SEPARATOR ','),']') AS JSON)" },
     .{ .name = "json", .arity = 1, .sqlite = "json(" ++ arg_a ++ ")", .mysql = "CAST(" ++ arg_a ++ " AS JSON)" },
     .{ .name = "json_int", .arity = 2, .sqlite = "json_extract(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_VALUE(" ++ arg_a ++ "," ++ arg_b ++ " RETURNING UNSIGNED)" },
     .{ .name = "json_length", .arity = 2, .sqlite = "json_array_length(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_LENGTH(" ++ arg_a ++ "," ++ arg_b ++ ")" },
@@ -2595,11 +2640,6 @@ fn marker(comptime name: []const u8, comptime arguments: []const []const u8, com
         if (comptime inIndexRefusal(arguments[1])) |message| @compileError(message ++ ": " ++ text);
         const index = comptime schema.partialIndex(arguments[1]).?;
         return "(" ++ qualify(arguments[0], index.table, index.where.?) ++ ")";
-    }
-    if (std.mem.eql(u8, name, "seek")) {
-        if (comptime seekRefusal(arguments[1])) |message| @compileError(message ++ ": " ++ text);
-        const index = comptime schema.partialIndex(arguments[1]).?;
-        return arguments[0] ++ "." ++ columnName(index.columns[0]) ++ "=" ++ renderSqlite(arguments[2]);
     }
     const kind = expressionMarker(name) orelse @compileError("rsql: unknown marker @" ++ name ++ ": " ++ text);
     if (arguments.len != kind.arity) @compileError("rsql: @" ++ name ++ " takes " ++ std.fmt.comptimePrint("{d}", .{kind.arity}) ++ " arguments: " ++ text);
@@ -2660,6 +2700,7 @@ fn ComptimeList(comptime T: type) type {
 
 pub const Slot = union(enum) {
     argument: usize,
+    exact: usize,
     now,
     served: usize,
     admits: usize,
@@ -2683,13 +2724,21 @@ pub const Template = struct {
 pub const MysqlRendering = union(enum) { refused: []const u8, rendered: Template };
 
 fn mysqlTemplate(comptime text: []const u8) Template {
-    return switch (comptime mysqlRendering(text)) {
+    return typedTemplate(text, @splat(.unknown));
+}
+
+fn typedTemplate(comptime text: []const u8, comptime roles: Roles) Template {
+    return switch (comptime renderMysqlWithRoles(text, roles)) {
         .refused => |message| @compileError(message ++ ": " ++ text),
         .rendered => |template| template,
     };
 }
 
 pub fn mysqlRendering(comptime text: []const u8) MysqlRendering {
+    return renderMysqlWithRoles(text, @splat(.unknown));
+}
+
+fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles) MysqlRendering {
     comptime {
         @setEvalBranchQuota(200 * text.len + 10_000);
         if (portabilityError(text, reserved_names_checked)) |message| return .{ .refused = message };
@@ -2698,7 +2747,7 @@ pub fn mysqlRendering(comptime text: []const u8) MysqlRendering {
             .refused => |message| return .{ .refused = message },
             .skips => |found| found,
         };
-        var renderer: MysqlRenderer = .{ .text = text, .tokens = tokens, .skips = skips };
+        var renderer: MysqlRenderer = .{ .roles = roles, .text = text, .tokens = tokens, .skips = skips };
         renderer.range(0, tokens.len) catch return .{ .refused = renderer.message };
         renderer.endPart();
         return .{ .rendered = .{ .parts = renderer.parts.finish(), .slots = renderer.slots.finish() } };
@@ -2780,37 +2829,22 @@ fn lackedByMysql(comptime tokens: []const Token) union(enum) { refused: []const 
 
 fn inIndexRefusal(comptime name: []const u8) ?[]const u8 {
     comptime {
-        const index = schema.partialIndex(name) orelse return "rsql: @in_index names no partial index " ++ name;
-        const first = columnName(index.columns[0]);
-        const tests_first_column = schema.mysqlIndexForm(index).? != .plain_unique;
-        if (tests_first_column and schema.columnNullable(index.table, first)) return "rsql: @in_index needs the first column " ++ first ++ " of " ++ name ++ " NOT NULL; a nullable first column makes its MySQL test differ from the index predicate";
-        return null;
-    }
-}
-
-fn seekRefusal(comptime name: []const u8) ?[]const u8 {
-    comptime {
-        const index = schema.partialIndex(name) orelse return "rsql: @seek names no partial index " ++ name;
-        if (schema.mysqlIndexForm(index).? != .leading) return "rsql: @seek needs a partial index MySQL keeps under a _lead column, and " ++ name ++ " is unique";
+        if (schema.partialIndex(name) == null) return "rsql: @in_index names no partial index " ++ name;
         return null;
     }
 }
 
 fn inIndexMysql(comptime alias: []const u8, comptime index: schema.Index) []const u8 {
-    comptime {
-        const predicate = render(.mysql, qualify(alias, index.table, index.where.?));
-        return switch (schema.mysqlIndexForm(index).?) {
-            .leading => alias ++ "." ++ schema.leadingColumnName(index) ++ " IS NOT NULL",
-            .plain_unique => "(" ++ predicate ++ ")",
-        };
+    var predicate: []const u8 = "";
+    for (index.mysql_fixed) |fixed| {
+        const test_value = if (fixed.value) |value| std.fmt.comptimePrint("={d}", .{value}) else " IS NULL";
+        predicate = predicate ++ alias ++ "." ++ fixed.column ++ test_value ++ " AND ";
     }
-}
-
-fn columnName(comptime column: []const u8) []const u8 {
-    return column[0 .. std.mem.indexOfScalar(u8, column, ' ') orelse column.len];
+    return "(" ++ predicate ++ render(.mysql, qualify(alias, index.table, index.where.?)) ++ ")";
 }
 
 const MysqlRenderer = struct {
+    roles: Roles,
     text: []const u8,
     tokens: []const Token,
     skips: []const [2]usize = &.{},
@@ -2864,7 +2898,8 @@ const MysqlRenderer = struct {
             .parameter => {
                 const number = std.fmt.parseInt(usize, current.text[1..], 10) catch return r.refuse("rsql: write parameters as ?N");
                 if (number == 0) return r.refuse("rsql: write parameters as ?N");
-                r.slot(.{ .argument = number - 1 });
+                const index = number - 1;
+                r.slot(if (index < max_parameters and r.roles[index] == .exact) .{ .exact = index } else .{ .argument = index });
                 return at + 1;
             },
             .marker => return r.marker(at, to),
@@ -2907,14 +2942,6 @@ const MysqlRenderer = struct {
             if (inIndexRefusal(index_name)) |message| return r.refuse(message);
             const index = schema.partialIndex(index_name).?;
             r.emit(comptime inIndexMysql(r.tokens[arguments[0][0]].text, index));
-            return end + 1;
-        }
-        if (std.mem.eql(u8, name, "seek")) {
-            if (arguments.len != 3 or arguments[0][1] != arguments[0][0] + 1 or arguments[1][1] != arguments[1][0] + 1) return r.refuse("rsql: @seek takes an alias, an index name and a key");
-            const index_name = r.tokens[arguments[1][0]].text;
-            if (seekRefusal(index_name)) |message| return r.refuse(message);
-            r.emit(r.tokens[arguments[0][0]].text ++ "." ++ comptime schema.leadingColumnName(schema.partialIndex(index_name).?) ++ "=");
-            try r.range(arguments[2][0], arguments[2][1]);
             return end + 1;
         }
         if (std.mem.eql(u8, name, "index") or std.mem.eql(u8, name, "session")) {
@@ -3332,7 +3359,8 @@ fn pageText(comptime spec: PageSpec, comptime walk: Walk) []const u8 {
             if (joins.len != 0) text = text ++ " " ++ joins;
             text = text ++ " WHERE " ++ a ++ "." ++ path.prefix[0] ++ "=?1";
             for (arm.fixed) |fixed| text = text ++ " AND " ++ a ++ "." ++ fixed.column ++ "=" ++ fixed.value;
-            if (keptBy(walkedBy(arm.on).walked.where, arm.keeps)) |kept| text = text ++ " AND " ++ qualify(a, path.table, kept);
+            if (walkedBy(arm.on).walked.where != null) text = text ++ " AND @in_index(" ++ a ++ "," ++ path.index.? ++ ")";
+            if (arm.keeps) |kept| text = text ++ " AND " ++ qualify(a, path.table, kept);
             text = text ++ " AND @after(";
             for (path.key) |column| text = text ++ a ++ "." ++ column ++ ",";
             for (1..path.key.len + 1) |k| text = text ++ std.fmt.comptimePrint("?{d}", .{k + 1}) ++ (if (k == path.key.len) ")" else ",");
@@ -3482,7 +3510,7 @@ test "SH-90 a statement renders the same SQLite and MySQL text whatever its piec
             .slots = Reordered.mysql.slots,
             .want_sqlite = "UPDATE turn SET updated_at=?3, outcome_at=?3 WHERE turn_id=?2 AND session_ref=?1 AND operation_id>?2",
             .want_mysql = "UPDATE turn SET updated_at=?, outcome_at=? WHERE turn_id=? AND session_ref=? AND operation_id>?",
-            .want_slots = &.{ .now, .now, .{ .argument = 1 }, .{ .argument = 0 }, .{ .argument = 1 } },
+            .want_slots = &.{ .now, .now, .{ .argument = 1 }, .{ .exact = 0 }, .{ .argument = 1 } },
         },
         .{
             .sqlite = Indexed.sql,
@@ -3505,7 +3533,7 @@ test "SH-90 a statement renders the same SQLite and MySQL text whatever its piec
             .mysql = comptime render(.mysql, nested),
             .slots = &.{},
             .want_sqlite = "x IS NULL OR ((length(CAST(x AS BLOB)) IS 6) AND count(*) FILTER (WHERE (x NOT GLOB '*[^a-f]*' AND length(x)=length(CAST(x AS BLOB))))=1) AND '@octets(y)'='@'",
-            .want_mysql = "x IS NULL OR ((OCTET_LENGTH(x) <=> 6) AND count(CASE WHEN (NOT REGEXP_LIKE(x,'[^a-f]','c')) THEN 1 END)=1) AND '@octets(y)'='@'",
+            .want_mysql = "x IS NULL OR ((OCTET_LENGTH(x) <=> 6) AND count(CASE WHEN (NOT REGEXP_LIKE(CONVERT(x USING utf8mb4),'[^a-f]','c')) THEN 1 END)=1) AND '@octets(y)'='@'",
             .want_slots = &.{},
         },
         .{ .sqlite = comptime render(.sqlite, ""), .mysql = comptime render(.mysql, ""), .slots = &.{}, .want_sqlite = "", .want_mysql = "", .want_slots = &.{} },
@@ -3527,14 +3555,14 @@ test "SH-90 a statement renders the same SQLite and MySQL text whatever its piec
 
 test "each marker renders its MySQL spelling" {
     try std.testing.expectEqualStrings("OCTET_LENGTH(workspace)<=4096", comptime render(.mysql, "@octets(workspace)<=4096"));
-    try std.testing.expectEqualStrings("(NOT REGEXP_LIKE(provider,'[^a-z0-9_-]','c'))", comptime render(.mysql, "@charset(provider,'a-z0-9_-')"));
-    try std.testing.expectEqualStrings("REGEXP_LIKE(provider,'^[a-z]','c')", comptime render(.mysql, "@initial(provider,'a-z')"));
+    try std.testing.expectEqualStrings("(NOT REGEXP_LIKE(CONVERT(provider USING utf8mb4),'[^a-z0-9_-]','c'))", comptime render(.mysql, "@charset(provider,'a-z0-9_-')"));
+    try std.testing.expectEqualStrings("REGEXP_LIKE(CONVERT(provider USING utf8mb4),'^[a-z]','c')", comptime render(.mysql, "@initial(provider,'a-z')"));
     try std.testing.expectEqualStrings("(action_kind <=> 1)", comptime render(.mysql, "@same(action_kind,1)"));
     try std.testing.expectEqualStrings("(NOT (resolution_code <=> 'denied'))", comptime render(.mysql, "@distinct(resolution_code,'denied')"));
     try std.testing.expectEqualStrings("count(CASE WHEN a.authorized=0 AND (x <=> 1) THEN 1 END)", comptime render(.mysql, "@count_where(a.authorized=0 AND @same(x,1))"));
     try std.testing.expectEqualStrings("max(CASE WHEN r.permission_mode=0 THEN a.decided_at END)", comptime render(.mysql, "@max_where(a.decided_at,r.permission_mode=0)"));
     try std.testing.expectEqualStrings("GROUP_CONCAT(tool.name SEPARATOR ',')", comptime render(.mysql, "@list(tool.name)"));
-    try std.testing.expectEqualStrings("CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(tool.name) ORDER BY member.ordinal SEPARATOR ','),']') AS JSON)", comptime render(.mysql, "@json_list(tool.name,member.ordinal)"));
+    try std.testing.expectEqualStrings("CAST(CONCAT('[',GROUP_CONCAT(JSON_QUOTE(CONVERT(tool.name USING utf8mb4)) ORDER BY member.ordinal SEPARATOR ','),']') AS JSON)", comptime render(.mysql, "@json_list(tool.name,member.ordinal)"));
     try std.testing.expectEqualStrings("CAST(x AS JSON)", comptime render(.mysql, "@json(x)"));
     try std.testing.expectEqualStrings("JSON_LENGTH(t.detail,'$.provider')", comptime render(.mysql, "@json_length(t.detail,'$.provider')"));
     try std.testing.expectEqualStrings("JSON_VALUE(e.item_parts,'$[0][5]' RETURNING UNSIGNED)", comptime render(.mysql, "@json_int(e.item_parts,'$[0][5]')"));
@@ -3755,7 +3783,7 @@ test "an entry's key names each table its text or rendering names, and no other"
 }
 
 test "an index marker depends on its owner even when the SQL names only the index" {
-    inline for (.{ "@in_index(m,model_output_call_acceptance)", "@seek(m,model_output_call_acceptance,?1)", "@index(model_output_call_acceptance)" }) |marker_text| {
+    inline for (.{ "@in_index(m,model_output_call_acceptance)", "@index(model_output_call_acceptance)" }) |marker_text| {
         const key = comptime keyOf(&.{marker_text}, &.{});
         const hint = comptime std.mem.startsWith(u8, marker_text, "@index(");
         try std.testing.expectEqual(@as(usize, if (hint) 2 else 1), key.tables.len);
@@ -3795,6 +3823,7 @@ test "tableDigest moves with every field of a table, a column and an index, and 
     const fixture = struct {
         const column: catalog.Column = .{
             .name = "c",
+            .text_role = .exact,
             .type = .{ .text = .{ .min = 1, .max = 2 } },
             .nullable = true,
             .default = "'a'",
@@ -3818,7 +3847,7 @@ test "tableDigest moves with every field of a table, a column and an index, and 
             .without_rowid = true,
             .engines = .mysql,
         };
-        const index: catalog.Index = .{ .name = "i", .table = "t", .columns = &.{"c"}, .unique = true, .where = "c IS NOT NULL" };
+        const index: catalog.Index = .{ .mysql_fixed = &.{.{ .column = "c", .value = 1 }}, .name = "i", .table = "t", .columns = &.{"c"}, .unique = true, .where = "c IS NOT NULL" };
     };
     try expectEveryFieldMoves(fixture.column);
     try expectEveryFieldMoves(fixture.table);
@@ -3919,7 +3948,7 @@ test "MySQL expands @after, since it seeks only a row value's equality prefix" {
     var arguments: [6]usize = undefined;
     var count: usize = 0;
     for (three.slots) |slot| switch (slot) {
-        .argument => |k| {
+        .argument, .exact => |k| {
             arguments[count] = k;
             count += 1;
         },
@@ -4340,9 +4369,10 @@ test "a Page derives its text, Args and next keyset from the index it walks" {
     try std.testing.expectEqualStrings(
         "SELECT tool_call.operation_id AS operation_id,tool_call.call_ordinal AS call_ordinal,tool_call.item_ordinal " ++
             "FROM model_output_item tool_call INDEXED BY model_output_call_order " ++
-            "WHERE tool_call.session_ref=?1 AND tool_call.call_ordinal IS NOT NULL AND (tool_call.operation_id,tool_call.call_ordinal)>(?2,?3) ORDER BY operation_id,call_ordinal LIMIT 9",
+            "WHERE tool_call.session_ref=?1 AND (tool_call.call_ordinal IS NOT NULL) AND (tool_call.operation_id,tool_call.call_ordinal)>(?2,?3) ORDER BY operation_id,call_ordinal LIMIT 9",
         TestCalls.sql,
     );
+    try std.testing.expect(std.mem.indexOf(u8, comptime TestCalls.mysql.prepared(), "tool_call.item_kind=3 AND tool_call.call_ordinal IS NOT NULL") != null);
     try std.testing.expectEqual(@as(u16, 9), TestCalls.limit);
     const Results = Page(.{
         .arms = &.{
@@ -4355,13 +4385,14 @@ test "a Page derives its text, Args and next keyset from the index it walks" {
     try std.testing.expectEqualStrings(
         "SELECT tool_call.operation_id AS operation_id,tool_call.acceptance_position AS acceptance_position,tool_call.call_ordinal " ++
             "FROM model_output_item tool_call INDEXED BY model_output_call_results " ++
-            "WHERE tool_call.session_ref=?1 AND tool_call.acceptance_position IS NOT NULL AND (tool_call.operation_id,tool_call.acceptance_position)>(?2,?3) " ++
+            "WHERE tool_call.session_ref=?1 AND (tool_call.acceptance_position IS NOT NULL) AND (tool_call.operation_id,tool_call.acceptance_position)>(?2,?3) " ++
             "UNION ALL SELECT action.parent_operation_id AS operation_id,action.acceptance_position AS acceptance_position,action.call_ordinal " ++
             "FROM action_operation action INDEXED BY action_operation_session_results " ++
             "WHERE action.session_ref=?1 AND action.acceptance_position IS NOT NULL AND action.background_position IS NULL AND (action.parent_operation_id,action.acceptance_position)>(?2,?3) " ++
             "ORDER BY operation_id,acceptance_position LIMIT 9",
         Results.sql,
     );
+    try std.testing.expect(std.mem.indexOf(u8, comptime Results.mysql.prepared(), "tool_call.item_kind=3 AND tool_call.action_kind IS NULL AND tool_call.acceptance_position IS NOT NULL") != null);
     const Interruptions = Page(.{
         .arms = &.{.{ .on = .{ .index = "command_target_order" }, .alias = "command", .fixed = &.{.{ .column = "kind", .value = "4" }}, .columns = "command.accepted" }},
         .Row = struct { command_seq: Positive, accepted: bool },
@@ -4703,35 +4734,13 @@ test "a MySQL index hint is one name, not an expression" {
     );
 }
 
-test "@seek keys a partial index: its first column on SQLite, its _lead column on MySQL, which only rows it keeps hold" {
-    const text = "SELECT b.operation_id FROM model_call b WHERE b.session_ref=?1 AND @seek(b, model_call_compaction_bases, ?1) AND b.admission_position<?2";
-    try std.testing.expectEqualStrings(
-        "SELECT b.operation_id FROM model_call b WHERE b.session_ref=?1 AND b.session_ref=?1 AND b.admission_position<?2",
-        comptime render(.sqlite, text),
-    );
-    const mysql = comptime mysqlRendering(text).rendered;
-    try std.testing.expectEqualStrings(
-        "SELECT b.operation_id FROM model_call b WHERE b.session_ref=? AND b.model_call_compaction_bases_lead=? AND b.admission_position<?",
-        comptime mysql.prepared(),
-    );
-    try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 0 }, .{ .argument = 1 } }), mysql.slots);
-    try std.testing.expectEqualStrings(
-        "rsql: @seek needs a partial index MySQL keeps under a _lead column, and action_operation_sender_handle is unique",
-        comptime statementError(.read, "SELECT a.action_id FROM action_operation a WHERE @seek(a, action_operation_sender_handle, ?1)", struct { handle: []const u8 }, struct { action_id: u64 }).?,
-    );
-    try std.testing.expectEqualStrings(
-        "rsql: @seek names no partial index turn_session_latest",
-        comptime statementError(.read, "SELECT t.turn_id FROM turn t WHERE @seek(t, turn_session_latest, ?1)", struct { session: []const u8 }, struct { turn_id: u64 }).?,
-    );
-}
-
-test "@in_index states a partial index's rows: its predicate on SQLite, its seek column or key part on MySQL" {
+test "@in_index states the partial index predicate on both engines" {
     try std.testing.expectEqualStrings(
         "SELECT b.operation_id FROM model_call b WHERE (b.purpose=1 AND b.resolution_code='compacted')",
         comptime render(.sqlite, "SELECT b.operation_id FROM model_call b WHERE @in_index(b, model_call_compaction_bases)"),
     );
     try std.testing.expectEqualStrings(
-        "SELECT b.session_ref FROM model_call b  WHERE b.model_call_compaction_bases_lead IS NOT NULL",
+        "SELECT b.session_ref FROM model_call b  WHERE (b.purpose=1 AND b.resolution_code='compacted')",
         comptime mysqlRendering("SELECT b.session_ref FROM model_call b @index(model_call_compaction_bases) WHERE @in_index(b, model_call_compaction_bases)").rendered.prepared(),
     );
     try std.testing.expectEqualStrings(
@@ -4753,7 +4762,7 @@ test "a real-column index keeps its SQLite spelling and does not add MySQL slots
     });
     try std.testing.expectEqualStrings("SELECT revision FROM session_revision INDEXED BY session_revision_instructions WHERE session_ref=?1 AND instructions_content_id=?2", S.sql);
     try std.testing.expectEqualStrings("SELECT revision FROM session_revision FORCE INDEX (session_revision_instructions) WHERE session_ref=? AND instructions_content_id=?", comptime S.mysql.prepared());
-    try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 1 } }), S.mysql.slots);
+    try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .exact = 0 }, .{ .argument = 1 } }), S.mysql.slots);
 }
 
 fn testingHead(state: ?session_state.State) HeadsRead.Head {
@@ -4851,4 +4860,26 @@ test "the per-call loop takes a simple statement or one marked as debt, and name
             "reshape it, or mark it .loop_debt while the loop still needs it: " ++ join,
         comptime loopError(heavy).?,
     );
+}
+
+test "one parameter cannot compare both exact text and content" {
+    const Args = struct { value: []const u8 };
+    const Row = struct { created_seq: u64 };
+    const sql = "SELECT created_seq FROM session WHERE ?1=provider OR label IN (?1)";
+    try std.testing.expectEqualStrings("rsql: ?1 mixes exact text and content", comptime check(.read, sql, Args, Row, false).refused);
+}
+
+test "catalog text roles follow parameters across query scopes and rendered occurrences" {
+    const sql = "SELECT s.created_seq FROM session s WHERE s.provider BETWEEN ?1 AND ?2 AND EXISTS (SELECT 1 FROM tool_record t WHERE t.name IN (?1,?3) AND @same(s.label,?4))";
+    const roles = comptime parse(sql).accepted.roles;
+    const template = comptime typedTemplate(sql, roles);
+    try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .exact = 0 }, .{ .exact = 1 }, .{ .exact = 0 }, .{ .exact = 2 }, .{ .argument = 3 } }), template.slots);
+    try std.testing.expectEqual(Role.content, roles[3]);
+}
+
+test "catalog text roles use write targets and refuse conflicting comparisons" {
+    const roles = comptime parse("INSERT INTO session(provider,label) VALUES(?1,?2)").accepted.roles;
+    try std.testing.expectEqual(Role.exact, roles[0]);
+    try std.testing.expectEqual(Role.content, roles[1]);
+    try std.testing.expectEqualStrings("rsql: ?1 mixes exact text and content", comptime parse("UPDATE session SET label=?1 WHERE provider=?1").refused);
 }
