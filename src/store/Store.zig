@@ -1880,20 +1880,18 @@ pub const Store = struct {
     pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
         const outs = [_]*ActionExecutionInput{out};
         var admissions: BashAdmissions = .{ .outs = &outs };
-        self.admitBash(capacity, timeout_ms, faults, &admissions) catch |err| {
-            _ = try admissions.answers[0];
-            return err;
-        };
+        try self.admitBash(capacity, timeout_ms, faults, &admissions);
         return admissions.answers[0];
     }
 
     pub const BashAdmissions = struct {
-        pub const Answer = anyerror!?ActionAttemptAdmission;
+        pub const Answer = ?ActionAttemptAdmission;
 
         outs: []const *ActionExecutionInput,
         testing: if (@import("builtin").is_test) ?struct {
             context: *anyopaque,
-            beforePick: *const fn (*anyopaque) anyerror!void,
+            beforePick: ?*const fn (*anyopaque) anyerror!void = null,
+            afterRead: ?*const fn (*anyopaque, *Store, []const action_domain.AdmitNextBash.Input) anyerror!void = null,
         } else void = if (@import("builtin").is_test) null else {},
         answers: [transition.cohort_max]Answer = undefined,
 
@@ -1910,10 +1908,10 @@ pub const Store = struct {
     fn admitBashWatched(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
         try action_domain.validateTimeout(timeout_ms);
-        if (@import("builtin").is_test) if (admissions.testing) |hook| try hook.beforePick(hook.context);
+        if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
         try self.admitBashHeld(capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
-            if (answer.*) |result| answer.* = self.bashWatchedFrom(out, result) else |_| {}
+            answer.* = self.bashWatchedFrom(out, answer.*);
         }
     }
 
@@ -1958,17 +1956,18 @@ pub const Store = struct {
                 const offer: action_domain.BashOffer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms };
                 inputs[i] = .{ .id = pick.key, .session = pick.session, .capacity = capacity, .timeout_ms = timeout_ms, .handle = try action_domain.BashOffer.sender(store.io), .workspace = offer.workspace() };
             }
-            const selected = try Group.run(entry, inputs[0..run.len], &answers, .{ .faults = faults, .credit = free_len });
+            var options: Group.Options = .{ .faults = faults, .credit = free_len };
+            if (@import("builtin").is_test) if (admissions.testing) |hook| {
+                if (hook.afterRead) |after| options.testing = .{ .context = hook.context, .afterRead = after };
+            };
+            const selected = try Group.run(entry, inputs[0..run.len], &answers, options);
             var missed: usize = 0;
             for (selected.slice()) |i| {
                 const at = free[i];
                 switch (answers[i].verdict) {
                     .committed => |launch| admissions.answers[at] = try launch.admit(inputs[i], admissions.outs[at]),
                     .declined => {},
-                    .failed => |err| {
-                        admissions.answers[at] = err;
-                        if (err == error.CorruptStore) return err;
-                    },
+                    .failed => |err| return err,
                     .gone => {
                         free[missed] = at;
                         missed += 1;
