@@ -615,8 +615,6 @@ pub fn Plan(comptime T: type) type {
     comptime {
         @setEvalBranchQuota(1_000_000);
         rsql.checkPlanRead(T.Read, T.writes);
-        for (T.writes) |S| if (@import("domain/session_obligation.zig").moves(S.sql))
-            @compileError("a plan cannot write an obligation input without reconciling Session obligations: " ++ S.sql);
         for (lookups) |S| rsql.checkPlanRead(S, T.writes);
     }
     return struct {
@@ -729,9 +727,12 @@ pub fn Plan(comptime T: type) type {
                         }
                         entry.store.touchedSessions().touch(&row.head.ref, row.head.workspace_key.get());
                         const writes = T.rows(&values, issued);
+                        var moves = false;
                         inline for (writes, T.writes, 0..) |item, S, w| if (item) |value| {
                             if (S == store_access.HeadChange.Statement) value.append(&plan.lists[w], writer.heads_read.?) else plan.lists[w].add(value);
+                            if (comptime @import("domain/session_obligation.zig").moves(S.sql)) moves = true;
                         };
+                        if (moves) writer.obligationsChanged(row.head);
                         answer.* = .{ .verdict = .{ .committed = T.result(values) }, .effect = T.effect(input, issued) };
                     },
                 }

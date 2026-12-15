@@ -428,7 +428,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         passes: TestCount = 0,
         claims: [if (reads_only or mode == .single) 0 else max_claims]Positions = undefined,
         claimed: u8 = 0,
-        obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
+        obligation_heads: [if (reads_only or mode == .single) 0 else obligation.max_heads]rsql.SessionHead = undefined,
+        obligation_rows: if (reads_only or mode == .single) void else obligation.set_level.Args.Buffer = if (reads_only or mode == .single) {} else .{},
         obligation_count: u8 = 0,
         obligation_moved: bool = false,
         readiness_moved: bool = false,
@@ -959,7 +960,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         noinline fn reconcileObligations(a: *Self) Error!void {
             if (a.failure) |err| return err;
             if (a.obligation_count == 0) return;
-            var heads: [max_claims]rsql.SessionHead = undefined;
+            var heads: [obligation.max_heads]rsql.SessionHead = undefined;
             const count = a.obligation_count;
             @memcpy(heads[0..count], a.obligation_heads[0..count]);
             a.obligation_count = 0;
@@ -978,7 +979,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     unknown += 1;
                 }
             }
-            if (unknown != 0) try obligation.reconcile(a, heads[0..unknown]);
+            if (unknown != 0) try obligation.reconcile(a, heads[0..unknown], &a.obligation_rows);
         }
 
         fn ownedObligation(a: *Self, head: rsql.SessionHead) ?*Positions {
