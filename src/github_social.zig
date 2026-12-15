@@ -1,0 +1,322 @@
+const std = @import("std");
+const transport = @import("github_transport.zig");
+const Pages = @import("github_pages.zig").Pages;
+const decode = @import("github_pages.zig").decode;
+const Target = @import("github_target.zig").Target;
+const Observation = @import("github_sample.zig").Observation;
+const Allocator = std.mem.Allocator;
+const Text = []const u8;
+const Value = std.json.Value;
+const invalid = error.InvalidResponse;
+const fmt = std.fmt.allocPrint;
+
+fn eql(a: Text, b: Text) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn payload(arena: Allocator, data: anytype) !Value {
+    const bytes = try std.json.Stringify.valueAlloc(arena, data, .{ .emit_null_optional_fields = false });
+    return std.json.parseFromSliceLeaky(Value, arena, bytes, .{});
+}
+
+fn single(arena: Allocator, observation: Observation) ![]const Observation {
+    const result = try arena.alloc(Observation, 1);
+    result[0] = observation;
+    return result;
+}
+
+const Source = struct {
+    arena: Allocator,
+    target: Target,
+    event: Text,
+    previous: ?[]const Observation,
+    base: Text,
+    web: Text,
+
+    fn init(arena: Allocator, target: Target, event: Text, previous: ?[]const Observation) !Source {
+        return .{
+            .arena = arena,
+            .target = target,
+            .event = event,
+            .previous = previous,
+            .base = try fmt(arena, "/repos/{s}/{s}", .{ target.owner, target.repo }),
+            .web = try fmt(arena, "https://github.com/{s}/{s}", .{ target.owner, target.repo }),
+        };
+    }
+
+    fn read(self: Source, client: anytype, comptime suffix: Text, args: anytype) !transport.Response {
+        const path = try fmt(self.arena, "{s}" ++ suffix, .{self.base} ++ args);
+        return client.get(self.arena, transport.Endpoint{ .resource = path });
+    }
+
+    fn branch(self: Source, client: anytype, name: Text) ![]const Observation {
+        const arena = self.arena;
+        const ref = try fmt(arena, "refs/heads/{s}", .{name});
+        var reply = try self.read(client, "/git/ref/heads/{s}", .{name});
+        defer reply.deinit(arena);
+        const old = if (self.previous != null and self.previous.?.len != 0) self.previous.?[0].payload.object else null;
+        const deleted = reply.status == 404 and old != null;
+        const after: Text = if (deleted) blk: {
+            var check = try self.read(client, "/git/matching-refs/heads/{s}", .{name});
+            defer check.deinit(arena);
+            const matches = try decode([]const struct { ref: Text }, arena, check);
+            if (check.link != null) return invalid;
+            for (matches) |entry| if (!std.mem.startsWith(u8, entry.ref, ref) or eql(entry.ref, ref)) return invalid;
+            break :blk &@as([40]u8, @splat('0'));
+        } else blk: {
+            const item = try decode(struct { ref: Text, object: struct { type: Text, sha: Text } }, arena, reply);
+            if (!eql(item.ref, ref) or !eql(item.object.type, "commit") or item.object.sha.len != 40) return invalid;
+            for (item.object.sha) |c| if (!std.ascii.isHex(c)) return invalid;
+            break :blk item.object.sha;
+        };
+        const last = if (old) |obj| obj.get("after").?.string else after;
+        const before = if (old != null and eql(last, after)) old.?.get("before").?.string else last;
+        const url = try fmt(arena, "{s}/tree/{s}", .{ self.web, name });
+        return single(arena, .{ .identity = ref, .terminal = deleted, .payload = try payload(arena, .{ .event = self.event, .ref = ref, .before = before, .after = after, .deleted = deleted, .html_url = url }) });
+    }
+
+    fn parentUrl(self: Source, number: u64, is_pr: bool) !Text {
+        return fmt(self.arena, "{s}/{s}/{d}", .{ self.web, if (is_pr) "pull" else "issues", number });
+    }
+
+    fn issue(self: Source, client: anytype, number: u64) ![]const Observation {
+        var reply = try self.read(client, "/issues/{d}", .{number});
+        defer reply.deinit(self.arena);
+        const item = try decode(Issue, self.arena, reply);
+        if (item.number != number or item.pull_request != null or !std.ascii.eqlIgnoreCase(item.html_url, try self.parentUrl(number, false))) return invalid;
+        return single(self.arena, try self.issueItem(item, true));
+    }
+
+    fn issueItem(self: Source, item: Issue, direct: bool) !Observation {
+        const closed = eql(item.state, "closed");
+        if (item.number == 0 or (!closed and !eql(item.state, "open"))) return invalid;
+        std.mem.sort(Assignee, item.assignees, {}, Assignee.less);
+        const action: Text = if (closed) "closed" else "opened";
+        const change: Text = if (closed) "closed" else if (direct and self.previous != null and self.previous.?.len != 0) assignment(self.previous.?[0], item.assignees) else "edited";
+        return .{
+            .identity = try fmt(self.arena, "issues/{d}", .{item.number}),
+            .payload = try payload(self.arena, .{ .event = self.event, .action = action, .issue = item }),
+            .on_change = change,
+            .terminal = direct and closed,
+        };
+    }
+};
+
+const Assignee = struct {
+    login: Text,
+
+    fn less(_: void, a: Assignee, b: Assignee) bool {
+        return std.mem.lessThan(u8, a.login, b.login);
+    }
+};
+
+const Issue = struct {
+    number: u64,
+    state: Text,
+    title: Text,
+    body: ?Text,
+    html_url: Text,
+    assignees: []Assignee,
+    pull_request: ?struct {} = null,
+};
+
+fn assignment(previous: Observation, current: []const Assignee) Text {
+    const old = previous.payload.object.get("issue").?.object.get("assignees").?.array.items;
+    for (current) |person| {
+        for (old) |other| {
+            if (eql(person.login, other.object.get("login").?.string)) break;
+        } else return "assigned";
+    }
+    return if (old.len > current.len) "unassigned" else "edited";
+}
+
+const Pull = struct {
+    number: u64,
+    html_url: Text,
+    title: Text,
+    draft: bool,
+    state: Text,
+    merged_at: ?Text,
+    head: struct { sha: Text },
+};
+
+fn repository(source: Source, client: anytype, comptime T: type) ![]const Observation {
+    const arena = source.arena;
+    const path = try fmt(arena, "{s}/{s}?state=all&sort=created&direction=desc", .{ source.base, if (T == Pull) "pulls" else "issues" });
+    var pages = try Pages.init(arena, source.target, path);
+    var result: std.ArrayList(Observation) = .empty;
+    while (try pages.next(T, client)) |rows| {
+        var overlap = false;
+        for (rows) |row| {
+            if (T == Issue and row.pull_request != null) continue;
+            if (row.number == 0 or !std.ascii.eqlIgnoreCase(row.html_url, try source.parentUrl(row.number, T == Pull))) return invalid;
+            const item = if (T == Issue) try source.issueItem(row, false) else try pullItem(source, row);
+            if (source.previous) |previous| {
+                for (previous) |old| if (eql(item.identity, old.identity)) {
+                    overlap = true;
+                    break;
+                };
+            }
+            try result.append(arena, item);
+        }
+        if (overlap or (source.previous == null and result.items.len > 0)) break;
+    }
+    return result.items;
+}
+
+fn pullItem(source: Source, pull: Pull) !Observation {
+    const closed = eql(pull.state, "closed");
+    if (!closed and !eql(pull.state, "open")) return invalid;
+    const action: Text = if (closed) "closed" else "opened";
+    return .{
+        .identity = try fmt(source.arena, "pull_request/{d}", .{pull.number}),
+        .on_change = if (closed) "closed" else "edited",
+        .payload = try payload(source.arena, .{ .event = source.event, .action = action, .pull_request = .{
+            .number = pull.number,
+            .html_url = pull.html_url,
+            .title = pull.title,
+            .merged = pull.merged_at != null,
+            .draft = pull.draft,
+            .head = pull.head,
+        } }),
+    };
+}
+
+const Actor = struct { login: Text, type: Text };
+const Comment = struct {
+    id: u64,
+    html_url: Text,
+    body: Text,
+    user: Actor,
+    in_reply_to_id: ?u64 = null,
+
+    fn root(self: Comment) u64 {
+        return self.in_reply_to_id orelse self.id;
+    }
+};
+const Reaction = struct { id: u64, user: struct { login: Text }, content: Text };
+
+const Discussion = struct {
+    source: Source,
+    number: u64,
+    is_pr: bool,
+    review: bool,
+    anchor: ?u64 = null,
+
+    fn route(self: Discussion) Text {
+        return if (self.review) "pulls" else "issues";
+    }
+
+    fn verify(self: Discussion, item: Comment) !void {
+        const parent = try self.source.parentUrl(self.number, self.is_pr);
+        const anchor: Text = if (self.review) "discussion_r" else "issuecomment-";
+        const url = try fmt(self.source.arena, "{s}#{s}{d}", .{ parent, anchor, item.id });
+        if (item.id == 0 or item.root() == 0 or !std.ascii.eqlIgnoreCase(item.html_url, url)) return invalid;
+    }
+
+    fn anchored(self: Discussion, client: anytype, probe_missing: bool) !?Comment {
+        var reply = try self.source.read(client, "/{s}/comments/{d}", .{ self.route(), self.anchor.? });
+        defer reply.deinit(self.source.arena);
+        if (probe_missing and reply.status == 404) return null;
+        const item = try decode(Comment, self.source.arena, reply);
+        if (item.id != self.anchor.?) return invalid;
+        try self.verify(item);
+        return item;
+    }
+
+    fn reactionUrl(self: Discussion, client: anytype) !Text {
+        if (self.anchor != null) return (try self.anchored(client, false)).?.html_url;
+        var reply = try self.source.read(client, "/issues/{d}", .{self.number});
+        defer reply.deinit(self.source.arena);
+        const parent = try decode(struct { number: u64, html_url: Text }, self.source.arena, reply);
+        if (parent.number != self.number or !std.ascii.eqlIgnoreCase(parent.html_url, try self.source.parentUrl(self.number, self.is_pr))) return invalid;
+        return parent.html_url;
+    }
+
+    fn reactions(self: Discussion, client: anytype) ![]const Observation {
+        const arena = self.source.arena;
+        const url = try self.reactionUrl(client);
+        const path = if (self.anchor) |id| try fmt(arena, "{s}/{s}/comments/{d}/reactions", .{ self.source.base, self.route(), id }) else try fmt(arena, "{s}/issues/{d}/reactions", .{ self.source.base, self.number });
+        var pages = try Pages.init(arena, self.source.target, path);
+        var result: std.ArrayList(Observation) = .empty;
+        while (try pages.next(Reaction, client)) |rows| {
+            for (rows) |row| {
+                if (row.id == 0) return invalid;
+                try result.append(arena, .{
+                    .identity = try fmt(arena, "reaction/{d}", .{row.id}),
+                    .on_missing = "deleted",
+                    .comparison = .{ .string = row.content },
+                    .payload = try payload(arena, .{ .event = self.source.event, .action = "created", .reaction = row, .html_url = url }),
+                });
+            }
+        }
+        return result.items;
+    }
+
+    fn commentItem(self: Discussion, item: Comment) !Observation {
+        const arena = self.source.arena;
+        return .{
+            .identity = try fmt(arena, "{s}/{d}", .{ self.source.event, item.id }),
+            .payload = try payload(arena, .{ .event = self.source.event, .action = "created", .comment = item }),
+            .comparison = .{ .string = item.body },
+            .on_change = "edited",
+            .on_missing = "deleted",
+            .terminal_if_missing = item.id == self.anchor,
+        };
+    }
+
+    fn comments(self: Discussion, client: anytype) ![]const Observation {
+        const arena = self.source.arena;
+        if (!self.review and self.anchor != null) {
+            if (try self.anchored(client, self.source.previous != null)) |item| return single(arena, try self.commentItem(item));
+        }
+        const path = try fmt(arena, "{s}/{s}/{d}/comments", .{ self.source.base, self.route(), self.number });
+        var pages = try Pages.init(arena, self.source.target, path);
+        var items: std.ArrayList(Comment) = .empty;
+        var root: ?u64 = null;
+        while (try pages.next(Comment, client)) |rows| {
+            for (rows) |item| {
+                try self.verify(item);
+                if (self.anchor == item.id) root = if (self.review) item.root() else item.id;
+                try items.append(arena, item);
+            }
+        }
+        if (self.anchor != null and root == null) {
+            for (self.source.previous orelse &.{}) |old| {
+                if (!old.terminal_if_missing) continue;
+                const comment = old.payload.object.get("comment").?.object;
+                root = if (comment.get("in_reply_to_id")) |id| @intCast(id.integer) else self.anchor;
+                break;
+            } else return error.AccessDenied;
+        }
+        var result: std.ArrayList(Observation) = .empty;
+        for (items.items) |item| {
+            if (root != null and (if (self.review) item.root() else item.id) != root) continue;
+            try result.append(arena, try self.commentItem(item));
+        }
+        return result.items;
+    }
+};
+
+pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation) ![]const Observation {
+    const source = try Source.init(arena, target, event, previous);
+    const discussion: Discussion = switch (target.subject) {
+        .branch => |name| return source.branch(client, name),
+        .repository => return if (eql(event, "issues")) repository(source, client, Issue) else repository(source, client, Pull),
+        .issue => |number| if (eql(event, "issues")) return source.issue(client, number) else .{ .source = source, .number = number, .is_pr = false, .review = false },
+        .pull_request => |number| .{ .source = source, .number = number, .is_pr = true, .review = eql(event, "pull_request_review_comment") },
+        .comment => |c| .{ .source = source, .number = c.number, .is_pr = c.is_pr, .review = false, .anchor = c.id },
+        .review_comment => |c| .{ .source = source, .number = c.number, .is_pr = true, .review = true, .anchor = c.id },
+        else => return error.UnsupportedTarget,
+    };
+    if (eql(event, "reaction")) return discussion.reactions(client);
+    if (eql(event, "pull_request_review_thread")) {
+        const item = (try discussion.anchored(client, false)).?;
+        return @import("github_pull.zig").threads(arena, client, target, item.root());
+    }
+    return discussion.comments(client);
+}
+
+test {
+    _ = @import("github_social_test.zig");
+}
