@@ -70,21 +70,27 @@ def generate(document, observed=OBSERVED):
              '    nullable: bool = false,', '    values: []const []const u8 = &.{},',
              '};', '', 'pub fn fields(event: []const u8) ?[]const Field {']
     for event, (actions, paths) in sorted(observed.items()):
-        roots = []
+        roots = {}
         if event == 'reaction':
-            roots.append({'properties': {'reaction': schemas['reaction']}})
+            roots[event] = {'properties': {'reaction': schemas['reaction']}}
         else:
             for action in actions.split() or ['']:
                 key = (event + ('_' + action if action else '')).replace('_', '-')
                 schema = document['webhooks'][key]['post']['requestBody']['content']['application/json']['schema']
                 if action and not any(action in x.get('enum', []) for x in lookup(schemas, schema, 'action')):
                     raise ValueError(key)
-                roots.append(schema)
+                roots[key] = schema
         lines.append(f'    if (std.mem.eql(u8, event, "{event}")) return &.{{')
         if actions:
             lines.append(field('action', [{'type': 'string', 'enum': actions.split()}]))
         for path in paths.split():
-            lines.append(field(path, [leaf for root in roots for leaf in lookup(schemas, root, path)]))
+            leaves = []
+            for key, root in roots.items():
+                matches = lookup(schemas, root, path)
+                if not matches:
+                    raise ValueError(f'{key} has no field {path}')
+                leaves.extend(matches)
+            lines.append(field(path, leaves))
         lines.append('    };')
     return '\n'.join(lines + ['    return null;', '}', ''])
 

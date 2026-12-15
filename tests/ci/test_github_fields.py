@@ -23,6 +23,25 @@ class GithubFieldsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'check_run.conclusion'):
             fields.generate(document, observed)
 
+    def test_every_selected_action_must_expose_each_observed_path(self):
+        observed = {'check_run': ('created completed', 'check_run.id')}
+        actions = ('created', 'completed')
+        for present in (actions, ('created',), ('completed',), ()):
+            with self.subTest(present=present):
+                hooks = {}
+                for action in actions:
+                    properties = {'action': {'type': 'string', 'enum': [action]}}
+                    if action in present:
+                        properties['check_run'] = {'properties': {'id': {'type': 'integer'}}}
+                    body = {'content': {'application/json': {'schema': {'properties': properties}}}}
+                    hooks[f'check-run-{action}'] = {'post': {'requestBody': body}}
+                document = {'components': {'schemas': {}}, 'webhooks': hooks}
+                if present == actions:
+                    self.assertIn('.path = "check_run.id", .kind = .integer', fields.generate(document, observed))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'check_run.id'):
+                        fields.generate(document, observed)
+
     def test_conflicting_types_reject_generation(self):
         with self.assertRaisesRegex(ValueError, 'job.id'):
             fields.field('job.id', [{'type': 'string'}, {'type': 'integer'}])
