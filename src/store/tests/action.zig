@@ -211,7 +211,7 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
         const cases = blk: {
             var names: []const []const u8 = &.{};
             for (std.enums.values(records.Tool)) |tool| names = names ++ .{@tagName(tool)};
-            names = names ++ .{"not_a_built_in_tool"};
+            names = names ++ .{ "watch_github_pr", "not_a_built_in_tool" };
             var out: []const Case = &.{};
             for (std.enums.values(records.Owner)) |owner| {
                 for (names) |name| out = out ++ .{Case{ .owner = owner, .name = name }};
@@ -225,7 +225,7 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
                 .provider => .provider,
                 .app => .app,
                 .imported => .imported,
-                .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github_pr")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "timer")) .timer else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
+                .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github") or std.mem.eql(u8, entry.name, "watch_github_pr")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "timer")) .timer else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
             };
         }
 
@@ -267,7 +267,7 @@ test "core tool table routes every built-in and promotion excludes the full core
                 const expected: records.Runner = switch (tool) {
                     .bash => .bash,
                     .read_image => .read_image,
-                    .watch_github_pr => .github_pr_watch,
+                    .watch_github => .github_pr_watch,
                     .timer => .timer,
                     .web_search => .provider,
                     else => .core,
@@ -291,7 +291,7 @@ test "core tool table routes every built-in and promotion excludes the full core
                 const arguments = switch (tool) {
                     .bash => "{\"cmd\":\"true\",\"description\":\"Run table check\"}",
                     .read_image => "{\"path\":\"image.png\"}",
-                    .watch_github_pr => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
+                    .watch_github => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
                     .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                     .message_agent => "{\"id\":\"zzzzzz\",\"text\":\"hi\"}",
                     .stop_action => "{\"action\":\"1\"}",
@@ -647,7 +647,7 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                 .bash => "bash",
                 .mcp => "fetch_page",
                 .read_image => "read_image",
-                .github_pr_watch => "watch_github_pr",
+                .github_pr_watch => "watch_github",
                 .timer => "timer",
                 else => unreachable,
             };
@@ -736,7 +736,7 @@ test "runner action seam covers selection admission input settlement stop and re
                         .bash => "bash",
                         .mcp => "fetch_page",
                         .read_image => "read_image",
-                        .github_pr_watch => "watch_github_pr",
+                        .github_pr_watch => "watch_github",
                         .timer => "timer",
                         else => unreachable,
                     };
@@ -796,7 +796,7 @@ test "runner action seam covers selection admission input settlement stop and re
                             .bash => "Bash outcome is indeterminate after Host recovery; the command was not replayed.",
                             .mcp => "Outcome unknown: the Host stopped while this MCP call was running; it was not retried.",
                             .read_image => "The Host stopped before saving this image read result. The read may have completed; it was not automatically repeated.",
-                            .github_pr_watch => "The Host stopped while watching this pull request. The watch was not automatically repeated.",
+                            .github_pr_watch => "The Host stopped during this GitHub watch. The watch was not automatically repeated.",
                             .timer => "The Host stopped while this timer was running. The timer was not automatically restarted.",
                             else => unreachable,
                         },
@@ -892,14 +892,14 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
                 defer storage.close() catch unreachable;
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 var configure = try completeConfiguration("watch-select", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-                configure.configuration.tools = try .of(&.{"watch_github_pr"});
+                configure.configuration.tools = try .of(&.{"watch_github"});
                 const configured = try storage.configure(&configure, .{});
                 try std.testing.expect(configured == .accepted);
                 const session = configured.accepted.session;
                 try submitTestMessage(&storage, &tmp, "watch-input", "watch-message", session.slice(), "watch");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try settleCallsForTesting(&storage, &tmp, model, "watch-calls", &.{
-                    .{ .item_id = "watch-item", .name = "watch_github_pr", .encoded_call_id = "watch-call", .decoded_call_id = "watch-call", .encoded_arguments = "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\",\\\"account\\\":\\\"octocat\\\"}", .decoded_arguments = arguments },
+                    .{ .item_id = "watch-item", .name = "watch_github", .encoded_call_id = "watch-call", .decoded_call_id = "watch-call", .encoded_arguments = "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\",\\\"account\\\":\\\"octocat\\\"}", .decoded_arguments = arguments },
                 });
                 const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
                 try std.testing.expect((try storage.nextAction(.bash, capacity)) == null);
@@ -916,14 +916,15 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
                 const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
                 try storage.readActionExecutionInput(.github_pr_watch, binding, &input);
+                try std.testing.expect(!input.runner.github_pr_watch.legacy_pr);
                 try std.testing.expectEqual(@as(u64, arguments.len), input.arguments.length);
                 try std.testing.expectEqualSlices(u8, &protocol.contentDigest(arguments), &input.arguments.digest);
                 try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.read_image, binding, &input));
                 try std.testing.expect((try storage.nextAction(.github_pr_watch, capacity)) == null);
                 try std.testing.expect((try storage.nextCoreWork(capacity)) == null);
                 const text: []const u8 = switch (ending) {
-                    .recovered => "The Host stopped while watching this pull request. The watch was not automatically repeated.",
-                    .stopped => "Stopped before this pull request watch completed.",
+                    .recovered => "The Host stopped during this GitHub watch. The watch was not automatically repeated.",
+                    .stopped => "Stopped before this GitHub watch completed.",
                 };
                 const code: []const u8 = if (ending == .recovered) "indeterminate" else "cancelled";
                 switch (ending) {

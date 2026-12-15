@@ -20,11 +20,12 @@ const start_agent_record = records.start_agent_record;
 pub const max_bash_description_bytes = 100;
 
 comptime {
-    for (@typeInfo(Tool).@"enum".field_names) |name| {
+    const Reported = @import("built_in_tool.zig").ReportedBuiltIn;
+    for (@typeInfo(Reported).@"enum".field_names) |name| {
         if (!@hasField(tool_line.Call, name)) @compileError("tool_line.Call has no words for tool " ++ name);
     }
     for (@typeInfo(tool_line.Call).@"union".field_names) |name| {
-        if (!@hasField(Tool, name)) @compileError("tool_line.Call names " ++ name ++ ", which is not a tool");
+        if (!@hasField(Reported, name)) @compileError("tool_line.Call names " ++ name ++ ", which is not a tool");
     }
 }
 
@@ -142,7 +143,7 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
         .message_agent = if (messaging and (runner == null or runner == .core)) try core_tools.checkMessageAgent(arguments, &discard) else null,
         .removed = removed,
         .read_image = if (runner == .read_image) try @import("read_image_arguments.zig").valid(arguments) else null,
-        .github_pr_watch = if (runner == .github_pr_watch) (try @import("github_pr_watch_descriptor.zig").parseSource(arguments)) != null else null,
+        .github_pr_watch = if (runner == .github_pr_watch) try @import("github_arguments.zig").validSource(arguments) else null,
         .timer = if (runner == .timer) try @import("timer_arguments.zig").valid(arguments) else null,
         .invalid_json_arguments = if (runner != null and runner.?.takesForeignArguments()) !try checkJsonObjectArguments(arguments) else false,
         .read_transcript = transcript and (runner == null or runner == .core),
@@ -256,7 +257,7 @@ pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, n
     switch (code) {
         .invalid_arguments => {
             if (facts.timer == false) return @import("timer_arguments.zig").invalid_text;
-            if (facts.github_pr_watch == false) return "Invalid arguments for tool 'watch_github_pr': expected a GitHub.com pull request URL and optional GitHub login.";
+            if (facts.github_pr_watch == false) return "Invalid arguments for tool 'watch_github': provide a supported GitHub.com URL with optional watch settings, or describe alone.";
             if (facts.read_image == false) return "Invalid arguments for tool 'read_image': expected only a nonempty Host-local path string of at most 4096 UTF-8 bytes.";
             if (facts.invalid_json_arguments) return std.fmt.bufPrint(buffer, "Invalid arguments for tool '{s}': the arguments are not one well-formed JSON object.", .{facts.tool.?.name});
             if (facts.message_agent) |check| return switch (check.rejected) {

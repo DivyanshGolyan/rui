@@ -22,7 +22,6 @@ const rules = @import("../rules/rule.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const saved_label = @import("../../saved_label.zig");
 const tool_line = @import("../../tool_line.zig");
-const built_in_tool = @import("../../built_in_tool.zig");
 const tool_record = @import("../../tool_record.zig");
 const hosted_action = @import("../../hosted_action.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
@@ -722,14 +721,6 @@ const CallDescription = struct {
     linked: bool = false,
 };
 
-pub fn builtInOf(digest: *const [32]u8) ?built_in_tool.BuiltInTool {
-    for (std.enums.values(built_in_tool.BuiltInTool)) |tool| {
-        const owned = tool_record.record(tool);
-        if (owned.owner == .rui and std.mem.eql(u8, digest, &content_string.digest(owned.name))) return tool;
-    }
-    return null;
-}
-
 pub const StoredCall = struct {
     tool: ?CallTool = null,
     gone_name: ?[32]u8 = null,
@@ -751,7 +742,7 @@ pub const StoredCall = struct {
 
     pub fn line(self: *const StoredCall) error{CorruptStore}!?tool_presentation.Line {
         const name = if (self.tool) |*tool| tool.slice() else if (self.gone_name) |*digest|
-            if (builtInOf(digest)) |built_in| tool_record.record(built_in).name else ""
+            if (tool_record.storedBuiltIn(digest)) |built_in| built_in.name else ""
         else
             return if (self.rejection != null) null else error.CorruptStore;
         return tool_line.of(.{

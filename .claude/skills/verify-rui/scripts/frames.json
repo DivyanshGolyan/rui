@@ -7505,17 +7505,18 @@
           ]
         },
         {
-          "wait": "watch_github_pr"
+          "wait": "watch_github"
         }
       ],
       "expect": [
         "Allowed tools",
         "bash",
         "web search",
-        "watch_github_pr",
+        "watch_github",
         "✓"
       ],
       "absent": [
+        "watch_github_pr",
         "alt+i info",
         "esc close"
       ],

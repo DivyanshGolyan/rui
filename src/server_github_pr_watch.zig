@@ -7,6 +7,7 @@ const server_host = @import("server_host.zig");
 const tool_record = @import("tool_record.zig");
 const watch = @import("github_pr_watch.zig");
 const action_publication = @import("action_publication.zig");
+const arguments_api = @import("github_arguments.zig");
 const descriptor = @import("github_pr_watch_descriptor.zig");
 const transport = @import("github_transport.zig");
 const fetch = @import("github_observation_fetch.zig");
@@ -33,7 +34,7 @@ const labels: action_attempt.Labels = .{
 };
 
 pub const Limits = struct {
-    deadline_ms: u64 = 3_600_000,
+    deadline_ms: u64 = std.math.maxInt(i64),
     pacing: watch.Pacing = .{},
 
     pub const loopback: Limits = .{ .pacing = .loopback };
@@ -49,7 +50,8 @@ const Worker = struct {
     reports: u64 = 0,
     environment: ?*const std.process.Environ.Map,
     gh: []const u8,
-    url: Bounded(descriptor.max_url_bytes),
+    url: Bounded(descriptor.max_url_bytes) = .{},
+    request: ?Bounded(arguments_api.max_bytes) = null,
     account: ?Bounded(descriptor.max_login_bytes),
     schedule: watch.Schedule = undefined,
     scratch: *retention.Queue = undefined,
@@ -95,6 +97,14 @@ const Worker = struct {
     }
 
     fn work(self: *Worker) error{Cancelled}!void {
+        if (self.request) |*raw| {
+            self.subscribe(raw.slice()) catch |err| switch (err) {
+                error.Cancelled => return error.Cancelled,
+                error.Timeout => self.complete(.timed_out, "{\"outcome\":\"timed_out\"}"),
+                else => self.exhausted(),
+            };
+            return;
+        }
         const environment = self.environment orelse return self.end(.{ .outcome = .gh_unavailable });
         var login_buffer: [descriptor.max_login_bytes]u8 = undefined;
         const login = (try self.bindAccount(environment, &login_buffer)) orelse return;
@@ -104,6 +114,121 @@ const Worker = struct {
             error.Cancelled => return error.Cancelled,
             else => self.exhausted(),
         };
+    }
+
+    fn complete(self: *Worker, code: store.ActionResolutionCode, bytes: []const u8) void {
+        if (bytes.len > self.text.len) return self.exhausted();
+        @memcpy(self.text[0..bytes.len], bytes);
+        self.finish(code, bytes.len);
+    }
+
+    pub fn publish(self: *Worker, bytes: []const u8) !bool {
+        var key: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&key, "change-{d}", .{self.reports + 1});
+        while (!self.expired()) {
+            if (self.cancel.load(.acquire)) return error.Cancelled;
+            const receipt = self.publisher.publish(id, bytes);
+            switch (receipt) {
+                .delivered, .held => {
+                    self.reports += 1;
+                    return receipt == .held;
+                },
+                .refused => |why| if (why == .backlog_full) try self.wait(1000) else return error.PublicationRefused,
+                .fenced => return error.Cancelled,
+            }
+        }
+        return error.Timeout;
+    }
+
+    fn subscribe(self: *Worker, raw: []const u8) !void {
+        var memory = std.heap.ArenaAllocator.init(self.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        const request = arguments_api.parse(arena, raw) orelse return self.complete(.failed, "Invalid GitHub arguments");
+        const spec = switch (request) {
+            .describe => |args| {
+                const value = try @import("github_discovery.zig").describe(arena, args);
+                return self.complete(.succeeded, try std.json.Stringify.valueAlloc(arena, value, .{}));
+            },
+            .watch => |spec| spec,
+        };
+        if (spec.timeout_ms) |ms| {
+            const limit = std.Io.Clock.Timestamp.now(self.io, .awake).addDuration(.{ .raw = .fromMilliseconds(ms), .clock = .awake });
+            if (limit.raw.nanoseconds < self.deadline.raw.nanoseconds) self.deadline = limit;
+        }
+        const subscription = switch (try @import("github_selector.zig").parse(arena, spec.args, spec.target.kind())) {
+            .ok => |sub| sub,
+            .invalid => |why| return self.complete(.failed, try std.json.Stringify.valueAlloc(arena, why, .{})),
+        };
+        const sources = try @import("github_sources.zig").plan(arena, spec.target.kind(), subscription);
+        defer for (sources) |*source| source.deinit(self.allocator);
+        const environment = self.environment orelse return self.end(.{ .outcome = .gh_unavailable });
+        if (spec.account) |account| self.account = try .from(account);
+        var buffer: [descriptor.max_login_bytes]u8 = undefined;
+        const login = (try self.bindAccount(environment, &buffer)) orelse {
+            if (self.expired()) return error.Timeout;
+            return;
+        };
+        var secret = transport.token(self.allocator, self.io, environment, login, self.stepDeadline(), &self.cancel, self.gh) catch |err| {
+            if (self.expired()) return error.Timeout;
+            return self.end(.{ .outcome = try watch.credentialFailure(.token, err) });
+        };
+        defer secret.deinit(self.allocator);
+        var auth: @import("github_polling.zig").Schedule = .{};
+        var verified = false;
+        var wake_at = self.now();
+        while (!self.expired()) {
+            var cycle = std.heap.ArenaAllocator.init(self.allocator);
+            defer cycle.deinit();
+            const now_s = @max(self.now(), wake_at);
+            var client: @import("github_client.zig").Client = .{ .io = self.io, .secret = &secret, .deadline = self.stepDeadline(), .cancel = &self.cancel, .origin = self.origin, .memory = cycle.allocator() };
+            if (!verified) {
+                client.verify(login) catch |err| {
+                    if (err == error.Cancelled) return error.Cancelled;
+                    if (auth.fail(now_s, err, client.retry_at, 0)) {
+                        const notice = try std.json.Stringify.valueAlloc(client.memory, .{ .event = "watch.degraded", .source = "account", .reason = @errorName(err), .consecutive_failures = auth.failures }, .{});
+                        if (try self.publish(notice)) return self.complete(.succeeded, notice);
+                    }
+                    wake_at = auth.next;
+                    try self.waitUntil(wake_at, now_s);
+                    try self.refresh(environment, login, &secret);
+                    continue;
+                };
+                verified = true;
+                if (auth.success(now_s, false, false, 0)) {
+                    const notice = "{\"event\":\"watch.recovered\",\"source\":\"account\"}";
+                    if (try self.publish(notice)) return self.complete(.succeeded, notice);
+                }
+            }
+            const outcome = try @import("github_subscription.zig").poll(self.allocator, &client, spec.target, subscription, sources, self, now_s, self.schedule.seed);
+            switch (outcome) {
+                .finish => |bytes| return self.complete(.succeeded, bytes),
+                .wait => |next| {
+                    wake_at = next;
+                    try self.waitUntil(next, now_s);
+                    if (client.revoked) {
+                        verified = false;
+                        try self.refresh(environment, login, &secret);
+                    }
+                },
+            }
+        }
+        self.complete(.timed_out, "{\"outcome\":\"timed_out\"}");
+    }
+
+    fn refresh(self: *Worker, environment: *const std.process.Environ.Map, login: []const u8, secret: *transport.Secret) !void {
+        if (self.expired()) return error.Timeout;
+        const replacement = transport.token(self.allocator, self.io, environment, login, self.stepDeadline(), &self.cancel, self.gh) catch |err| {
+            if (err == error.Cancelled) return error.Cancelled;
+            return;
+        };
+        secret.deinit(self.allocator);
+        secret.* = replacement;
+    }
+
+    fn waitUntil(self: *Worker, next: i64, started: i64) !void {
+        const seconds: u64 = @intCast(@max(0, next -| @max(started, self.now())));
+        try self.wait(seconds *| self.schedule.pacing.second_ms);
     }
 
     fn bindAccount(self: *Worker, environment: *const std.process.Environ.Map, buffer: *[descriptor.max_login_bytes]u8) error{Cancelled}!?[]const u8 {
@@ -304,11 +429,11 @@ const Worker = struct {
         }
     };
 
-    fn now(self: *const Worker) i64 {
+    pub fn now(self: *const Worker) i64 {
         return @intCast(std.Io.Clock.real.now(self.io).toSeconds());
     }
 
-    fn stepDeadline(self: *const Worker) std.Io.Clock.Timestamp {
+    pub fn stepDeadline(self: *const Worker) std.Io.Clock.Timestamp {
         const step = std.Io.Clock.Timestamp.now(self.io, .awake).addDuration(.{ .raw = .fromMilliseconds(step_ms), .clock = .awake });
         return if (self.deadline.raw.nanoseconds < step.raw.nanoseconds) self.deadline else step;
     }
@@ -352,7 +477,8 @@ const Setup = struct {
 };
 
 const Arguments = struct {
-    url: Bounded(descriptor.max_url_bytes),
+    url: Bounded(descriptor.max_url_bytes) = .{},
+    request: ?Bounded(arguments_api.max_bytes) = null,
     account: ?Bounded(descriptor.max_login_bytes),
 };
 
@@ -389,7 +515,7 @@ const Active = struct {
         self.sender = input.sender_handle;
         const arguments = try self.readArguments(&input);
         const now = std.Io.Clock.Timestamp.now(results.io, .awake);
-        const limit_ms = @min(input.timeout_ms, setup.limits.deadline_ms);
+        const limit_ms = if (input.runner.github_pr_watch.legacy_pr) @min(input.timeout_ms, 3_600_000) else input.timeout_ms;
         self.worker = .{
             .io = results.io,
             .wake = parts.lifecycle,
@@ -397,6 +523,7 @@ const Active = struct {
             .environment = setup.environment,
             .gh = setup.gh,
             .url = arguments.url,
+            .request = arguments.request,
             .account = arguments.account,
             .deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(limit_ms)), .clock = .awake }),
             .origin = setup.origin,
@@ -414,7 +541,7 @@ const Active = struct {
     }
 
     fn readArguments(self: *Active, input: *const store.ActionExecutionInput) !Arguments {
-        var bytes: [2048]u8 = undefined;
+        var bytes: [arguments_api.max_bytes]u8 = undefined;
         const length = std.math.cast(usize, input.arguments.length) orelse return error.InvalidArguments;
         if (length > bytes.len) return error.InvalidArguments;
         var reader: store.ContentReader = undefined;
@@ -426,6 +553,7 @@ const Active = struct {
             if (count == 0) return error.ShortCanonicalRead;
             offset += count;
         }
+        if (!input.runner.github_pr_watch.legacy_pr) return .{ .request = try .from(bytes[0..length]), .account = null };
         var memory: [4096]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&memory);
         const parsed = try descriptor.parse(fixed.allocator(), bytes[0..length]);
@@ -577,6 +705,7 @@ const os = @import("os");
 const Github = struct {
     arena: std.heap.ArenaAllocator,
     pull_reads: u32 = 0,
+    check_reads: u32 = 0,
     switch_after: u32 = std.math.maxInt(u32),
     pull_status: u16 = 200,
     first: View = .{},
@@ -599,6 +728,23 @@ const Github = struct {
         const allocator = self.arena.allocator();
         if (std.mem.eql(u8, path, "/user")) {
             peer.respond(stream, 200, std.fmt.allocPrint(allocator, "{{\"login\":\"{s}\"}}", .{login}) catch unreachable);
+        } else if (std.mem.eql(u8, path, "/repos/org/repo/check-runs/18")) {
+            self.check_reads += 1;
+            if (self.check_reads >= 2 and self.check_reads <= 4) return peer.respond(stream, 503, "{}");
+            const completed = self.check_reads >= 7;
+            const status = if (completed) "completed" else if (self.check_reads == 1) "queued" else "in_progress";
+            peer.respond(stream, 200, std.json.Stringify.valueAlloc(allocator, .{
+                .id = 18,
+                .name = "tests",
+                .status = status,
+                .conclusion = if (completed) @as(?[]const u8, "success") else null,
+                .head_sha = "1111111111111111111111111111111111111111",
+                .html_url = null,
+            }, .{}) catch unreachable);
+        } else if (std.mem.eql(u8, path, "/repos/org/repo/check-runs/17")) {
+            peer.respond(stream, 200,
+                \\{"id":17,"name":"tests","status":"completed","conclusion":"skipped","head_sha":"1111111111111111111111111111111111111111","html_url":null}
+            );
         } else if (std.mem.eql(u8, path, "/repos/org/repo/pulls/42")) {
             self.pull_reads += 1;
             if (self.pull_status != 200) return peer.respond(stream, self.pull_status, "{}");
@@ -641,6 +787,7 @@ const Github = struct {
 const test_value_backlog = 32;
 
 const Case = struct {
+    legacy: bool = true,
     arguments: []const u8 = "{\"url\":\"https://github.com/org/repo/pull/42\",\"account\":\"alice\"}",
     accounts: []const []const u8 = &.{"alice"},
     limits: Limits = .loopback,
@@ -679,7 +826,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     var storage_open = true;
     defer if (storage_open) storage.close() catch unreachable;
     var configure = try testing.completeConfiguration("watch-config", "", root, "gpt-6.2-sol");
-    configure.configuration.tools = try .of(&.{"watch_github_pr"});
+    configure.configuration.tools = try .of(&.{"watch_github"});
     configure.configuration.permission_mode.state = .value;
     try configure.configuration.permission_mode.value.set("bypass");
     const session = (try storage.configure(&configure, .{})).accepted.session;
@@ -692,12 +839,13 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     }
     try store.settleCallsForTesting(&storage, &tmp, model, "watch-call", &.{.{
         .item_id = "watch-item",
-        .name = "watch_github_pr",
+        .name = "watch_github",
         .encoded_call_id = "watch-call",
         .decoded_call_id = "watch-call",
         .encoded_arguments = encoded_arguments.items,
         .decoded_arguments = case.arguments,
     }});
+    if (case.legacy) try testing.sqlite_only.restoreLegacyPullRequestWatch(&storage);
     const selected = (try storage.nextAction(.github_pr_watch, .{ .free_credit = .one, .mcp_open = false })).?;
 
     try tmp.dir.createDir(io, "bin", .default_dir);
@@ -821,7 +969,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
         };
     }
     var finished: Finished = .{ .code = null, .text = "", .gh_calls = gh_calls, .authorizations = authorizations.items, .requests = peer.streams.items.len, .action = selected.action_id, .values = values };
-    inline for (.{ "succeeded", "failed", "cancelled" }) |code| {
+    inline for (.{ "succeeded", "failed", "cancelled", "timed_out" }) |code| {
         if (try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ selected.action_id, code }) == 1) finished.code = code;
     }
     if (finished.code) |_| {
@@ -1136,7 +1284,7 @@ test "PRW-70 a Stop cancels the watch and settles it cancelled" {
     defer github.arena.deinit();
     const finished = try runWatch(arena, .{ .github = &github, .ending = .stop });
     try std.testing.expectEqualStrings("cancelled", finished.code.?);
-    try std.testing.expectEqualStrings("Stopped before this pull request watch completed.", finished.text);
+    try std.testing.expectEqualStrings("Stopped before this GitHub watch completed.", finished.text);
 }
 
 test "PRW-71 a Host that stops mid-watch releases custody and leaves the Action to recovery" {
@@ -1216,7 +1364,7 @@ test "PRW-80 a Stop while the account is still being bound settles the watch can
     for ([_][]const u8{ "{\"url\":\"https://github.com/org/repo/pull/42\",\"account\":\"alice\"}", "{\"url\":\"https://github.com/org/repo/pull/42\"}" }) |arguments| {
         const finished = try runWatch(arena, .{ .github = &github, .arguments = arguments, .gh_blocks = true, .ending = .stop_while_binding });
         try std.testing.expectEqualStrings("cancelled", finished.code.?);
-        try std.testing.expectEqualStrings("Stopped before this pull request watch completed.", finished.text);
+        try std.testing.expectEqualStrings("Stopped before this GitHub watch completed.", finished.text);
         try std.testing.expectEqual(@as(usize, 0), finished.requests);
     }
 }
@@ -1252,4 +1400,75 @@ test "PRW-81 a cancelled worker holds no Resolution and a finished one always do
     try std.testing.expect(finished.state() == .finished);
     try std.testing.expectEqualStrings("{\"outcome\":\"gh_unavailable\"}", finished.state().finished.text);
     try std.testing.expectEqual(store.ActionResolutionCode.failed, finished.state().finished.code);
+}
+
+test "GitHub Action describes supported events before account lookup" {
+    if (!os.supported) return error.SkipZigTest;
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    var github = newGithub();
+    defer github.arena.deinit();
+    const result = try runWatch(memory.allocator(), .{ .github = &github, .legacy = false, .gh = .missing, .arguments = "{\"describe\":{\"event\":\"check_run\"}}" });
+    try std.testing.expectEqualStrings("succeeded", result.code.?);
+    try std.testing.expectEqual(0, result.requests);
+    try std.testing.expectEqualStrings("", result.gh_calls);
+    const parsed = try expectJson(std.testing.allocator, result.text);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("check_run", parsed.value.object.get("event").?.string);
+}
+
+test "GitHub Action resolves an already completed check even if skipped is excluded" {
+    if (!os.supported) return error.SkipZigTest;
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    var github = newGithub();
+    defer github.arena.deinit();
+    const result = try runWatch(memory.allocator(), .{ .github = &github, .legacy = false, .arguments =
+        \\{"url":"https://github.com/org/repo/runs/17","account":"alice","only":[{"event":"check_run","match":{"check_run":{"conclusion":"failure"}}}],"timeout_ms":3000}
+    });
+    const parsed = try expectOutcome(result, "succeeded", "completed");
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("target_terminal", parsed.value.object.get("reason").?.string);
+    try std.testing.expectEqualStrings("skipped", parsed.value.object.get("check_run").?.object.get("conclusion").?.string);
+    try std.testing.expectEqual(0, result.values.len);
+}
+
+test "GitHub Action timeout covers discovery and credential binding" {
+    if (!os.supported) return error.SkipZigTest;
+    for ([_][]const u8{
+        \\{"url":"https://github.com/org/repo/issues/42","timeout_ms":200}
+        ,
+        \\{"url":"https://github.com/org/repo/issues/42","account":"alice","timeout_ms":200}
+        ,
+    }) |args| {
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        var github = newGithub();
+        defer github.arena.deinit();
+        const result = try runWatch(memory.allocator(), .{ .github = &github, .legacy = false, .gh_blocks = true, .arguments = args });
+        const parsed = try expectOutcome(result, "timed_out", "timed_out");
+        defer parsed.deinit();
+        try std.testing.expectEqual(0, result.requests);
+    }
+}
+
+test "GitHub Action retries a partial outage, emits one change and resolves once" {
+    if (!os.supported) return error.SkipZigTest;
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    var github = newGithub();
+    defer github.arena.deinit();
+    const result = try runWatch(memory.allocator(), .{ .github = &github, .legacy = false, .background = true, .arguments =
+        \\{"url":"https://github.com/org/repo/runs/18","account":"alice","timeout_ms":10000}
+    });
+    const parsed = try expectOutcome(result, "succeeded", "completed");
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("success", parsed.value.object.get("check_run").?.object.get("conclusion").?.string);
+    try std.testing.expectEqual(7, github.check_reads);
+    try std.testing.expectEqual(3, result.values.len);
+    for (result.values, [_][]const u8{ "watch.degraded", "check_run", "watch.recovered" }) |value, expected| {
+        const item = try expectJson(std.testing.allocator, value.text);
+        defer item.deinit();
+        try std.testing.expectEqualStrings(expected, item.value.object.get("event").?.string);
+    }
 }

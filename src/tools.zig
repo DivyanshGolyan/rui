@@ -439,8 +439,11 @@ test "read_image classification uses offered built-in records and typed path arg
 
 test "PRW-13 watcher classification honors the frozen offer and strict arguments" {
     const Case = struct { text: []const u8, offered: bool = true, rejected: ?protocol.ProposalRejection = null };
-    const name_text = "watch_github_pr";
+    const name_text = "watch_github";
     for ([_]Case{
+        .{ .text = "{\"describe\":{}}" },
+        .{ .text = "{\"url\":\"https://github.com/org/repo/issues/42\",\"only\":[\"issues\"]}" },
+        .{ .text = "{\"url\":\"https://github.com/org/repo/issues/42\",\"describe\":{}}", .rejected = .invalid_arguments },
         .{ .text = "{\"url\":\"https://github.com/org/repo/pull/42\"}" },
         .{ .text = "{\"url\":\"https://github.com/org/repo/pull/42\",\"account\":\"octocat\"}" },
         .{ .text = "{\"url\":\"https://github.com/org/repo/pull/42\",\"account\":null}", .rejected = .invalid_arguments },

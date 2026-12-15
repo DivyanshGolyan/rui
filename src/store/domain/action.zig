@@ -727,7 +727,7 @@ pub const ActionExecutionInput = struct {
     runner: union(enum) {
         bash: struct { workspace: Bounded(workspace_path.max_bytes), watch: ?attempt.MessageCutoff = null, arguments: content_domain.StoredContent },
         read_image: struct { workspace: Bounded(workspace_path.max_bytes) },
-        github_pr_watch: struct { workspace: Bounded(workspace_path.max_bytes) },
+        github_pr_watch: struct { workspace: Bounded(workspace_path.max_bytes), legacy_pr: bool = false },
         timer: struct { workspace: Bounded(workspace_path.max_bytes) },
         mcp: struct {
             bash_offered: bool,
@@ -978,6 +978,10 @@ pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bi
     const position = (row.position orelse return error.CorruptStore).get();
     const proposal = try reads_domain.proposal(a, out.session.slice(), position);
     if (!row.runner_matches) return error.StaleActionAttemptBinding;
+    if (runner == .github_pr_watch) {
+        const name = proposal.fields[@backingInt(tool_proposal.Field.name)] orelse return error.CorruptStore;
+        out.runner.github_pr_watch.legacy_pr = !std.mem.eql(u8, &name.digest, &content_string.digest(tool_defs.watch_github_record.name));
+    }
     const reference = proposal.fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
     out.arguments = .{ .length = reference.length, .digest = reference.digest };
     out.timeout_ms = row.timeout_ms.get();

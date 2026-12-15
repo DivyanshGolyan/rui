@@ -728,8 +728,7 @@ pub const ActionTool = struct {
             const record: tools.Record = .{ .name = self.name.slice(), .owner = .mcp, .server = server.slice() };
             return record.runner();
         }
-        const builtin = protocol.builtInTool(self.name.slice()) orelse return error.InvalidObservation;
-        return tools.record(builtin).runner();
+        return @import("tool_record.zig").storedRunner(self.name.slice()) orelse error.InvalidObservation;
     }
 };
 
@@ -2145,10 +2144,11 @@ test "hosted calls draw as adjacent tool rows across outcomes" {
     );
 }
 
-test "read_image and watch_github_pr approvals display the exact arguments without a server" {
+test "read_image and GitHub watch approvals display the exact arguments without a server" {
     const Case = struct { name: []const u8, description: []const u8, arguments: []const u8 };
     for ([_]Case{
         .{ .name = "read_image", .description = "Read image", .arguments = "{\"path\":\"image.png\"}" },
+        .{ .name = "watch_github", .description = "Watch GitHub", .arguments = "{\"describe\":{}}" },
         .{ .name = "watch_github_pr", .description = "Watch a GitHub pull request", .arguments = "{\"url\":\"https://github.com/org/repo/pull/42\"}" },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});

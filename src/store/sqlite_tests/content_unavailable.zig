@@ -28,7 +28,7 @@ fn toolName(runner: Runner) []const u8 {
         .bash => "bash",
         .mcp => "fetch_page",
         .read_image => "read_image",
-        .github_pr_watch => "watch_github_pr",
+        .github_pr_watch => "watch_github",
         else => unreachable,
     };
 }
@@ -70,6 +70,33 @@ fn nextAny(storage: *Store) !?action_domain.ReadyAction {
 
 fn expectResolution(storage: *Store, action_id: u64, code: []const u8, text: []const u8) !void {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code=?2 AND c.digest=?3", .{ action_id, code, store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
+}
+
+test "an admitted watch_github_pr keeps its name and PR scope after the catalog changes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStoreToolSet(&storage, &tmp, std.testing.io, &host_tool_set);
+    defer storage.close() catch unreachable;
+    const session = try settleCall(&storage, &tmp, .github_pr_watch, "legacy-watch");
+    const legacy = "watch_github_pr";
+    try store_testing.sqlite_only.restoreLegacyPullRequestWatch(&storage);
+
+    const report = try tests.testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
+    defer std.testing.allocator.free(report);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, report, .{});
+    defer parsed.deinit();
+    const settings = parsed.value.object.get("session").?.object;
+    for ([_][]const u8{ "tools", "loaded_tools" }) |field| try std.testing.expectEqual(@as(usize, 0), settings.get(field).?.array.items.len);
+    const action = parsed.value.object.get("actions").?.object.get("unresolved").?.array.items[0];
+    try std.testing.expectEqualStrings(legacy, action.object.get("tool").?.string);
+    try std.testing.expectEqualStrings("bypass", action.object.get("authorization").?.string);
+    const selected = (try nextAny(&storage)).?;
+    try std.testing.expectEqual(Runner.github_pr_watch, selected.runner);
+    const binding = (try storage.admitActionAttempt(selected, 300_000, .{})).?.permit.binding;
+    var input: action_domain.ActionExecutionInput = undefined;
+    try storage.readActionExecutionInput(.github_pr_watch, binding, &input);
+    try std.testing.expect(input.runner.github_pr_watch.legacy_pr);
 }
 
 test "a call whose name content is gone is never selected, and settles and recovers without a runner's wording" {
