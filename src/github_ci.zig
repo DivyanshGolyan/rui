@@ -297,6 +297,26 @@ test "GitHub CI pins run attempts and parent job IDs, keeping job detail outside
     try std.testing.expectError(invalid, observe(a, client, try parse(base ++ "8"), false, null));
 }
 
+test "GitHub CI direct run owns termination independently of the job source" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const target = try @import("github_target.zig").parse("https://github.com/a/b/actions/runs/7");
+    const finished = try std.mem.replaceOwned(u8, a, run_json, "\"in_progress\",\"conclusion\":null", "\"completed\",\"conclusion\":\"failure\"");
+    for ([_]Text{ run_json, finished }, [_]bool{ false, true }) |body, terminal| {
+        for ([_]Text{ "{\"total_count\":0,\"jobs\":[]}", "{\"total_count\":1,\"jobs\":[" ++ job_json ++ "]}" }, 0..) |page, count| {
+            var saved: ?[]const Observation = null;
+            const client: Fixture = .{ .saved = &saved, .body = body, .job_body = page };
+            const runs = try observe(a, client, target, false, null);
+            const jobs = try observe(a, client, target, true, null);
+            try std.testing.expectEqual(terminal, runs[0].terminal);
+            try std.testing.expectEqual(terminal, saved.?[0].terminal);
+            try std.testing.expectEqual(count, jobs.len);
+            for (jobs) |job| try std.testing.expect(!job.terminal);
+        }
+    }
+}
+
 test "GitHub CI reports lost active workflows and polls jobs on newly completed attempts" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();

@@ -1485,6 +1485,10 @@ const call_from = "FROM model_call current JOIN model_call earlier ON earlier.se
     "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision ";
 const call_where = "WHERE current.operation_id=?1 AND earlier.admission_position>?2 AND earlier.admission_position<current.admission_position " ++
     "AND (earlier.admission_position>?3 OR earlier.operation_id=?5) ";
+/// MySQL: a join or EXISTS on session_revision becomes a semijoin that sorts every later call of the Session;
+/// a per-row check keeps the walk in admission order, so the page limit stops it.
+const page_calls_from = "FROM model_call current JOIN model_call earlier @index(model_call_admission) ON earlier.session_ref=current.session_ref ";
+const page_calls_revision = "AND (SELECT 1 FROM session_revision revision WHERE revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision) IS NOT NULL ";
 const page_limit = std.fmt.comptimePrint("LIMIT {d}", .{entry_batch});
 
 fn entriesSql(comptime paging: Paging) []const u8 {
@@ -1492,7 +1496,7 @@ fn entriesSql(comptime paging: Paging) []const u8 {
         .scan => "WITH page_results AS (SELECT " ++ result_keys ++ "FROM model_call current " ++
             "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position>?2 AND e.session_position<current.admission_position " ++ result_keys_where ++ ") ",
         .seek => "WITH page_entries AS (SELECT e.session_position AS page_position " ++ entry_from ++ entry_where ++ "ORDER BY e.session_position " ++ page_limit ++ ")," ++
-            "page_calls AS (SELECT earlier.operation_id AS page_operation " ++ call_from ++ call_where ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
+            "page_calls AS (SELECT earlier.operation_id AS page_operation " ++ page_calls_from ++ call_where ++ page_calls_revision ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
             "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
             "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") ",
     };
