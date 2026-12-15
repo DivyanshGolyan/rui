@@ -49,6 +49,7 @@ test("session lists keep archive visibility across pages and expose independent 
 		const sessions = new Sessions({ exchange: async (path, build) => {
 			assert.equal(path, "/v1/list-sessions");
 			requests.push(JSON.parse(build("/store")));
+			if (options) options.archive = archive === "active" ? "archived" : "active";
 			return Buffer.from(JSON.stringify({
 				sessions: [{ reference: requests.length === 1 ? "k7m2qx" : "09azvw", label: null, parent: null, creator: null, work: { state: { kind: "idle" }, actions: { stop: false, interrupt: null, decide: null } }, archive_state: "archived", state_change_at: "1", subtree_state_change_at: "1", descendant_count: "0", descendant_needs_you_count: "0" }],
 				next: requests.length === 1 ? { after: "8", ceiling: "23" } : null,

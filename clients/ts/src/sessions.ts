@@ -530,6 +530,7 @@ export class Sessions {
 
 	/** Configured Sessions, newest first; archived Sessions are hidden by default. */
 	async list(options?: ListSessionsOptions): Promise<SessionSummary[]> {
+		const archive = options?.archive ?? "active";
 		const summaries: SessionSummary[] = [];
 		let after = "0";
 		let ceiling = "0";
@@ -544,7 +545,7 @@ export class Sessions {
 						kind: "list_sessions",
 						store,
 						workspace: null,
-						archive: options?.archive ?? "active",
+						archive,
 						after: wireAfter,
 						ceiling: wireCeiling,
 					} satisfies Schemas["ListSessionsRequest"]),
