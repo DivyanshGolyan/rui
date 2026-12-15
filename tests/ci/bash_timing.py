@@ -187,7 +187,8 @@ def _slot(traces, begin, end, first, last):
         cursor = max(cursor, stop)
     fraction = occupied / (end - begin)
     return dict(intervals=len(intervals), incomplete=incomplete, overlaps=overlaps,
-                observed_fraction=fraction, fraction=None if incomplete or overlaps else fraction)
+                observed_fraction=fraction, fraction=None if incomplete else fraction,
+                mean_busy=sum(stop - start for start, stop in intervals) / (end - begin))
 
 
 def _group_intervals(trace, samples, queries):
@@ -307,7 +308,8 @@ def checked(events, window, operations, *, require_group=False):
     model = result['model']
     if (result['slot']['fraction'] is None or model['slot']['fraction'] is None
             or not model['valid'] or model['valid'] != model['expected']):
-        raise ValueError('Incomplete preparation observations')
+        raise ValueError(f"Incomplete preparation observations: Bash slot {result['slot']['incomplete']} incomplete, "
+                         f"model slot {model['slot']['incomplete']} incomplete, model {model['valid']} of {model['expected']} valid")
     for kind in ('bash', 'bash_wait'):
         group = result[kind]
         if group['valid'] != group['expected'] or group['ms']['result_to_admission']['n'] != group['expected']:

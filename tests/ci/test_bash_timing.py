@@ -79,7 +79,7 @@ class BashTiming(unittest.TestCase):
         self.assertEqual(result['slot']['incomplete'], 1)
         self.assertIsNone(result['slot']['fraction'])
 
-    def test_slot_and_queue_use_window_boundaries(self):
+    def test_slot_and_queue_use_window_boundaries_and_lanes_overlap(self):
         self.ids = {'warmup': 1, 'drain': 2, 'answer': 3}
         self.window.all_bash.update(('warmup', 'drain'))
         lines = [event(1, 'bash_prepare_start', 900), event(1, 'bash_handoff_committed', 1200),
@@ -98,8 +98,8 @@ class BashTiming(unittest.TestCase):
         lines += [event(3, 'bash_prepare_start', 1100), event(3, 'bash_handoff_committed', 1800)]
         slot = summarize(lines, self.window, self.ids)['slot']
         self.assertEqual(slot['overlaps'], 2)
-        self.assertEqual(slot['observed_fraction'], 1)
-        self.assertIsNone(slot['fraction'])
+        self.assertEqual(slot['fraction'], 1)
+        self.assertEqual(slot['mean_busy'], 1.2)
 
     def test_admission_uses_the_next_operation_and_excludes_partial_or_reversed_spans(self):
         lines = self.call(1, 1100) + self.call(2, 1200)

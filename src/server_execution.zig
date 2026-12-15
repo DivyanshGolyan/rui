@@ -3290,7 +3290,7 @@ fn admitNewAttempt(
     };
     for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
     if (admitted == 0) return if (pending.pending()) .progress else .no_work;
-    if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admissions[0].permit.binding, sample.*);
+    if (faults.admission_timing) |sample| for (admissions[0..admitted]) |*admission| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
     for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation);
     return .admitted;
 }
