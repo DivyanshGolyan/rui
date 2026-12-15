@@ -500,6 +500,7 @@ test {
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");
     _ = @import("slot_table.zig");
+    _ = @import("bash_lanes.zig");
     _ = @import("guarded.zig");
     _ = @import("index_list.zig");
     _ = @import("history_memo.zig");
