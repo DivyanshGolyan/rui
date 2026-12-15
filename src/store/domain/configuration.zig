@@ -1593,7 +1593,10 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     const lane_apps = if (reads.inherits_parent) reads.inherited.lane_apps else reads.next.app_tool_set_id != null;
     const offer = tool_offer.created(reads.next.tool_set_id, reads.next.loaded_tool_set_id, request.tools.set_id, lane_apps);
     insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, parent, creator, lane, offer);
-    if (parent != null) (try a.positions(reads.inherited.head)).event(.child_started);
+    if (parent != null) {
+        @import("peer.zig").register(a, &reads.inherited.head.ref, &reads.reference, created_seq);
+        (try a.positions(reads.inherited.head)).event(.child_started);
+    }
     writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {

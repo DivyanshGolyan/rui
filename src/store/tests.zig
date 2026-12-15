@@ -195,6 +195,18 @@ pub fn completeSessionStop(key: []const u8, session_ref: []const u8) !protocol.S
     return command;
 }
 
+pub fn conflictingStop(storage: *Store) !@import("domain/peer.zig").Envelope {
+    const parent = try configureTestSession(storage, "stop-parent");
+    const child = try configureTestSession(storage, "stop-child");
+    try store_testing.attach(storage, parent.slice(), child.slice());
+    var stop = try completeSessionStop("stop-conflict", parent.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    const mail = (try storage.nextDelivery()).?;
+    try std.testing.expect(storage.receiveStop(&mail, .{}) == .applied);
+    try store_testing.exec(storage, "UPDATE command SET input_digest=X'0000000000000000000000000000000000000000000000000000000000000000' WHERE command_key=?1", .{mail.key.slice()});
+    return mail;
+}
+
 pub fn completeModelInterruption(
     key: []const u8,
     session_ref: []const u8,
@@ -1338,7 +1350,7 @@ pub const EntryPoint = enum {
     readMcpExecutionInput,
     revokeActionSender,
     nextCoreWork,
-    nextOwedStop,
+    nextDelivery,
     nextAction,
     resolveAction,
     deliverAgentMessage,
@@ -1361,7 +1373,8 @@ pub const EntryPoint = enum {
     deliverSessionForward,
     startAgent,
     findTools,
-    stopOwedSession,
+    receiveStop,
+    acknowledgeDelivery,
     resolveCoreCall,
     actionSupersededByStop,
     withActionDispatchHandoff,
@@ -1439,7 +1452,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .readMcpExecutionInput = 3,
     .revokeActionSender = 2,
     .nextCoreWork = 3,
-    .nextOwedStop = 1,
+    .nextDelivery = 1,
     .nextAction = 1,
     .resolveAction = 2,
     .deliverAgentMessage = 3,
@@ -1462,7 +1475,8 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .deliverSessionForward = 2,
     .startAgent = 5,
     .findTools = 5,
-    .stopOwedSession = 2,
+    .receiveStop = 2,
+    .acknowledgeDelivery = 2,
     .resolveCoreCall = 2,
     .actionSupersededByStop = 1,
     .withActionDispatchHandoff = 1,

@@ -1,3 +1,4 @@
+const peer = @import("peer.zig");
 const Sized = @import("../../history_totals.zig").Sized;
 const connection = @import("../../connection.zig");
 const session_state = @import("../../session_state.zig");
@@ -995,6 +996,7 @@ const insert_model_connection_choice = rsql.Write(.{
 });
 
 pub const StartAgent = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .lane = .{.branch},
@@ -1592,8 +1594,7 @@ const stop_target = rsql.Read(.{
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=1) AS in_flight," ++
-        turn_domain.guardedChildSql("?1") ++ " AS has_children," ++ turn_domain.unowedChildrenSql("?1") ++ " AS unowed_children," ++
-        "(SELECT source_ref FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_cause,(SELECT cause_position FROM session_inbox WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1) AS owed_position " ++
+        "session.created_seq," ++ peer.countSql("session.session_ref", "session.created_seq") ++ " AS child_count " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -1602,17 +1603,8 @@ const stop_target = rsql.Read(.{
         action_cutoff: u64,
         cancellable: u32,
         in_flight: bool,
-        has_children: bool,
-        unowed_children: u32,
-        owed_cause: ?Bounded(session_id.bytes),
-        owed_position: ?u64,
-
-        fn owedUnder(row: *const @This(), key: []const u8) bool {
-            const cause = row.owed_cause orelse return false;
-            var buffer: [idempotency_key.max_bytes]u8 = undefined;
-            const owed = action_domain.owedStopKey(&buffer, row.session.ref[0..], cause.slice(), row.owed_position.?) catch return false;
-            return std.mem.eql(u8, owed, key);
-        }
+        created_seq: rsql.Positive,
+        child_count: u64,
     },
     .cardinality = .optional,
 });
@@ -1634,18 +1626,6 @@ const cancellable_actions = rsql.Read(.{
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, background: bool },
     .cardinality = .each,
-});
-
-const settle_owed_stop = rsql.Write(.{
-    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='applied' WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1",
-    .Args = struct { session: []const u8 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-const close_gone_stop = rsql.Write(.{
-    .sql = "UPDATE session_inbox SET applied_at=@now,outcome='gone' WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1",
-    .Args = struct { session: []const u8 },
-    .expect = .{ .at_most = 1 },
 });
 
 const cancel_chunk = 13;
@@ -1764,11 +1744,11 @@ fn stopObservation(row: *const stop_selection.Row) SessionStopObservation {
 
 pub const StopSession = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .tree = .{.paged}, .cancel = .{.branch}, .page = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .cancel = .{.branch}, .page = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
-    pub const Result = SessionStopReply;
+    pub const Result = union(enum) { reply: SessionStopReply, receipt_replayed };
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ InterruptionTargetChanged, StopSelectionChanged };
     pub const Declined = error{};
@@ -1777,11 +1757,11 @@ pub const StopSession = struct {
         key: []const u8,
         session: []const u8,
         digest: [32]u8,
-        owed: bool = false,
+        incoming: ?*const peer.Envelope = null,
         archive: bool = false,
 
-        pub fn ofStop(command: *const command_input.SessionStopCommand, owed: bool) Input {
-            return .{ .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest(), .owed = owed };
+        pub fn ofStop(command: *const command_input.SessionStopCommand) Input {
+            return .{ .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest() };
         }
 
         pub fn ofArchive(command: *const command_input.SessionArchiveCommand) Input {
@@ -1796,13 +1776,14 @@ pub const StopSession = struct {
     input: Input,
     saved: saved_command.Result = undefined,
     target: stop_target.Result = null,
+    recipient: peer.Evidence = undefined,
     turn: stop_turn.Result = null,
     archive_endings: archive_ending_count.Row = .{ .count = 0 },
     selection: stop_selection.Result = undefined,
     interrupted: stop_interrupted.Result = undefined,
     answer: StoredAnswer = undefined,
     cancellation: content_domain.Import = unattempted_stop_content,
-    walk: union(enum) { descendants: turn_domain.unowed_descendants.Result, cancel: CancelChunk } = .{ .cancel = .{} },
+    cancellations: CancelChunk = .{},
     reply: SessionStopReply = undefined,
     trace: ?store_core.ControlTrace = null,
 
@@ -1810,6 +1791,7 @@ pub const StopSession = struct {
         const at = ran orelse {
             const session = t.input.session;
             lookupCommand(r, t.input.key, &t.saved);
+            if (t.input.incoming) |mail| peer.checkTarget(r, mail, &t.recipient);
             if (session_id.valid(session)) {
                 r.read(stop_target, .{ .session = session }, &t.target);
                 r.read(stop_turn, .{ .session = session }, &t.turn);
@@ -1821,19 +1803,18 @@ pub const StopSession = struct {
             .facts => return t.decide(r),
             .replay => {
                 const observed = stopObservation(&t.selection);
-                return .{ .done = .{ .accepted = .{
+                return .{ .done = .{ .reply = .{ .accepted = .{
                     .replayed = true,
                     .selection = observed.selection,
                     .completion = observed.completion,
                     .interrupted_operation_id = if (t.interrupted) |row| row.operation_id.get() else null,
-                } } };
+                } } } };
             },
             .cancel => {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
                 _ = try content_domain.importBytes(r, &t.cancellation, unattempted_stop_text);
                 return t.cancelPage(r);
             },
-            .tree => return t.oweDescendants(r),
             .page => return t.cancelPage(r),
         }
     }
@@ -1842,24 +1823,22 @@ pub const StopSession = struct {
         const key = t.input.key;
         const session = t.input.session;
         const kind = t.input.kind();
-        if (t.input.owed and t.target == null and session_id.valid(session)) {
-            r.write(close_gone_stop, .{ .session = session });
-            if (r.faults().before_commit) return error.InjectedCommitFailure;
-            t.reply = .{ .rejected = .{ .replayed = false, .code = .unknown_session } };
-            return .commit;
-        }
-        if (t.input.owed and !(t.target != null and t.target.?.owedUnder(key) and t.saved == null)) return .{ .done = .conflict };
         switch (try classify(mutation_answer.SessionStopRejection, &t.saved, kind, session, &t.input.digest)) {
             .fresh => {},
-            .conflict => return .{ .done = .conflict },
+            .conflict => return .{ .done = .{ .reply = .conflict } },
             .accepted => {
+                if (t.input.incoming != null) return .{ .done = .receipt_replayed };
                 r.read(stop_selection, .{ .key = key }, &t.selection);
                 r.read(stop_interrupted, .{ .key = key }, &t.interrupted);
                 return .{ .round = .replay };
             },
-            .rejected => |code| return .{ .done = .{ .rejected = .{ .replayed = true, .code = code } } },
+            .rejected => |code| return .{ .done = .{ .reply = .{ .rejected = .{ .replayed = true, .code = code } } } },
         }
 
+        if (t.input.incoming != null) {
+            if (!t.recipient.canApply())
+                return .{ .done = .{ .reply = .{ .rejected = .{ .replayed = false, .code = .unknown_session } } } };
+        }
         const rejection: ?mutation_answer.SessionStopRejection = if (!session_id.valid(session)) .invalid_session_reference else if (t.target == null) .unknown_session else null;
         if (rejection) |code| {
             t.answer = .{ .accepted = false };
@@ -1876,7 +1855,11 @@ pub const StopSession = struct {
         t.answer = .{ .accepted = true };
         const selection = SessionStopSelection{ .selected_turn_id = if (t.turn) |open| open.turn_id.get() else null, .admission_cutoff = found.admission_cutoff };
         const stop_position = try positions.take(1);
-        const seq = try queueStop(r, key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = found.owed_cause != null, .action_cutoff = found.action_cutoff });
+        const local_key = if (t.input.incoming) |mail| local: {
+            try queueCommand(r, key, kind, session, &t.input.digest, null, null, &t.answer, .{});
+            break :local mail.local_key.slice();
+        } else key;
+        const seq = try queueStop(r, local_key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = t.input.incoming != null, .action_cutoff = found.action_cutoff });
         if (selection.selected_turn_id) |turn| positions.event(.{ .turn_selected = .{ .turn = turn } });
         positions.event(.{ .inputs_taken = .{ .through = selection.admission_cutoff, .next = null } });
         if (t.input.archive) {
@@ -1889,40 +1872,14 @@ pub const StopSession = struct {
         t.reply = .{ .accepted = .{ .replayed = false, .selection = selection, .completion = .completed, .interrupted_operation_id = null } };
         if (t.turn) |open| {
             if (open.running) {
-                try interrupt_operation.queue(r, .{ .operation_id = open.operation_id.get(), .command_key = key, .session = head.* });
+                try interrupt_operation.queue(r, .{ .operation_id = open.operation_id.get(), .command_key = local_key, .session = head.* });
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
-        if (found.has_children) {
-            try turn_domain.queueOwedLevel(r, &head.ref, stop_position, found.unowed_children);
-            return t.readDescendants(r);
-        }
-        return t.afterTree(r);
-    }
-
-    fn readDescendants(t: *StopSession, r: *transition.Round(StopSession)) transition.Next(StopSession) {
-        t.walk = .{ .descendants = .{} };
-        r.read(turn_domain.unowed_descendants, .{ .stopper = t.input.session }, &t.walk.descendants);
-        return .{ .round = .tree };
-    }
-
-    fn oweDescendants(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
-        const found = &t.target.?;
-        const page = t.walk.descendants;
-        if (page.len == 0) return t.afterTree(r);
-        const stop_position = (try r.positions(found.session)).firstTaken();
-        for (page.slice()) |row| try turn_domain.queueOwedStop(r, &found.session.ref, stop_position, row.session);
-        if (page.len < turn_domain.descendant_page) return t.afterTree(r);
-        return t.readDescendants(r);
-    }
-
-    fn afterTree(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
-        const found = &t.target.?;
-        if (found.owed_cause != null) r.write(settle_owed_stop, .{ .session = &found.session.ref });
+        peer.propagate(r, &head.ref, found.created_seq.get(), stop_position, found.child_count, t.input.incoming);
         if (found.cancellable != 0) {
             content_domain.lookup(r, &t.cancellation);
-            t.walk = .{ .cancel = .{} };
-            r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.walk.cancel);
+            r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.cancellations);
             return .{ .round = .cancel };
         }
         return t.finish(r);
@@ -1930,7 +1887,7 @@ pub const StopSession = struct {
 
     fn cancelPage(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
         const target = &t.target.?;
-        const chunk = &t.walk.cancel;
+        const chunk = &t.cancellations;
         if (chunk.len != 0) {
             switch (chunk.len) {
                 inline 1...cancel_chunk => |n| {
@@ -1970,9 +1927,56 @@ pub const StopSession = struct {
         return .commit;
     }
 
+    pub fn announced(t: *const StopSession) ?store_core.Announcement {
+        if (t.input.incoming != null or (t.target != null and t.target.?.child_count != 0)) return .peer;
+        return null;
+    }
+
     pub fn committed(t: *const StopSession) Result {
         if (t.reply == .accepted) if (t.trace) |trace| trace.mark(.durable_acceptance);
-        return t.reply;
+        return .{ .reply = t.reply };
+    }
+};
+
+pub const AcknowledgeDelivery = struct {
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .evidence = .{.always} });
+    pub const round_budget = 2;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = null;
+    pub const Input = *const peer.Envelope;
+    pub const Result = bool;
+    pub const Ordinary = store_core.Ordinary.none;
+    pub const Guards = error{};
+    pub const Declined = error{};
+
+    input: Input,
+    receipt: saved_command.Result = null,
+    target: peer.Evidence = undefined,
+
+    pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
+        const mail = t.input;
+        if (ran == null) {
+            lookupCommand(r, mail.key.slice(), &t.receipt);
+            peer.checkTarget(r, mail, &t.target);
+            return .{ .round = .evidence };
+        }
+        const accepted = switch (try classify(mutation_answer.SessionStopRejection, &t.receipt, .session_stop, mail.target(), &mail.digest())) {
+            .accepted => true,
+            .fresh => if (t.target.canApply()) return .{ .done = false } else false,
+            .conflict, .rejected => return error.CorruptStore,
+        };
+        peer.record(r, mail, accepted, t.target.present);
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+        return .commit;
+    }
+
+    pub fn announced(_: *const AcknowledgeDelivery) ?store_core.Announcement {
+        return .peer;
+    }
+
+    pub fn committed(_: *const AcknowledgeDelivery) Result {
+        return true;
     }
 };
 
@@ -2033,15 +2037,22 @@ pub const ArchiveSession = struct {
             .stop => |*stop| return switch (try stop.step(r, ran)) {
                 .round => |at| .{ .round = at },
                 .commit => .commit,
-                .done => |reply| .{ .done = archiveReply(reply) },
+                .done => |reply| .{ .done = archiveReply(reply.reply) },
             },
             .restore => |*restore| return restore.step(r, ran),
         }
     }
 
+    pub fn announced(t: *const ArchiveSession) ?store_core.Announcement {
+        return switch (t.way) {
+            .stop => |*stop| stop.announced(),
+            .restore => null,
+        };
+    }
+
     pub fn committed(t: *const ArchiveSession) Result {
         return switch (t.way) {
-            .stop => |*stop| archiveReply(stop.committed()),
+            .stop => |*stop| archiveReply(stop.committed().reply),
             .restore => |*restore| restore.committed(),
         };
     }

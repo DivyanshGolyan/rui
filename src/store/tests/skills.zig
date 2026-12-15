@@ -900,33 +900,42 @@ test "inline skills configuration validation borrows one Store-owned plan throug
     }
 }
 
-test "find_tools and the skill tool leave a call whose Session owes a stop to that stop" {
+test "find_tools and the skill tool can settle until the child receives its parent’s Stop" {
     try store_testing.forEachEngine(struct {
+        const Timing = enum { before_receipt, after_receipt };
+
         fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Timing)) |timing| try check(case, timing);
+        }
+
+        fn check(case: *store_testing.Case, timing: Timing) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             var path: [protocol.max_workspace_bytes]u8 = undefined;
-            var create = try completeConfiguration("owed-calls", "", try canonicalCwd(std.testing.io, &path), "model-a");
-            create.configuration.tools = try .of(&.{ "find_tools", "skill" });
+            var create = try completeConfiguration("stop-calls", "", try canonicalCwd(std.testing.io, &path), "model-a");
+            create.configuration.tools = try .of(&.{ "bash", "find_tools", "skill" });
+            create.configuration.loaded_tools = try .of(&.{ "find_tools", "skill" });
             const session = (try storage.configure(&create, .{})).accepted.session;
-            const root = try configureTestSession(&storage, "owed-calls-root");
-            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), session.slice() });
-            try submitTestMessage(&storage, &tmp, "owed-calls-input", "owed-calls-key", session.slice(), "find and invoke");
+            const root = try configureTestSession(&storage, "stop-calls-root");
+            try store_testing.attach(&storage, root.slice(), session.slice());
+            try submitTestMessage(&storage, &tmp, "stop-calls-input", "stop-calls-key", session.slice(), "find and invoke");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const calls = [_]TestingCall{
-                .{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{\\\"words\\\":\\\"skill\\\"}", .decoded_arguments = "{\"words\":\"skill\"}" },
+                .{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{\\\"words\\\":\\\"bash\\\"}", .decoded_arguments = "{\"words\":\"bash\"}" },
                 .{ .item_id = "invoke", .name = "skill", .encoded_call_id = "invoke", .decoded_call_id = "invoke", .encoded_arguments = "{\\\"operation\\\":\\\"reload\\\"}", .decoded_arguments = "{\"operation\":\"reload\"}" },
             };
-            try settleCallsForTesting(&storage, &tmp, model, "owed-calls", &calls);
+            try settleCallsForTesting(&storage, &tmp, model, "stop-calls", &calls);
             const find = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             try std.testing.expect(find.tool == .find_tools);
             var skill = find.binding;
             skill.action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 AND action_id<>?2", .{ find.binding.parent_operation_id, find.binding.action_id });
-            var stop = try completeSessionStop("owed-calls-root-stop", root.slice());
+            var stop = try completeSessionStop("stop-calls-root-stop", root.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            const mail = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings(session.slice(), mail.target());
             const open_sql = "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code IS NULL";
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, open_sql, .{model.operation_id}));
             const revisions = try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()});
@@ -934,14 +943,27 @@ test "find_tools and the skill tool leave a call whose Session owes a stop to th
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             var words: @import("../../find_tools_words.zig").FindTools = .{ .count = 1 };
-            words.words[0] = "skill";
-            try std.testing.expect(!try storage.findTools(find.binding, arena.allocator(), &words, null, .{}));
+            words.words[0] = "bash";
             const invocation: skills_fixture_domain.Capture = .{ .invocation = "a skill's body" };
-            try std.testing.expect(!try storage.settleSkillTool(skill, arena.allocator(), &invocation, .{}));
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, open_sql, .{model.operation_id}));
-            try std.testing.expectEqual(revisions, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()}));
+            switch (timing) {
+                .before_receipt => {
+                    try std.testing.expect(try storage.findTools(find.binding, arena.allocator(), &words, null, .{}));
+                    try std.testing.expect(try storage.settleSkillTool(skill, arena.allocator(), &invocation, .{}));
+                    try std.testing.expectEqual(.applied, storage.receiveStop(&mail, .{}));
+                },
+                .after_receipt => {
+                    try std.testing.expectEqual(.applied, storage.receiveStop(&mail, .{}));
+                    try std.testing.expectError(error.StaleActionAttemptBinding, storage.findTools(find.binding, arena.allocator(), &words, null, .{}));
+                    try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleSkillTool(skill, arena.allocator(), &invocation, .{}));
+                },
+            }
+            const outcome: []const u8 = if (timing == .before_receipt) "succeeded" else "cancelled";
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code=?2", .{ model.operation_id, outcome }));
+            const loads: u64 = @intFromBool(timing == .before_receipt);
+            try std.testing.expectEqual(revisions + loads, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()}));
             const key = try std.fmt.allocPrint(arena.allocator(), "rui.core/find_tools/{d}", .{find.binding.action_id});
-            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{key}));
+            try std.testing.expectEqual(loads, try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{key}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);

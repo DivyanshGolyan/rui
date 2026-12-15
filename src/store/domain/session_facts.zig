@@ -126,7 +126,6 @@ pub const session_facts = rsql.Read(.{
 const readiness_inputs = [_]rsql.Input{
     .{ .table = "admission" },
     .{ .table = "command" },
-    .{ .table = "session_inbox" },
     .{ .table = "action_operation" },
     .{ .table = "action_stop" },
     .{ .table = "session", .columns = &.{ "provider", "import_id", "import_sealed_at", "head" } },
@@ -141,7 +140,6 @@ pub fn movesReadiness(comptime sql: []const u8) bool {
 
 const control_inputs = [_]rsql.Input{
     .{ .table = "command", .columns = &.{ "session_ref", "admission_cutoff", "action_cutoff", "selected_turn_id" } },
-    .{ .table = "session_inbox" },
     .{ .table = "action_stop" },
     .{ .table = "action_operation", .columns = &.{ "resolution_code", "resolved_at" } },
     .{ .table = "model_call", .columns = &.{ "turn_id", "attempt_ordinal", "resolution_code", "interrupted_by_command_key" } },
@@ -155,7 +153,7 @@ test "only writes to what a dispatch handoff reads, an attempted Action's or mod
     const cases = [_]struct { sql: []const u8, moves: bool }{
         .{ .sql = "INSERT INTO command(command_key,session_ref,admission_cutoff) VALUES(?1,@session(?2),?3)", .moves = true },
         .{ .sql = "INSERT INTO command(command_key,kind,action_id) VALUES(?1,?2,?3)", .moves = false },
-        .{ .sql = "INSERT INTO session_inbox(inbox_id,target_ref,kind) VALUES(?1,?2,?3)", .moves = true },
+        .{ .sql = "INSERT INTO session_inbox(inbox_id,target_ref,kind) VALUES(?1,?2,?3)", .moves = false },
         .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES(?1,?2,?3)", .moves = true },
         .{ .sql = "UPDATE action_operation SET resolution_code=?2,resolved_at=@now WHERE action_id=?1", .moves = true },
         .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = false },
@@ -195,7 +193,7 @@ test "only writes to what a Session's readiness reads move it" {
         .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = true },
         .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = true },
         .{ .sql = "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)", .moves = true },
-        .{ .sql = "UPDATE session_inbox SET applied_at=1 WHERE target_ref=?1 AND applied_at=0", .moves = true },
+        .{ .sql = "UPDATE session_inbox SET applied_at=1 WHERE target_ref=?1 AND applied_at=0", .moves = false },
         .{ .sql = "UPDATE session SET provider=?2 WHERE session_ref=@session(?1)", .moves = true },
         .{ .sql = "UPDATE session SET updated_at=?2,label=label WHERE session_ref=@session(?1)", .moves = false },
         .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1", .moves = true },
