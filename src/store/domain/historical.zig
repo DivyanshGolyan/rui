@@ -2031,8 +2031,8 @@ const Page = struct {
         while (end < page.results_prefetched and page.result_positions[end] == position) end += 1;
         page.results_next = start;
         page.results_end = end;
-        const items = if (end > start) page.results[start].items else null;
-        page.results_complete = items != null and end - start == items.?;
+        const exhausted = page.results_prefetched < result_batch or end < page.results_prefetched;
+        page.results_complete = end > start and exhausted;
     }
 
     fn store(page: *Page, comptime side: Side, row: anytype, out: anytype) void {
