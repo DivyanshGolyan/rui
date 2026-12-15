@@ -3313,19 +3313,25 @@ fn admitRetryAttempt(
     scanned: *bool,
     due_ms: *?u64,
 ) execution_turn.Admission {
-    if (!coverNextCall(run)) return .retry_later;
-    const token = run.custody.reserve() orelse return .no_work;
-    const admitted = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
-        run.custody.releaseUnused(token) catch unreachable;
+    const lanes = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating));
+    var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
+    var width: usize = 0;
+    while (width < lanes) : (width += 1) {
+        if (!coverNextCall(run)) break;
+        tokens[width] = run.custody.reserve() orelse break;
+    }
+    if (width == 0) return if (lanes != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
+    var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
+    const admitted = run.shared.store.admitRetries(active, run.shared.probes.storeFaults(.attempt_admission), due_ms, admissions[0..width]) catch |err| {
+        for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("retry Attempt admission", err);
         return .retry_later;
     };
-    scanned.* = admitted == null;
-    var admission = admitted orelse {
-        run.custody.releaseUnused(token) catch unreachable;
-        return .no_work;
-    };
-    return beginAdmittedAttempt(run, token, &admission, preparation);
+    for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
+    scanned.* = admitted == 0;
+    if (admitted == 0) return .no_work;
+    for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation);
+    return .admitted;
 }
 
 fn beginAdmittedAttempt(

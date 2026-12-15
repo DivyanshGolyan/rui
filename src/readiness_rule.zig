@@ -145,7 +145,9 @@ pub fn readiness(session: Session, work: Work) ready_set.Readiness {
     out.declined = work.declined;
     if (turn.current) |current| if (current.resolution == .unresolved) {
         out.retrying = current.retry_due_at_ms != null;
-        out.retry_waiting = !retry_policy.isFinal(current.attempt_ordinal) and (current.retry_due_at_ms orelse 0) > 0;
+        if (current.retry_due_at_ms) |due| if (!retry_policy.isFinal(current.attempt_ordinal)) {
+            out.retry_open = .{ .operation = turn.operation, .due_at_ms = due };
+        };
     };
     return out;
 }
@@ -355,7 +357,7 @@ test "an unresolved current Operation retries, and waits for a scheduled retry w
         turn.current.?.attempt_ordinal = case.attempt;
         const found = readiness(withTurn(turn), .{});
         try std.testing.expectEqual(case.retrying, found.retrying);
-        try std.testing.expectEqual(case.waiting, found.retry_waiting);
+        try std.testing.expectEqual(case.waiting, if (found.retry_open) |wait| wait.due_at_ms > 0 else false);
     }
     var foreign = openTurn(.unresolved);
     foreign.current.?.own = false;

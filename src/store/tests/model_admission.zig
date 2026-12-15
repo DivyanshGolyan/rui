@@ -1161,8 +1161,8 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try std.testing.expect(found[2].?.continuation != null and found[2].?.message == null);
             try std.testing.expect(found[3].?.open_turn_message != null and found[3].?.message != null and found[3].?.continuation == null);
             try std.testing.expect(found[4].?.declined != null and found[5].?.declined == null);
-            try std.testing.expect(found[6].?.retrying and !found[6].?.retry_waiting);
-            try std.testing.expect(found[7].?.retrying and found[7].?.retry_waiting);
+            try std.testing.expect(found[6].?.retrying and (if (found[6].?.retry_open) |wait| wait.due_at_ms == 0 else true));
+            try std.testing.expect(found[7].?.retrying and found[7].?.retry_open.?.due_at_ms > 0);
             try std.testing.expect(found[8].?.message == null and found[8].?.actions.get(.bash) == null);
             try std.testing.expect(found[9].?.message == null and found[9].?.actions.get(.bash) == null);
             try std.testing.expect(found[10].?.message == null);
