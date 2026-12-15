@@ -1482,7 +1482,7 @@ test "a Bash cohort admits the calls one-at-a-time admission admits and leaves t
                 if (!case.rerun and !deleted and leg.entries == 0) {
                     const shape = Shape.snapshot(&storage).since(before);
                     try std.testing.expectEqual(generation + 1, storage.commitGeneration());
-                    if (case.engine == .mysql) try std.testing.expectEqual(3, shape.queries) else try std.testing.expectEqual(2, shape.access_passes);
+                    if (case.engine == .mysql) try std.testing.expectEqual(2, shape.queries) else try std.testing.expectEqual(2, shape.access_passes);
                 }
                 var any = false;
                 for (admissions.answered(), admissions.outs) |answer, input| {
