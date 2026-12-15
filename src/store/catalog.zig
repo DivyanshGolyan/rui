@@ -724,7 +724,6 @@ const written_tables = blk: {
                 references("target_ref", "session", session_reference),
                 references("source_ref", "session", session_reference),
             },
-            .owner = "target_ref",
         },
         .{
             .name = "model_call",
