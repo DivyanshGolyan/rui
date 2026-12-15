@@ -146,35 +146,41 @@ test "tool continuation selection leaves a ready Turn with queued input to messa
     }.run);
 }
 
-test "a continuation a survey found waiting is admitted before one that became ready after that survey, whatever their Store keys" {
+test "continuations are admitted in the order surveys found them ready, and by Store key when found together or after a rebuild" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ true, false }) |survey_between| try admitInOrder(case, survey_between);
+        }
+
+        fn admitInOrder(case: *store_testing.Case, survey_between: bool) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
-            const later_session = try configureTestSessionAsk(&storage, "later-config");
-            const waiting_session = try configureTestSessionAsk(&storage, "waiting-config");
-            try submitTestMessage(&storage, &tmp, "later-start", "later-start", later_session.slice(), "start");
-            const later = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try submitTestMessage(&storage, &tmp, "waiting-start", "waiting-start", waiting_session.slice(), "start");
-            const waiting = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try std.testing.expect(later.operation_id < waiting.operation_id);
+            const lower_session = try configureTestSessionAsk(&storage, "lower-config");
+            const higher_session = try configureTestSessionAsk(&storage, "higher-config");
+            try submitTestMessage(&storage, &tmp, "lower-start", "lower-start", lower_session.slice(), "start");
+            const lower = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try submitTestMessage(&storage, &tmp, "higher-start", "higher-start", higher_session.slice(), "start");
+            const higher = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expect(lower.operation_id < higher.operation_id);
 
-            try settleCallsForTesting(&storage, &tmp, waiting, "waiting-output", &calls);
-            _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-            try settleCallsForTesting(&storage, &tmp, later, "later-output", &calls);
+            try settleCallsForTesting(&storage, &tmp, higher, "higher-output", &calls);
+            if (survey_between) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            try settleCallsForTesting(&storage, &tmp, lower, "lower-output", &calls);
             _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
 
             const first = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
             const second = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+            try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
             const order = [2]u64{ first.turn_id, second.turn_id };
-            if (case.rerun) {
-                try std.testing.expect(order[0] != order[1]);
-                try std.testing.expect(order[0] == waiting.turn_id or order[1] == waiting.turn_id);
-            } else try std.testing.expectEqual([2]u64{ waiting.turn_id, later.turn_id }, order);
+            const by_key = [2]u64{ lower.turn_id, higher.turn_id };
+            const by_arrival = [2]u64{ higher.turn_id, lower.turn_id };
+            if (!survey_between) return std.testing.expectEqual(by_key, order);
+            if (!case.rerun) return std.testing.expectEqual(by_arrival, order);
+            if (!std.meta.eql(order, by_key)) try std.testing.expectEqual(by_arrival, order);
         }
     }.run);
 }
