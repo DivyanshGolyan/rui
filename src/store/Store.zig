@@ -1961,6 +1961,17 @@ pub const Store = struct {
         }
     };
 
+    pub fn bashDemand(self: *Store, capacity: action_domain.Capacity, most: usize) usize {
+        return self.queue().run(bashDemandHeld, .{ self, capacity, most }) catch @min(most, 1);
+    }
+
+    fn bashDemandHeld(self: *Store, capacity: action_domain.Capacity, most: usize) error{}!usize {
+        const ready = &self.identities().ready;
+        if (!ready.current(self.recordedGeneration())) return @min(most, 1);
+        var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
+        return ready.oldestBash(capacity, picks[0..@min(most, picks.len)]).len;
+    }
+
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         std.debug.assert(admissions.outs.len != 0 and admissions.outs.len <= transition.cohort_max);
         return self.queue().write(admitBashWatched, .{ self, capacity, timeout_ms, faults, admissions });
@@ -1970,10 +1981,12 @@ pub const Store = struct {
         for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
         try action_domain.validateTimeout(timeout_ms);
         if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
-        try self.admitBashHeld(capacity, timeout_ms, faults, admissions);
+        const held = self.admitBashHeld(capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
-            answer.* = self.bashWatchedFrom(out, try answer.*);
+            const result = answer.* catch continue;
+            answer.* = self.bashWatchedFrom(out, result);
         }
+        return held;
     }
 
     fn bashWatchedFrom(self: *Store, out: *ActionExecutionInput, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
@@ -2019,19 +2032,30 @@ pub const Store = struct {
             };
             const selected = try Group.run(entry, inputs[0..run.len], &answers, options);
             var missed: usize = 0;
+            var failure: ?anyerror = null;
             for (selected.slice()) |i| {
                 const at = free[i];
                 switch (answers[i].verdict) {
                     .deferred => unreachable,
-                    .committed => |launch| admissions.answers[at] = try launch.admit(inputs[i], admissions.outs[at]),
+                    .committed => |launch| admissions.answers[at] = launch.admit(inputs[i], admissions.outs[at]) catch |err| failed: {
+                        failure = failure orelse err;
+                        break :failed err;
+                    },
                     .declined => {},
-                    .failed => |err| return err,
+                    .failed => |err| {
+                        switch (err) {
+                            error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
+                            else => admissions.answers[at] = err,
+                        }
+                        failure = failure orelse err;
+                    },
                     .gone => {
                         free[missed] = at;
                         missed += 1;
                     },
                 }
             }
+            if (failure) |err| return err;
             if (missed == 0 or surveyed or !ready.trusted()) return;
             for (free[selected.len..free_len]) |at| {
                 free[missed] = at;
