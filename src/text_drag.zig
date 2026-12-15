@@ -29,7 +29,7 @@ pub const Range = struct {
     }
 
     pub fn covers(self: Range, spot: Spot) bool {
-        return if (spot.start == spot.end) self.from < spot.start and spot.start < self.to else spot.start < self.to and spot.end > self.from;
+        return @max(self.from, spot.start) < @min(self.to, spot.end);
     }
 };
 
@@ -181,11 +181,11 @@ test "the head follows the edge row only when the pane scrolled under a held edg
     try std.testing.expectEqual(Edge.none, gesture.behind(.{ .offset = 3 }));
 }
 
-test "a range covers the characters and points between its ends" {
+test "a range covers overlapping characters but no insertion points" {
     const range: Range = .of(.{ .start = 8, .end = 9 }, .point(4));
     try std.testing.expectEqual(Range{ .from = 4, .to = 9 }, range);
     try std.testing.expect(range.covers(.{ .start = 4, .end = 5 }));
-    try std.testing.expect(range.covers(.point(6)));
-    try std.testing.expect(!range.covers(.point(4)));
+    for (3..11) |at| try std.testing.expect(!range.covers(.point(at)));
+    try std.testing.expect(!(Range.of(.point(6), .point(6))).covers(.{ .start = 5, .end = 8 }));
     try std.testing.expect(!range.covers(.{ .start = 9, .end = 10 }));
 }

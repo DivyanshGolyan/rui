@@ -957,7 +957,7 @@ test "DocumentView semantic selection keeps authored indentation and marks while
         const held = try h.frame();
         var mask: [16]u8 = undefined;
         try std.testing.expectEqualStrings("................", Harness.reversed(held, 1, &mask));
-        try std.testing.expectEqualStrings("..##############", Harness.reversed(held, 2, &mask));
+        try std.testing.expectEqualStrings("..########......", Harness.reversed(held, 2, &mask));
         try std.testing.expectEqualStrings("..########......", Harness.reversed(held, 3, &mask));
         try std.testing.expectEqualStrings("................", Harness.reversed(held, 4, &mask));
         try h.send(.release, end[0], end[1]);
