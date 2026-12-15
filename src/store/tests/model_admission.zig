@@ -146,6 +146,45 @@ test "tool continuation selection leaves a ready Turn with queued input to messa
     }.run);
 }
 
+test "continuations are admitted in the order surveys found them ready, and by Store key when found together or after a rebuild" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ true, false }) |survey_between| try admitInOrder(case, survey_between);
+        }
+
+        fn admitInOrder(case: *store_testing.Case, survey_between: bool) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+            const lower_session = try configureTestSessionAsk(&storage, "lower-config");
+            const higher_session = try configureTestSessionAsk(&storage, "higher-config");
+            try submitTestMessage(&storage, &tmp, "lower-start", "lower-start", lower_session.slice(), "start");
+            const lower = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try submitTestMessage(&storage, &tmp, "higher-start", "higher-start", higher_session.slice(), "start");
+            const higher = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expect(lower.operation_id < higher.operation_id);
+
+            try settleCallsForTesting(&storage, &tmp, higher, "higher-output", &calls);
+            if (survey_between) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            try settleCallsForTesting(&storage, &tmp, lower, "lower-output", &calls);
+            _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+
+            const first = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+            const second = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+            try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
+            const order = [2]u64{ first.turn_id, second.turn_id };
+            const by_key = [2]u64{ lower.turn_id, higher.turn_id };
+            const by_arrival = [2]u64{ higher.turn_id, lower.turn_id };
+            if (!survey_between) return std.testing.expectEqual(by_key, order);
+            if (!case.rerun) return std.testing.expectEqual(by_arrival, order);
+            if (!std.meta.eql(order, by_key)) try std.testing.expectEqual(by_arrival, order);
+        }
+    }.run);
+}
+
 test "each transition that lets a Turn continue without input makes it selectable" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -2592,6 +2631,12 @@ const DeferredAdmission = struct {
                 try std.testing.expect(preparation.phase != .idle);
                 try std.testing.expectEqualStrings(owner.slice(), &preparation.read.session);
             }
+            const generation = storage.commitGeneration();
+            const ready = preparation.pendingReady();
+            const advanced = try storage.advanceModelAdmissionReads(preparation);
+            try std.testing.expectEqual(!ready, advanced);
+            try std.testing.expectEqual(generation, storage.commitGeneration());
+            if (advanced) continue;
             const count = try storage.admitModels(kind, .{}, null, preparation, &out);
             if (count == 0) {
                 try std.testing.expect(preparation.pending());

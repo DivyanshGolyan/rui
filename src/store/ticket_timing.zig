@@ -25,6 +25,7 @@ pub const Probe = struct {
     }
 
     pub fn ask(self: *Probe, io: std.Io, query_ns: u64, trips: u64) void {
+        if (self.group != null) return;
         self.group = .{ .group_open_ns = self.opened_ns, .ticket_asked_ns = now(io), .other_query_ns = query_ns, .other_queries = trips };
     }
 
@@ -45,13 +46,16 @@ pub const Probe = struct {
     }
 };
 
-test "ticket query counters exclude work before the ask and reset between groups" {
+test "ticket query counters start at the group's first ask, exclude work before it and reset between groups" {
     const io = std.testing.io;
     var probe: Probe = .{};
     probe.begin(io);
     probe.request(io, 10, 1);
     try std.testing.expect(probe.group == null);
     probe.ask(io, 100, 7);
+    const first = probe.group.?.ticket_asked_ns;
+    probe.ask(io, 120, 8);
+    try std.testing.expectEqual(first, probe.group.?.ticket_asked_ns);
     probe.request(io, 150, 9);
     probe.mark(io, .commit_sent_ns);
     probe.mark(io, .commit_reply_ns);

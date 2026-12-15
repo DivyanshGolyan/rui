@@ -172,6 +172,20 @@ pub const Engine = union(Kind) {
         }
     }
 
+    pub inline fn guardRows(e: *Engine, comptime relation: []const u8, rows: u64) bool {
+        return switch (e.*) {
+            .sqlite => false,
+            .mysql => |*s| s.guardRows(relation, rows),
+        };
+    }
+
+    pub inline fn stepRowGuard(e: *Engine) Failure!bool {
+        return switch (e.*) {
+            .sqlite => unreachable,
+            .mysql => |*s| s.stepRowGuard(),
+        };
+    }
+
     pub inline fn keepCommitOut(e: *Engine) void {
         switch (e.*) {
             .sqlite => {},
@@ -183,6 +197,13 @@ pub const Engine = union(Kind) {
         return switch (e.*) {
             .sqlite => false,
             .mysql => |*s| s.commitKeptOut(),
+        };
+    }
+
+    pub inline fn commitFits(e: *const Engine) bool {
+        return switch (e.*) {
+            .sqlite => true,
+            .mysql => |*s| s.commitFits(),
         };
     }
 

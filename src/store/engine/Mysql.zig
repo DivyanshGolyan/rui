@@ -432,11 +432,28 @@ const fence_guard = "DO JSON_EXTRACT(IF(ROW_COUNT()=1,'1',''),'$');";
 const guard_refused: u16 = 3141;
 
 fn stepFenceGuard(self: *Mysql) Failure!void {
+    _ = try self.stepRowGuard();
+}
+
+// MySQL: the same guard after a write stops the message, COMMIT included, at a row count the Host would
+// refuse, and leaves the transaction open.
+pub fn guardRows(self: *Mysql, comptime relation: []const u8, rows: u64) bool {
+    const s = self.state;
+    if (s.failure != null or s.long_query) return false;
+    var text: [64]u8 = undefined;
+    const guard = std.fmt.bufPrint(&text, "DO JSON_EXTRACT(IF(ROW_COUNT()" ++ relation ++ "{d},'1',''),'$');", .{rows}) catch unreachable;
+    if (guard.len + 1 > s.connection.batchRoom()) return false;
+    s.connection.batch().writeAll(guard) catch return false;
+    return true;
+}
+
+pub fn stepRowGuard(self: *Mysql) Failure!bool {
     switch (try self.next()) {
-        .ok => {},
+        .ok => return true,
         .err => |err| {
             const failed = self.serverError(err);
             if (err.code != guard_refused) return failed;
+            return false;
         },
         else => return error.CorruptStore,
     }
@@ -872,6 +889,10 @@ pub fn appendCommit(self: *Mysql) bool {
     s.inline_commit = .buffered;
     s.entries_bound +|= 1;
     return true;
+}
+
+pub fn commitFits(self: *const Mysql) bool {
+    return fence_bytes + 8 <= self.state.connection.batchRoom();
 }
 
 pub fn markTail(self: *Mysql) void {

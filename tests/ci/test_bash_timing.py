@@ -79,7 +79,7 @@ class BashTiming(unittest.TestCase):
         self.assertEqual(result['slot']['incomplete'], 1)
         self.assertIsNone(result['slot']['fraction'])
 
-    def test_slot_and_queue_use_window_boundaries(self):
+    def test_slot_and_queue_use_window_boundaries_and_lanes_overlap(self):
         self.ids = {'warmup': 1, 'drain': 2, 'answer': 3}
         self.window.all_bash.update(('warmup', 'drain'))
         lines = [event(1, 'bash_prepare_start', 900), event(1, 'bash_handoff_committed', 1200),
@@ -98,8 +98,8 @@ class BashTiming(unittest.TestCase):
         lines += [event(3, 'bash_prepare_start', 1100), event(3, 'bash_handoff_committed', 1800)]
         slot = summarize(lines, self.window, self.ids)['slot']
         self.assertEqual(slot['overlaps'], 2)
-        self.assertEqual(slot['observed_fraction'], 1)
-        self.assertIsNone(slot['fraction'])
+        self.assertEqual(slot['fraction'], 1)
+        self.assertEqual(slot['mean_busy'], 1.2)
 
     def test_admission_uses_the_next_operation_and_excludes_partial_or_reversed_spans(self):
         lines = self.call(1, 1100) + self.call(2, 1200)
@@ -140,6 +140,22 @@ class BashTiming(unittest.TestCase):
         for bad in (lines[1:], lines + [lines[0]], lines + [event(1, 'bash_no_credit', 998)],
                     lines + [event(2, 'bash_parked', 900)]):
             self.assertIsNone(summarize(bad, self.window, self.ids)['selection'])
+
+    def test_pending_time_splits_by_the_share_of_busy_lanes_parked(self):
+        self.ids = {'parked': 1, 'direct': 2, 'waiting': 3}
+        self.window.all_bash.update(self.ids)
+        def launch(op, reason, *marks):
+            names = ('model_settlement_committed', 'bash_prepare_start', 'bash_prepared',
+                     'bash_durable', 'bash_handoff_committed')
+            return [event(op, reason, marks[0])] + [event(op, name, at) for name, at in zip(names, marks)]
+        lines = (launch(1, 'bash_direct', 998, 1000, 1001, 1006, 1010)
+                 + [event(1, 'bash_parked', 1002), event(1, 'bash_ticket_ready', 1004)]
+                 + launch(2, 'bash_direct', 999, 1001, 1002, 1003, 1008)
+                 + launch(3, 'bash_no_credit', 1000, 1012, 1013, 1014, 1015))
+        result = summarize(lines, self.window, self.ids)['selection']
+        self.assertEqual(result['parked_seconds'], dict(before_ready=.001, after_ready=.001))
+        self.assertEqual(result['pending_seconds'], dict(parked=.002, other_busy=.009, unoccupied=.002))
+        self.assertEqual(result['peak_pending'], 2)
 
     def test_group_wait_weights_only_parked_time_and_preserves_full_intervals(self):
         self.ids = {'warm': 1, 'fast': 2, 'slow': 3}

@@ -61,29 +61,45 @@ pub const Registry = struct {
         return earliest;
     }
 
+    const Targets = struct {
+        current: []const *Server,
+        fallback: ?*Server = null,
+        retired: ?*Server,
+
+        fn next(self: *Targets) ?*Server {
+            if (self.fallback) |old| {
+                self.fallback = null;
+                return old;
+            }
+            if (self.current.len != 0) {
+                const server = self.current[0];
+                self.current = self.current[1..];
+                self.fallback = server.fallback;
+                return server;
+            }
+            while (self.retired) |server| {
+                self.retired = server.next_retired;
+                if (server.pins != 0) return server;
+            }
+            return null;
+        }
+    };
+
+    fn targets(self: *const Registry) Targets {
+        return .{ .current = self.slice(), .retired = self.retired };
+    }
+
     pub fn pollCapacity(self: *const Registry) usize {
         var count: usize = 0;
-        for (self.slice()) |server| {
-            count += @intFromBool(server.transport == .stdio);
-            if (server.fallback) |old| count += @intFromBool(old.transport == .stdio);
-        }
-        var retired = self.retired;
-        while (retired) |server| : (retired = server.next_retired) {
-            if (server.pins != 0) count += @intFromBool(server.transport == .stdio);
-        }
+        var it = self.targets();
+        while (it.next()) |server| count += @intFromBool(server.transport == .stdio);
         return count * pollfds_per_child;
     }
 
     pub fn pollfds(self: *const Registry, fds: []std.posix.pollfd) []std.posix.pollfd {
         var polled: usize = 0;
-        for (self.slice()) |server| {
-            polled += appendPollfds(server, fds[polled..]);
-            if (server.fallback) |old| polled += appendPollfds(old, fds[polled..]);
-        }
-        var retired = self.retired;
-        while (retired) |server| : (retired = server.next_retired) {
-            if (server.pins != 0) polled += appendPollfds(server, fds[polled..]);
-        }
+        var it = self.targets();
+        while (it.next()) |server| polled += appendPollfds(server, fds[polled..]);
         return fds[0..polled];
     }
 
@@ -497,14 +513,8 @@ pub const Connections = struct {
 
     pub fn nextRefresh(self: Connections) ?Refresh {
         if (self.live) |live| {
-            for (live.slice()) |server| {
-                if (self.refreshFor(server)) |refresh| return refresh;
-                if (server.fallback) |old| if (self.refreshFor(old)) |refresh| return refresh;
-            }
-            var retired = live.retired;
-            while (retired) |server| : (retired = server.next_retired) {
-                if (server.pins != 0) if (self.refreshFor(server)) |refresh| return refresh;
-            }
+            var it = live.targets();
+            while (it.next()) |server| if (self.refreshFor(server)) |refresh| return refresh;
         } else for (self.servers) |*server| if (self.refreshFor(server)) |refresh| return refresh;
         return null;
     }
@@ -739,4 +749,58 @@ test "MCP startup assigns every HTTP endpoint a transport across complete and pa
             if (index != 0) try std.testing.expectEqual(index % http.max_endpoints == 0, transport != connections.clientFor(index - 1));
         }
     }
+}
+
+test "live MCP polling reserves stdio slots and emits connected children in registry order until unpinned" {
+    const argv = [_:null]?[*:0]const u8{"/bin/cat"};
+    const envp = [_:null]?[*:0]const u8{};
+    var children: [3]Server = @splat(.{ .background_after_ms = null, .transport = .{ .stdio = .{ .launch = undefined } } });
+    defer for (&children) |*server| {
+        if (server.transport.stdio.connection) |connection| connection.deinit();
+    };
+    for (&children) |*server| {
+        server.transport.stdio.connection = try Connection.start(std.testing.allocator, .{ .generation = 1, .argv = &argv, .envp = &envp, .client = client }, 0);
+    }
+    children[0].fallback = &children[1];
+    var idle: Server = .{ .background_after_ms = null, .transport = .{ .stdio = .{ .launch = undefined } } };
+    var web: Server = .{ .background_after_ms = null, .next_retired = &children[2] };
+    var http_target: Server = .{ .background_after_ms = null };
+    var entries = [_]*Server{ &children[0], &http_target, &idle };
+    const registry: Registry = .{ .entries = &entries, .len = entries.len, .retired = &web };
+    _ = children[2].pin();
+    var fds: [4 * pollfds_per_child]std.posix.pollfd = undefined;
+    for ([_]usize{ 3, 2 }) |connected| {
+        try std.testing.expectEqual((connected + 1) * pollfds_per_child, registry.pollCapacity());
+        const actual = registry.pollfds(fds[0..registry.pollCapacity()]);
+        try std.testing.expectEqual(connected * pollfds_per_child, actual.len);
+        for (children[0..connected], 0..) |*server, i| {
+            for (server.pollfds(), 0..) |expected, j| try std.testing.expectEqual(expected.fd, actual[i * pollfds_per_child + j].fd);
+        }
+        if (connected == 3) children[2].release();
+    }
+}
+
+test "live MCP refresh visits each current and fallback before pinned retirees and preserves skipped requests" {
+    var signed: [5]Server.SignedIn = undefined;
+    var servers: [5]Server = @splat(.{ .background_after_ms = null });
+    for (&servers, &signed) |*server, *auth| {
+        auth.state = .{ .refresh = 1 };
+        server.transport.http.sign_in = auth;
+    }
+    servers[0].fallback = &servers[1];
+    servers[3].next_retired = servers[4].pin();
+    defer servers[4].release();
+    var entries = [_]*Server{ &servers[0], &servers[2] };
+    var registry: Registry = .{ .entries = &entries, .len = entries.len, .retired = &servers[3] };
+    var connections: Connections = .{ .servers = &servers, .live = &registry };
+    for ([_]usize{ 0, 1, 2, 4 }) |i| {
+        const refresh = connections.nextRefresh().?;
+        defer refresh.server.release();
+        try std.testing.expectEqual(&servers[i], refresh.server);
+    }
+    try std.testing.expect(connections.nextRefresh() == null);
+    connections.live = null;
+    const remaining = connections.nextRefresh().?;
+    defer remaining.server.release();
+    try std.testing.expectEqual(&servers[3], remaining.server);
 }

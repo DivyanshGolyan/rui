@@ -551,7 +551,8 @@ class HeldRefusalEndpoint(HeldChoiceEndpoint):
 
 
 class RouteRefusalReplies(dict):
-    def __init__(self):
+    def __init__(self, failure):
+        self.failure = failure
         super().__init__()
         self.release = threading.Event()
         self.calls = {}
@@ -568,7 +569,7 @@ class RouteRefusalReplies(dict):
                 return fixture.sse_tool_calls("matrix-seed", [("start_agent", "seed", json.dumps(args))])
             return answer("matrix-parent")
         if text == "refused route":
-            return fixture.ResponseSpec(b'{"error":{"code":"model_not_found","message":"No such model."}}', {}, 404), self.release
+            return self.failure, self.release
         if "Refresh model availability with list_models" in text:
             if self.calls[text] == 1:
                 calls = []
@@ -598,7 +599,14 @@ class RouteRefusalReplies(dict):
 
 
 def refused_child_routes():
-    replies = RouteRefusalReplies()
+    error = {"code": "model_not_found", "message": "No such model."}
+    refusal_routes(fixture.ResponseSpec(json.dumps({"error": error}).encode(), {}, 404))
+    event = {"type": "response.failed", "response": {"status": "failed", "error": error}}
+    refusal_routes(f"data: {json.dumps(event)}\n\n".encode())
+
+
+def refusal_routes(failure):
+    replies = RouteRefusalReplies(failure)
     ready = {}
     preset = 'presets.refused={"model":"gpt-6-luna","connection":"alpha"}'
 

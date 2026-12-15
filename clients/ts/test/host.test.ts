@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { Rui, RuiStartError, RuiUnavailableError, type HostSettings, type ClientOptions, type ExitEvent } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
@@ -32,8 +34,25 @@ function newStore(): string {
 
 const clientRuntimeName = /^rui-[A-Za-z0-9]{6}$/;
 
-function runtimeDirs(): Set<string> {
-	return new Set(readdirSync(tmpdir()).filter((name) => clientRuntimeName.test(name)));
+async function connectInPrivateTemp(t: TestContext) {
+	const store = newStore();
+	const previous = process.env.TMPDIR;
+	const root = mkdtempSync("/tmp/rui-ts-");
+	process.env.TMPDIR = root;
+	let client: Rui | undefined;
+	t.after(async () => {
+		if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
+		try {
+			await client?.close();
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+	client = await connect(store);
+	const created = readdirSync(root);
+	assert.equal(created.length, 1, String(created));
+	assert.match(created[0]!, clientRuntimeName);
+	return { rui: client, store, root };
 }
 
 test("runtime census recognizes the client directory shape only", () => {
@@ -48,10 +67,8 @@ async function hostInfo(rui: Rui) {
 	return JSON.parse((await rui.call("/v1/host-info", body)).toString("utf8"));
 }
 
-test("connect starts a ready Host and close stops it", { skip }, async () => {
-	const store = newStore();
-	const before = runtimeDirs();
-	const rui = await connect(store);
+test("connect starts a ready Host and close stops it", { skip }, async (t) => {
+	const { rui, store, root } = await connectInPrivateTemp(t);
 	const info = await hostInfo(rui);
 	assert.ok(Number(info.active_capacity) >= 1, info.active_capacity);
 	assert.equal(info.capabilities.connections.find((entry: { name: string }) => entry.name === "openai")?.route, "key_file");
@@ -64,8 +81,6 @@ test("connect starts a ready Host and close stops it", { skip }, async () => {
 		assert.deepEqual(environment.map((entry) => entry.split("=")[0]).sort(), INHERITED_ENVIRONMENT.filter((name) => process.env[name] !== undefined).sort());
 		for (const file of ["environ", "cmdline"]) assert.ok(!readFileSync(`/proc/${pid}/${file}`, "utf8").includes(key), file);
 	}
-	const created = [...runtimeDirs()].filter((name) => !before.has(name));
-	assert.equal(created.length, 1, String(created));
 
 	const exits: ExitEvent[] = [];
 	rui.on("exit", (exit) => exits.push(exit));
@@ -73,7 +88,7 @@ test("connect starts a ready Host and close stops it", { skip }, async () => {
 	await rui.close();
 	assert.ok(Date.now() - started < 10_000);
 	assert.deepEqual(exits, [{ code: 0, signal: null, restarting: false }]);
-	assert.ok(!existsSync(join(tmpdir(), created[0]!)), "runtimeDir left behind");
+	assert.deepEqual(readdirSync(root), [], "runtimeDir left behind");
 	await assert.rejects(hostInfo(rui), RuiUnavailableError);
 });
 
@@ -351,15 +366,37 @@ test("a Host opened paused holds Turns until resume, and a restarted one opens p
 	}
 });
 
-test("a crashed Host restarts and the call in flight is sent again", { skip }, async () => {
+function observeRestart(t: TestContext, rui: Rui) {
+	const children: ChildProcess[] = [];
+	const launches = channel("child_process");
+	function record(message: unknown) {
+		if (message && typeof message === "object" && "process" in message && message.process instanceof ChildProcess) {
+			children.push(message.process);
+		}
+	}
+	launches.subscribe(record);
+	t.after(() => { launches.unsubscribe(record); });
+	rui.once("exit", () => t.mock.timers.enable({ apis: ["setTimeout"] }));
+	return () => {
+		t.mock.timers.tick(1_500);
+		t.mock.timers.reset();
+		return children.filter((child) => child.spawnfile === binary).map((child) => child.pid);
+	};
+}
+
+test("a crashed Host restarts and the call in flight is sent again", { skip }, async (t) => {
 	const rui = await connect(newStore());
+	const advanceRestart = observeRestart(t, rui);
 	try {
 		const first = rui.hostInfo!.instance;
 		const exited = once(rui, "exit");
 		process.kill(rui.pid!, "SIGKILL");
 		const retried = hostInfo(rui);
 		assert.deepEqual((await exited)[0], { code: null, signal: "SIGKILL", restarting: true });
+		const replacements = advanceRestart();
+		assert.equal(replacements.length, 1);
 		const info = await retried;
+		assert.deepEqual(replacements, [rui.pid]);
 		assert.notEqual(info.instance, first);
 		assert.equal(rui.hostInfo!.instance, info.instance);
 	} finally {
@@ -367,21 +404,18 @@ test("a crashed Host restarts and the call in flight is sent again", { skip }, a
 	}
 });
 
-test("an exit listener that closes the client stops the restart", { skip }, async () => {
-	const before = runtimeDirs();
-	const rui = await connect(newStore());
+test("an exit listener that closes the client stops the restart", { skip }, async (t) => {
+	const { rui, root } = await connectInPrivateTemp(t);
 	const alive = setInterval(() => {}, 100);
-	try {
-		const closed = new Promise<void>((done) => rui.on("exit", () => void rui.close().then(done)));
-		process.kill(rui.pid!, "SIGKILL");
-		await closed;
-		await new Promise((done) => setTimeout(done, 1_500));
-		assert.equal(rui.pid, undefined);
-		assert.deepEqual([...runtimeDirs()].filter((name) => !before.has(name)), []);
-		await assert.rejects(hostInfo(rui), RuiUnavailableError);
-	} finally {
-		clearInterval(alive);
-	}
+	t.after(() => clearInterval(alive));
+	const advanceRestart = observeRestart(t, rui);
+	const closed = new Promise<void>((resolve) => rui.once("exit", () => resolve(rui.close())));
+	process.kill(rui.pid!, "SIGKILL");
+	await closed;
+	assert.deepEqual(advanceRestart(), [], "replacement Host started after close");
+	assert.equal(rui.pid, undefined);
+	assert.deepEqual(readdirSync(root), []);
+	await assert.rejects(hostInfo(rui), RuiUnavailableError);
 });
 
 test("connect waits for the Store lock, then gives up with store_locked", { skip }, async () => {

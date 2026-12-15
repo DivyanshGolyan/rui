@@ -20,10 +20,14 @@ function writeJson(path, value) {
 	writeFileSync(path, `${JSON.stringify(value, null, "\t")}\n`);
 }
 
+export function assetName(filename) {
+	if (!filename.startsWith("ruicode")) throw new Error(`unexpected npm pack output ${filename}`);
+	return `rui${filename.slice("ruicode".length)}`;
+}
+
 function pack(directory, outdir) {
 	const [{ filename }] = JSON.parse(execFileSync("npm", ["pack", "--json", "--pack-destination", outdir], { cwd: directory, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }));
-	if (!filename.startsWith("ruicode")) throw new Error(`unexpected npm pack output ${filename}`);
-	renameSync(join(outdir, filename), join(outdir, `rui${filename.slice("ruicode".length)}`));
+	renameSync(join(outdir, filename), join(outdir, assetName(filename)));
 }
 
 export function platformPackage(directory, version, platform, executable) {

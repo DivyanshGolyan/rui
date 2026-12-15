@@ -355,6 +355,10 @@ pub const Ready = struct {
         return ready.through == generation;
     }
 
+    pub fn arrive(ready: *Ready) void {
+        ready.set.arrive();
+    }
+
     pub fn distrust(ready: *Ready) void {
         ready.through = null;
         ready.covered = null;
