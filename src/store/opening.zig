@@ -25,8 +25,12 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     }
     for ([_]bool{ false, true }) |authorized| {
         var after: u64 = 0;
-        while (try self.queue().write(retireOneHeld, .{ self, action.RetireOne.Input{ .after = after, .authorized = authorized } })) |id| after = id;
+        while (try retireOne(self, .{ .after = after, .authorized = authorized })) |id| after = id;
     }
+}
+
+pub fn retireOne(self: *Store, input: action.RetireOne.Input) !?u64 {
+    return self.queue().write(retireOneHeld, .{ self, input });
 }
 
 fn retireOneHeld(self: *Store, input: action.RetireOne.Input) !?u64 {

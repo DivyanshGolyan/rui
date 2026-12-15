@@ -2380,6 +2380,9 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try opening.deriveHeads(&storage);
     try meter.stop(.deriveHeads);
     meter.start();
+    try std.testing.expect(try opening.retireOne(&storage, .{ .after = 0, .authorized = false }) == null);
+    try meter.stop(.retireOne);
+    meter.start();
     const saved = (try replies.keep(storage.readHostToolSetSet())).?;
     try meter.stop(.readHostToolSetSet);
     meter.start();
