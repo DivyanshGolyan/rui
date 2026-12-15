@@ -1250,7 +1250,7 @@ test "Bash cohort fences a count miss that survives the solo retry and tolerates
     }.run);
 }
 
-test "a Bash cohort member that fails leaves every committed member launched and watched, before or after it" {
+test "a Bash cohort member that fails fences the Store and still answers every committed member, launched and watched, before or after it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1277,7 +1277,8 @@ test "a Bash cohort member that fails leaves every committed member launched and
                 _ = try storage.dispatchWork(false, capacity);
                 var inputs: [3]action_domain.ActionExecutionInput = undefined;
                 var admissions: Store.BashAdmissions = .{ .outs = &.{ &inputs[0], &inputs[1], &inputs[2] } };
-                try storage.admitBash(capacity, 30_000, .{}, &admissions);
+                try std.testing.expectError(error.CorruptStore, storage.admitBash(capacity, 30_000, .{}, &admissions));
+                try std.testing.expect(storage.isFenced());
                 var launched: usize = 0;
                 var refused: usize = 0;
                 for (admissions.answered(), &inputs) |answer, *input| {
@@ -1293,8 +1294,6 @@ test "a Bash cohort member that fails leaves every committed member launched and
                 }
                 try std.testing.expectEqual(@as(usize, 1), refused);
                 try std.testing.expectEqual(@as(usize, 2), launched);
-                try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
-                try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1 AND action_id=?1", .{actions[corrupt]}));
             }
         }
     }.run);
