@@ -7,6 +7,7 @@ test {
     _ = @import("github_pages.zig");
     _ = @import("github_pull.zig");
     _ = @import("github_sample.zig");
+    _ = @import("github_social.zig");
     _ = @import("github_transport.zig");
     _ = @import("github_watch_pressure.zig");
     _ = @import("testing/pause.zig");
