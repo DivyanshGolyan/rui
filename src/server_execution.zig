@@ -269,6 +269,11 @@ const Run = struct {
         return self.slots.count(.model_preparing) == 0 and self.slots.count(.model_authenticating) == 0;
     }
 
+    fn requestStart(self: *Run, preparation: *model_adapter.Preparation) ?store_module.HistoricalStart {
+        if (!self.modelPreparationOpen()) return null;
+        return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&self.history_memos) };
+    }
+
     const BashOffer = union(enum) {
         bash_not_single,
         bash_launch_closed,
@@ -3216,7 +3221,8 @@ test "model request start requires both preparing and authenticating slots to be
     var run: Run = undefined;
     for ([_][]const ExecutionSlot{ &.{}, &.{preparing}, &.{authenticating}, &.{ preparing, authenticating } }) |occupied| {
         run.slots = testSlots(&entries, occupied);
-        try std.testing.expectEqual(occupied.len == 0, run.modelPreparationOpen());
+        var preparation: model_adapter.Preparation = undefined;
+        try std.testing.expectEqual(occupied.len == 0, run.requestStart(&preparation) != null);
     }
 }
 
@@ -3236,12 +3242,9 @@ fn admitNewAttempt(
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
-    std.debug.assert(run.modelPreparationOpen());
-    const progress = run.shared.store.admitModelAttemptStep(kind, faults, .{
-        .view = &preparation.page,
-        .settings = &preparation.settings,
-        .remembered = model_adapter.remembered(&run.history_memos),
-    }, pending) catch |err| {
+    const start = run.requestStart(preparation);
+    std.debug.assert(start == null or run.modelPreparationOpen());
+    const progress = run.shared.store.admitModelAttemptStep(kind, faults, start, pending) catch |err| {
         run.custody.releaseUnused(token) catch unreachable;
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
