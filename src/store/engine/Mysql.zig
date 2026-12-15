@@ -442,6 +442,30 @@ fn stepFenceGuard(self: *Mysql) Failure!void {
     }
 }
 
+// A write whose COMMIT rides its message states its row count the same way, so a count the Host would
+// refuse stops the message before the COMMIT.
+pub fn guardRows(self: *Mysql, comptime relation: []const u8, rows: u64) bool {
+    const s = self.state;
+    if (s.failure != null or s.long_query) return false;
+    var text: [64]u8 = undefined;
+    const guard = std.fmt.bufPrint(&text, "DO JSON_EXTRACT(IF(ROW_COUNT()" ++ relation ++ "{d},'1',''),'$');", .{rows}) catch unreachable;
+    if (guard.len + 1 > s.connection.batchRoom()) return false;
+    s.connection.batch().writeAll(guard) catch return false;
+    return true;
+}
+
+pub fn stepRowGuard(self: *Mysql) Failure!bool {
+    switch (try self.next()) {
+        .ok => return true,
+        .err => |err| {
+            const failed = self.serverError(err);
+            if (err.code != guard_refused) return failed;
+            return false;
+        },
+        else => return error.CorruptStore,
+    }
+}
+
 fn writeSave(s: *State) !void {
     const w = s.connection.batch();
     try w.print("UPDATE store SET commit_seq=IF(epoch={d} AND commit_seq={d},commit_seq+1,NULL)", .{ s.epoch, s.commit_seq });
