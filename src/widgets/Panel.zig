@@ -1193,7 +1193,10 @@ pub const KeyList = struct {
     }
 
     fn apply(self: *KeyList, step: key_list_step.Event) void {
-        const at = key_list_step.next(self.shape(), self.position(), step);
+        self.setPosition(key_list_step.next(self.shape(), self.position(), step));
+    }
+
+    fn setPosition(self: *KeyList, at: key_list_step.Position) void {
         self.row_offset = at.row_offset;
         if (at.selected == self.picked.selected) return;
         self.picked.selected = at.selected;
@@ -1280,7 +1283,7 @@ pub const KeyList = struct {
         var placed: std.array_list.Managed(Placed) = .init(ctx.arena);
         var at = key_list_step.settle(self.shape(), self.position());
         if (self.focusedRows()) |kept| at = key_list_step.keep(self.shape(), at, kept);
-        self.row_offset = at.row_offset;
+        self.setPosition(at);
         const targets = try ctx.arena.alloc(Hover.Rect, self.blocks.len);
         for (self.blocks, targets) |block, *rect| rect.* = blockRect(block, at.row_offset, size.width, scroll_height);
         self.hover.targets = targets;
