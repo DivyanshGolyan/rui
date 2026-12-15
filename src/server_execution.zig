@@ -1443,7 +1443,7 @@ const NativeTurn = struct {
     }
 
     pub fn modelPreparationOpen(self: *const NativeTurn) bool {
-        return self.run.slots.count(.model_preparing) + self.run.slots.count(.model_authenticating) < store_module.cohort_max;
+        return modelRefillOpen(self.run.slots.count(.model_preparing) + self.run.slots.count(.model_authenticating), queuedModels(self.run));
     }
 
     pub fn workInFlight(self: *const NativeTurn) bool {
@@ -3334,6 +3334,36 @@ fn beginAdmittedAttempt(
     }
     initModelPreparation(run, slot, binding, preparation);
     return .admitted;
+}
+
+const model_refill = store_module.cohort_max / 4;
+
+fn modelRefillOpen(held: usize, queued: usize) bool {
+    const free = store_module.cohort_max -| held;
+    return free != 0 and (queued == 0 or free >= model_refill);
+}
+
+test "model admission refills in groups while calls are queued, and at once when the engine would starve" {
+    const max = store_module.cohort_max;
+    const cases = .{
+        .{ .held = 0, .queued = 0, .open = true },
+        .{ .held = 1, .queued = 0, .open = true },
+        .{ .held = max - 1, .queued = 0, .open = true },
+        .{ .held = max, .queued = 0, .open = false },
+        .{ .held = max, .queued = max - 1, .open = false },
+        .{ .held = max - 1, .queued = 1, .open = false },
+        .{ .held = max - model_refill + 1, .queued = 3, .open = false },
+        .{ .held = max - model_refill, .queued = 3, .open = true },
+        .{ .held = 1, .queued = 1, .open = true },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(case.open, modelRefillOpen(case.held, case.queued));
+}
+
+fn queuedModels(run: *Run) usize {
+    var count: usize = 0;
+    var walk = run.slots.each(.model_preparing);
+    while (walk.next()) |slot| count += @intFromBool(slot.model_preparing.queued);
+    return count;
 }
 
 fn modelEngineIdle(run: *Run) bool {
