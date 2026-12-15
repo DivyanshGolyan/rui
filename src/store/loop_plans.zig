@@ -55,7 +55,8 @@ fn sqliteFault(comptime S: type, arena: std.mem.Allocator) !?Fault {
         try sqlite.exec(opened.?, schema.ddl(.sqlite));
         sqlite_planner = opened;
     }
-    const statement = try sqlite.prepare(sqlite_planner.?, "EXPLAIN QUERY PLAN " ++ S.sql);
+    const source = comptime @import("rsql.zig").sqlitePlanSource(S);
+    const statement = try sqlite.prepare(sqlite_planner.?, "EXPLAIN QUERY PLAN " ++ source);
     defer _ = c.sqlite3_finalize(statement);
     while (true) switch (c.sqlite3_step(statement)) {
         c.SQLITE_ROW => {
@@ -73,6 +74,7 @@ pub fn sqliteStepFault(detail: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, detail, "USE TEMP B-TREE") != null) return "a temporary sort";
     if (std.mem.startsWith(u8, detail, "MULTI-INDEX OR")) return "an access other than a key or one index range";
     if (std.mem.startsWith(u8, detail, "SCAN CONSTANT ROW")) return null;
+    if (std.mem.startsWith(u8, detail, "SCAN json_each VIRTUAL TABLE INDEX ")) return null;
     if (std.mem.startsWith(u8, detail, "SCAN ")) return "a scan";
     return null;
 }
@@ -104,6 +106,7 @@ fn mysqlFault(comptime S: type, bound: literal.Bound, plan_rows: *const fn (std.
 /// MySQL: on tables of a few rows the optimizer may scan where a key serves, so a scan counts only when no key could serve it.
 pub fn mysqlRowFault(select_type: []const u8, access: ?[]const u8, keyed: bool, extra: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, extra, "Using filesort") != null) return "a filesort";
+    if (std.mem.startsWith(u8, extra, "Table function: json_table;")) return null;
     if (std.mem.indexOf(u8, extra, "Using temporary") != null) return "a temporary table";
     if (std.mem.eql(u8, select_type, "INSERT") or std.mem.eql(u8, select_type, "REPLACE")) return null;
     const kind = access orelse return null;
@@ -128,6 +131,8 @@ test "a loop plan reaches each table by a key or one index range, and sorts noth
         .{ .select_type = "SIMPLE", .access = "index", .keyed = false, .extra = "Using where; Using index", .want = "a scan no key serves" },
         .{ .select_type = "SIMPLE", .access = "ref", .extra = "Using where; Using filesort", .want = "a filesort" },
         .{ .select_type = "UPDATE", .access = "range", .extra = "Using where; Using temporary", .want = "a temporary table" },
+        .{ .select_type = "SIMPLE", .access = "ALL", .keyed = false, .extra = "Table function: json_table; Using temporary", .want = null },
+        .{ .select_type = "SIMPLE", .access = "ALL", .keyed = false, .extra = "Table function: json_table; Using temporary; Using filesort", .want = "a filesort" },
         .{ .select_type = "SIMPLE", .access = "index_merge", .extra = "Using union(a,b)", .want = "an access other than a key or one index range" },
     };
     for (mysql_cases) |case| {
@@ -139,6 +144,7 @@ test "a loop plan reaches each table by a key or one index range, and sorts noth
         .{ .detail = "SEARCH turn USING INTEGER PRIMARY KEY (rowid=?)", .want = null },
         .{ .detail = "SEARCH item USING COVERING INDEX item_session (session_ref=? AND position>?)", .want = null },
         .{ .detail = "SCAN CONSTANT ROW", .want = null },
+        .{ .detail = "SCAN json_each VIRTUAL TABLE INDEX 1:", .want = null },
         .{ .detail = "SCAN session", .want = "a scan" },
         .{ .detail = "SCAN item USING COVERING INDEX item_session", .want = "a scan" },
         .{ .detail = "USE TEMP B-TREE FOR ORDER BY", .want = "a temporary sort" },

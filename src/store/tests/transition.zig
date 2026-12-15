@@ -24,3 +24,24 @@ test "a transition's rounds run in declared order and only a paged round repeats
         try std.testing.expectEqual(allowed, R.follows(row.last, next));
     };
 }
+
+test "SH-205 plan formation spends credit in order and never overtakes a conflicting deferred key" {
+    const Key = struct { session: change_ring.Id };
+    const a: Key = .{ .session = "000001".* };
+    const b: Key = .{ .session = "000002".* };
+    const c: Key = .{ .session = "000003".* };
+    const Case = struct { ready: []const Key, cap: usize = 2, credit: usize = 16, want: []const usize };
+    for ([_]Case{
+        .{ .ready = &.{}, .want = &.{} },
+        .{ .ready = &.{a}, .want = &.{0} },
+        .{ .ready = &.{a}, .credit = 0, .want = &.{} },
+        .{ .ready = &.{ a, b }, .want = &.{ 0, 1 } },
+        .{ .ready = &.{ a, b, c }, .want = &.{ 0, 1 } },
+        .{ .ready = &.{ a, b, c }, .credit = 1, .want = &.{0} },
+        .{ .ready = &.{ a, a, b }, .want = &.{ 0, 2 } },
+        .{ .ready = &.{ a, a, a, b, b, c }, .cap = 3, .want = &.{ 0, 3, 5 } },
+    }) |case| {
+        const selected = transition.form(case.ready, case.cap, case.credit);
+        try std.testing.expectEqualSlices(usize, case.want, selected.slice());
+    }
+}

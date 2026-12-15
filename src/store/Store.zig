@@ -123,13 +123,13 @@ pub const Store = struct {
     selector: Bounded(store_path.max_bytes),
     fenced: std.atomic.Value(bool) = .init(false),
     commit_generation: std.atomic.Value(u64) = .init(0),
-    touched: change_ring.Touched = .{},
     changes: *Guarded(change_ring.Ring),
     instance: [16]u8 = undefined,
     scratch_use: ScratchUse = .none,
     batch: write_batch.State = .none,
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
+    testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -146,6 +146,10 @@ pub const Store = struct {
 
     pub fn links(self: *Store) *link_probe.State {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).links;
+    }
+
+    pub fn touchedSessions(self: *const Store) *change_ring.Touched {
+        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).touched;
     }
 
     pub fn headsRead(self: *Store) *rsql.HeadsRead {
@@ -745,7 +749,7 @@ pub const Store = struct {
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
             .announcements = self.identities().admitted_len,
-            .alone = self.loss().loop_alone.load(.acquire) or self.loss().redo_alone,
+            .alone = self.loss().runsAlone(),
         };
     }
 
@@ -925,6 +929,7 @@ pub const Store = struct {
     pub fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
         std.debug.assert(self.queue().owned());
         std.debug.assert(self.scratch_use == .none or self.scratch_use == use);
+        if (@import("builtin").is_test and use == .report) self.testing_report_uses +%= 1;
         self.scratch_use = use;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.scratch;
@@ -1807,7 +1812,7 @@ pub const Store = struct {
         const ready = &store.identities().ready;
         var refreshed = false;
         while (true) {
-            const picked: ?change_ring.Id = if (ready.trusted()) pick: {
+            const picked: ?change_ring.Id = if (ready.current(store.recordedGeneration())) pick: {
                 const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), admission_kind == .open_turn_message, null);
                 break :pick (if (admission_kind == .tool_continuation) answers.continuation else answers.message) orelse {
                     preparation.deinit();
@@ -1875,10 +1880,7 @@ pub const Store = struct {
     pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
         const outs = [_]*ActionExecutionInput{out};
         var admissions: BashAdmissions = .{ .outs = &outs };
-        self.admitBash(capacity, timeout_ms, faults, &admissions) catch |err| {
-            _ = try admissions.answers[0];
-            return err;
-        };
+        try self.admitBash(capacity, timeout_ms, faults, &admissions);
         return admissions.answers[0];
     }
 
@@ -1886,6 +1888,11 @@ pub const Store = struct {
         pub const Answer = anyerror!?ActionAttemptAdmission;
 
         outs: []const *ActionExecutionInput,
+        testing: if (@import("builtin").is_test) ?struct {
+            context: *anyopaque,
+            beforePick: ?*const fn (*anyopaque) anyerror!void = null,
+            afterRead: ?*const fn (*anyopaque, []const action_domain.AdmitNextBash.Input) anyerror!void = null,
+        } else void = if (@import("builtin").is_test) null else {},
         answers: [transition.cohort_max]Answer = undefined,
 
         pub fn answered(admissions: *const BashAdmissions) []const Answer {
@@ -1901,9 +1908,10 @@ pub const Store = struct {
     fn admitBashWatched(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
         try action_domain.validateTimeout(timeout_ms);
+        if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
         try self.admitBashHeld(capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
-            if (answer.*) |result| answer.* = self.bashWatchedFrom(out, result) else |_| {}
+            answer.* = self.bashWatchedFrom(out, try answer.*);
         }
     }
 
@@ -1923,33 +1931,47 @@ pub const Store = struct {
     fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         const store = entry.store;
         const ready = &store.identities().ready;
-        const cohort = store.reportScratch(transition.Members(action_domain.AdmitNextBash));
+        const T = action_domain.AdmitNextBash;
+        const Group = transition.Plan(T);
         var free: [transition.cohort_max]u8 = undefined;
         var free_len: usize = admissions.outs.len;
         for (free[0..free_len], 0..) |*at, i| at.* = @intCast(i);
         var refreshed = false;
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-            const surveyed = !ready.trusted();
+            const surveyed = !ready.current(store.recordedGeneration());
             const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
             if (run.len == 0) return;
-            cohort.* = .{};
-            for (run, free[0..run.len]) |pick, at| std.debug.assert(cohort.add(.{
-                .offer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms },
-                .io = store.io,
-                .capacity = capacity,
-                .pick = .{ .session = pick.session, .action_id = pick.key },
-            }));
-            entry.finishCohort(action_domain.AdmitNextBash, cohort, faults);
-            var missed: usize = 0;
-            for (free[0..run.len], cohort.members[0..run.len], 0..) |at, *member, i| {
-                admissions.answers[at] = cohort.answer(i);
-                if (!member.missed) continue;
-                free[missed] = at;
-                missed += 1;
+            var inputs: [transition.cohort_max]T.Input = undefined;
+            var answers: [transition.cohort_max]Group.Answer = undefined;
+            for (run, free[0..run.len], 0..) |pick, at, i| {
+                const offer: action_domain.BashOffer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms };
+                inputs[i] = .{ .id = pick.key, .session = pick.session, .capacity = capacity, .timeout_ms = timeout_ms, .handle = try action_domain.BashOffer.sender(store.io), .workspace = offer.workspace() };
             }
-            if (missed == 0 or surveyed) return;
-            for (free[run.len..free_len]) |at| {
+            var options: Group.Options = .{
+                .faults = faults,
+                .credit = free_len,
+                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
+            };
+            if (@import("builtin").is_test) if (admissions.testing) |hook| {
+                if (hook.afterRead) |after| options.testing = .{ .context = hook.context, .afterRead = after };
+            };
+            const selected = try Group.run(entry, inputs[0..run.len], &answers, options);
+            var missed: usize = 0;
+            for (selected.slice()) |i| {
+                const at = free[i];
+                switch (answers[i].verdict) {
+                    .committed => |launch| admissions.answers[at] = try launch.admit(inputs[i], admissions.outs[at]),
+                    .declined => {},
+                    .failed => |err| return err,
+                    .gone => {
+                        free[missed] = at;
+                        missed += 1;
+                    },
+                }
+            }
+            if (missed == 0 or surveyed or !ready.trusted()) return;
+            for (free[selected.len..free_len]) |at| {
                 free[missed] = at;
                 missed += 1;
             }
@@ -1958,7 +1980,10 @@ pub const Store = struct {
                 ready.distrust();
                 continue;
             }
-            for (cohort.members[0..run.len]) |*member| if (member.missed) try refreshStale(entry, member.input.pick.session);
+            for (selected.slice()) |i| {
+                if (answers[i].verdict == .gone) try refreshStale(entry, inputs[i].session);
+                if (!ready.trusted()) return;
+            }
             refreshed = true;
         }
     }
@@ -2047,7 +2072,7 @@ pub const Store = struct {
     fn watchHolds(self: *Store, watch: attempt.Watch, hints: []const change_ring.Hint) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, &self.touched)) return false;
+        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, self.touchedSessions())) return false;
         return true;
     }
 
@@ -2357,7 +2382,7 @@ pub const Store = struct {
     fn catchUpReady(self: *Store, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) ?readiness_domain.Ready.Queued {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null, committed);
+        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) self.touchedSessions() else null, committed);
     }
 
     pub fn nextOwedStop(self: *Store) !?action_domain.OwedStop {
@@ -2388,7 +2413,7 @@ pub const Store = struct {
         var refreshed = false;
         while (true) {
             const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
-            const picks: ?action_domain.Picks = if (ready.trusted()) .{
+            const picks: ?action_domain.Picks = if (ready.current(store.recordedGeneration())) .{
                 .call = if (answers.call) |pick| pick.key else null,
                 .declined = if (answers.declined) |pick| pick.key else null,
             } else null;
@@ -3040,6 +3065,7 @@ const OutOfLine = struct {
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
+    touched: change_ring.Touched,
     heads_read: rsql.HeadsRead,
     links: link_probe.State,
     served: provider_route.Served,
@@ -3053,6 +3079,10 @@ const Loss = struct {
     redo_alone: bool = false,
     rewind_pending: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
+
+    fn runsAlone(loss: *const Loss) bool {
+        return loss.loop_alone.load(.acquire) or loss.redo_alone;
+    }
 
     fn refusesEntry(loss: *const Loss, fenced: bool, admits: bool, loop_entry: bool) bool {
         if (fenced or !admits) return true;
@@ -3069,7 +3099,7 @@ const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
 const admission_scratch_bytes = 28448;
-const bash_cohort_bytes = 37696;
+const bash_cohort_bytes = 43736;
 const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes, bash_cohort_bytes);
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
@@ -3091,6 +3121,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
+    owned.touched = .{};
     owned.heads_read = .{};
     owned.links = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
@@ -3184,14 +3215,8 @@ pub const Entry = struct {
     changes: i64,
     borrowed: if (@import("builtin").is_test) bool else void,
 
-    pub fn finishCohort(entry: *const Entry, comptime T: type, members: *transition.Members(T), faults: Faults) void {
-        members.begin(entry, faults);
-        defer members.release(entry);
-        for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(entry, i, faults));
-    }
-
-    pub fn holdCommit(entry: *const Entry) void {
-        if (entry.store.engine == .mysql) entry.store.engine.mysql.state.armed = false;
+    pub fn runsAlone(entry: *const Entry) bool {
+        return entry.store.loss().runsAlone();
     }
 
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {
@@ -3248,8 +3273,8 @@ pub const Entry = struct {
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             const generation = store.commit_generation.fetchAdd(1, .release) + 1;
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
-            store.identities().ready.recorded(generation, &store.touched);
-            store.recordCommit(generation, &store.touched);
+            store.identities().ready.recorded(generation, store.touchedSessions());
+            store.recordCommit(generation, store.touchedSessions());
         }
         self.trace.mark(.complete);
         if (@import("builtin").is_test) store.identities().hand_edits.left(store.engine.totalChanges());
@@ -3281,10 +3306,12 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
         if (off) self.queue().borrow();
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
-    self.touched = .{};
+    self.touchedSessions().* = .{};
     self.identities().ready.entering();
-    if (@import("builtin").is_test) clearTouchOracleForTesting(self);
-    if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
+    if (@import("builtin").is_test) {
+        self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
+        clearTouchOracleForTesting(self);
+    }
     const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
@@ -3577,10 +3604,10 @@ pub fn workspaceDigest(workspace: []const u8) [32]u8 {
 
 pub fn untouchedForTesting(self: *Store) ?change_ring.Id {
     if (!@import("builtin").is_test) @compileError("test-only check");
-    if (self.touched.everything) return null;
+    if (self.touchedSessions().everything) return null;
     return switch (self.engine) {
-        .sqlite => |*s| s.untouchedForTesting(&self.touched),
-        .mysql => |*m| m.untouchedForTesting(&self.touched),
+        .sqlite => |*s| s.untouchedForTesting(self.touchedSessions()),
+        .mysql => |*m| m.untouchedForTesting(self.touchedSessions()),
     };
 }
 
@@ -3812,7 +3839,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
 }
 
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
-    self.touched.rolledBack();
+    self.touchedSessions().rolledBack();
     var executor: BatchExecutor = .{ .store = self };
     try write_batch.executeRollback(&executor, self.batch, faults.rollback_failure);
 }

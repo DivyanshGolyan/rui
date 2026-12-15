@@ -357,6 +357,10 @@ pub const Ready = struct {
         return ready.through != null;
     }
 
+    pub fn current(ready: *const Ready, generation: u64) bool {
+        return ready.through == generation;
+    }
+
     pub fn distrust(ready: *Ready) void {
         ready.through = null;
         ready.covered = null;
@@ -450,7 +454,7 @@ pub const Ready = struct {
     }
 
     pub fn canStartBash(ready: *const Ready, generation: u64, capacity: action_domain.Capacity) bool {
-        return ready.through == generation and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
+        return ready.current(generation) and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
     pub fn oldestBash(ready: *const Ready, capacity: action_domain.Capacity, into: []ready_set.ActionPick) []ready_set.ActionPick {
