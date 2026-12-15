@@ -4,7 +4,7 @@ pub const Schedule = struct {
     next: i64 = 0,
     failures: u32 = 0,
     last_activity: ?i64 = null,
-    last_notice: ?i64 = null,
+    last_notice: ?struct { time: i64, denied: bool } = null,
     running_since: ?i64 = null,
 
     pub fn success(self: *Schedule, now: i64, changed: bool, running: bool, jitter: u32) bool {
@@ -31,9 +31,9 @@ pub const Schedule = struct {
         const delay = @min(300, minimum << exponent);
         self.next = @max(now +| delay, retry_at orelse now) +| (jitter % 6);
         if (self.last_notice) |last| {
-            if (self.failures % 10 != 0 or now -| last < 1800) return false;
+            if ((!denied or last.denied) and (self.failures % 10 != 0 or now -| last.time < 1800)) return false;
         } else if (!denied and self.failures < 3) return false;
-        self.last_notice = now;
+        self.last_notice = .{ .time = now, .denied = denied };
         return true;
     }
 };
@@ -63,5 +63,16 @@ test "GitHub polling slows for long running CI and idle targets" {
     }) |case| {
         _ = schedule.success(case[0], case[1], case[2], 0);
         try std.testing.expectEqual(case[3], schedule.next - case[0]);
+    }
+}
+
+test "GitHub polling reports loss of access after a transient notice" {
+    for ([_]anyerror{ error.AuthenticationFailed, error.AccessDenied }) |denial| {
+        var source: Schedule = .{};
+        for (1..4) |i| try std.testing.expectEqual(i == 3, source.fail(source.next, error.HttpFailure, null, 0));
+        try std.testing.expect(source.fail(source.next, denial, null, 0));
+        try std.testing.expect(!source.fail(source.next, denial, null, 0));
+        try std.testing.expect(source.success(source.next, false, false, 0));
+        try std.testing.expect(!source.success(source.next, false, false, 0));
     }
 }
