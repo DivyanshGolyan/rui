@@ -599,12 +599,12 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
 
 fn factsJoinsSql(comptime session: []const u8) []const u8 {
     return tool_offer.lane_join_sql ++ "LEFT JOIN turn latest ON latest.session_ref=" ++ session ++ " AND latest.turn_id=(SELECT t.turn_id FROM turn t @index(turn_session_latest) " ++
-        "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1) " ++
+        "WHERE t.session_ref=" ++ session ++ " ORDER BY t.session_ref,t.turn_id DESC LIMIT 1) " ++
         "LEFT JOIN model_call current ON current.session_ref=" ++ session ++ " AND current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision " ++
         "LEFT JOIN store catalog ON catalog.slot=1 " ++
         "LEFT JOIN model_fact catalog_fact ON catalog_fact.generation=catalog.catalog_generation AND catalog_fact.model_id=s.model" ++
-        history_floor_domain.inheritedJoinsSql(session, "s_state.next_position");
+        history_floor_domain.inherited_joins_sql;
 }
 
 fn contextCtesSql(comptime scope: []const u8) []const u8 {
