@@ -5345,11 +5345,18 @@ fn rowLine(arena: Allocator, state: *const State, at: usize, width: u16, caps: C
     const counted_cells = built.measure(counted);
     const attention_cells = built.measure(attention_badge);
     const archived_cells = built.measure(archived);
-    const badge_cells = archived_cells + counted_cells + @intFromBool(parent) + attention_cells;
-    const depth_budget = (row_width -| (2 * inset + mark_and_gap + title_floor + badge_cells)) / 2;
+    const sidebar = state.sidebar != null;
+    const count_slot: usize = "> 999".len;
+    const age_slot: usize = 1 + duration_text.max_one_bytes;
+    const compact_width = 2 * inset + mark_and_gap + title_floor + 1 + count_slot;
+    const reserved = if (sidebar) @min(age_slot, row_width -| compact_width) else 0;
+    const count_width = if (sidebar and parent) @max(count_slot, counted_cells) else counted_cells;
+    const badge_cells = archived_cells + count_width + @intFromBool(parent) + attention_cells;
+    const minimum = 2 * inset + mark_and_gap + (if (sidebar) min_title_with_suffix else title_floor) + badge_cells;
+    const depth_budget = (row_width -| reserved -| minimum) / 2;
     const depth: usize = @min(node.depth, depth_budget);
 
-    const tight = parent and row_width < 2 * inset + mark_and_gap + title_floor + badge_cells + 5;
+    const tight = parent and row_width < (if (sidebar) 2 * inset + mark_and_gap + count_slot + 2 else minimum + age_slot);
     const end = row_width -| (if (tight) @as(usize, 0) else inset);
     const origin = if (tight and end < inset + mark_and_gap + title_floor + badge_cells) 0 else inset;
     const mark_at = origin + depth * 2;
@@ -5372,18 +5379,23 @@ fn rowLine(arena: Allocator, state: *const State, at: usize, width: u16, caps: C
     const start_name = if (show_mark) mark_at + mark_and_gap else 0;
     const room = end -| start_name;
     const disclosure_gap: usize = @intFromBool(parent and room >= disclosure_cells + 3);
-    const disclosure_room = disclosure_cells + disclosure_gap;
-    const unsuffixed = room -| disclosure_room;
+    const slot = if (sidebar and room >= count_width + disclosure_gap + 1) count_width else disclosure_cells;
+    const disclosure_room = slot + disclosure_gap;
+    const unsuffixed = room -| disclosure_room -| reserved;
     const keep_archived = archived_cells <= unsuffixed -| min_title_with_suffix;
     const remaining = unsuffixed - if (keep_archived) archived_cells else 0;
     const keep_attention = attention_cells <= remaining -| min_title_with_suffix;
     const title_room = remaining - if (keep_attention) attention_cells else 0;
     const named = title(state, row).text;
     const name = if (row.archive_state == .archiving) try std.fmt.allocPrint(arena, "[Archiving] {s}", .{named}) else named;
-    const required_title = @min(title_room, if (state.sidebar != null) min_title_with_suffix else title_floor, built.measure(name));
+    const required_title = @min(title_room, if (sidebar) min_title_with_suffix else title_floor, built.measure(name));
     const age_cells = built.measure(age);
-    const show_age = age_cells != 0 and title_room >= required_title + age_cells + 1;
-    const name_room = if (show_age) title_room - age_cells - 1 else title_room;
+    const age_room = if (parent and activity != .held) age_slot else age_cells + 1;
+    const held_before_count = sidebar and parent and activity == .held;
+    const available = if (held_before_count) title_room else title_room + reserved;
+    const show_age = age_cells != 0 and available >= required_title + age_room and
+        (!sidebar or activity == .held or reserved == age_slot);
+    const name_room = if (show_age) @min(title_room, available - age_room) else title_room;
     const name_style: Style = .{ .session_title = true, .colour = if (rowOpen(state, row)) .strong else .normal, .background = background, .dim = quiet };
     const used = if (state.sidebar != null and row.archive_state != .archiving)
         try sidebarName(&built, start_name, name, name_room, name_style)
@@ -5392,7 +5404,15 @@ fn rowLine(arena: Allocator, state: *const State, at: usize, width: u16, caps: C
     var suffix_at = start_name + used;
     const suffix_style: Style = .{ .colour = .quiet, .background = background, .dim = quiet };
     if (keep_archived and archived_cells != 0) suffix_at += try built.put(suffix_at, archived, archived_cells, suffix_style);
-    const disclosure_at = suffix_at + disclosure_gap;
+    const show_attention = keep_attention and attention_cells != 0;
+    const attention_style: Style = .{ .colour = .attention, .background = background };
+    if (sidebar and show_attention) _ = try built.put(suffix_at, attention_badge, attention_cells, attention_style);
+
+    const disclosure_at = if (sidebar and parent)
+        end -| reserved -| slot
+    else
+        suffix_at + disclosure_gap;
+    if (show_age and held_before_count) try built.putRight(disclosure_at - 1, age, suffix_style);
     const disclosure_used = try built.put(disclosure_at, disclosure, disclosure_cells, suffix_style);
     var regions: []const Region = &.{};
     if (disclosure_used != 0) regions = try arena.dupe(Region, &.{.{
@@ -5400,8 +5420,8 @@ fn rowLine(arena: Allocator, state: *const State, at: usize, width: u16, caps: C
         .end = @intCast(disclosure_at + disclosure_used),
         .target = .{ .fold = .{ .reference = row.reference, .folded = !folded } },
     }});
-    if (keep_attention and attention_cells != 0) _ = try built.put(disclosure_at + disclosure_used, attention_badge, attention_cells, .{ .colour = .attention, .background = background });
-    if (show_age) _ = try built.put(end - age_cells, age, age_cells, suffix_style);
+    if (!sidebar and show_attention) _ = try built.put(disclosure_at + disclosure_used, attention_badge, attention_cells, attention_style);
+    if (show_age and !held_before_count) _ = try built.put(end - age_cells, age, age_cells, suffix_style);
     return .{
         .segments = try segmentsOf(arena, try built.finish(), width, .{ .background = background, .dim = quiet }),
         .target = .{ .open = row.reference },
@@ -14241,10 +14261,10 @@ test "sidebar dates keep family counts, headings, focus and visible positions to
         try std.testing.expectEqual(4 - i, Lines.sessionsFrom(&state, 2 * i + 1));
     }
     const unfocused = (try Lines.at(alloc, &state, 1, 34, .{}, 0)).?;
-    try std.testing.expectEqualStrings("Root ▸ 1", std.mem.trim(u8, try segmentText(alloc, unfocused.segments), " "));
+    try std.testing.expectEqualStrings("Root                     ▸ 1", std.mem.trim(u8, try segmentText(alloc, unfocused.segments), " "));
     frame.list_focused = true;
     _ = try step(&state, .{ .layout = frame });
-    const focused = (try Lines.at(alloc, &state, 1, 34, .{}, 0)).?;
+    const focused = (try Lines.at(alloc, &state, 1, 39, .{}, 0)).?;
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trim(u8, try segmentText(alloc, focused.segments), " "), "2m"));
     try foldSelected(std.testing.allocator, &state, false);
     try arrange(&state);
@@ -14255,6 +14275,83 @@ test "sidebar dates keep family counts, headings, focus and visible positions to
     try std.testing.expectEqual(@as(usize, 3), selectedLine(&state).?);
     _ = try step(&state, .{ .layout = .{ .size = frame.size } });
     try std.testing.expectEqual(@as(usize, 4), Lines.count(&state));
+}
+
+test "sidebar stationary disclosure survives focus between press and release" {
+    const parent = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Project timeline review", .descendant_count = 19 });
+    const child = session("b4n8wd", .{ .finished = ago(5) }, .{ .label = "Child", .creator = parent.reference });
+    var state = try opened(&.{ parent, child });
+    defer testRelease(&state);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days };
+    _ = try step(&state, .{ .layout = frame });
+    state.cursor.selected = .{ .session = parent.reference };
+    for ([_]u16{ 24, 34, 38, 39, 40, 64 }) |width| {
+        const initial = (try Lines.at(a, &state, 1, width, .{}, 0)).?;
+        const cell = initial.regions[0].start;
+        for ([_]bool{ true, false, true, false }) |focused| {
+            const before = (try Lines.at(a, &state, 1, width, .{}, 0)).?;
+            const region = before.regions[0];
+            try std.testing.expectEqual(cell, region.start);
+            try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = region.target } }));
+            frame.list_focused = focused;
+            _ = try step(&state, .{ .layout = frame });
+            const after = (try Lines.at(a, &state, 1, width, .{}, 0)).?;
+            try std.testing.expectEqual(region, after.regions[0]);
+            try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = after.regions[0].target } }));
+            try expectOrder(&state, if (focused) &.{ "Project timeline review", "Child" } else &.{"Project timeline review"});
+        }
+    }
+}
+
+test "sidebar age column opens at 39 cells without moving the title or count" {
+    const name = "Project timeline review";
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u64{ 9, 10, 99, 100, 999 }, [_]u64{ 10, 60, 600, 3600, 8640000 }, [_][]const u8{ "now", "1m", "10m", "1h", "100d" }) |count, seconds, age| {
+        const parent = session("a1b2c3", .{ .finished = ago(seconds) }, .{ .label = name, .descendant_count = count });
+        const sibling = session("b4n8wd", .{ .finished = ago(9000000) }, .{ .label = "Release notes" });
+        var state = try opened(&.{ parent, sibling });
+        defer testRelease(&state);
+        _ = try step(&state, .{ .layout = .{ .size = .{ .width = 44, .height = 24 }, .sidebar = test_sidebar_days, .list_focused = true } });
+        state.cursor.selected = .{ .session = parent.reference };
+        const line = lineOfReference(&state, parent.reference).?;
+        for ([_]u16{ 34, 38, 39, 40 }, [_]u16{ 28, 28, 28, 29 }) |width, column| {
+            const row = (try Lines.at(a, &state, line, width, .{}, 0)).?;
+            const text = try segmentText(a, row.segments);
+            const badge = try std.fmt.allocPrint(a, "▸ {d}", .{count});
+            try std.testing.expect(std.mem.startsWith(u8, text, "   " ++ name));
+            try std.testing.expect(std.mem.startsWith(u8, text[column..], badge));
+            try std.testing.expectEqual(column, row.regions[0].start);
+            try std.testing.expectEqual(width >= 39, std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), age));
+        }
+        _ = try press(&state, .select_next);
+        const previous = (try Lines.at(a, &state, line, 39, .{}, 0)).?;
+        try std.testing.expectEqual(28, previous.regions[0].start);
+        try std.testing.expect(!std.mem.endsWith(u8, std.mem.trimEnd(u8, try segmentText(a, previous.segments), " "), age));
+    }
+}
+
+test "sidebar archived leaves use the same age threshold and have no disclosure" {
+    const archived = session("w00010", .{ .finished = ago(120) }, .{ .archive_state = .archived, .archive_seq = 10, .label = "Past work" });
+    var state = try opened(&.{});
+    defer testRelease(&state);
+    _ = try step(&state, .{ .layout = .{ .size = .{ .width = 44, .height = 24 }, .sidebar = test_sidebar_days, .list_focused = true } });
+    var effects: Effects = .{};
+    try changeArchiveView(&state, .archived, &effects);
+    try serveWindow(&state, &.{archived}, effects);
+    state.cursor.selected = .{ .session = archived.reference };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u16{ 38, 39 }) |width| {
+        const row = (try Lines.at(arena.allocator(), &state, lineOfReference(&state, archived.reference).?, width, .{}, 0)).?;
+        const text = try segmentText(arena.allocator(), row.segments);
+        try std.testing.expectEqual(0, row.regions.len);
+        try std.testing.expectEqual(width == 39, std.mem.endsWith(u8, std.mem.trimEnd(u8, text, " "), "2m"));
+    }
 }
 
 test "sidebar name fitting preserves short qualifiers and whole words" {
@@ -14613,27 +14710,4 @@ test "multi-select retains a root marked between full traversal pages" {
     _ = try answerWalk(&state, .full, testToken(2), &.{});
     try std.testing.expect(state.marked(root.reference));
     try std.testing.expect(state.multi.roster.contains(root.reference));
-}
-
-test "sidebar stationary disclosure survives focus between press and release" {
-    const parent = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Project timeline review", .descendant_count = 19 });
-    var state = try opened(&.{parent});
-    defer testRelease(&state);
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days };
-    _ = try step(&state, .{ .layout = frame });
-    state.cursor.selected = .{ .session = parent.reference };
-    const before = (try Lines.at(a, &state, 1, 34, .{}, 0)).?;
-    const pressed_region = before.regions[0];
-    try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = pressed_region.target } }));
-    frame.list_focused = true;
-    _ = try step(&state, .{ .layout = frame });
-    const after = (try Lines.at(a, &state, 1, 34, .{}, 0)).?;
-    const released_region = after.regions[0];
-    const over = if (pressed_region.start >= released_region.start and pressed_region.start < released_region.end) released_region.target else after.target.?;
-    try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = over } }));
-    try std.testing.expect(!isFolded(&state, parent.reference));
-    try std.testing.expectEqual(pressed_region, released_region);
 }
