@@ -446,7 +446,7 @@ fn hitAt(self: *const Self, value: vaxis.Mouse) ?Hit {
 fn linkHit(self: *const Self, hit: ?Hit) ?LinkClick.Hit {
     const target = hit orelse return null;
     if (target != .web) return null;
-    const visible = self.anchor.visible(self.laidEntries(), self.size.height);
+    const visible = self.anchor.visible(self.laidEntries(), self.size.height, self.window.edges());
     if (!std.meta.eql(self.drawn.visible, visible)) return null;
     return .{ .target = target.web, .freshness = .{ .quote = self.drawn.quote, .visible = self.drawn.visible } };
 }
@@ -873,6 +873,9 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell
         else => .elsewhere,
     };
     if (try self.revealEvent(ctx, reveal, nowMs(ctx.io))) return;
+    if (target == .message or target == .select or target == .action) {
+        self.anchor.show(self.laidEntries(), self.drawn.height, spot.start.key, .{ .click = self.laidVisible() }, self.window.edges());
+    }
     switch (target) {
         .copy, .elsewhere => {},
         .message, .select => if (handler.on_focus) |focus| try focus(handler.userdata, ctx),
@@ -893,7 +896,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const tail_height: u16 = if (tail) |child| child.size.height else 0;
     const gap = self.window.placeTail(tail_height);
     const entries = self.laidEntries();
-    const visible = self.anchor.visible(entries, self.size.height);
+    const visible = self.anchor.visible(entries, self.size.height, self.window.edges());
     var screen: vaxis.Screen = undefined;
     const win = surface.window(ctx.withWidthMethod(self.look.method), &screen);
     defer self.window.fitDisplayCells(screen);
@@ -985,7 +988,7 @@ pub fn land(self: *Self, key: resident.Key, exact: bool, draft_revision: u64) vo
 pub fn select(self: *Self, at: Window.Spot) void {
     self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = at.key, .part = at.part } }, 0).state;
     const line: ?u32 = if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.index else null else null;
-    self.anchor.show(self.window.anchored(self.anchor, self.layout(), self.presentation()), self.drawn.height, at.key, line, self.window.edges());
+    self.anchor.show(self.laidEntries(), self.drawn.height, at.key, .{ .reveal = line }, self.window.edges());
 }
 
 pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
@@ -1237,6 +1240,12 @@ fn activityScrollRoundTrip() !void {
     const short = try testFrame(&view, arena.allocator(), 12, 5);
     try std.testing.expectEqualStrings("s", testCell(short, 2, 0));
     try std.testing.expectEqual(@as(i17, 3), short.children[0].origin.row);
+    window.at_end = true;
+    anchor.apply(.{ .pin = .{ .key = .{ .position = 20 } } });
+    const pinned = try testFrame(&view, arena.allocator(), 12, 5);
+    try std.testing.expectEqualDeep(short.buffer, pinned.buffer);
+    try std.testing.expectEqual(short.children[0].origin, pinned.children[0].origin);
+    try std.testing.expect(!anchor.following());
 }
 
 test "FeedView selection endpoints survive prepends and edits but not eviction" {
@@ -1327,7 +1336,7 @@ test "a drawn retry offer appears only on its Turn ending at every width" {
                 try expected.prepare();
                 const rows = expected.lineRows(.{ .width = @intCast(width), .method = .unicode }, 0);
                 try std.testing.expectEqual(@as(u32, rows) + window.gapAfter(index), window.dimensions[index].lines[0]);
-                var top: u32 = anchor.visible(window.dimensions[0..window.count], 180).pad;
+                var top: u32 = anchor.visible(window.dimensions[0..window.count], 180, window.edges()).pad;
                 for (window.dimensions[0..index]) |before| for (before.lines) |height| {
                     top += height;
                 };
@@ -1892,6 +1901,7 @@ test "FeedView a click anywhere on a tool's heading row opens it; a click on any
     };
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
+    defer window.deinit();
     var heading: viewport.Sized(256, true) = .{};
     try heading.append(@import("tool_fold.zig").heading_marker ++ "✓ List files\n");
     try heading.prepare();
@@ -1931,6 +1941,20 @@ test "FeedView a click anywhere on a tool's heading row opens it; a click on any
         try std.testing.expectEqual(before.selected + @intFromBool(!case.opens), actions.selected);
         _ = try testFrame(&view, arena.allocator(), 40, 3);
     }
+    anchor.apply(.{ .pin = .{ .key = .{ .position = 30 } } });
+    _ = try testFrame(&view, arena.allocator(), 40, 3);
+    try retryMouse(&view, &ctx, .{ .row = tool_row.?, .col = 1 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = tool_row.?, .col = 1 }, .release);
+    const key: resident.Key = .{ .position = 20 };
+    var opened: viewport.Sized(256, true) = .{};
+    try opened.append(@import("tool_fold.zig").heading_marker ++ "✓ List files\n1\n2\n3\n4\n");
+    try opened.prepare();
+    _ = try window.showTool(key, true, .{}, resident.Text.fromDocument(&opened), .{}, &.{}, 1);
+    const expanded = try testFrame(&view, arena.allocator(), 40, 3);
+    try std.testing.expectEqualStrings("✓", testCell(expanded, 0, 0));
+    _ = try window.showTool(key, false, .{}, resident.Text.fromDocument(&heading), .{}, &.{}, 1);
+    anchor.follow();
+    _ = try testFrame(&view, arena.allocator(), 40, 3);
     const before = actions;
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 1 }, .press);
     try window.append(&.{.{ .key = .{ .position = 40 }, .text = resident.Text.fromDocument(&heading), .tight = true }});
@@ -4211,6 +4235,24 @@ test "FeedView semantic selection crosses tables in document order including par
         .text = "2\t34\np",
         .draft = "> 2\t34\n> p\n",
         .highlight = &.{ "", "", "", "", "...#....##", "", "#" },
+    });
+}
+
+test "FeedView a table above a backfilled pin keeps its drawn selection coordinates" {
+    const T = @import("TerminalText.zig");
+    const col = comptime T.TableMark.left.code();
+    const row = comptime T.TableMark.row.code();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    defer window.deinit();
+    try appendQuoteTestRow(window, 10, col ++ "L" ++ col ++ "R" ++ row ++ "aa" ++ col ++ "bb" ++ row ++ "cc" ++ col ++ "dd\n");
+    try appendQuoteTestRow(window, 20, "last\n");
+    try SelectionWitness.checkWindow(window, .{ .at = .{ .key = .{ .position = 20 } } }, 15, 9, .{
+        .from = .{ .x = 9, .y = 2 },
+        .to = .{ .x = 10, .y = 4 },
+        .text = "bb\ndd",
+        .draft = "> | bb |\n> | dd |\n",
+        .highlight = &.{ "", "", "........######", "", "........######", "", "", "", "" },
     });
 }
 
