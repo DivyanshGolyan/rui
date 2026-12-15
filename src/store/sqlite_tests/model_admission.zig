@@ -32,7 +32,7 @@ const runnable_selection_sql = model_admission_domain.runnable_selection_sql;
 const settleCompactionForTesting = store_testing.settleCompactionForTesting;
 const submitTestMessage = store_testing.submitTestMessage;
 const testing_absent_model_evidence = store_testing.testing_absent_model_evidence;
-const tool_continuation_selection = model_admission_domain.tool_continuation_selection;
+const continuation_key = model_admission_domain.continuation_key;
 const TestingCall = tests.TestingCall;
 const configureTestSessionAsk = tests.configureTestSessionAsk;
 const expectActivityOutcome = tests.expectActivityOutcome;
@@ -147,7 +147,7 @@ test "complete call outcomes continue once in call order ahead of pending input"
     try std.testing.expectEqual(HistoricalEntryKind.user, (try view.nextEntry(0)).?.kind);
 }
 
-test "tool continuation admission runs its selection once" {
+test "tool continuation admission surveys its Session key once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -159,7 +159,7 @@ test "tool continuation admission runs its selection once" {
     const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
     try settleCallsForTesting(&storage, &tmp, first, "output", &calls);
 
-    const selection = try storage.engine.sqlite.cachedTyped(tool_continuation_selection);
+    const selection = try storage.engine.sqlite.cachedTyped(continuation_key);
     const runs_before = c.sqlite3_stmt_status(selection, c.SQLITE_STMTSTATUS_RUN, 0);
     const continued = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
     try std.testing.expectEqual(first.turn_id, continued.turn_id);
@@ -211,7 +211,7 @@ test "tool continuation selection walks only open Turns, never closed history" {
         try store_testing.sqlite_only.exec(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) " ++
             "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v+1 FROM n WHERE v<?1) " ++
             "SELECT ?2+v,open.session_ref,open.first_admission_id,open.input_cutoff,open.operation_id,'completed',?2+v,1 FROM n,(SELECT * FROM turn WHERE outcome_at=0) open", .{ @as(u64, if (round == 0) 1 else 200), @as(u64, 1000 * (round + 1)) });
-        const select = try sqlite.prepare(storage.sqliteDatabase(), tool_continuation_selection.sql);
+        const select = try sqlite.prepare(storage.sqliteDatabase(), continuation_key.sql);
         defer _ = c.sqlite3_finalize(select);
         try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(select));
         cost.* = c.sqlite3_stmt_status(select, c.SQLITE_STMTSTATUS_VM_STEP, 0);
@@ -937,6 +937,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
 test "admission fails before COMMIT when a counted write changes other than its selection's rows" {
     const Case = struct { trigger: [:0]const u8, expected: anyerror };
     for ([_]Case{
+        .{ .trigger = "CREATE TEMP TRIGGER move_head AFTER INSERT ON main.turn BEGIN UPDATE session_state SET next_position=next_position+1 WHERE session_ref=NEW.session_ref; END", .expected = error.SetCountMiss },
         .{ .trigger = "CREATE TEMP TRIGGER skip_bind BEFORE UPDATE OF turn_id ON main.admission BEGIN SELECT RAISE(IGNORE); END", .expected = error.SelectionChanged },
         .{ .trigger = "CREATE TEMP TRIGGER skip_message BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=1 BEGIN SELECT RAISE(IGNORE); END", .expected = error.ProjectionFailed },
         .{ .trigger = "CREATE TEMP TRIGGER skip_instruction BEFORE INSERT ON main.conversation_entry WHEN NEW.entry_kind=2 BEGIN SELECT RAISE(IGNORE); END", .expected = error.InstructionSelectionFailed },
@@ -954,10 +955,12 @@ test "admission fails before COMMIT when a counted write changes other than its 
         defer patch.removeTemporaryContent(std.testing.io) catch unreachable;
         try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
         try submitTestMessage(&storage, &tmp, "counted-admission-input", "counted-admission-message", session.slice(), "work");
+        try sqlite.setLimit(storage.sqliteDatabase(), c.SQLITE_LIMIT_TRIGGER_DEPTH, 2);
         try sqlite.exec(storage.sqliteDatabase(), case.trigger);
         try std.testing.expectError(case.expected, storage.admitModelAttempt(.message, .{}));
         try std.testing.expect(storage.isFenced());
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn", .{}));
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NOT NULL", .{}));
     }
@@ -986,51 +989,6 @@ test "the dispatch work read answers main's names for its idle checks' failed st
         try std.testing.expect(fault.failed > 0);
         try std.testing.expect(storage.isFenced());
     }
-}
-
-const TestingStatementInterleave = struct {
-    sql: [:0]const u8,
-    write: [:0]const u8,
-    database: *c.sqlite3,
-    ran: u64 = 0,
-
-    fn arm(self: *TestingStatementInterleave) void {
-        _ = c.sqlite3_trace_v2(self.database, c.SQLITE_TRACE_STMT, traced, self);
-    }
-
-    fn disarm(self: *const TestingStatementInterleave) void {
-        _ = c.sqlite3_trace_v2(self.database, 0, null, null);
-    }
-
-    fn traced(_: c_uint, context: ?*anyopaque, statement: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
-        const self: *TestingStatementInterleave = @ptrCast(@alignCast(context.?));
-        if (!std.mem.eql(u8, std.mem.span(c.sqlite3_sql(@ptrCast(statement))), self.sql)) return 0;
-        if (c.sqlite3_exec(self.database, self.write, null, null, null) == c.SQLITE_OK) self.ran += 1;
-        return 0;
-    }
-};
-
-test "a model admission whose Session moves between its selection and its facts writes nothing" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testingStore(&storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const session = try configureTestSession(&storage, "moved-head-config");
-    try submitTestMessage(&storage, &tmp, "moved-head-input", "moved-head-message", session.slice(), "work");
-    var interleave: TestingStatementInterleave = .{
-        .sql = model_admission_domain.selected_context_sql,
-        .write = "UPDATE session_state SET next_position=next_position+1",
-        .database = storage.sqliteDatabase(),
-    };
-    interleave.arm();
-    const admitted = storage.admitModelAttempt(.message, .{});
-    interleave.disarm();
-    try std.testing.expectEqual(@as(u64, 1), interleave.ran);
-    try std.testing.expectError(error.SelectionChanged, admitted);
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM turn", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE turn_id IS NOT NULL", .{}));
 }
 
 test "a model admission selects outside its transaction, and one that selects nothing opens none" {

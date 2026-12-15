@@ -1728,7 +1728,7 @@ pub const Store = struct {
         return self.admitModelAttemptInto(admission_kind, faults, null);
     }
 
-    pub fn admitModelAttemptInto(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start) !?AttemptAdmission {
+    pub fn admitModelAttemptInto(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle) !?AttemptAdmission {
         const mapped = try @import("../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
         defer mapped.unmap();
         mapped.value.init();
@@ -1739,26 +1739,42 @@ pub const Store = struct {
         };
     }
 
-    pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
+    pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
         var out: [1]AttemptAdmission = undefined;
         if (try self.admitModels(admission_kind, faults, start, preparation, &out) != 0) return .{ .done = out[0] };
         return if (preparation.pending()) .progress else .{ .done = null };
     }
 
-    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
-        std.debug.assert(preparation.kind == null or preparation.kind == admission_kind);
+    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
         if (out.len == 0) return 0;
         errdefer preparation.deinit();
-        if (preparation.phase == .weighing) {
-            if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-            return 0;
+        const Work = model_admission_domain.AdmitModel.Work;
+        var work: Work = .{ .select = .{} };
+        if (preparation.pending()) {
+            const owner = preparation.owner();
+            if (preparation.kind != admission_kind) {
+                work.select.skip = owner;
+            } else if (preparation.pendingReady()) {
+                work.select.target = owner;
+            } else {
+                if (preparation.phase == .weighing) {
+                    if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
+                } else _ = try self.advanceHistoryFloor(preparation.floor.?.value);
+                if (out.len == 1) return 0;
+                work.select.skip = owner;
+            }
         }
-        if (preparation.floor) |mapped| if (!mapped.value.ready) {
-            _ = try self.advanceHistoryFloor(mapped.value);
-            return 0;
-        };
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        return self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, start, preparation, out });
+        while (true) switch (try self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, start, preparation, out, work })) {
+            .done => |n| {
+                if (n != 0 or out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
+                work = .{ .select = .{ .skip = preparation.owner() } };
+            },
+            .next => |next| {
+                if (work == .freeze and self.queue().defers()) try self.settle();
+                work = next;
+            },
+        };
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -1773,15 +1789,17 @@ pub const Store = struct {
         return entry.finish(error{}, read.step(&access));
     }
 
-    noinline fn admitModelsWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
+    noinline fn admitModelsWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
         defer if (faults.admission_timing) |timing| {
             timing.released_ns = Faults.AdmissionTiming.now(self.io);
         };
-        const n = try self.admitModelsHeld(admission_kind, faults, start, preparation, out);
+        const pass = try self.admitModelsHeld(admission_kind, faults, start, preparation, out, work);
+        if (pass == .next) return pass;
+        const n = pass.done;
         for (out[0..n]) |*answer| answer.* = self.watchedFrom(answer.*).?;
-        if (n != 0 or !preparation.pending()) preparation.deinit();
-        return n;
+        if (work.select.skip == null and preparation.pendingReady()) preparation.deinit();
+        return pass;
     }
 
     pub fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
@@ -1790,12 +1808,12 @@ pub const Store = struct {
         return admission;
     }
 
-    fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
+    fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         const entry = try enter(self, .none);
         defer entry.release();
         var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
-        const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, out);
-        return entry.finishTransaction(error{FloorPreparationRequired}, faults, outcome) catch |err| {
+        const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, out, work);
+        return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
                 mapped.value.deinit();
@@ -1806,44 +1824,62 @@ pub const Store = struct {
                 preparation.floor = mapped;
             }
             preparation.kind = admission_kind;
-            return 0;
+            return .{ .done = 0 };
         };
     }
 
-    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?*model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
+    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?*model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         const T = model_admission_domain.AdmitModel;
+        if (work == .freeze) {
+            const offer = try T.FreezeOffer.run(entry, work.freeze.offered, faults);
+            return .{ .next = .{ .select = .{ .target = work.freeze.session, .offer = offer } } };
+        }
         const store = entry.store;
         const ready = &store.identities().ready;
+        if (work.select.skip != null and out.len > 1 and !ready.current(store.recordedGeneration())) {
+            var reader = ReadAccess.open(entry);
+            defer reader.deinit();
+            errdefer ready.distrust();
+            const queued = store.catchUpReady(&reader, false, null);
+            try reader.run();
+            try ready.settle(queued, store.servedSet());
+        }
         var inputs: [transition.cohort_max]T.Input = undefined;
+        var contexts: [inputs.len]T.Context = undefined;
         var picks: [inputs.len]ready_set.Pick = undefined;
         var refreshed = false;
         while (true) {
-            const gate = connection_pause.Gate.of(store.servedSet(), store.connectionPauses());
-            var survey: T.Survey = .{};
             const cold = !ready.current(store.recordedGeneration());
-            const width = if (cold) width: {
-                inputs[0] = try survey.read(entry, admission_kind, preparation) orelse {
-                    preparation.deinit();
-                    return 0;
-                };
+            const width = if (work.select.target != null or cold) width: {
+                const session = work.select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
+                if (work.select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
+                inputs[0] = T.input(store, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
+                inputs[0].offer = work.select.offer;
                 break :width 1;
             } else width: {
+                const gate = connection_pause.Gate.of(store.servedSet(), store.connectionPauses());
                 const run = ready.oldestModels(gate, admission_kind, picks[0..@min(out.len, picks.len)]);
-                if (run.len == 0) {
-                    preparation.deinit();
-                    return 0;
+                var count: usize = 0;
+                for (run) |pick| {
+                    if (work.select.skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
+                    const slot = if (count == 0 and work.select.skip == null) preparation else null;
+                    inputs[count] = T.input(store, admission_kind, pick.session, count, slot, &contexts[count]);
+                    count += 1;
                 }
-                for (run, 0..) |pick, i| inputs[i] = T.input(store, admission_kind, pick.session, i, if (i == 0) preparation else null);
-                break :width run.len;
+                if (count == 0) return .{ .done = 0 };
+                break :width count;
             };
             inputs[0].starting = starting;
-            const n = try T.admit(entry, inputs[0..width], if (cold) &survey.row else null, preparation, faults, out);
-            if (n != 0 or preparation.phase == .weighing) return n;
-            if (cold) {
-                preparation.deinit();
-                return 0;
+            var stale: T.Stale = .{};
+            const pass = try T.admit(entry, inputs[0..width], preparation, faults, out, &stale);
+            if (ready.trusted() and stale.indices.len != 0) {
+                var reader = ReadAccess.open(entry);
+                defer reader.deinit();
+                errdefer ready.distrust();
+                for (stale.indices.slice()) |i| try ready.refreshModel(&reader, inputs[i].session, stale.stopped.isSet(i), store.servedSet());
             }
-            if (refreshed) ready.distrust() else try refreshStale(entry, inputs[0].session);
+            if (pass == .next or pass.done != 0 or preparation.pending() or cold or work.select.target != null) return pass;
+            if (refreshed) ready.distrust();
             refreshed = true;
         }
     }
@@ -3093,15 +3129,13 @@ const Loss = struct {
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
-const admission_scratch_bytes = 131192;
-const bash_cohort_bytes = 43736;
-const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes, bash_cohort_bytes);
+const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch));
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
 const accepted_settlement_growth = 20184;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 28328 or scratch_bytes != admission_scratch_bytes)
+    if (scratch_bytes > 28328)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -3382,7 +3416,7 @@ const BatchExecutor = struct {
         if (store.engine != .mysql) return store.engine.control(.commit);
         try store.engine.mysql.queueCommit();
         var closing: GroupCommit = .{ .engine = &store.engine };
-        commitWithSurvey(store, &closing, null, null);
+        commitWithSurvey(store, &closing, null);
         if (closing.failure) |err| return err;
         if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
@@ -3439,11 +3473,10 @@ pub fn commitsWithWrites(self: *Store) bool {
     return inline_commit;
 }
 
-pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype, carry: ?*store_access.Carry) void {
+pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
     const kept = &self.identities().survey;
     const surveyed = kept.asked != .never;
-    var both: [2]store_access.Tail = undefined;
-    if (!surveyed and follow == null) return writer.passCommit(store_access.carriedAfter(null, carry, &both));
+    if (!surveyed and follow == null) return writer.passCommit(null);
     kept.kept = .none;
     self.engine.markTail();
     var reads: store_access.Access(.survey, error{}) = .{ .store = self, .tail = true };
@@ -3463,9 +3496,9 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype,
     };
     if (reads.failure != null) {
         self.engine.dropTail();
-        return writer.passCommit(store_access.carriedAfter(null, carry, &both));
+        return writer.passCommit(null);
     }
-    writer.passCommit(store_access.carriedAfter(reads.asTail(), carry, &both));
+    writer.passCommit(reads.asTail());
     if (writer.failure != null) return ready.distrust();
     if (reads.failure) |err| {
         ready.distrust();

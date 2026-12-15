@@ -1183,7 +1183,6 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
 fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
-        .settleActionAttemptAdmitting => round_budgets.get(point) + @intFromBool(engine == .sqlite),
         else => round_budgets.get(point),
     };
 }
@@ -2672,12 +2671,10 @@ fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store
     if (!case.rerun) try std.testing.expect(direct != null);
     const bash = if (direct) |launched| launched.permit.binding else (try storage.admitNextBash(capacity, 1234, .{}, &input)).?.permit.binding;
     _ = replies.keep(&input);
-    sample.start();
-    const settled = try replies.keep(settle_admit.settleActionAttemptAdmitting(&storage, bash, .succeeded, .{ .value = .{ .text = "Bash succeeded." } }, .{}));
-    try sample.stop(.settleActionAttemptAdmitting);
-    meter.measured.set(.settleActionAttemptAdmitting, sample.measured.get(.settleActionAttemptAdmitting));
-    try std.testing.expect(settled.settlement.outcome == .effect);
-    if (!case.rerun) try std.testing.expect(settled.admission != null);
+    const settled = try replies.keep(storage.settleActionAttempt(bash, .succeeded, "Bash succeeded.", .{}));
+    try std.testing.expect(settled.outcome == .effect);
+    const admission = try replies.keep(storage.admitModelAttempt(.tool_continuation, .{}));
+    if (!case.rerun) try std.testing.expect(admission != null);
 }
 
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {
@@ -3755,9 +3752,66 @@ test "SH-205 plan publishes nothing when the server loses the keyed read" {
 }
 
 test "SH-205 plan fits the Store scratch reservation" {
-    try std.testing.expectEqual(131192, @sizeOf(transition.Plan(@import("domain/model_admission.zig").AdmitModel)));
-    try std.testing.expectEqual(43736, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
-    try std.testing.expectEqual(33400, @sizeOf(transition.Plan(TestingCohortDating)));
+    const Model = @import("domain/model_admission.zig").AdmitModel;
+    const Admission = transition.Plan(Model);
+    try std.testing.expectEqual(104, @sizeOf(Model.Context));
+    try std.testing.expectEqual(8496, @sizeOf(Admission));
+    try std.testing.expectEqual(11852, Admission.groupBytes(2));
+    try std.testing.expectEqual(94718, Admission.groupBytes(transition.cohort_max));
+    try std.testing.expectEqual(6760, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
+    try std.testing.expectEqual(2320, @sizeOf(transition.Plan(TestingCohortDating)));
+}
+
+test "SH-205 plan allocates only the selected width before reading and falls back to one on allocation failure" {
+    try store_testing.forEachEngine(struct {
+        const T = TestingCohortDating;
+        const Group = transition.Plan(T);
+        const Probe = struct {
+            memory: std.testing.FailingAllocator,
+            width: usize,
+            reads: usize = 0,
+
+            fn afterRead(context: *anyopaque, inputs: []const T.Input) !void {
+                const probe: *@This() = @ptrCast(@alignCast(context));
+                probe.reads += 1;
+                try std.testing.expectEqual(probe.width, inputs.len);
+                const bytes = if (probe.width == 1) 0 else Group.groupBytes(probe.width);
+                try std.testing.expectEqual(bytes, probe.memory.allocated_bytes);
+                try std.testing.expectEqual(0, probe.memory.freed_bytes);
+            }
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var seed: PlanSnapshot = undefined;
+            try seed.open(case, transition.cohort_max);
+            defer seed.close();
+            var inputs: [transition.cohort_max]T.Input = undefined;
+            for (&inputs, seed.sessions[0..inputs.len]) |*in, session| in.* = .{ .session = session };
+            for (0..inputs.len + 1) |n| {
+                const fail = n == 0;
+                const requested = if (fail) inputs.len else n;
+                var probe: Probe = .{
+                    .memory = .init(std.testing.allocator, .{ .fail_index = if (fail or n == 1) 0 else 1 }),
+                    .width = if (fail) 1 else n,
+                };
+                var answers: [inputs.len]Group.Answer = @splat(.{ .verdict = .gone });
+                const selected = try transition.applyGroup(&seed.storage, T, inputs[0..requested], &answers, .{
+                    .allocator = probe.memory.allocator(),
+                    .testing = .{ .context = &probe, .afterRead = Probe.afterRead },
+                });
+                try std.testing.expectEqual(1, probe.reads);
+                try std.testing.expectEqual(probe.width, selected.len);
+                try std.testing.expectEqual(fail, probe.memory.has_induced_failure);
+                try std.testing.expectEqual(probe.memory.allocated_bytes, probe.memory.freed_bytes);
+                for (answers[0..probe.width], inputs[0..probe.width]) |answer, in| {
+                    try std.testing.expect(answer.verdict == .committed);
+                    try std.testing.expectEqual(in.session, answer.effect.?.session);
+                }
+                for (answers[probe.width..]) |answer| try std.testing.expect(answer.verdict == .gone);
+            }
+        }
+    }.run);
 }
 
 test "SH-205 plan retries alone and a persistent failure leaves the next group at full width" {
@@ -4313,4 +4367,3 @@ test "a Store never issues an identity again after a database team deletes each 
         }
     }.run);
 }
-const settle_admit = @import("settle_admit.zig");

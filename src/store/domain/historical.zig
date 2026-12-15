@@ -854,7 +854,7 @@ fn walkBoundary(a: *ReadAccess, view: *RequestPage) !void {
     if (!try checkOutputsStep(a, view)) return error.CorruptStore;
 }
 
-pub const Start = struct {
+pub const StartWhenIdle = struct {
     view: *RequestPage,
     settings: *HistoricalSettings,
     remembered: ?Remembered = null,
@@ -864,13 +864,16 @@ pub const Start = struct {
         of: *const fn (context: *anyopaque, session: []const u8) ?Resume,
     };
 
-    pub fn open(start: Start, binding: AttemptBinding) bool {
+    pub fn open(start: StartWhenIdle, binding: AttemptBinding) bool {
         start.view.open(binding);
-        start.view.allocatePage() catch return false;
+        start.view.allocatePage() catch {
+            start.view.close();
+            return false;
+        };
         return true;
     }
 
-    pub fn resumeFor(start: Start, session: []const u8) void {
+    pub fn resumeFor(start: StartWhenIdle, session: []const u8) void {
         const remembered = start.remembered orelse return;
         start.view.resumes_from = remembered.of(remembered.context, session);
     }

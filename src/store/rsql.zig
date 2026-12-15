@@ -394,33 +394,48 @@ pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
         pub const max = capacity;
         rows: []const u8,
 
-        pub const Buffer = struct {
-            bytes: [1 + width * capacity]u8 = undefined,
-            end: usize = 0,
-            count: usize = 0,
+        pub fn bufferBytes(n: usize) usize {
+            std.debug.assert(n <= capacity);
+            return 1 + width * n;
+        }
 
-            pub fn add(list: *Buffer, row: Item) void {
-                std.debug.assert(list.count < capacity);
-                var w = std.Io.Writer.fixed(list.bytes[list.end..]);
-                w.writeAll(if (list.count == 0) "[[" else ",[") catch unreachable;
-                inline for (fields.field_names, fields.field_types, 0..) |name, Field, i| {
-                    if (i != 0) w.writeByte(',') catch unreachable;
-                    const value = @field(row, name);
-                    if (comptime @typeInfo(Field) == .optional) {
-                        if (value) |present| writeRowValue(name, @TypeOf(present), present, &w) else w.writeAll("null") catch unreachable;
-                    } else writeRowValue(name, Field, value, &w);
+        pub const Buffer = Builder([bufferBytes(capacity)]u8);
+        pub const Slice = Builder([]u8);
+
+        fn Builder(comptime Storage: type) type {
+            return struct {
+                pub const Args = RowListOf(Item, capacity);
+                bytes: Storage = if (Storage == []u8) &.{} else undefined,
+                end: usize = 0,
+                count: usize = 0,
+
+                pub fn init(bytes: Storage) @This() {
+                    return .{ .bytes = bytes };
                 }
-                w.writeByte(']') catch unreachable;
-                list.end += w.end;
-                list.count += 1;
-            }
 
-            pub fn args(list: *Buffer) RowListOf(Item, capacity) {
-                std.debug.assert(list.count > 0);
-                list.bytes[list.end] = ']';
-                return .{ .rows = list.bytes[0 .. list.end + 1] };
-            }
-        };
+                pub fn add(list: *@This(), row: Item) void {
+                    std.debug.assert(bufferBytes(list.count + 1) <= list.bytes.len);
+                    var w = std.Io.Writer.fixed(list.bytes[list.end..]);
+                    w.writeAll(if (list.count == 0) "[[" else ",[") catch unreachable;
+                    inline for (fields.field_names, fields.field_types, 0..) |name, Field, i| {
+                        if (i != 0) w.writeByte(',') catch unreachable;
+                        const value = @field(row, name);
+                        if (comptime @typeInfo(Field) == .optional) {
+                            if (value) |present| writeRowValue(name, @TypeOf(present), present, &w) else w.writeAll("null") catch unreachable;
+                        } else writeRowValue(name, Field, value, &w);
+                    }
+                    w.writeByte(']') catch unreachable;
+                    list.end += w.end;
+                    list.count += 1;
+                }
+
+                pub fn args(list: *@This()) Args {
+                    std.debug.assert(list.count > 0);
+                    list.bytes[list.end] = ']';
+                    return .{ .rows = list.bytes[0 .. list.end + 1] };
+                }
+            };
+        }
     };
 }
 
@@ -5675,6 +5690,33 @@ test "SH-205 plan rows keep the action key separate from the ordinal and pin eac
     var list: actions.Args.Buffer = .{};
     list.add(.{ .id = 0, .session = "012345".*, .action_id = 42 });
     try std.testing.expectEqualStrings("[[0,\"012345\",42]]", list.args().rows);
+}
+
+test "row list slices fit the widest rows at every batch size" {
+    const List = RowListOf(struct { id: u64, value: ?i64 }, 4);
+    try std.testing.expect(List.Buffer.Args == List and List.Slice.Args == List);
+    var storage: [List.bufferBytes(List.max)]u8 = undefined;
+    for (1..List.max + 1) |n| {
+        const bytes = storage[0..List.bufferBytes(n)];
+        var list = List.Slice.init(bytes);
+        for (0..n) |_| list.add(.{ .id = std.math.maxInt(u64), .value = std.math.minInt(i64) });
+        try std.testing.expectEqual(n, list.count);
+        try std.testing.expectEqual(bytes.len, list.args().rows.len);
+        try std.testing.expect(bytes.ptr == list.args().rows.ptr);
+    }
+}
+
+test "row list slices and buffers encode the same prefixes" {
+    const List = RowListOf(struct { id: u64, value: ?u64 }, 3);
+    var storage: [List.bufferBytes(2)]u8 = undefined;
+    var slice = List.Slice.init(&storage);
+    var buffer: List.Buffer = .{};
+    for ([_]List.Row{ .{ .id = 1, .value = null }, .{ .id = 2, .value = 3 } }) |row| {
+        slice.add(row);
+        buffer.add(row);
+        try std.testing.expectEqualStrings(buffer.args().rows, slice.args().rows);
+    }
+    try std.testing.expectEqualStrings("[[1,null],[2,3]]", slice.args().rows);
 }
 
 test "a model projection numbers each input Session independently" {

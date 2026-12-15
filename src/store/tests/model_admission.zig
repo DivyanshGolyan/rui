@@ -1675,7 +1675,7 @@ test "a request start reads the first history round from where its caller rememb
                 var memory: Memory = .{ .session = session.slice(), .resume_from = if (variant == .no_memory) null else remembered };
                 var view: TestingPage = undefined;
                 var settings: HistoricalSettings = undefined;
-                const start: historical_domain.Start = .{
+                const start: historical_domain.StartWhenIdle = .{
                     .view = view.pageFor(&storage),
                     .settings = &settings,
                     .remembered = .{ .context = &memory, .of = Memory.of },
@@ -2388,40 +2388,31 @@ test "model admission rebuilds pending instructions and captures on reopen and p
     }.run);
 }
 
-test "settling a Bash result and admitting its continuation in one entry answers as settling, then admitting, does" {
+test "settling a Bash result commits independently before normal continuation admission" {
     try store_testing.forEachEngine(struct {
         const Case = enum { sole, first_of_two, second_of_two, stopped, settlement_fails, admission_fails };
-        const Answer = struct { outcome: ?ActionSettlement.Outcome, admitted: ?AttemptBinding, failure: ?anyerror, fenced: bool, digest: [32]u8 };
+        const Answer = struct { outcome: ?ActionSettlement.Outcome, admitted: ?AttemptBinding, failure: ?anyerror };
 
         fn run(store_case: *store_testing.Case) !void {
             for (std.enums.values(Case)) |case| {
-                const plain = try answer(store_case, case, false);
-                const chained = try answer(store_case, case, true);
+                const result = try answer(store_case, case);
                 errdefer std.debug.print("case {s}\n", .{@tagName(case)});
-                try std.testing.expectEqual(case == .sole or case == .second_of_two, chained.admitted != null);
-                try std.testing.expectEqual(plain.admitted, chained.admitted);
-                try std.testing.expectEqual(plain.fenced, chained.fenced);
+                try std.testing.expectEqual(case == .sole or case == .second_of_two, result.admitted != null);
                 switch (case) {
                     .settlement_fails => {
-                        try std.testing.expectEqual(error.InjectedCommitFailure, plain.failure.?);
-                        try std.testing.expectEqual(error.InjectedCommitFailure, chained.failure.?);
+                        try std.testing.expectEqual(error.InjectedCommitFailure, result.failure.?);
+                        try std.testing.expectEqual(null, result.outcome);
                     },
                     .admission_fails => {
-                        try std.testing.expectEqual(.effect, plain.outcome.?);
-                        try std.testing.expectEqual(error.InjectedAttemptCommitFailure, plain.failure.?);
-                        try std.testing.expect(chained.failure != null);
-                        try std.testing.expectEqual(null, chained.outcome);
+                        try std.testing.expectEqual(.effect, result.outcome.?);
+                        try std.testing.expectEqual(error.InjectedAttemptCommitFailure, result.failure.?);
                     },
-                    else => {
-                        try std.testing.expectEqual(plain.outcome, chained.outcome);
-                        try std.testing.expectEqual(null, chained.failure);
-                        try std.testing.expectEqualSlices(u8, &plain.digest, &chained.digest);
-                    },
+                    else => try std.testing.expectEqual(null, result.failure),
                 }
             }
         }
 
-        fn answer(store_case: *store_testing.Case, case: Case, chained: bool) !Answer {
+        fn answer(store_case: *store_testing.Case, case: Case) !Answer {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -2443,35 +2434,333 @@ test "settling a Bash result and admitting its continuation in one entry answers
             if (case == .second_of_two) {
                 const second = (try storage.admitNextBash(capacity, 1234, .{}, &input)).?.permit.binding;
                 _ = try storage.settleActionAttempt(first, .succeeded, "first done", .{});
-                return settle(&storage, second, chained, store_case.rerun, faults);
+                return settle(&storage, second, faults);
             }
             if (case == .stopped) {
                 var stop = try completeSessionStop("chain-settle-stop", session.slice());
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             }
-            return settle(&storage, first, chained, store_case.rerun, faults);
+            return settle(&storage, first, faults);
         }
 
-        fn settle(storage: *Store, binding: ActionAttemptBinding, chained: bool, rerun: bool, faults: Faults) !Answer {
-            var answered: Answer = .{ .outcome = null, .admitted = null, .failure = null, .fenced = false, .digest = undefined };
-            if (chained) {
-                if (settle_admit.settleActionAttemptAdmitting(storage, binding, .succeeded, .{ .value = .{ .text = "done" } }, faults)) |settled| {
-                    answered.outcome = settled.settlement.outcome;
-                    answered.admitted = if (settled.admission) |admission| admission.permit.binding else null;
-                } else |err| answered.failure = err;
-            } else if (storage.settleActionAttempt(binding, .succeeded, "done", faults)) |settlement| {
+        fn settle(storage: *Store, binding: ActionAttemptBinding, faults: Faults) !Answer {
+            var answered: Answer = .{ .outcome = null, .admitted = null, .failure = null };
+            if (storage.settleActionAttempt(binding, .succeeded, "done", faults)) |settlement| {
                 answered.outcome = settlement.outcome;
                 if (storage.admitModelAttempt(.tool_continuation, faults)) |admission| {
                     answered.admitted = if (admission) |value| value.permit.binding else null;
                 } else |err| answered.failure = err;
             } else |err| answered.failure = err;
-            answered.fenced = storage.isFenced();
-            if (!answered.fenced) answered.digest = try store_testing.logicalDigest(storage, rerun);
             return answered;
         }
     }.run);
 }
-const settle_admit = @import("../settle_admit.zig");
+
+const DeferredAdmission = struct {
+    const transition = @import("../transition.zig");
+    const T = model_admission_domain.AdmitModel;
+    const Answer = transition.Plan(T).Answer;
+    const Reason = enum { offer, floor, pressure };
+
+    fn failedCompaction(storage: *Store, tmp: *std.testing.TmpDir, session: Session) !AttemptBinding {
+        try submitTestMessage(storage, tmp, "anchor", "anchor", session.slice(), "first");
+        inline for (.{ .{ "big", 600 }, .{ "middle", 120 }, .{ "small", 30 }, .{ "last", 10 } }) |item| {
+            const bytes: [item[1]]u8 = @splat('x');
+            try submitTestMessage(storage, tmp, item[0], item[0], session.slice(), &bytes);
+        }
+        return failCompaction(storage);
+    }
+
+    fn failCompaction(storage: *Store) !AttemptBinding {
+        const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "context_overflow" }, .context_overflow, .{});
+        try storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = 100, .output_limit = null, .efforts = .initOne(.low), .openai_listed = true }}, null);
+        const full = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try storage.settleModelAttemptFailure(full, .{ .uncorrelated = "context_overflow" }, .context_overflow, .{});
+        return first;
+    }
+
+    fn settleUsage(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding) !void {
+        try store_testing.settleItemsForTestingWithUsage(storage, tmp, binding, &.{
+            "{\"type\":\"message\",\"id\":\"covered-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}",
+        }, "done", "{\"input_tokens\":990,\"output_tokens\":0}");
+    }
+
+    fn pending(storage: *Store, tmp: *std.testing.TmpDir, reason: Reason) !Session {
+        const session = if (reason == .floor) try configureTestSession(storage, "deferred") else try configureTestSessionAsk(storage, "deferred");
+        switch (reason) {
+            .offer => {
+                var patch: wire_request.ConfigureCommand = .{};
+                try patch.key.set("change-offer");
+                patch.session = session;
+                patch.configuration.tools = try .of(&.{ "bash", "web_search" });
+                try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+                try ModelOracle.submit(storage, tmp, session, "offer", 0);
+            },
+            .floor => _ = try failedCompaction(storage, tmp, session),
+            .pressure => {
+                try ModelOracle.submit(storage, tmp, session, "before-pressure", 0);
+                const binding = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                var patch: wire_request.ConfigureCommand = .{};
+                try patch.key.set("pressure-policy");
+                patch.session = session;
+                patch.configuration.compaction_trigger.state = .value;
+                try patch.configuration.compaction_trigger.value.set("1000");
+                patch.configuration.output_reservation.state = .value;
+                try patch.configuration.output_reservation.value.set("0");
+                try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+                const text: [39]u8 = @splat('x');
+                try store_testing.submitTestMessageParts(storage, tmp, "parts", session.slice(), &.{
+                    .{ .bytes = &text },
+                    .{ .bytes = @embedFile("../../codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
+                });
+                try settleUsage(storage, tmp, binding);
+            },
+        }
+        return session;
+    }
+
+    fn held(storage: *Store, inputs: []const T.Input, answers: []Answer) !transition.Selection {
+        return transition.applyGroup(storage, T, inputs, answers, .{});
+    }
+
+    fn apply(storage: *Store, kind: ModelAdmissionKind, sessions: []const Session, answers: []Answer, grouped: bool, replay: bool) !void {
+        var contexts: [3]T.Context = undefined;
+        var inputs: [3]T.Input = undefined;
+        for (sessions, 0..) |session, i| inputs[i] = T.input(storage, kind, session.slice()[0..change_ring.id_bytes].*, i + 1, null, &contexts[i]);
+        var start: usize = 0;
+        while (start < sessions.len) {
+            const end = if (grouped) sessions.len else start + 1;
+            const selected = try storage.queue().write(held, .{ storage, inputs[start..end], answers[start..end] });
+            try std.testing.expect(selected.len > 0);
+            if (!replay) try std.testing.expectEqual(if (answers[start].verdict == .deferred) @as(usize, 1) else end - start, selected.len);
+            for (selected.slice(), 0..) |index, i| try std.testing.expectEqual(i, index);
+            start += selected.len;
+        }
+    }
+
+    fn readyPeers(storage: *Store, tmp: *std.testing.TmpDir, kind: ModelAdmissionKind, peers: []const Session, first: []const AttemptBinding) !void {
+        for (peers, first, 0..) |session, binding, i| {
+            if (kind == .tool_continuation) {
+                try settleCallsForTesting(storage, tmp, binding, "peer-output", &.{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+            } else {
+                try shared_fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
+                try ModelOracle.submit(storage, tmp, session, "waiting", i);
+            }
+        }
+    }
+
+    fn widePending(reason: Reason, case: *store_testing.Case) !void {
+        if (case.rerun) return;
+        for ([_]bool{ false, true }) |cold| try pendingPeers(reason, cold, case);
+    }
+
+    fn pendingPeers(reason: Reason, cold: bool, case: *store_testing.Case) !void {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        var peers: [15]Session = undefined;
+        var first: [peers.len]AttemptBinding = undefined;
+        const kind: ModelAdmissionKind = if (reason == .floor) .tool_continuation else .message;
+        const owner = switch (reason) {
+            .floor => owner: {
+                const session = try configureTestSession(&storage, "floor-owner");
+                try ModelOracle.submit(&storage, &tmp, session, "anchor", 0);
+                const large: [600]u8 = @splat('x');
+                try submitTestMessage(&storage, &tmp, "large", "large", session.slice(), &large);
+                const parts: [65]store_testing.MessagePart = @splat(.{ .bytes = "x" });
+                try store_testing.submitTestMessageParts(&storage, &tmp, "newest", session.slice(), &parts);
+                for (&peers, 0..) |*peer, i| {
+                    var key: [32]u8 = undefined;
+                    peer.* = try configureTestSessionAsk(&storage, try std.fmt.bufPrint(&key, "peer-{d}", .{i}));
+                }
+                _ = try failCompaction(&storage);
+                for (peers, &first, 0..) |peer, *binding, i| {
+                    try ModelOracle.submit(&storage, &tmp, peer, "first", i);
+                    binding.* = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                }
+                break :owner session;
+            },
+            .pressure => owner: {
+                try ModelOracle.seed(&storage, &tmp, &peers, &first);
+                break :owner try pending(&storage, &tmp, .pressure);
+            },
+            .offer => unreachable,
+        };
+        try readyPeers(&storage, &tmp, kind, &peers, &first);
+        var out: [peers.len + 1]ModelOracle.Admission = undefined;
+        _ = try storage.dispatchWork(false, .fromFree(out.len, true));
+        var picks: [1]ready_set.Pick = undefined;
+        const oldest = storage.identities().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), kind, &picks);
+        try std.testing.expectEqual(1, oldest.len);
+        try std.testing.expectEqualStrings(owner.slice(), &oldest[0].session);
+        const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+        defer mapped.unmap();
+        const preparation = mapped.value;
+        preparation.init();
+        defer preparation.deinit();
+        if (cold) storage.identities().ready.distrust();
+        try std.testing.expectEqual(peers.len, try storage.admitModels(kind, .{}, null, preparation, &out));
+        for (peers, out[0..peers.len]) |session, admission| {
+            try std.testing.expectEqualStrings(session.slice(), &admission.watch.?.session);
+            try ModelOracle.checkBinding(&storage, admission);
+        }
+        try std.testing.expect(preparation.pending() and !preparation.pendingReady());
+        try shared_fixtures.settleMessagesForTesting(&storage, &tmp, out[0].permit.binding, 1, false, null);
+        try ModelOracle.submit(&storage, &tmp, peers[0], "during-preparation", 0);
+        _ = try storage.dispatchWork(false, .fromFree(out.len, true));
+        if (cold) storage.identities().ready.distrust();
+        try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, preparation, &out));
+        try std.testing.expectEqualStrings(peers[0].slice(), &out[0].watch.?.session);
+        try std.testing.expect(preparation.pending());
+        try std.testing.expectEqualStrings(owner.slice(), &preparation.owner());
+        const operation = if (reason == .floor) try store_testing.queryU64(&storage, "SELECT max(operation_id) FROM model_call WHERE session_ref=?1", .{owner.slice()}) else 0;
+        var steps: usize = 0;
+        while (preparation.pending()) : (steps += 1) {
+            try std.testing.expect(steps < 128);
+            try std.testing.expect(preparation.kind == kind);
+            if (reason == .floor) {
+                try std.testing.expect(preparation.floor != null);
+                try std.testing.expectEqual(operation, preparation.floor_operation);
+            } else {
+                try std.testing.expect(preparation.phase != .idle);
+                try std.testing.expectEqualStrings(owner.slice(), &preparation.read.session);
+            }
+            const count = try storage.admitModels(kind, .{}, null, preparation, &out);
+            if (count == 0) {
+                try std.testing.expect(preparation.pending());
+                continue;
+            }
+            try std.testing.expect(steps > 0);
+            try std.testing.expectEqual(1, count);
+            try std.testing.expectEqualStrings(owner.slice(), &out[0].watch.?.session);
+            try ModelOracle.checkBinding(&storage, out[0]);
+            try std.testing.expect(!preparation.pending());
+        }
+    }
+
+    fn ordered(reason: Reason, case: *store_testing.Case) !void {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        var peers: [2 + 3 * 2]Session = undefined;
+        var first: [peers.len]AttemptBinding = undefined;
+        try ModelOracle.seed(&storage, &tmp, &peers, &first);
+        const deferred = try pending(&storage, &tmp, reason);
+        const kind: ModelAdmissionKind = if (reason == .floor) .tool_continuation else .message;
+        try readyPeers(&storage, &tmp, kind, &peers, &first);
+        var serial_tmp = std.testing.tmpDir(.{});
+        defer serial_tmp.cleanup();
+        var serial: Store = undefined;
+        try store_testing.StoreFork.openCurrent(&.{ .engine = case.engine }, &storage, &tmp, &serial, &serial_tmp);
+        defer serial.close() catch unreachable;
+        var next: usize = 0;
+        for (2..4) |width| {
+            for (0..width) |position| {
+                var members: [3]Session = undefined;
+                for (members[0..width], 0..) |*member, i| {
+                    member.* = if (i == position) deferred else peers[next];
+                    if (i != position) next += 1;
+                }
+                var many: [3]Answer = @splat(.{ .verdict = .gone });
+                var one: [3]Answer = @splat(.{ .verdict = .gone });
+                const reconnects = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+                try apply(&storage, kind, members[0..width], many[0..width], true, case.rerun);
+                if (case.rerun) try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects);
+                try apply(&serial, kind, members[0..width], one[0..width], false, false);
+                for (many[0..width], one[0..width], 0..) |actual, expected, i| {
+                    if (i == position) {
+                        try std.testing.expect(actual.verdict == .deferred and expected.verdict == .deferred);
+                        const grouped = actual.verdict.deferred;
+                        const single = expected.verdict.deferred;
+                        switch (reason) {
+                            .offer => {
+                                try std.testing.expect(grouped == .offer and single == .offer);
+                                try std.testing.expectEqualDeep(single.offer, grouped.offer);
+                            },
+                            .floor => {
+                                try std.testing.expect(grouped == .floor and single == .floor);
+                                try std.testing.expectEqual(single.floor, grouped.floor);
+                            },
+                            .pressure => {
+                                try std.testing.expect(grouped == .pressure and single == .pressure);
+                                try std.testing.expectEqualDeep(single.pressure.selection, grouped.pressure.selection);
+                            },
+                        }
+                    } else {
+                        try std.testing.expect(actual.verdict == .committed and expected.verdict == .committed);
+                        try std.testing.expectEqualDeep(expected.verdict.committed.permit, actual.verdict.committed.permit);
+                        try std.testing.expectEqualStrings(members[i].slice(), &actual.verdict.committed.watch.?.session);
+                    }
+                }
+            }
+        }
+        try ModelOracle.expectSameStore(&serial, &storage);
+    }
+};
+
+test "model admission oracle admits fifteen peers in one call while the oldest Session walks its paged floor" {
+    try store_testing.forEachEngineWith(.{DeferredAdmission.Reason.floor}, DeferredAdmission.widePending);
+}
+
+test "model admission oracle admits fifteen peers in one call while the oldest Session weighs parts pressure" {
+    try store_testing.forEachEngineWith(.{DeferredAdmission.Reason.pressure}, DeferredAdmission.widePending);
+}
+
+test "model admission oracle pairs and triples defer an offer in every position without changing serial admissions" {
+    try store_testing.forEachEngineWith(.{DeferredAdmission.Reason.offer}, DeferredAdmission.ordered);
+}
+
+test "model admission oracle pairs and triples defer a floor in every position without changing serial admissions" {
+    try store_testing.forEachEngineWith(.{DeferredAdmission.Reason.floor}, DeferredAdmission.ordered);
+}
+
+test "model admission oracle pairs and triples defer pressure in every position without changing serial admissions" {
+    try store_testing.forEachEngineWith(.{DeferredAdmission.Reason.pressure}, DeferredAdmission.ordered);
+}
+
+test "model admission oracle refreshes a deleted oldest input when a live third Session commits ahead of a deferred offer" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var peers: [2]Session = undefined;
+            var first: [2]AttemptBinding = undefined;
+            try ModelOracle.seed(&storage, &tmp, &peers, &first);
+            for (first) |binding| try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
+            try ModelOracle.submit(&storage, &tmp, peers[0], "stale", 0);
+            const second = try DeferredAdmission.pending(&storage, &tmp, .offer);
+            try ModelOracle.submit(&storage, &tmp, peers[1], "live", 0);
+            _ = try storage.dispatchWork(false, .fromFree(3, true));
+            try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{peers[0].slice()});
+            storage.identities().hand_edits.left(storage.engine.totalChanges());
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var out: [3]ModelOracle.Admission = undefined;
+            try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
+            const live_first = std.mem.eql(u8, peers[1].slice(), &out[0].watch.?.session);
+            if (!case.rerun) {
+                try std.testing.expect(live_first);
+                _ = try storage.dispatchWork(false, .fromFree(3, true));
+                var picks: [3]ready_set.Pick = undefined;
+                const remaining = storage.identities().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), .message, &picks);
+                try std.testing.expectEqual(1, remaining.len);
+                try std.testing.expectEqualStrings(second.slice(), &remaining[0].session);
+            } else if (!live_first) try std.testing.expectEqualStrings(second.slice(), &out[0].watch.?.session);
+            try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
+            try std.testing.expectEqualStrings(if (live_first) second.slice() else peers[1].slice(), &out[0].watch.?.session);
+        }
+    }.run);
+}
 
 const ModelOracle = struct {
     const Admission = model_admission_domain.AttemptAdmission;
@@ -2505,7 +2794,7 @@ const ModelOracle = struct {
         ));
     }
 
-    const Progress = struct { prepared: bool = false, started: usize = 0, first: usize = 0 };
+    const Progress = struct { prepared: bool = false, started: usize = 0, first: usize = 0, stayed_trusted: bool = false };
 
     fn drain(storage: *Store, kind: ModelAdmissionKind, out: []Admission, cap: usize) !Progress {
         _ = try storage.dispatchWork(kind == .open_turn_message, .fromFree(cap, true));
@@ -2522,7 +2811,10 @@ const ModelOracle = struct {
             var view: TestingPage = undefined;
             var settings: HistoricalSettings = undefined;
             const batch = out[done..][0..@min(cap, out.len - done)];
+            const ready = &storage.identities().ready;
+            const rebuilds = ready.rebuilds;
             const count = try storage.admitModels(kind, .{}, .{ .view = view.pageFor(storage), .settings = &settings }, preparation, batch);
+            const trusted = ready.trusted();
             if (steps == 0) progress.first = count;
             if (preparation.pending()) progress.prepared = true;
             try std.testing.expect(count <= batch.len and (count != 0 or preparation.pending()));
@@ -2537,12 +2829,20 @@ const ModelOracle = struct {
                 try checkBinding(storage, admission);
                 for (out[0 .. done + i]) |earlier| try std.testing.expect(!std.mem.eql(u8, &earlier.watch.?.session, &admission.watch.?.session));
             }
+            if (count == 16) {
+                _ = try storage.dispatchWork(kind == .open_turn_message, .fromFree(cap, true));
+                progress.stayed_trusted = trusted and ready.trusted() and rebuilds == ready.rebuilds;
+            }
             done += count;
         }
         var extra: [1]Admission = undefined;
         try std.testing.expectEqual(0, try storage.admitModels(kind, .{}, null, preparation, &extra));
         try std.testing.expect(!preparation.pending());
         return progress;
+    }
+
+    fn expectSameStore(serial: *Store, grouped: *Store) !void {
+        try std.testing.expectEqualSlices(u8, &try store_testing.logicalDigest(serial, false), &try store_testing.logicalDigest(grouped, false));
     }
 
     fn wide(case: *store_testing.Case) !void {
@@ -2582,10 +2882,12 @@ const ModelOracle = struct {
             try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects);
         } else {
             try std.testing.expectEqual(16, progress.first);
+            try std.testing.expect(progress.stayed_trusted);
             try std.testing.expectEqual(generation + 2, storage.commitGeneration());
             try std.testing.expectEqual(if (case.engine == .mysql) @as(usize, 2) else 0, progress.started);
         }
         _ = try drain(&serial, .message, &expected, 1);
+        try expectSameStore(&serial, &storage);
         for (actual, expected, positions, sessions, 0..) |many, one, start, session, i| {
             try std.testing.expectEqualDeep(one.permit, many.permit);
             try std.testing.expectEqualDeep(one.watch.?.session, many.watch.?.session);
@@ -2613,10 +2915,11 @@ const ModelPlanTrial = struct {
     const T = model_admission_domain.AdmitModel;
     const Plan = transition.Plan(T);
     const Removal = enum { admission, state };
-    const State = enum { ready, moved, stopped };
+    const State = enum { ready, peer, stopped };
 
     storage: *Store,
     removal: ?Removal = null,
+    victim: usize = 0,
     widths: [4]usize = @splat(0),
     attempts: usize = 0,
 
@@ -2627,7 +2930,7 @@ const ModelPlanTrial = struct {
         trial.attempts += 1;
         const removal = trial.removal orelse return;
         trial.removal = null;
-        const session: []const u8 = &inputs[0].session;
+        const session: []const u8 = &inputs[trial.victim].session;
         switch (removal) {
             .admission => try store_testing.handDelete(trial.storage, "DELETE FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{session}),
             .state => try store_testing.handDelete(trial.storage, "DELETE FROM session_state WHERE session_ref=?1", .{session}),
@@ -2642,11 +2945,11 @@ const ModelPlanTrial = struct {
         return trial.storage.queue().write(held, .{ trial, inputs, answers });
     }
 
-    fn input(storage: *Store, session: Session, id: u64) T.Input {
-        return T.input(storage, .message, session.slice()[0..change_ring.id_bytes].*, id, null);
+    fn input(storage: *Store, session: Session, id: u64, context: *T.Context) T.Input {
+        return T.input(storage, .message, session.slice()[0..change_ring.id_bytes].*, id, null, context);
     }
 
-    fn removeBetween(removal: Removal, case: *store_testing.Case) !void {
+    fn removeBetween(removal: Removal, victim: usize, case: *store_testing.Case) !void {
         if (case.rerun) return;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -2656,26 +2959,40 @@ const ModelPlanTrial = struct {
         var sessions: [2]Session = undefined;
         var first: [2]AttemptBinding = undefined;
         try ModelOracle.seed(&storage, &tmp, &sessions, &first);
+        var contexts: [2]T.Context = undefined;
         var inputs: [2]T.Input = undefined;
         for (sessions, first, &inputs, 0..) |session, binding, *member, i| {
             try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
             try ModelOracle.submit(&storage, &tmp, session, "waiting", i);
-            member.* = input(&storage, session, i + 1);
+            member.* = input(&storage, session, i + 1, &contexts[i]);
         }
         var answers: [2]Plan.Answer = @splat(.{ .verdict = .gone });
-        var trial: ModelPlanTrial = .{ .storage = &storage, .removal = removal };
+        var trial: ModelPlanTrial = .{ .storage = &storage, .removal = removal, .victim = victim };
         const selected = try trial.apply(&inputs, &answers);
         try std.testing.expectEqualSlices(usize, &.{ 2, 1 }, trial.widths[0..trial.attempts]);
         try std.testing.expectEqualSlices(usize, &.{0}, selected.slice());
-        try std.testing.expect(answers[0].verdict == .gone and answers[0].effect == null);
-        try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
-        try std.testing.expectEqual(1, (try trial.apply(inputs[1..], answers[1..])).len);
-        try ModelOracle.checkBinding(&storage, answers[1].verdict.committed);
-        try std.testing.expectEqual(first[1].operation_id + 1, answers[1].verdict.committed.permit.binding.operation_id);
+        if (victim == 0) {
+            try std.testing.expect(answers[0].verdict == .gone);
+            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
+            try std.testing.expectEqual(1, (try trial.apply(inputs[1..], answers[1..])).len);
+        } else try std.testing.expect(answers[1].verdict == .gone);
+        const survivor = answers[1 - victim].verdict.committed;
+        try ModelOracle.checkBinding(&storage, survivor);
+        try std.testing.expectEqualStrings(sessions[1 - victim].slice(), &survivor.watch.?.session);
+        try std.testing.expectEqual(first[1].operation_id + 1, survivor.permit.binding.operation_id);
+        try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
+    }
+
+    fn single(storage: *Store, session: Session, id: u64) !Plan.Answer {
+        var context: T.Context = undefined;
+        const member = input(storage, session, id, &context);
+        var answer: [1]Plan.Answer = .{.{ .verdict = .gone }};
+        var trial: ModelPlanTrial = .{ .storage = storage };
+        try std.testing.expectEqual(1, (try trial.apply(&.{member}, &answer)).len);
+        return answer[0];
     }
 
     fn permutations(width: usize, case: *store_testing.Case) !void {
-        if (case.rerun) return;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -2686,11 +3003,20 @@ const ModelPlanTrial = struct {
         try ModelOracle.seed(&storage, &tmp, &sessions, &first);
         for (sessions, first, 0..) |session, binding, i| {
             try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
-            if (i != @backingInt(State.ready)) try ModelOracle.submit(&storage, &tmp, session, "waiting", i);
+            if (i == @backingInt(State.stopped)) try ModelOracle.submit(&storage, &tmp, session, "waiting", i);
         }
-        try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (900000,?1,?2,'stop',999)", .{ sessions[@backingInt(State.stopped)].slice(), sessions[@backingInt(State.moved)].slice() });
+        var serial_tmp = std.testing.tmpDir(.{});
+        defer serial_tmp.cleanup();
+        var serial: Store = undefined;
+        try store_testing.StoreFork.openCurrent(&.{ .engine = case.engine }, &storage, &tmp, &serial, &serial_tmp);
+        defer serial.close() catch unreachable;
+        try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (900000,?1,?2,'stop',999)", .{ sessions[@backingInt(State.stopped)].slice(), sessions[@backingInt(State.peer)].slice() });
+        try store_testing.exec(&serial, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (900000,?1,?2,'stop',999)", .{ sessions[@backingInt(State.stopped)].slice(), sessions[@backingInt(State.peer)].slice() });
+        try store_core.reloadIdentitiesForTesting(&storage);
+        try store_core.reloadIdentitiesForTesting(&serial);
         const states = std.enums.values(State);
         for (0..std.math.pow(usize, states.len, width)) |code| {
+            var contexts: [3]T.Context = undefined;
             var inputs: [3]T.Input = undefined;
             var expected: [3]usize = undefined;
             var count: usize = 0;
@@ -2702,46 +3028,65 @@ const ModelPlanTrial = struct {
                 digits /= states.len;
                 members[i] = state;
                 const session = sessions[@backingInt(state)];
-                member.* = input(&storage, session, i + 1);
-                if (state == .moved) member.expected_position = 999999;
+                member.* = input(&storage, session, i + 1, &contexts[i]);
                 if (seen.contains(state)) continue;
                 seen.insert(state);
                 expected[count] = i;
                 count += 1;
-                if (state == .ready) try ModelOracle.submit(&storage, &tmp, session, "ready", code);
+                if (state != .stopped) {
+                    try ModelOracle.submit(&storage, &tmp, session, @tagName(state), code);
+                    try ModelOracle.submit(&serial, &serial_tmp, session, @tagName(state), code);
+                }
             }
             var answers: [3]Plan.Answer = @splat(.{ .verdict = .gone });
             var trial: ModelPlanTrial = .{ .storage = &storage };
             const selected = try trial.apply(inputs[0..width], &answers);
             try std.testing.expectEqualSlices(usize, expected[0..count], selected.slice());
-            for (answers[0..width], 0..) |answer, i| {
-                if (std.mem.indexOfScalar(usize, selected.slice(), i) == null) {
-                    try std.testing.expect(answer.verdict == .gone and answer.effect == null);
+            if (case.rerun and (seen.contains(.ready) or seen.contains(.peer))) {
+                try std.testing.expectEqualSlices(usize, &.{ count, count }, trial.widths[0..trial.attempts]);
+            }
+            for (members[0..width], 0..) |state, i| {
+                if (std.mem.indexOfScalar(usize, expected[0..count], i) == null) {
+                    try std.testing.expect(answers[i].verdict == .gone);
                     continue;
                 }
-                switch (members[i]) {
-                    .ready => {
-                        try ModelOracle.checkBinding(&storage, answer.verdict.committed);
-                        try shared_fixtures.settleMessagesForTesting(&storage, &tmp, answer.verdict.committed.permit.binding, 1, false, null);
+                const session = sessions[@backingInt(state)];
+                const one = try single(&serial, session, i + 1);
+                const many = answers[i].verdict;
+                try std.testing.expectEqual(std.meta.activeTag(one.verdict), std.meta.activeTag(many));
+                switch (state) {
+                    .ready, .peer => {
+                        try std.testing.expect(many == .committed);
+                        try ModelOracle.checkBinding(&storage, many.committed);
+                        try std.testing.expectEqualDeep(one.verdict.committed.permit, many.committed.permit);
+                        try std.testing.expectEqualDeep(one.verdict.committed.watch.?.session, many.committed.watch.?.session);
                     },
-                    .moved => try std.testing.expect(answer.verdict == .failed and answer.verdict.failed == error.SelectionChanged and answer.effect == null),
-                    .stopped => try std.testing.expect((answer.verdict == .gone or answer.verdict == .declined) and answer.effect == null),
+                    .stopped => try std.testing.expect(many == .gone or many == .declined),
                 }
+            }
+            try ModelOracle.expectSameStore(&serial, &storage);
+            for (answers[0..width]) |answer| {
+                if (answer.verdict != .committed) continue;
+                const binding = answer.verdict.committed.permit.binding;
+                try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
+                try shared_fixtures.settleMessagesForTesting(&serial, &serial_tmp, binding, 1, false, null);
             }
         }
     }
 };
 
-test "model admission oracle pairs isolate moved positions, owed stops and repeated Sessions" {
+test "model admission oracle pairs match serial admission with ready, stopped and repeated Sessions" {
     try store_testing.forEachEngineWith(.{@as(usize, 2)}, ModelPlanTrial.permutations);
 }
 
-test "model admission oracle triples isolate moved positions, owed stops and repeated Sessions" {
+test "model admission oracle triples match serial admission with ready, stopped and repeated Sessions" {
     try store_testing.forEachEngineWith(.{@as(usize, 3)}, ModelPlanTrial.permutations);
 }
 
-test "model admission oracle rolls back both members when a Session head or admission vanishes after the read" {
-    for (std.enums.values(ModelPlanTrial.Removal)) |removal| try store_testing.forEachEngineWith(.{removal}, ModelPlanTrial.removeBetween);
+test "model admission oracle retries the oldest when either Session head or admission vanishes after the read" {
+    for (std.enums.values(ModelPlanTrial.Removal)) |removal| {
+        for (0..2) |victim| try store_testing.forEachEngineWith(.{ removal, victim }, ModelPlanTrial.removeBetween);
+    }
 }
 
 test "model admission oracle keeps open Turn messages and tool continuations on their own Turns" {
@@ -2825,7 +3170,7 @@ test "model admission oracle isolates a retry prefix, a changed offer and a firs
     }.run);
 }
 
-test "model admission oracle retries a refusing pressure guard alone and prepares only the compound prefix" {
+test "model admission oracle defers pressure in one pass and prepares only the compound prefix" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -2854,15 +3199,20 @@ test "model admission oracle retries a refusing pressure guard alone and prepare
                         .{ .bytes = @embedFile("../../codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
                     });
                 } else try submitTestMessage(&storage, &tmp, key, key, session.slice(), text[0..if (i == 2) @as(usize, 40) else 39]);
-                try settleCallsForTestingWithFaults(&storage, &tmp, binding, try std.fmt.bufPrint(&buffer, "settled-pressure-{d}", .{i}), &.{}, .{}, "{\"input_tokens\":990,\"output_tokens\":0}");
+                try DeferredAdmission.settleUsage(&storage, &tmp, binding);
             }
             if (!case.rerun) {
                 var trial: ModelPlanTrial = .{ .storage = &storage };
-                const inputs = [_]ModelPlanTrial.T.Input{ ModelPlanTrial.input(&storage, sessions[0], 1), ModelPlanTrial.input(&storage, sessions[1], 2) };
+                var contexts: [2]ModelPlanTrial.T.Context = undefined;
+                const inputs = [_]ModelPlanTrial.T.Input{
+                    ModelPlanTrial.input(&storage, sessions[0], 1, &contexts[0]),
+                    ModelPlanTrial.input(&storage, sessions[1], 2, &contexts[1]),
+                };
                 var answers: [2]ModelPlanTrial.Plan.Answer = @splat(.{ .verdict = .gone });
                 const selected = try trial.apply(&inputs, &answers);
-                try std.testing.expectEqualSlices(usize, &.{ 2, 1 }, trial.widths[0..trial.attempts]);
-                try std.testing.expectEqualSlices(usize, &.{0}, selected.slice());
+                try std.testing.expectEqualSlices(usize, &.{2}, trial.widths[0..trial.attempts]);
+                try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, selected.slice());
+                try std.testing.expect(answers[1].verdict == .deferred and answers[1].verdict.deferred == .pressure);
                 try ModelOracle.checkBinding(&storage, answers[0].verdict.committed);
                 try std.testing.expectEqual(5, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
             }
@@ -2890,18 +3240,9 @@ test "model admission oracle deepens a failed compaction beside a continuation a
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "floor");
             const other = try configureTestSessionAsk(&storage, "peer");
-            try submitTestMessage(&storage, &tmp, "anchor", "anchor", session.slice(), "first");
-            inline for (.{ .{ "big", 600 }, .{ "middle", 120 }, .{ "small", 30 }, .{ "last", 10 } }) |item| {
-                const bytes: [item[1]]u8 = @splat('x');
-                try submitTestMessage(&storage, &tmp, item[0], item[0], session.slice(), &bytes);
-            }
-            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "context_overflow" }, .context_overflow, .{});
-            try storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = 100, .output_limit = null, .efforts = .initOne(.low), .openai_listed = true }}, null);
-            const full = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const first = try DeferredAdmission.failedCompaction(&storage, &tmp, session);
             try ModelOracle.submit(&storage, &tmp, other, "peer-input", 0);
             const peer = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-            try storage.settleModelAttemptFailure(full, .{ .uncorrelated = "context_overflow" }, .context_overflow, .{});
             try settleCallsForTesting(&storage, &tmp, peer, "peer-output", &.{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
             var pair: [2]ModelOracle.Admission = undefined;
             _ = try ModelOracle.drain(&storage, .tool_continuation, &pair, 2);
