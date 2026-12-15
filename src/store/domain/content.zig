@@ -464,6 +464,29 @@ pub fn Interning(comptime capacity: usize) type {
         pub fn save(self: *Self, a: anytype) !void {
             for (self.imports[0..self.len], self.bytes[0..self.len], self.ids[0..self.len]) |*value, bytes, *id| id.* = try importBytes(a, value, bytes);
         }
+
+        pub fn count(self: *const Self) usize {
+            return self.len;
+        }
+
+        pub fn slotOf(self: *const Self, bytes: []const u8) ?usize {
+            for (self.bytes[0..self.len], 0..) |held, slot| if (std.mem.eql(u8, held, bytes)) return slot;
+            return null;
+        }
+
+        pub fn adopt(self: *Self, from: anytype, slot: usize) usize {
+            const at = self.add(from.bytes[slot], from.imports[slot].private);
+            self.imports[at].found = from.imports[slot].found;
+            return at;
+        }
+
+        pub fn sized(self: *const Self, slot: usize) history_totals.Sized {
+            return self.imports[slot].sized();
+        }
+
+        pub fn contentId(self: *const Self, slot: usize) u64 {
+            return self.ids[slot];
+        }
     };
 }
 

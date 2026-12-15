@@ -1409,7 +1409,7 @@ pub const SettlePlan = struct {
     }
 
     pub fn lookupCounts(input: *const Input) [1]usize {
-        return .{keyed(input).len};
+        return .{keyed(input).count()};
     }
 
     pub fn lookupKeys(input: *const Input, keys: *transition.Plan(@This()).LookupKeys) void {
@@ -1452,21 +1452,15 @@ pub const SettlePlan = struct {
         };
         var texts = keyed(&input);
         try texts.found(matches[0]);
-        const slot = for (texts.bytes[0..texts.len], 0..) |bytes, index| {
-            if (std.mem.eql(u8, bytes, text)) break index;
-        } else return error.StopTextUnread;
-        _ = values.contents.add(text, false);
-        values.contents.imports[0].found = texts.imports[slot].found;
-        const sized = values.contents.imports[0].sized();
+        const slot = texts.slotOf(text) orelse return error.StopTextUnread;
+        _ = values.contents.adopt(&texts, slot);
+        const sized = values.contents.sized(0);
         values.sized = sized;
         const claim = &values.claim;
         values.position = try claim.take(1);
         if (!row.background) claim.added(.{ .result = sized });
         claim.event(.{ .call_answered = .{ .operation = input.parent_operation_id, .background = row.background, .attempted = true } });
-        if (!row.background) values.group = if (claim.claim.group(input.parent_operation_id)) |group| switch (group) {
-            .open => null,
-            .closed => |turn_id| turn_id,
-        } else if (row.group_complete) row.turn_id.get() else null;
+        if (!row.background and row.group_complete) values.group = row.turn_id.get();
         if (row.background and !row.stopped) {
             var final: Final = .{ .position = undefined, .key = .{}, .digest = undefined };
             final.key.len = (std.fmt.bufPrint(&final.key.bytes, final_key_prefix ++ "{d}", .{input.id}) catch unreachable).len;
@@ -1488,7 +1482,7 @@ pub const SettlePlan = struct {
 
     pub fn rows(values: *const Values, ids: Identities) transition.Plan(@This()).Writes {
         const input = &values.input;
-        const content_id = values.contents.ids[0];
+        const content_id = values.contents.contentId(0);
         return .{
             .{ .id = input.id, .session = input.session, .parent_operation_id = input.parent_operation_id, .code = values.code, .content_id = content_id, .position = values.position },
             if (values.group) |turn_id| .{ .session = input.session, .position = values.position, .turn_id = turn_id, .operation = input.parent_operation_id } else null,
