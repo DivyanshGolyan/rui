@@ -3114,15 +3114,13 @@ const Loss = struct {
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
-const admission_scratch_bytes = 95896;
-const bash_cohort_bytes = 43736;
-const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes, bash_cohort_bytes);
+const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch));
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
 const accepted_settlement_growth = 20184;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 28328 or scratch_bytes != admission_scratch_bytes)
+    if (scratch_bytes > 28328)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }

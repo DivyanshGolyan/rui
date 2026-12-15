@@ -266,7 +266,7 @@ pub const HeadChange = struct {
     }
 
     pub fn append(self: *const HeadChange, list: anytype, heads: *rsql.HeadsRead) void {
-        const S = if (@TypeOf(list.*) == AdmissionStatement.Args.Buffer) AdmissionStatement else Statement;
+        const S = if (@TypeOf(list.*).Args == AdmissionStatement.Args) AdmissionStatement else Statement;
         var encoded: session_state.detail.Bytes = undefined;
         list.add(self.asRow(S, &encoded, heads));
     }
@@ -663,7 +663,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn writeHeads(a: *Self, list: anytype) void {
-            const S = if (@TypeOf(list.*) == HeadChange.AdmissionStatement.Args.Buffer) HeadChange.AdmissionStatement else HeadChange.Statement;
+            const S = if (@TypeOf(list.*).Args == HeadChange.AdmissionStatement.Args) HeadChange.AdmissionStatement else HeadChange.Statement;
             _ = a.queueStatement(S, &list.args(), runWrite(S), .{ .counted = list.count });
         }
 
@@ -672,7 +672,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.queueWrite(S, &args, .{ .counted = rows });
         }
 
-        pub fn stageRow(a: *Self, comptime S: type, list: *S.Args.Buffer, value: anytype, count: u64, single: bool) void {
+        pub fn stageRow(a: *Self, comptime S: type, list: *S.Args.Slice, value: anytype, count: u64, single: bool) void {
             var encoded: session_state.detail.Bytes = undefined;
             const row = if (comptime HeadChange.isStatement(S)) value.asRow(S, &encoded, a.heads_read.?) else value;
             if (!single or a.store.engine.batches()) return list.add(row);

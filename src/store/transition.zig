@@ -510,25 +510,55 @@ pub fn Plan(comptime T: type) type {
             credit: usize = cohort_max,
             before_commit: ?anyerror = null,
             faults: Faults = .{},
+            allocator: if (builtin.is_test) std.mem.Allocator else void = if (builtin.is_test) std.heap.page_allocator else {},
             testing: if (builtin.is_test) ?struct {
                 context: *anyopaque,
                 afterRead: *const fn (*anyopaque, []const T.Input) anyerror!void,
             } else void = if (builtin.is_test) null else {},
         };
 
-        inputs: [rsql.HeadsRead.capacity]T.Input,
-        found: [rsql.HeadsRead.capacity]?T.Read.Row,
+        inputs: []T.Input,
+        found: []?T.Read.Row,
         buffer: if (@hasDecl(T, "ReadBuffer")) T.ReadBuffer else void,
         lookup_rows: LookupRows,
-        answers: [rsql.HeadsRead.capacity]Answer,
+        answers: []Answer,
+        keys: T.Read.Args.Slice,
         lists: Lists,
-        obligations: if (moves) Head.ObligationStatement.Args.Buffer else void,
+        obligations: if (moves) Head.ObligationStatement.Args.Slice else void,
+        single: [groupBytes(1)]u8 align(alignment),
 
+        const alignment = @max(@alignOf(T.Input), @alignOf(?T.Read.Row), @alignOf(Answer));
         const Lists = blk: {
             var types: [T.writes.len]type = undefined;
-            for (T.writes, &types) |S, *List| List.* = S.Args.Buffer;
+            for (T.writes, &types) |S, *List| List.* = S.Args.Slice;
             break :blk @Tuple(&types);
         };
+
+        pub fn groupBytes(width: usize) usize {
+            std.debug.assert(width > 0 and width <= rsql.HeadsRead.capacity);
+            var bytes: usize = 0;
+            inline for (.{ T.Input, ?T.Read.Row, Answer }) |Item| {
+                bytes = std.mem.alignForward(usize, bytes, @alignOf(Item)) + @sizeOf(Item) * width;
+            }
+            bytes += T.Read.Args.bufferBytes(width);
+            inline for (T.writes) |S| bytes += S.Args.bufferBytes(width);
+            if (moves) bytes += Head.ObligationStatement.Args.bufferBytes(width);
+            return bytes;
+        }
+
+        fn prepare(plan: *Self, width: usize, space: []align(alignment) u8) void {
+            var fixed = std.heap.FixedBufferAllocator.init(space);
+            const arena = fixed.allocator();
+            plan.inputs = arena.alloc(T.Input, width) catch unreachable;
+            plan.found = arena.alloc(?T.Read.Row, width) catch unreachable;
+            plan.answers = arena.alloc(Answer, width) catch unreachable;
+            plan.keys = .init(arena.alloc(u8, T.Read.Args.bufferBytes(width)) catch unreachable);
+            inline for (T.writes, 0..) |S, i| plan.lists[i] = .init(arena.alloc(u8, S.Args.bufferBytes(width)) catch unreachable);
+            if (moves) plan.obligations = .init(arena.alloc(u8, Head.ObligationStatement.Args.bufferBytes(width)) catch unreachable);
+            std.debug.assert(fixed.end_index == space.len);
+            @memset(plan.found, null);
+        }
+
         pub const LookupKeys = blk: {
             var types: [lookups.len]type = undefined;
             for (lookups, &types) |S, *Keys| Keys.* = S.Args.Buffer;
@@ -547,7 +577,7 @@ pub fn Plan(comptime T: type) type {
         pub const Writes = WriteRows(T.writes);
 
         fn read(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, writer: *Writer) !void {
-            var keys: T.Read.Args.Buffer = .{};
+            const keys = &plan.keys;
             var lookup_keys: LookupKeys = undefined;
             inline for (0..lookups.len) |k| lookup_keys[k] = .{};
             for (inputs, 0..) |input, i| {
@@ -589,7 +619,6 @@ pub fn Plan(comptime T: type) type {
             var counts: [T.writes.len]u64 = @splat(0);
             var unknown: [rsql.HeadsRead.capacity]@import("../change_ring.zig").Id = undefined;
             var pending: usize = 0;
-            if (moves) plan.obligations = .{};
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
                 const row = if (plan.found[i]) |*found| found else continue;
@@ -681,22 +710,25 @@ pub fn Plan(comptime T: type) type {
             const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, cohort_max);
             for ([_]usize{ cap, 1 }, 0..) |limit, attempt| {
                 const formed = form(inputs, limit, options.credit);
-                const selected = if (lookups.len == 0) formed else fit(inputs, formed);
+                var selected = if (lookups.len == 0) formed else fit(inputs, formed);
                 if (selected.len == 0) {
                     if (formed.len == 0) return formed;
                     answers[formed.indices[0]] = .{ .verdict = .{ .failed = error.TooManyLookupKeys } };
                     return .{ .indices = formed.indices, .len = 1 };
                 }
                 std.debug.assert(answers.len >= inputs.len);
+                const allocator = if (builtin.is_test) options.allocator else std.heap.page_allocator;
+                const extra = if (selected.len > 1) allocator.alignedAlloc(u8, .fromByteUnits(alignment), groupBytes(selected.len)) catch null else null;
+                defer if (extra) |space| allocator.free(space);
+                if (extra == null) selected.len = 1;
                 const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
                 defer if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), selected.len, trips);
                 const plan = entry.store.reportScratch(Self);
+                plan.prepare(selected.len, extra orelse &plan.single);
                 for (selected.slice(), 0..) |index, i| plan.inputs[i] = inputs[index];
-                @memset(plan.found[0..selected.len], null);
-                inline for (0..T.writes.len) |w| plan.lists[w] = .{};
                 var writer = Writer.open(entry);
                 defer writer.deinit();
-                const save = plan.stage(entry, plan.inputs[0..selected.len], options, &writer) catch |err| {
+                const save = plan.stage(entry, plan.inputs, options, &writer) catch |err| {
                     try writer.abandon(options.faults);
                     if (err != error.StatementFailed and !store_core.Ordinary.contains(Guards, err)) return err;
                     if (attempt == 0) continue;
