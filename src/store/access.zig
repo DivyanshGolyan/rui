@@ -916,6 +916,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn finishWrites(a: *Self, follow: anytype) Error!void {
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
+            try a.publishWrites();
+            try a.sendWrites(a.bindCommit(), follow);
+        }
+
+        fn publishWrites(a: *Self) Error!void {
             for (a.pending_rows) |row| if (row != null) {
                 a.failure = a.failure orelse error.ContentWriteFailed;
             };
@@ -942,7 +947,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 const values = a.store.identities();
                 if (identityMarks(values.taken.count() != 0, values.next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
             }
-            const commits = a.bindCommit();
+        }
+
+        fn sendWrites(a: *Self, commits: bool, follow: anytype) Error!void {
             if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;
             if (commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
@@ -1038,11 +1045,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn stepLastWrites(a: *Self) Error!void {
             comptime std.debug.assert(transacts);
-            if (a.queued == 0 or !a.store.engine.batches()) return a.stepQueued();
-            rsql.HeadsRead.tell(a.heads_read, a.store.touchedSessions());
-            a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
-            store_core.commitWithSurvey(a.store, a, null);
-            if (a.failure) |err| return err;
+            if (!a.store.engine.batches()) return a.stepQueued();
+            a.ensureOpen();
+            try a.publishWrites();
+            try a.sendWrites(false, null);
         }
 
         noinline fn reconcileObligations(a: *Self) Error!void {
