@@ -701,6 +701,7 @@ const Fixture = struct {
         const pr_a = "{\"head\":{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[]}";
         const pr_b = "{\"head\":{\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[]}";
         return switch (endpoint) {
+            .resource => unreachable,
             .identity => .{ .body = "{\"login\":\"Alice\"}" },
             .pr => blk: {
                 self.pr_calls += 1;

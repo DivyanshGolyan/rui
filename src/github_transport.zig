@@ -127,6 +127,30 @@ pub fn token(allocator: std.mem.Allocator, io: std.Io, source: *const std.proces
     return .{ .bytes = try allocator.dupe(u8, value) };
 }
 
+fn resourcePath(path: []const u8) ![]const u8 {
+    if (path.len > 4096 or !std.mem.startsWith(u8, path, "/repos/")) return error.InvalidTarget;
+    for (path) |c| if (c <= ' ' or c >= 127 or c == '#' or c == '\\') return error.InvalidTarget;
+    const end = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
+    var parts = std.mem.splitScalar(u8, path["/repos/".len..end], '/');
+    var count: usize = 0;
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or std.mem.indexOfScalar(u8, part, ':') != null) return error.InvalidTarget;
+        count += 1;
+    }
+    if (count < 2) return error.InvalidTarget;
+    return path;
+}
+
+test "GitHub resource reads stay within the fixed API origin" {
+    var buf: Endpoint.PathBuffer = undefined;
+    const valid = "/repos/org/repo/branches/a%2Fb?page=2";
+    const long: [4096]u8 = @splat('b');
+    try std.testing.expectEqualStrings(valid, try (Endpoint{ .resource = valid }).path(&buf));
+    for ([_][]const u8{ "//other/repos/a/b", "https://other/repos/a/b", "/repos/a/b#frag", "/repos/a/b\r\n", "/repos/a/b\\c", "/repos/a/b/../c", "/repos/a//b", "/repos/a/b/https://other", "/repos/a", "/repos/a/" ++ long }) |bad| {
+        try std.testing.expectError(error.InvalidTarget, (Endpoint{ .resource = bad }).path(&buf));
+    }
+}
+
 pub const Endpoint = union(enum) {
     identity,
     pr: watch.PrKey,
@@ -134,12 +158,15 @@ pub const Endpoint = union(enum) {
     check_runs: struct { pr: watch.PrKey, head: watch.Digest, page: u8 },
     status: struct { pr: watch.PrKey, head: watch.Digest, page: u8 },
 
+    resource: []const u8,
+
     pub const PathBuffer = [256]u8;
 
     pub fn path(endpoint: Endpoint, buffer: *PathBuffer) ![]const u8 {
         if (endpoint == .identity) return "/user";
+        if (endpoint == .resource) return resourcePath(endpoint.resource);
         const pr: watch.PrKey = switch (endpoint) {
-            .identity => unreachable,
+            .identity, .resource => unreachable,
             .pr => |p| p,
             .reviews => |v| v.pr,
             .check_runs => |v| v.pr,
@@ -147,7 +174,7 @@ pub const Endpoint = union(enum) {
         };
         try workflow_requests.validatePr(pr);
         return switch (endpoint) {
-            .identity => unreachable,
+            .identity, .resource => unreachable,
             .pr => std.fmt.bufPrint(buffer, "/repos/{s}/{s}/pulls/{d}", .{ pr.owner, pr.repo, pr.number }),
             .reviews => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.bufPrint(buffer, "/repos/{s}/{s}/pulls/{d}/reviews?per_page={d}&page={d}", .{ pr.owner, pr.repo, pr.number, watch.observation_page_size, v.page }),
             .check_runs => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.bufPrint(buffer, "/repos/{s}/{s}/commits/{s}/check-runs?per_page={d}&page={d}&filter=all", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
@@ -246,7 +273,49 @@ fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoi
     return send(allocator, io, secret, origin, suffix, .{ .get = etag }, deadline, cancel, proxy);
 }
 
+const ReviewThreads = struct {
+    pr: watch.PrKey,
+    cursor: ?[]const u8,
+
+    fn body(self: ReviewThreads, allocator: std.mem.Allocator) ![]u8 {
+        try workflow_requests.validatePr(self.pr);
+        const number = std.math.cast(i32, self.pr.number) orelse return error.InvalidTarget;
+        if (self.cursor) |cursor| if (cursor.len == 0 or cursor.len > 1024) return error.InvalidCursor;
+        const query =
+            \\query ReviewThreads($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
+            \\  repository(owner:$owner, name:$repo) {
+            \\    pullRequest(number:$number) {
+            \\      reviewThreads(first:100, after:$cursor) {
+            \\        pageInfo { hasNextPage endCursor }
+            \\        nodes { id isResolved comments(first:1) { nodes { databaseId } } }
+            \\      }
+            \\    }
+            \\  }
+            \\}
+        ;
+        return std.json.Stringify.valueAlloc(allocator, .{
+            .query = query,
+            .variables = .{ .owner = self.pr.owner, .repo = self.pr.repo, .number = number, .cursor = self.cursor },
+        }, .{});
+    }
+};
+
+test "GitHub review thread pages send cursors as variables" {
+    const a = std.testing.allocator;
+    var request: ReviewThreads = .{ .pr = .{ .owner = "org", .repo = "repo", .number = 3 }, .cursor = "test\"cursor" };
+    const bytes = try request.body(a);
+    defer a.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings(request.cursor.?, root.get("variables").?.object.get("cursor").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, root.get("query").?.string, "reviewThreads(first:100, after:$cursor)") != null);
+    request.cursor = "";
+    try std.testing.expectError(error.InvalidCursor, request.body(a));
+}
+
 pub const GraphqlRequest = union(enum) {
+    review_threads: ReviewThreads,
     merge_queue: watch.PrKey,
     discussion: @import("github_discussion_request.zig").Request,
     workflow_rollup: struct { pr: watch.PrKey, rollup: workflow_requests.Rollup },
@@ -266,12 +335,13 @@ fn readGraphqlLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const 
 fn readGraphqlAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, request: GraphqlRequest, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?http.Proxy) !Response {
     try check(io, deadline, cancel);
     const body = switch (request) {
+        .review_threads => |query| try query.body(allocator),
         .merge_queue => |pr| try mergeQueueBody(allocator, pr),
         .discussion => |query| try query.body(allocator),
         .workflow_rollup => |query| try query.rollup.body(allocator, query.pr),
     };
     defer secrets.wipeAndFree(allocator, body, .fromByteUnits(1), @returnAddress());
-    if (request == .workflow_rollup and secret.bytes.len != 0 and std.mem.indexOf(u8, body, secret.bytes) != null) return error.InvalidResponse;
+    if ((request == .workflow_rollup or request == .review_threads) and secret.bytes.len != 0 and std.mem.indexOf(u8, body, secret.bytes) != null) return error.InvalidResponse;
     return send(allocator, io, secret, origin, "/graphql", .{ .graphql = body }, deadline, cancel, proxy);
 }
 
