@@ -166,9 +166,13 @@ fn repository(source: Source, client: anytype, comptime T: type) ![]const Observ
             checkpoint = old;
         }
     }
-    while (try pages.next(T, client)) |rows| {
+    while (try pages.next(if (T == Pull) Value else T, client)) |rows| {
         var reached_oldest = false;
-        for (rows) |row| {
+        for (rows) |raw| {
+            const row = if (T == Pull) std.json.parseFromValueLeaky(Pull, arena, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return invalid,
+            } else raw;
             if (T == Issue and row.pull_request != null) continue;
             if (row.number == 0 or !std.ascii.eqlIgnoreCase(row.html_url, try source.parentUrl(row.number, T == Pull))) return invalid;
             if (newest != 0 and row.number <= oldest) reached_oldest = true;
@@ -178,7 +182,7 @@ fn repository(source: Source, client: anytype, comptime T: type) ![]const Observ
             if (T == Issue) {
                 try result.append(arena, try source.issueItem(row, previous));
             } else {
-                try pullItems(source, &result, row, previous);
+                try pullItems(source, &result, raw, row, previous);
             }
         }
         if (reached_oldest or (source.previous == null and result.items.len > 0)) break;
@@ -187,30 +191,30 @@ fn repository(source: Source, client: anytype, comptime T: type) ![]const Observ
     return result.items;
 }
 
-fn pullItems(source: Source, result: *std.ArrayList(Observation), pull: Pull, previous: ?Observation) !void {
+fn pullItems(source: Source, result: *std.ArrayList(Observation), raw: Value, pull: Pull, previous: ?Observation) !void {
     const closed = eql(pull.state, "closed");
     if (!closed and !eql(pull.state, "open")) return invalid;
     const action: Text = if (closed) "closed" else "opened";
     const arena = source.arena;
-    const body: Value = if (pull.body) |text| .{ .string = text } else .null;
     const data = try payload(arena, .{ .event = source.event, .action = action, .pull_request = .{
         .number = pull.number,
         .html_url = pull.html_url,
-        .title = pull.title,
-        .body = body,
         .merged = pull.merged_at != null,
         .draft = pull.draft,
         .head = pull.head,
     } });
+    const item = data.object.getPtr("pull_request").?;
+    var metadata = try @import("github_pull.zig").addMetadata(arena, raw, item);
+    try metadata.object.put(arena, "state", .{ .string = pull.state });
     try result.append(arena, .{
         .identity = try fmt(arena, "pull_request/{d}", .{pull.number}),
         .on_change = if (closing(previous, closed)) "closed" else "edited",
-        .comparison = try payload(arena, .{ .state = pull.state, .title = pull.title, .body = body }),
+        .comparison = metadata,
         .payload = data,
     });
     if (!closed and previous != null) {
         const old = previous.?.payload.object.get("pull_request").?;
-        try @import("github_pull.zig").headAndDraft(arena, result, data.object.get("pull_request").?, old);
+        try @import("github_pull.zig").headAndDraft(arena, result, item.*, old);
     }
 }
 
