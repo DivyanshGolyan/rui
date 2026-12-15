@@ -1,0 +1,138 @@
+<!doctype html><meta charset="utf-8" /><link
+  rel="stylesheet"
+  href="node_modules/@xterm/xterm/css/xterm.css"
+/>
+<body style="background: #111; color: white">
+  <div id="tty"></div>
+  <pre id="log"></pre>
+  <script type="module">
+    import { createKernel } from "./node_modules/unkernel/dist/web.mjs";
+    import { Terminal } from "./node_modules/@xterm/xterm/lib/xterm.mjs";
+    const note = (...a) =>
+      (document.querySelector("#log").textContent +=
+        Math.round(performance.now()) + " " + a.join(" ") + "\n");
+    window.onerror = (_, s, l, c, e) => note(e.stack);
+    window.onunhandledrejection = (e) => note(e.reason.stack || e.reason);
+    const term = (window.term = new Terminal({
+      cols: 100,
+      rows: 28,
+      fontSize: 14,
+    }));
+    term.open(document.querySelector("#tty"));
+    term.focus();
+    window.screenText = () =>
+      Array.from({ length: term.rows }, (_, i) =>
+        term.buffer.active
+          .getLine(i + term.buffer.active.viewportY)
+          ?.translateToString(true),
+      )
+        .join("\n")
+        .trim();
+    const cfg = {
+      connections: [
+        {
+          name: "gateway",
+          label: "Fixture",
+          base_url: "http://127.0.0.1:42069/v1",
+          credential: { kind: "none" },
+          headers: [],
+          refusals: [],
+          formats: [
+            {
+              family: "responses",
+              dialect: "open-responses/1",
+              web_search: false,
+            },
+          ],
+          assign: [],
+          models: { list: "openai" },
+        },
+      ],
+    };
+    const opts = new URLSearchParams(location.search),
+      build = opts.has("build"),
+      backend = opts.get("disk") || "opfs";
+    const vm = (window.vm = await createKernel({
+      worker: true,
+      memoryMiB: 1024,
+      distro: "/debian.erofs",
+      disks: build ? [] : [{ kind: "data", template: "bundled", backend }],
+    }));
+    vm.onOutput(() => {});
+    const run = (window.run = async (cmd, input) => {
+      const r = await vm.exec("bash", ["-ec", cmd], { input });
+      if (r.exitCode !== 0)
+        throw Error(cmd + " " + JSON.stringify(r).slice(0, 500));
+      return r.stdout.trim();
+    });
+    const data = async (path) => (await fetch(path)).bytes();
+    if (!build && !/upper=data/.test(await run("cat /run/kw-base")))
+      throw Error("disk unavailable");
+    window.fresh =
+      (await run("test -e ready && echo old || echo fresh")) === "fresh";
+    if (fresh) {
+      await run(
+        "test ! -e project && test ! -e .local/share/rui/store || exit 6; mkdir project; tar xzf - --strip-components=1",
+        await data("/rui.tar.gz"),
+      );
+      await run("tar xzf - -C project", await data("/source.tgz"));
+      if (build)
+        await run(
+          `umask 077; mkdir -p ~/.local/share/rui/store; echo '${JSON.stringify(cfg)}' > ~/.local/share/rui/store/host.json`,
+        );
+      else
+        await run(
+          "umask 077; tar xzf -; ./bin/rui store check; echo " +
+            (opts.has("update") ? "next" : "original") +
+            " > ready",
+          await data(opts.has("update") ? "/next.tgz" : "/seed.tgz"),
+        );
+      await vm.sync();
+    }
+    await run(
+      "cat >/tmp/fixture; chmod +x /tmp/fixture",
+      await data("/fixture"),
+    );
+    const fx = await vm.spawn("bash", [
+      "-c",
+      "exec /tmp/fixture >/tmp/requests",
+    ]);
+    fx.output.pipeTo(new WritableStream({ write: (b) => note(b) }));
+    if (build) {
+      await run("./bin/rui host start");
+      const receipt = JSON.parse(
+        await run(
+          `./bin/rui session start --workspace /home/user/project --connection gateway --model model-a --reasoning-effort low --label 'Explore Rui' --text 'Explore Rui and invite me to ask a question.'`,
+        ),
+      );
+      const { session, key } = receipt.context;
+      note(session);
+      if (!/^[a-z0-9]{6}$/.test(session) || !/^[0-9a-f-]+$/.test(key))
+        throw Error(JSON.stringify(receipt.context));
+      await run(
+        `./bin/rui request wait '${key}' --timeout-seconds 20; echo ${session} > session; ./bin/rui host pause --drain; ./bin/rui store check`,
+      );
+      window.archive = await run(
+        "tar czf - session .local/share/rui/store | base64 -w0",
+      );
+      note(await run("cat /tmp/requests"));
+    } else {
+      const session = await run("cat session");
+      if (!/^[a-z0-9]{6}$/.test(session)) throw Error("bad session");
+      const p = (window.p = await vm.spawn(
+        "/home/user/bin/rui",
+        ["session", "resume", session],
+        {
+          cwd: "/home/user/project",
+          cols: 100,
+          rows: 28,
+          env: { TERM: "xterm-256color" },
+        },
+      ));
+      term.onData((d) => p.write(d));
+      p.output.pipeTo(new WritableStream({ write: (b) => term.write(b) }));
+      term.focus();
+    }
+    window.booted = true;
+  </script>
+</body>
