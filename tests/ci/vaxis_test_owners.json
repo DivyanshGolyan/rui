@@ -1,20 +1,20 @@
 {
-  "revision": "23a3e94df23d53e4d40ef6c74cfbeb9a47d02a10",
+  "revision": "b45c520c9bad872a292b0b46c84de9ebe71e1159",
   "sources": {
     "Parser.zig": {
-      "sha256": "3c19be2e71772277df988c4a5f46d79ff6bf82d27990bb5f1730afb4d98059c0",
+      "sha256": "85a81e11039b547f106be9390efbff02862a6b8e820b43cdfe22358afca536a7",
       "tests": [
         "SUI-127 OSC 5522 transport accepts bounded frames and resumes ordinary input"
       ]
     },
     "vxfw/App.zig": {
-      "sha256": "f5364ef2231fd5f2ffa99cf554ad0f1ccf488da1a82715c60748bfba8e8ef44d",
+      "sha256": "cfbe150857ab9936be543554e8f165c54d1c7237541beda4a1c1071386cd3342",
       "tests": [
         "SUI-128 OSC 5522 transport delivers copied frames only to the current App root"
       ]
     },
     "Loop.zig": {
-      "sha256": "a24cd1a0fa2e413828ad1654a2a0f700b73160076c8b1878631fe621e56e2bce",
+      "sha256": "08e7ad40a6e1c9a5b9bcf6be7a782fd53077a65647e9b1632ed903fa67e56f78",
       "tests": [
         "SUI-196 OSC 5522 report-all Escape survives a delayed read without changing legacy input"
       ]

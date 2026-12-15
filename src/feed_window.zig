@@ -120,7 +120,7 @@ pub const Images = struct {
 
     pub fn arrange(self: *const Images, room: u16, presentation: Presentation) ImageStrip {
         const cell = presentation.cell;
-        const hook = if (cell.width != 0 and cell.height != 0) presentation.thumbnails else null;
+        const hook = presentation.previews();
         const total = @max(self.total, self.count, 1);
         const slots = if (self.count != 0) self.count else @min(total, max_row_images);
         var result: ImageStrip = .{ .strip = undefined, .total = total };
@@ -194,11 +194,12 @@ pub const Tools = struct {
     }
 
     pub fn set(self: *Self, key: Key, next: Shown) !void {
+        if (!@import("builtin").is_test) @compileError("use Window.showTool to update resident tool rows");
         try self.prepare(key, next);
         self.commit(key, next);
     }
 
-    pub fn toggleGroup(self: *Self, key: Key) !void {
+    fn toggleGroup(self: *Self, key: Key) !void {
         if (!self.groups.remove(key)) try self.groups.put(self.allocator, key, {});
     }
 
@@ -246,6 +247,10 @@ pub const Presentation = struct {
     retry: ?RetryOffer = null,
     message_note: ?MessageNote = null,
     unicode: bool = true,
+
+    fn previews(self: Presentation) ?Thumbnails {
+        return if (self.cell.width != 0 and self.cell.height != 0) self.thumbnails else null;
+    }
 };
 
 const NoteLine = struct {
@@ -293,7 +298,17 @@ const step_heading_limit = 200;
 const fold_pad: [256]u8 = @splat(' ');
 const marker_cells = 4;
 
-const Copied = struct { at: usize, source: usize, len: usize };
+const Copied = struct {
+    at: usize,
+    source: usize,
+    len: usize,
+
+    fn sourceAt(copy: ?Copied, index: usize) ?usize {
+        const span = copy orelse return null;
+        if (index < span.at or index >= span.at + span.len) return null;
+        return span.source + (index - span.at);
+    }
+};
 
 const FoldLine = struct { doc: FoldDoc, copied: ?Copied = null };
 
@@ -360,6 +375,7 @@ pub const Window = struct {
     at_end: bool = false,
     low: ?Key = null,
     high: ?Key = null,
+    measured: ?Measurement = null,
     dimensions: [entry_capacity + 1]Feed.Entry = undefined,
     tail_rows: u32 = 0,
     tail_lines: [1]u32 = undefined,
@@ -542,14 +558,85 @@ pub const Window = struct {
         return .{ .bytes = self.document.bytes[entry.offset..][0..entry.length], .styles = self.document.styles[entry.offset..][0..entry.length] };
     }
 
+    const Measurement = struct {
+        revision: u64,
+        layout: viewport.Layout,
+        unicode: bool,
+        retry_turn: ?u64,
+        note: ?Note,
+        cell: Size,
+        pictured: std.StaticBitSet(entry_capacity) = .empty,
+        available: [entry_capacity]u8 = undefined,
+
+        const Note = struct {
+            key: [36]u8,
+            tone: @FieldType(Say, "tone"),
+            words: [message_note_capacity]u8 = undefined,
+            len: usize,
+
+            fn copy(source: MessageNote) Note {
+                const words = source.say.words;
+                var note: Note = .{ .key = source.key, .tone = source.say.tone, .len = words.len };
+                if (words.len <= note.words.len) @memcpy(note.words[0..words.len], words);
+                return note;
+            }
+
+            fn matches(self: *const Note, source: MessageNote) bool {
+                return self.tone == source.say.tone and std.mem.eql(u8, &self.key, &source.key) and
+                    self.len <= self.words.len and std.mem.eql(u8, self.words[0..self.len], source.say.words);
+            }
+        };
+
+        fn previews(images: *const Images, presentation: Presentation) u8 {
+            const lookup = presentation.previews() orelse return 0;
+            var mask: u8 = 0;
+            for (images.slice(), 0..) |image, i| {
+                if (lookup.at(lookup.userdata, image.digest) != null) mask |= @as(u8, 1) << @intCast(i);
+            }
+            return mask;
+        }
+
+        fn retryTurn(presentation: Presentation) ?u64 {
+            return if (presentation.retry) |retry| retry.turn else null;
+        }
+    };
+
+    fn measuredFor(self: *const Window, layout: viewport.Layout, presentation: Presentation) bool {
+        const previous = if (self.measured) |*m| m else return false;
+        if (previous.revision != self.revision or !std.meta.eql(previous.layout, layout)) return false;
+        if (self.count != 0 and self.dimensions[0].lines.ptr != self.line_rows[0..].ptr) return false;
+        if (previous.unicode != presentation.unicode or previous.retry_turn != Measurement.retryTurn(presentation)) return false;
+        if (previous.note) |*note| {
+            if (!note.matches(presentation.message_note orelse return false)) return false;
+        } else if (presentation.message_note != null) return false;
+        var it = previous.pictured.iterator(.{});
+        while (it.next()) |i| {
+            if (!std.meta.eql(previous.cell, presentation.cell) or previous.available[i] != Measurement.previews(&self.entries[i].images, presentation)) return false;
+        }
+        return true;
+    }
+
     pub fn heights(self: *Window, layout: viewport.Layout) []const Feed.Entry {
         return self.heightsWith(layout, .{});
     }
 
     pub fn heightsWith(self: *Window, layout: viewport.Layout, presentation: Presentation) []const Feed.Entry {
-        self.document.adoptWidthMethod(layout.method);
+        if (self.measuredFor(layout, presentation)) return self.dimensions[0..self.count];
+        if (self.document.width_method != layout.method) self.document.adoptWidthMethod(layout.method);
+        self.measured = .{
+            .revision = self.revision,
+            .layout = layout,
+            .unicode = presentation.unicode,
+            .retry_turn = Measurement.retryTurn(presentation),
+            .note = if (presentation.message_note) |note| Measurement.Note.copy(note) else null,
+            .cell = presentation.cell,
+        };
         var used: usize = 0;
         for (self.entries[0..self.count], 0..) |entry, i| {
+            if (entry.images.count != 0) {
+                self.measured.?.pictured.set(i);
+                self.measured.?.available[i] = Measurement.previews(&entry.images, presentation);
+            }
             const start = used;
             const fold = self.foldFor(i, layout, presentation);
             var offset = entry.offset;
@@ -843,7 +930,7 @@ pub const Window = struct {
         pub fn recordPin(self: *const Rows, pinned: *PinnedText, y: usize, position: viewport.Position, cells: []const vaxis.Cell) void {
             if (self.pin.count == 0 or y > self.pin.count) return;
             const entry = self.window.entries[self.index];
-            const row: selecting.RowFor(Document) = .{ .document = &self.window.document, .cells = cells, .line = position.offset };
+            const row: selecting.RowFor(Document) = .{ .document = &self.window.document, .cells = cells, .line = .{ .offset = position.offset } };
             const start = row.spot(0).start - entry.offset;
             if (y == self.pin.count) {
                 pinned.body = @intCast(start);
@@ -1085,9 +1172,9 @@ pub const Window = struct {
         return storage[0..count];
     }
 
-    pub fn selectionLine(self: *const Window, layout: viewport.Layout, position: viewport.Position, presentation: Presentation) usize {
+    pub fn selectionLine(self: *const Window, layout: viewport.Layout, position: viewport.Position, presentation: Presentation) viewport.SelectionLine {
         if (!self.document.tiled(position.offset)) return self.document.selectionLine(layout, position);
-        const point = self.pointAt(position.offset) orelse return position.offset;
+        const point = self.pointAt(position.offset) orelse return .{ .offset = position.offset };
         const entry = self.entries[self.indexOf(point.key).?];
         var inset = layout;
         inset.width -|= self.lineInset(position.offset, layout, presentation);
@@ -1142,18 +1229,23 @@ pub const Window = struct {
         const held = try arena.?.create(Doc);
         held.* = doc;
         const rows = held.printLine(window, top, 0, true, colour, plain, colours);
-        if (copied) |span| self.adopt(window, top, rows, &held.bytes, span);
+        if (copied != null or std.mem.indexOfScalar(u8, held.text(), '\t') != null) self.adopt(window, top, rows, held, copied);
         return rows;
     }
 
-    fn adopt(self: *const Window, window: vaxis.Window, top: i17, rows: u16, line: []const u8, copied: Copied) void {
-        const base = @intFromPtr(line.ptr) + copied.at;
+    fn adopt(self: *const Window, window: vaxis.Window, top: i17, rows: u16, held: anytype, copied: ?Copied) void {
+        const source_bytes = self.document.text();
         var row: i32 = @max(top, 0);
         while (row < @min(@as(i32, top) + rows, window.height)) : (row += 1) for (0..window.width) |col| {
             var cell = window.readCell(@intCast(col), @intCast(row)) orelse continue;
-            const at = @intFromPtr(cell.char.grapheme.ptr);
-            if (cell.char.grapheme.len == 0 or at < base or at >= base + copied.len) continue;
-            cell.char.grapheme = self.document.bytes[copied.source + (at - base) ..][0..cell.char.grapheme.len];
+            const at = held.cellOffset(cell) orelse continue;
+            if (Copied.sourceAt(copied, at)) |source| {
+                if (source_bytes[source] == '\t') {
+                    cell.char = .tab(source_bytes[source..][0..1], source_bytes);
+                } else cell.char.grapheme = source_bytes[source..][0..cell.char.grapheme.len];
+            } else if (held.bytes[at] == '\t') {
+                cell.char = .{};
+            } else continue;
             window.writeCell(@intCast(col), @intCast(row), cell);
         };
     }
@@ -1964,6 +2056,98 @@ fn totalRows(entries: []const Feed.Entry) u64 {
         rows += count;
     };
     return rows;
+}
+
+test "feed_window resident heights follow the current note bytes, message and retry turn" {
+    var window: Window = .{};
+    var entry = testEntry(1, "text");
+    entry.message_key = @splat('a');
+    entry.ended_turn = 5;
+    try window.append(&.{entry});
+    const layout: viewport.Layout = .{ .width = 8, .method = .unicode };
+    const plain = totalRows(window.heights(layout));
+    var words = "語語a".*;
+    var presentation: Presentation = .{ .message_note = .{ .key = entry.message_key.?, .say = .quiet(&words) } };
+    const short = totalRows(window.heightsWith(layout, presentation));
+    try testing.expect(short > plain);
+    presentation.message_note.?.say = .quiet("語語a");
+    try testing.expectEqual(short, totalRows(window.heightsWith(layout, presentation)));
+    presentation.message_note.?.say = .quiet(&words);
+    try testing.expectEqual(short, totalRows(window.heightsWith(layout, presentation)));
+    words = "abcdefg".*;
+    try testing.expect(totalRows(window.heightsWith(layout, presentation)) > short);
+    words = "語語a".*;
+    try testing.expectEqual(short, totalRows(window.heightsWith(layout, presentation)));
+    presentation.message_note.?.say = .attention(&words);
+    try testing.expect(totalRows(window.heightsWith(layout, presentation)) > short);
+    presentation.message_note.?.key = @splat('b');
+    try testing.expectEqual(plain, totalRows(window.heightsWith(layout, presentation)));
+    presentation.retry = .{ .turn = 5, .offer = 17 };
+    try testing.expect(totalRows(window.heightsWith(layout, presentation)) > plain);
+    presentation.retry.?.turn = 6;
+    try testing.expectEqual(plain, totalRows(window.heightsWith(layout, presentation)));
+}
+
+test "feed_window resident tile heights track thumbnail arrival, cell size and eviction behind one lookup" {
+    const Lookup = struct {
+        fn at(raw: *anyopaque, _: [32]u8) ?vaxis.Image {
+            const ready: *bool = @ptrCast(raw);
+            return if (ready.*) vaxis.Image.init(7, 4, 3) else null;
+        }
+    };
+    const terminal = @import("TerminalText.zig");
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(terminal.tiles_on ++ terminal.user_message_on ++ "short\n" ++ terminal.user_message_off);
+    try document.prepare();
+    var entry: Entry = .{ .key = .{ .position = 1 }, .text = Text.fromDocument(&document) };
+    entry.images.add(.{ .digest = @splat(1), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    var window: Window = .{};
+    try window.append(&.{entry});
+    const layout: viewport.Layout = .{ .width = 80, .method = .unicode };
+    var ready = false;
+    var presentation: Presentation = .{ .cell = .{ .width = 10, .height = 20 }, .thumbnails = .{ .userdata = &ready, .at = Lookup.at } };
+    const label = totalRows(window.heightsWith(layout, presentation));
+    ready = true;
+    try testing.expectEqual(label + 2, totalRows(window.heightsWith(layout, presentation)));
+    presentation.cell.height = 80;
+    try testing.expectEqual(label + 1, totalRows(window.heightsWith(layout, presentation)));
+    ready = false;
+    try testing.expectEqual(label, totalRows(window.heightsWith(layout, presentation)));
+}
+
+test "feed_window resident rows stay with a moved window and follow height, tail and scroll independently" {
+    const source = try testing.allocator.create(Window);
+    defer testing.allocator.destroy(source);
+    source.initEmpty();
+    try source.append(&.{testEntry(1, "abcdefghijkl")});
+    const original = totalRows(source.heights(test_layout));
+    try testing.expectEqual(4, original);
+    const moved = try testing.allocator.create(Window);
+    defer testing.allocator.destroy(moved);
+    moved.* = source.*;
+    try source.replace(.{ .position = 1 }, .{ .bytes = "x" });
+    try testing.expectEqual(1, totalRows(source.heights(test_layout)));
+    var feed: Feed = .{};
+    const rows = moved.anchored(&feed, test_layout, .{});
+    viewport.measured_lines = 0;
+    try testing.expectEqual(original, totalRows(rows));
+    try testing.expectEqual(3, feed.visible(rows, 1, moved.edges()).row);
+    try testing.expectEqual(1, feed.visible(rows, 3, moved.edges()).row);
+    feed.scroll(rows, 1, -2, moved.edges());
+    _ = moved.placeTail(2);
+    const with_tail = moved.anchored(&feed, test_layout, .{});
+    try testing.expectEqual(original + 2, totalRows(with_tail));
+    try testing.expectEqual(1, feed.visible(with_tail, 1, moved.edges()).row);
+    _ = moved.placeTail(0);
+    try testing.expectEqual(original, totalRows(moved.anchored(&feed, test_layout, .{})));
+    try testing.expectEqual(0, viewport.measured_lines);
+    try testing.expectEqual(2, totalRows(moved.heights(.{ .width = 6, .method = .unicode })));
+    try moved.replace(.{ .position = 1 }, .{ .bytes = "👩‍💻xy" });
+    for ([_]viewport.Method{ .unicode, .wcwidth, .unicode }) |method| {
+        const layout: viewport.Layout = .{ .width = 4, .method = method };
+        const expected = if (vaxis.gwidth.gwidth("👩‍💻", method) > 2) @as(u64, 2) else 1;
+        try testing.expectEqual(expected, totalRows(moved.heights(layout)));
+    }
 }
 
 test "feed_window byte and entry bounds retain three typical screens without ping-pong" {
@@ -2852,14 +3036,19 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
         try window.append(&.{user});
         try window.append(&steps);
         try window.append(&.{answer});
-        try window.toggleGroup(.{ .position = 20 });
         const presentation: Presentation = .{};
+        const closed = totalRows(window.heightsWith(layout, presentation));
+        try testing.expectEqual(3, closed);
+        try window.toggleGroup(.{ .position = 20 });
         var feed: Feed = .{ .anchor = .{ .at = pin } };
-        const shown = feed.visible(window.anchored(&feed, layout, presentation), 4, window.edges());
+        const opened = window.anchored(&feed, layout, presentation);
+        try testing.expect(totalRows(opened) > closed);
+        const shown = feed.visible(opened, 4, window.edges());
         try testing.expectEqualDeep(Feed.Anchor{ .at = pin }, feed.anchor);
         try testing.expectEqual(window.indexOf(pin.key).?, shown.first);
         try window.toggleGroup(.{ .position = 20 });
         const entries = window.anchored(&feed, layout, presentation);
+        try testing.expectEqual(closed, totalRows(entries));
         const visible = feed.visible(entries, 4, window.edges());
         try testing.expectEqual(Feed.Visible{ .first = 1 }, visible);
         if (pin.key.position != 20) try testing.expectEqualDeep(Feed.Anchor{ .at = .{ .key = .{ .position = 20 } } }, feed.anchor);
@@ -3266,7 +3455,7 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         const to = TextSpot.point(window.document.lineEnd(window.offsetOf(.{ .key = key, .offset = pin.body.? }).?));
         const normal = window.selection(null, .point(0), null, .point(window.document.length)).?;
         var columns: [30]bool = undefined;
-        const row: selecting.RowFor(@TypeOf(window.document)) = .{ .document = &window.document, .cells = screen.cells[0..30], .line = from.start, .carried = pinned.carried(0) };
+        const row: selecting.RowFor(@TypeOf(window.document)) = .{ .document = &window.document, .cells = screen.cells[0..30], .line = .{ .offset = from.start }, .carried = pinned.carried(0) };
         normal.covered(row, null, &columns);
         try testing.expect(std.mem.indexOfScalar(bool, &columns, true) == null);
         const selected = window.selection(pin, from, null, to).?;

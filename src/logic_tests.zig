@@ -206,12 +206,14 @@ const cores = .{
     .{ "find_tools_words.zig", @import("find_tools_words.zig") },
     .{ "first_line.zig", @import("first_line.zig") },
     .{ "fuzzy_match.zig", @import("fuzzy_match.zig") },
+    .{ "github_arguments.zig", @import("github_arguments.zig") },
     .{ "github_catalog.zig", @import("github_catalog.zig") },
     .{ "github_discovery.zig", @import("github_discovery.zig") },
     .{ "github_discussion.zig", @import("github_discussion.zig") },
     .{ "github_discussion_compare.zig", @import("github_discussion_compare.zig") },
     .{ "github_fields_generated.zig", @import("github_fields_generated.zig") },
     .{ "github_observation.zig", @import("github_observation.zig") },
+    .{ "github_polling.zig", @import("github_polling.zig") },
     .{ "github_pr_watch.zig", @import("github_pr_watch.zig") },
     .{ "github_pr_watch_descriptor.zig", @import("github_pr_watch_descriptor.zig") },
     .{ "github_reply.zig", @import("github_reply.zig") },
@@ -853,7 +855,7 @@ fn listAll(state: *overview_view.State, rows: []const overview_view.Listed, gene
             copy.* = row;
             copy.read_version = .{ .instance = @splat(1), .generation = generation };
         }
-        _ = try overview_view.step(state, .{ .list = .{ .page = .{ .rows = stamped[0 .. end - at], .answer = answer } } });
+        _ = try overview_view.stepWithAllocator(std.heap.smp_allocator, state, .{ .list = .{ .page = .{ .rows = stamped[0 .. end - at], .answer = answer } } });
         if (end == rows.len) return nanosecondsNow() - start;
         at = end;
     }
@@ -884,14 +886,14 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             try overview_view.testPolling(&state, now_s * 1000, .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 });
             benchmarkRows(rows, now_s, 0);
             initial_ns[run] = try listAll(&state, rows, 1);
-            _ = try overview_view.step(&state, .{ .tick = (now_s + 1) * 1000 });
+            _ = try overview_view.stepWithAllocator(std.heap.smp_allocator, &state, .{ .tick = (now_s + 1) * 1000 });
             benchmarkRows(rows, now_s, run + 1);
             const listing_start = nanosecondsNow();
             merge_ns[run] = try listAll(&state, rows, 2);
             listing_ns[run] = nanosecondsNow() - listing_start;
             try std.testing.expectEqual(@min(@as(usize, total), overview_view.max_rows), state.rows.items.len);
 
-            _ = try overview_view.step(&state, .{ .layout = .{ .size = .{ .width = 200, .height = 60 } } });
+            _ = try overview_view.stepWithAllocator(std.heap.smp_allocator, &state, .{ .layout = .{ .size = .{ .width = 200, .height = 60 } } });
             counting.count = 0;
             const render_start = nanosecondsNow();
             var frame: std.heap.ArenaAllocator = .init(counting.allocator());

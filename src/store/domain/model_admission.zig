@@ -287,6 +287,7 @@ pub const DispatchPermit = attempt.DispatchPermit;
 
 pub const AttemptAdmission = struct {
     permit: DispatchPermit,
+    session: change_ring.Id,
     watch: ?attempt.Watch = null,
     request_started: bool = false,
 };
@@ -906,7 +907,6 @@ const SelectedRow = struct {
     waiting_count: u64,
     first_retry: ?rsql.Positive,
     waiting_second: ?rsql.Positive,
-    owed_stop: bool,
     after_prepared: ?rsql.Positive,
     history_floor: ?rsql.Positive,
     inherited_provider: ?connection.Name,
@@ -942,7 +942,7 @@ test "admission inherits only a floor the request can replay" {
 
 fn selectedColumnsSql(comptime session: []const u8, comptime waiting: []const u8, comptime after: []const u8) []const u8 {
     return rsql.session_head_columns ++ "," ++ factsColumnsSql(session) ++ ",s_state.context," ++ waiting ++ "," ++
-        @import("session_inbox.zig").stopOwed(session) ++ " AS owed_stop," ++ after ++ " AS after_prepared," ++ history_floor_domain.inherited_columns_sql;
+        after ++ " AS after_prepared," ++ history_floor_domain.inherited_columns_sql;
 }
 
 const waiting_from_sql = " FROM admission m @index(admission_session_order) WHERE m.session_ref=s_state.session_ref AND m.turn_id IS NULL AND m.admission_id>=s_state.queue_first";
@@ -2006,7 +2006,6 @@ pub const AdmitModel = struct {
     }
 
     fn choose(facts: *const SelectedRow, member: Input, found: ?rsql.HeadsRead.Found) !Group.Decision {
-        if (facts.owed_stop) return .declined;
         var selected = (try pickedSelection(member.heads, member.kind, member.gate, facts, .found)) orelse return .gone;
         const selection = &selected;
         if (selection.cutoff.get() < selection.first_admission.get()) return error.CorruptStore;
@@ -2164,6 +2163,7 @@ pub const AdmitModel = struct {
         const batch = try OpeningWrites.collect(&values.opening, values.weighed, head, ids.turn_id, ids.operation_id);
         return .{ .rows = batch.rows, .counts = batch.counts, .effect = {}, .result = .{
             .permit = .{ .binding = batch.opened.binding },
+            .session = values.opening.session.ref,
             .watch = .{ .session = values.opening.session.ref },
         } };
     }
@@ -2171,8 +2171,8 @@ pub const AdmitModel = struct {
     pub fn follow(member: Input, answer: *const Group.Answer) ?*historical_domain.SettingsRead {
         const starting = member.starting orelse return null;
         if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) return null;
+        starting.start.resumeFor(&member.session);
         starting.request = .init(starting.start.view, starting.start.settings, starting.selector);
-        starting.request.readAhead(starting.start, &member.session);
         return &starting.request;
     }
 
@@ -2492,7 +2492,7 @@ pub const AdmitRetry = struct {
 
     pub fn committed(t: *const AdmitRetry) Result {
         const chosen = t.chosen;
-        return .{ .permit = .{ .binding = .{
+        return .{ .session = chosen.session.ref, .permit = .{ .binding = .{
             .turn_id = chosen.turn_id.get(),
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = chosen.attempt_ordinal.get() + 1,
@@ -2634,7 +2634,7 @@ test "a stored context decodes what it encodes and treats no text as no usage an
 }
 
 test "queued-input rules render the text the admission statements were built from" {
-    try std.testing.expectEqualStrings("m.turn_id IS NULL AND NOT (EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=m.session_ref))", comptime rules.render(queuedInput("m")));
+    try std.testing.expectEqualStrings("m.turn_id IS NULL AND NOT (EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff))", comptime rules.render(queuedInput("m")));
     try std.testing.expectEqualStrings("prior.session_ref=m.session_ref AND prior.turn_id=batch.turn_id AND prior.admission_id>=batch.first_admission AND prior.admission_id<m.admission_id", comptime rules.render(selectedBefore("m")));
 }
 

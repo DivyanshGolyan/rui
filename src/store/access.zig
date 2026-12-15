@@ -1080,6 +1080,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 return false;
             };
             slot.borrowed = .of(@TypeOf(args.*), args);
+            if (comptime S.kind == .write) a.store.engine.boundWrite(S, if (comptime S.expect == .counted) target.counted else 1);
             if (comptime S.kind == .write and !reads_only) a.store.engine.keepCommitOut();
             a.queued += 1;
             return true;

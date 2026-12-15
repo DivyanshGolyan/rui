@@ -578,7 +578,7 @@ fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
             const end = @min(@as(usize, width), col + @max(1, cell.char.width));
             defer col = end;
             if (cell.link.uri.len == 0) continue;
-            const offset = self.window.document.cellOffset(cell) orelse continue;
+            const offset = selecting.linkOffset(&self.window.document, cell) orelse continue;
             if (previous_uri.ptr == cell.link.uri.ptr and previous_uri.len == cell.link.uri.len) {
                 const last = &links.items[links.items.len - 1];
                 if (@as(usize, @intCast(last.rect.col)) + last.rect.width == col) {
@@ -966,7 +966,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 const position = (rows.next() orelse break) orelse continue;
                 const cells = surface.buffer[row * self.size.width ..][0..self.size.width];
                 const grid = selecting.gridRow(self.drawn.grid, row);
-                const line = if (grid == null) self.window.selectionLine(self.layout(), position, self.presentation()) else position.offset;
+                const line: viewport.SelectionLine = if (grid == null) self.window.selectionLine(self.layout(), position, self.presentation()) else .{ .offset = position.offset };
                 selected.covered(Row{ .document = &self.window.document, .cells = cells, .line = line, .carried = self.drawn.pinned.carried(row) }, grid, columns);
                 selecting.highlight(cells, columns);
             }
@@ -2623,12 +2623,14 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<32;{d};{d}M", .{ end[0], end[1] }));
             const selected = try testFrame(&view, alloc, width, 10);
             for ([_]u16{ base - 2, base - 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
-            for ([_]u16{ base, base + 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
-            for ([_]u16{ base + 2, base + 4, base + 6 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
+            for (base..base + 7) |column| {
+                const col: u16 = @intCast(column);
+                try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
+            }
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}m", .{ end[0], end[1] }));
             try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
             for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) {
-                try std.testing.expectEqualStrings("› 雪e\u{301}\nnext", command.copy_to_clipboard);
+                try std.testing.expectEqualStrings("  › 雪e\u{301}\nnext", command.copy_to_clipboard);
             };
             const released = try testFrame(&view, alloc, width, 10);
             try std.testing.expectEqualDeep(initial.buffer, released.buffer);
@@ -3706,7 +3708,7 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     const window = try testWindow();
     defer gpa.destroy(window);
     const url = "https://example.com/path";
-    const link = T.link_open ++ url ++ T.link_end ++ "web" ++ T.link_close;
+    const link = T.link_open ++ url ++ T.link_end ++ "web page" ++ T.link_close;
     const local = T.link_open ++ "file:///tmp/file" ++ T.link_end ++ "local" ++ T.link_close;
     const peer = T.link_open ++ "rui-session:abcdef" ++ T.link_end ++ "peer" ++ T.link_close;
     var document: viewport.Sized(1024, true) = .{};
@@ -3752,7 +3754,8 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
         try std.testing.expectEqualStrings(url, actions.uri[0..actions.len]);
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
     }
-    for ([_]Cell{ adjacent orelse return error.MissingAdjacent, other orelse return error.MissingLocal, user orelse return error.MissingUser }) |inert| {
+    const link_space: Cell = .{ .row = at.row, .col = at.col + 3 };
+    for ([_]Cell{ link_space, adjacent orelse return error.MissingAdjacent, other orelse return error.MissingLocal, user orelse return error.MissingUser }) |inert| {
         try retryMouse(&view, &ctx, inert, .motion);
         const sent_message = std.meta.eql(inert, user.?);
         try std.testing.expectEqual(sent_message, view.hover.pointing);
@@ -4027,6 +4030,7 @@ const SelectionWitness = struct {
         highlight: []const []const u8,
         scroll: i32 = 0,
         reverse_highlight: ?[]const []const u8 = null,
+        via: []const Point = &.{},
     };
 
     fn report(view: *Self, ctx: *vxfw.EventContext, code: u8, point: Point, end: u8) !void {
@@ -4067,6 +4071,10 @@ const SelectionWitness = struct {
             const start = if (reverse) expected.to else expected.from;
             const end = if (reverse) expected.from else expected.to;
             try report(&view, &ctx, if (quote) 8 else 0, start, 'M');
+            for (expected.via) |point| {
+                try report(&view, &ctx, 32, point, 'M');
+                _ = try testFrame(&view, alloc, width, height);
+            }
             try report(&view, &ctx, 32, end, 'M');
             if (expected.scroll != 0) {
                 _ = try testFrame(&view, alloc, width, height);
@@ -4097,6 +4105,38 @@ const SelectionWitness = struct {
     }
 };
 
+test "FeedView semantic selection follows a line end across padding and back into text" {
+    const bytes = "\x1b[1mshort line\x1b[0m\n\nnext\n";
+    for ([_]u16{ 10, 16, 84 }) |width| {
+        const full: [84]u8 = @splat('#');
+        const start: SelectionWitness.Point = .{ .x = 0, .y = 0 };
+        for ([_]SelectionWitness.Expectation{
+            .{ .from = start, .to = .{ .x = 5, .y = 0 }, .text = "short ", .draft = "> short \n", .highlight = &.{ "######", "", "" } },
+            .{ .from = start, .to = .{ .x = 7, .y = 1 }, .text = "short line", .draft = "> short line\n", .highlight = &.{ "##########", "", "" } },
+            .{ .from = start, .via = &.{ .{ .x = width - 1, .y = 0 }, .{ .x = 7, .y = 1 } }, .to = .{ .x = 8, .y = 0 }, .text = "short lin", .draft = "> short lin\n", .highlight = &.{ "#########", "", "" } },
+            .{ .from = start, .to = .{ .x = width - 1, .y = 0 }, .text = "short line", .draft = "> short line\n", .highlight = &.{ "##########", "", "" } },
+            .{ .from = start, .to = .{ .x = 1, .y = 2 }, .text = "short line\n\nne", .draft = "> short line\n>\n> ne\n", .highlight = &.{ "##########", full[0..width], "##" } },
+        }) |expected| try SelectionWitness.check(bytes, width, expected);
+    }
+}
+
+test "FeedView semantic selection keeps authored spaces and tab spans across soft and hard breaks" {
+    try SelectionWitness.check("  one twofold\n", 10, .{
+        .from = .{ .x = 1, .y = 0 },
+        .to = .{ .x = 3, .y = 1 },
+        .text = " one tw",
+        .draft = ">  one tw\n",
+        .highlight = &.{ ".#####", "..##" },
+    });
+    try SelectionWitness.check("a\tb  \n  \n end\n", 16, .{
+        .from = .{ .x = 6, .y = 0 },
+        .to = .{ .x = 0, .y = 2 },
+        .text = " b  \n  \n ",
+        .draft = ">  b  \n>   \n>  \n",
+        .highlight = &.{ ".###########", "##", "#" },
+    });
+}
+
 test "FeedView semantic selection joins content only across interior breaks" {
     for ([_]u16{ 16, 46 }) |width| {
         const full: [46]u8 = @splat('#');
@@ -4106,7 +4146,7 @@ test "FeedView semantic selection joins content only across interior breaks" {
             .to = .{ .x = 5, .y = 4 },
             .text = "  雪e\u{301}\n\n  next",
             .draft = ">   雪e\u{301}\n>\n>   next\n",
-            .highlight = &.{ "", "", full[0..width], full[0..width], "######", "", "" },
+            .highlight = &.{ "", "", "#####", full[0..width], "######", "", "" },
         });
         try SelectionWitness.check(bytes, width, .{
             .from = .{ .x = 0, .y = 4 },
@@ -4138,7 +4178,7 @@ test "FeedView semantic selection preserves nested markers, link labels and code
             .to = .{ .x = 8, .y = 3 },
             .text = "- docs\n  - child\n\n  hi",
             .draft = "> - docs\n>   - child\n>\n>   hi\n",
-            .highlight = &.{ &full, &full, &full, if (colour) "####" else "..####" },
+            .highlight = &.{ "######", "#########", &full, if (colour) "####" else "..####" },
         });
     }
 }
@@ -4212,7 +4252,7 @@ test "FeedView semantic selection keeps empty single-column rows and trailing ga
             .to = .{ .x = 12, .y = 5 },
             .text = "pre\nA\tB\nx\t",
             .draft = "> pre\n> | A | B |\n> | --- | --- |\n> | x |  |\n",
-            .highlight = &.{ "#############", "", "..#.....#", "", "..#", "", "" },
+            .highlight = &.{ "###", "", "..#.....#", "", "..#", "", "" },
         });
     }
 }
@@ -4227,7 +4267,7 @@ test "FeedView semantic selection crosses tables in document order including par
         .to = .{ .x = 2, .y = 6 },
         .text = "re\nA\tB\n12\t34\npos",
         .draft = "> re\n> | A | B |\n> | --- | --- |\n> | 12 | 34 |\n> pos\n",
-        .highlight = &.{ ".############", "", "..#.....#", "", "..##....##", "", "###" },
+        .highlight = &.{ ".##", "", "..#.....#", "", "..##....##", "", "###" },
     });
     try SelectionWitness.check(text, 13, .{
         .from = .{ .x = 3, .y = 4 },
@@ -4386,13 +4426,12 @@ test "FeedView semantic selection excludes folded tool details and the generated
         .{ .key = .{ .position = 3 }, .text = .{ .bytes = "hidden B\n" }, .tight = true, .joins_group = true },
         .{ .key = .{ .position = 4 }, .text = .{ .bytes = "finish\n" }, .tight = true },
     });
-    const full = "########################";
     try SelectionWitness.checkWindow(window, .end, 24, 3, .{
         .from = .{ .x = 0, .y = 0 },
         .to = .{ .x = 5, .y = 2 },
         .text = "start\nfinish",
         .draft = "> start\n> finish\n",
-        .highlight = &.{ full, "", "######" },
+        .highlight = &.{ "#####", "", "######" },
     });
     try window.toggleGroup(.{ .position = 2 });
     try SelectionWitness.checkWindow(window, .end, 24, 5, .{
@@ -4400,8 +4439,40 @@ test "FeedView semantic selection excludes folded tool details and the generated
         .to = .{ .x = 5, .y = 4 },
         .text = "start\nhidden A\nhidden B\nfinish",
         .draft = "> start\n> hidden A\n> hidden B\n> finish\n",
-        .highlight = &.{ full, "", full, full, "######" },
+        .highlight = &.{ "#####", "", "....########", "....########", "######" },
     });
+}
+
+test "FeedView semantic selection distinguishes message caps from empty body lines" {
+    const text = "start\n" ++ PendingText.user_message_on ++ "\nbody\n\n" ++ PendingText.user_message_off ++ "next\n";
+    try SelectionWitness.check(text, 16, .{
+        .from = .{ .x = 0, .y = 0 },
+        .to = .{ .x = 3, .y = 6 },
+        .text = "start\n\nbody\n\nnext",
+        .draft = "> start\n>\n> body\n>\n> next\n",
+        .highlight = &.{ "#####", "", "################", "..........####", "################", "", "####" },
+    });
+}
+
+test "FeedView semantic selection maps grouped tabs back to the correct entry" {
+    for ([_][]const u8{ "start!\n", "start\t\n" }) |prefix| {
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        defer window.deinit();
+        try window.append(&.{
+            .{ .key = .{ .position = 1 }, .text = .{ .bytes = prefix }, .tight = true },
+            .{ .key = .{ .position = 2 }, .text = .{ .bytes = "a\tb\n" }, .tight = true, .joins_group = true },
+            .{ .key = .{ .position = 3 }, .text = .{ .bytes = "last\n" }, .tight = true, .joins_group = true },
+        });
+        try window.toggleGroup(.{ .position = 2 });
+        try SelectionWitness.checkWindow(window, .end, 24, 4, .{
+            .from = .{ .x = 8, .y = 2 },
+            .to = .{ .x = 13, .y = 2 },
+            .text = " b",
+            .draft = ">  b\n",
+            .highlight = &.{ "", "", ".....#########", "" },
+        });
+    }
 }
 
 test "FeedView semantic selection orders pinned headings and the exposed body once in both directions" {
@@ -4454,18 +4525,18 @@ test "FeedView semantic selection orders pinned headings and the exposed body on
             .to = .{ .x = 23, .y = 2 },
             .text = "first\n\nnine",
             .draft = "> first\n>\n> nine\n",
-            .highlight = &.{ "...............#####", "########################", "###################", "" },
+            .highlight = &.{ "...............#####", "########################", "...............####", "" },
         });
         try window.append(&.{.{ .key = .{ .position = 11 }, .text = .{ .bytes = "next\nmore\nlast\ndone\n" } }});
         const full = "########################";
-        const original: []const []const u8 = if (tool) &.{ "#########", "########", full, full } else &.{ "...............#####", "...............#########", full, full };
+        const original: []const []const u8 = if (tool) &.{ "#########", "########", "#######", "######" } else &.{ "...............#####", "...............#####", full, "...............####" };
         try SelectionWitness.checkWindow(window, at, 24, 4, .{
             .from = .{ .x = 0, .y = 0 },
             .to = .{ .x = 23, .y = 3 },
             .scroll = 1,
             .text = if (tool) "Run tests\n  Output\n  eight\n  nine\n  ten" else "first\nseven\n\nnine\nten",
             .draft = if (tool) "> Run tests\n>   Output\n>   eight\n>   nine\n>   ten\n" else "> first\n> seven\n>\n> nine\n> ten\n",
-            .highlight = if (tool) &.{ "#########", "########", full, "#####" } else &.{ "...............#####", full, full, "##################" },
+            .highlight = if (tool) &.{ "#########", "########", "######", "#####" } else &.{ "...............#####", full, "...............####", "...............###" },
             .reverse_highlight = original,
         });
         try SelectionWitness.checkWindow(window, at, 24, 4, .{
@@ -4474,7 +4545,7 @@ test "FeedView semantic selection orders pinned headings and the exposed body on
             .scroll = 100,
             .text = if (tool) "Run tests\n  Output\n  eight\n  nine\n  ten\n  eleven\nnext\nmore\nlast\ndone" else "first\nseven\n\nnine\nten\neleven\nnext\nmore\nlast\ndone",
             .draft = if (tool) "> Run tests\n>   Output\n>   eight\n>   nine\n>   ten\n>   eleven\n> next\n> more\n> last\n> done\n" else "> first\n> seven\n>\n> nine\n> ten\n> eleven\n> next\n> more\n> last\n> done\n",
-            .highlight = &.{ full, full, full, "####" },
+            .highlight = &.{ "####", "####", "####", "####" },
             .reverse_highlight = original,
         });
         try window.prepend(&.{.{ .key = .{ .position = 9 }, .text = .{ .bytes = "alpha\nbravo\ncharlie\n\n" } }});
@@ -4484,7 +4555,7 @@ test "FeedView semantic selection orders pinned headings and the exposed body on
             .scroll = -100,
             .text = if (tool) "alpha\nbravo\ncharlie\n\nRun" else "alpha\nbravo\ncharlie\n\nfir",
             .draft = if (tool) "> alpha\n> bravo\n> charlie\n>\n> Run\n" else "> alpha\n> bravo\n> charlie\n>\n> fir\n",
-            .highlight = &.{ full, full, full, full },
+            .highlight = &.{ "#####", "#####", "#######", full },
             .reverse_highlight = if (tool) &.{ "###", "", "", "" } else &.{ "...............###", "", "", "" },
         });
     };

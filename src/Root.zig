@@ -30,6 +30,7 @@ const list_min_width = 24;
 const chat_min_width = 48;
 
 pub const Keys = struct {
+    takes_text: ?*const fn (*anyopaque, vaxis.Key) bool = null,
     context: *anyopaque,
     take: *const fn (*anyopaque, *vxfw.EventContext, vxfw.Event, app_input.Effects.Delivery) anyerror!void,
 };
@@ -616,6 +617,11 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const key = if (routed == .key_press) routed.key_press else null;
     var input_facts = self.facts(key);
     input_facts.search_open = searching;
+    if (self.input.listFocused() and input == .key and input.key.printable) {
+        if (self.overview_keys) |keys| if (keys.takes_text) |takes| {
+            if (takes(keys.context, routed.key_press)) input.key.printable = false;
+        };
+    }
     if (routed == .mouse and input.mouse != .divider_press and routed.mouse.button == .left and routed.mouse.type == .press and !routed.mouse.mods.alt) {
         for (self.focus_frame.slice(), 0..) |target, i| if (self.pointer_regions[i]) |rect| {
             if (rect.contains(routed.mouse.row, routed.mouse.col)) {

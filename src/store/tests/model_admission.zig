@@ -7,7 +7,6 @@ const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
 const command_domain = @import("../domain/command.zig");
 const historical_domain = @import("../domain/historical.zig");
-const turn_domain = @import("../domain/turn.zig");
 const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
@@ -335,7 +334,7 @@ test "production turn preserves skipped continuation preference through actual S
                 pub fn modelPreparationOpen(self: *@This()) bool {
                     return self.preparation_open;
                 }
-                pub fn applyOwedStops(_: *@This()) error{Fence}!bool {
+                pub fn deliverOnePeerMessage(_: *@This()) error{Fence}!bool {
                     return false;
                 }
                 pub fn recoverUncertainAction(_: *@This()) error{Fence}!bool {
@@ -677,21 +676,21 @@ test "the dispatch work read answers as each admission owner does, in every stat
             try WorkParity.idle(&storage);
 
             const child = try configureTestSession(&storage, "parity-child");
-            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ caller.slice(), child.slice() });
+            try store_testing.attach(&storage, caller.slice(), child.slice());
             try submitTestMessage(&storage, &tmp, "parity-child-task", "parity-child-task", child.slice(), "work");
             _ = (try WorkParity.model(&storage, .message)).?;
             var stop = try completeSessionStop("parity-stop", caller.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try WorkParity.core(&storage);
-            try std.testing.expect((try storage.nextOwedStop()) != null);
-            try applyOwedStops(&storage);
-            try std.testing.expect((try storage.nextOwedStop()) == null);
+            try std.testing.expect((try storage.nextDelivery()) != null);
+            try deliverStops(&storage);
+            try std.testing.expect((try storage.nextDelivery()) == null);
             try WorkParity.core(&storage);
         }
     }.run);
 }
 
-test "a stop owed after the pass drained stops keeps the trusted ready set from admitting the stopped child" {
+test "a context exhaustion stop leaves child input ready until receipt" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -720,14 +719,14 @@ test "a stop owed after the pass drained stops keeps the trusted ready set from 
             try storage.settleModelAttemptFailure(successor, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
             _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
             if (!case.rerun) try std.testing.expect(storage.identities().ready.trusted());
-            try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
-            try applyOwedStops(&storage);
+            try std.testing.expect((try storage.admitModelAttempt(.message, .{})) != null);
+            try deliverStops(&storage);
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
         }
     }.run);
 }
 
-test "a child's model request admitted before its attached parent's stop never reaches the provider" {
+test "a child model handoff is superseded at stop receipt" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -751,17 +750,17 @@ test "a child's model request admitted before its attached parent's stop never r
             const binding = admitted.permit.binding;
             var stop = try completeSessionStop("handoff-parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try std.testing.expect((try storage.nextOwedStop()) != null);
+            try std.testing.expect((try storage.nextDelivery()) != null);
             const Launch = struct {
                 fn run(calls: *usize) !void {
                     calls.* += 1;
                 }
             };
             var calls: usize = 0;
+            try storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run);
+            try deliverStops(&storage);
             try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run));
-            try applyOwedStops(&storage);
-            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run));
-            try std.testing.expectEqual(@as(usize, 0), calls);
+            try std.testing.expectEqual(@as(usize, 1), calls);
         }
     }.run);
 }
@@ -795,7 +794,8 @@ test "a model handoff trusts its admission until a control may have reached its 
                     var stop = try shared_fixtures.completeSessionStop("watch-parent-stop", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
-                    admitted = (try shared_fixtures.admitRetryForTesting(&storage)) orelse return;
+                    admitted = (try shared_fixtures.admitRetryForTesting(&storage)) orelse return error.ExpectedRetry;
+                    try std.testing.expect(admitted.watch == null);
                 }
                 const binding = admitted.permit.binding;
                 switch (between) {
@@ -839,15 +839,15 @@ test "a model handoff trusts its admission until a control may have reached its 
                 const watched = storage.withDispatchHandoff(binding, admitted.watch, ticket, &watched_calls, Launch.run);
                 if (read) |_| try watched else |err| try std.testing.expectError(err, watched);
                 try std.testing.expectEqual(read_calls, watched_calls);
-                const trusted = between == .nothing or between == .message;
+                const trusted = between == .nothing or between == .message or between == .parent_stop;
                 if (trusted) try std.testing.expectEqual(@as(u16, 0), rounds.taken()) else if (between != .fenced) try std.testing.expect(rounds.taken() > 0);
-                try std.testing.expectEqual(between != .fenced and (trusted or between == .ring_forgot), read_calls == 1);
+                try std.testing.expectEqual(trusted or between == .ring_forgot or between == .parent_stop_then_retry, read_calls == 1);
             }
         }.run);
     }
 }
 
-test "a tree stop owes every descendant below Sessions that already owe a stop, in the same save, and records nothing for those Sessions" {
+test "two stops fan out one edge at a time across deep and wide idle families" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -855,68 +855,31 @@ test "a tree stop owes every descendant below Sessions that already owe a stop, 
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            const Case = struct { name: []const u8, chain_already_owing: []const bool, siblings: u8 = 0, fan_below_first: u8 = 0 };
-            const wide = 2 * turn_domain.descendant_page + 1;
-            const cases = [_]Case{
-                .{ .name = "child", .chain_already_owing = &.{ true, false } },
-                .{ .name = "beside", .chain_already_owing = &.{ true, false }, .siblings = 1 },
-                .{ .name = "alternating", .chain_already_owing = &.{ true, false, true, false } },
-                .{ .name = "owing-run", .chain_already_owing = &.{ true, true, true, false }, .siblings = 1 },
-                .{ .name = "leaf-owes", .chain_already_owing = &.{ false, false, true } },
-                .{ .name = "wide", .chain_already_owing = &.{true}, .siblings = wide, .fan_below_first = wide },
-            };
-            var fixture_id: u64 = 900_000;
-            for (cases) |c| {
-                var names: [48][40]u8 = undefined;
-                var next_name: usize = 1;
-                const root = try configureTestSession(&storage, try std.fmt.bufPrint(&names[0], "tree-root-{s}", .{c.name}));
-                var below: [48]Session = undefined;
-                var count: usize = 0;
-                var parent = root;
-                for (c.chain_already_owing, 0..) |owing, depth| {
-                    const session = try configureTestSession(&storage, try std.fmt.bufPrint(&names[next_name], "tree-{s}-{d}", .{ c.name, depth }));
-                    next_name += 1;
-                    try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), session.slice() });
-                    if (owing) {
-                        try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ session.slice(), parent.slice(), fixture_id });
-                        fixture_id -= 10_000;
-                    }
-                    below[count] = session;
-                    count += 1;
-                    parent = session;
-                }
-                const first = below[0];
-                for ([_]struct { parent: Session, count: u8, label: []const u8 }{ .{ .parent = root, .count = c.siblings, .label = "sibling" }, .{ .parent = first, .count = c.fan_below_first, .label = "fan" } }) |group| {
-                    for (0..group.count) |n| {
-                        const session = try configureTestSession(&storage, try std.fmt.bufPrint(&names[next_name], "tree-{s}-{s}-{d}", .{ group.label, c.name, n }));
-                        next_name += 1;
-                        try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ group.parent.slice(), session.slice() });
-                        below[count] = session;
-                        count += 1;
-                    }
-                }
-
-                var stop_root = try completeSessionStop(try std.fmt.bufPrint(&names[next_name], "tree-stop-{s}", .{c.name}), root.slice());
-                try std.testing.expect(storage.stopSession(&stop_root, .{}) == .accepted);
-                const open = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'";
-                const closed = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at<>0";
-                for (below[0..count]) |session| {
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, open, .{session.slice()}));
-                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, closed, .{session.slice()}));
-                }
-                try applyOwedStops(&storage);
-                for (below[0..count]) |session| try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, open, .{session.slice()}));
+            const root = try configureTestSession(&storage, "stop-tree");
+            var nodes: [34]Session = undefined;
+            for (&nodes, 0..) |*node, i| {
+                var key: [40]u8 = undefined;
+                node.* = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "tree-{d}", .{i}));
+                const parent = if (i == 0) root else if (i < 16) nodes[i - 1] else nodes[0];
+                try store_testing.attach(&storage, parent.slice(), node.slice());
+            }
+            for ([_][]const u8{ "first-stop", "second-stop" }) |key| {
+                var stop = try completeSessionStop(key, root.slice());
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            }
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox", .{}));
+            try deliverStops(&storage);
+            for (nodes) |node| {
+                try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer=1", .{node.slice()}));
+                try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{node.slice()}));
             }
         }
     }.run);
 }
 
-fn applyOwedStops(storage: *Store) !void {
-    while (try storage.nextOwedStop()) |owed| {
-        var command: protocol.SessionStopCommand = .{ .key = owed.key };
-        try command.session.set(owed.session.slice());
-        try std.testing.expect(storage.stopOwedSession(&command, .{}) == .accepted);
-    }
+fn deliverStops(storage: *Store) !void {
+    while (try storage.nextDelivery()) |mail| try store_testing.deliverStop(storage, &mail);
 }
 
 fn agreedReadiness(storage: *Store, sessions: []const change_ring.Id, out: []?ready_set.Readiness) !void {
@@ -1126,7 +1089,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             } }, .{});
 
             const child = try configured(&storage, "child", &.{"bash"});
-            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try store_testing.attach(&storage, parent.slice(), child.slice());
             try settleCallsForTesting(&storage, &tmp, try running(&storage, &tmp, child, "child-start"), "child-calls", &.{
                 .{ .item_id = "owed", .name = "bash", .encoded_call_id = "owed", .decoded_call_id = "owed", .encoded_arguments = "{\\\"description\\\":\\\"Owed\\\",\\\"cmd\\\":\\\"owed\\\",\\\"timeout_ms\\\":null}", .decoded_arguments = "{\"description\":\"Owed\",\"cmd\":\"owed\",\"timeout_ms\":null}" },
             });
@@ -1157,7 +1120,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try store_testing.exec(&storage, "UPDATE command SET selected_turn_id=?1 WHERE session_ref=?2", .{ selected_model.turn_id, selected.slice() });
 
             const idle_child = try configureTestSession(&storage, "idle-child");
-            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), idle_child.slice() });
+            try store_testing.attach(&storage, parent.slice(), idle_child.slice());
 
             const importing = try configureTestSession(&storage, "importing");
             const source: history_import_domain.Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "readiness/conversation" };
@@ -1180,8 +1143,8 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try submitTestMessage(&storage, &tmp, "idle-child-message", "idle-child-message", idle_child.slice(), "owed");
             var stop_parent = try completeSessionStop("parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop_parent, .{}) == .accepted);
-            for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'", .{owed.slice()}));
-            try applyOwedStops(&storage);
+            for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer IS NULL", .{owed.slice()}));
+            try deliverStops(&storage);
 
             const sessions = [_]change_ring.Id{
                 idOf(lanes),     idOf(gone),       idOf(continuing), idOf(joining),   idOf(declining), idOf(asking), idOf(retrying),
@@ -1455,11 +1418,11 @@ test "the plain reads and the admission rule select what the scoped selection st
 
             const parent = try configureTestSession(&storage, "parent");
             const child = try configureTestSession(&storage, "child");
-            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try store_testing.attach(&storage, parent.slice(), child.slice());
             try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
             try stop(&storage, parent, "parent-stop");
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND applied_at=0 AND kind='stop'", .{child.slice()}));
-            try applyOwedStops(&storage);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer IS NULL", .{child.slice()}));
+            try deliverStops(&storage);
 
             const importing = try configureTestSession(&storage, "importing");
             const source: history_import_domain.Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "admission/conversation" };
@@ -1607,7 +1570,7 @@ test "an admission's commit reads the request's settings where its message carri
     }.run);
 }
 
-test "an admission's commit reads the first history round from where its caller remembers the Session resuming, and a stale memory costs only that round" {
+test "a request start reads the first history round from where its caller remembers the Session resuming, with the admission or after it, and a stale memory costs only that round" {
     try store_testing.forEachEngine(struct {
         const Variant = enum { right, no_memory, other_position, other_base, other_tools };
 
@@ -1675,21 +1638,26 @@ test "an admission's commit reads the first history round from where its caller 
                 var memory: Memory = .{ .session = session.slice(), .resume_from = if (variant == .no_memory) null else remembered };
                 var view: TestingPage = undefined;
                 var settings: HistoricalSettings = undefined;
-                const admitted = (try storage.admitModelAttemptInto(.message, .{}, .{
+                const start: historical_domain.StartWhenIdle = .{
                     .view = view.pageFor(&storage),
                     .settings = &settings,
                     .remembered = .{ .context = &memory, .of = Memory.of },
-                })).?;
+                };
+                const admitted = (try storage.admitModelAttemptInto(.message, .{}, start)).?;
                 binding = admitted.permit.binding;
                 if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
-                if (!admitted.request_started) view.open(&storage, binding);
+                try std.testing.expectEqualStrings(session.slice(), &admitted.session);
+                if (!admitted.request_started) {
+                    view.open(&storage, binding);
+                    start.resumeFor(&admitted.session);
+                }
                 defer view.close();
                 const after = if (variant == .other_position) 0 else right.after_position;
                 const rounds = ViewRounds.start(&storage);
                 try view.settings(&settings);
                 var buffer: [8 * 1024]u8 = undefined;
                 const read = try walk(&view, after, &buffer);
-                const ahead: u16 = if (!admitted.request_started) 2 else if (variant == .right) 0 else 1;
+                const ahead: u16 = (if (admitted.request_started) @as(u16, 0) else 1) + @intFromBool(variant != .right);
                 try std.testing.expectEqual(ahead, rounds.taken().rounds);
 
                 var plain_view: TestingPage = undefined;
@@ -3207,8 +3175,9 @@ const ModelPlanTrial = struct {
         var serial: Store = undefined;
         try store_testing.StoreFork.openCurrent(&.{ .engine = case.engine }, &storage, &tmp, &serial, &serial_tmp);
         defer serial.close() catch unreachable;
-        try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (900000,?1,?2,'stop',999)", .{ sessions[@backingInt(State.stopped)].slice(), sessions[@backingInt(State.peer)].slice() });
-        try store_testing.exec(&serial, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (900000,?1,?2,'stop',999)", .{ sessions[@backingInt(State.stopped)].slice(), sessions[@backingInt(State.peer)].slice() });
+        var stop = try completeSessionStop("picked-local-stop", sessions[@backingInt(State.stopped)].slice());
+        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+        try std.testing.expect(serial.stopSession(&stop, .{}) == .accepted);
         try store_core.reloadIdentitiesForTesting(&storage);
         try store_core.reloadIdentitiesForTesting(&serial);
         const states = std.enums.values(State);

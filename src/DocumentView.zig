@@ -574,7 +574,7 @@ test "a drag highlights the text it crosses, copies it once on release and clear
     try h.drag(.{ 6, 0 }, .{ 3, 1 });
     const held = try h.frame();
     try std.testing.expectEqualStrings("......##########", Harness.reversed(held, 0, &row));
-    try std.testing.expectEqualStrings("####............", Harness.reversed(held, 1, &row));
+    try std.testing.expectEqualStrings("..##............", Harness.reversed(held, 1, &row));
     try std.testing.expectEqualStrings("", h.copies(&copied));
     try h.send(.release, 3, 1);
     try std.testing.expectEqualStrings("the flaky st", h.copies(&copied));
@@ -760,7 +760,7 @@ test "a press or drag ends without copying when the pointer leaves or the conten
     var copied: [64]u8 = undefined;
     var row: [16]u8 = undefined;
     try h.drag(.{ 0, 0 }, .{ 4, 1 });
-    try std.testing.expectEqualStrings("################", Harness.reversed(try h.frame(), 0, &row));
+    try std.testing.expectEqualStrings("##########......", Harness.reversed(try h.frame(), 0, &row));
     try h.transcript.widget().handleEvent(&h.ctx, .mouse_leave);
     try std.testing.expect(!h.transcript.dragging());
     try std.testing.expectEqualStrings("................", Harness.reversed(try h.frame(), 0, &row));
@@ -957,7 +957,7 @@ test "DocumentView semantic selection keeps authored indentation and marks while
         const held = try h.frame();
         var mask: [16]u8 = undefined;
         try std.testing.expectEqualStrings("................", Harness.reversed(held, 1, &mask));
-        try std.testing.expectEqualStrings("..##############", Harness.reversed(held, 2, &mask));
+        try std.testing.expectEqualStrings("..########......", Harness.reversed(held, 2, &mask));
         try std.testing.expectEqualStrings("..########......", Harness.reversed(held, 3, &mask));
         try std.testing.expectEqualStrings("................", Harness.reversed(held, 4, &mask));
         try h.send(.release, end[0], end[1]);

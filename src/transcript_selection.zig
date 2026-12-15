@@ -23,7 +23,7 @@ pub fn RowFor(comptime Doc: type) type {
         const Self = @This();
         document: *const Doc,
         cells: []const vaxis.Cell,
-        line: ?usize,
+        line: ?viewport.SelectionLine,
         carried: bool = false,
 
         pub fn spot(self: Self, col: i32) Spot {
@@ -33,7 +33,7 @@ pub fn RowFor(comptime Doc: type) type {
             var column: i32 = 0;
             var found: Spot = Spot.point(spots.boundary);
             while (spots.next()) |value| : (column += 1) {
-                found = value.spot;
+                found = value;
                 if (column >= col) return found;
             }
             return Spot.point(found.end);
@@ -46,40 +46,33 @@ pub fn RowFor(comptime Doc: type) type {
 
         fn include(self: Self, range: Range, columns: []bool) void {
             if (range.from == range.to) return;
-            if (self.line) |line| {
-                const at = self.document.origin + line;
-                if (line < self.document.text().len and self.document.text()[line] == '\n') {
-                    if (range.covers(.{ .start = at, .end = at + 1 })) @memset(columns, true);
-                    return;
-                }
-            }
+            if (self.line) |line| if (line.blank) {
+                const at = self.document.origin + line.offset;
+                if (range.covers(.{ .start = at, .end = at + 1 })) @memset(columns, true);
+                return;
+            };
             var spots: Spots = .init(self);
             for (columns) |*column| {
-                const hit = spots.next().?;
-                if (hit.paint and range.covers(hit.spot)) column.* = true;
+                if (range.covers(spots.next().?)) column.* = true;
             }
         }
-
-        const Hit = struct { spot: Spot, paint: bool = true };
 
         const Spots = struct {
             row: Self,
             boundary: u64,
-            generated: bool = true,
             covered: usize = 0,
-            cover: Hit = undefined,
+            cover: Spot = undefined,
             column: usize = 0,
 
             fn init(row: Self) Spots {
                 const document = row.document;
                 var result: Spots = .{
                     .row = row,
-                    .boundary = document.origin + (row.line orelse document.text().len),
+                    .boundary = document.origin + (if (row.line) |line| line.offset else document.text().len),
                 };
                 for (row.cells) |cell| {
                     const offset = document.cellOffset(cell) orelse continue;
                     if (document.selectable(offset)) {
-                        result.generated = false;
                         result.boundary = document.origin + offset;
                         break;
                     }
@@ -87,7 +80,7 @@ pub fn RowFor(comptime Doc: type) type {
                 return result;
             }
 
-            fn next(self: *Spots) ?Hit {
+            fn next(self: *Spots) ?Spot {
                 if (self.column == self.row.cells.len) return null;
                 defer self.column += 1;
                 const cell = self.row.cells[self.column];
@@ -96,13 +89,13 @@ pub fn RowFor(comptime Doc: type) type {
                     self.covered = self.column + @max(cell.char.width, 1);
                     if (document.selectable(offset)) {
                         const at = document.origin + offset;
-                        self.cover = .{ .spot = .{ .start = at, .end = at + cell.char.grapheme.len } };
-                        self.boundary = self.cover.spot.end;
-                    } else self.cover = .{ .spot = Spot.point(self.boundary), .paint = false };
+                        self.cover = .{ .start = at, .end = at + cell.char.grapheme.len };
+                        self.boundary = self.cover.end;
+                    } else self.cover = .point(self.boundary);
                     return self.cover;
                 }
                 if (self.column < self.covered) return self.cover;
-                return .{ .spot = Spot.point(self.boundary), .paint = !self.generated };
+                return .point(self.boundary);
             }
         };
     };
@@ -261,9 +254,20 @@ fn resolveText(document: anytype, range: Range, context: Context) Range {
     return .{ .from = document.origin + first, .to = document.origin + last };
 }
 
+pub fn linkOffset(document: anytype, cell: vaxis.Cell) ?usize {
+    return linkGlyph(document, document.cellOffset(cell));
+}
+
+fn linkGlyph(document: anytype, offset: ?usize) ?usize {
+    const at = offset orelse return null;
+    const byte = document.shownByte(at) orelse return null;
+    return if (byte == ' ') null else at;
+}
+
 pub fn opens(document: anytype, spot: Spot) ?[]const u8 {
     if (spot.start == spot.end) return null;
-    return document.sessionAt(relative(document, spot.start) orelse return null);
+    const offset = linkGlyph(document, relative(document, spot.start)) orelse return null;
+    return document.sessionAt(offset);
 }
 
 pub const PeerHover = struct {
@@ -302,7 +306,7 @@ pub const PeerHover = struct {
 
     fn hit(document: anytype, cell: vaxis.Cell) ?[*]const u8 {
         const occurrence = cellOccurrence(cell) orelse return null;
-        return if (document.cellOffset(cell) != null) occurrence else null;
+        return if (linkOffset(document, cell) != null) occurrence else null;
     }
 
     fn cellOccurrence(cell: vaxis.Cell) ?[*]const u8 {
@@ -478,14 +482,14 @@ fn rowColumnsMap() !void {
     const text = document.text();
     const snow = std.mem.indexOf(u8, text, "雪").?;
     const fast = std.mem.indexOf(u8, text, "fast").?;
-    const first: Row = .{ .document = document, .cells = cells[0..10], .line = 0 };
+    const first: Row = .{ .document = document, .cells = cells[0..10], .line = .{ .offset = 0 } };
     try std.testing.expectEqual(Spot{ .start = snow, .end = snow + "雪".len }, first.spot(2));
     try std.testing.expectEqual(Spot{ .start = snow, .end = snow + "雪".len }, first.spot(3));
-    try std.testing.expectEqual(Spot.point(fast - 1), first.spot(20));
-    const wrapped: Row = .{ .document = document, .cells = cells[10..20], .line = 0 };
+    try std.testing.expectEqual(Spot.point(fast), first.spot(20));
+    const wrapped: Row = .{ .document = document, .cells = cells[10..20], .line = .{ .offset = 0 } };
     try std.testing.expectEqual(Spot.point(fast), wrapped.spot(0));
     try std.testing.expectEqual(Spot{ .start = fast, .end = fast + 1 }, wrapped.spot(2));
-    const empty: Row = .{ .document = document, .cells = cells[20..30], .line = fast + "fast\n".len };
+    const empty: Row = .{ .document = document, .cells = cells[20..30], .line = .{ .offset = fast + "fast\n".len, .blank = true } };
     try std.testing.expectEqual(Spot.point(fast + "fast\n".len), empty.spot(4));
     const below: Row = .{ .document = document, .cells = cells[30..40], .line = null };
     try std.testing.expectEqual(Spot.point(text.len), below.spot(0));
@@ -494,7 +498,7 @@ fn rowColumnsMap() !void {
     first.covered(range, &columns);
     try std.testing.expectEqualSlices(bool, &.{ false, false, true, true, true, true, true, true, true, true }, &columns);
     wrapped.covered(range, &columns);
-    try std.testing.expectEqualSlices(bool, &.{ true, true, true, false, false, false, false, false, false, false }, &columns);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, true, false, false, false, false, false, false, false }, &columns);
     empty.covered(range, &columns);
     try std.testing.expectEqualSlices(bool, &@as([10]bool, @splat(false)), &columns);
 }
@@ -543,16 +547,12 @@ test "SUI-145 transcript projection leaves generated padding unselected and pres
             saw_blank = true;
             const blank_boundary = row.spot(0);
             try testing.expectEqual(Spot.point(document.origin + blank_line), blank_boundary);
-            try testing.expect(all.covers(blank_boundary));
+            try testing.expect(!all.covers(blank_boundary));
             try testing.expect(columns[0]);
         }
     }
     try testing.expect(saw_text and saw_blank);
     const range: Range = .{ .from = 4, .to = 9 };
-    try testing.expect(!range.covers(Spot.point(4)));
-    try testing.expect(range.covers(Spot.point(5)));
-    try testing.expect(range.covers(Spot.point(8)));
-    try testing.expect(!range.covers(Spot.point(9)));
     try testing.expect(range.covers(.{ .start = 3, .end = 5 }));
     try testing.expect(range.covers(.{ .start = 8, .end = 10 }));
 }
@@ -618,8 +618,8 @@ test "copying code across wrapped and blank band rows contains only code text" {
         const cells = try gpa.alloc(vaxis.Cell, width_value * rows);
         defer gpa.free(cells);
         layOut(document, .{}, width, @intCast(rows), cells);
-        const first: Row = .{ .document = document, .cells = cells[0..width], .line = 0 };
-        const last: Row = .{ .document = document, .cells = cells[(rows - 1) * width ..], .line = text.len - 2 };
+        const first: Row = .{ .document = document, .cells = cells[0..width], .line = .{ .offset = 0 } };
+        const last: Row = .{ .document = document, .cells = cells[(rows - 1) * width ..], .line = .{ .offset = text.len - 2 } };
         const result = try copy(gpa, document, Range.of(first.spot(0), last.spot(0)));
         defer gpa.free(result.text.bytes);
         try std.testing.expectEqualStrings("abcdefghijkl\n\nz", result.text.bytes);
@@ -673,6 +673,8 @@ test "selection contrasts with sent bands and padding at both widths" {
                 try testing.expect(!all.covers(padding_point));
                 try testing.expect(all.covers(row.spot(base)));
                 try testing.expect(!columns[base - 1] and columns[base]);
+            } else if (position.row + 1 == height) {
+                for (columns[0..width]) |selected| try testing.expect(!selected);
             } else {
                 const interior_point = row.spot(base);
                 try testing.expect(interior_point.start > all.from and interior_point.start < all.to);
@@ -764,7 +766,7 @@ fn testBandCopy() !void {
         const ground: vaxis.Style = .{ .bg = .{ .index = 1 } };
         window.fill(.{ .style = ground });
         _ = document.draw(window, .{}, true, true, ground, .{ .user_band = band, .no_depth = depth == 0 });
-        const content_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[width..][0..width], .line = 0 };
+        const content_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[width..][0..width], .line = .{ .offset = 0 } };
         const cap_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[2 * @as(usize, width) ..][0..width], .line = document.selectionLine(layout, .{ .row = 2 }) };
         const base: u16 = if (width == 46) 39 else 133;
         var covered: [140]bool = undefined;

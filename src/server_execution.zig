@@ -14,6 +14,7 @@ const server_read_image = @import("server_read_image.zig");
 const action_attempt = @import("action_attempt.zig");
 const bash = @import("bash.zig");
 const bash_lanes = @import("bash_lanes.zig");
+const change_ring = @import("change_ring.zig");
 const codecs = @import("codecs.zig");
 const execution = @import("execution.zig");
 const credential_queue = @import("credential_queue.zig");
@@ -265,13 +266,9 @@ const Run = struct {
         return self.slots.count(.bash_preparing) < store_module.cohort_max;
     }
 
-    fn modelPreparationOpen(self: *const Run) bool {
-        return self.slots.count(.model_preparing) == 0 and self.slots.count(.model_authenticating) == 0;
-    }
-
     fn requestStart(self: *Run, preparation: *model_adapter.Preparation) ?store_module.HistoricalStart {
-        if (!self.modelPreparationOpen()) return null;
-        return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&self.history_memos) };
+        if (self.slots.count(.model_preparing) != 0 or self.slots.count(.model_authenticating) != 0) return null;
+        return startOf(self, preparation);
     }
 
     const BashOffer = union(enum) {
@@ -640,6 +637,8 @@ const bash_labels: action_attempt.Labels = .{
 const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
+    queued: bool = false,
+    session: change_ring.Id = undefined,
     watch: ?store_module.Watch = null,
     purpose: ?store_module.ModelOperationKind = null,
     decoded: store_module.ModelOperationKind = .assistant_response,
@@ -920,7 +919,7 @@ fn checkSharedPreparation(
     var model_slot: ?store_module.AttemptBinding = null;
     var bash_slot: ?store_module.ActionAttemptBinding = null;
     for (slots) |*entry| switch (entry.slot) {
-        .model_preparing => |*active| {
+        .model_preparing => |*active| if (!active.queued) {
             if (model_slot != null) return error.PreparationOwnershipMismatch;
             model_slot = active.binding;
         },
@@ -1496,7 +1495,7 @@ const NativeTurn = struct {
     }
 
     pub fn modelPreparationOpen(self: *const NativeTurn) bool {
-        return self.run.modelPreparationOpen();
+        return modelRefillOpen(self.run.slots.count(.model_preparing) + self.run.slots.count(.model_authenticating), queuedModels(self.run));
     }
 
     pub fn workInFlight(self: *const NativeTurn) bool {
@@ -1516,20 +1515,24 @@ const NativeTurn = struct {
         return runsBash(&self.run.slots) or self.mcp.any() or self.run.mcp_tools.first != null or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
     }
 
-    pub noinline fn applyOwedStops(self: *NativeTurn) error{Fence}!bool {
-        var drain: execution_turn.StopDrain = .{};
-        while (true) {
-            const owed = self.run.shared.store.nextOwedStop() catch |err| {
-                self.run.shared.lifecycle.fenceDispatch("owed stop read", err);
-                self.fenced = true;
-                return error.Fence;
-            };
-            if (!drain.take(if (owed) |*found| found.inbox_id else null)) return drain.progressed();
-            if (runOwedStop(self.run, &owed.?) != .admitted) {
-                self.fenced = true;
-                return error.Fence;
-            }
+    pub noinline fn deliverOnePeerMessage(self: *NativeTurn) error{Fence}!bool {
+        const store = self.run.shared.store;
+        const mail = (store.nextDelivery() catch |err| return self.deliveryFailure(err)) orelse return false;
+        const faults = self.run.shared.probes.storeFaults(.action_result);
+        switch (mail.row.kind) {
+            .stop => switch (store.receiveStop(&mail, faults)) {
+                .applied => self.run.shared.lifecycle.noteControlsChanged(),
+                .replayed, .gone => {},
+                .conflict, .infrastructure_failure => return self.deliveryFailure(error.CanonicalStoreFailure),
+            },
         }
+        return store.acknowledgeDelivery(&mail, faults) catch |err| self.deliveryFailure(err);
+    }
+
+    fn deliveryFailure(self: *NativeTurn, err: anyerror) error{Fence} {
+        self.run.shared.lifecycle.fenceDispatch("Session delivery", err);
+        self.fenced = true;
+        return error.Fence;
     }
 
     pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
@@ -2182,7 +2185,7 @@ fn cancelSupersededTransfers(run: *Run, workspace: *Workspace) void {
                 };
                 const control = superseded orelse continue;
                 run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.binding);
-                workspace.model_preparation.cancel();
+                if (!active.queued) workspace.model_preparation.cancel();
                 finishCustodyNow(run, slot);
             },
             .model_authenticating => |*active| {
@@ -2489,20 +2492,6 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
             return .retry_later;
         },
     }
-}
-
-noinline fn runOwedStop(run: *Run, owed: *const store_module.OwedStop) execution_turn.Admission {
-    var command: protocol.SessionStopCommand = .{ .key = owed.key };
-    command.session.set(owed.session.slice()) catch unreachable;
-    switch (run.shared.store.stopOwedSession(&command, run.shared.probes.storeFaults(.action_result))) {
-        .accepted, .rejected, .conflict => {},
-        .infrastructure_failure => {
-            run.shared.lifecycle.fenceDispatch("owed stop", error.CanonicalStoreFailure);
-            return .retry_later;
-        },
-    }
-    run.shared.lifecycle.noteControlsChanged();
-    return .admitted;
 }
 
 noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execution_turn.Admission {
@@ -3286,31 +3275,35 @@ fn admitNewAttempt(
         return .no_work;
     }
     if (pending.pending() and !pending.pendingReady()) return .progress;
-    if (!coverNextCall(run)) return .retry_later;
-    const token = run.custody.reserve() orelse return .no_work;
+    const lanes = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating));
+    var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
+    var width: usize = 0;
+    while (width < lanes) : (width += 1) {
+        if (!coverNextCall(run)) break;
+        tokens[width] = run.custody.reserve() orelse break;
+    }
+    if (width == 0) return if (lanes != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
+    startOldestModel(run, preparation);
     const start = run.requestStart(preparation);
-    std.debug.assert(start == null or run.modelPreparationOpen());
-    const progress = run.shared.store.admitModelAttemptStep(kind, faults, start, pending) catch |err| {
-        run.custody.releaseUnused(token) catch unreachable;
+    var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
+    const admitted = run.shared.store.admitModels(kind, faults, start, pending, admissions[0..width]) catch |err| {
+        for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
         return .retry_later;
     };
-    var admission = switch (progress) {
-        .progress => {
-            run.custody.releaseUnused(token) catch unreachable;
-            return .progress;
-        },
-        .done => |admitted| admitted orelse {
-            run.custody.releaseUnused(token) catch unreachable;
-            return .no_work;
-        },
-    };
-    if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
-    return beginAdmittedAttempt(run, token, &admission, preparation);
+    for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
+    if (admitted == 0) return if (pending.pending()) .progress else .no_work;
+    if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admissions[0].permit.binding, sample.*);
+    for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation);
+    return .admitted;
+}
+
+fn startOf(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
+    return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&run.history_memos) };
 }
 
 fn admitRetryAttempt(
@@ -3350,7 +3343,69 @@ fn beginAdmittedAttempt(
         return .admitted;
     };
     slot.model_preparing.watch = admission.watch;
-    if (!started) preparation.page.open(binding);
+    if (!started) {
+        slot.model_preparing.queued = true;
+        slot.model_preparing.session = admission.session;
+        startOldestModel(run, preparation);
+        return .admitted;
+    }
+    initModelPreparation(run, slot, binding, preparation);
+    return .admitted;
+}
+
+const model_refill = store_module.cohort_max / 4;
+
+fn modelRefillOpen(held: usize, queued: usize) bool {
+    const free = store_module.cohort_max -| held;
+    return free != 0 and (queued == 0 or free >= model_refill);
+}
+
+test "model admission refills in groups while calls are queued, and at once when the engine would starve" {
+    const max = store_module.cohort_max;
+    const cases = .{
+        .{ .held = 0, .queued = 0, .open = true },
+        .{ .held = 1, .queued = 0, .open = true },
+        .{ .held = max - 1, .queued = 0, .open = true },
+        .{ .held = max, .queued = 0, .open = false },
+        .{ .held = max, .queued = max - 1, .open = false },
+        .{ .held = max - 1, .queued = 1, .open = false },
+        .{ .held = max - model_refill + 1, .queued = 3, .open = false },
+        .{ .held = max - model_refill, .queued = 3, .open = true },
+        .{ .held = 1, .queued = 1, .open = true },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(case.open, modelRefillOpen(case.held, case.queued));
+}
+
+fn queuedModels(run: *Run) usize {
+    var count: usize = 0;
+    var walk = run.slots.each(.model_preparing);
+    while (walk.next()) |slot| count += @intFromBool(slot.model_preparing.queued);
+    return count;
+}
+
+fn modelEngineIdle(run: *Run) bool {
+    return startedModel(run) == null and run.slots.count(.model_authenticating) == 0;
+}
+
+fn startedModel(run: *Run) ?*ExecutionSlot {
+    var walk = run.slots.each(.model_preparing);
+    while (walk.next()) |slot| if (!slot.model_preparing.queued) return slot;
+    return null;
+}
+
+fn startOldestModel(run: *Run, preparation: *model_adapter.Preparation) void {
+    if (!modelEngineIdle(run)) return;
+    var walk = run.slots.each(.model_preparing);
+    const slot = walk.next() orelse return;
+    std.debug.assert(slot.model_preparing.queued);
+    slot.model_preparing.queued = false;
+    const binding = slot.model_preparing.binding;
+    preparation.page.open(binding);
+    startOf(run, preparation).resumeFor(&slot.model_preparing.session);
+    initModelPreparation(run, slot, binding, preparation);
+}
+
+fn initModelPreparation(run: *Run, slot: *ExecutionSlot, binding: store_module.AttemptBinding, preparation: *model_adapter.Preparation) void {
     var retained_scratch: ?named_scratch.Owner = null;
     preparation.init(
         run.shared.io,
@@ -3362,10 +3417,9 @@ fn beginAdmittedAttempt(
         &retained_scratch,
     ) catch |err| {
         finishModelPreparationFailure(run, slot, slot.model_preparing, err, retained_scratch);
-        return .admitted;
+        return;
     };
     run.shared.probes.traceOperation("preparation_started", binding);
-    return .admitted;
 }
 
 fn advanceModelPreparation(
@@ -3380,7 +3434,11 @@ fn advanceModelPreparation(
         if (advanceCredentialWork(run, reactor.?, worker, &preparation.request, listings)) return true;
         if (run.slots.count(.model_authenticating) != 0) return false;
     }
-    const slot = run.slots.first(.model_preparing) orelse return false;
+    const slot = startedModel(run) orelse {
+        if (run.slots.count(.model_preparing) == 0 or run.slots.count(.model_authenticating) != 0) return false;
+        startOldestModel(run, preparation);
+        return true;
+    };
     var owner = slot.model_preparing;
     if (execution.modelDecision(.{ .preparing = .{ .launch_allowed = run.shared.lifecycle.launchAllowed() } }) == .abandon) {
         preparation.cancel();
@@ -4235,7 +4293,7 @@ fn releaseSlots(run: *Run, workspace: *Workspace, why: Release) void {
         switch (slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync)) {
             .keep => {},
             .cancel_preparation => {
-                workspace.model_preparation.cancel();
+                if (!slot.model_preparing.queued) workspace.model_preparation.cancel();
                 finishCustodyNow(run, slot);
             },
             .flag_cancelled => switch (slot.*) {
@@ -6104,6 +6162,31 @@ test "no-work admission restores only its temporary custody reservation" {
     }
 }
 
+test "stop delivery fences dispatch on a conflicting receipt and still fences after restart" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    const case: store_module.testing.Case = .{ .engine = .sqlite };
+    try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    _ = try store_module.testingConflictingStop(&storage);
+    try expectDeliveryFence(&storage);
+    try storage.close();
+    try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    try expectDeliveryFence(&storage);
+}
+
+fn expectDeliveryFence(storage: *store_module.Store) !void {
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined, .fenced = false };
+    try std.testing.expectError(error.Fence, native.deliverOnePeerMessage());
+    try std.testing.expect(native.fenced);
+    try std.testing.expect(!host.lifecycle.launchAllowed());
+}
+
 test "failed admission releases its reservation and fences the Store and dispatch" {
     const Kind = enum { bash, retry, message, tool_continuation };
     inline for (std.meta.tags(Kind)) |kind| {
@@ -6225,6 +6308,103 @@ test "failed admission releases its reservation and fences the Store and dispatc
             try std.testing.expectEqual(baseline, execution_state.custody.occupied());
         }
     }
+}
+
+test "while a call prepares, one admission queues every ready chat without a request start, and the next admission starts the oldest queued call before any newcomer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
+    const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
+    var storage: store_module.Store = undefined;
+    try store_module.opening.open(&storage, std.testing.io, database, root);
+    defer storage.close() catch unreachable;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
+    defer directory.close(std.testing.io);
+    const workspace = workspace_buffer[0..try directory.realPath(std.testing.io, &workspace_buffer)];
+    for (0..2) |i| {
+        var name: [32]u8 = undefined;
+        var command: wire_request.ConfigureCommand = .{};
+        try command.key.set(try std.fmt.bufPrint(&name, "queued-config-{d}", .{i}));
+        command.configuration.workspace.state = .value;
+        try command.configuration.workspace.value.set(workspace);
+        command.configuration.provider.state = .value;
+        try command.configuration.provider.value.set("codex");
+        command.configuration.model.state = .value;
+        try command.configuration.model.value.set("model-a");
+        command.configuration.permission_mode.state = .value;
+        try command.configuration.permission_mode.value.set("bypass");
+        command.configuration.reasoning_effort.state = .explicit_null;
+        const configured = try storage.configure(&command, .{});
+        try std.testing.expect(configured == .accepted);
+        const file = try tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "queued-message-{d}", .{i}), .{ .read = true });
+        try file.writeStreamingAll(std.testing.io, "hello");
+        try file.sync(std.testing.io);
+        var message: wire_request.MessageCommand = .{};
+        try message.key.set(try std.fmt.bufPrint(&name, "queued-key-{d}", .{i}));
+        message.session = configured.accepted.session;
+        message.text = .{ .state = .value, .file = file, .length = 5, .digest = protocol.contentDigest("hello") };
+        defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+        try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
+    }
+
+    var paths: platform.Paths = .{};
+    try paths.scratch.set(root);
+    var lease = platform.StoreLease{ .io = std.testing.io, .paths = paths, .store_dir = undefined, .lock_file = undefined };
+    var records: [4]execution.CustodyRecord = @splat(.{});
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, &lease);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
+    run.scratch_budget = .{ .used = &host.scratch_used, .limit = 1024 * 1024 };
+    var slots_entries: [4]SlotTable.Entry = undefined;
+    run.slots = testSlots(&slots_entries, &.{ .free, .free, .free, .free });
+    var work: [4]BashWork = undefined;
+    run.bash_work = .fixed(&work);
+    var places: [4]bash_paths.Places = undefined;
+    run.bash_places = .fixed(&places);
+    var memo_entries: [4]model_adapter.HistoryMemos.Entry = undefined;
+    run.history_memos = .of(&memo_entries, "");
+    defer run.history_memos.deinit(std.testing.io);
+    const preparing = execution_state.custody.reserve().?;
+    var permit = store_module.DispatchPermit{ .binding = .{ .turn_id = 17, .operation_id = 23, .attempt_ordinal = 2 } };
+    const preparing_binding = try execution_state.custody.attach(preparing, &permit);
+    run.slots.set(run.slots.at(preparing.index), .{ .model_preparing = .{ .token = preparing, .binding = preparing_binding } });
+    try std.testing.expect(!modelEngineIdle(&run));
+    _ = try storage.dispatchWork(false, run.dispatchCapacity());
+
+    var model_preparation: model_adapter.Preparation = undefined;
+    var admission_preparation: store_module.ModelAdmissionPreparation = undefined;
+    admission_preparation.init();
+    defer admission_preparation.deinit();
+    try std.testing.expectEqual(execution_turn.Admission.admitted, admitNewAttempt(&run, .message, &model_preparation, &admission_preparation));
+    try std.testing.expectEqual(@as(usize, 3), run.slots.count(.model_preparing));
+    try std.testing.expectEqual(run.slots.at(preparing.index), startedModel(&run).?);
+    var queued: [2]store_module.AttemptBinding = undefined;
+    var walk = run.slots.each(.model_preparing);
+    var found: usize = 0;
+    while (walk.next()) |slot| if (slot.model_preparing.queued) {
+        queued[found] = slot.model_preparing.binding;
+        found += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), found);
+    try std.testing.expect(queued[0].operation_id < queued[1].operation_id);
+
+    finishCustodyNow(&run, run.slots.at(preparing.index));
+    try std.testing.expect(modelEngineIdle(&run));
+    try std.testing.expectEqual(execution_turn.Admission.no_work, admitNewAttempt(&run, .message, &model_preparation, &admission_preparation));
+    const started = startedModel(&run) orelse return error.TestExpectedStart;
+    try std.testing.expectEqual(queued[0], started.model_preparing.binding);
+    try std.testing.expect(model_preparation.state.active);
+    try checkSharedPreparation(run.slots.entries(), &model_preparation, null);
+    startOldestModel(&run, &model_preparation);
+    try std.testing.expectEqual(started, startedModel(&run).?);
+    model_preparation.cancel();
+    for (run.slots.entries()) |*entry| if (entry.slot == .model_preparing) finishCustodyNow(&run, &entry.slot);
 }
 
 test "closed Bash delivery retains its payload with detached custody" {
@@ -6486,6 +6666,17 @@ test "preparing slots belong to their live preparations" {
     try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&empty, &preparation, null));
     try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&matched, null, null));
     try checkSharedPreparation(&empty, null, null);
+    var model_lanes = testEntries(3, .{
+        .{ .model_preparing = .{ .token = retoken, .binding = attached_a, .queued = true } },
+        .{ .model_preparing = .{ .token = retoken, .binding = attached_a } },
+        .{ .model_preparing = .{ .token = retoken, .binding = attached_a, .queued = true } },
+    });
+    try checkSharedPreparation(&model_lanes, &preparation, null);
+    model_lanes[0].slot.model_preparing.queued = false;
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &preparation, null));
+    for (&model_lanes) |*lane| lane.slot.model_preparing.queued = true;
+    try checkSharedPreparation(&model_lanes, null, null);
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &preparation, null));
 
     var bash_preparation = bash.Preparation{
         .scratch = .{ .io = std.testing.io, .path = root, .budget = undefined },

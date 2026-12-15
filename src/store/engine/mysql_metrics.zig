@@ -108,8 +108,8 @@ pub const Group = struct {
         }
     }
 
-    pub fn bind(self: *Group, comptime sql: []const u8) void {
-        if (comptime std.mem.startsWith(u8, sql, "INSERT INTO model_call(")) self.calls += 1;
+    pub fn bind(self: *Group, comptime sql: []const u8, rows: u64) void {
+        if (comptime std.mem.startsWith(u8, sql, "INSERT INTO model_call(")) self.calls += rows;
     }
 
     pub const Delivery = enum { separate, with_writes };
@@ -203,7 +203,7 @@ test "MySQL metrics include zero-call groups and distinguish overflow from a ful
     for ([_]usize{ 0, 1, 64, 65, 70 }) |calls| {
         var group: Group = .{};
         group.control(.begin);
-        for (0..calls) |_| group.bind("INSERT INTO model_call(operation_id) VALUES(?1)");
+        for (0..calls) |_| group.bind("INSERT INTO model_call(operation_id) VALUES(?1)", 1);
         group.sending(if (calls == 1) .with_writes else .separate);
         group.committed(&counters);
     }
@@ -215,6 +215,17 @@ test "MySQL metrics include zero-call groups and distinguish overflow from a ful
     try std.testing.expectEqual(2, counters.groups[65]);
 }
 
+test "MySQL metrics count every model call a set insert adds" {
+    var counters: Counters = .{};
+    var group: Group = .{};
+    group.control(.begin);
+    group.bind("INSERT INTO model_call(operation_id) SELECT k.id FROM @rows(?1) k", 16);
+    group.bind("INSERT INTO model_call_output(operation_id) SELECT k.id FROM @rows(?1) k", 16);
+    group.committed(&counters);
+    try std.testing.expectEqual(16, counters.calls);
+    try std.testing.expectEqual(1, counters.groups[16]);
+}
+
 test "MySQL metrics count only surviving model calls at confirmation across rollback and retry" {
     const call = "INSERT INTO model_call(operation_id) VALUES(?1)";
     for (std.enums.values(Group.Delivery)) |delivery| {
@@ -223,23 +234,23 @@ test "MySQL metrics count only surviving model calls at confirmation across roll
                 var counters: Counters = .{};
                 var group: Group = .{};
                 group.control(.begin);
-                group.bind("INSERT INTO model_call_output(operation_id) VALUES(?1)");
-                group.bind("UPDATE model_call SET attempt_ordinal=2");
+                group.bind("INSERT INTO model_call_output(operation_id) VALUES(?1)", 1);
+                group.bind("UPDATE model_call SET attempt_ordinal=2", 1);
                 group.sending(delivery);
                 group.committed(&counters);
                 if (retry) {
                     group.control(.begin);
-                    group.bind(call);
+                    group.bind(call, 1);
                     group.sending(.with_writes);
                     group.control(.rollback);
                 }
                 group.control(.begin);
-                group.bind(call);
+                group.bind(call, 1);
                 group.control(.savepoint);
-                group.bind(call);
+                group.bind(call, 1);
                 group.control(.release);
                 group.control(.savepoint);
-                group.bind(call);
+                group.bind(call, 1);
                 group.control(if (rollback) .rollback_to else .release);
                 group.sending(delivery);
                 try std.testing.expectEqual(1, counters.commits);

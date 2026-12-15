@@ -33,6 +33,19 @@ pub const overview: keymap.Keymap(overview_view.Action) = .init(.{
     .ctrl_end = null,
 });
 
+pub fn selectionKey(state: *const overview_view.State, press: keymap.Press) ?overview_view.Action {
+    if (press != .text or press.text.len != 1 or state.archive != .active or overview_view.searchOpen(state)) return null;
+    const key = std.ascii.toLower(press.text[0]);
+    if (key == ' ' and state.selection() == .session) return .toggle_row;
+    if (!state.hasMarks()) return null;
+    return switch (key) {
+        'a' => .bulk_archive,
+        'p' => .bulk_pin,
+        'x' => .bulk_stop,
+        else => null,
+    };
+}
+
 pub const search: keymap.Keymap(overview_search.Action) = blk: {
     var map: keymap.Keymap(overview_search.Action) = .{ .meanings = .initFill(null) };
     for ([_]struct { keymap.Key, overview_search.Action }{ .{ .up, .previous }, .{ .down, .next }, .{ .alt_up, .previous }, .{ .alt_down, .next }, .{ .ctrl_r, .refresh } }) |pair| map.meanings.set(pair[0], pair[1]);
