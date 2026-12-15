@@ -54,8 +54,13 @@ pub const ReadySet = struct {
     lanes: [lane_count]Vec(Entry) = @splat(Vec(Entry){}),
     retrying_ids: Vec(Id) = .{},
     retries: Vec(Waiting) = .{},
+    arrival: u64 = 0,
 
     pub const empty: ReadySet = .{};
+
+    pub fn arrive(set: *ReadySet) void {
+        set.arrival += 1;
+    }
 
     pub fn deinit(set: *ReadySet, gpa: std.mem.Allocator) void {
         set.deinitSlots(gpa);
@@ -97,11 +102,14 @@ pub const ReadySet = struct {
         retries.apply(session);
         waits.apply();
 
-        if (existing) |slot| set.unindexRow(&set.slots.items[slot].row, slot);
+        const kept: ?*const Slot = if (existing) |slot| &set.slots.items[slot] else null;
+        const since = if (next) |*r| set.arrivals(r, kept) else undefined;
+        if (existing) |slot| set.unindexRow(&set.slots.items[slot], slot);
         if (next) |r| {
             const slot = existing orelse set.claimSlot(session, at);
             set.slots.items[slot].row = r;
-            set.indexRow(&set.slots.items[slot].row, slot);
+            set.slots.items[slot].since = since;
+            set.indexRow(&set.slots.items[slot], slot);
         } else if (existing) |slot| {
             set.sessions.removeAt(at);
             set.slots.items[slot].row = .{ .provider = null };
@@ -288,19 +296,29 @@ pub const ReadySet = struct {
     }
 
     fn reserveRow(set: *ReadySet, gpa: std.mem.Allocator, row: *const Readiness) std.mem.Allocator.Error!void {
-        const targets = targetsOf(set, row, 0);
+        const targets = targetsOf(set, &.{ .session = undefined, .row = row.* }, 0);
         for (targets.items[0..targets.len]) |target| try target.vec.reserve(gpa, 1);
     }
 
-    fn indexRow(set: *ReadySet, row: *const Readiness, slot: u32) void {
-        const targets = targetsOf(set, row, slot);
+    fn arrivals(set: *ReadySet, row: *const Readiness, kept: ?*const Slot) [max_targets]u64 {
+        var since: [max_targets]u64 = @splat(set.arrival);
+        const old = kept orelse return since;
+        const before = targetKeys(&old.row);
+        for (targetKeys(row), before, &since, old.since) |key, held, *at, kept_at| {
+            if (key != null and key == held) at.* = kept_at;
+        }
+        return since;
+    }
+
+    fn indexRow(set: *ReadySet, held: *const Slot, slot: u32) void {
+        const targets = targetsOf(set, held, slot);
         for (targets.items[0..targets.len]) |target| {
             target.vec.insertAt(lowerEntry(target.vec.slice(), target.entry), target.entry);
         }
     }
 
-    fn unindexRow(set: *ReadySet, row: *const Readiness, slot: u32) void {
-        const targets = targetsOf(set, row, slot);
+    fn unindexRow(set: *ReadySet, held: *const Slot, slot: u32) void {
+        const targets = targetsOf(set, held, slot);
         for (targets.items[0..targets.len]) |target| {
             const at = lowerEntry(target.vec.slice(), target.entry);
             std.debug.assert(at < target.vec.len and entryOrder(target.vec.items[at], target.entry) == .eq);
@@ -382,9 +400,9 @@ const WaitingChange = struct {
     }
 };
 
-const Slot = struct { session: Id, row: Readiness };
+const Slot = struct { session: Id, row: Readiness, since: [max_targets]u64 = @splat(0) };
 const SessionSlot = struct { session: Id, slot: u32 };
-const Entry = struct { key: u64, slot: u32 };
+const Entry = struct { since: u64, key: u64, slot: u32 };
 
 const max_targets = model_count + 1 + lane_count;
 
@@ -400,16 +418,29 @@ const Targets = struct {
     }
 };
 
-fn targetsOf(set: *ReadySet, row: *const Readiness, slot: u32) Targets {
-    var targets: Targets = .{};
-    if (row.provider) |provider| {
-        for (std.enums.values(ModelKind)) |kind| {
-            if (modelKey(row, kind)) |key| targets.add(&set.models[@backingInt(kind)][provider], .{ .key = key, .slot = slot });
-        }
-    }
-    if (row.declined) |key| targets.add(&set.declined, .{ .key = key, .slot = slot });
+fn targetKeys(row: *const Readiness) [max_targets]?u64 {
+    var keys: [max_targets]?u64 = @splat(null);
+    if (row.provider != null) for (std.enums.values(ModelKind)) |kind| {
+        keys[@backingInt(kind)] = modelKey(row, kind);
+    };
+    keys[model_count] = row.declined;
     for (std.enums.values(Lane)) |lane| {
-        if (row.actions.get(lane)) |action| targets.add(&set.lanes[@backingInt(lane)], .{ .key = action.key, .slot = slot });
+        keys[model_count + 1 + @backingInt(lane)] = if (row.actions.get(lane)) |action| action.key else null;
+    }
+    return keys;
+}
+
+fn targetsOf(set: *ReadySet, held: *const Slot, slot: u32) Targets {
+    var targets: Targets = .{};
+    for (targetKeys(&held.row), held.since, 0..) |maybe, since, index| {
+        const key = maybe orelse continue;
+        const vec = if (index < model_count)
+            &set.models[index][held.row.provider.?]
+        else if (index == model_count)
+            &set.declined
+        else
+            &set.lanes[index - model_count - 1];
+        targets.add(vec, .{ .since = since, .key = key, .slot = slot });
     }
     return targets;
 }
@@ -423,6 +454,7 @@ fn modelKey(row: *const Readiness, kind: ModelKind) ?u64 {
 }
 
 fn entryOrder(a: Entry, b: Entry) std.math.Order {
+    if (a.since != b.since) return std.math.order(a.since, b.since);
     return switch (std.math.order(a.key, b.key)) {
         .eq => std.math.order(a.slot, b.slot),
         else => |order| order,
@@ -577,42 +609,66 @@ const Running = struct {
 
 const Model = struct {
     rows: [session_count]?Readiness = @splat(null),
+    since: [session_count][max_targets]u64 = @splat(@splat(0)),
+    arrival: u64 = 0,
+
+    fn apply(model: *Model, index: usize, row: ?Readiness) void {
+        const next = normalized(row);
+        if (next) |*r| {
+            const before: ?[max_targets]?u64 = if (model.rows[index]) |*old| targetKeys(old) else null;
+            for (targetKeys(r), &model.since[index], 0..) |key, *since, target| {
+                if (key == null or before == null or before.?[target] != key) since.* = model.arrival;
+            }
+        }
+        model.rows[index] = next;
+    }
+
+    fn earlier(model: *const Model, index: usize, target: usize, key: u64, best: anytype) bool {
+        const found = best orelse return true;
+        const held = model.since[found.index][found.target];
+        const since = model.since[index][target];
+        return since < held or (since == held and key < found.key);
+    }
 
     fn pickModel(model: *const Model, kind: ModelKind, admitted: Providers) ?Pick {
-        var best: ?Pick = null;
+        var best: ?struct { index: usize, target: usize, key: u64 } = null;
         for (model.rows, 0..) |maybe, index| {
             const row = maybe orelse continue;
             const provider = row.provider orelse continue;
             if (!admitted.isSet(provider)) continue;
             const key = modelKey(&row, kind) orelse continue;
-            if (best == null or key < best.?.key) best = .{ .session = sessionId(index), .key = key };
+            if (model.earlier(index, @backingInt(kind), key, best)) best = .{ .index = index, .target = @backingInt(kind), .key = key };
         }
-        return best;
+        const found = best orelse return null;
+        return .{ .session = sessionId(found.index), .key = found.key };
     }
 
     fn pickDeclined(model: *const Model) ?Pick {
-        var best: ?Pick = null;
+        var best: ?struct { index: usize, target: usize, key: u64 } = null;
         for (model.rows, 0..) |maybe, index| {
             const row = maybe orelse continue;
             const key = row.declined orelse continue;
-            if (best == null or key < best.?.key) best = .{ .session = sessionId(index), .key = key };
+            if (model.earlier(index, model_count, key, best)) best = .{ .index = index, .target = model_count, .key = key };
         }
-        return best;
+        const found = best orelse return null;
+        return .{ .session = sessionId(found.index), .key = found.key };
     }
 
     fn pickAction(model: *const Model, open: Lanes) ?ActionPick {
-        var best: ?ActionPick = null;
+        var best: ?struct { index: usize, target: usize, key: u64, lane: Lane, gone: bool } = null;
         for (model.rows, 0..) |maybe, index| {
             const row = maybe orelse continue;
             for (std.enums.values(Lane)) |lane| {
                 if (!open.contains(lane)) continue;
                 const action = row.actions.get(lane) orelse continue;
-                if (best == null or action.key < best.?.key) {
-                    best = .{ .session = sessionId(index), .key = action.key, .lane = lane, .gone = action.gone };
+                const target = model_count + 1 + @as(usize, @backingInt(lane));
+                if (model.earlier(index, target, action.key, best)) {
+                    best = .{ .index = index, .target = target, .key = action.key, .lane = lane, .gone = action.gone };
                 }
             }
         }
-        return best;
+        const found = best orelse return null;
+        return .{ .session = sessionId(found.index), .key = found.key, .lane = found.lane, .gone = found.gone };
     }
 
     fn pickOldest(model: *const Model, lane: Lane, into: []ActionPick) []ActionPick {
@@ -778,12 +834,15 @@ test "ready_set picks match a brute-force model over random applies" {
     for (0..operations) |_| {
         if (rng.chance(2)) {
             set.clear();
-            model = .{};
+            model = .{ .arrival = model.arrival };
+        } else if (rng.chance(20)) {
+            set.arrive();
+            model.arrival += 1;
         } else {
             const index: usize = @intCast(rng.below(session_count));
             const row = randomRow(&rng);
             try set.apply(std.testing.allocator, sessionId(index), row);
-            model.rows[index] = normalized(row);
+            model.apply(index, row);
         }
         try expectSameState(&set, &model, &rng);
     }
@@ -808,7 +867,7 @@ test "ready_set apply leaves the picks unchanged when an allocation fails" {
             };
             break;
         }
-        model.rows[index] = normalized(row);
+        model.apply(index, row);
         try expectSameState(&set, &model, &rng);
     }
 }
@@ -853,4 +912,28 @@ test "ready_set counts each chat ready for a model call once, whichever kinds na
         total += case.ready;
     }
     try std.testing.expectEqual(total, set.modelsReady());
+}
+
+test "ready_set admits the continuation that became ready first, whatever its operation id" {
+    const Step = struct { arrive: bool, session: u8, continuation: ?u64 };
+    const Case = struct { steps: []const Step, order: []const u8 };
+    const cases = [_]Case{
+        .{ .steps = &.{ .{ .arrive = true, .session = 1, .continuation = 90 }, .{ .arrive = true, .session = 2, .continuation = 10 } }, .order = &.{ 1, 2 } },
+        .{ .steps = &.{ .{ .arrive = true, .session = 1, .continuation = 90 }, .{ .arrive = false, .session = 2, .continuation = 10 } }, .order = &.{ 2, 1 } },
+        .{ .steps = &.{ .{ .arrive = true, .session = 1, .continuation = 90 }, .{ .arrive = true, .session = 2, .continuation = 10 }, .{ .arrive = true, .session = 1, .continuation = 90 } }, .order = &.{ 1, 2 } },
+        .{ .steps = &.{ .{ .arrive = true, .session = 1, .continuation = 90 }, .{ .arrive = true, .session = 2, .continuation = 10 }, .{ .arrive = true, .session = 1, .continuation = 91 } }, .order = &.{ 2, 1 } },
+        .{ .steps = &.{ .{ .arrive = true, .session = 1, .continuation = 90 }, .{ .arrive = true, .session = 1, .continuation = null }, .{ .arrive = true, .session = 2, .continuation = 10 }, .{ .arrive = true, .session = 1, .continuation = 90 } }, .order = &.{ 2, 1 } },
+    };
+    for (cases) |case| {
+        var set: ReadySet = .empty;
+        defer set.deinit(std.testing.allocator);
+        for (case.steps) |step| {
+            if (step.arrive) set.arrive();
+            try set.apply(std.testing.allocator, sessionId(step.session), .{ .provider = 0, .continuation = step.continuation });
+        }
+        var picks: [4]Pick = undefined;
+        const oldest = set.oldestModels(.continuation, Providers.full, &picks);
+        try std.testing.expectEqual(case.order.len, oldest.len);
+        for (case.order, oldest) |session, pick| try std.testing.expectEqualSlices(u8, &sessionId(session), &pick.session);
+    }
 }
