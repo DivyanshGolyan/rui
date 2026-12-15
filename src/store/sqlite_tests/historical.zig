@@ -790,6 +790,23 @@ test "a prefix seal on a full disk answers CanonicalStorageFull and fences" {
     try std.testing.expect(storage.isFenced());
 }
 
+test "a prefix seal write that fails for another reason fences" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const attempt = try TestingAttempt.admit(&storage, &tmp);
+    var view: TestingPage = undefined;
+    view.open(&storage, attempt.binding);
+    defer view.close();
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try view.settings(&settings);
+    try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER seal_refused BEFORE UPDATE OF prefix_seal ON main.session_state BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    try std.testing.expectError(error.StatementFailed, view.recordPrefixSeal(&TestingAttempt.seal));
+    try std.testing.expect(storage.isFenced());
+}
+
 test "a prefix seal for an Attempt that is no longer current answers StaleAttemptBinding and keeps the saved seal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

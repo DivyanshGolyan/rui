@@ -2897,11 +2897,15 @@ pub const Store = struct {
     }
 
     fn recordPrefixSealHeld(self: *Store, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
-        const T = historical_domain.RecordSeal;
         const entry = try enter(self, .none);
         defer entry.release();
+        return entry.finish(error{StaleAttemptBinding}, recordSealPlanned(&entry, binding, session, seal));
+    }
+
+    fn recordSealPlanned(entry: *const Entry, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
+        const T = historical_domain.RecordSeal;
         var answers: [1]transition.Plan(T).Answer = undefined;
-        _ = try entry.finish(error{}, transition.Plan(T).run(&entry, &.{T.of(binding, session.ref, seal)}, &answers, .{}));
+        _ = try transition.Plan(T).run(entry, &.{T.of(binding, session.ref, seal)}, &answers, .{});
         return switch (answers[0].verdict) {
             .committed => {},
             .declined, .gone => error.StaleAttemptBinding,

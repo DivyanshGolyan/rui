@@ -302,6 +302,7 @@ test "every Attempt write reads a gone Session or revision as a stale binding wi
     const deletions = [_]Deletion{
         .{ .sql = "DELETE FROM session_revision", .stale = &.{.success} },
         .{ .sql = "DELETE FROM session", .stale = &.{ .success, .failure, .auth_refresh_claim, .prefix_seal } },
+        .{ .sql = "DELETE FROM session_state", .stale = &.{.prefix_seal} },
     };
     const fingerprint = struct {
         fn of(storage: *Store) ![4]u64 {
