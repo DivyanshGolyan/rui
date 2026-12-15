@@ -289,6 +289,7 @@ fn keyIs(kept: ?RetryKey, key: RetryKey) bool {
 
 pub fn run(state: *State, context: anytype) Outcome {
     if (context.redoPending() and !context.redoLostPass()) return .terminate;
+    if (state.held_passes + 1 >= max_group_passes and !context.closeAtWrite()) return .terminate;
     const outcome = pass(state, context);
     const end = groupEnd(.{
         .progressed = outcome == .continue_immediately,
@@ -388,6 +389,7 @@ const Recording = struct {
     ending: bool = false,
     redos: usize = 0,
     closes: usize = 0,
+    close_arms: usize = 0,
     now_ns: i96 = 0,
     auto_advance: i96 = 1,
     hint: bool = false,
@@ -558,6 +560,11 @@ const Recording = struct {
 
     fn executionEnding(self: *const Recording) bool {
         return self.ending;
+    }
+
+    fn closeAtWrite(self: *Recording) bool {
+        self.close_arms += 1;
+        return !self.close_fence;
     }
 
     fn closePass(self: *Recording, _: PassEnd) bool {
@@ -821,7 +828,9 @@ test "busy passes share one group up to the cap, and the first idle or ending pa
     var state: State = .{};
     for (1..max_group_passes) |_| try std.testing.expectEqual(Outcome.continue_immediately, run(&state, &context));
     try std.testing.expectEqual(@as(usize, 0), context.closes);
+    try std.testing.expectEqual(@as(usize, 0), context.close_arms);
     _ = run(&state, &context);
+    try std.testing.expectEqual(@as(usize, 1), context.close_arms);
     try std.testing.expectEqual(@as(usize, 1), context.closes);
     _ = run(&state, &context);
     context.ending = true;

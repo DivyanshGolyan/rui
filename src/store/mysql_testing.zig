@@ -1545,6 +1545,33 @@ test "store.mysql live a lone write whose COMMIT no longer fits after its guarde
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000406", .{}));
 }
 
+test "store.mysql live a pass that closes its group at its next write sends that write with the group's COMMIT, and its later writes start the next group" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const queries = &storage.engine.mysql.state.connection.queries;
+    try storage.queue().write(insertHeld, .{ &storage, 9000420 });
+    try std.testing.expect(storage.engine.mysql.inTransaction());
+    try storage.closeAtWrite();
+    const before = queries.*;
+    try storage.queue().write(insertTouching, .{ &storage, 9000421, 9000420 });
+    try std.testing.expectEqual(before + 1, queries.*);
+    try std.testing.expect(!storage.engine.mysql.inTransaction());
+    try std.testing.expectEqual(@as(u64, 2), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000420, 9000421)", .{}));
+    try storage.queue().write(insertHeld, .{ &storage, 9000422 });
+    try std.testing.expect(storage.engine.mysql.inTransaction());
+    try storage.closePass(.cap);
+    try std.testing.expect(storage.engine.mysql.inTransaction());
+    try storage.closePass(.idle);
+    try std.testing.expect(!storage.engine.mysql.inTransaction());
+    try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000422", .{}));
+    try std.testing.expect(!storage.isFenced());
+}
+
 test "store.mysql live a lone write saved with every answer lost still counts as a change" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

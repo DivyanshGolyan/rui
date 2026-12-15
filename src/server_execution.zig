@@ -1464,6 +1464,15 @@ const NativeTurn = struct {
         return self.run.shared.lifecycle.executionEnding();
     }
 
+    pub fn closeAtWrite(self: *NativeTurn) bool {
+        self.run.shared.store.closeAtWrite() catch |err| {
+            self.fenced = true;
+            self.run.shared.lifecycle.fenceDispatch("pass group close", err);
+            return false;
+        };
+        return true;
+    }
+
     pub fn closePass(self: *NativeTurn, reason: execution_turn.PassEnd) bool {
         self.run.shared.store.closePass(reason) catch |err| {
             if (self.run.shared.store.redoPending()) return true;

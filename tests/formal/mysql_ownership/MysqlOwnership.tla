@@ -240,6 +240,22 @@ HostCommitsGroup(h) ==
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
                    conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
+(* With GuardsInSql, a group whose end is known before its last Access     *)
+(* writes (the loop's capped pass, `closesAtWrite`) sends that Access's    *)
+(* writes with the group's fence and COMMIT as one message.                *)
+HostCommitsGroupWithWrites(h) ==
+    /\ GuardsInSql
+    /\ pc[h] = "ready" /\ batch[h] <= Work[h] /\ conn[h] # None
+    /\ gfrom[h] # None /\ outlived[h] /\ ~rerun[h]
+    /\ sess' = [sess EXCEPT ![conn[h]].msg =
+                  [k |-> "last", f |-> batch[h], t |-> batch[h],
+                   e |-> epoch[h], c |-> seq[h], h |-> h]]
+    /\ gto' = [gto EXCEPT ![h] = batch[h]]
+    /\ batch' = [batch EXCEPT ![h] = batch[h] + 1]
+    /\ pc' = [pc EXCEPT ![h] = "committing"]
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
+                   conn, held, gfrom, outlived, rerun, outcome, losses>>
+
 (* The server runs a message it holds, whether or not anyone still reads     *)
 (* the answer. Writes open the transaction or add to it. The fence waits for *)
 (* another session's failed fence to end, and when it fails it stops the    *)
@@ -251,7 +267,7 @@ ServerRuns(s) ==
         fenceHolds == /\ BreakFenceEpoch \/ m.e = dbEpoch
                       /\ m.c = dbSeq
         from == IF m.k = "whole" THEN m.f ELSE t.from
-        to == IF m.k = "whole" THEN m.t ELSE t.to
+        to == IF m.k \in {"whole", "last"} THEN m.t ELSE t.to
         h == IF m.k = "whole" THEN m.h ELSE t.h
     IN /\ sess[s].alive /\ m.k # "none"
        /\ CASE m.k = "writes" /\ ~t.open ->
@@ -271,7 +287,7 @@ ServerRuns(s) ==
                  /\ sess' = [sess EXCEPT ![s].txn = NoTxn]
                  /\ log' = LogGroup(log, t.h, t.from, t.to, t.e, dbEpoch)
                  /\ UNCHANGED dbSeq
-            [] m.k = "whole" \/ (m.k = "commit" /\ t.open) ->
+            [] m.k = "whole" \/ (m.k \in {"commit", "last"} /\ t.open) ->
                  /\ ~RowHeld(s)
                  /\ IF fenceHolds
                     THEN /\ dbSeq' = dbSeq + 1
@@ -293,10 +309,13 @@ ServerRuns(s) ==
 (* anything else on that session.                                          *)
 ServerRefuses(s) ==
     LET m == sess[s].msg
-    IN /\ GuardsInSql /\ sess[s].alive /\ m.k = "whole" /\ ~sess[s].txn.open
+        t == sess[s].txn
+    IN /\ GuardsInSql /\ sess[s].alive
+       /\ \/ m.k = "whole" /\ ~t.open
+          \/ m.k = "last" /\ t.open
        /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "refused",
                        ![s].txn = [open |-> TRUE, row |-> FALSE, h |-> m.h, e |-> m.e,
-                                   from |-> m.f, to |-> m.t]]
+                                   from |-> IF t.open THEN t.from ELSE m.f, to |-> m.t]]
        /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, pc, mode, epoch, seq, conn,
                       held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
@@ -509,7 +528,7 @@ Next ==
     \/ \E h \in Hosts :
           \/ HostOpens(h) \/ HostRefused(h) \/ HostSendsBatch(h)
           \/ HostWritesAccess(h) \/ HostResends(h) \/ HostWrote(h)
-          \/ HostHolds(h) \/ HostCommitsGroup(h)
+          \/ HostHolds(h) \/ HostCommitsGroup(h) \/ HostCommitsGroupWithWrites(h)
           \/ HostCommitted(h) \/ HostFenceFailed(h) \/ HostLosesConnection(h)
           \/ HostReclaimReads(h) \/ HostReclaimsLock(h) \/ HostLockTimesOut(h)
           \/ HostLosesReclaim(h) \/ HostCloses(h)

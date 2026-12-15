@@ -56,12 +56,12 @@ pub fn begin(s: State) Step {
 }
 pub const CommitDecision = union(enum) { step: Step, unreachable_phase };
 pub fn commitNeedsTransaction(s: State) bool {
-    return s == .first;
+    return s == .first or s == .open;
 }
 pub fn commitDecision(s: State, in_transaction: bool) CommitDecision {
     return switch (s) {
         .first => .{ .step = .{ .before = s, .control = null, .then = if (in_transaction) .{ .open = .{ .savepoint = false, .outlived = false } } else .saved, .failed = s } },
-        .open => |o| .{ .step = .{ .before = s, .control = .release, .then = opened(o), .failed = s } },
+        .open => |o| .{ .step = if (in_transaction) .{ .before = s, .control = .release, .then = opened(o), .failed = s } else .{ .before = s, .control = null, .then = .saved, .failed = s } },
         .none => .{ .step = .{ .before = s, .control = .commit, .then = s, .failed = s, .reset_identities = true } },
         .ready, .saved, .lost => .unreachable_phase,
     };
@@ -213,6 +213,7 @@ pub const Group = struct {
     bytes: u64,
     announcements: u8,
     alone: bool = false,
+    closing: bool = false,
 };
 pub const group_bytes_cap: u64 = 4 * 1024 * 1024;
 pub const CommitCause = enum(u8) {
@@ -242,12 +243,17 @@ pub fn barrier(g: Group) ?CommitCause {
     if (g.observed) return .observed_write;
     if (g.foreign_waiting) return .waiting_writer;
     if (g.alone) return .alone;
+    if (g.closing) return .pass_cap;
     if (g.announcements != 0) return .announcement;
     if (g.bytes >= group_bytes_cap) return .byte_cap;
     return null;
 }
 pub fn maybeCommitsWithWrites(s: State, engine_armed: bool) bool {
-    return engine_armed and s == .first;
+    return switch (s) {
+        .first => engine_armed,
+        .open => |o| o.outlived,
+        else => false,
+    };
 }
 pub fn commitsWithWrites(s: State, engine_armed: bool, g: Group) bool {
     return maybeCommitsWithWrites(s, engine_armed) and !g.foreign_waiting and barrier(g) != null;
@@ -415,8 +421,9 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
         .{ .phases = 1, .event = .commit, .failures = 4, .outcome = .failed, .controls = .{ .commit, null } },
         .{ .phases = 4, .tx = true, .event = .commit, .after = .open_fresh },
         .{ .phases = 4, .tx = false, .event = .commit, .after = .saved },
-        .{ .phases = 8, .event = .commit, .failures = 59, .controls = .{ .release, null }, .after = .open_clear },
-        .{ .phases = 8, .event = .commit, .failures = 4, .outcome = .failed, .controls = .{ .release, null } },
+        .{ .phases = 8, .tx = true, .event = .commit, .failures = 59, .controls = .{ .release, null }, .after = .open_clear },
+        .{ .phases = 8, .tx = true, .event = .commit, .failures = 4, .outcome = .failed, .controls = .{ .release, null } },
+        .{ .phases = 8, .tx = false, .event = .commit, .after = .saved },
         .{ .phases = 19, .tx = false, .event = .rollback, .failures = 31, .reload = true },
         .{ .phases = 19, .tx = false, .event = .rollback, .failures = 32, .outcome = .failed, .reload = true },
         .{ .phases = 19, .tx = true, .event = .rollback, .failures = 9, .controls = .{ .rollback, null }, .reload = true },
@@ -540,7 +547,7 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
             try std.testing.expectEqual(host.resets, host.resets_at_reload);
         }
         if (event == .commit and got.outcome != .excluded) {
-            try std.testing.expectEqual(@as(usize, if (phase == .first) 1 else 0), host.probes);
+            try std.testing.expectEqual(@as(usize, if (phase == .first or phase == .open) 1 else 0), host.probes);
         }
         if (event == .rollback) {
             const postcheck_reached = phase != .lost and phase != .open and tx and failure != .injected and failure != .control1;
@@ -763,7 +770,7 @@ test "SH-93 plan outputs and probe decisions" {
         const sp = savepointOf(s);
         const was_outlived = outlived(s);
         const cleared: State = .{ .open = .{ .savepoint = false, .outlived = was_outlived } };
-        try std.testing.expectEqual(phase == .first, commitNeedsTransaction(s));
+        try std.testing.expectEqual(phase == .first or phase == .open, commitNeedsTransaction(s));
         const before: State = if (phase == .open) cleared else s;
         try std.testing.expectEqualDeep(RollbackPreparation{ .before = before, .probe_transaction = phase != .lost }, prepareRollback(s));
         const rejected = phase == .lost or (phase == .open and !tx);
@@ -813,13 +820,13 @@ test "SH-93 plan outputs and probe decisions" {
                 const next: State = switch (phase) {
                     .none => s,
                     .first => if (tx) open_fresh else .saved,
-                    .open => cleared,
+                    .open => if (tx) cleared else .saved,
                     else => unreachable,
                 };
                 const control: ?Control = switch (phase) {
                     .none => .commit,
                     .first => null,
-                    .open => .release,
+                    .open => if (tx) .release else null,
                     else => unreachable,
                 };
                 try std.testing.expectEqualDeep(Step{ .before = s, .control = control, .then = next, .failed = s, .reset_identities = phase == .none }, step);
@@ -850,12 +857,12 @@ test "SH-93 plan outputs and probe decisions" {
 }
 
 test "SH-94 a lone write commits with its message and a batch announces after its commit" {
-    const cases = [_]struct { state: State, closed: bool, admits: bool, defer_announcement: bool, commits_armed: bool, outlived: bool = false }{
+    const cases = [_]struct { state: State, closed: bool, admits: bool, defer_announcement: bool, commits_armed: bool, outlived: bool = false, commits_outlived: bool = false }{
         .{ .state = .none, .closed = false, .admits = true, .defer_announcement = false, .commits_armed = false },
         .{ .state = .ready, .closed = false, .admits = true, .defer_announcement = true, .commits_armed = false },
         .{ .state = .first, .closed = false, .admits = true, .defer_announcement = true, .commits_armed = true },
         .{ .state = open_fresh, .closed = false, .admits = true, .defer_announcement = true, .commits_armed = false },
-        .{ .state = .{ .open = .{ .savepoint = true, .outlived = true } }, .closed = false, .admits = true, .defer_announcement = true, .commits_armed = false, .outlived = true },
+        .{ .state = .{ .open = .{ .savepoint = true, .outlived = true } }, .closed = false, .admits = true, .defer_announcement = true, .commits_armed = false, .outlived = true, .commits_outlived = true },
         .{ .state = .saved, .closed = true, .admits = true, .defer_announcement = true, .commits_armed = false },
         .{ .state = .lost, .closed = false, .admits = false, .defer_announcement = true, .commits_armed = false },
     };
@@ -865,7 +872,7 @@ test "SH-94 a lone write commits with its message and a batch announces after it
         try std.testing.expectEqual(case.defer_announcement, defersAnnouncement(case.state));
         try std.testing.expectEqual(case.outlived, outlived(case.state));
         for ([_]bool{ false, true }) |armed| {
-            try std.testing.expectEqual(case.commits_armed and armed, maybeCommitsWithWrites(case.state, armed));
+            try std.testing.expectEqual((case.commits_armed and armed) or case.commits_outlived, maybeCommitsWithWrites(case.state, armed));
         }
     }
 }
@@ -883,7 +890,7 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
                 const cause: ?CommitCause = if (!batches) .unbatched else if (fenced) .fenced else if (observed) .observed_write else if (foreign) .waiting_writer else if (alone) .alone else if (announcements > 0) .announcement else if (bytes >= group_bytes_cap) .byte_cap else null;
                 try std.testing.expectEqual(cause, barrier(g));
                 const want_hold = s == .open and !savepointOf(s) and wants_open;
-                const want_inline = armed and s == .first and !foreign and !wants_open;
+                const want_inline = ((armed and s == .first) or outlived(s)) and !foreign and !wants_open;
                 std.testing.expectEqual(want_hold, holds(s, g)) catch |err| {
                     std.debug.print("SH-199 hold state={any} group={any}\n", .{ s, g });
                     return err;
@@ -950,12 +957,25 @@ test "SH-199 a held batch commits nothing, announces nothing and stays open as o
     };
 }
 
+test "a pass that closes its group at its next write offers that write's Access the group's COMMIT" {
+    const g: Group = .{ .batches = true, .observed = false, .foreign_waiting = false, .fenced = false, .bytes = 0, .announcements = 0, .closing = true };
+    const joined: State = .{ .open = .{ .savepoint = true, .outlived = true } };
+    try std.testing.expectEqual(@as(?CommitCause, .pass_cap), barrier(g));
+    try std.testing.expect(commitsWithWrites(joined, false, g));
+    try std.testing.expect(commitsWithWrites(.first, true, g));
+    try std.testing.expect(!commitsWithWrites(open_fresh, true, g));
+    var still = g;
+    still.closing = false;
+    try std.testing.expect(!commitsWithWrites(joined, false, still));
+    try std.testing.expectEqualDeep(State.saved, commit(joined, false).then);
+}
+
 test "SH-199 every step inside a drain keeps whether its open transaction outlived an earlier drain" {
     for (all_states) |s| for ([_]bool{ false, true }) |tx| {
         if (s != .open) continue;
         const was = outlived(s);
         if (beginDecision(s) == .step) try std.testing.expectEqual(was, outlived(begin(s).then));
-        try std.testing.expectEqual(was, outlived(commit(s, tx).then));
+        if (tx) try std.testing.expectEqual(was, outlived(commit(s, tx).then));
         const plan = rollback(s, tx);
         try std.testing.expectEqual(was, outlived(plan.before));
         if (!plan.rejected) try std.testing.expectEqual(was, outlived(plan.ok));

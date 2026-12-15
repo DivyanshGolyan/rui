@@ -756,6 +756,7 @@ pub const Store = struct {
             .bytes = self.engine.groupBytes(),
             .announcements = self.identities().admitted_len + @as(u8, @intFromBool(self.identities().announce_peer)),
             .alone = self.loss().runsAlone(),
+            .closing = self.loss().close_at_write == .armed,
         };
     }
 
@@ -816,7 +817,18 @@ pub const Store = struct {
         return self.queue().run(closePassHeld, .{ self, reason });
     }
 
+    pub fn closeAtWrite(self: *Store) error{StoreFenced}!void {
+        return self.queue().run(closeAtWriteHeld, .{self});
+    }
+
+    fn closeAtWriteHeld(self: *Store) error{StoreFenced}!void {
+        self.loss().close_at_write = .armed;
+    }
+
     fn closePassHeld(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
+        const closed = self.loss().close_at_write == .closed;
+        self.loss().close_at_write = .none;
+        if (reason == .cap and closed) return;
         try closeGroupHeld(self, switch (reason) {
             .idle => .pass_idle,
             .cap => .pass_cap,
@@ -3168,6 +3180,7 @@ const OutOfLine = struct {
 const Loss = struct {
     loop_alone: std.atomic.Value(bool) = .init(false),
     redo_alone: bool = false,
+    close_at_write: enum { none, armed, closed } = .none,
     rewind_pending: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
 
@@ -3468,7 +3481,9 @@ const BatchExecutor = struct {
             }
         }
         const ok = write_batch.executeFinish(executor, plan);
-        if (ok and plan.result == .commit and self.engine.batches()) self.landGroupTickets();
+        const committed = ok and (plan.result == .commit or write_batch.closed(plan.before));
+        if (committed and self.loss().close_at_write == .armed) self.loss().close_at_write = .closed;
+        if (committed and self.engine.batches()) self.landGroupTickets();
         return ok;
     }
 
