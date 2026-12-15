@@ -40,6 +40,7 @@ const Worker = struct {
     allocator: std.mem.Allocator = std.heap.page_allocator,
     wake: *server_host.Lifecycle,
     publisher: action_publication.Publisher,
+    scratch: *retention.Queue,
     reports: u64 = 0,
     environment: ?*const std.process.Environ.Map,
     gh: []const u8,
@@ -136,7 +137,7 @@ const Worker = struct {
             .invalid => |why| return self.complete(.failed, try std.json.Stringify.valueAlloc(arena, why, .{})),
         };
         const sources = try @import("github_sources.zig").plan(arena, spec.target.kind(), subscription);
-        defer for (sources) |*source| source.deinit(self.allocator);
+
         const environment = self.environment orelse return self.end(.{ .outcome = .gh_unavailable });
         var buffer: [descriptor.max_login_bytes]u8 = undefined;
         const login = spec.account orelse (try self.bindAccount(environment, &buffer)) orelse {
@@ -148,6 +149,13 @@ const Worker = struct {
             return self.end(.{ .outcome = try watch.credentialFailure(.token, err) });
         };
         defer secret.deinit(self.allocator);
+        var pool = blk: {
+            var dir = try std.Io.Dir.openDirAbsolute(self.io, self.scratch.scratch_path, .{});
+            defer dir.close(self.io);
+            break :blk try @import("github_watch_file.zig").Pool.open(self.io, dir, self.seed, self.scratch.sharedBudget());
+        };
+        defer pool.deinit();
+        var journal = @import("github_subscription.zig").Journal.init(&pool);
         var auth: @import("github_polling.zig").Schedule = .{};
         var verified = false;
         var wake_at = self.now();
@@ -174,7 +182,7 @@ const Worker = struct {
                     if (try self.publish(notice)) return self.complete(.succeeded, notice);
                 }
             }
-            const outcome = try @import("github_subscription.zig").poll(self.allocator, cycle.allocator(), &client, spec.target, subscription, sources, self, now_s, self.seed);
+            const outcome = try @import("github_subscription.zig").poll(self.allocator, cycle.allocator(), &journal, &client, spec.target, subscription, sources, self, now_s, self.seed);
             switch (outcome) {
                 .finish => |bytes| return self.complete(.succeeded, bytes),
                 .wait => |next| {
@@ -310,6 +318,7 @@ const Active = struct {
         self.worker = .{
             .io = results.io,
             .wake = parts.lifecycle,
+            .scratch = results.retention,
             .publisher = self.attempt.publisher(self.sender.slice()),
             .environment = setup.environment,
             .gh = setup.gh,
@@ -839,6 +848,7 @@ test "PRW-81 a cancelled worker holds no Resolution and a finished one always do
     var worker: Worker = .{
         .io = std.testing.io,
         .wake = undefined,
+        .scratch = undefined,
         .publisher = undefined,
         .environment = &environment,
         .gh = "/nonexistent/gh",
@@ -933,4 +943,18 @@ test "GitHub Action retries a partial outage, emits one change and resolves once
         defer item.deinit();
         try std.testing.expectEqualStrings(expected, item.value.object.get("event").?.string);
     }
+}
+
+test "GitHub Action releases scratch after a refused baseline without publication" {
+    if (!os.supported) return error.SkipZigTest;
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    var github = newGithub();
+    defer github.arena.deinit();
+    const result = try runWatch(memory.allocator(), .{ .github = &github, .scratch_limit = 1, .background = true, .arguments =
+        \\{"url":"https://github.com/org/repo/runs/18","account":"alice","timeout_ms":10000}
+    });
+    const parsed = try expectOutcome(result, "failed", "resource_exhausted");
+    defer parsed.deinit();
+    try std.testing.expectEqual(0, result.values.len);
 }

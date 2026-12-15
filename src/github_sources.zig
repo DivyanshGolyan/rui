@@ -1,3 +1,4 @@
+const backing = @import("github_checkpoint.zig");
 const std = @import("std");
 const catalog = @import("github_catalog.zig");
 const Target = @import("github_target.zig").Target;
@@ -21,21 +22,24 @@ pub const Checkpoint = struct {
 pub const Source = struct {
     name: Text,
     schedule: Schedule = .{},
-    checkpoint: ?[]u8 = null,
+    checkpoint: ?usize = null,
 
-    pub fn deinit(self: *Source, allocator: Allocator) void {
-        if (self.checkpoint) |bytes| allocator.free(bytes);
+    pub fn previous(self: *const Source, arena: Allocator, history: *backing.Storage) !?Checkpoint {
+        const index = self.checkpoint orelse return null;
+        var reader = std.json.Reader.init(arena, try history.reader(index));
+        defer reader.deinit();
+        return try std.json.parseFromTokenSourceLeaky(Checkpoint, arena, &reader, .{ .allocate = .alloc_always });
     }
 
-    pub fn previous(self: *const Source, arena: Allocator) !?Checkpoint {
-        const bytes = self.checkpoint orelse return null;
-        return try std.json.parseFromSliceLeaky(Checkpoint, arena, bytes, .{});
+    pub fn save(self: *Source, history: *backing.Storage, index: usize, current: Checkpoint) !void {
+        try history.begin(index);
+        try std.json.Stringify.value(current, .{}, history.writer());
+        try self.commit(history, index);
     }
 
-    pub fn save(self: *Source, allocator: Allocator, current: Checkpoint) !void {
-        const bytes = try std.json.Stringify.valueAlloc(allocator, current, .{});
-        self.deinit(allocator);
-        self.checkpoint = bytes;
+    pub fn commit(self: *Source, history: *backing.Storage, index: usize) !void {
+        try history.commit(index);
+        self.checkpoint = index;
     }
 };
 
@@ -125,14 +129,17 @@ test "GitHub source restores the last good job and workflow snapshots together" 
     defer storage.deinit();
     const arena = storage.allocator();
     var jobs = Source{ .name = "workflow_job" };
-    defer jobs.deinit(std.testing.allocator);
-    try std.testing.expect(try jobs.previous(arena) == null);
+    var fixture: backing.TestPool = undefined;
+    const pool = try fixture.open();
+    defer fixture.deinit();
+    var history = backing.Storage.init(pool);
+    try std.testing.expect(try jobs.previous(arena, &history) == null);
     const row: Observation = .{ .identity = "workflow_run/17/2", .payload = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\{"event":"workflow_run","workflow_run":{"status":"in_progress"}}
     , .{}) };
-    try jobs.save(std.testing.allocator, .{ .rows = &.{}, .runs = &.{row} });
+    try jobs.save(&history, 0, .{ .rows = &.{}, .runs = &.{row} });
     _ = jobs.schedule.fail(0, error.HttpFailure, null, 0);
-    const restored = (try jobs.previous(arena)).?;
+    const restored = (try jobs.previous(arena, &history)).?;
     try std.testing.expectEqual(0, restored.rows.len);
     try std.testing.expectEqualStrings("workflow_run/17/2", restored.runs.?[0].identity);
     try std.testing.expect(running(restored.runs.?));
@@ -174,13 +181,16 @@ test "GitHub workflow source preserves attribution across an empty run or job sa
     };
     for ([_]Text{ "workflow_run", "workflow_job" }) |name| {
         var source = Source{ .name = name };
-        defer source.deinit(std.testing.allocator);
-        try source.save(std.testing.allocator, .{
+        var fixture: backing.TestPool = undefined;
+        const pool = try fixture.open();
+        defer fixture.deinit();
+        var history = backing.Storage.init(pool);
+        try source.save(&history, 0, .{
             .rows = &.{},
             .runs = if (std.mem.eql(u8, name, "workflow_job")) &.{} else null,
             .workflow_state = .{ .head = @as(@import("github_workflow_attempt.zig").Digest, @splat(1)), .rotation = 2, .confirmed = &.{identity} },
         });
-        const saved = (try source.previous(arena)).?;
+        const saved = (try source.previous(arena, &history)).?;
         try std.testing.expectEqual(0, saved.rows.len);
         try std.testing.expectEqual(2, saved.workflow_state.?.rotation);
         try std.testing.expect(std.meta.eql(identity, saved.workflow_state.?.confirmed[0]));
