@@ -41,9 +41,9 @@ SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "NoGapInSavedWork", "OnlyLat
 
 CHECKS = (
     ("mysql ownership, exact lock", OWNERSHIP, "ExactLock.cfg",
-     SAFETY + ("NotSavedMeansNotSaved", "RerunOnlyUnsaved"), ()),
+     SAFETY + ("NotSavedMeansNotSaved", "RefusedMeansNotSaved", "RerunOnlyUnsaved"), ()),
     ("mysql ownership, advisory lock", OWNERSHIP, "AdvisoryLock.cfg",
-     SAFETY, ("RerunOnlyUnsaved",)),
+     SAFETY, ("RerunOnlyUnsaved", "RefusedMeansNotSaved")),
     ("background delivery, #1550", BACKGROUND, "Pr1550.cfg",
      DELIVERY + ("StopWins",), ()),
     *((f"Session delivery, {case}", SESSION, case + ".cfg", PEER + DELIVERY + ("StopWins",), ())
@@ -63,7 +63,8 @@ MUTATIONS = (
     (OWNERSHIP, "BreakLockWait", "ExactLock.cfg", "RerunOnlyUnsaved"),
     (OWNERSHIP, "BreakSettleEpoch", "ExactLock.cfg", "SavedMeansSaved"),
     (OWNERSHIP, "BreakGroupArm", "ExactLock.cfg", "NoGapInSavedWork"),
-    (OWNERSHIP, "BreakRedoCheck", "ExactLock.cfg", "SavedOnce"),
+    (OWNERSHIP, "BreakRedoCheck", "ExactLock.cfg", "RefusedMeansNotSaved"),
+    (OWNERSHIP, "BreakGuardRollback", "ExactLock.cfg", "RefusedMeansNotSaved"),
     (SESSION, "BreakStoppedCheck", "Local.cfg", "StopWins"),
     (SESSION, "BreakForward", "Relay.cfg", "a temporal property"),
     (SESSION, "BreakOrder", "Import.cfg", "PairOrder"),
