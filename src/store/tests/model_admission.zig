@@ -1816,7 +1816,7 @@ test "a cohort's request starts read together what each reads alone, whatever ea
                     pages[slot] = &views[slot].page;
                 }
                 defer for (views[0..cohort.len]) |*view| view.close();
-                try historical_domain.Starts.answerForTesting(&storage, pages[0..cohort.len]);
+                try storage.answerRequestStartsForTesting(pages[0..cohort.len]);
                 for (cohort, 0..) |remember, slot| {
                     try views[slot].settings(&settings[slot]);
                     const after = switch (remember) {

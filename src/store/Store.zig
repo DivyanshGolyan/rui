@@ -189,6 +189,19 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, historical_domain.prefixSealOf(&access, binding));
     }
 
+    pub fn answerRequestStartsForTesting(self: *Store, pages: []const *historical_domain.RequestPage) !void {
+        return self.queue().run(answerRequestStartsForTestingHeld, .{ self, pages });
+    }
+
+    fn answerRequestStartsForTestingHeld(self: *Store, pages: []const *historical_domain.RequestPage) !void {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finishSessionRead(Ordinary.attempt_binding, historical_domain.Starts.answerFrom(&access, pages));
+    }
+
     pub fn setPrefixSealForTesting(self: *Store, binding: AttemptBinding, seal: *const PrefixSeal) !void {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
         return self.recordPrefixSeal(binding, try self.attemptHeadForTesting(binding), seal);

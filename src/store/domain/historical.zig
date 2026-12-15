@@ -721,8 +721,6 @@ const declared_tools = rsql.Read(.{
 
 const tool_rows = tool_batch * max_starts;
 
-/// Store: a set walk's ordinals are dense (nextTool refuses a gap), so each key's window holds one batch
-/// and the shared limit never cuts a member.
 const set_tools = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT k.slot," ++ tool_columns ++ "FROM @rows(?1) k JOIN tool_set_member member ON member.tool_set_id=k.tool_set AND member.ordinal>=k.ordinal AND member.ordinal<k.ordinal+" ++ std.fmt.comptimePrint("{d} ", .{tool_batch}) ++
@@ -1269,19 +1267,7 @@ pub const Starts = struct {
         for (starts.reads[0..starts.len]) |read| read.followed(starts.cutOf(read));
     }
 
-    pub fn answerForTesting(self: *Store, pages: []const *RequestPage) !void {
-        return self.queue().run(answerHeld, .{ self, pages });
-    }
-
-    fn answerHeld(self: *Store, pages: []const *RequestPage) !void {
-        const entry = try store_core.enter(self, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finishSessionRead(Ordinary.attempt_binding, answerFrom(&access, pages));
-    }
-
-    fn answerFrom(a: *ReadAccess, pages: []const *RequestPage) !void {
+    pub fn answerFrom(a: *ReadAccess, pages: []const *RequestPage) !void {
         std.debug.assert(pages.len <= max_starts);
         var reads: [max_starts]SettingsRead = undefined;
         var starts: Starts = .{};
