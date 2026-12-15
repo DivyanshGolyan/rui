@@ -134,12 +134,6 @@ pub const Units = struct {
     run_os_tests: *std.Build.Step.Run,
 };
 
-fn unitOptions(b: *std.Build, pr_ci: bool) *std.Build.Step.Options {
-    const options = b.addOptions();
-    options.addOption(bool, "pr_ci", pr_ci);
-    return options;
-}
-
 pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pinned_transport: ?product.PinnedTransport, test_filters: []const []const u8, reach_dir: ?[]const u8, pr_ci: bool, ci_mode: bool) Units {
     const native_group = group(.native_pair);
     if (native_group.roots.len == 0) @panic("Native group must contain a unit root");
@@ -186,8 +180,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .filters = if (definition.filtered_only) test_filters else unit_filters[@backingInt(partition)],
             .test_runner = if (unit_runner) |path| .{ .path = path, .mode = .server } else filtered_runner,
         });
-        const options = unitOptions(b, pr_ci);
-        compile.root_module.addOptions("unit_test_options", options);
+        const options = product.unitTestOptions(b, pr_ci);
         entry.* = compile;
         if (unit_runner != null) {
             options.addOption(usize, "root", @backingInt(partition));
@@ -199,7 +192,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             }));
         }
         const sqlite_optimize: ?std.builtin.OptimizeMode = if (debug_macos_units and !collecting_store) .ReleaseSafe else null;
-        product.configureUnitRoot(b, compile, target, pinned_transport, sqlite_optimize);
+        product.configureUnitRoot(b, compile, target, pinned_transport, sqlite_optimize, options);
     }
     if (test_filters.len == 0) {
         const binaries = b.step("unit-binaries", "Install the native and Store unit roots without running them (tests/ci/unit_reach.py runs them)");
@@ -232,7 +225,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         .filters = if (test_filters.len != 0) test_filters else &.{root(.deadline).filter.?},
         .test_runner = filtered_runner,
     });
-    product.configureUnitRoot(b, deadline_witness, target, pinned_transport, null);
+    product.configureUnitRoot(b, deadline_witness, target, pinned_transport, null, product.unitTestOptions(b, pr_ci));
     const run_full_tests = ci.run(deadline_witness);
     run_full_tests.has_side_effects = true;
     run_full_tests.setEnvironmentVariable("RUI_TEST_EXACT_INACTIVITY", "1");
@@ -258,8 +251,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .filters = test_filters,
             .test_runner = aggregate.test_runner,
         });
-        debug_tests.root_module.addOptions("unit_test_options", unitOptions(b, pr_ci));
-        product.configureUnitRoot(b, debug_tests, target, pinned_transport, .ReleaseSafe);
+        product.configureUnitRoot(b, debug_tests, target, pinned_transport, .ReleaseSafe, product.unitTestOptions(b, pr_ci));
         native_dev.dependOn(filteredUnitRun(ci, debug_tests));
     } else {
         const fail = b.addFail("Debug test targets require a nonempty local -Dtest-filter without coverage");
