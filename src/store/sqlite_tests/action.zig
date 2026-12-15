@@ -152,31 +152,12 @@ test "a stale Action settlement leaves the Store byte-identical" {
     try std.testing.expectEqual(before.ids, after.ids);
     try std.testing.expectEqual(before.generation, after.generation);
 
-    const Interposed = struct {
-        const Inner = action_domain.SettleAttempt;
-        pub const rounds = Inner.rounds;
-        pub const round_budget = Inner.round_budget;
-        pub const commit = Inner.commit;
-        pub const begin = Inner.begin;
-        pub const Result = Inner.Result;
-        pub const Guards = Inner.Guards;
-        pub const Declined = Inner.Declined;
-
-        inner: Inner,
-        storage: *Store,
-
-        pub fn step(t: *@This(), r: *transition.Round(@This()), ran: ?rounds.At) !transition.Next(@This()) {
-            const next = try Inner.step(&t.inner, r, ran);
-            if (next == .commit) {
-                var sql: [160]u8 = undefined;
-                const unattempt = std.fmt.bufPrintSentinel(&sql, "UPDATE action_operation SET attempt_ordinal=0,attempt_timeout_ms=NULL,attempt_at=NULL,sender_handle=NULL WHERE action_id={d}", .{t.inner.input.binding.action_id}, 0) catch unreachable;
-                sqlite.exec(t.storage.sqliteDatabase(), unattempt) catch unreachable;
-            }
-            return next;
-        }
-
-        pub fn committed(t: *const @This()) Result {
-            return Inner.committed(&t.inner);
+    const Unattempt = struct {
+        fn afterRead(context: *anyopaque, inputs: []const action_domain.SettlePlan.Input) anyerror!void {
+            const store: *Store = @ptrCast(@alignCast(context));
+            var sql: [160]u8 = undefined;
+            const unattempt = std.fmt.bufPrintSentinel(&sql, "UPDATE action_operation SET attempt_ordinal=0,attempt_timeout_ms=NULL,attempt_at=NULL,sender_handle=NULL WHERE action_id={d}", .{inputs[0].id}, 0) catch unreachable;
+            try sqlite.exec(store.sqliteDatabase(), unattempt);
         }
     };
     const guarded = try Snapshot.take(&storage, tmp.dir);
@@ -185,10 +166,11 @@ test "a stale Action settlement leaves the Store byte-identical" {
     {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
-        var saving = try @import("../domain/content_parts.zig").Saving.init(.{ .text = .{ .slice = "A result the guard refuses." } });
-        var captures: @import("../domain/agents_md.zig").Saving = .{};
-        var interposed: Interposed = .{ .inner = .{ .input = .{ .binding = open, .code = .failed, .result = "A result the guard refuses.", .saving = &saving, .captures = &captures, .io = storage.io } }, .storage = &storage };
-        try std.testing.expectError(error.StaleActionAttemptBinding, entry.finishTransaction(error{StaleActionAttemptBinding}, .{}, transition.run(&entry, Interposed, &interposed, .{})));
+        const Settle = transition.Plan(action_domain.SettlePlan);
+        var inputs = [1]action_domain.SettlePlan.Input{.{ .id = open.action_id, .session = open.session, .parent_operation_id = open.parent_operation_id, .turn_id = open.turn_id, .code = .failed, .value = .{ .text = "A result the guard refuses." }, .claimant = null }};
+        var answers: [1]Settle.Answer = undefined;
+        _ = try entry.finish(error{}, Settle.run(&entry, &inputs, &answers, .{ .cap = 1, .testing = .{ .context = &storage, .afterRead = Unattempt.afterRead } }));
+        try std.testing.expect(answers[0].verdict == .failed and answers[0].verdict.failed == error.StaleActionAttemptBinding);
     }
     try std.testing.expect(!storage.isFenced());
     const refused = try Snapshot.take(&storage, tmp.dir);

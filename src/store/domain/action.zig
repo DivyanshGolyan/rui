@@ -33,7 +33,6 @@ const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
 const forward_domain = @import("forward.zig");
 const session_inbox = @import("session_inbox.zig");
-const agents_md = @import("agents_md.zig");
 const store_schema = @import("../schema.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
@@ -1157,126 +1156,6 @@ pub fn messageAfterLaunch(a: anytype, binding: ActionAttemptBinding, cutoff: u64
     return if (result) |row| row.present else false;
 }
 
-const settle_facts = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",operation.turn_id,action.background_position IS NOT NULL AS background," ++
-        attemptRunnerSql() ++ " AS runner," ++
-        rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle " ++
-        "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
-    .Args = struct { action_id: u64, parent_operation_id: u64 },
-    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(32) },
-    .cardinality = .optional,
-});
-
-const resolve_action = rsql.Write(.{
-    .sql = "UPDATE action_operation SET resolution_code=?2,resolution_content_id=?3,acceptance_position=?4,sender_handle=NULL,resolved_at=@now " ++
-        "WHERE action_id=?1 AND parent_operation_id=?5 AND session_ref=@session(?6) AND " ++ action_attempted_sql ++ " AND resolution_code IS NULL",
-    .Args = struct { action_id: u64, code: ActionResolutionCode, content_id: u64, position: u64, parent_operation_id: u64, session: rsql.SessionHead },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleActionAttemptBinding } },
-});
-
-pub const SettleAttempt = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
-    pub const round_budget = 2;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, saving: *@import("content_parts.zig").Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
-    pub const Result = ActionSettlement;
-    pub const Ordinary = store_core.Ordinary.action_attempt;
-    pub const Guards = store_core.Ordinary.action_attempt;
-    pub const Declined = error{};
-
-    input: Input,
-    final_input: sourced_input.Final = .{},
-    facts: settle_facts.Result = undefined,
-    code: ActionResolutionCode = undefined,
-    completion: turn_domain.stopped_turn.Result = null,
-    kept: bool = true,
-
-    pub fn step(t: *SettleAttempt, r: *transition.Round(SettleAttempt), ran: ?rounds.At) !transition.Next(SettleAttempt) {
-        const binding = t.input.binding;
-        const at = ran orelse {
-            t.input.saving.restart();
-            r.read(settle_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &t.facts);
-            if (try t.input.saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
-            return .{ .round = .facts };
-        };
-        const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
-        switch (at) {
-            .facts => {
-                const facts: attempt_settlement.Facts = .{
-                    .turn_id = found.turn_id.get(),
-                    .runner = found.runner,
-                    .held = if (found.sender_handle) |*held| held.slice() else null,
-                    .stopped = found.stopped,
-                    .direct_stop = found.direct_stop,
-                };
-                const claimant: ?[]const u8 = if (t.input.claimant) |handle| handle else null;
-                var replaced = false;
-                switch (try attempt_settlement.settle(facts, binding.turn_id, claimant, t.input.result)) {
-                    .as_reported => t.code = t.input.code,
-                    .stopped => |text| {
-                        t.code = .cancelled;
-                        t.kept = false;
-                        t.input.saving.* = try .init(.{ .text = .{ .slice = text } });
-                        if (try t.input.saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
-                        replaced = true;
-                    },
-                }
-                if (found.stopped) r.read(turn_domain.stopped_turn, .{ .turn_id = binding.turn_id, .resolving_action_id = binding.action_id }, &t.completion);
-                if (replaced or found.stopped) return .{ .round = .content };
-                if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
-            },
-            .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
-            .capture => try t.input.captures.save(r, r.faults()),
-        }
-        if (t.input.captures.lookupNext(r)) return .{ .round = .capture };
-        if (r.faults().before_commit) return error.InjectedCommitFailure;
-        return .commit;
-    }
-
-    fn saveResult(t: *SettleAttempt, r: *transition.Round(SettleAttempt), found: *settle_facts.Row) !enum { round, saved } {
-        const binding = t.input.binding;
-        if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const saved = switch (try t.input.saving.step(r, t.input.io, r.faults())) {
-            .round => return .round,
-            .saved => |saved| saved,
-        };
-        const content_id = saved.content_id;
-        const positions = try r.positions(found.session);
-        const position = try positions.take(1);
-        if (!found.background) positions.added(.{ .result = saved.sized() });
-        r.write(resolve_action, .{
-            .action_id = binding.action_id,
-            .code = t.code,
-            .content_id = content_id,
-            .position = position,
-            .parent_operation_id = binding.parent_operation_id,
-            .session = found.session,
-        });
-        positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background, .attempted = true } });
-        if (!found.background) tool_fulfillment.placeGroup(r, positions, binding.parent_operation_id, position);
-        try t.final_input.admit(r, &found.session, binding.action_id, content_id, saved.sized(), .{ .background = found.background, .stopped = found.stopped });
-        try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
-        try turn_domain.queueContinuation(r, binding.turn_id, found.session);
-        t.input.captures.begin(&found.session);
-        return .saved;
-    }
-
-    pub fn handOff(t: *SettleAttempt, admission: anytype) bool {
-        const found = if (t.facts) |*row| row else return false;
-        if (found.stopped or found.background) return false;
-        admission.input.picked = &found.session.ref;
-        return true;
-    }
-
-    pub fn committed(t: *const SettleAttempt) Result {
-        return .{ .outcome = if (t.facts.?.stopped) .session_stop else .effect, .kept = t.kept };
-    }
-};
-
 pub const SettlePlan = struct {
     pub const Read = rsql.Read(.{
         .loop_debt = true,
@@ -1367,8 +1246,9 @@ pub const SettlePlan = struct {
             .Args = rsql.RowList(struct { session: change_ring.Id, source_session: change_ring.Id, inbox_id: u64, turn_id: u64, ending: Ending }),
             .expect = counted,
         }),
-        store_access.HeadChange.Statement,
+        store_access.HeadChange.AdmissionStatement,
     };
+    pub const Reconcile = @import("session_obligation.zig").ReconcileSet;
 
     pub const Input = struct {
         id: u64,
@@ -1382,7 +1262,7 @@ pub const SettlePlan = struct {
     };
     pub const Value = union(enum) { text: []const u8, saved: struct { content_id: u64, sized: history_totals.Sized } };
     pub const Failure = error{ StaleActionAttemptBinding, SessionPositionExhausted, CorruptStore, StopTextUnread };
-    pub const Identities = struct { second: u64, admission_id: u64, command_seq: u64, inbox_id: u64 };
+    pub const Identities = struct { second: ?u64, admission_id: ?u64, command_seq: ?u64, inbox_id: ?u64 };
     pub const Result = ActionSettlement;
     pub const Effect = void;
     const stop_runners = [_]tool_defs.Runner{ .bash, .read_image, .github_pr_watch, .timer, .app, .core };
@@ -1405,7 +1285,7 @@ pub const SettlePlan = struct {
 
         fn change(values: *const Values, ids: Identities) error{CorruptStore}!?store_access.HeadChange {
             var claim = values.claim;
-            if (values.final != null) claim.event(.{ .input_admitted = .{ .admission = ids.admission_id, .at = ids.second, .weight = .{ .bytes = values.sized.bytes, .parts = @intFromBool(values.sized.part) } } });
+            if (values.final != null) claim.event(.{ .input_admitted = .{ .admission = ids.admission_id.?, .at = ids.second.?, .weight = .{ .bytes = values.sized.bytes, .parts = @intFromBool(values.sized.part) } } });
             if (values.close != null) claim.event(.turn_closed);
             claim.event(.{ .continuation_recorded = .{ .turn = values.input.turn_id } });
             return store_access.HeadChange.of(&claim);
@@ -1499,7 +1379,7 @@ pub const SettlePlan = struct {
         return .{ .proceed = values };
     }
 
-    pub fn needs(values: *const Values, comptime name: []const u8) bool {
+    pub fn needsIdentity(values: *const Values, comptime name: []const u8) bool {
         if (comptime std.mem.eql(u8, name, "inbox_id")) return if (values.close) |close| close.parent != null else false;
         return values.final != null;
     }
@@ -1510,10 +1390,10 @@ pub const SettlePlan = struct {
         return .{
             .{ .id = input.id, .session = input.session, .parent_operation_id = input.parent_operation_id, .code = values.code, .content_id = content_id, .position = values.position },
             if (values.group) |turn_id| .{ .session = input.session, .position = values.position, .turn_id = turn_id, .operation = input.parent_operation_id } else null,
-            if (values.final) |*final| .{ .session = input.session, .command_key = .{ .bytes = final.key.slice() }, .digest = final.digest, .content_id = content_id, .seq = ids.command_seq } else null,
-            if (values.final) |*final| .{ .session = input.session, .admission_id = ids.admission_id, .seq = ids.command_seq, .position = final.position, .action_id = input.id } else null,
+            if (values.final) |*final| .{ .session = input.session, .command_key = .{ .bytes = final.key.slice() }, .digest = final.digest, .content_id = content_id, .seq = ids.command_seq.? } else null,
+            if (values.final) |*final| .{ .session = input.session, .admission_id = ids.admission_id.?, .seq = ids.command_seq.?, .position = final.position, .action_id = input.id } else null,
             if (values.close) |close| .{ .session = input.session, .turn_id = input.turn_id, .position = close.position } else null,
-            if (values.close) |close| if (close.parent) |parent| .{ .session = parent, .source_session = input.session, .inbox_id = ids.inbox_id, .turn_id = input.turn_id, .ending = close.ending } else null else null,
+            if (values.close) |close| if (close.parent) |parent| .{ .session = parent, .source_session = input.session, .inbox_id = ids.inbox_id.?, .turn_id = input.turn_id, .ending = close.ending } else null else null,
             values.change(ids) catch unreachable,
         };
     }

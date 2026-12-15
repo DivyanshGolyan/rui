@@ -204,8 +204,15 @@ test "historical tool-result EOF revalidates complete canonical coverage" {
             };
             try settleCallsForTesting(&storage, &tmp, source, "eof-coverage-metadata", &calls);
             const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(@as(usize, 2), try readGroup(&storage, continuation));
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal=1", .{});
+            try std.testing.expectError(error.SessionDamaged, readGroup(&storage, continuation));
+            try std.testing.expect(!storage.isFenced());
+        }
+
+        fn readGroup(storage: *Store, binding: AttemptBinding) !usize {
             var view: TestingPage = undefined;
-            view.open(&storage, continuation);
+            view.open(storage, binding);
             defer view.close();
             var position: u64 = 0;
             while (true) {
@@ -213,10 +220,57 @@ test "historical tool-result EOF revalidates complete canonical coverage" {
                 position = entry.position;
                 if (entry.kind == .tool_results) break;
             }
-            try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_output_item WHERE call_ordinal=1", .{});
-            try std.testing.expect((try view.nextToolResult()) != null);
-            try std.testing.expectError(error.SessionDamaged, view.nextToolResult());
+            var results: usize = 0;
+            while (try view.nextToolResult()) |_| results += 1;
+            return results;
+        }
+    }.run);
+}
+
+test "a tool group whose stored item count a database team changed reads as damaged, whether its results fit the history read or not" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]usize{ 2, 16, 17 }) |size| try group(case, size);
+        }
+
+        fn group(case: *store_testing.Case, size: usize) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "group-count");
+            try submitTestMessage(&storage, &tmp, "group-count-input", "group-count-key", session.slice(), "tools");
+            const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var calls: [17]TestingCall = undefined;
+            var ids: [17][16]u8 = undefined;
+            for (&calls, 0..) |*call, i| {
+                const id = try std.fmt.bufPrint(&ids[i], "call-{d}", .{i});
+                call.* = .{ .item_id = id, .name = "unknown", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "{}", .decoded_arguments = "{}" };
+            }
+            try settleCallsForTesting(&storage, &tmp, source, "group-count", calls[0..size]);
+            const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(size, try readGroup(&storage, continuation));
+            for ([_]usize{ size - 1, size + 1 }) |count| {
+                try store_testing.exec(&storage, "UPDATE model_call SET output_item_count=?1 WHERE operation_id=?2", .{ count, source.operation_id });
+                try std.testing.expectError(error.SessionDamaged, readGroup(&storage, continuation));
+            }
             try std.testing.expect(!storage.isFenced());
+        }
+
+        fn readGroup(storage: *Store, binding: AttemptBinding) !usize {
+            var view: TestingPage = undefined;
+            view.open(storage, binding);
+            defer view.close();
+            var position: u64 = 0;
+            while (true) {
+                const entry = (try nextTestingItem(&view, position)) orelse return error.MissingToolResultGroup;
+                position = entry.position;
+                if (entry.kind == .tool_results) break;
+            }
+            var results: usize = 0;
+            while (try view.nextToolResult()) |_| results += 1;
+            return results;
         }
     }.run);
 }
@@ -465,7 +519,7 @@ test "the tool-group scan refuses a source with a call past its call items or on
     }.run);
 }
 
-test "tool groups arrive as history rows, and a group reads sixteen of its results a round" {
+test "tool groups arrive as history rows, and a group reads at most sixteen of its results a round" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -524,13 +578,128 @@ test "tool groups arrive as history rows, and a group reads sixteen of its resul
                     results += 1;
                 }
                 try std.testing.expectEqual(sizes[group], results);
-                try std.testing.expectEqual(@as(u16, @intCast(results / 16 + 1)), reading.taken().rounds);
+                try std.testing.expect(reading.taken().rounds <= results / 16 + 1);
                 try std.testing.expectEqual(@as(u16, 0), reading.taken().content_rounds);
                 group += 1;
             }
             try std.testing.expectEqual(sizes.len, group);
             try std.testing.expectEqual(@as(usize, 0), pending);
             try std.testing.expectEqual(@as(u16, 15), rounds);
+        }
+    }.run);
+}
+
+test "a small tool group's results arrive with its history row, and a group past sixteen results reads the rest after them" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "group-prefetch");
+            try submitTestMessage(&storage, &tmp, "group-prefetch-input", "group-prefetch-key", session.slice(), "tools");
+            var binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var calls: [20]TestingCall = undefined;
+            var ids: [20][16]u8 = undefined;
+            for (&calls, 0..) |*call, i| {
+                const id = try std.fmt.bufPrint(&ids[i], "call-{d}", .{i});
+                call.* = .{ .item_id = id, .name = "unknown", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "{}", .decoded_arguments = "{}" };
+            }
+            const sizes = [_]usize{ 3, 20 };
+            for (sizes, 0..) |size, i| {
+                var prefix: [32]u8 = undefined;
+                try settleCallsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&prefix, "group-prefetch-{d}", .{i}), calls[0..size]);
+                binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            }
+            var view: TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            while (!try view.validateOutputsStep()) {}
+            var group: usize = 0;
+            var after: u64 = 0;
+            while (true) {
+                var bytes: usize = 1 << 20;
+                var items: usize = 1 << 20;
+                const entry = switch (try view.nextEntryStep(after, &bytes, &items)) {
+                    .pending => continue,
+                    .ready => |served| served orelse break,
+                };
+                after = entry.position;
+                if (entry.kind != .tool_results) continue;
+                var results: usize = 0;
+                const reading = ViewRounds.start(&storage);
+                while (try view.nextToolResult()) |result| {
+                    var text: [256]u8 = undefined;
+                    var out = std.Io.Writer.fixed(&text);
+                    try readTestingContent(&view, result.call_id, &out);
+                    try std.testing.expectEqualStrings(calls[results].decoded_call_id, out.buffered());
+                    results += 1;
+                }
+                try std.testing.expectEqual(sizes[group], results);
+                try std.testing.expectEqual(@as(u16, if (results <= 16) 0 else 1), reading.taken().rounds);
+                try std.testing.expectEqual(@as(u16, 0), reading.taken().content_rounds);
+                group += 1;
+            }
+            try std.testing.expectEqual(sizes.len, group);
+        }
+    }.run);
+}
+
+test "a tool group with a message among its calls, and one whose calls a page boundary splits from its history row, read their results with that row" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "group-split");
+            try submitTestMessage(&storage, &tmp, "group-split-input", "group-split-key", session.slice(), "tools");
+            var binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const message = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"t\"}]}";
+            const first = "{\"type\":\"function_call\",\"id\":\"i0\",\"name\":\"unknown\",\"call_id\":\"call-0\",\"arguments\":\"{}\"}";
+            const second = "{\"type\":\"function_call\",\"id\":\"i1\",\"name\":\"unknown\",\"call_id\":\"call-1\",\"arguments\":\"{}\"}";
+            const groups = [_][]const []const u8{&.{ message, first }} ++ @as([6][]const []const u8, @splat(&.{ first, message, second }));
+            for (groups) |items| {
+                try settleItemsForTesting(&storage, &tmp, binding, items, "t");
+                binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            }
+            var view: TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            var settings: HistoricalSettings = undefined;
+            try view.settings(&settings);
+            while (!try view.validateOutputsStep()) {}
+            var group: usize = 0;
+            var after: u64 = 0;
+            while (true) {
+                var bytes: usize = 1 << 20;
+                var items: usize = 1 << 20;
+                const entry = switch (try view.nextEntryStep(after, &bytes, &items)) {
+                    .pending => continue,
+                    .ready => |served| served orelse break,
+                };
+                after = entry.position;
+                if (entry.kind != .tool_results) continue;
+                var results: usize = 0;
+                const reading = ViewRounds.start(&storage);
+                while (try view.nextToolResult()) |result| {
+                    var text: [256]u8 = undefined;
+                    var out = std.Io.Writer.fixed(&text);
+                    try readTestingContent(&view, result.call_id, &out);
+                    var expected: [16]u8 = undefined;
+                    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "call-{d}", .{results}), out.buffered());
+                    results += 1;
+                }
+                try std.testing.expectEqual(groups[group].len - 1, results);
+                try std.testing.expectEqual(@as(u16, 0), reading.taken().rounds);
+                try std.testing.expectEqual(@as(u16, 0), reading.taken().content_rounds);
+                group += 1;
+            }
+            try std.testing.expectEqual(groups.len, group);
         }
     }.run);
 }

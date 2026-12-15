@@ -263,9 +263,9 @@ pub fn project(comptime last_ordinal: []const u8) type {
     return rsql.Write(.{
         .loop_debt = true,
         .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_capture_sequence,content_id,recorded_at) " ++
-            "SELECT c.session_ref," ++ last_ordinal ++ "+row_number() OVER (ORDER BY c.sequence),?3+row_number() OVER (ORDER BY c.sequence)-1,5,?2,c.sequence,c.content_id,@now " ++
-            "FROM context_capture c WHERE c.session_ref=@session(?1) AND c.kind='agents_md' AND c.sequence>" ++ projectedSql("@session(?1)") ++ " ORDER BY c.sequence",
-        .Args = struct { session: rsql.SessionHead, turn_id: u64, position_base: u64 },
+            "SELECT batch.session," ++ last_ordinal ++ "+row_number() OVER (PARTITION BY batch.session ORDER BY c.sequence),batch.position_base+row_number() OVER (PARTITION BY batch.session ORDER BY c.sequence)-1,5,batch.turn_id,c.sequence,c.content_id,@now " ++
+            "FROM @rows(?1) batch JOIN context_capture c ON c.session_ref=batch.session AND c.kind='agents_md' AND c.sequence>" ++ projectedSql("batch.session") ++ " ORDER BY c.sequence",
+        .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position_base: u64 }),
         .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
     });
 }

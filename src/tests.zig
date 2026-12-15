@@ -1,6 +1,10 @@
 test {
+    _ = @import("github_ci.zig");
+    _ = @import("github_delivery.zig");
     _ = @import("github_observation_fetch.zig");
     _ = @import("effort_facts.zig");
+    _ = @import("github_pages.zig");
+    _ = @import("github_sample.zig");
     _ = @import("github_transport.zig");
     _ = @import("github_watch_pressure.zig");
     _ = @import("testing/pause.zig");
