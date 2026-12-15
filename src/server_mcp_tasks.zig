@@ -366,7 +366,9 @@ test "MCP task cancellation shares custody with other work and releases all requ
     try std.testing.expect(tasks.service(parts, results, .{}));
     try std.testing.expectEqual(capacity - 1, try tasks.checkCustody(&custody));
     try std.testing.expect(custody.reserve() == null);
+    try std.testing.expectEqual(capacity, target.pins);
     tasks.shutdown(results);
+    try std.testing.expectEqual(0, target.pins);
     try custody.checkReserved(other);
     try custody.releaseUnused(other);
     try std.testing.expectEqual(0, custody.occupied());

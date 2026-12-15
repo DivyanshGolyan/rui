@@ -1573,10 +1573,7 @@ test "live MCP stdio removal retires the child and preserves a second server's l
     const asked = try owner.askAll(gpa, "web");
     defer gpa.free(asked);
     try std.testing.expectEqual(1, asked.len);
-    const results: @import("tool_result.zig").Results = .{ .allocator = gpa, .io = io, .retention = undefined };
-    var tasks: @import("server_mcp_tasks.zig").Tasks = .{};
-    defer tasks.shutdown(results);
-    tasks.adopt(results, .{ .target = connections.find("local").?, .binding = .{ .action_id = 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "held", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    const held = connections.find("local").?.pin();
     const held_limit = custody.admissionLimit();
     settings.deinit();
     try owner.reconcile(settings, "local", false);
@@ -1585,7 +1582,7 @@ test "live MCP stdio removal retires the child and preserves a second server's l
     try std.testing.expect((try store_module.testing.hasHostTool(&storage, "web_again")));
     try std.testing.expectEqual(server_mcp_settings.pollfds_per_child, owner.servers.pollCapacity());
     try std.testing.expectEqual(held_limit, custody.admissionLimit());
-    tasks.shutdown(results);
+    held.release();
     try std.testing.expectEqual(0, owner.servers.pollCapacity());
     try std.testing.expectEqual(held_limit, custody.admissionLimit());
     const poll = @import("test_poll");
