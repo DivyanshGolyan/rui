@@ -578,7 +578,7 @@ fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
             const end = @min(@as(usize, width), col + @max(1, cell.char.width));
             defer col = end;
             if (cell.link.uri.len == 0) continue;
-            const offset = self.window.document.cellOffset(cell) orelse continue;
+            const offset = selecting.linkOffset(&self.window.document, cell) orelse continue;
             if (previous_uri.ptr == cell.link.uri.ptr and previous_uri.len == cell.link.uri.len) {
                 const last = &links.items[links.items.len - 1];
                 if (@as(usize, @intCast(last.rect.col)) + last.rect.width == col) {
@@ -3708,7 +3708,7 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     const window = try testWindow();
     defer gpa.destroy(window);
     const url = "https://example.com/path";
-    const link = T.link_open ++ url ++ T.link_end ++ "web" ++ T.link_close;
+    const link = T.link_open ++ url ++ T.link_end ++ "web page" ++ T.link_close;
     const local = T.link_open ++ "file:///tmp/file" ++ T.link_end ++ "local" ++ T.link_close;
     const peer = T.link_open ++ "rui-session:abcdef" ++ T.link_end ++ "peer" ++ T.link_close;
     var document: viewport.Sized(1024, true) = .{};
@@ -3754,7 +3754,8 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
         try std.testing.expectEqualStrings(url, actions.uri[0..actions.len]);
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
     }
-    for ([_]Cell{ adjacent orelse return error.MissingAdjacent, other orelse return error.MissingLocal, user orelse return error.MissingUser }) |inert| {
+    const link_space: Cell = .{ .row = at.row, .col = at.col + 3 };
+    for ([_]Cell{ link_space, adjacent orelse return error.MissingAdjacent, other orelse return error.MissingLocal, user orelse return error.MissingUser }) |inert| {
         try retryMouse(&view, &ctx, inert, .motion);
         const sent_message = std.meta.eql(inert, user.?);
         try std.testing.expectEqual(sent_message, view.hover.pointing);

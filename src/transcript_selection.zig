@@ -254,9 +254,20 @@ fn resolveText(document: anytype, range: Range, context: Context) Range {
     return .{ .from = document.origin + first, .to = document.origin + last };
 }
 
+pub fn linkOffset(document: anytype, cell: vaxis.Cell) ?usize {
+    return linkGlyph(document, document.cellOffset(cell));
+}
+
+fn linkGlyph(document: anytype, offset: ?usize) ?usize {
+    const at = offset orelse return null;
+    const byte = document.shownByte(at) orelse return null;
+    return if (byte == ' ') null else at;
+}
+
 pub fn opens(document: anytype, spot: Spot) ?[]const u8 {
     if (spot.start == spot.end) return null;
-    return document.sessionAt(relative(document, spot.start) orelse return null);
+    const offset = linkGlyph(document, relative(document, spot.start)) orelse return null;
+    return document.sessionAt(offset);
 }
 
 pub const PeerHover = struct {
@@ -295,7 +306,7 @@ pub const PeerHover = struct {
 
     fn hit(document: anytype, cell: vaxis.Cell) ?[*]const u8 {
         const occurrence = cellOccurrence(cell) orelse return null;
-        return if (document.cellOffset(cell) != null) occurrence else null;
+        return if (linkOffset(document, cell) != null) occurrence else null;
     }
 
     fn cellOccurrence(cell: vaxis.Cell) ?[*]const u8 {
