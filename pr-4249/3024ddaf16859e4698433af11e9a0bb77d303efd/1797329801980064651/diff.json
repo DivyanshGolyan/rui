@@ -1,0 +1,117 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "focus-browse-wide",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "focus-browse-wide",
+        "size": "140x40",
+        "files": {
+          "png": "focus-browse-wide@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3024ddaf16859e4698433af11e9a0bb77d303efd",
+        "note": "Wide keyboard list moves only move the highlight: the open chat stays in the main pane until Enter.",
+        "cells_sha256": "4d2ad8987aa39ffa0f5be68c97043a45b19d001b9e512d82c11d785824da8e8e"
+      }
+    },
+    {
+      "name": "focus-browse-narrow",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "focus-browse-narrow",
+        "size": "46x30",
+        "files": {
+          "png": "focus-browse-narrow@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3024ddaf16859e4698433af11e9a0bb77d303efd",
+        "note": "Narrow Down selects only: the chat feed stays closed until explicit activation.",
+        "cells_sha256": "3f51c1999157a197eb64575762a295a97caffd7d8f7d1cb2c9abe57d6888bf92"
+      }
+    },
+    {
+      "name": "overview-selection",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "overview-selection",
+        "size": "140x40",
+        "files": {
+          "png": "overview-selection@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3024ddaf16859e4698433af11e9a0bb77d303efd",
+        "note": "Two selected chats expose actions above Settings without opening either chat.",
+        "cells_sha256": "e5beb536a2515cab8d37eea8a9c30cb4f47c61bc111b301ca42c625b2437313b"
+      }
+    },
+    {
+      "name": "overview-selection",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "overview-selection",
+        "size": "46x30",
+        "files": {
+          "png": "overview-selection@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3024ddaf16859e4698433af11e9a0bb77d303efd",
+        "note": "Two selected chats expose actions above Settings without opening either chat.",
+        "cells_sha256": "76680df6d1aea2d0c6759eceb0bd402042321a6ca8ff3a9b7bcaf7a2f5bcbc17"
+      }
+    },
+    {
+      "name": "overview-selection-cleared",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "overview-selection-cleared",
+        "size": "140x40",
+        "files": {
+          "png": "overview-selection-cleared@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3024ddaf16859e4698433af11e9a0bb77d303efd",
+        "note": "Escape clears the selected rows and hides bulk actions.",
+        "cells_sha256": "b2feef3d2f28ad2cdd36c011901b0d76beabf0f538ae67d23cd8f207d0e5b82d"
+      }
+    },
+    {
+      "name": "overview-selection-cleared",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "overview-selection-cleared",
+        "size": "46x30",
+        "files": {
+          "png": "overview-selection-cleared@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "3024ddaf16859e4698433af11e9a0bb77d303efd",
+        "note": "Escape clears the selected rows and hides bulk actions.",
+        "cells_sha256": "7e7435059e6763ffd1fc622ea227009927a1728e87b90d27bdeedbac4d8ff959"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
