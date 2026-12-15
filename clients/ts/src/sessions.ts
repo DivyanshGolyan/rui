@@ -217,15 +217,19 @@ export function agentSpec(spec: Partial<SessionSpec>): Schemas["Configuration"] 
 	};
 }
 
-function configureBody(store: string, key: string, session: string, spec: Partial<SessionSpec> & { preset?: string; parent?: string }): string {
-	return JSON.stringify({
+function configureBody(key: string, session: string, spec: Partial<SessionSpec> & { preset?: string; parent?: string }): (store: string) => string {
+	const { parent, preset } = spec;
+	const configuration: Schemas["Configuration"] = JSON.parse(JSON.stringify({
+		...agentSpec(spec), ...(parent === undefined ? {} : { parent }),
+	}));
+	return (store) => JSON.stringify({
 		version: WIRE_VERSION,
 		kind: "configure",
 		store,
 		key,
 		session,
-		configuration: { ...agentSpec(spec), ...(spec.parent === undefined ? {} : { parent: spec.parent }) },
-		...(spec.preset === undefined ? {} : { preset: spec.preset }),
+		configuration,
+		...(preset === undefined ? {} : { preset }),
 	} satisfies Schemas["ConfigureRequest"]);
 }
 
@@ -332,17 +336,17 @@ export class Session {
 	}
 
 	/** Sends a Message. The receipt is its admission number; the answer arrives in the feed (D8). */
-	async send(text: string, options: SendOptions): Promise<{ messageId: string }> {
+	async send(text: string, { idempotencyKey, env }: SendOptions): Promise<{ messageId: string }> {
 		const body = (store: string) =>
 			JSON.stringify({
 				version: WIRE_VERSION,
 				kind: "message",
 				store,
-				key: options.idempotencyKey,
+				key: idempotencyKey,
 				session: this.id,
 				text: { state: "value", value: text },
 			} satisfies Schemas["MessageRequest"]);
-		const reply = parse<Schemas["MessageReply"]>(await this.#link.exchange("/v1/message", body, environmentBytes(options.env)));
+		const reply = parse<Schemas["MessageReply"]>(await this.#link.exchange("/v1/message", body, environmentBytes(env)));
 		const messageId = accepted(reply.answer).admission;
 		return { messageId };
 	}
@@ -351,7 +355,7 @@ export class Session {
 	async update(fields: SessionUpdate, options?: WriteOptions): Promise<void> {
 		const idempotencyKey = key(options);
 		const reply = parse<Schemas["ConfigureReply"]>(
-			await this.#link.exchange("/v1/configure", (store) => configureBody(store, idempotencyKey, this.id, fields)),
+			await this.#link.exchange("/v1/configure", configureBody(idempotencyKey, this.id, fields)),
 		);
 		accepted(reply.answer);
 	}
@@ -514,7 +518,7 @@ export class Sessions {
 	/** Creates a Session. The key is required: a repeat returns the same Session (D7, D17). */
 	async create(spec: SessionCreate, options: { idempotencyKey: string }): Promise<Session> {
 		const reply = parse<Schemas["ConfigureReply"]>(
-			await this.#link.exchange("/v1/configure", (store) => configureBody(store, options.idempotencyKey, "", spec)),
+			await this.#link.exchange("/v1/configure", configureBody(options.idempotencyKey, "", spec)),
 		);
 		return new Session(this.#link, accepted(reply.answer).session);
 	}
