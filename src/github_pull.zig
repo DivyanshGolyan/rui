@@ -106,6 +106,16 @@ fn pull(arena: Allocator, client: anytype, target: Target) ![]const Observation 
         result[0].terminal = true;
         return result;
     }
+    var edited = try summary(arena, raw, status);
+    const metadata = try addMetadata(arena, raw, &edited);
+    var result: std.ArrayList(Observation) = .empty;
+    try result.ensureTotalCapacityPrecise(arena, 3);
+    try headAndDraft(arena, &result, item, null);
+    try result.append(arena, try action(arena, edited, "edited", "metadata", metadata));
+    return result.items;
+}
+
+pub fn addMetadata(arena: Allocator, raw: Value, item: *Value) !Value {
     var metadata: Value = .{ .object = .empty };
     inline for (.{ "title", "body", "locked", "mergeable", "mergeable_state" }) |key| {
         if (raw.object.get(key)) |value| try metadata.object.put(arena, key, value);
@@ -116,14 +126,9 @@ fn pull(arena: Allocator, client: anytype, target: Target) ![]const Observation 
     if (raw.object.get("milestone")) |m| try metadata.object.put(arena, "milestone", if (m == .null) .null else try field(m, "id"));
     if (raw.object.get("auto_merge")) |m| try metadata.object.put(arena, "auto_merge", if (m == .null) .null else try field(m, "merge_method"));
     if (raw.object.get("base")) |base| try metadata.object.put(arena, "base", try object(arena, .{ .ref = try field(base, "ref"), .sha = try field(base, "sha") }));
-    var edited = try summary(arena, raw, status);
     var it = metadata.object.iterator();
-    while (it.next()) |entry| try edited.object.put(arena, entry.key_ptr.*, entry.value_ptr.*);
-    var result: std.ArrayList(Observation) = .empty;
-    try result.ensureTotalCapacityPrecise(arena, 3);
-    try headAndDraft(arena, &result, item, null);
-    try result.append(arena, try action(arena, edited, "edited", "metadata", metadata));
-    return result.items;
+    while (it.next()) |entry| try item.object.put(arena, entry.key_ptr.*, entry.value_ptr.*);
+    return metadata;
 }
 
 pub fn headAndDraft(arena: Allocator, result: *std.ArrayList(Observation), item: Value, previous_child: ?Value) !void {

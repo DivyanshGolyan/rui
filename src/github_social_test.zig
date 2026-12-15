@@ -364,3 +364,36 @@ test "GitHub social repository PR description edits satisfy until once" {
     try expect(removed.len == 1 and removed[0].end == .until_matched);
     try expect(removed[0].payload.object.get("pull_request").?.object.get("body").? == .null);
 }
+
+test "GitHub social repository PR metadata tracks membership without ordering or replay" {
+    const sample = @import("github_sample.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"until":[{"event":"pull_request","match":{"action":"edited"}}]}
+    , .{});
+    const sub = (try @import("github_selector.zig").parse(a, args, .repository)).ok;
+    const target = try parse(web);
+    const path = api ++ "/pulls?state=all&sort=created&direction=desc&per_page=100&page=1";
+    const row = comptime pullChild("7", first, "false", "open");
+    const event = "pull_request";
+    inline for (.{ "labels", "assignees", "requested_reviewers", "requested_teams" }) |key| {
+        const start = "[{\"" ++ key ++ "\":[";
+        const end = "]," ++ row[1..] ++ "]";
+        const original = resource(path, start ++ "{\"id\":1},{\"id\":2}" ++ end);
+        const reordered = resource(path, start ++ "{\"id\":2},{\"id\":1}" ++ end);
+        const revised = resource(path, start ++ "{\"id\":3},{\"id\":1}" ++ end);
+        const baseline = try observe(a, original, target, event, null);
+        const same = try observe(a, reordered, target, event, baseline);
+        try expect(!(try sample.compare(a, sub, baseline, same)).active);
+        const updated = try observe(a, revised, target, event, same);
+        const changes = (try sample.compare(a, sub, same, updated)).deliveries.items;
+        try expect(changes.len == 1 and changes[0].end == .until_matched);
+        try equal("edited", changes[0].payload.object.get("action").?.string);
+        const ids = changes[0].payload.object.get("pull_request").?.object.get(key).?.array.items;
+        try expect(ids.len == 2 and ids[0].integer == 1 and ids[1].integer == 3);
+        const quiet = try observe(a, revised, target, event, updated);
+        try expect(!(try sample.compare(a, sub, updated, quiet)).active);
+    }
+}
