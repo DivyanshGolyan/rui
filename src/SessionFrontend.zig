@@ -3894,7 +3894,7 @@ fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) Feed
     const pacing: feed_reads.Pacing = if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own;
     return .{
         .now_ns = now_ns,
-        .scan_due_ns = self.pace.due(if (pacing == .linked and self.tools.shown()) .own else pacing),
+        .scan_due_ns = self.pace.due(pacing, self.tools.shown()),
         .opening = self.reading.opening.presentation(),
         .opening_before = self.reading.opening.before(),
         .opening_epoch = self.reading.opening.epoch,
@@ -4890,14 +4890,15 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
         self.live.calls = adopted.calls;
         const cursor = adopted.cursor;
         self.after_upgrade.update(.read_landed);
-        const tools_owed = self.tools.shown() and adopted.tools == null;
         self.pace.update(.{ .landed = .{
             .asked = request.feed_page.?,
             .position = cursor.position,
             .ordinal = cursor.ordinal,
             .end = cursor.end,
             .now_ns = self.awakeNs(),
-            .status_owed = self.panel.statusRead().owed or tools_owed,
+            .status_owed = self.panel.statusRead().owed,
+            .tools_shown = self.tools.shown(),
+            .tools_received = adopted.tools != null,
         } });
         self.reading.opening.landed(read, self.pace.scanCycle());
     }
