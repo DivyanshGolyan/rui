@@ -524,15 +524,6 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
-pub const waiting_sql = "m.turn_id IS NULL AND m.admission_id>=s_state.queue_first";
-
-pub const first_waiting_sql = "(SELECT min(m.admission_id) FROM admission m @index(admission_session_order) WHERE m.session_ref=s_state.session_ref AND " ++ waiting_sql ++ ")";
-
-pub const waiting_range_sql = "SELECT s_state.session_ref,min(m.admission_id) AS waiting_id,max(m.admission_id) AS waiting_last," ++
-    "count(m.admission_id) AS waiting_count,min(CASE WHEN m.retry_turn_id IS NOT NULL THEN m.admission_id END) AS first_retry " ++
-    "FROM session_state s_state LEFT JOIN admission m @index(admission_session_order) ON m.session_ref=s_state.session_ref AND " ++ waiting_sql ++
-    " WHERE s_state.session_ref=?1 GROUP BY s_state.session_ref";
-
 pub fn chosen(input: admission_rule.Input, gate: connection_pause.Gate, head: rsql.HeadsRead.Head) error{CorruptStore}!?admission_rule.Selection {
     const state = head.state orelse return error.CorruptStore;
     const provider = head.provider orelse return error.CorruptStore;
