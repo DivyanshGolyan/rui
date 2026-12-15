@@ -1183,7 +1183,6 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
 fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
-        .settleActionAttemptAdmitting => round_budgets.get(point) + @intFromBool(engine == .sqlite),
         else => round_budgets.get(point),
     };
 }
@@ -3755,7 +3754,7 @@ test "SH-205 plan publishes nothing when the server loses the keyed read" {
 }
 
 test "SH-205 plan fits the Store scratch reservation" {
-    try std.testing.expectEqual(131192, @sizeOf(transition.Plan(@import("domain/model_admission.zig").AdmitModel)));
+    try std.testing.expectEqual(95896, @sizeOf(transition.Plan(@import("domain/model_admission.zig").AdmitModel)));
     try std.testing.expectEqual(43736, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(33400, @sizeOf(transition.Plan(TestingCohortDating)));
 }

@@ -441,34 +441,6 @@ pub const Tail = struct {
     step: *const fn (*anyopaque) bool,
 };
 
-pub const Carry = struct {
-    read: ?struct {
-        context: *anyopaque,
-        queue: *const fn (*anyopaque) bool,
-        step: *const fn (*anyopaque) bool,
-    } = null,
-    carried: bool = false,
-
-    pub fn queued(carry: *Carry) ?Tail {
-        const read = carry.read orelse return null;
-        carry.carried = read.queue(read.context);
-        return if (carry.carried) .{ .context = read.context, .step = read.step } else null;
-    }
-};
-
-pub fn carriedAfter(first: ?Tail, carry: ?*Carry, both: *[2]Tail) ?Tail {
-    const then = if (carry) |c| c.queued() else null;
-    const lead = first orelse return then;
-    const rest = then orelse return lead;
-    both.* = .{ lead, rest };
-    return .{ .context = both, .step = stepBoth };
-}
-
-fn stepBoth(context: *anyopaque) bool {
-    const both: *[2]Tail = @ptrCast(@alignCast(context));
-    return both[0].step(both[0].context) and both[1].step(both[1].context);
-}
-
 pub const Unfollowed = struct {
     pub fn queue(_: *Unfollowed, _: anytype) void {}
     pub fn followed(_: *Unfollowed) void {}
@@ -566,10 +538,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.* = .{ .store = entry.store, .heads_read = headsOf(entry.store) };
         }
 
-        pub fn openKeepingHeads(entry: *const store_core.Entry) Self {
-            return .{ .store = entry.store, .heads_read = if (comptime keeps_heads) entry.store.headsRead() else null };
-        }
-
         fn headsOf(store: *Store) ?*rsql.HeadsRead {
             if (comptime !keeps_heads) return null;
             const heads = store.headsRead();
@@ -605,33 +573,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn run(a: *Self) Error!void {
-            return a.runCarrying(null);
-        }
-
-        pub fn runCarrying(a: *Self, tail: ?Tail) Error!void {
             if (@import("builtin").is_test) a.store.testing_content_work.rounds += 1;
-            a.passWith(tail);
+            a.pass();
             if (a.failure) |err| return err;
-        }
-
-        pub fn stepCarried(a: *Self) Error!void {
-            comptime std.debug.assert(reads_only);
-            defer {
-                for (a.queue[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
-                a.queued = 0;
-            }
-            if (a.failure) |err| {
-                for (a.queue[0..a.queued]) |*entry| a.store.engine.endStatement(entry.statement);
-                return err;
-            }
-            for (a.queue[0..a.queued]) |*entry| {
-                entry.borrowed.check();
-                entry.run(a, entry) catch |err| {
-                    a.failure = err;
-                    return err;
-                };
-                a.store.engine.endStatement(entry.statement);
-            }
         }
 
         fn pass(a: *Self) void {
@@ -907,10 +851,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn commitFollowed(a: *Self, follow: anytype) Error!void {
-            return a.commitCarrying(follow, null);
-        }
-
-        pub fn commitCarrying(a: *Self, follow: anytype, carry: ?*Carry) Error!void {
             comptime std.debug.assert(transacts or mode == .single);
             if (comptime @import("builtin").is_test) a.store.testing_content_work.rounds += 1;
             if (comptime mode == .single) if (a.failure == null and a.queued != 1)
@@ -921,7 +861,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.phase = .ended;
                 return;
             }
-            try a.finishWrites(follow, carry);
+            try a.finishWrites(follow);
             store_core.commit(a.store) catch |err| {
                 a.failure = err;
                 return err;
@@ -956,7 +896,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.transactional() and a.phase == .opened) @panic("a write Access neither committed nor abandoned its transaction");
         }
 
-        fn finishWrites(a: *Self, follow: anytype, carry: ?*Carry) Error!void {
+        fn finishWrites(a: *Self, follow: anytype) Error!void {
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             for (a.pending_rows) |row| if (row != null) {
@@ -985,8 +925,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 const values = a.store.identities();
                 if (identityMarks(values.taken.count() != 0, values.next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
             }
-            const commits = carry == null and a.bindCommit();
-            if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow, carry) else a.pass();
+            const commits = a.bindCommit();
+            if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;
             if (commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
             if (a.failure) |err| return err;

@@ -691,8 +691,8 @@ test "a failed context read answers its reader's name and fences only Turn reads
             .bytes => model_admission_domain.context_bytes_sql,
             .compound_bytes => model_admission_domain.context_compound_bytes_sql,
         } else switch (case.read) {
-            .context => model_admission_domain.selected_context_sql,
-            .bytes => model_admission_domain.within_pressure_sql,
+            .context => model_admission_domain.AdmitModel.Read.sql,
+            .bytes => model_admission_domain.candidate_bytes_sql,
             .compound_bytes => unreachable,
         } };
         fault.arm(storage.sqliteDatabase());
@@ -700,7 +700,7 @@ test "a failed context read answers its reader's name and fences only Turn reads
         if (report)
             try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024))
         else
-            try std.testing.expectError(if (case.read == .bytes) error.StatementFailed else error.SessionReadFailed, storage.admitNextModelAttempt(.{}));
+            try std.testing.expectError(error.StatementFailed, storage.admitNextModelAttempt(.{}));
         try std.testing.expect(fault.failed > 0);
         try std.testing.expectEqual(!report, storage.isFenced());
     }
