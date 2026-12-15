@@ -4909,6 +4909,33 @@ fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
     }
 }
 
+test "draft edits resize a following feed without measuring resident history again" {
+    const held = try HeldFrontend.withEmptySkills();
+    defer held.destroy();
+    const page = try std.testing.allocator.alloc(feed_window.Entry, feed_window.entry_capacity);
+    defer std.testing.allocator.free(page);
+    for (page, 1..) |*entry, i| entry.* = .{ .key = .{ .position = i }, .text = .{ .bytes = if (i == page.len) "newest" else "earlier" } };
+    try held.screen.feed.append(page);
+    viewport.measured_lines = 0;
+    _ = try held.draw();
+    try std.testing.expect(viewport.measured_lines >= page.len);
+    const height = held.screen.height;
+    for ([_]struct { keys: []const u8, draft: []const u8 }{
+        .{ .keys = "a", .draft = "a" },
+        .{ .keys = "\x1b[200~b\rc\rd\x1b[201~", .draft = "ab\nc\nd" },
+        .{ .keys = "\x1f", .draft = "a" },
+    }) |edit| {
+        viewport.measured_lines = 0;
+        try held.keys(edit.keys);
+        try std.testing.expectEqualStrings(edit.draft, held.self.input.composition().bytes);
+        try std.testing.expectEqual(0, viewport.measured_lines);
+        const frame = try held.draw();
+        try std.testing.expect(viewport.measured_lines < page.len);
+        try std.testing.expect(screenTextPoint(frame, "newest", 0, 0) != null);
+        try std.testing.expectEqual(height - std.mem.count(u8, edit.draft, "\n"), held.screen.height);
+    }
+}
+
 test "feed reads wait for a measured viewport before the optional title" {
     const held = try HeldFrontend.create();
     defer held.destroy();
