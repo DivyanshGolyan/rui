@@ -853,8 +853,7 @@ fn walkBoundary(a: *ReadAccess, view: *RequestPage) !void {
     if (!try checkOutputsStep(a, view)) return error.CorruptStore;
 }
 
-/// Supply only when no request preparation is open. The page may be uninitialized until open.
-pub const Start = struct {
+pub const StartWhenIdle = struct {
     view: *RequestPage,
     settings: *HistoricalSettings,
     remembered: ?Remembered = null,
@@ -864,9 +863,12 @@ pub const Start = struct {
         of: *const fn (context: *anyopaque, session: []const u8) ?Resume,
     };
 
-    pub fn open(start: Start, binding: AttemptBinding) bool {
+    pub fn open(start: StartWhenIdle, binding: AttemptBinding) bool {
         start.view.open(binding);
-        start.view.allocatePage() catch return false;
+        start.view.allocatePage() catch {
+            start.view.close();
+            return false;
+        };
         return true;
     }
 };
@@ -922,7 +924,7 @@ pub const SettingsRead = struct {
         return .{ .view = view, .out = out, .selector = selector, .first = view.output_frontier == null };
     }
 
-    pub fn readAhead(read: *SettingsRead, start: Start, session: []const u8) void {
+    pub fn readAhead(read: *SettingsRead, start: StartWhenIdle, session: []const u8) void {
         std.debug.assert(read.first);
         const remembered = start.remembered orelse return;
         const from = remembered.of(remembered.context, session) orelse return;

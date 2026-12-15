@@ -1946,7 +1946,7 @@ pub const AdmitModel = struct {
     };
 
     pub const Starting = struct {
-        start: historical_domain.Start,
+        start: historical_domain.StartWhenIdle,
         selector: *const @FieldType(Store, "selector"),
         request: historical_domain.SettingsRead = undefined,
     };
