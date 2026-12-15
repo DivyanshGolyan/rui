@@ -45,13 +45,12 @@ export type SessionSearchPage =
 
 const kindOrder = ["user", "assistant", "call", "label"] as const satisfies readonly SessionSearchKind[];
 
-function body(store: string, request: SessionSearchRequest): string {
-	const envelope = { version: WIRE_VERSION, kind: "session_search", store } as const;
+function searchFields(request: SessionSearchRequest) {
 	if (request.cursor !== undefined) {
 		if (request.query !== undefined || request.kinds !== undefined || request.archive !== undefined || request.limit !== undefined) {
 			throw new TypeError("a search cursor must be used alone");
 		}
-		return JSON.stringify({ ...envelope, cursor: request.cursor } satisfies Schemas["SessionSearchRequest"]);
+		return { cursor: request.cursor };
 	}
 	let kinds: SessionSearchKind[] | undefined;
 	if (request.kinds !== undefined) {
@@ -59,11 +58,12 @@ function body(store: string, request: SessionSearchRequest): string {
 		kinds = kindOrder.filter(kind => selected.has(kind));
 		if (kinds.length !== selected.size) throw new TypeError("unknown session search kind");
 	}
-	return JSON.stringify({ ...envelope, query: request.query,
+	return {
+		query: request.query,
 		...(kinds === undefined ? {} : { kinds }),
 		...(request.archive === undefined ? {} : { archive: request.archive }),
 		...(request.limit === undefined ? {} : { limit: String(request.limit) }),
-	} satisfies Schemas["SessionSearchRequest"]);
+	};
 }
 
 export const maxPageBytes = 256 * 1024;
@@ -152,7 +152,10 @@ function page(bytes: Buffer): SessionSearchPage {
 }
 
 export async function searchSessions(link: Link, request: SessionSearchRequest, signal?: AbortSignal): Promise<SessionSearchPage> {
-	const bytes = await link.exchange("/v1/session-search", store => body(store, request), undefined, { max: maxPageBytes }, signal);
+	const fields = searchFields(request);
+	const bytes = await link.exchange("/v1/session-search", store => JSON.stringify({
+		version: WIRE_VERSION, kind: "session_search", store, ...fields,
+	} satisfies Schemas["SessionSearchRequest"]), undefined, { max: maxPageBytes }, signal);
 	try {
 		return page(bytes);
 	} catch (error) {
