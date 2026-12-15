@@ -1258,8 +1258,7 @@ const stored_boundary_columns = "o.admission_position,state.context_base_positio
     "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", "base_revision") ++ " AS base_host," ++
     replay_wire.operationBindingAsSql("base_revision", "base") ++ ",CASE WHEN bag.content_id IS NOT NULL THEN anchor.session_position END AS anchor_position," ++
     first_message_sql ++ " AS first_message," ++ compound_oracle_sql ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
-    "(SELECT previous.tool_set_id FROM model_call previous @index(model_call_admission) WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position" ++
-    " AND " ++ anchored.sql("previous.admission_position", "0") ++ " ORDER BY previous.admission_position DESC LIMIT 1) AS previous_tool_set," ++
+    previousToolSetSql("o.session_ref", "o.admission_position", "0") ++ " AS previous_tool_set," ++
     tool_set.declarableCountSql("tool_set") ++ " AS declarable," ++
     "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position) AS previous_position ";
 
@@ -1498,7 +1497,9 @@ fn entriesSql(comptime paging: Paging) []const u8 {
         .scan => "WITH page_results AS (SELECT " ++ result_keys ++ "FROM model_call current " ++
             "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position>?2 AND e.session_position<current.admission_position " ++ result_keys_where ++ ") ",
         .seek => "WITH page_entries AS (SELECT e.session_position AS page_position " ++ entry_from ++ entry_where ++ "ORDER BY e.session_position " ++ page_limit ++ ")," ++
-            "page_calls AS (SELECT earlier.operation_id AS page_operation " ++ page_calls_from ++ call_where ++ page_calls_revision ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
+            "page_calls AS (SELECT earlier.session_ref,earlier.settings_revision,earlier.admission_position,earlier.tool_set_id," ++
+            "earlier.operation_id,earlier.effort_source_revision,earlier.previous_reasoning_effort,earlier.reasoning_effort " ++
+            page_calls_from ++ call_where ++ page_calls_revision ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
             "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
             "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") ",
     };
@@ -1510,7 +1511,7 @@ fn entriesSql(comptime paging: Paging) []const u8 {
     };
     const calls = switch (paging) {
         .scan => call_from ++ call_where,
-        .seek => "FROM page_calls JOIN model_call earlier ON earlier.operation_id=page_calls.page_operation JOIN model_call current ON current.operation_id=?1 " ++
+        .seek => "FROM page_calls earlier JOIN model_call current ON current.operation_id=?1 " ++
             "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision ",
     };
     return pages ++ "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 WHEN 6 THEN 3 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",r.model,r.provider,r.codec,e.item_kind," ++
@@ -1653,10 +1654,13 @@ const declared_members_from = "tool_set_member member JOIN tool_record tool ON t
 
 fn declared_members_where(comptime session: []const u8, comptime set: []const u8, comptime position: []const u8, comptime anchor: []const u8) []const u8 {
     return "member.tool_set_id=" ++ set ++ " AND tool.owner<>'provider' AND " ++ tool_defs.sql.offered("tool.owner") ++ " AND member.tool_record_id NOT IN (" ++
-        "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce((" ++
-        "SELECT previous.tool_set_id FROM model_call previous " ++
+        "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce(" ++ previousToolSetSql(session, position, anchor) ++ ",0))";
+}
+
+fn previousToolSetSql(comptime session: []const u8, comptime position: []const u8, comptime anchor: []const u8) []const u8 {
+    return "(SELECT previous.tool_set_id FROM model_call previous @index(model_call_admission) " ++
         "WHERE previous.session_ref=" ++ session ++ " AND previous.admission_position<" ++ position ++
-        " AND " ++ anchored.sql("previous.admission_position", anchor) ++ " ORDER BY previous.admission_position DESC LIMIT 1),0))";
+        " AND " ++ anchored.sql("previous.admission_position", anchor) ++ " ORDER BY previous.admission_position DESC LIMIT 1)";
 }
 
 const anchored = struct {
