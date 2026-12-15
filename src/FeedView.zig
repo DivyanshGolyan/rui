@@ -873,6 +873,14 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell
         else => .elsewhere,
     };
     if (try self.revealEvent(ctx, reveal, nowMs(ctx.io))) return;
+    if (target == .message or target == .select or target == .action) {
+        var pin: Feed.Pin = .{ .key = spot.start.key };
+        if (self.drawn.first) |first| if (pin.key.order(first.key) == .eq) {
+            pin.line = self.drawn.visible.line;
+            pin.row = self.drawn.visible.row;
+        };
+        self.anchor.holdVisible(pin);
+    }
     switch (target) {
         .copy, .elsewhere => {},
         .message, .select => if (handler.on_focus) |focus| try focus(handler.userdata, ctx),
@@ -1898,6 +1906,7 @@ test "FeedView a click anywhere on a tool's heading row opens it; a click on any
     };
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
+    defer window.deinit();
     var heading: viewport.Sized(256, true) = .{};
     try heading.append(@import("tool_fold.zig").heading_marker ++ "✓ List files\n");
     try heading.prepare();
@@ -1937,6 +1946,20 @@ test "FeedView a click anywhere on a tool's heading row opens it; a click on any
         try std.testing.expectEqual(before.selected + @intFromBool(!case.opens), actions.selected);
         _ = try testFrame(&view, arena.allocator(), 40, 3);
     }
+    anchor.apply(.{ .pin = .{ .key = .{ .position = 30 } } });
+    _ = try testFrame(&view, arena.allocator(), 40, 3);
+    try retryMouse(&view, &ctx, .{ .row = tool_row.?, .col = 1 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = tool_row.?, .col = 1 }, .release);
+    const key: resident.Key = .{ .position = 20 };
+    var opened: viewport.Sized(256, true) = .{};
+    try opened.append(@import("tool_fold.zig").heading_marker ++ "✓ List files\n1\n2\n3\n4\n");
+    try opened.prepare();
+    _ = try window.showTool(key, true, .{}, resident.Text.fromDocument(&opened), .{}, &.{}, 1);
+    const expanded = try testFrame(&view, arena.allocator(), 40, 3);
+    try std.testing.expectEqualStrings("✓", testCell(expanded, 0, 0));
+    _ = try window.showTool(key, false, .{}, resident.Text.fromDocument(&heading), .{}, &.{}, 1);
+    anchor.follow();
+    _ = try testFrame(&view, arena.allocator(), 40, 3);
     const before = actions;
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 1 }, .press);
     try window.append(&.{.{ .key = .{ .position = 40 }, .text = resident.Text.fromDocument(&heading), .tight = true }});

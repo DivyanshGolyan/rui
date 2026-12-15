@@ -85,6 +85,11 @@ pub fn Feed(comptime Key: type) type {
             self.move(entries, height, amount, edges);
         }
 
+        pub fn holdVisible(self: *Self, at: Pin) void {
+            if (self.anchor == .at and order(at.key, self.anchor.at.key) == .lt)
+                self.apply(.{ .pin = at });
+        }
+
         pub fn show(self: *Self, entries: []const Entry, height: u32, key: Key, line: ?u32, edges: Edges) void {
             if (height == 0) return;
             const layout = self.measure(entries, height, edges);
@@ -93,6 +98,8 @@ pub fn Feed(comptime Key: type) type {
                 if (order(entry.key, key) == .eq) break entryRows(entry);
                 start += entryRows(entry);
             } else return;
+            if (rows == 0) return;
+            var at: Pin = .{ .key = key };
             if (line) |index| if (rows > height) {
                 const entry = for (entries) |entry| {
                     if (order(entry.key, key) == .eq) break entry;
@@ -100,9 +107,10 @@ pub fn Feed(comptime Key: type) type {
                 if (index < entry.lines.len) {
                     for (entry.lines[0..index]) |above| start += above;
                     rows = entry.lines[index];
+                    at.line = index;
                 }
             };
-            if (start >= layout.top and start + rows <= layout.top + height) return;
+            if (start >= layout.top and start + rows <= layout.top + height) return self.holdVisible(at);
             const top = if (start < layout.top or rows > height) start else start + rows - height;
             self.banked_rows = 0;
             self.move(entries, height, @as(i64, @intCast(top)) - @as(i64, @intCast(layout.top)), edges);
@@ -587,4 +595,19 @@ test "Feed fills below a pin until the end, then above it, without following lat
     feed.append(entries, 5, end);
     try std.testing.expectEqualDeep(F.Visible{ .first = 1 }, feed.visible(entries, 5, end));
     try std.testing.expect(!feed.following());
+}
+
+test "Feed selecting an earlier row keeps it in view as it expands or newer rows arrive" {
+    const F = Feed(u64);
+    const edges: F.Edges = .{ .start = true, .end = true };
+    var entries = [_]F.Entry{ .{ .key = 1, .lines = &.{8} }, .{ .key = 2, .lines = &.{1} }, .{ .key = 3, .lines = &.{1} }, .{ .key = 4, .lines = &.{9} } };
+    var feed: F = .{ .anchor = .{ .at = .{ .key = 3 } } };
+    const before = feed.visible(entries[0..3], 4, edges);
+    feed.show(entries[0..3], 4, 2, null, edges);
+    try std.testing.expectEqualDeep(before, feed.visible(entries[0..3], 4, edges));
+    entries[1].lines = &.{ 1, 7 };
+    feed.replace(entries[1]);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 1 }, feed.visible(entries[0..3], 4, edges));
+    feed.append(&entries, 4, edges);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 1 }, feed.visible(&entries, 4, edges));
 }
