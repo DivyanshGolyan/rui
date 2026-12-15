@@ -540,12 +540,43 @@ const BashLane = struct {
     prepared: bash.Prepared,
 };
 
+const BashLaneMemory = struct {
+    base: BashLane,
+    mapped: [store_module.cohort_max - 1]?*BashLane,
+
+    fn at(memory: *BashLaneMemory, lane: u8) *BashLane {
+        return if (lane == 0) &memory.base else memory.mapped[lane - 1].?;
+    }
+
+    fn reserve(memory: *BashLaneMemory, lane: u8) bool {
+        if (lane == 0 or memory.mapped[lane - 1] != null) return true;
+        const fresh = pages.Mapped(BashLane).map() catch return false;
+        memory.mapped[lane - 1] = fresh.value;
+        return true;
+    }
+
+    fn release(memory: *BashLaneMemory, lanes: []const u8) void {
+        for (lanes) |lane| {
+            if (lane == 0) continue;
+            const held = memory.mapped[lane - 1] orelse continue;
+            (pages.Mapped(BashLane){ .value = held }).unmap();
+            memory.mapped[lane - 1] = null;
+        }
+    }
+
+    fn releaseAll(memory: *BashLaneMemory) void {
+        var every: [store_module.cohort_max]u8 = undefined;
+        for (&every, 0..) |*lane, i| lane.* = @intCast(i);
+        memory.release(&every);
+    }
+};
+
 fn takeBashPreparing(slot: *const ExecutionSlot, workspace: *Workspace) bash.PreparedCleanup {
     const active = &slot.bash_preparing;
     return switch (active.stage) {
         .queued => .{},
         .preparing => workspace.bash_preparation.cancel(),
-        .parked => workspace.bash_lanes[active.lane].prepared.takeCleanup(),
+        .parked => workspace.bash_lanes.at(active.lane).prepared.takeCleanup(),
     };
 }
 
@@ -572,6 +603,21 @@ const BashLaneUses = struct {
 fn freeBashLanes(run: *Run, into: *[store_module.cohort_max]u8) []u8 {
     const found = BashLaneUses.of(run);
     return BashLanes.free(found.uses[0..found.len], into);
+}
+
+fn reservedBashLanes(run: *Run, workspace: *Workspace, wanted: usize, into: *[store_module.cohort_max]u8) []u8 {
+    return reserveLanes(&workspace.bash_lanes, freeBashLanes(run, into), wanted);
+}
+
+fn reserveLanes(memory: anytype, free: []u8, wanted: usize) []u8 {
+    var usable: usize = 0;
+    for (free) |lane| {
+        if (usable == wanted) break;
+        if (!memory.reserve(lane)) continue;
+        free[usable] = lane;
+        usable += 1;
+    }
+    return free[0..usable];
 }
 
 const bash_labels: action_attempt.Labels = .{
@@ -893,7 +939,7 @@ const Workspace = struct {
     bash_window: [bash.copy_window_bytes]u8,
     auth_worker: AuthWorker,
     mcp_refresh_room: auth_refresh.Room,
-    bash_lanes: [store_module.cohort_max]BashLane,
+    bash_lanes: BashLaneMemory,
     bash_preparation: bash.Preparation,
     event_data: output_decode.EventData,
     interpret: output_decode.Interpret,
@@ -974,6 +1020,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     };
     defer mapped_workspace.unmap();
     const workspace = mapped_workspace.value;
+    defer workspace.bash_lanes.releaseAll();
     workspace.model_admission.init();
     defer workspace.model_admission.deinit();
     withAuthWorkers(&run, workspace);
@@ -2764,14 +2811,14 @@ fn admitBashAttempt(
     workspace: *Workspace,
 ) execution_turn.Admission {
     var free: [store_module.cohort_max]u8 = undefined;
-    const lanes = freeBashLanes(run, &free);
+    const lanes = reservedBashLanes(run, workspace, run.shared.store.bashDemand(capacity, store_module.cohort_max), &free);
     var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
     var outs: [store_module.cohort_max]*store_module.ActionExecutionInput = undefined;
     var width: usize = 0;
     for (lanes) |lane| {
         if (!coverNextCall(run)) break;
         tokens[width] = parts.custody.reserve() orelse break;
-        outs[width] = &workspace.bash_lanes[lane].input;
+        outs[width] = &workspace.bash_lanes.at(lane).input;
         width += 1;
     }
     if (width == 0) return if (lanes.len != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
@@ -2795,7 +2842,7 @@ fn admitBashAttempt(
 fn queueBashAttempt(run: *Run, workspace: *Workspace, lane: u8, attempt: action_attempt.Attempt) void {
     const slot = run.slots.at(attempt.token.index);
     std.debug.assert(slot.* == .free);
-    moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt, .lane = lane, .admitted = workspace.bash_lanes[lane].input.runner.bash.watch });
+    moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt, .lane = lane, .admitted = workspace.bash_lanes.at(lane).input.runner.bash.watch });
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, attempt.binding);
 }
 
@@ -2808,7 +2855,7 @@ fn startOldestBash(run: *Run, workspace: *Workspace) void {
 fn prepareBashAttempt(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) void {
     const active = &slot.bash_preparing;
     active.stage = .preparing;
-    const input = &workspace.bash_lanes[active.lane].input;
+    const input = &workspace.bash_lanes.at(active.lane).input;
     const action_binding = active.attempt.binding;
     run.shared.probes.traceAction("bash_prepare_start", action_binding);
     const arguments = run.shared.store.locate(input.runner.bash.arguments);
@@ -2832,12 +2879,14 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
     var walk = run.slots.each(.bash_preparing);
     while (walk.next()) |slot| progressed = advanceBashLane(run, workspace, slot) or progressed;
     if (run.shared.lifecycle.launchAllowed()) startOldestBash(run, workspace);
+    var free: [store_module.cohort_max]u8 = undefined;
+    workspace.bash_lanes.release(freeBashLanes(run, &free));
     return progressed;
 }
 
 fn advanceBashLane(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) bool {
     const active = &slot.bash_preparing;
-    const prepared = &workspace.bash_lanes[active.lane].prepared;
+    const prepared = &workspace.bash_lanes.at(active.lane).prepared;
     if (!run.shared.lifecycle.launchAllowed()) {
         discardBashResources(run, slot, takeBashPreparing(slot, workspace));
         return true;
@@ -4053,17 +4102,17 @@ fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module
     const probes = run.shared.probes;
     switch (decision) {
         .offer => |capacity| {
-            if (coverNextCall(run)) {
+            var free: [store_module.cohort_max]u8 = undefined;
+            const lanes = reservedBashLanes(run, workspace, 1, &free);
+            if (lanes.len == 0) {
+                probes.traceOperation("bash_lane_unavailable", binding);
+            } else if (coverNextCall(run)) {
                 const parts = run.execution.attempts(run.shared.store, probes, run.settings.background_after_ms);
-                var free: [store_module.cohort_max]u8 = undefined;
-                const lanes = freeBashLanes(run, &free);
-                std.debug.assert(lanes.len != 0);
                 const lane = lanes[0];
-                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_lanes[lane].input);
+                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_lanes.at(lane).input);
                 probes.traceOperation(if (attempt != null) "bash_direct" else "bash_offer_declined", binding);
                 return if (attempt) |admitted| .{ .attempt = admitted, .lane = lane } else null;
-            }
-            probes.traceOperation("bash_cover_failed", binding);
+            } else probes.traceOperation("bash_cover_failed", binding);
         },
         else => probes.traceOperation(@tagName(decision), binding),
     }
@@ -6310,6 +6359,63 @@ test "closed Bash payloads keep their typed binding identity" {
     try checkSlotCustodyAgreement(&slots, &custody, null);
     try custody.cleanupComplete(first_token);
     try custody.cleanupComplete(second_token);
+}
+
+test "Bash lane memory beyond the first lane is mapped when a lane is reserved and unmapped when it is released" {
+    const memory = try pages.Mapped(BashLaneMemory).map();
+    defer memory.unmap();
+    const lanes = memory.value;
+    defer lanes.releaseAll();
+    try std.testing.expect(lanes.reserve(0));
+    for (lanes.mapped) |held| try std.testing.expect(held == null);
+    try std.testing.expect(lanes.reserve(3));
+    try std.testing.expect(lanes.reserve(15));
+    const third = lanes.at(3);
+    try std.testing.expect(lanes.reserve(3));
+    try std.testing.expectEqual(third, lanes.at(3));
+    third.input.timeout_ms = 7;
+    lanes.at(0).input.timeout_ms = 9;
+    lanes.release(&.{ 0, 3 });
+    try std.testing.expect(lanes.mapped[2] == null);
+    try std.testing.expect(lanes.mapped[14] != null);
+    try std.testing.expectEqual(@as(u64, 9), lanes.at(0).input.timeout_ms);
+    try std.testing.expect(lanes.reserve(3));
+    try std.testing.expectEqual(@as(u64, 0), lanes.at(3).input.timeout_ms);
+    lanes.releaseAll();
+    for (lanes.mapped) |held| try std.testing.expect(held == null);
+}
+
+test "Bash admission maps lanes only for the ready demand, and a lane that cannot be mapped narrows the cohort" {
+    const Memory = struct {
+        refused: []const u8,
+        reserved: [store_module.cohort_max]bool = @splat(false),
+
+        fn reserve(memory: *@This(), lane: u8) bool {
+            if (lane != 0 and std.mem.indexOfScalar(u8, memory.refused, lane) != null) return false;
+            memory.reserved[lane] = true;
+            return true;
+        }
+    };
+    const Row = struct { free: []const u8, wanted: usize, refused: []const u8 = &.{}, lanes: []const u8 };
+    const rows = [_]Row{
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 0, .lanes = &.{} },
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 1, .lanes = &.{0} },
+        .{ .free = &.{ 2, 3, 4 }, .wanted = 1, .lanes = &.{2} },
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 3, .lanes = &.{ 0, 1, 2 } },
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 3, .refused = &.{ 1, 2, 3 }, .lanes = &.{0} },
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 3, .refused = &.{1}, .lanes = &.{ 0, 2, 3 } },
+        .{ .free = &.{ 1, 2 }, .wanted = 2, .refused = &.{ 1, 2 }, .lanes = &.{} },
+    };
+    for (rows) |row| {
+        var memory: Memory = .{ .refused = row.refused };
+        var free: [store_module.cohort_max]u8 = undefined;
+        @memcpy(free[0..row.free.len], row.free);
+        const lanes = reserveLanes(&memory, free[0..row.free.len], row.wanted);
+        try std.testing.expectEqualSlices(u8, row.lanes, lanes);
+        var mapped: usize = 0;
+        for (memory.reserved) |held| mapped += @intFromBool(held);
+        try std.testing.expectEqual(row.lanes.len, mapped);
+    }
 }
 
 test "preparing slots belong to their live preparations" {
