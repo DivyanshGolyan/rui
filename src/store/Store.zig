@@ -121,6 +121,7 @@ pub const Store = struct {
     io: std.Io,
     engine: Engine,
     selector: Bounded(store_path.max_bytes),
+    request_rows: historical_domain.RowScratch = .{},
     fenced: std.atomic.Value(bool) = .init(false),
     commit_generation: std.atomic.Value(u64) = .init(0),
     changes: *Guarded(change_ring.Ring),
@@ -2689,6 +2690,7 @@ pub const Store = struct {
     }
 
     fn readHistoricalMessagePartHeld(self: *Store, page: *RequestPage) !RequestPage.MessageProgress {
+        try page.bindRows(&self.request_rows);
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
