@@ -15,7 +15,6 @@ const secrets = @import("secret_value.zig");
 pub const DiscussionSchedule = discussion.Schedule;
 pub const DiscussionWindow = enum { open_only, include_terminal };
 
-
 pub const OptionalState = struct {
     discussion: DiscussionSchedule = .{},
     workflow: workflow.State = .{},
