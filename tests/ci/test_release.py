@@ -295,7 +295,7 @@ class PlanTest(unittest.TestCase):
     def npm_workflow(self, public):
         tools = Path("tools").resolve()
         tools.mkdir()
-        for tool in ("node", "tar", "rm", "cp"):
+        for tool in ("node", "tar", "gzip", "rm", "cp"):
             (tools / tool).symlink_to(shutil.which(tool))
         (tools / "gh").write_text('''#!/bin/sh
 [ "$1 $2 $3" = "release download v0.48.0" ] || exit 1
