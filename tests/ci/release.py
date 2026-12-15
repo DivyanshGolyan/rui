@@ -223,7 +223,7 @@ def installer(template, version, digests, publish, policy):
     return text
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     planned = commands.add_parser("plan", help="print version and immutable main SHA, or an empty version to skip")
@@ -242,7 +242,7 @@ def main():
     assembled.add_argument("output", type=Path)
     assembled.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[2],
                            help="checkout whose executable assets the installer will publish")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.command == "plan":
         print(f"version={plan(args.sha) or ''}")
         print(f"sha={resolve_sha(args.sha)}")

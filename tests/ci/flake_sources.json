@@ -153,7 +153,7 @@
     "test_double": 5
   },
   "tests/ci/test_release.py": {
-    "test_double": 5
+    "test_double": 3
   },
   "tests/ci/test_release_publication.py": {
     "test_double": 10

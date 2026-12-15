@@ -214,12 +214,12 @@ class PlanTest(unittest.TestCase):
         notes.write_text("Release notes\n")
         with patch("release.publication.repair_stable", side_effect=SystemExit("pointer update failed")), \
                 self.assertRaisesRegex(SystemExit, "pointer update failed"):
-            release.publish("0.48.0", sha, directory, notes)
+            release.main(["publish", "0.48.0", sha, str(directory), str(notes)])
         self.assertFalse(self.records[0]["draft"])
         self.assertEqual(git("ls-remote", "origin", "refs/heads/stable"), "")
         mutations = [call for call in self.gh_calls if "--method" in call]
         with contextlib.redirect_stderr(io.StringIO()):
-            release.publish("0.48.0", sha, directory, notes)
+            release.main(["publish", "0.48.0", sha, str(directory), str(notes)])
         self.assertEqual(git("ls-remote", "origin", "refs/heads/stable").split()[0], sha)
         self.assertEqual(mutations, [call for call in self.gh_calls if "--method" in call])
 
@@ -258,8 +258,7 @@ class PlanTest(unittest.TestCase):
         (candidate / root).write_bytes(rebuilt)
         (candidate / "SHA256SUMS").write_bytes(files["SHA256SUMS"].replace(
             hashlib.sha256(files[root]).hexdigest().encode(), hashlib.sha256(rebuilt).hexdigest().encode()))
-        with patch.object(sys, "argv", ["release.py", "publish", "0.48.0", sha, "dist", "notes", "--npm-output", "output"]):
-            release.main()
+        release.main(["publish", "0.48.0", sha, "dist", "notes", "--npm-output", "output"])
         digests = json.loads(Path("output").read_text().removeprefix("npm_digests="))
         self.assertEqual(digests, {name: hashlib.sha256(data).hexdigest() for name, data in files.items()
                                    if name.endswith(".tgz")})
@@ -425,14 +424,6 @@ esac
         for ref in ("main", "refs/pull/1/head", "--all"):
             with self.subTest(ref=ref), self.assertRaisesRegex(SystemExit, "commit SHA"):
                 self.plan(ref)
-
-
-class CommandTest(unittest.TestCase):
-    def test_publish_command_delegates_with_paths(self):
-        with patch.object(sys, "argv", ["release.py", "publish", "0.48.0", "a" * 40, "dist", "notes.md"]), \
-                patch("release.publish") as publish:
-            release.main()
-        publish.assert_called_once_with("0.48.0", "a" * 40, Path("dist"), Path("notes.md"))
 
 
 class InstallerTemplateTest(unittest.TestCase):
