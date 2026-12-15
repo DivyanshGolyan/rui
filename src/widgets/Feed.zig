@@ -60,11 +60,16 @@ pub fn Feed(comptime Key: type) type {
             return view;
         }
 
+        fn pendingScroll(self: Self, edges: Edges) ?Side {
+            if (self.banked_rows < 0 and !edges.start) return .above;
+            if (self.banked_rows > 0 and !edges.end) return .below;
+            return null;
+        }
+
         pub fn need(self: Self, entries: []const Entry, height: u32, edges: Edges) Need {
             if (height == 0) return .none;
+            if (self.pendingScroll(edges)) |side| return .{ .viewport = side };
             const layout = self.measure(entries, height, edges);
-            if (self.banked_rows < 0 and !edges.start) return .{ .viewport = .above };
-            if (self.banked_rows > 0 and !edges.end) return .{ .viewport = .below };
             if (layout.total - layout.top < height) {
                 if ((layout.pad != 0 or layout.total == 0) and !edges.start) return .{ .viewport = .above };
                 if (!edges.end) return .{ .viewport = .below };
@@ -139,8 +144,9 @@ pub fn Feed(comptime Key: type) type {
             if (height == 0 or entries.len <= max_entries) return result;
             const layout = self.measure(entries, height, edges);
             const margin = margin_screens * @as(u64, height);
-            const keep_start = layout.top -| margin;
-            const keep_end = @min(layout.total, layout.top + height + margin);
+            const pending = self.pendingScroll(edges);
+            const keep_start = if (pending == .below) layout.top else layout.top -| margin;
+            const keep_end = @min(layout.total, layout.top + height + if (pending == .above) 0 else margin);
             var front: u64 = 0;
             var back = layout.total;
             var first_rows = entryRows(entries[0]);
@@ -332,6 +338,10 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         .{ .name = "trim keeps hidden entries at both margin edges", .entries = folded, .height = 1, .anchor = .{ .at = .{ .key = 3 } }, .limit = 0, .key = 3, .following = false },
         .{ .name = "trim releases hidden entries beyond the upper margin", .entries = folded, .height = 1, .limit = 0, .key = 4, .row = 2, .drops = .{ .drop_front = 2 } },
         .{ .name = "trim releases hidden entries beyond the lower margin", .entries = folded, .height = 1, .anchor = .{ .at = .{ .key = 2 } }, .limit = 0, .key = 2, .following = false, .drops = .{ .drop_back = 2 } },
+        .{ .name = "at the loaded top prefetch keeps both margins", .entries = folded, .edges = neither, .height = 3, .move = -4, .limit = 0, .key = 2, .following = false, .need = .{ .margin = .above } },
+        .{ .name = "scroll past the top frees the lower margin but keeps the visible group", .entries = folded, .edges = neither, .height = 3, .move = -5, .limit = 0, .key = 2, .following = false, .need = .{ .viewport = .above }, .bank = -1, .drops = .{ .drop_back = 3 } },
+        .{ .name = "scroll past the bottom frees the upper margin but keeps the visible group", .entries = folded, .edges = neither, .height = 3, .move = 1, .limit = 0, .key = 4, .following = false, .need = .{ .viewport = .below }, .bank = 1, .drops = .{ .drop_front = 3 } },
+        .{ .name = "a banked scroll keeps partially visible entries", .entries = base, .edges = neither, .height = 6, .move = -3, .limit = 0, .key = 20, .following = false, .need = .{ .viewport = .above }, .bank = -1 },
         .{ .name = "trim far back", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 2 } }, .limit = 6, .key = 2, .following = false, .drops = .{ .drop_back = 4 } },
         .{ .name = "trim far front", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 9 } }, .limit = 6, .key = 9, .following = false, .drops = .{ .drop_front = 4 } },
         .{ .name = "trim follows newest", .entries = long, .height = 2, .limit = 6, .key = 10, .drops = .{ .drop_front = 4 } },

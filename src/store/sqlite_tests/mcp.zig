@@ -234,7 +234,7 @@ test "MCP permission and core authorization coexist in one Turn" {
     try std.testing.expectEqual(model.turn_id, continuation.turn_id);
 }
 
-test "MCP work selected before its parent stops yields to the owed child stop" {
+test "MCP work may settle before receipt of a parent stop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -249,7 +249,7 @@ test "MCP work selected before its parent stops yields to the owed child stop" {
     const configured = try storage.configure(&configuration, .{});
     try std.testing.expect(configured == .accepted);
     const child = configured.accepted.session;
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+    try store_testing.attach(&storage, parent.slice(), child.slice());
     try submitTestMessage(&storage, &tmp, "mcp-child-input", "mcp-child-input", child.slice(), "fetch");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleCallsForTesting(&storage, &tmp, model, "mcp-child-calls", &.{
@@ -258,20 +258,19 @@ test "MCP work selected before its parent stops yields to the owed child stop" {
     const selected = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp;
     var stop = try completeSessionStop("mcp-parent-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-    try storage.resolveAction(selected, .spawn_failed, "must not resolve", .{});
-    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
+    try storage.resolveAction(selected, .spawn_failed, "before stop delivery", .{});
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
     try std.testing.expect((try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })) == null);
-    const owed = (try storage.nextOwedStop()).?;
-    var owed_stop = try completeSessionStop(owed.key.slice(), owed.session.slice());
-    try std.testing.expect(storage.stopOwedSession(&owed_stop, .{}) == .accepted);
+    const owed = (try storage.nextDelivery()).?;
+    try store_testing.deliverStop(&storage, &owed);
     const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
     try std.testing.expect(ending.quiet);
     try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
     const forward = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
     try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND kind='stop' AND applied_at<>0", .{child.slice()}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer=1", .{child.slice()}));
     try submitTestMessage(&storage, &tmp, "mcp-child-again", "mcp-child-again", child.slice(), "fetch again");
     const resumed = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleCallsForTesting(&storage, &tmp, resumed, "mcp-child-calls-again", &.{

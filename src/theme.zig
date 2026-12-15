@@ -64,7 +64,7 @@ fn midpoint(a: Rgb, b: Rgb) Rgb {
 pub fn sidebar(mode: Mode) struct { cursor: Rgb, kept: Rgb, marked: Rgb, focused_mark: Rgb, marked_index: u8, focused_mark_index: u8 } {
     return switch (mode) {
         .light => .{ .marked = .{ 0xe8, 0xde, 0xd0 }, .focused_mark = .{ 0xde, 0xce, 0xba }, .marked_index = 254, .focused_mark_index = 252, .cursor = .{ 0xe6, 0xdb, 0xc3 }, .kept = .{ 0xed, 0xe6, 0xd6 } },
-        .dark => .{ .marked = .{ 0x32, 0x2d, 0x2e }, .focused_mark = .{ 0x40, 0x38, 0x35 }, .marked_index = 236, .focused_mark_index = 237, .cursor = .{ 0x2e, 0x36, 0x50 }, .kept = .{ 0x22, 0x29, 0x40 } },
+        .dark => .{ .marked = .{ 0x25, 0x2d, 0x4b }, .focused_mark = .{ 0x2b, 0x34, 0x5d }, .marked_index = 17, .focused_mark_index = 18, .cursor = .{ 0x2e, 0x36, 0x50 }, .kept = .{ 0x22, 0x29, 0x40 } },
     };
 }
 

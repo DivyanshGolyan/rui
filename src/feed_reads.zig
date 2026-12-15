@@ -328,7 +328,16 @@ pub fn Policy(comptime Cursor: type) type {
             pub const Event = union(enum) {
                 poll_now,
                 hold,
-                landed: struct { asked: Page, position: u64, ordinal: ?u64, end: ?u64, now_ns: i96, status_owed: bool },
+                landed: struct {
+                    asked: Page,
+                    position: u64,
+                    ordinal: ?u64,
+                    end: ?u64,
+                    now_ns: i96,
+                    status_owed: bool,
+                    tools_shown: bool,
+                    tools_received: bool,
+                },
             };
 
             pub fn update(self: *Pace, event: Event) void {
@@ -337,16 +346,17 @@ pub fn Policy(comptime Cursor: type) type {
                     .hold => self.next_ns = std.math.maxInt(i96),
                     .landed => |landed| {
                         self.cycle = self.cycle.landed(landed.asked, edgeAt(landed.position, landed.ordinal), landed.end);
-                        self.next_ns = scanDue(landed.now_ns, landed.status_owed);
+                        const tools_owed = landed.tools_shown and !landed.tools_received;
+                        self.next_ns = scanDue(landed.now_ns, landed.status_owed or tools_owed);
                     },
                 }
             }
 
-            pub fn due(self: Pace, pacing: Pacing) i96 {
+            pub fn due(self: Pace, pacing: Pacing, tools_shown: bool) i96 {
                 if (self.cycle.catchup != null) return self.next_ns;
                 return switch (pacing) {
                     .owed => 0,
-                    .linked => if (self.next_ns == 0) 0 else std.math.maxInt(i96),
+                    .linked => if (tools_shown or self.next_ns == 0) self.next_ns else std.math.maxInt(i96),
                     .own => self.next_ns,
                 };
             }
@@ -754,7 +764,7 @@ test "feed_reads paces the chat's scans: polled, held, landed, and who paces the
     };
     const landed = struct {
         fn at(page: P.Page, position: u64, ordinal: ?u64, end: ?u64, status_owed: bool) P.Pace.Event {
-            return .{ .landed = Landed{ .asked = page, .position = position, .ordinal = ordinal, .end = end, .now_ns = 10, .status_owed = status_owed } };
+            return .{ .landed = Landed{ .asked = page, .position = position, .ordinal = ordinal, .end = end, .now_ns = 10, .status_owed = status_owed, .tools_shown = false, .tools_received = false } };
         }
     }.at;
     const cases = [_]Case{
@@ -774,9 +784,11 @@ test "feed_reads paces the chat's scans: polled, held, landed, and who paces the
         var pace: P.Pace = .{};
         for (case.events) |event| pace.update(event);
         try std.testing.expectEqual(case.next_ns, pace.next_ns);
-        try std.testing.expectEqual(case.due.own, pace.due(.own));
-        try std.testing.expectEqual(case.due.linked, pace.due(.linked));
-        try std.testing.expectEqual(case.due.owed, pace.due(.owed));
+        for ([_]bool{ false, true }) |shown| {
+            try std.testing.expectEqual(case.due.own, pace.due(.own, shown));
+            try std.testing.expectEqual(if (shown) case.due.own else case.due.linked, pace.due(.linked, shown));
+            try std.testing.expectEqual(case.due.owed, pace.due(.owed, shown));
+        }
         try std.testing.expectEqual(case.at.end != null, pace.sweeping());
         const at = pace.at();
         try std.testing.expectEqual(case.at.position, at.position);
