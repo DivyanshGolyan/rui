@@ -45,7 +45,7 @@ test "model fact refresh reads existence once before batched writes" {
                     const fact_and_source_writes = count + 1;
                     const write_passes = (fact_and_source_writes + 11) / 12;
                     const read_passes = 1;
-                    const fence_and_commit_passes = 1;
+                    const fence_and_commit_passes: u64 = @intFromBool(fact_and_source_writes % 12 == 0);
                     const expected_passes: u64 = read_passes + write_passes + fence_and_commit_passes;
                     try std.testing.expectEqual(expected_passes, shape.access_passes);
                     try std.testing.expectEqual(@as(u64, 0), shape.controls);
