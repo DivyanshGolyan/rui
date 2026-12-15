@@ -1,5 +1,4 @@
 import unittest
-from unittest.mock import patch
 
 import github_fields as fields
 
@@ -15,14 +14,14 @@ class GithubFieldsTest(unittest.TestCase):
         body = {'content': {'application/json': {'schema': event}}}
         document = {'components': {'schemas': schemas},
                     'webhooks': {'check-run-completed': {'post': {'requestBody': body}}}}
-        with patch.object(fields, 'OBSERVED', {'check_run': ('completed', 'check_run.conclusion')}):
-            generated = fields.generate(document)
-            self.assertIn('.path = "check_run.conclusion", .kind = .string, .nullable = true', generated)
-            self.assertIn('.values = &.{ "failure", "success" }', generated)
-            self.assertNotIn('secret', generated)
-            del schemas['run']['properties']['conclusion']
-            with self.assertRaisesRegex(ValueError, 'check_run.conclusion'):
-                fields.generate(document)
+        observed = {'check_run': ('completed', 'check_run.conclusion')}
+        generated = fields.generate(document, observed)
+        self.assertIn('.path = "check_run.conclusion", .kind = .string, .nullable = true', generated)
+        self.assertIn('.values = &.{ "failure", "success" }', generated)
+        self.assertNotIn('secret', generated)
+        del schemas['run']['properties']['conclusion']
+        with self.assertRaisesRegex(ValueError, 'check_run.conclusion'):
+            fields.generate(document, observed)
 
     def test_conflicting_types_reject_generation(self):
         with self.assertRaisesRegex(ValueError, 'job.id'):

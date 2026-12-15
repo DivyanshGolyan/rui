@@ -63,13 +63,13 @@ def field(path, leaves):
     return '        .{ ' + result + ' },'
 
 
-def generate(document):
+def generate(document, observed=OBSERVED):
     schemas = document['components']['schemas']
     lines = ['const std = @import("std");', '', 'pub const Field = struct {',
              '    path: []const u8,', '    kind: enum { string, integer, boolean },',
              '    nullable: bool = false,', '    values: []const []const u8 = &.{},',
              '};', '', 'pub fn fields(event: []const u8) ?[]const Field {']
-    for event, (actions, paths) in sorted(OBSERVED.items()):
+    for event, (actions, paths) in sorted(observed.items()):
         roots = []
         if event == 'reaction':
             roots.append({'properties': {'reaction': schemas['reaction']}})
