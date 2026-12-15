@@ -5,7 +5,7 @@ const Value = std.json.Value;
 const Text = []const u8;
 
 pub const Diagnostic = struct {
-    @"error": enum { unknown_event, unsupported_event, unknown_field, invalid_value, invalid_pattern, empty_subscription },
+    @"error": enum { unknown_event, unsupported_event, unknown_field, invalid_value, invalid_pattern, pattern_too_complex, empty_subscription },
     path: Text,
     value: ?Scalar = null,
     allowed: []const Text = &.{},
@@ -116,6 +116,7 @@ const Parser = struct {
     arena: std.mem.Allocator,
     target: catalog.Target,
     diagnostic: Diagnostic = undefined,
+    remaining_comparisons: usize = 1 << 20,
 
     fn fail(self: *Parser, diagnostic: Diagnostic) ParseError {
         self.diagnostic = diagnostic;
@@ -133,9 +134,68 @@ const Parser = struct {
         if (args.object.get("exclude")) |v| try self.list(&exclude, "exclude", v);
         if (args.object.get("until")) |v| try self.list(&until, "until", v);
         for (include.items) |candidate| {
-            if (!covered(candidate, exclude.items)) break;
+            if (exclude.items.len == 0 or !try self.covered(candidate, exclude.items)) break;
         } else return self.fail(.{ .@"error" = .empty_subscription, .path = "exclude" });
         return .{ .include = include.items, .exclude = exclude.items, .until = until.items };
+    }
+
+    fn covered(self: *Parser, base: Selector, exclude: []const Selector) ParseError!bool {
+        const fields = schema.fields(base.event).?;
+        var domain = try std.ArrayList(Condition).initCapacity(self.arena, fields.len);
+        domain.appendSliceAssumeCapacity(base.conditions);
+        next: for (fields) |field| {
+            if (!field.required or (field.kind != .boolean and field.values.len == 0)) continue;
+            for (base.conditions) |condition| {
+                if (std.mem.eql(u8, condition.path, field.path)) continue :next;
+            }
+            const count = if (field.kind == .boolean) 2 else field.values.len;
+            const values = try self.arena.alloc(Scalar, count + @as(usize, @intFromBool(field.nullable)));
+            if (field.kind == .boolean) {
+                values[0] = .{ .boolean = false };
+                values[1] = .{ .boolean = true };
+            } else {
+                for (field.values, 0..) |value, i| values[i] = .{ .string = value };
+            }
+            if (field.nullable) values[count] = .null_value;
+            domain.appendAssumeCapacity(.{ .path = field.path, .alternatives = values });
+        }
+        return self.coversDomain(.{ .event = base.event, .conditions = domain.items }, exclude);
+    }
+
+    fn charge(self: *Parser, comparisons: usize) ParseError!void {
+        if (comparisons > self.remaining_comparisons) return self.fail(.{ .@"error" = .pattern_too_complex, .path = "exclude" });
+        self.remaining_comparisons -= comparisons;
+    }
+
+    fn coversDomain(self: *Parser, base: Selector, exclude: []const Selector) ParseError!bool {
+        var split: ?*Condition = null;
+        next: for (exclude) |rule| {
+            try self.charge(1);
+            if (!std.mem.eql(u8, rule.event, base.event)) continue;
+            var partial: ?*Condition = null;
+            for (rule.conditions) |filter| {
+                for (base.conditions) |*condition| {
+                    if (!std.mem.eql(u8, condition.path, filter.path)) continue;
+                    var hits: usize = 0;
+                    for (condition.alternatives) |option| {
+                        try self.charge(filter.alternatives.len);
+                        hits += @intFromBool(filter.accepts(option));
+                    }
+                    if (hits == 0) continue :next;
+                    if (hits < condition.alternatives.len) partial = condition;
+                    break;
+                } else continue :next;
+            }
+            split = partial orelse return true;
+        }
+        const condition = split orelse return false;
+        const options = condition.alternatives;
+        defer condition.alternatives = options;
+        for (options, 0..) |_, i| {
+            condition.alternatives = options[i..][0..1];
+            if (!try self.coversDomain(base, exclude)) return false;
+        }
+        return true;
     }
 
     fn builtin(self: *Parser, definition: Text) ParseError!Value {
@@ -242,33 +302,6 @@ const Parser = struct {
 fn contains(names: []const Text, name: Text) bool {
     for (names) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
     return false;
-}
-
-fn covered(base: Selector, exclude: []const Selector) bool {
-    var split: ?*Condition = null;
-    next: for (exclude) |rule| {
-        if (!std.mem.eql(u8, rule.event, base.event)) continue;
-        var partial: ?*Condition = null;
-        for (rule.conditions) |filter| {
-            for (base.conditions) |*condition| {
-                if (!std.mem.eql(u8, condition.path, filter.path)) continue;
-                var hits: usize = 0;
-                for (condition.alternatives) |option| hits += @intFromBool(filter.accepts(option));
-                if (hits == 0) continue :next;
-                if (hits < condition.alternatives.len) partial = condition;
-                break;
-            } else continue :next;
-        }
-        split = partial orelse return true;
-    }
-    const condition = split orelse return false;
-    const options = condition.alternatives;
-    defer condition.alternatives = options;
-    for (options, 0..) |_, i| {
-        condition.alternatives = options[i..][0..1];
-        if (!covered(base, exclude)) return false;
-    }
-    return true;
 }
 
 fn json(arena: std.mem.Allocator, raw: Text) !Value {
@@ -500,4 +533,70 @@ test "GitHub selectors expand until groups independently of delivered events" {
     const unsupported = try parse(a, try json(a, "{\"until\":[\"ci\"]}"), .issue);
     try std.testing.expectEqual(.unsupported_event, unsupported.invalid.@"error");
     try std.testing.expectEqualStrings("until[0]", unsupported.invalid.path);
+}
+
+test "GitHub selectors reject exhaustive exclusions over unrestricted required fields" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    for ([_]struct { catalog.Target, Text }{
+        .{
+            .commit,
+            \\{"only":["status"],"exclude":[{"event":"status","match":{"state":["error","failure","pending","success"]}}]}
+        },
+        .{
+            .commit,
+            \\{"only":["status"],"exclude":[{"event":"status","match":{"state":["success","pending"]}},{"event":"status","match":{"state":["error","failure"]}}]}
+        },
+        .{
+            .branch,
+            \\{"only":["push"],"exclude":[{"event":"push","match":{"deleted":true}},{"event":"push","match":{"deleted":false}}]}
+        },
+    }) |case| {
+        const result = try parse(a, try json(a, case[1]), case[0]);
+        try std.testing.expectEqual(.empty_subscription, result.invalid.@"error");
+    }
+    const partial = (try parse(a, try json(a,
+        \\{"only":["status"],"exclude":[{"event":"status","match":{"state":["failure","pending","success"]}}]}
+    ), .commit)).ok;
+    try std.testing.expect(partial.selected(try json(a,
+        \\{"event":"status","state":"error"}
+    )));
+}
+
+test "GitHub selectors keep missing optional fields and nullable outcomes distinct" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const optional = (try parse(a, try json(a,
+        \\{"only":["pull_request"],"exclude":[{"event":"pull_request","match":{"pull_request":{"merged":[true,false,null]}}}]}
+    ), .pull_request)).ok;
+    try std.testing.expect(optional.selected(try json(a,
+        \\{"event":"pull_request","pull_request":{}}
+    )));
+    try std.testing.expect(!optional.selected(try json(a,
+        \\{"event":"pull_request","pull_request":{"merged":null}}
+    )));
+    const required =
+        \\{"only":["check_run"],"exclude":[{"event":"check_run","match":{"check_run":{"conclusion":["action_required","cancelled","failure","neutral","pending","skipped","stale","startup_failure","success","timed_out","waiting"
+    ;
+    const partial = (try parse(a, try json(a, required ++ "]}}}]}"), .check_run)).ok;
+    try std.testing.expect(partial.selected(try json(a,
+        \\{"event":"check_run","check_run":{"conclusion":null}}
+    )));
+    const all = try parse(a, try json(a, required ++ ",null]}}}]}"), .check_run);
+    try std.testing.expectEqual(.empty_subscription, all.invalid.@"error");
+}
+
+test "GitHub selectors bound exclusion work separately from enum validation" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var ids: [1025]u16 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    const rule = .{ .event = "check_run", .match = .{ .check_run = .{ .id = &ids } } };
+    const args = try json(a, try std.json.Stringify.valueAlloc(a, .{ .only = .{rule}, .exclude = .{rule} }, .{}));
+    const result = try parse(a, args, .check_run);
+    try std.testing.expectEqual(.pattern_too_complex, result.invalid.@"error");
+    try std.testing.expectEqualStrings("exclude", result.invalid.path);
 }
