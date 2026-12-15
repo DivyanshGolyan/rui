@@ -37,7 +37,9 @@ No identity tool, alternate CLI-path variable or bundled skill is required.
 The sender handle is private identity evidence, never model context or permission authority.
 The receiver uses the existing input boundaries; there is no inbox, callback or resident waiter for a future reply.
 
-Clients cannot use `rui.core/` keys, so an owed stop's key is always free.
+Clients cannot use `rui.core/` keys. A Stop sends one message to each direct child, including idle children.
+Each receiver records the command, applies its local Stop and sends to its own children in one commit.
+Until that commit, the receiver can still accept work. Replaying a receipt cannot stop newer work.
 A Permission Decision addressed to an ancestor may name the child's Action only after that ancestor received its forwarded request.
 
 Peer composition supports one Host, which owns one Store.

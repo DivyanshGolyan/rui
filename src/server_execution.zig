@@ -1469,20 +1469,24 @@ const NativeTurn = struct {
         return runsBash(&self.run.slots) or self.mcp.any() or self.run.mcp_tools.first != null or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
     }
 
-    pub noinline fn applyOwedStops(self: *NativeTurn) error{Fence}!bool {
-        var drain: execution_turn.StopDrain = .{};
-        while (true) {
-            const owed = self.run.shared.store.nextOwedStop() catch |err| {
-                self.run.shared.lifecycle.fenceDispatch("owed stop read", err);
-                self.fenced = true;
-                return error.Fence;
-            };
-            if (!drain.take(if (owed) |*found| found.inbox_id else null)) return drain.progressed();
-            if (runOwedStop(self.run, &owed.?) != .admitted) {
-                self.fenced = true;
-                return error.Fence;
-            }
+    pub noinline fn deliverPeerWork(self: *NativeTurn) error{Fence}!bool {
+        const store = self.run.shared.store;
+        const mail = (store.nextDelivery() catch |err| return self.deliveryFailure(err)) orelse return false;
+        const faults = self.run.shared.probes.storeFaults(.action_result);
+        switch (mail.row.kind) {
+            .stop => switch (store.receiveStop(&mail, faults)) {
+                .applied => self.run.shared.lifecycle.noteControlsChanged(),
+                .replayed, .gone => {},
+                .conflict, .infrastructure_failure => return self.deliveryFailure(error.CanonicalStoreFailure),
+            },
         }
+        return store.acknowledgeDelivery(&mail, faults) catch |err| self.deliveryFailure(err);
+    }
+
+    fn deliveryFailure(self: *NativeTurn, err: anyerror) error{Fence} {
+        self.run.shared.lifecycle.fenceDispatch("Session delivery", err);
+        self.fenced = true;
+        return error.Fence;
     }
 
     pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
@@ -2442,20 +2446,6 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
             return .retry_later;
         },
     }
-}
-
-noinline fn runOwedStop(run: *Run, owed: *const store_module.OwedStop) execution_turn.Admission {
-    var command: protocol.SessionStopCommand = .{ .key = owed.key };
-    command.session.set(owed.session.slice()) catch unreachable;
-    switch (run.shared.store.stopOwedSession(&command, run.shared.probes.storeFaults(.action_result))) {
-        .accepted, .rejected, .conflict => {},
-        .infrastructure_failure => {
-            run.shared.lifecycle.fenceDispatch("owed stop", error.CanonicalStoreFailure);
-            return .retry_later;
-        },
-    }
-    run.shared.lifecycle.noteControlsChanged();
-    return .admitted;
 }
 
 noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execution_turn.Admission {
