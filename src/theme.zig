@@ -61,23 +61,10 @@ fn midpoint(a: Rgb, b: Rgb) Rgb {
     return result;
 }
 
-pub fn marked(mode: Mode, depth: Depth, focused: bool) Color {
-    return switch (depth) {
-        .direct => .{ .direct = switch (mode) {
-            .light => if (focused) .{ 0xde, 0xce, 0xba } else .{ 0xe8, 0xde, 0xd0 },
-            .dark => if (focused) .{ 0x40, 0x38, 0x35 } else .{ 0x32, 0x2d, 0x2e },
-        } },
-        .indexed => .{ .indexed = switch (mode) {
-            .light => if (focused) 252 else 254,
-            .dark => if (focused) 237 else 236,
-        } },
-    };
-}
-
-pub fn sidebar(mode: Mode) struct { cursor: Rgb, kept: Rgb } {
+pub fn sidebar(mode: Mode) struct { cursor: Rgb, kept: Rgb, marked: Rgb, focused_mark: Rgb, marked_index: u8, focused_mark_index: u8 } {
     return switch (mode) {
-        .light => .{ .cursor = .{ 0xe6, 0xdb, 0xc3 }, .kept = .{ 0xed, 0xe6, 0xd6 } },
-        .dark => .{ .cursor = .{ 0x2e, 0x36, 0x50 }, .kept = .{ 0x22, 0x29, 0x40 } },
+        .light => .{ .marked = .{ 0xe8, 0xde, 0xd0 }, .focused_mark = .{ 0xde, 0xce, 0xba }, .marked_index = 254, .focused_mark_index = 252, .cursor = .{ 0xe6, 0xdb, 0xc3 }, .kept = .{ 0xed, 0xe6, 0xd6 } },
+        .dark => .{ .marked = .{ 0x32, 0x2d, 0x2e }, .focused_mark = .{ 0x40, 0x38, 0x35 }, .marked_index = 236, .focused_mark_index = 237, .cursor = .{ 0x2e, 0x36, 0x50 }, .kept = .{ 0x22, 0x29, 0x40 } },
     };
 }
 

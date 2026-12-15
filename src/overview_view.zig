@@ -1696,55 +1696,6 @@ const Multi = struct {
         try self.staged.append(gpa, .{ .ref = row.reference, .member = .of(row) });
     }
 
-    fn memberOf(self: *const Multi, state: *const State, ref: Reference) ?Member {
-        if (state.find(ref)) |row| if (row.listed) return if (row.active()) .of(row) else null;
-        return self.roster.get(ref);
-    }
-
-    fn commitRoster(self: *Multi, gpa: Allocator, state: *const State, delta: Delta) !void {
-        if (delta == .not_modified) return;
-        if (delta == .full) self.roster.clearRetainingCapacity();
-        for (self.staged.items) |item| {
-            if (item.member.archive == .archived) {
-                _ = self.roster.remove(item.ref);
-            } else try self.roster.put(gpa, item.ref, item.member);
-        }
-        try self.prune(gpa, state, .unlisted);
-    }
-
-    fn visualParent(self: *const Multi, state: *const State, ref: Reference) ?Reference {
-        const member = self.memberOf(state, ref) orelse return null;
-        return if (member.pinned) null else member.creator;
-    }
-
-    fn below(self: *const Multi, state: *const State, ref: Reference, root: Reference) bool {
-        if (std.meta.eql(ref, root)) return false;
-        var cursor = ref;
-        for (0..self.roster.count()) |_| {
-            cursor = self.visualParent(state, cursor) orelse return false;
-            if (std.meta.eql(cursor, root)) return true;
-        }
-        return false;
-    }
-
-    fn prune(self: *Multi, gpa: Allocator, state: *const State, which: union(enum) { unlisted, range, pinned, descendants: Reference }) !void {
-        var removed: std.ArrayList(Reference) = .empty;
-        defer removed.deinit(gpa);
-        var it = self.marked.iterator();
-        while (it.next()) |entry| {
-            const ref = entry.key_ptr.*;
-            const drop = switch (which) {
-                .unlisted => self.memberOf(state, ref) == null,
-                .range => entry.value_ptr.range,
-                .descendants => |root| self.below(state, ref, root),
-                .pinned => if (self.memberOf(state, ref)) |member| member.pinned else false,
-            };
-            if (drop) try removed.append(gpa, ref);
-        }
-        if (removed.items.len != 0) self.retryable = false;
-        for (removed.items) |ref| self.remove(ref);
-    }
-
     fn clear(self: *Multi) void {
         self.retryable = false;
         self.marked.clearRetainingCapacity();
@@ -1754,82 +1705,6 @@ const Multi = struct {
     fn remove(self: *Multi, ref: Reference) void {
         _ = self.marked.remove(ref);
         if (self.marked.count() == 0 or std.meta.eql(self.anchor, @as(?Reference, ref))) self.anchor = null;
-    }
-
-    fn begin(self: *Multi, gpa: Allocator, state: *State, action: Action, effects: *Effects) !void {
-        if (self.remaining != 0) return state.say(.attention, "Selection action in progress.", .{});
-        if (!admitHostRequest(state)) return;
-        state.notice = null;
-        const operation: Operation = switch (action) {
-            .bulk_archive => .archive,
-            .bulk_pin => if (state.allPinned()) .unpin else .pin,
-            .bulk_stop => .stop,
-            else => unreachable,
-        };
-        if (self.retryable and self.failed and self.operation == operation) {
-            self.retrying = true;
-            for (self.targets.items) |*target| {
-                target.child_failed = false;
-                if (!target.retry) continue;
-                var root = target;
-                while (root.parent) |parent| root = &self.targets.items[parent];
-                if (!self.marked.contains(root.ref) or (target.parent != null and (!isFolded(state, root.ref) or !self.below(state, target.ref, root.ref)))) target.retry = false;
-            }
-            self.remaining = self.targets.items.len;
-            self.failed = false;
-            self.drain(state, effects);
-            return;
-        }
-        self.retrying = false;
-        self.operation = operation;
-        self.targets.clearRetainingCapacity();
-        if (self.operation == .pin) try self.prune(gpa, state, .pinned);
-        var it = self.marked.iterator();
-        while (it.next()) |entry| {
-            const ref = entry.key_ptr.*;
-            const member = self.memberOf(state, ref) orelse continue;
-            entry.value_ptr.batch = true;
-            try self.targets.append(gpa, .{ .ref = ref, .member = member });
-        }
-        if (self.operation == .stop or self.operation == .archive) {
-            try self.includeDescendants(gpa, state);
-        }
-        self.remaining = self.targets.items.len;
-        self.failed = false;
-        self.retryable = true;
-        self.drain(state, effects);
-    }
-
-    fn includeDescendants(self: *Multi, gpa: Allocator, state: *const State) !void {
-        var linked: std.AutoHashMapUnmanaged(Reference, ?usize) = .empty;
-        defer linked.deinit(gpa);
-        for (self.targets.items, 0..) |target, index| if (isFolded(state, target.ref)) {
-            try linked.put(gpa, target.ref, index);
-        };
-        if (linked.count() == 0) return;
-        var path: std.ArrayList(Reference) = .empty;
-        defer path.deinit(gpa);
-        var rows = self.roster.keyIterator();
-        while (rows.next()) |ref| {
-            path.clearRetainingCapacity();
-            var cursor = ref.*;
-            const root: ?usize = while (true) {
-                const visit = try linked.getOrPut(gpa, cursor);
-                if (visit.found_existing) break visit.value_ptr.*;
-                visit.value_ptr.* = null;
-                if (self.marked.contains(cursor)) break null;
-                const parent = self.visualParent(state, cursor) orelse break null;
-                try path.append(gpa, cursor);
-                cursor = parent;
-            };
-            var parent = root orelse continue;
-            while (path.pop()) |child| {
-                const index = self.targets.items.len;
-                try self.targets.append(gpa, .{ .ref = child, .parent = parent, .member = self.memberOf(state, child).? });
-                linked.getPtr(child).?.* = index;
-                parent = index;
-            }
-        }
     }
 
     fn finish(self: *Multi, success: bool) void {
@@ -1844,66 +1719,186 @@ const Multi = struct {
             if (self.marked.get(target.ref)) |marking| if (marking.batch) self.remove(target.ref);
         }
     }
-
-    fn drain(self: *Multi, state: *State, effects: *Effects) void {
-        while (self.remaining > 0) {
-            if (state.left or state.holdsHost()) return;
-            const target = &self.targets.items[self.remaining - 1];
-            if (!target.retry and self.retrying) {
-                self.finish(true);
-                continue;
-            }
-            if (self.operation == .archive and target.child_failed) {
-                self.finish(false);
-                continue;
-            }
-            if (self.operation == .stop and !target.member.can_stop) {
-                self.finish(true);
-                continue;
-            }
-            const before = effects.len;
-            const notice = state.notice;
-            switch (self.operation) {
-                .archive => _ = archiveSession(state, .{ .reference = target.ref }, effects),
-                .pin, .unpin => pinIntent(state, .{ .reference = target.ref, .pinned = self.operation == .pin }, effects),
-                .stop => stopKey(state, .{ .reference = target.ref, .can_stop = true, .work = target.member.work }, effects),
-            }
-            if (effects.len == before) {
-                self.finish(false);
-                continue;
-            }
-            if (self.failed) state.notice = notice;
-            state.requests[state.request_count - 1].bulk = true;
-            self.pending = true;
-            return;
-        }
-    }
-
-    fn mark(self: *Multi, gpa: Allocator, state: *State, ref: Reference, range: bool, from: Selection) !void {
-        if (state.archive != .active or searchOpen(state)) return;
-        const to = position(state, ref) orelse return;
-        if (!std.meta.eql(state.ordered_refs.items[to], ref)) return;
-        self.retryable = false;
-        if (range) {
-            const anchor = self.anchor orelse if (from == .session) from.session else ref;
-            const start = position(state, anchor) orelse to;
-            try self.prune(gpa, state, .range);
-            self.anchor = state.ordered_refs.items[start];
-            for (state.ordered_refs.items[@min(start, to) .. @max(start, to) + 1]) |row| {
-                const entry = try self.marked.getOrPut(gpa, row);
-                if (!entry.found_existing) entry.value_ptr.* = .{ .range = true };
-            }
-        } else {
-            var values = self.marked.valueIterator();
-            while (values.next()) |value| value.range = false;
-            if (self.marked.contains(ref)) self.remove(ref) else {
-                try self.marked.put(gpa, ref, .{});
-                self.anchor = ref;
-            }
-        }
-        selectCursor(state, .{ .row = ref });
-    }
 };
+
+fn commitRoster(gpa: Allocator, state: *const State, delta: Delta) !void {
+    if (delta == .not_modified) return;
+    if (delta == .full) state.multi.roster.clearRetainingCapacity();
+    for (state.multi.staged.items) |item| {
+        if (item.member.archive == .archived) {
+            _ = state.multi.roster.remove(item.ref);
+        } else try state.multi.roster.put(gpa, item.ref, item.member);
+    }
+    try pruneMarks(gpa, state, .unlisted);
+}
+
+fn visualParent(state: *const State, ref: Reference) ?Reference {
+    const member = state.selectionMember(ref) orelse return null;
+    return if (member.pinned) null else member.creator;
+}
+
+fn isDisplayedDescendant(state: *const State, ref: Reference, root: Reference) bool {
+    if (std.meta.eql(ref, root)) return false;
+    var cursor = ref;
+    for (0..state.multi.roster.count()) |_| {
+        cursor = visualParent(state, cursor) orelse return false;
+        if (std.meta.eql(cursor, root)) return true;
+    }
+    return false;
+}
+
+fn pruneMarks(gpa: Allocator, state: *const State, which: union(enum) { unlisted, range, pinned, descendants: Reference }) !void {
+    var removed: std.ArrayList(Reference) = .empty;
+    defer removed.deinit(gpa);
+    var it = state.multi.marked.iterator();
+    while (it.next()) |entry| {
+        const ref = entry.key_ptr.*;
+        const drop = switch (which) {
+            .unlisted => state.selectionMember(ref) == null,
+            .range => entry.value_ptr.range,
+            .descendants => |root| isDisplayedDescendant(state, ref, root),
+            .pinned => if (state.selectionMember(ref)) |member| member.pinned else false,
+        };
+        if (drop) try removed.append(gpa, ref);
+    }
+    if (removed.items.len != 0) state.multi.retryable = false;
+    for (removed.items) |ref| state.multi.remove(ref);
+}
+
+fn beginBulk(gpa: Allocator, state: *State, action: Action, effects: *Effects) !void {
+    if (state.multi.remaining != 0) return state.say(.attention, "Selection action in progress.", .{});
+    if (!admitHostRequest(state)) return;
+    state.notice = null;
+    const operation: Multi.Operation = switch (action) {
+        .bulk_archive => .archive,
+        .bulk_pin => if (state.allPinned()) .unpin else .pin,
+        .bulk_stop => .stop,
+        else => unreachable,
+    };
+    if (state.multi.retryable and state.multi.failed and state.multi.operation == operation) {
+        state.multi.retrying = true;
+        for (state.multi.targets.items) |*target| {
+            target.child_failed = false;
+            if (!target.retry) continue;
+            var root = target;
+            while (root.parent) |parent| root = &state.multi.targets.items[parent];
+            if (!state.multi.marked.contains(root.ref) or (target.parent != null and (!isFolded(state, root.ref) or !isDisplayedDescendant(state, target.ref, root.ref)))) target.retry = false;
+        }
+        state.multi.remaining = state.multi.targets.items.len;
+        state.multi.failed = false;
+        drainBulk(state, effects);
+        return;
+    }
+    state.multi.retrying = false;
+    state.multi.operation = operation;
+    state.multi.targets.clearRetainingCapacity();
+    if (state.multi.operation == .pin) try pruneMarks(gpa, state, .pinned);
+    var it = state.multi.marked.iterator();
+    while (it.next()) |entry| {
+        const ref = entry.key_ptr.*;
+        const member = state.selectionMember(ref) orelse continue;
+        entry.value_ptr.batch = true;
+        try state.multi.targets.append(gpa, .{ .ref = ref, .member = member });
+    }
+    if (state.multi.operation == .stop or state.multi.operation == .archive) {
+        try includeDescendants(gpa, state);
+    }
+    state.multi.remaining = state.multi.targets.items.len;
+    state.multi.failed = false;
+    state.multi.retryable = true;
+    drainBulk(state, effects);
+}
+
+fn includeDescendants(gpa: Allocator, state: *const State) !void {
+    var linked: std.AutoHashMapUnmanaged(Reference, ?usize) = .empty;
+    defer linked.deinit(gpa);
+    for (state.multi.targets.items, 0..) |target, index| if (isFolded(state, target.ref)) {
+        try linked.put(gpa, target.ref, index);
+    };
+    if (linked.count() == 0) return;
+    var path: std.ArrayList(Reference) = .empty;
+    defer path.deinit(gpa);
+    var rows = state.multi.roster.keyIterator();
+    while (rows.next()) |ref| {
+        path.clearRetainingCapacity();
+        var cursor = ref.*;
+        const root: ?usize = while (true) {
+            const visit = try linked.getOrPut(gpa, cursor);
+            if (visit.found_existing) break visit.value_ptr.*;
+            visit.value_ptr.* = null;
+            if (state.multi.marked.contains(cursor)) break null;
+            const parent = visualParent(state, cursor) orelse break null;
+            try path.append(gpa, cursor);
+            cursor = parent;
+        };
+        var parent = root orelse continue;
+        while (path.pop()) |child| {
+            const index = state.multi.targets.items.len;
+            try state.multi.targets.append(gpa, .{ .ref = child, .parent = parent, .member = state.selectionMember(child).? });
+            linked.getPtr(child).?.* = index;
+            parent = index;
+        }
+    }
+}
+
+fn drainBulk(state: *State, effects: *Effects) void {
+    while (state.multi.remaining > 0) {
+        if (state.left or state.holdsHost()) return;
+        const target = &state.multi.targets.items[state.multi.remaining - 1];
+        if (!target.retry and state.multi.retrying) {
+            state.multi.finish(true);
+            continue;
+        }
+        if (state.multi.operation == .archive and target.child_failed) {
+            state.multi.finish(false);
+            continue;
+        }
+        if (state.multi.operation == .stop and !target.member.can_stop) {
+            state.multi.finish(true);
+            continue;
+        }
+        const before = effects.len;
+        const notice = state.notice;
+        switch (state.multi.operation) {
+            .archive => _ = archiveSession(state, .{ .reference = target.ref }, effects),
+            .pin, .unpin => pinIntent(state, .{ .reference = target.ref, .pinned = state.multi.operation == .pin }, effects),
+            .stop => stopKey(state, .{ .reference = target.ref, .can_stop = true, .work = target.member.work }, effects),
+        }
+        if (effects.len == before) {
+            state.multi.finish(false);
+            continue;
+        }
+        if (state.multi.failed) state.notice = notice;
+        state.requests[state.request_count - 1].bulk = true;
+        state.multi.pending = true;
+        return;
+    }
+}
+
+fn markRow(gpa: Allocator, state: *State, ref: Reference, range: bool, from: Selection) !void {
+    if (!state.markable()) return;
+    const to = position(state, ref) orelse return;
+    if (!std.meta.eql(state.ordered_refs.items[to], ref)) return;
+    state.multi.retryable = false;
+    if (range) {
+        const anchor = state.multi.anchor orelse if (from == .session) from.session else ref;
+        const start = position(state, anchor) orelse to;
+        try pruneMarks(gpa, state, .range);
+        state.multi.anchor = state.ordered_refs.items[start];
+        for (state.ordered_refs.items[@min(start, to) .. @max(start, to) + 1]) |row| {
+            const entry = try state.multi.marked.getOrPut(gpa, row);
+            if (!entry.found_existing) entry.value_ptr.* = .{ .range = true };
+        }
+    } else {
+        var values = state.multi.marked.valueIterator();
+        while (values.next()) |value| value.range = false;
+        if (state.multi.marked.contains(ref)) state.multi.remove(ref) else {
+            try state.multi.marked.put(gpa, ref, .{});
+            state.multi.anchor = ref;
+        }
+    }
+    selectCursor(state, .{ .row = ref });
+}
 
 pub const State = struct {
     multi: *Multi = undefined,
@@ -2000,13 +1995,26 @@ pub const State = struct {
         return self.multi.marked.contains(ref);
     }
 
+    fn selectionMember(self: *const State, ref: Reference) ?Multi.Member {
+        if (self.find(ref)) |row| if (row.listed) return if (row.active()) .of(row) else null;
+        return self.multi.roster.get(ref);
+    }
+
+    fn searchPresentation(self: *const State) ?@import("overview_search.zig").Presentation {
+        return if (self.search) |search| search.presentation() else null;
+    }
+
+    pub fn markable(self: *const State) bool {
+        return self.archive == .active and self.searchPresentation() == null;
+    }
+
     pub fn hasMarks(self: *const State) bool {
-        return self.multi.marked.count() != 0 and self.archive == .active and !searchOpen(self);
+        return self.multi.marked.count() != 0 and self.markable();
     }
 
     pub fn allPinned(self: *const State) bool {
         var refs = self.multi.marked.keyIterator();
-        while (refs.next()) |ref| if (!(self.multi.memberOf(self, ref.*) orelse return false).pinned) return false;
+        while (refs.next()) |ref| if (!(self.selectionMember(ref.*) orelse return false).pinned) return false;
         return self.hasMarks();
     }
 
@@ -2794,8 +2802,8 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.started(.engaged);
             endCarry(state);
             switch (input.target) {
-                .bulk => |action| if (state.hasMarks()) try state.multi.begin(gpa, state, action, &effects),
-                .mark => |choice| try state.multi.mark(gpa, state, choice.reference, choice.range, state.cursor.selected),
+                .bulk => |action| if (state.hasMarks()) try beginBulk(gpa, state, action, &effects),
+                .mark => |choice| try markRow(gpa, state, choice.reference, choice.range, state.cursor.selected),
                 .open => |reference| state.carry.pressed = .{ .open = reference },
                 .fold => |request| state.carry.pressed = .{ .fold = request },
                 .search, .search_result => {},
@@ -3070,7 +3078,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .release => |release| state.upgrade.release = release,
         .start_upgrade => startUpgrade(state),
     }
-    if (!state.multi.pending and state.multi.remaining != 0) state.multi.drain(state, &effects);
+    if (!state.multi.pending and state.multi.remaining != 0) drainBulk(state, &effects);
     try archivedReads(state, &effects);
     rosterPages(state, &effects);
     for (effects.slice()) |effect| switch (effect) {
@@ -3221,7 +3229,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
         return;
     }
     try commit(state, answer);
-    try state.multi.commitRoster(gpa, state, answer.delta);
+    try commitRoster(gpa, state, answer.delta);
     try readListing(state);
     _ = state.walked(.{ .answered = answer.since }, effects);
     const held = state.holdsHost();
@@ -4129,7 +4137,7 @@ fn foldRow(gpa: Allocator, state: *State, request: Fold) error{OutOfMemory}!void
         if (state.folded.items.len == max_rows and !forgetFold(state)) return;
         try state.folded.append(request);
     }
-    if (folded) try state.multi.prune(gpa, state, .{ .descendants = reference });
+    if (folded) try pruneMarks(gpa, state, .{ .descendants = reference });
     try arrange(state);
 }
 
@@ -4315,12 +4323,12 @@ fn listInput(gpa: Allocator, state: *State, delivery: InputDelivery, effects: *E
             },
             .stop => if (!state.opening.visible()) stopKey(state, null, effects),
             .next_question => try nextQuestion(state, effects),
-            .toggle_row => if (delivery.list_origin and state.cursor.selected == .session) try state.multi.mark(gpa, state, state.cursor.selected.session, false, state.cursor.selected),
-            .bulk_archive, .bulk_pin, .bulk_stop => if (delivery.list_origin and state.hasMarks()) try state.multi.begin(gpa, state, action, effects),
+            .toggle_row => if (delivery.list_origin and state.cursor.selected == .session) try markRow(gpa, state, state.cursor.selected.session, false, state.cursor.selected),
+            .bulk_archive, .bulk_pin, .bulk_stop => if (delivery.list_origin and state.hasMarks()) try beginBulk(gpa, state, action, effects),
             .select_previous, .select_next => {
                 const before = state.cursor.selected;
                 select(state, if (action == .select_previous) .previous else .next);
-                if (delivery.list_origin and state.cursor.selected == .session) try state.multi.mark(gpa, state, state.cursor.selected.session, true, before);
+                if (delivery.list_origin and state.cursor.selected == .session) try markRow(gpa, state, state.cursor.selected.session, true, before);
             },
             .previous_session => try adjacentSession(state, .previous, effects),
             .next_session => try adjacentSession(state, .next, effects),
@@ -4966,11 +4974,7 @@ pub const Line = struct {
 pub const Region = struct { start: u16, end: u16, target: Target };
 
 pub fn searchOpen(state: *const State) bool {
-    return searchPresentation(state) != null;
-}
-
-fn searchPresentation(state: *const State) ?@import("overview_search.zig").Presentation {
-    return if (state.search) |search| search.presentation() else null;
+    return state.searchPresentation() != null;
 }
 
 fn searchNotice(search: @import("overview_search.zig").Presentation) ?[]const u8 {
@@ -5010,7 +5014,7 @@ pub const Lines = struct {
     }
 
     pub fn count(state: *const State) usize {
-        if (searchPresentation(state)) |search| return searchCount(search);
+        if (state.searchPresentation()) |search| return searchCount(search);
         const rows = state.order.items.len;
         const lines = if (rows == 0) 0 else lineOf(state, rows - 1) + 1;
         return @max(1, lines + @intFromBool(loadingOlder(state)));
@@ -5031,7 +5035,7 @@ pub const Lines = struct {
     }
 
     pub fn searchTarget(state: *const State, choice: @import("overview_search.zig").Choice) ?usize {
-        const search = searchPresentation(state) orelse return null;
+        const search = state.searchPresentation() orelse return null;
         if (search.generation != choice.generation) return null;
         for (search.rows, 0..) |row, index| {
             if (std.meta.eql(row.target, choice.target)) return index + searchNoticeLines(search);
@@ -5040,7 +5044,7 @@ pub const Lines = struct {
     }
 
     pub fn sessionsFrom(state: *const State, line: usize) usize {
-        if (searchPresentation(state)) |search| return search.rows.len -| (line -| searchNoticeLines(search));
+        if (state.searchPresentation()) |search| return search.rows.len -| (line -| searchNoticeLines(search));
         return state.order.items.len -| rowsBefore(state, line);
     }
 
@@ -5050,7 +5054,7 @@ pub const Lines = struct {
     }
 
     pub fn highlighted(state: *const State, focused: bool) ?usize {
-        if (searchPresentation(state)) |search| return if (search.selected) |index| index + searchNoticeLines(search) else null;
+        if (state.searchPresentation()) |search| return if (search.selected) |index| index + searchNoticeLines(search) else null;
         if (!focused) return named(state);
         return switch (state.cursor.selected) {
             .session => |ref| if (position(state, ref)) |row| lineOf(state, row) else null,
@@ -5077,13 +5081,13 @@ pub const Lines = struct {
     }
 
     pub fn spins(state: *const State, line: usize, caps: Caps) bool {
-        if (searchPresentation(state) != null) return false;
+        if (state.searchPresentation() != null) return false;
         const entry = kind(state, line) orelse return false;
         return entry == .row and rowActivity(state, entry.row, caps) == .spin;
     }
 
     pub fn at(arena: Allocator, state: *const State, line: usize, width: u16, caps: Caps, frame: u64) error{OutOfMemory}!?Line {
-        if (searchPresentation(state)) |search| return searchLine(arena, search, line, width, caps);
+        if (state.searchPresentation()) |search| return searchLine(arena, search, line, width, caps);
         const entry = kind(state, line) orelse return null;
         if (entry == .row) return try rowLine(arena, state, entry.row, width, caps, frame);
         var built: Spans = .of(arena, caps, width);
@@ -5198,7 +5202,7 @@ fn putMarked(built: *Spans, column: usize, text: []const u8, room: usize, highli
 pub const SearchField = struct { query: []const u8, cursor: usize };
 
 pub fn searchField(state: *const State) ?SearchField {
-    const search = searchPresentation(state) orelse return null;
+    const search = state.searchPresentation() orelse return null;
     return .{ .query = search.query, .cursor = search.cursor };
 }
 
@@ -5214,7 +5218,7 @@ pub fn searchFieldSegments(arena: Allocator, shown: []const u8, empty: bool, wid
 
 pub const Edge = enum { above, below };
 pub fn edgeAttention(state: *const State, edge: Edge, first: usize, end: usize) usize {
-    if (searchPresentation(state) != null) return 0;
+    if (state.searchPresentation() != null) return 0;
     var result: usize = 0;
     for (state.order.items) |index| {
         const row = &state.rows.items[index];
@@ -5232,7 +5236,7 @@ pub fn sessionsFrom(state: *const State, line: usize) usize {
     return Lines.sessionsFrom(state, line);
 }
 pub fn lineOfReference(state: *const State, reference: Reference) ?usize {
-    if (searchPresentation(state)) |search| {
+    if (state.searchPresentation()) |search| {
         for (search.rows, 0..) |row, index| {
             if (std.mem.eql(u8, &row.target.session, &reference)) return index + searchNoticeLines(search);
         }
@@ -5447,7 +5451,7 @@ pub fn controls(arena: Allocator, state: *const State, keys_in_list: bool, width
     if (drop != null) {
         taken = hint_at + try built.put(hint_at, glyph_set.text(caps.unicode, "· drop here"), width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
-    const open = searchPresentation(state) != null;
+    const open = state.searchPresentation() != null;
     const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
     const new: Button = .{ .icon = if (caps.unicode) new_icon else "+", .word = "New", .room = "New".len };
     const worded = state.sidebar == null and width -| 1 -| new.cells(true) -| 3 -| search.cells(true) >= taken + gap;

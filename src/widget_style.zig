@@ -134,11 +134,11 @@ pub fn colours(caps: Caps) viewport.Colours {
 
 pub fn marked(caps: Caps, focused: bool) vaxis.Style {
     if (caps.depth == .none) return .{ .ul_style = .single, .reverse = focused };
-    const color = theme.marked(if (caps.skin() == .day) .light else .dark, if (caps.depth == .direct) .direct else .indexed, focused);
-    return .{ .bg = switch (color) {
-        .direct => |rgb| .{ .rgb = rgb },
-        .indexed => |index| .{ .index = index },
-    } };
+    const colors = theme.sidebar(if (caps.skin() == .day) .light else .dark);
+    return .{ .bg = if (caps.depth == .direct)
+        .{ .rgb = if (focused) colors.focused_mark else colors.marked }
+    else
+        .{ .index = if (focused) colors.focused_mark_index else colors.marked_index } };
 }
 
 pub fn of(caps: Caps, role: view.Style) vaxis.Style {
