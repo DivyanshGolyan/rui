@@ -48,4 +48,15 @@ class GithubFieldsTest(unittest.TestCase):
 
     def test_nullable_user_is_traversable(self):
         actor = {'anyOf': [{'type': 'null'}, {'properties': {'login': {'type': 'string'}}}]}
-        self.assertEqual(fields.lookup({}, actor, 'login'), [{'type': 'string'}])
+        self.assertEqual(fields.lookup({}, actor, 'login'), ([{'type': 'string'}], False))
+
+    def test_presence_requires_every_parent_but_allows_null_at_the_leaf(self):
+        leaf = {'type': ['string', 'null']}
+        user = {'required': ['login'], 'properties': {'login': leaf}}
+        root = {'required': ['user'], 'properties': {'user': user}}
+        self.assertEqual(fields.lookup({}, root, 'user.login'), ([leaf], True))
+        user['type'] = ['object', 'null']
+        self.assertEqual(fields.lookup({}, root, 'user.login'), ([leaf], False))
+        root['required'] = []
+        user['type'] = 'object'
+        self.assertEqual(fields.lookup({}, root, 'user.login'), ([leaf], False))
