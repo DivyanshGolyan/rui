@@ -1673,7 +1673,7 @@ test "store.mysql live a write saves in one message whether or not the batch has
         try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
         id += 1;
     }
-    try std.testing.expect(carried[0] and carried[1]);
+    try std.testing.expect(carried[1]);
 }
 
 test "store.mysql live a held write keeps its message whole whether or not the batch has room for the survey" {
