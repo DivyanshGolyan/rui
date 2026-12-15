@@ -105,7 +105,7 @@ pub fn appEvent(self: *Editor, comptime keys: anytype, event: vaxis.vxfw.Event, 
         .focus_out => self.blur(),
         .paste_start => self.beginPaste(),
         .paste_end => if (self.pasting()) self.finishPaste(.marker) else .none,
-        .key_press => |pressed| if (pasting_now and !self.pasting()) .none else if (pasting_now) self.feedPaste(pasteBytes(pressed)) else if (pressed.text != null and !std.unicode.utf8ValidateSlice(pressed.text.?)) blk: {
+        .key_press => |pressed| if (pasting_now and !self.pasting()) .none else if (pasting_now) self.paste(pressed) else if (pressed.text != null and !std.unicode.utf8ValidateSlice(pressed.text.?)) blk: {
             // libvaxis: decodes whole characters and reports malformed bytes as
             // U+FFFD carrying them.
             self.acknowledgeLock();
@@ -152,13 +152,9 @@ fn acknowledgeLock(self: *Editor) void {
     if (self.lock == .pastes_only and self.rejected != null) self.release();
 }
 
-pub fn pasteBytes(value: vaxis.Key) ?[]const u8 {
-    return TextArea.pasteBytes(value, .controls_first);
-}
-
-pub fn feedPaste(self: *Editor, input: ?[]const u8) KeyOutcome {
+fn paste(self: *Editor, value: vaxis.Key) KeyOutcome {
     if (self.rejected != null) return .none;
-    const bytes = input orelse {
+    const bytes = TextArea.pasteBytes(value, .controls_first) orelse {
         self.reject(.invalid);
         return .none;
     };
