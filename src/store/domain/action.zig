@@ -1228,8 +1228,8 @@ pub const SettlePlan = struct {
         }),
         rsql.Write(.{
             .sql = std.fmt.comptimePrint("INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_action_id,source_kind) " ++
-                "SELECT r.admission_id,r.session,c.command_key,c.primary_content_id,r.position,@now,r.action_id,{d} FROM @rows(?1) r JOIN command c ON c.command_seq=r.seq AND c.target=r.session", .{@backingInt(@import("../../source_kind.zig").SourceKind.action_final)}),
-            .Args = rsql.RowList(struct { session: change_ring.Id, admission_id: u64, seq: u64, position: u64, action_id: u64 }),
+                "SELECT r.admission_id,r.session,r.command_key,r.content_id,r.position,@now,r.action_id,{d} FROM @rows(?1) r", .{@backingInt(@import("../../source_kind.zig").SourceKind.action_final)}),
+            .Args = rsql.RowList(struct { session: change_ring.Id, admission_id: u64, command_key: rsql.RowText(final_key_bytes), content_id: u64, position: u64, action_id: u64 }),
             .expect = counted,
         }),
         rsql.Write(.{
@@ -1391,7 +1391,7 @@ pub const SettlePlan = struct {
             .{ .id = input.id, .session = input.session, .parent_operation_id = input.parent_operation_id, .code = values.code, .content_id = content_id, .position = values.position },
             if (values.group) |turn_id| .{ .session = input.session, .position = values.position, .turn_id = turn_id, .operation = input.parent_operation_id } else null,
             if (values.final) |*final| .{ .session = input.session, .command_key = .{ .bytes = final.key.slice() }, .digest = final.digest, .content_id = content_id, .seq = ids.command_seq.? } else null,
-            if (values.final) |*final| .{ .session = input.session, .admission_id = ids.admission_id.?, .seq = ids.command_seq.?, .position = final.position, .action_id = input.id } else null,
+            if (values.final) |*final| .{ .session = input.session, .admission_id = ids.admission_id.?, .command_key = .{ .bytes = final.key.slice() }, .content_id = content_id, .position = final.position, .action_id = input.id } else null,
             if (values.close) |close| .{ .session = input.session, .turn_id = input.turn_id, .position = close.position } else null,
             if (values.close) |close| if (close.parent) |parent| .{ .session = parent, .source_session = input.session, .inbox_id = ids.inbox_id.?, .turn_id = input.turn_id, .ending = close.ending } else null else null,
             values.change(ids) catch unreachable,
