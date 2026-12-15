@@ -1,0 +1,94 @@
+27.2 [
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15',
+  'function'
+]
+cold 51933515 { prompt: 2272.88, echo: 2295.98 }
+{
+  stdout: 'before\n' +
+    '               total        used        free      shared  buff/cache   available\n' +
+    'Mem:             997          55         912          26          68         942\n' +
+    'Swap:              0           0           0\n' +
+    'rui             14208\n' +
+    'rui             17712\n',
+  stderr: '',
+  exitCode: 0,
+  signal: null
+}
+[
+  [
+    [ 'd', 22.079999999999927 ],
+    [ 'i', 18.59999999999991 ],
+    [ 't', 15.980000000000018 ]
+  ],
+  '        │   │ Edit sample.txt                                       │\n' +
+    '╰──── Settings ───────────────── 25 MB ╯   ╰─ gateway · model-a · default ───────────────────── ~ ─╯'
+]
+52719947 {
+  stdout: 'after\n' +
+    'PRI * HTTP/2.0\r\n' +
+    '\r\n' +
+    'SM\r\n' +
+    '\r\n' +
+    ' bytes=51 verified=0\n' +
+    'GET /v1/models HTTP/1.1\r\n' +
+    'host: bytes=77 verified=0\n' +
+    'GET /v1/models HTTP/1.1\r\n' +
+    'host: bytes=77 verified=0\n' +
+    'POST /v1/responses HTTP/1.1\r\n' +
+    'h bytes=16204 verified=0\n' +
+    'POST /v1/responses HTTP/1.1\r\n' +
+    'h bytes=16567 verified=1\n' +
+    '               total        used        free      shared  buff/cache   available\n' +
+    'Mem:             997          59         897          27          80         938\n' +
+    'Swap:              0           0           0\n' +
+    'rui             16040\n' +
+    'rui             23308\n',
+  stderr: '',
+  exitCode: 0,
+  signal: null
+}
+warm 47332761 { prompt: 1927.44, echo: 1942.74 }
+{
+  stdout: 'before\n' +
+    '               total        used        free      shared  buff/cache   available\n' +
+    'Mem:             997          54         923          26          57         942\n' +
+    'Swap:              0           0           0\n' +
+    'rui             14208\n' +
+    'rui             17716\n',
+  stderr: '',
+  exitCode: 0,
+  signal: null
+}
+[
+  [
+    [ 'd', 7.779999999999973 ],
+    [ 'i', 8.579999999999927 ],
+    [ 't', 8.320000000000164 ]
+  ],
+  '        │   │ Edit sample.txt                                       │\n' +
+    '╰──── Settings ───────────────── 25 MB ╯   ╰─ gateway · model-a · default ───────────────────── ~ ─╯'
+]
+50740633 {
+  stdout: 'after\n' +
+    'PRI * HTTP/2.0\r\n' +
+    '\r\n' +
+    'SM\r\n' +
+    '\r\n' +
+    ' bytes=51 verified=0\n' +
+    'GET /v1/models HTTP/1.1\r\n' +
+    'host: bytes=77 verified=0\n' +
+    'GET /v1/models HTTP/1.1\r\n' +
+    'host: bytes=77 verified=0\n' +
+    'POST /v1/responses HTTP/1.1\r\n' +
+    'h bytes=16204 verified=0\n' +
+    'POST /v1/responses HTTP/1.1\r\n' +
+    'h bytes=16567 verified=1\n' +
+    '               total        used        free      shared  buff/cache   available\n' +
+    'Mem:             997          59         897          27          80         937\n' +
+    'Swap:              0           0           0\n' +
+    'rui             16040\n' +
+    'rui             23328\n',
+  stderr: '',
+  exitCode: 0,
+  signal: null
+}

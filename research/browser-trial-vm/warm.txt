@@ -1,0 +1,71 @@
+✓
+  http://127.0.0.1:18496/
+true
+[
+  {
+    "echo": 2018.435000002384,
+    "prompt": 1986.5049999952316
+  },
+  "                                      │   │ E                                                     │\n╰──── Settings ───────────────── 25 MB ╯   ╰─ gateway · model-a · default ───────────────────── ~ ─╯",
+  1,
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36"
+]
+{
+  "exitCode": 0,
+  "signal": null,
+  "stderr": "",
+  "stdout": "before\n               total        used        free      shared  buff/cache   available\nMem:             997          55         903          26          77         942\nSwap:              0           0           0\nrui             14208\nrui             17736\n"
+}
+✓ Done
+✓ Done
+✓ Done
+✓ Done
+[
+  [
+    [
+      "d",
+      36.419999957084656
+    ],
+    [
+      "i",
+      20.834999978542328
+    ],
+    [
+      "t",
+      22.5450000166893
+    ]
+  ],
+  "                                      │   │ Edit sample.txt                                       │\n╰──── Settings ───────────────── 28 MB ╯   ╰─ gateway · model-a · default ───────────────────── ~ ─╯"
+]
+✓ Done
+true
+[
+  [
+    "Edit sample.txt",
+    "✓ Edit and check sample.txt",
+    "Bash confirmed the edit. Proof 739.",
+    "╭───────────────────────────────────── Edit sample.txt ─╮",
+    "│                                                       │",
+    "╰─ gateway · model-a · low ─────────────────────────────╯"
+  ],
+  {
+    "async": 24,
+    "bytesRead": 15376384,
+    "bytesWritten": 0,
+    "direct": 0,
+    "discards": 0,
+    "flushes": 0,
+    "reads": 154,
+    "writes": 0
+  }
+]
+{
+  "exitCode": 0,
+  "signal": null,
+  "stderr": "",
+  "stdout": "after\nPRI * HTTP/2.0\r\n\r\nSM\r\n\r\n bytes=24 verified=0\nGET /v1/models HTTP/1.1\r\nhost: bytes=77 verified=0\nGET /v1/models HTTP/1.1\r\nhost: bytes=77 verified=0\nPOST /v1/responses HTTP/1.1\r\nh bytes=16204 verified=0\nPOST /v1/responses HTTP/1.1\r\nh bytes=16567 verified=1\n               total        used        free      shared  buff/cache   available\nMem:             997          59         897          27          80         937\nSwap:              0           0           0\nrui             15660\nrui             23240\n"
+}
+warm-boot.log
+27265798 27262976
+warm-full.log
+27790086 27787264
