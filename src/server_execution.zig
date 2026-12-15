@@ -1913,21 +1913,14 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
 fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, account: provider.AccountEmail, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
     const windows = usage_fetch.parse(body, scratch);
     run.shared.usage.nameAccount(name, epoch, account.slice() orelse "");
-    run.shared.usage.record(.{
-        .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")),
-        .provider = name,
+    const now = std.Io.Clock.real.now(run.shared.io).toSeconds();
+    const seen = std.Io.Clock.awake.now(run.shared.io).nanoseconds;
+    run.shared.usage.record(.{ .device = .{
+        .name = name,
         .epoch = epoch,
-        .status = 200,
-        .observed_at = std.Io.Clock.real.now(run.shared.io).toSeconds(),
-        .seen = @intCast(std.Io.Clock.awake.now(run.shared.io).nanoseconds),
-        .primary = allowanceOf(windows.primary),
-        .secondary = allowanceOf(windows.secondary),
-    });
-}
-
-fn allowanceOf(maybe: ?@import("protocol.zig").UsageWindow) provider.AllowanceWindow {
-    const window = maybe orelse return .{};
-    return .{ .used = .{ .value = window.used_percent }, .minutes = .{ .value = window.minutes }, .reset_at = if (window.reset_at) |at| .{ .value = at } else .missing };
+        .seen = @intCast(seen),
+        .reading = .{ .observed_at = @intCast(@max(now, 0)), .primary = windows.primary, .secondary = windows.secondary },
+    } });
 }
 
 noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, status: u16, body: []const u8) !void {
@@ -3881,7 +3874,7 @@ fn completeTransfer(
 
 fn observeCompletion(run: *Run, active: *ProviderSlot, completion: provider.Completion) void {
     if (active.transfer.allowance) |observation| {
-        run.shared.usage.record(observation);
+        run.shared.usage.record(.{ .headers = observation });
         if (run.shared.probes.hooks.observe_allowance) server_host.writeAllowance(run.shared.allowance_diagnostic, observation);
     }
     run.shared.probes.traceCompletionQueue(completion.queued_after, active.owner.binding);
@@ -5370,7 +5363,7 @@ test "forced refresh captures retire before custody publication across Store cla
         }, &retained);
         const epoch = slot.provider.transfer.routedTurn().?.epoch;
         fixture.host.usage.nameAccount(selected, epoch, "ada@example.com");
-        fixture.host.usage.record(.{
+        fixture.host.usage.record(.{ .headers = .{
             .binding = binding,
             .provider = selected,
             .epoch = epoch,
@@ -5378,7 +5371,7 @@ test "forced refresh captures retire before custody publication across Store cla
             .observed_at = 1,
             .seen = 1,
             .primary = .{ .used = .{ .value = 25 }, .minutes = .{ .value = 300 } },
-        });
+        } });
         defer if (slot.* == .provider) {
             slot.provider.transfer.deinit();
             finishCustodyNow(&fixture.run, slot);
