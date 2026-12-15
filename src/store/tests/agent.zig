@@ -1750,12 +1750,17 @@ test "stop delivery survives deletion of the sender and retires a missing target
             try std.testing.expect(storage.receiveStop(&missing, .{}) == .gone);
             try std.testing.expect(try storage.acknowledgeDelivery(&missing, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
+            var later = try completeSessionStop("after-retirement", parent.slice());
+            try std.testing.expect(storage.stopSession(&later, .{}) == .accepted);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1", .{missing.target()}));
             try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{parent.slice()});
-            const next = (try storage.nextDelivery()).?;
-            try store_testing.deliverStop(&storage, &next);
+            for (0..2) |_| {
+                const next = (try storage.nextDelivery()).?;
+                try store_testing.deliverStop(&storage, &next);
+            }
             try std.testing.expect(try storage.nextDelivery() == null);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer=0", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer=1", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer=1", .{}));
         }
     }.run);
 }

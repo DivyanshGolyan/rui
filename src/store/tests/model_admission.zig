@@ -794,7 +794,8 @@ test "a model handoff trusts its admission until a control may have reached its 
                     var stop = try shared_fixtures.completeSessionStop("watch-parent-stop", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
-                    admitted = (try shared_fixtures.admitRetryForTesting(&storage)) orelse return;
+                    admitted = (try shared_fixtures.admitRetryForTesting(&storage)) orelse return error.ExpectedRetry;
+                    try std.testing.expect(admitted.watch == null);
                 }
                 const binding = admitted.permit.binding;
                 switch (between) {
@@ -838,9 +839,9 @@ test "a model handoff trusts its admission until a control may have reached its 
                 const watched = storage.withDispatchHandoff(binding, admitted.watch, ticket, &watched_calls, Launch.run);
                 if (read) |_| try watched else |err| try std.testing.expectError(err, watched);
                 try std.testing.expectEqual(read_calls, watched_calls);
-                const trusted = between == .nothing or between == .message or between == .parent_stop or between == .parent_stop_then_retry;
+                const trusted = between == .nothing or between == .message or between == .parent_stop;
                 if (trusted) try std.testing.expectEqual(@as(u16, 0), rounds.taken()) else if (between != .fenced) try std.testing.expect(rounds.taken() > 0);
-                try std.testing.expectEqual(between != .fenced and (trusted or between == .ring_forgot), read_calls == 1);
+                try std.testing.expectEqual(trusted or between == .ring_forgot or between == .parent_stop_then_retry, read_calls == 1);
             }
         }.run);
     }
