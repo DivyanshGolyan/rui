@@ -1036,6 +1036,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.failure) |err| return err;
         }
 
+        pub fn stepLastWrites(a: *Self) Error!void {
+            comptime std.debug.assert(transacts);
+            if (a.queued == 0 or !a.store.engine.batches()) return a.stepQueued();
+            rsql.HeadsRead.tell(a.heads_read, a.store.touchedSessions());
+            a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
+            store_core.commitWithSurvey(a.store, a, null);
+            if (a.failure) |err| return err;
+        }
+
         noinline fn reconcileObligations(a: *Self) Error!void {
             if (a.failure) |err| return err;
             if (a.obligation_count == 0) return;
