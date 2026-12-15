@@ -37,6 +37,7 @@ fn incomplete(checkpoint: sources.Checkpoint) bool {
 
 pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription: Subscription, plan: []sources.Source, sink: anytype, now: i64, seed: u64) !Outcome {
     defer client.endPoll();
+    if (client.revoked) return error.AuthenticationFailed;
     if (client.blockedUntil(now)) |deadline| return .{ .wait = deadline };
     var terminal: ?Text = null;
     var next: i64 = std.math.maxInt(i64);
@@ -79,7 +80,7 @@ pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription:
                 if (try failure(arena, source, finished, error.ObservationGap, client.retry_at, jitter)) |notice| {
                     if (try sink.publish(notice)) return .{ .finish = try client.memory.dupe(u8, notice) };
                 }
-            } else if (source.schedule.success(finished, changes.active, sources.running(batch.rows), jitter)) {
+            } else if (source.schedule.success(finished, changes.active, checkpoint.active(), jitter)) {
                 const notice = try std.json.Stringify.valueAlloc(arena, .{ .event = "watch.recovered", .source = source.name }, .{});
                 if (try sink.publish(notice)) return .{ .finish = try client.memory.dupe(u8, notice) };
             }
@@ -150,6 +151,7 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
         cancel: std.atomic.Value(bool) = .init(false),
 
         fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            if (peer.streams.items.len == 3) return peer.respond(stream, 401, "{}");
             if (peer.streams.items.len == 1) return peer.respond(stream, 200,
                 \\{"id":18,"name":"test","head_sha":"abc","status":"in_progress","conclusion":null,"html_url":"check-url"}
             );
@@ -164,8 +166,9 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
         fn stepDeadline(self: *@This()) transport.Deadline {
             return self.deadline;
         }
-        fn publish(_: *@This(), _: Text) !bool {
-            return error.UnexpectedDelivery;
+        fn publish(_: *@This(), notice: Text) !bool {
+            if (std.mem.indexOf(u8, notice, "AuthenticationFailed") == null) return error.UnexpectedDelivery;
+            return false;
         }
         fn step(self: *@This()) !bool {
             try self.peer.pump();
@@ -194,6 +197,10 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
             const last = try poll(arena, &client, target, sub, plan, self, reset, 0);
             try std.testing.expect(last == .finish);
             const result = try std.json.parseFromSliceLeaky(std.json.Value, arena, last.finish, .{});
+            const rejected = try sources.plan(arena, .check_run, sub);
+            const retry = try poll(arena, &client, target, sub, rejected, self, reset, 0);
+            try std.testing.expect(retry == .wait and retry.wait >= reset + 300 and retry.wait <= reset + 305);
+            try std.testing.expectError(error.AuthenticationFailed, poll(arena, &client, target, sub, rejected, self, retry.wait, 0));
             try std.testing.expectEqualStrings("success", result.object.get("check_run").?.object.get("conclusion").?.string);
         }
     };
@@ -208,7 +215,7 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
         return err;
     };
     try pending.await(io);
-    try std.testing.expectEqual(2, peer.streams.items.len);
+    try std.testing.expectEqual(3, peer.streams.items.len);
 }
 
 test "GitHub incomplete attempts degrade run and job sources while preserving current deliveries" {

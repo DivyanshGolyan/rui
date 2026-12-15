@@ -165,6 +165,13 @@ pub const Engine = union(Kind) {
         };
     }
 
+    pub inline fn boundWrite(e: *Engine, comptime S: type, rows: u64) void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| s.boundWrite(S, rows),
+        }
+    }
+
     pub inline fn keepCommitOut(e: *Engine) void {
         switch (e.*) {
             .sqlite => {},

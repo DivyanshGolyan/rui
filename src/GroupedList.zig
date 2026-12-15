@@ -14,6 +14,7 @@ pub const Segment = overview_view.Segment;
 pub const Target = overview_view.Target;
 pub const Region = overview_view.Region;
 pub const Row = struct {
+    marked: bool = false,
     segments: []const Segment,
     excerpt: ?[]const Segment = null,
     heading: bool = false,
@@ -54,6 +55,7 @@ pub const Props = struct {
     selected: ?u32 = null,
     kept: bool = false,
     sidebar: bool = false,
+    markable: bool = false,
     edges: ?List.Edges = null,
     caps: Caps = .{},
     tail: ?Tail = null,
@@ -122,7 +124,7 @@ const Frame = struct {
         const lines = try arena.alloc(List.Line, if (built.excerpt == null) 1 else 2);
         lines[0] = segments;
         if (built.excerpt) |excerpt| lines[1] = try widget_style.segments(arena, owner.props.caps, excerpt, shown);
-        return .{ .lines = lines, .group_start = built.date, .target = built.target, .alternate_target = built.alternate_target, .regions = regions };
+        return .{ .marked = built.marked, .lines = lines, .group_start = built.date, .target = built.target, .alternate_target = built.alternate_target, .regions = regions };
     }
 };
 
@@ -160,7 +162,13 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             }
             for (self.shown_at, 0..) |span, offset| {
                 if (mouse.row >= span.row and mouse.row < span.row + span.height) {
-                    if (span.target) |target| self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
+                    if (span.target) |target| {
+                        self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
+                        if (self.props.markable and target == .open and mouse.type == .press and mouse.button == .left and !mouse.mods.alt and (mouse.mods.ctrl or mouse.mods.shift)) {
+                            ctx.consume_event = true;
+                            return reportPress(self, ctx, .{ .mark = .{ .reference = target.open, .range = mouse.mods.shift } });
+                        }
+                    }
                     break;
                 }
             }
@@ -222,6 +230,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.inner.on_press = if (self.props.on_press != null) .{ .userdata = self, .pressed = reportPress } else null;
     self.inner.on_pointer = self.props.on_pointer;
     self.inner.base_style = widget_style.of(self.props.caps, .{});
+    const marked = widget_style.marked(self.props.caps, false);
+    const focused = widget_style.marked(self.props.caps, true);
+    self.inner.marked_looks = .{ .plain = marked, .kept = marked, .cursor = focused, .hover = focused };
     self.inner.looks = .{
         .cursor = widget_style.of(self.props.caps, .{ .background = tint(.cursor).? }),
         .hover = widget_style.of(self.props.caps, .{ .background = tint(.hover).? }),
@@ -991,4 +1002,27 @@ test "GroupedList dates stay with chats and leave inert gaps only between groups
             }
         }
     }
+}
+
+test "multi-select preserves ink and distinguishes a marked row with and without focus" {
+    const rows: []const Row = &.{.{ .marked = true, .segments = &.{.{ .text = "Chat", .style = .{ .colour = .strong } }} }};
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 16, .height = 1 }, .cell_size = .{} };
+    for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ false, true }) |day| {
+        const caps: Caps = .{ .depth = depth, .background = if (day) .{ 255, 255, 255 } else null };
+        var list: Self = .{ .props = .{ .rows = .of(&rows), .caps = caps } };
+        const plain = (try list.widget().draw(ctx)).children[0].surface.readCell(2, 0).style;
+        list.props.selected = 0;
+        const focused = (try list.widget().draw(ctx)).children[0].surface.readCell(2, 0).style;
+        try std.testing.expectEqual(widget_style.of(caps, .{ .colour = .strong }).fg, plain.fg);
+        try std.testing.expectEqual(plain.fg, focused.fg);
+        if (depth == .none) {
+            try std.testing.expect(plain.ul_style == .single and !plain.reverse and focused.reverse);
+        } else {
+            try std.testing.expect(!std.meta.eql(plain.bg, focused.bg));
+            try std.testing.expect(!std.meta.eql(plain.bg, widget_style.of(caps, .{}).bg));
+            try std.testing.expect(!std.meta.eql(focused.bg, widget_style.of(caps, .{ .background = .selection }).bg));
+        }
+    };
 }
