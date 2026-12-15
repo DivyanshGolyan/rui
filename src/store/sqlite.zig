@@ -336,6 +336,19 @@ const max_copied_text_bytes = 4096;
 
 var transient: extern union { bits: usize, destructor: c.sqlite3_destructor_type } = .{ .bits = std.math.maxInt(usize) };
 
+pub fn bindOne(statement: *c.sqlite3_stmt, comptime S: type, row: *const S.Args.Row, now: i64) !void {
+    const fields = @typeInfo(S.Args.Row).@"struct";
+    inline for (fields.field_names, fields.field_types, 1..) |name, Field, index| {
+        const value = @field(row, name);
+        if (comptime std.mem.eql(u8, name, "session") and Field == @import("../change_ring.zig").Id) {
+            try bindCopied(statement, index, &value, true);
+        } else if (comptime @typeInfo(Field) == .@"struct" and @hasDecl(Field, "max") and Field == rsql.RowText(Field.max)) {
+            try bindCopied(statement, index, value.bytes, true);
+        } else try bindValue(statement, index, Field, value);
+    }
+    if (S.sqlite_uses_now) try bindI64(statement, fields.field_names.len + 1, now);
+}
+
 pub fn bindArgs(statement: *c.sqlite3_stmt, comptime S: type, args: *const S.Args, now: i64) !void {
     const info = @typeInfo(S.Args).@"struct";
     inline for (info.field_names, info.field_types, 1..) |name, Field, index| {

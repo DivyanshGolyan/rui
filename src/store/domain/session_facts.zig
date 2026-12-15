@@ -452,12 +452,6 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         if (batches or !a.store.testing_head_oracle or touched.everything or touched.count == 0) return;
         const passes = a.store.testingAccessPasses().*;
         defer a.store.testingAccessPasses().* = passes;
-        var opened: [a.claims.len]u64 = undefined;
-        var opened_count: usize = 0;
-        for (a.claims[0..a.claimed]) |*claim| if (claim.opened_call != 0) {
-            opened[opened_count] = claim.opened_call;
-            opened_count += 1;
-        };
         var remaining = touched.listed();
         while (remaining.len > 0) {
             const count = @min(batch, remaining.len);
@@ -465,7 +459,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
             for (remaining[0..count], ids[0..count]) |*entry, *id| id.* = entry.session;
             var oracle: HeadOracle = undefined;
             oracle.queue(a, ids[0..count]);
-            oracle.opened_calls = opened[0..opened_count];
+            oracle.opened_calls = a.opened_calls[0..a.opened_count];
             try a.stepQueued();
             oracle.compare();
             remaining = remaining[count..];
@@ -529,15 +523,6 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         }
     }
 } else struct {};
-
-const waiting_sql = "m.turn_id IS NULL AND m.admission_id>=s_state.queue_first";
-
-pub const first_waiting_sql = "(SELECT min(m.admission_id) FROM admission m @index(admission_session_order) WHERE m.session_ref=s_state.session_ref AND " ++ waiting_sql ++ ")";
-
-pub const waiting_range_sql = "SELECT s_state.session_ref,min(m.admission_id) AS waiting_id,max(m.admission_id) AS waiting_last," ++
-    "count(m.admission_id) AS waiting_count,min(CASE WHEN m.retry_turn_id IS NOT NULL THEN m.admission_id END) AS first_retry " ++
-    "FROM session_state s_state LEFT JOIN admission m @index(admission_session_order) ON m.session_ref=s_state.session_ref AND " ++ waiting_sql ++
-    " WHERE s_state.session_ref=?1 GROUP BY s_state.session_ref";
 
 pub fn chosen(input: admission_rule.Input, gate: connection_pause.Gate, head: rsql.HeadsRead.Head) error{CorruptStore}!?admission_rule.Selection {
     const state = head.state orelse return error.CorruptStore;

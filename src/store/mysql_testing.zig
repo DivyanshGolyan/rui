@@ -11,6 +11,7 @@ const rows = @import("mysql_row.zig");
 const Bounded = @import("../bounded.zig").Bounded;
 const rsql = @import("rsql.zig");
 const protocol = @import("../protocol.zig");
+const change_ring = @import("../change_ring.zig");
 const historical_domain = @import("domain/historical.zig");
 const os = @import("os");
 const dialect = @import("mysql_dialect_check.zig");
@@ -2264,19 +2265,35 @@ test "store.mysql live lone single writes send their COMMIT after their rows che
     try storage.close();
 }
 
-fn wideColumnReads(storage: *Store) !u64 {
+fn coldHistoryReads(storage: *Store, comptime phase: enum { admission, page }) !u64 {
+    const tables = switch (phase) {
+        .admission => "'turn','model_call'",
+        .page => "'content','admission','model_output_page','turn','session_revision'",
+    };
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     const observer = try connection();
     var buffer: [512]u8 = undefined;
     try observer.query(try std.fmt.bufPrint(&buffer, "SELECT COALESCE(SUM(COUNT_READ),0) AS value FROM performance_schema.table_io_waits_summary_by_table " ++
-        "WHERE OBJECT_SCHEMA='{s}' AND OBJECT_NAME IN ('content','admission','model_output_page','turn','session_revision')", .{database(storage)}));
+        "WHERE OBJECT_SCHEMA='{s}' AND OBJECT_NAME IN (" ++ tables ++ ")", .{database(storage)}));
     return readU64(observer);
+}
+
+fn readAdmissionFacts(storage: *Store, session: change_ring.Id) !void {
+    const Read = @import("domain/model_admission.zig").AdmitModel.Read;
+    var keys: Read.Args.Buffer = .{};
+    keys.add(.{ .id = 0, .session = session });
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    try sendTemplate("", Read.mysql, .{keys.args().rows});
+    try drain(&root, null);
 }
 
 test "store.mysql a cold history walk joins its wide columns for each page's rows only, however long the history" {
     var costs: [2]u64 = undefined;
-    for ([_]usize{ 24, 96 }, &costs) |turns, *cost| {
+    var admission_reads: [costs.len]u64 = undefined;
+    for ([_]usize{ 24, 96 }, &costs, &admission_reads) |turns, *cost, *selection| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -2291,12 +2308,15 @@ test "store.mysql a cold history walk joins its wide columns for each page's row
             try testing.settleItemsForTesting(&storage, &tmp, binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
         }
         try testing.submitTestMessage(&storage, &tmp, "cold-page-last", "cold-page-last", session.slice(), "question");
+        const before_admission = try coldHistoryReads(&storage, .admission);
+        try readAdmissionFacts(&storage, session.slice()[0..change_ring.id_bytes].*);
+        selection.* = try coldHistoryReads(&storage, .admission) - before_admission;
         const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         var view: testing.TestingPage = undefined;
         view.open(&storage, current);
         defer view.close();
         while (!try view.validateOutputsStep()) {}
-        const before = try wideColumnReads(&storage);
+        const before = try coldHistoryReads(&storage, .page);
         var position: u64 = 0;
         for (0..36) |index| {
             const entry = (try view.nextEntry(position)).?;
@@ -2309,8 +2329,10 @@ test "store.mysql a cold history walk joins its wide columns for each page's row
             try std.testing.expect(entry.position > position);
             position = entry.position;
         }
-        cost.* = try wideColumnReads(&storage) - before;
+        cost.* = try coldHistoryReads(&storage, .page) - before;
     }
+    try std.testing.expect(admission_reads[0] > 0);
+    try std.testing.expectEqual(admission_reads[0], admission_reads[1]);
     try std.testing.expect(costs[0] > 0);
     try std.testing.expect(costs[1] <= costs[0] + 16);
 }
