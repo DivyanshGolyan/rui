@@ -214,7 +214,7 @@ pub const HeadChange = struct {
     owed: Obligation = .unknown,
 
     pub fn of(positions: *const Positions) error{CorruptStore}!?HeadChange {
-        if (positions.context != null) return error.CorruptStore;
+        std.debug.assert(positions.context == null);
         var saved = try positions.change() orelse return null;
         if (!saved.writes_open and positions.claim != .folded) return error.CorruptStore;
         saved.writes_open = true;
