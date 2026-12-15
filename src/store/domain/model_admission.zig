@@ -1206,6 +1206,12 @@ pub const AdmissionPreparation = struct {
     resolution: ?Bounded(outcome_code.max_bytes) = null,
     floor: ?@import("../../os/pages.zig").Mapped(history_floor_domain.Preparation) = null,
     floor_operation: u64 = 0,
+    floor_session: change_ring.Id = undefined,
+
+    pub fn owner(self: *const AdmissionPreparation) change_ring.Id {
+        std.debug.assert(self.pending());
+        return if (self.floor != null) self.floor_session else self.read.session;
+    }
 
     pub fn init(self: *AdmissionPreparation) void {
         self.kind = null;
@@ -2184,8 +2190,9 @@ pub const AdmitModel = struct {
         return found.session.bytes;
     }
 
-    fn chooseFloor(entry: *const store_core.Entry, operation: u64, slot: *AdmissionPreparation) !ChosenFloor {
+    fn chooseFloor(entry: *const store_core.Entry, session: change_ring.Id, operation: u64, slot: *AdmissionPreparation) !ChosenFloor {
         slot.floor_operation = operation;
+        slot.floor_session = session;
         const search = entry.store.reportScratch(history_floor_domain.FloorSearch);
         search.* = .{ .operation = operation, .prepared = if (slot.floor) |mapped| if (mapped.value.ready) &mapped.value.prepared.? else null else null };
         var reader = store_access.Access(.read, error{}).open(entry);
@@ -2201,7 +2208,7 @@ pub const AdmitModel = struct {
     }
 
     pub const Work = union(enum) {
-        select: struct { target: ?change_ring.Id, offer: tool_offer.Stored = .{} },
+        select: struct { target: ?change_ring.Id = null, skip: ?change_ring.Id = null, offer: tool_offer.Stored = .{} },
         freeze: struct { session: change_ring.Id, offered: tool_offer.Offered },
     };
     pub const Pass = union(enum) { done: usize, next: Work };
@@ -2253,11 +2260,12 @@ pub const AdmitModel = struct {
         var answers: [rsql.HeadsRead.capacity]Group.Answer = undefined;
         var options: Group.Options = .{ .faults = faults, .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null };
         const oldest = &inputs[0];
+        options.stop_on_first_deferred = oldest.preparation != null;
         var measurement: Measurement = undefined;
         while (true) {
             const selected = try Group.run(entry, inputs, &answers, options);
             options.cap = 1;
-            switch (answers[0].verdict) {
+            if (options.stop_on_first_deferred) switch (answers[0].verdict) {
                 .deferred => |reason| {
                     switch (reason) {
                         .pressure => |candidate| {
@@ -2268,14 +2276,14 @@ pub const AdmitModel = struct {
                             measurement = try key.read(entry);
                             oldest.measurement = &measurement;
                         },
-                        .floor => |operation| oldest.floor = try chooseFloor(entry, operation, slot),
+                        .floor => |operation| oldest.floor = try chooseFloor(entry, oldest.session, operation, slot),
                         .offer => |offered| return .{ .next = .{ .freeze = .{ .session = oldest.session, .offered = offered } } },
                     }
                     continue;
                 },
                 .failed => |err| return err,
                 else => {},
-            }
+            };
             var n: usize = 0;
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| {

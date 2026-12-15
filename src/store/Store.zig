@@ -1747,25 +1747,30 @@ pub const Store = struct {
 
     /// Supply start only while no request preparation is open.
     pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
-        std.debug.assert(preparation.kind == null or preparation.kind == admission_kind);
         if (out.len == 0) return 0;
         errdefer preparation.deinit();
-        if (preparation.phase == .weighing) {
-            if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-            return 0;
+        const Work = model_admission_domain.AdmitModel.Work;
+        var work: Work = .{ .select = .{} };
+        if (preparation.pending()) {
+            const owner = preparation.owner();
+            if (preparation.kind != admission_kind) {
+                work.select.skip = owner;
+            } else if (preparation.pendingReady()) {
+                work.select.target = owner;
+            } else {
+                if (preparation.phase == .weighing) {
+                    if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
+                } else _ = try self.advanceHistoryFloor(preparation.floor.?.value);
+                if (out.len == 1) return 0;
+                work.select.skip = owner;
+            }
         }
-        if (preparation.floor) |mapped| if (!mapped.value.ready) {
-            _ = try self.advanceHistoryFloor(mapped.value);
-            return 0;
-        };
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        return self.admitPrepared(admission_kind, faults, start, preparation, out, null);
-    }
-
-    fn admitPrepared(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, target: ?change_ring.Id) !usize {
-        var work: model_admission_domain.AdmitModel.Work = .{ .select = .{ .target = target } };
         while (true) switch (try self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, start, preparation, out, work })) {
-            .done => |n| return n,
+            .done => |n| {
+                if (n != 0 or out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
+                work = .{ .select = .{ .skip = preparation.owner() } };
+            },
             .next => |next| {
                 if (work == .freeze and self.queue().defers()) try self.settle();
                 work = next;
@@ -1794,7 +1799,7 @@ pub const Store = struct {
         if (pass == .next) return pass;
         const n = pass.done;
         for (out[0..n]) |*answer| answer.* = self.watchedFrom(answer.*).?;
-        if (n != 0 or !preparation.pending() or preparation.pendingReady()) preparation.deinit();
+        if (work.select.skip == null and preparation.pendingReady()) preparation.deinit();
         return pass;
     }
 
@@ -1840,15 +1845,22 @@ pub const Store = struct {
             const cold = !ready.current(store.recordedGeneration());
             const width = if (work.select.target != null or cold) width: {
                 const session = work.select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
-                inputs[0] = T.input(store, admission_kind, session, 0, preparation, &contexts[0]);
+                if (work.select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
+                inputs[0] = T.input(store, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
                 inputs[0].offer = work.select.offer;
                 break :width 1;
             } else width: {
                 const gate = connection_pause.Gate.of(store.servedSet(), store.connectionPauses());
                 const run = ready.oldestModels(gate, admission_kind, picks[0..@min(out.len, picks.len)]);
-                if (run.len == 0) return .{ .done = 0 };
-                for (run, 0..) |pick, i| inputs[i] = T.input(store, admission_kind, pick.session, i, if (i == 0) preparation else null, &contexts[i]);
-                break :width run.len;
+                var count: usize = 0;
+                for (run) |pick| {
+                    if (work.select.skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
+                    const slot = if (count == 0 and work.select.skip == null) preparation else null;
+                    inputs[count] = T.input(store, admission_kind, pick.session, count, slot, &contexts[count]);
+                    count += 1;
+                }
+                if (count == 0) return .{ .done = 0 };
+                break :width count;
             };
             inputs[0].starting = starting;
             var stale: T.Stale = .{};
@@ -1859,7 +1871,7 @@ pub const Store = struct {
                 errdefer ready.distrust();
                 for (stale.indices.slice()) |i| try ready.refreshModel(&reader, inputs[i].session, stale.stopped.isSet(i), store.servedSet());
             }
-            if (pass == .next or pass.done != 0 or preparation.phase == .weighing or cold or work.select.target != null) return pass;
+            if (pass == .next or pass.done != 0 or preparation.pending() or cold or work.select.target != null) return pass;
             if (refreshed) ready.distrust();
             refreshed = true;
         }

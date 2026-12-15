@@ -508,6 +508,7 @@ pub fn Plan(comptime T: type) type {
         pub const Options = struct {
             cap: usize = cohort_max,
             credit: usize = cohort_max,
+            stop_on_first_deferred: bool = true,
             before_commit: ?anyerror = null,
             faults: Faults = .{},
             allocator: if (builtin.is_test) std.mem.Allocator else void = if (builtin.is_test) std.heap.page_allocator else {},
@@ -629,7 +630,7 @@ pub fn Plan(comptime T: type) type {
                     .declined => answer.* = .{ .verdict = .declined },
                     .deferred => |reason| if (Deferred != noreturn) {
                         answer.* = .{ .verdict = .{ .deferred = reason } };
-                        if (i == 0) return false;
+                        if (i == 0 and options.stop_on_first_deferred) return false;
                     } else unreachable,
                     .failed => |err| answer.* = .{ .verdict = .{ .failed = err } },
                     .proceed => |decided| {
@@ -744,7 +745,7 @@ pub fn Plan(comptime T: type) type {
                         T.followed(follow, &plan.answers[0]);
                     } else try writer.end(options.faults, writer.commit());
                 }
-                if (Deferred != noreturn and plan.answers[0].verdict == .deferred) {
+                if (Deferred != noreturn and options.stop_on_first_deferred and plan.answers[0].verdict == .deferred) {
                     answers[selected.indices[0]] = plan.answers[0];
                     return .{ .indices = selected.indices, .len = 1 };
                 }
