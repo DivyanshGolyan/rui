@@ -1723,23 +1723,11 @@ const NativeTurn = struct {
             preparation.deinit();
             return true;
         }
-        if (preparation.pendingReady()) return false;
-        const progress = self.run.shared.store.admitModelAttemptStep(
-            preparation.kind.?,
-            self.run.shared.probes.storeFaults(.attempt_admission),
-            null,
-            preparation,
-        ) catch |err| {
-            preparation.deinit();
+        return self.run.shared.store.advanceModelAdmissionReads(preparation) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("Attempt admission preflight", err);
             self.fenced = true;
             return true;
         };
-        switch (progress) {
-            .progress => {},
-            .done => |admitted| std.debug.assert(admitted == null),
-        }
-        return true;
     }
 
     noinline fn admitModel(self: *NativeTurn, requested: store_module.ModelAdmissionKind) execution_turn.Admission {

@@ -2592,6 +2592,12 @@ const DeferredAdmission = struct {
                 try std.testing.expect(preparation.phase != .idle);
                 try std.testing.expectEqualStrings(owner.slice(), &preparation.read.session);
             }
+            const generation = storage.commitGeneration();
+            const ready = preparation.pendingReady();
+            const advanced = try storage.advanceModelAdmissionReads(preparation);
+            try std.testing.expectEqual(!ready, advanced);
+            try std.testing.expectEqual(generation, storage.commitGeneration());
+            if (advanced) continue;
             const count = try storage.admitModels(kind, .{}, null, preparation, &out);
             if (count == 0) {
                 try std.testing.expect(preparation.pending());
