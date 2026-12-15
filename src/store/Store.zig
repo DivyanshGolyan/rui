@@ -2962,16 +2962,16 @@ pub const Store = struct {
         _ = try self.settleOutput(binding, output, null, faults, null);
     }
 
-    pub fn settleModelSuccessForBash(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, faults: Faults, capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+    pub fn settleModelSuccessForBash(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, faults: Faults, capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput, head: ?*action_domain.ArgumentsHead) !?ActionAttemptAdmission {
         try action_domain.validateTimeout(timeout_ms);
-        return self.settleOutput(binding, output, null, faults, .{ .capacity = capacity, .timeout_ms = timeout_ms, .out = out });
+        return self.settleOutput(binding, output, null, faults, .{ .capacity = capacity, .timeout_ms = timeout_ms, .out = out, .head = head });
     }
 
     pub fn settleImportedOperation(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, item: model_settlement_domain.ImportedItem, faults: Faults) !void {
         _ = try self.settleOutput(binding, output, item, faults, null);
     }
 
-    const BashReservation = struct { capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput };
+    const BashReservation = struct { capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput, head: ?*action_domain.ArgumentsHead };
 
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
@@ -2981,7 +2981,7 @@ pub const Store = struct {
     fn bashOffer(self: *Store, reserved: BashReservation) ?action_domain.BashOffer {
         const ready = &self.identities().ready;
         if (!ready.canStartBash(self.recordedGeneration(), reserved.capacity)) return null;
-        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out };
+        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
     }
 
     fn settleModelSuccessWatched(

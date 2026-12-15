@@ -1001,6 +1001,7 @@ pub const Preparation = struct {
         scratch: Scratch,
         allocator: std.mem.Allocator,
         arguments: store.ContentLocation,
+        head: []const u8,
         input: *const store.ActionExecutionInput,
         store_selector: []const u8,
         bash_path: []const u8,
@@ -1021,6 +1022,7 @@ pub const Preparation = struct {
             .source = .{ .length = input.arguments.length },
         };
         self.source.reader.openStream(arguments);
+        self.source.seed(head);
         if (faults.preparation) return self.fail(error.BashPreparationFailed);
         for ([_]struct { *?OwnedFile, named_scratch.NumericName }{
             .{ &self.cleanup.stdout_capture, .@"bash-stdout" },
@@ -2199,6 +2201,13 @@ pub const ContentSource = struct {
         return self.buffer[@intCast(self.position - self.buffer_start)];
     }
 
+    pub fn seed(self: *ContentSource, head: []const u8) void {
+        const count: usize = @intCast(@min(head.len, self.length));
+        @memcpy(self.buffer[0..count], head[0..count]);
+        self.buffer_start = 0;
+        self.buffer_length = count;
+    }
+
     pub fn take(self: *ContentSource) !u8 {
         const byte = try self.peek() orelse return error.InvalidDescriptorJson;
         self.position += 1;
@@ -2313,7 +2322,7 @@ test "Host facts carry this executable's directory, the system PATH and an absol
     try std.testing.expectEqual(null, relative.home);
 }
 
-test "yielded Bash preparation leaves checkpoints free while retaining its descriptor" {
+test "yielded Bash preparation leaves checkpoints free while retaining its descriptor, with or without kept leading bytes" {
     const Store = store.Store;
     const testingStore = store.testing.testingSqliteStore;
     const configureTestSession = store.testing.configureTestSession;
@@ -2321,7 +2330,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
     const ActionExecutionInput = store.ActionExecutionInput;
     const c = store.testingSqlite.c;
     const bash = @import("bash.zig");
-    for ([_]usize{ 0, 1024 * 1024 }) |padding_length| {
+    for ([_]usize{ 0, 1024 * 1024 }) |padding_length| for ([_]usize{ 0, 2048 }) |kept| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var database: Store = undefined;
@@ -2352,7 +2361,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
         var used: std.atomic.Value(u64) = .init(0);
         const scratch: bash.Scratch = .{ .io = std.testing.io, .path = database.selector.slice(), .budget = .{ .used = &used, .limit = 4096 } };
         var preparation: bash.Preparation = undefined;
-        if (preparation.start(scratch, std.testing.allocator, location, &input, database.selector.slice(), "/bin/bash", 11, .{})) |initial| {
+        if (preparation.start(scratch, std.testing.allocator, location, descriptor[0..kept], &input, database.selector.slice(), "/bin/bash", 11, .{})) |initial| {
             var failure = initial;
             try failure.cleanup.cleanup(scratch);
             return failure.cause;
@@ -2384,7 +2393,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
             }
         }
         try std.testing.expectEqual(@as(u64, 0), used.load(.monotonic));
-    }
+    };
 }
 
 test "Bash capture reclaims MCP output from the same scratch budget" {

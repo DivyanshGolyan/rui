@@ -113,13 +113,14 @@ pub fn settleForBash(
     timeout_ms: u64,
     labels: Labels,
     input: *store.ActionExecutionInput,
+    head: ?*store.ArgumentsHead,
 ) !?Attempt {
     const token = parts.custody.reserve() orelse {
         try parts.store.settleModelSuccess(binding, output, faults);
         return null;
     };
     errdefer parts.custody.releaseUnused(token) catch unreachable;
-    const admitted = try parts.store.settleModelSuccessForBash(binding, output, faults, capacity, timeout_ms, input);
+    const admitted = try parts.store.settleModelSuccessForBash(binding, output, faults, capacity, timeout_ms, input, head);
     return switch (attachResult(parts, token, labels, admitted)) {
         .attempt => |attempt| attempt,
         .declined => null,
