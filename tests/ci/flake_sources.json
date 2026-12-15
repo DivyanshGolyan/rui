@@ -2,14 +2,6 @@
   "clients/ts/test/feed-host.test.ts": {
     "test_double": 1
   },
-  "clients/ts/test/host.test.ts": {
-    "fixed_sleep": {
-      "<file>": [
-        1,
-        "Existing fixed sleep recorded at migration"
-      ]
-    }
-  },
   "clients/ts/test/sessions.test.ts": {
     "fixed_sleep": {
       "<file>": [
@@ -153,7 +145,7 @@
     "test_double": 5
   },
   "tests/ci/test_release.py": {
-    "test_double": 5
+    "test_double": 3
   },
   "tests/ci/test_release_publication.py": {
     "test_double": 10

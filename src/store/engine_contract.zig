@@ -1308,6 +1308,7 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
 fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
+        .admitRetries => if (engine == .sqlite) round_budgets.get(point) else 0,
         else => round_budgets.get(point),
     };
 }
@@ -2502,6 +2503,9 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try opening.deriveHeads(&storage);
     try meter.stop(.deriveHeads);
     meter.start();
+    try std.testing.expect(try opening.retireOne(&storage, .{ .after = 0, .authorized = false }) == null);
+    try meter.stop(.retireOne);
+    meter.start();
     const saved = (try replies.keep(storage.readHostToolSetSet())).?;
     try meter.stop(.readHostToolSetSet);
     meter.start();
@@ -2805,7 +2809,7 @@ fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {
     const tool, const decoded, const encoded = switch (runner) {
         .read_image => .{ "read_image", "{\"path\":\"image.png\"}", "{\\\"path\\\":\\\"image.png\\\"}" },
-        .github_pr_watch => .{ "watch_github_pr", "{\"url\":\"https://github.com/org/repo/pull/42\"}", "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}" },
+        .github_pr_watch => .{ "watch_github", "{\"url\":\"https://github.com/org/repo/pull/42\"}", "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}" },
         .timer => .{ "timer", "{\"interval_minutes\":1,\"message\":\"Reminder\"}", "{\\\"interval_minutes\\\":1,\\\"message\\\":\\\"Reminder\\\"}" },
         else => unreachable,
     };
@@ -3332,7 +3336,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try meter.stop(.settleModelAttemptFailurePrepared);
     meter.start();
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
-    try meter.stop(.tryAdmitNextModelRetry);
+    try meter.stop(.admitRetries);
     storage.identities().ready.distrust();
     storage.identities().survey.kept = .none;
     meter.start();

@@ -1404,9 +1404,13 @@ const FakeHost = struct {
 
     fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
         var facts: protocol.ActivityFacts = .{ .end = end, .direction = direction };
-        var next: ?Row = if (ordinal) |at|
-            (if (direction == .backward and at > 0 and position <= end and self.item(.{ .position = position }, end).ordinal < at) .{ .position = position } else step(.{ .position = position, .ordinal = at }, end, direction))
-        else switch (direction) {
+        var next: ?Row = if (ordinal) |at| first: {
+            if (position != 0 and position <= end) {
+                const current = self.item(.{ .position = position }, end).ordinal;
+                if (if (direction == .forward) current > at else current < at) break :first .{ .position = position };
+            }
+            break :first step(.{ .position = position, .ordinal = at }, end, direction);
+        } else switch (direction) {
             .forward => step(.{ .position = position }, end, direction),
             .backward => if (position != 0) step(.{ .position = position }, end, direction) else if (end >= 1) .{ .position = end } else null,
         };
@@ -3534,4 +3538,104 @@ test "a sparse tail reaches the feed before visible history through backward Act
     try host.read(&job);
     try std.testing.expect(job.result.row_count > 0);
     try std.testing.expectEqual(315, job.result.shownRows()[job.result.row_count - 1].key.position);
+}
+
+test "feed_window a refused tool expansion preserves the selection, anchor and next output piece until retry" {
+    const input = try std.testing.allocator.alloc(u8, 47000);
+    defer std.testing.allocator.free(input);
+    @memset(input, 'y');
+    @memcpy(input[0..8], "{\"cmd\":\"");
+    @memcpy(input[input.len - 2 ..], "\"}");
+    const output = try std.testing.allocator.alloc(u8, 24000);
+    defer std.testing.allocator.free(output);
+    for (output, 0..) |*byte, at| byte.* = if (at % 2 == 1) '\n' else 'x';
+    const Ref = struct {
+        fn of(bytes: []const u8) content_value.Reference {
+            var hash = protocol.contentHasher();
+            hash.update(bytes);
+            return .{ .length = bytes.len, .digest = hash.finalResult() };
+        }
+    };
+    const line = try protocol.ToolLine.plain("Print many lines");
+    const tail = [_]FakeHost.Tail{
+        .{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = Ref.of(input) } }, .final = false } } },
+        .{ .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = Ref.of(output) } }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = 2 }, .call = 1, .input = .{ .value = .{ .text = Ref.of(input) } } } } },
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, output } };
+    const Domain = struct {
+        fn readRow(job: *Job, task: *Task, window: *feed_window.Window, doc: *Viewport.Document, parts: ?tool_fold.Parts) !RenderedRow {
+            const key: Key = .{ .position = 2, .ordinal = 1 };
+            const from: ?Key = if (parts != null) .{ .position = 1 } else window.high;
+            job.request = .{
+                .expansions = window.expansions(),
+                .target = if (parts) |shown| .{ .tool = .{ .key = key, .open = true, .parts = shown } } else null,
+                .line_read = .{ .revision = 1, .end = 2 },
+                .feed_page = .{ .direction = .forward, .kinds = .visible, .from = from, .started_from = from, .piece = parts == null },
+            };
+            job.result = .{};
+            if (parts != null) try scan(job, task) else try nextPiece(job, task);
+            try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+            const row = job.result.rows[0];
+            var shown: [feed_window.row_capacity]u8 = undefined;
+            const bytes = shown[0..try job.env.files.inspection.readPositionalAll(task.io, shown[0..@intCast(row.length)], row.offset)];
+            doc.* = .{};
+            try doc.append(bytes);
+            try doc.prepare();
+            return row;
+        }
+
+        fn run(raw: *anyopaque, task: *Task) !void {
+            const job: *Job = @ptrCast(@alignCast(raw));
+            const doc = try std.testing.allocator.create(Viewport.Document);
+            defer std.testing.allocator.destroy(doc);
+            const key: Key = .{ .position = 2, .ordinal = 1 };
+            const layout: Viewport.Layout = .{ .width = 80, .method = .unicode };
+            for ([_]bool{ true, false }) |follow| {
+                const window = try std.testing.allocator.create(feed_window.Window);
+                defer std.testing.allocator.destroy(window);
+                window.* = .{};
+                defer window.deinit();
+                try window.tools.set(key, .{ .open = true, .parts = .{ .output = true } });
+                const prefix: [20000]u8 = @splat('z');
+                try window.append(&.{ .{ .key = .{ .position = 0 }, .text = .{ .bytes = &prefix } }, .{ .key = .{ .position = 1 }, .text = .{ .bytes = &prefix } } });
+                for (0..2) |piece| {
+                    const row = try readRow(job, task, window, doc, if (piece == 0) .{ .output = true } else null);
+                    try std.testing.expect(row.pieces > 2);
+                    try window.append(&.{.{ .key = row.key, .text = feed_window.Text.fromDocument(doc), .pieces = row.pieces }});
+                    window.high = row.key;
+                }
+                var anchor: feed_window.Feed = .{ .anchor = if (follow) .end else .{ .at = .{ .key = key } } };
+                const before = anchor.visible(window.anchored(&anchor, layout, .{}), 12, window.edges());
+                const start = window.document.length - 30;
+                const selection = window.selection(null, .point(start), null, .point(start + 20)).?;
+                const copied = try window.extractSelection(std.testing.allocator, selection, layout, .{}, .clipboard);
+                defer std.testing.allocator.free(copied.text.bytes);
+                const both: tool_fold.Parts = .{ .input = true, .output = true };
+                const expanded = try readRow(job, task, window, doc, both);
+                try std.testing.expectError(error.WindowFull, window.showTool(key, true, both, feed_window.Text.fromDocument(doc), .{}, &.{}, expanded.pieces));
+                const after = try window.extractSelection(std.testing.allocator, selection, layout, .{}, .clipboard);
+                defer std.testing.allocator.free(after.text.bytes);
+                try std.testing.expectEqualStrings(copied.text.bytes, after.text.bytes);
+                try std.testing.expectEqualDeep(before, anchor.visible(window.anchored(&anchor, layout, .{}), 12, window.edges()));
+                job.request = .{ .expansions = window.expansions(), .line_read = .{ .revision = 1, .end = 2 }, .feed_read = .fill_below, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = window.high, .from = window.high, .piece = true } };
+                job.result = .{};
+                try nextPiece(job, task);
+                try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+                try std.testing.expectEqual(Key{ .position = key.position, .ordinal = key.ordinal, .piece = 2 }, job.result.rows[0].key);
+                window.trim(1, 0);
+                const index = (try window.showTool(key, true, both, feed_window.Text.fromDocument(doc), .{}, &.{}, expanded.pieces)).?;
+                anchor.replace(window.anchored(&anchor, layout, .{})[index]);
+                try std.testing.expectEqual(follow, anchor.following());
+                try std.testing.expectEqual(key, window.high.?);
+                try std.testing.expect(window.highContinues());
+            }
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "pieces", .{ .read = true });
+    defer file.close(std.testing.io);
+    var cache: Env.Pieces = .{};
+    var job: Job = .{ .env = .{ .session = "k7m2qx", .pieces = .{ .file = file, .cache = &cache } }, .request = .{} };
+    try host.readWith(&job, Domain.run);
 }

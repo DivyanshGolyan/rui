@@ -36,9 +36,22 @@ pub const Rows = struct {
 pub const State = struct {
     open: bool = false,
     highlight: ?u64 = null,
-    at: usize = 0,
+    order: [max_rows]u64 = undefined,
+    count: usize = 0,
 
-    pub fn shown(self: State) bool {
+    fn cursor(self: *const State) usize {
+        return indexOf(self.order[0..self.count], self.highlight) orelse 0;
+    }
+
+    pub fn frame(self: *State, listed: []const u64) usize {
+        const at = indexOf(listed, self.highlight) orelse @min(self.cursor(), listed.len - 1);
+        @memcpy(self.order[0..listed.len], listed);
+        self.count = listed.len;
+        self.highlight = listed[at];
+        return at;
+    }
+
+    pub fn shown(self: *const State) bool {
         return self.open;
     }
 };
@@ -66,16 +79,14 @@ pub fn update(state: *State, rows: []const u64, offered: []const u64, event: Eve
         .open => {
             if (state.open or listed.len == 0) return .none;
             state.open = true;
-            state.at = 0;
-            state.highlight = listed[0];
+            _ = state.frame(listed);
             return .take_keys;
         },
         .close => return close(state),
         .up, .down => {
             if (!state.open) return .none;
-            const at = indexOf(listed, state.highlight) orelse @min(state.at, listed.len - 1);
-            state.at = if (event == .up) at -| 1 else @min(at + 1, listed.len - 1);
-            state.highlight = listed[state.at];
+            const at = state.cursor();
+            state.highlight = state.order[if (event == .up) at -| 1 else @min(at + 1, state.count - 1)];
             return .none;
         },
         .stop => {
@@ -89,12 +100,6 @@ pub fn update(state: *State, rows: []const u64, offered: []const u64, event: Eve
         .rows => {
             if (!state.open) return .none;
             if (listed.len == 0) return close(state);
-            if (indexOf(listed, state.highlight)) |at| {
-                state.at = at;
-            } else {
-                state.at = @min(state.at, listed.len - 1);
-                state.highlight = listed[state.at];
-            }
             return .none;
         },
     }
@@ -117,7 +122,7 @@ fn close(state: *State) Effect {
     if (!state.open) return .none;
     state.open = false;
     state.highlight = null;
-    state.at = 0;
+    state.count = 0;
     return .restore_draft;
 }
 
@@ -149,14 +154,14 @@ test "background list event table: opening, moving, stopping and closing over cl
         .{ .open = true, .highlight = 9, .rows = &three, .event = .{ .stop_row = 40 }, .effect = .none, .after_open = true, .after_highlight = 9 },
         .{ .open = false, .rows = &three, .event = .stop, .effect = .none, .after_open = false, .after_highlight = null },
         .{ .open = true, .highlight = 9, .rows = &.{}, .event = .rows, .effect = .restore_draft, .after_open = false, .after_highlight = null },
-        .{ .open = true, .highlight = 9, .rows = &.{ 7, 12 }, .event = .rows, .effect = .none, .after_open = true, .after_highlight = 12 },
-        .{ .open = true, .highlight = 12, .rows = &.{7}, .event = .rows, .effect = .none, .after_open = true, .after_highlight = 7 },
+        .{ .open = true, .highlight = 9, .rows = &.{ 7, 12 }, .event = .rows, .effect = .none, .after_open = true, .after_highlight = 9 },
+        .{ .open = true, .highlight = 12, .rows = &.{7}, .event = .rows, .effect = .none, .after_open = true, .after_highlight = 12 },
         .{ .open = true, .highlight = 9, .rows = &.{ 3, 7, 9, 12 }, .event = .rows, .effect = .none, .after_open = true, .after_highlight = 9 },
     };
     for (cases, 0..) |case, index| {
         errdefer std.debug.print("case {d}\n", .{index});
         var state: State = .{ .open = case.open, .highlight = case.highlight };
-        if (case.highlight) |action| state.at = indexOf(&three, action).?;
+        if (case.open) _ = state.frame(&three);
         try std.testing.expectEqualDeep(case.effect, update(&state, case.rows, &three, case.event));
         try std.testing.expectEqual(case.after_open, state.open);
         try std.testing.expectEqual(case.after_highlight, state.highlight);
@@ -208,4 +213,20 @@ test "background list admits clicks and Enter only for actions both listed and o
     try std.testing.expectEqualDeep(Effect.none, update(&state, &rows, &.{40}, .{ .stop_row = 40 }));
     try std.testing.expectEqualDeep(@as(?Effect, .{ .stop = 7 }), press(&state, &rows, &.{7}, .enter));
     try std.testing.expectEqualDeep(Effect{ .stop = 9 }, update(&state, &rows, &.{9}, .{ .stop_row = 9 }));
+}
+
+test "background list navigates the painted order and never transfers Stop on refresh" {
+    const drawn = [_]u64{ 7, 9, 12 };
+    for ([_][]const u64{ &.{ 12, 9 }, &.{ 7, 12, 9 }, &.{ 12, 9, 7 } }) |live| {
+        var state: State = .{};
+        _ = update(&state, &drawn, &.{}, .open);
+        _ = update(&state, live, &drawn, .rows);
+        const expected: Effect = if (indexOf(live, 7) == null) .none else .{ .stop = 7 };
+        try std.testing.expectEqualDeep(expected, update(&state, live, &drawn, .stop));
+        try std.testing.expectEqualDeep(expected, update(&state, live, &drawn, .{ .stop_row = 7 }));
+        _ = press(&state, live, &drawn, .down);
+        try std.testing.expectEqualDeep(Effect{ .stop = 9 }, press(&state, live, &drawn, .enter).?);
+        _ = state.frame(live);
+        try std.testing.expectEqualDeep(Effect{ .stop = 9 }, press(&state, live, live, .enter).?);
+    }
 }

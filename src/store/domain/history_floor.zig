@@ -83,7 +83,7 @@ const floor_facts = rsql.Read(.{
         "current.output_reservation,current.context_window," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWroteSql("base", null) ++ " AS base_host FROM model_call current " ++
         "JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "LEFT JOIN model_call base ON base.operation_id=(SELECT selected.operation_id " ++
-        "FROM model_call selected @index(model_call_compaction_bases) WHERE selected.session_ref=current.session_ref AND selected.purpose=1 " ++
+        "FROM model_call selected @sqlite_index(model_call_compaction_bases) WHERE selected.session_ref=current.session_ref AND selected.purpose=1 " ++
         "AND " ++ store_schema.resolutionIs("selected.resolution_code", .compacted) ++ " AND selected.admission_position<current.admission_position " ++
         "ORDER BY selected.admission_position DESC LIMIT 1) " ++
         "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
@@ -117,13 +117,19 @@ pub fn firstMessageSkillSql(comptime e: []const u8, comptime first_message: []co
         ".source_skill_admission_id AND owner.session_position=" ++ first_message ++ "))";
 }
 
-pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length,0) + " ++
-    "coalesce(parts.item_part_bytes,0) + " ++
-    "coalesce(name.byte_length+call_id.byte_length+arguments.byte_length,0)),0) " ++
-    "FROM model_output_item i LEFT JOIN conversation_entry parts ON parts.session_ref=i.session_ref AND parts.source_operation_id=i.operation_id AND parts.source_item_ordinal=i.item_ordinal " ++
-    content_domain.Field.join("item_extras", "i.extras_content_id") ++
-    content_domain.Field.join("name", "i.name_content_id") ++ content_domain.Field.join("call_id", "i.call_id_content_id") ++
-    content_domain.Field.join("arguments", "i.arguments_content_id");
+pub const item_bytes_sql = itemBytesSql(.automatic);
+pub const history_item_bytes_sql = itemBytesSql(.history);
+
+fn itemBytesSql(comptime by: enum { automatic, history }) []const u8 {
+    const path = if (by == .history) " @index(model_output_history)" else "";
+    return "SELECT coalesce(sum(coalesce(item_extras.byte_length,0) + " ++
+        "coalesce(parts.item_part_bytes,0) + " ++
+        "coalesce(name.byte_length+call_id.byte_length+arguments.byte_length,0)),0) " ++
+        "FROM model_output_item i" ++ path ++ " LEFT JOIN conversation_entry parts ON parts.session_ref=i.session_ref AND parts.source_operation_id=i.operation_id AND parts.source_item_ordinal=i.item_ordinal " ++
+        content_domain.Field.join("item_extras", "i.extras_content_id") ++
+        content_domain.Field.join("name", "i.name_content_id") ++ content_domain.Field.join("call_id", "i.call_id_content_id") ++
+        content_domain.Field.join("arguments", "i.arguments_content_id");
+}
 
 const units = rsql.Read(.{
     .loop_debt = true,
@@ -131,7 +137,7 @@ const units = rsql.Read(.{
         "SELECT o.admission_position,NULL,(SELECT max(result.form) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++ "WHERE a.parent_operation_id=o.operation_id),NULL,NULL,(" ++ item_bytes_sql ++ " WHERE i.operation_id=o.operation_id)+" ++
         "coalesce((SELECT sum(result.byte_length) FROM action_operation a " ++ content_domain.Field.join("result", rules.render(tool_fulfillment.actionContent("a"))) ++
         "WHERE a.parent_operation_id=o.operation_id),0) FROM model_call current " ++
-        "JOIN model_call o @index(model_call_context_history) ON o.session_ref=current.session_ref " ++
+        "JOIN model_call o @sqlite_index(model_call_context_history) ON o.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND o.admission_position<?2 AND o.admission_position>?3 AND o.admission_position>?5 AND " ++
         store_schema.oneOf("o.resolution_code", &store_schema.accepted_resolutions) ++ " AND o.purpose=0 " ++
         std.fmt.comptimePrint("ORDER BY 1 DESC LIMIT {d}) ", .{page_rows}) ++

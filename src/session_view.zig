@@ -724,12 +724,11 @@ pub const ActionTool = struct {
     pub fn runner(self: *const ActionTool) !tools.Runner {
         if (!protocol.validToolName(self.name.slice())) return error.InvalidObservation;
         if (self.server) |server| {
-            if (!protocol.validToolName(server.slice()) or protocol.builtInTool(self.name.slice()) != null) return error.InvalidObservation;
+            if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
             const record: tools.Record = .{ .name = self.name.slice(), .owner = .mcp, .server = server.slice() };
             return record.runner();
         }
-        const builtin = protocol.builtInTool(self.name.slice()) orelse return error.InvalidObservation;
-        return tools.record(builtin).runner();
+        return @import("tool_record.zig").storedRunner(self.name.slice()) orelse error.InvalidObservation;
     }
 };
 
@@ -942,6 +941,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         .{ .name = "bash", .arguments = "{\"description\":\"Probe\",\"cmd\":\"true\",\"stdin\":null,\"timeout_ms\":null}" },
         .{ .name = "read_image", .arguments = "{\"path\":\"image.png\"}" },
         .{ .name = "fetch_page", .server = "docs", .arguments = "{}" },
+        .{ .name = "watch_github", .server = "notes", .arguments = "{}" },
     }) |case| for ([_]bool{ false, true }) |unicode_script| for ([_]bool{ false, true }) |colour| {
         var tool: ActionTool = .{ .name = .{}, .description = .{} };
         try tool.name.set(case.name);
@@ -949,6 +949,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         if (case.server) |server| {
             tool.server = .{};
             try tool.server.?.set(server);
+            try std.testing.expectEqual(tools.Runner.mcp, try tool.runner());
         }
         try scratch.setLength(std.testing.io, 0);
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
@@ -2145,10 +2146,11 @@ test "hosted calls draw as adjacent tool rows across outcomes" {
     );
 }
 
-test "read_image and watch_github_pr approvals display the exact arguments without a server" {
+test "read_image and GitHub watch approvals display the exact arguments without a server" {
     const Case = struct { name: []const u8, description: []const u8, arguments: []const u8 };
     for ([_]Case{
         .{ .name = "read_image", .description = "Read image", .arguments = "{\"path\":\"image.png\"}" },
+        .{ .name = "watch_github", .description = "Watch GitHub", .arguments = "{\"describe\":{}}" },
         .{ .name = "watch_github_pr", .description = "Watch a GitHub pull request", .arguments = "{\"url\":\"https://github.com/org/repo/pull/42\"}" },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});

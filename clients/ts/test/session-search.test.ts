@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { RuiRequestError, Sessions, type SessionSearchRequest } from "../src/index.ts";
+import { RuiRequestError, Sessions, type SessionSearchRequest, type SessionSearchKind } from "../src/index.ts";
 import {
 	maxCursorBytes, maxHitsPerPage, maxPageBytes, maxSessionLabelBytes, maxSnippetBytes, maxWitnessesPerHit,
 } from "../src/session-search.ts";
@@ -25,16 +25,25 @@ test("collection search returns one addressable page and keeps its cursor opaque
 		assert.equal(path, "/v1/session-search");
 		assert.equal(forwarded, signal);
 		assert.equal(limits?.max, 256 * 1024);
+		await Promise.resolve();
 		bodies.push(JSON.parse(body("/store")));
 		return Buffer.from(JSON.stringify({ ...reply, status: "ready", hits: bodies.length === 1 ? [] : [hit],
 			next: bodies.length === 1 ? "opaque/a+b" : null, catching_up: bodies.length === 1 }));
 	} });
-	const first = await sessions.search({ query: "both term", kinds: ["call", "user", "user"], archive: "all", limit: 3 }, { signal });
+	const kinds: SessionSearchKind[] = ["call", "user", "user"];
+	const request: SessionSearchRequest = { query: "both term", kinds, archive: "all", limit: 3 };
+	const pending = sessions.search(request, { signal });
+	request.query = "changed";
+	kinds.push("label");
+	const first = await pending;
 	assert.equal(first.status, "ready");
 	assert.deepEqual(first.hits, []);
 	assert.equal(first.catchingUp, true);
 	assert.ok(first.next);
-	const second = await sessions.search({ cursor: first.next }, { signal });
+	const continuation = { cursor: first.next };
+	const next = sessions.search(continuation, { signal });
+	continuation.cursor = "changed";
+	const second = await next;
 	assert.deepEqual(bodies, [
 		{ ...envelope, query: "both term", kinds: ["user", "call"], archive: "all", limit: "3" },
 		{ ...envelope, cursor: "opaque/a+b" },

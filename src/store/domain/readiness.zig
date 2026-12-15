@@ -35,7 +35,8 @@ fn columnsSql(comptime session: []const u8) []const u8 {
         action_domain.readyCallSql(session, .mcp) ++ " AS mcp," ++
         action_domain.readyCallSql(session, .bash) ++ " AS bash," ++
         model_admission.retryingSql(session) ++ " AS retrying," ++
-        model_admission.retryWaitingSql(session) ++ " AS retry_waiting";
+        model_admission.retryWaitSql("operation_id", session) ++ " AS retry_operation," ++
+        model_admission.retryWaitSql("retry_due_at_ms", session) ++ " AS retry_due_at_ms";
 }
 
 const Row = struct {
@@ -50,7 +51,8 @@ const Row = struct {
     mcp: ?rsql.Positive,
     bash: ?rsql.Positive,
     retrying: bool,
-    retry_waiting: bool,
+    retry_operation: ?u64,
+    retry_due_at_ms: ?u64,
 };
 
 const readiness = rsql.Read(.{
@@ -241,7 +243,7 @@ fn readinessOf(row: *const Row, served: *const provider_route.Served) ready_set.
         .continuation = key(row.continuation),
         .declined = key(row.declined),
         .retrying = row.retrying,
-        .retry_waiting = row.retry_waiting,
+        .retry_open = if (row.retry_operation) |operation| .{ .operation = operation, .due_at_ms = row.retry_due_at_ms orelse 0 } else null,
     };
     out.actions.set(.core, call(row.core));
     out.actions.set(.local, call(row.local));
@@ -449,6 +451,7 @@ pub const Ready = struct {
             next.open_turn_message = null;
             next.continuation = null;
         }
+        ready.set.arrive();
         ready.set.apply(allocator, session, next) catch ready.distrust();
     }
 
@@ -525,6 +528,7 @@ pub const Ready = struct {
                     ready.distrust();
                     return error.CorruptStore;
                 };
+                ready.set.arrive();
                 for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
                     ready.set.apply(allocator, id, found.readiness(served)) catch return ready.distrust();
                 }

@@ -476,12 +476,12 @@ pub const Window = struct {
 
     pub fn replace(self: *Window, key: Key, new_text: Text) Error!void {
         const index = self.indexOf(key) orelse unreachable;
-        try self.replaceAt(index, key, new_text, self.entries[index].images, &.{}, self.entries[index].pieces);
+        try self.replaceAt(index, 1, key, new_text, self.entries[index].images, &.{}, self.entries[index].pieces);
     }
 
-    fn replaceAt(self: *Window, index: usize, key: Key, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) Error!void {
+    fn replaceAt(self: *Window, index: usize, remove: usize, key: Key, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) Error!void {
         const old = self.entries[index];
-        try self.splice(index, 1, &.{.{ .key = key, .text = new_text, .tight = old.tight, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
+        try self.splice(index, remove, &.{.{ .key = key, .text = new_text, .tight = old.tight, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
     }
 
     fn firstOfItem(self: *const Window, key: Key) ?usize {
@@ -510,18 +510,15 @@ pub const Window = struct {
             self.tools.commit(key, next);
             return null;
         };
-        var end = index + 1;
+        var end = if (pieces > 1) self.count else index + 1;
         while (end < self.count and self.entries[end].key.item().order(key) == .eq) end += 1;
-        if (end > index + 1) {
-            self.revision +%= 1;
-            try self.splice(index + 1, end - index - 1, &.{});
-        }
-        try self.replaceAt(index, key, new_text, images, messages, pieces);
+        try self.replaceAt(index, end - index, key, new_text, images, messages, pieces);
         if (index == 0) self.low = key;
         if (pieces > 1) {
-            self.trim(0, self.count - index - 1);
             self.high = key;
             self.at_end = false;
+        } else if (self.high) |high| {
+            if (high.item().order(key) == .eq) self.high = key;
         }
         self.tools.commit(key, next);
         return index;
@@ -1987,23 +1984,47 @@ test "feed_window allocation failure keeps the original tool text and preference
     try testing.expect(!window.groupOpen(key));
 }
 
-test "feed_window showTool leaves the open state unchanged when the text does not fit" {
+test "feed_window showTool preserves the continuation and its paging edge on refusal until a retry fits" {
     var window: Window = .{};
     defer window.deinit();
-    var large_a: [31744]u8 = undefined;
-    var large_b: [31744]u8 = undefined;
-    @memset(&large_a, 'x');
-    @memset(&large_b, 'x');
+    const large: [31744]u8 = @splat('x');
+    const key: Key = .{ .position = 30 };
+    const tail: Key = .{ .position = 30, .piece = 1 };
     try window.append(&.{
-        .{ .key = .{ .position = 10 }, .text = .{ .bytes = &large_a } },
-        .{ .key = .{ .position = 20 }, .text = .{ .bytes = &large_b } },
-        testEntry(30, "tool"),
+        testEntry(10, &large),
+        testEntry(20, &large),
+        .{ .key = key, .text = .{ .bytes = "tool" }, .pieces = 3 },
+        .{ .key = tail, .text = .{ .bytes = "more" }, .pieces = 3 },
     });
-    var expanded: [31744]u8 = undefined;
-    @memset(&expanded, 'y');
-    try testing.expectError(error.WindowFull, window.showTool(.{ .position = 30 }, true, .{}, .{ .bytes = &expanded }, .{}, &.{}, 1));
-    try testing.expect(!window.tools.isOpen(.{ .position = 30 }));
-    try testing.expectEqualStrings("tool\n", window.text(.{ .position = 30 }).bytes);
+    window.high = tail;
+    try window.tools.set(key, .{ .open = true, .parts = .{ .output = true } });
+    const shown = window.expansions().shown(key);
+    const revision = window.revision;
+    try testing.expectError(error.WindowFull, window.showTool(key, true, .{ .input = true }, .{ .bytes = &large }, .{}, &.{}, 1));
+    try testing.expectEqualDeep(shown, window.expansions().shown(key));
+    try testing.expectEqual(revision, window.revision);
+    try testing.expectEqualStrings("tool\n", window.text(key).bytes);
+    try testing.expectEqual(@as(?Key, tail), window.high);
+    try testing.expectEqualStrings("more\n", window.text(window.high.?).bytes);
+    try testing.expect(window.highContinues());
+
+    window.trim(1, 0);
+    _ = try window.showTool(key, true, .{ .input = true }, .{ .bytes = &large }, .{}, &.{}, 1);
+    try testing.expectEqual(@as(?Key, key), window.high);
+    try testing.expect(window.indexOf(tail) == null);
+    try testing.expectEqualDeep(tool_fold.Parts{ .input = true }, window.expansions().shown(key).parts);
+}
+
+test "feed_window showTool charges only retained rows when opening into pieces" {
+    var window: Window = .{};
+    defer window.deinit();
+    const large: [31744]u8 = @splat('x');
+    const key: Key = .{ .position = 10 };
+    try window.append(&.{ testEntry(10, "tool"), testEntry(20, &large), testEntry(30, &large) });
+    _ = try window.showTool(key, true, .{ .output = true }, .{ .bytes = &large }, .{}, &.{}, 2);
+    try testing.expectEqual(@as(usize, 1), window.count);
+    try testing.expect(window.highContinues());
+    try testing.expectEqual(@as(?Key, key), window.high);
 }
 
 test "feed_window placeTail puts one blank row under a last sent message or answer, at every tail height" {
@@ -2492,6 +2513,20 @@ test "feed_window target capacity admits whole entries atomically across trim re
     try window.prepend(&.{.{ .key = .{ .position = 1 }, .text = Text.fromDocument(&prepared), .messages = &targets }});
     try testing.expectEqual(@as(usize, 512), window.target_count);
     try testing.expectEqual(@as(u64, 9000), window.messageAt(.{ .key = .{ .position = 1 }, .offset = 0 }).?.position);
+
+    const tool: Key = .{ .position = 0 };
+    const more: Key = .{ .position = 0, .piece = 1 };
+    try window.prepend(&.{
+        .{ .key = tool, .text = .{ .bytes = "tool" }, .pieces = 2 },
+        .{ .key = more, .text = .{ .bytes = "more" }, .pieces = 2 },
+    });
+    try testing.expectError(error.WindowFull, window.showTool(tool, true, .{}, next.text, .{}, &targets, 1));
+    try testing.expectEqualStrings("more\n", window.text(more).bytes);
+    try testing.expect(!window.tools.isOpen(tool));
+    try testing.expectEqualDeep(last, window.messageAt(.{ .key = .{ .position = 32 }, .offset = targets[15].offset }).?);
+    _ = try window.showTool(tool, true, .{}, next.text, .{}, &targets, 2);
+    try testing.expectEqual(@as(usize, targets.len), window.target_count);
+    try testing.expectEqual(@as(u64, 9000), window.messageAt(.{ .key = tool, .offset = 0 }).?.position);
     window.deinit();
     window.initEmpty();
     try testing.expect(!window.tools.isOpen(next.key));

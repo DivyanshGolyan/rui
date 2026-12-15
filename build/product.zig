@@ -131,7 +131,9 @@ pub fn configureUnitRoot(
     target: std.Build.ResolvedTarget,
     pinned: ?PinnedTransport,
     sqlite_optimize: ?std.builtin.OptimizeMode,
+    options: *std.Build.Step.Options,
 ) void {
+    compile.root_module.addOptions("unit_test_options", options);
     configurePauses(b, compile, true);
     configureSqlite(b, compile, sqlite_optimize orelse compile.root_module.optimize.?, true);
     configureYaml(b, compile, true);
@@ -141,6 +143,12 @@ pub fn configureUnitRoot(
     darwin.configureClipboard(b, compile.root_module, target, if (pinned) |transport| transport.output else null);
     configureTransportWithIdentity(b, compile, target, pinned, .{ .version = "unreleased", .revision = "unit-test" });
     configureOpenApi(b, compile);
+}
+
+pub fn unitTestOptions(b: *std.Build, pr_ci: bool) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(bool, "pr_ci", pr_ci);
+    return options;
 }
 
 pub fn sameTransportTarget(a: std.Build.ResolvedTarget, b: std.Build.ResolvedTarget) bool {

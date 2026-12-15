@@ -915,7 +915,7 @@ fn endingPayload(row: *const ending_facts.Row) !peer.Ending {
             const report = try outcome.decodeReport(&.{ .code = row.outcome_report_code, .message = row.outcome_report_message, .code_cut = row.outcome_report_code_cut, .message_cut = row.outcome_report_message_cut });
             var line: [outcome_code.max_report_bytes]u8 = undefined;
             var text: [96 + outcome_code.max_report_bytes + model_refusal_guidance.len]u8 = undefined;
-            try payload.text.set(endingText(&text, outcome.ending(row.stopped), if (report.isEmpty()) null else report.joined(&line), std.mem.eql(u8, row.outcome_code.slice(), "provider_model_unavailable")));
+            try payload.text.set(endingText(&text, outcome.ending(row.stopped), if (report.isEmpty()) null else report.joined(&line), @import("../../failure_class.zig").of(row.outcome_code.slice()) == .model));
         },
     }
     return payload;

@@ -691,7 +691,7 @@ test "offered names come from a tool set's detail as the settle facts read them"
     const Case = struct { detail: []const u8, rui: []const u8 = "", mcp: []const u8 = "", app: []const u8 = "", imported: []const u8 = "", invalid: bool = false };
     const cases = [_]Case{
         .{ .detail = "{}" },
-        .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
+        .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"watch_github_pr\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
         .{ .detail = "{\"rui\":[\"no_such_tool\"]}", .rui = "no_such_tool", .invalid = true },
         .{ .detail = "{\"provider\":[\"not_builtin\"]}", .invalid = true },
         .{ .detail = "{\"provider\":[\"bash\"],\"app\":[\"x\"]}", .app = "x" },
@@ -1938,10 +1938,16 @@ const Settlement = struct {
     }
 
     fn importDecoded(s: *Settlement, a: anytype, batch: *Batch, part: OutputMetadataRecord) !ContentRow {
+        return s.importKept(a, batch, part, null);
+    }
+
+    fn importKept(s: *Settlement, a: anytype, batch: *Batch, part: OutputMetadataRecord, head: ?*action_domain.ArgumentsHead) !ContentRow {
         const row = try content(a, batch, recordImport(&part).?);
-        const sink = try sinkFor(a, row, part.decoded_length) orelse return row;
-        defer sink.close();
-        try streamDecoded(s.io, s.output, part, sink, s.faults);
+        const sink = try sinkFor(a, row, part.decoded_length);
+        defer if (sink) |value| value.close();
+        if (sink == null and head == null) return row;
+        if (head) |kept| kept.start(.{ .length = part.decoded_length, .digest = part.content_digest });
+        try streamDecoded(s.io, s.output, part, sink, head, s.faults);
         return row;
     }
 
@@ -1949,7 +1955,7 @@ const Settlement = struct {
         const name, const call_id, const record = fields.*;
         const name_content_id = (try s.importDecoded(a, batch, name)).id;
         const call_id_content_id = (try s.importDecoded(a, batch, call_id)).id;
-        const arguments = try s.importDecoded(a, batch, record);
+        const arguments = try s.importKept(a, batch, record, if (s.bash) |offer| offer.head else null);
         s.positions.added(.{ .item = name.decoded_length + call_id.decoded_length + record.decoded_length });
         if (Batch.duplicate(&batch.call_duplicates, index)) return error.InvalidProviderEnvelope;
         const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
@@ -2502,21 +2508,31 @@ noinline fn streamMessageText(io: std.Io, output: *const ValidatedOutput, text: 
     var written: u64 = 0;
     while (try parts.next()) |part| {
         if (part.tag != .part or (part.part_kind != .output_text and part.part_kind != .refusal)) continue;
-        try writeDecoded(io, output, sink, &decoded, part, &written, text.decoded_length);
+        try writeDecoded(io, output, .{ .sink = sink }, &decoded, part, &written, text.decoded_length);
         if (faults.output_import) return error.InjectedOutputImportFailure;
     }
     if (!text.holds(written, &decoded.hash.finalResult())) return error.OutputSourceChanged;
 }
 
-noinline fn streamDecoded(io: std.Io, output: *const ValidatedOutput, part: OutputMetadataRecord, sink: store_access.ContentSink, faults: Faults) !void {
+noinline fn streamDecoded(io: std.Io, output: *const ValidatedOutput, part: OutputMetadataRecord, sink: ?store_access.ContentSink, head: ?*action_domain.ArgumentsHead, faults: Faults) !void {
     var decoded: content_domain.HashedWindow(import_window_bytes) = .{ .hash = content_string.hasher() };
     var written: u64 = 0;
-    try writeDecoded(io, output, sink, &decoded, part, &written, part.decoded_length);
+    try writeDecoded(io, output, .{ .sink = sink, .head = head }, &decoded, part, &written, part.decoded_length);
     if (faults.output_import) return error.InjectedOutputImportFailure;
     if (!part.holds(written, &decoded.hash.finalResult())) return error.OutputSourceChanged;
 }
 
-fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.ContentSink, decoded: *content_domain.HashedWindow(import_window_bytes), part: OutputMetadataRecord, written: *u64, length: u64) !void {
+const DecodedTarget = struct {
+    sink: ?store_access.ContentSink,
+    head: ?*action_domain.ArgumentsHead = null,
+
+    fn write(target: DecodedTarget, hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8, written: *u64, length: u64) !void {
+        if (target.head) |head| head.keep(written.*, bytes);
+        try writeChecked(target.sink, hash, bytes, written, length);
+    }
+};
+
+fn writeDecoded(io: std.Io, output: *const ValidatedOutput, target: DecodedTarget, decoded: *content_domain.HashedWindow(import_window_bytes), part: OutputMetadataRecord, written: *u64, length: u64) !void {
     if (try part.end() > output.source_length) return error.CorruptOutputMetadata;
     var count: usize = 0;
     var text: output_format.EncodedStringWindow(import_window_bytes) = .{ .io = io, .file = output.source, .position = part.start, .end = try part.end() };
@@ -2524,11 +2540,11 @@ fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.C
         decoded.window[count] = byte;
         count += 1;
         if (count == decoded.window.len) {
-            try writeChecked(sink, &decoded.hash, &decoded.window, written, length);
+            try target.write(&decoded.hash, &decoded.window, written, length);
             count = 0;
         }
     }
-    try writeChecked(sink, &decoded.hash, decoded.window[0..count], written, length);
+    try target.write(&decoded.hash, decoded.window[0..count], written, length);
 }
 
 noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.Io.File, arguments: OutputMetadataRecord) !?tool_record.Description {

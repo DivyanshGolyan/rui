@@ -16,9 +16,6 @@ pub const Client = struct {
     retry_at: ?i64 = null,
     revoked: bool = false,
 
-    runs: ?[]const @import("github_sample.zig").Observation = null,
-    workflow_state: ?@import("github_workflow_poll.zig").Checkpoint = null,
-
     pub fn blockedUntil(self: *Client, now: i64) ?i64 {
         if (self.retry_at) |deadline| {
             if (now < deadline) return deadline;
@@ -32,8 +29,6 @@ pub const Client = struct {
     }
 
     pub fn endPoll(self: *Client) void {
-        self.runs = null;
-        self.workflow_state = null;
         var it = self.cache.iterator();
         while (it.next()) |entry| {
             entry.value_ptr.deinit(self.memory);
@@ -43,8 +38,10 @@ pub const Client = struct {
         self.cache = .empty;
     }
 
-    pub fn rememberRuns(self: *Client, runs: []const @import("github_sample.zig").Observation) void {
-        self.runs = runs;
+    pub fn beginSource(self: *Client, deadline: transport.Deadline) bool {
+        if (self.revoked or self.retry_at != null) return false;
+        self.deadline = deadline;
+        return true;
     }
 
     pub fn get(self: *Client, arena: Allocator, endpoint: transport.Endpoint) !Response {

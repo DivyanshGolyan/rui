@@ -323,19 +323,10 @@ pub const hasIndex = rsql.schema.hasIndex;
 pub const partialIndex = rsql.schema.partialIndex;
 pub const columnNullable = rsql.schema.columnNullable;
 
-const mysql_index_names: []const []const u8 = blk: {
-    @setEvalBranchQuota(objects_quota);
-    var names: []const []const u8 = &.{};
-    for (objects(.mysql)) |object| if (object.kind == .index) {
-        names = names ++ .{object.name};
-    };
-    break :blk names;
-};
-
 pub fn mysqlCanForceIndex(comptime name: []const u8) bool {
     comptime {
         @setEvalBranchQuota(objects_quota);
-        return canForceMysqlIndex(&tables, &indexes, name) and contains(mysql_index_names, name);
+        return canForceMysqlIndex(&tables, &indexes, name);
     }
 }
 
@@ -1997,6 +1988,19 @@ test "MySQL index hints require a named real-column index on that engine" {
     inline for (.{ "session_revision_instructions", "session_revision_output_schema" }) |name| {
         try std.testing.expect(comptime hasIndex(name));
         try std.testing.expect(comptime mysqlCanForceIndex(name));
+    }
+}
+
+test "every forceable MySQL index has a named DDL object" {
+    const ddl_objects = comptime objects(.mysql);
+    comptime {
+        @setEvalBranchQuota(objects_quota);
+        for (indexes) |index| {
+            if (!mysqlCanForceIndex(index.name)) continue;
+            for (ddl_objects) |object| {
+                if (object.kind == .index and std.mem.eql(u8, object.name, index.name)) break;
+            } else @compileError("missing MySQL index " ++ index.name);
+        }
     }
 }
 

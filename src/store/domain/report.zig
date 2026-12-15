@@ -1997,7 +1997,7 @@ const call_contents = content_domain.Field.join("name", "tool_call.name_content_
 
 pub const full_calls = rsql.Page(.{
     .arms = &.{.{
-        .on = .{ .index = "model_output_call_order" },
+        .on = .{ .sqlite_index = "model_output_call_order" },
         .alias = "tool_call",
         .columns = "tool_call.item_ordinal,tool_call.rejection_code,tool_call.acceptance_position," ++
             content_domain.Field.textColumns("name", "tool_call.name_content_id") ++ "," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ "," ++
@@ -2230,7 +2230,7 @@ fn idText(buffer: *[20]u8, saved: i64) []const u8 {
 pub const full_results = rsql.Page(.{
     .arms = &.{
         .{
-            .on = .{ .index = "model_output_call_results" },
+            .on = .{ .sqlite_index = "model_output_call_results" },
             .alias = "tool_call",
             .columns = "tool_call.call_ordinal," ++ content_domain.Field.textColumns("call_id", "tool_call.call_id_content_id") ++ ",tool_call.rejection_code AS code," ++
                 content_domain.Field.columns("result", "tool_call.rejection_content_id") ++ ",NULL AS owner_action",
