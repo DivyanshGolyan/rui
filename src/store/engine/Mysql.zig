@@ -435,8 +435,8 @@ fn stepFenceGuard(self: *Mysql) Failure!void {
     _ = try self.stepRowGuard();
 }
 
-// A write whose COMMIT rides its message states its row count the same way, so a count the Host would
-// refuse stops the message before the COMMIT.
+// MySQL: the same guard after a write stops the message, COMMIT included, at a row count the Host would
+// refuse, and leaves the transaction open.
 pub fn guardRows(self: *Mysql, comptime relation: []const u8, rows: u64) bool {
     const s = self.state;
     if (s.failure != null or s.long_query) return false;
