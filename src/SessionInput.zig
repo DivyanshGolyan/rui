@@ -1,4 +1,5 @@
 const std = @import("std");
+const vaxis = @import("vaxis");
 const Editor = @import("DraftEditor.zig");
 const keypress = @import("keypress.zig");
 const keymap = @import("keymap.zig");
@@ -80,8 +81,9 @@ const Paste = struct {
         bytes: [2 * capacity]u8 = undefined,
         length: usize = 0,
 
-        fn append(self: *Batch, key: @import("vaxis").Key) bool {
-            const bytes = Editor.pasteBytes(key) orelse return false;
+        fn append(self: *Batch, key: vaxis.Key) bool {
+            if (key.codepoint != vaxis.Key.multicodepoint) return false;
+            const bytes = key.text orelse return false;
             if (bytes.len > self.bytes.len - self.length) return false;
             @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
             self.length += bytes.len;
@@ -231,10 +233,11 @@ fn flushPaste(self: *Self) void {
     paste.batch = null;
     defer batch.gpa.destroy(batch);
     if (batch.length == 0) return;
-    _ = self.tracked(Editor.KeyOutcome, Editor.feedPaste, .{batch.bytes[0..batch.length]});
+    const run: vaxis.vxfw.Event = .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = batch.bytes[0..batch.length] } };
+    _ = self.tracked(Editor.KeyOutcome, Editor.appEvent, .{ keymap.every, run, true });
 }
 
-pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, admits: Admits) Event(@TypeOf(keys).Action) {
+pub fn appEvent(self: *Self, comptime keys: anytype, event: vaxis.vxfw.Event, pasting: bool, admits: Admits) Event(@TypeOf(keys).Action) {
     if (self.paste) |paste| if (paste.batch) |batch| {
         if (pasting and event == .key_press and batch.append(event.key_press)) return .{ .editor = .none };
         self.flushPaste();
@@ -268,7 +271,7 @@ pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxf
     return self.accept(@TypeOf(keys).Action, outcome, admits);
 }
 
-fn kill(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, admits: Admits) Event(@TypeOf(keys).Action) {
+fn kill(self: *Self, comptime keys: anytype, event: vaxis.vxfw.Event, admits: Admits) Event(@TypeOf(keys).Action) {
     const before = self.composition();
     var scratch: [capacity]u8 = undefined;
     @memcpy(scratch[0..before.bytes.len], before.bytes);
@@ -1060,14 +1063,14 @@ test "a recall step lands only on the draft it began from, one at a time" {
         switch (ending) {
             .empty => {},
             .text, .blurred => {
-                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "é" } }, true, .{ .message = false, .command = true });
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "é" } }, true, .{ .message = false, .command = true });
                 if (arrival == .after_fragment) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
-                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "y" } }, true, .{ .message = false, .command = true });
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "y" } }, true, .{ .message = false, .command = true });
                 if (ending == .blurred) _ = input.appEvent(keymap.every, .focus_out, true, .{ .message = false, .command = true });
             },
             .overflow => {
                 const too_much: [capacity]u8 = @splat('x');
-                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = &too_much } }, true, .{ .message = false, .command = true });
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = &too_much } }, true, .{ .message = false, .command = true });
                 if (arrival == .after_fragment) try std.testing.expectEqual(Landing.stale, input.land(step, newest));
             },
         }
@@ -1183,7 +1186,7 @@ test "batched composer paste commits exactly once on end or blur and leaves the 
         _ = input.typed("\x1b[200~");
         try std.testing.expect(try input.batchPaste(std.testing.allocator));
         for ([_][]const u8{ "- **item**\r", "\n字\t", "👩‍💻e\u{301}" }) |part| {
-            _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = @import("vaxis").Key.multicodepoint, .text = part } }, true, .{ .message = true, .command = true });
+            _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = part } }, true, .{ .message = true, .command = true });
             try std.testing.expectEqualStrings("leftTAIL", input.composition().bytes);
         }
         _ = input.typed(end);
@@ -1206,7 +1209,7 @@ test "batched composer paste accepts capacity in CRLFs and rolls back the first 
         _ = input.typed("\x17\x1b[200~");
         try std.testing.expect(try input.batchPaste(std.testing.allocator));
         for (0..capacity / 512) |_| {
-            _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = &line } }, true, .{ .message = true, .command = true });
+            _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = &line } }, true, .{ .message = true, .command = true });
         }
         if (over) _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 'x', .text = "x" } }, true, .{ .message = true, .command = true });
         const end = input.typed("\x1b[201~");
@@ -1226,8 +1229,12 @@ test "batched composer paste keeps the same valid prefix and refusal on controls
         for ([_]bool{ false, true }) |batched| {
             input.restore(.{ .bytes = "leftTAIL", .cursor = 4 });
             _ = input.typed("\x1b[200~");
-            if (batched) try std.testing.expect(try input.batchPaste(std.testing.allocator));
-            var events = @import("testing/app_events.zig").Events.continuing(invalid, true);
+            if (batched) {
+                try std.testing.expect(try input.batchPaste(std.testing.allocator));
+                _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = invalid[0..2] } }, true, .{ .message = true, .command = true });
+                try std.testing.expectEqualStrings("leftTAIL", input.composition().bytes);
+            }
+            var events = @import("testing/app_events.zig").Events.continuing(if (batched) invalid[2..] else invalid, true);
             while (events.next()) |event| {
                 const result = input.appEvent(keymap.every, event, events.pasting, .{ .message = true, .command = true });
                 try std.testing.expect(result == .editor and result.editor != .action);
@@ -1251,7 +1258,7 @@ test "restoring a failed submission preserves a newer pending paste" {
     const ticket = input.typed("old\r").message;
     _ = input.typed("\x1b[200~");
     try std.testing.expect(try input.batchPaste(std.testing.allocator));
-    _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "new" } }, true, .{ .message = true, .command = true });
+    _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "new" } }, true, .{ .message = true, .command = true });
     try input.restoreSubmitted(ticket);
     _ = input.typed("\x1b[201~!");
     try std.testing.expectEqualStrings("new!", input.composition().bytes);
@@ -1325,7 +1332,7 @@ test "composer undo redraws the chat once after a deletion" {
     input.init();
     _ = input.typed("recover this\x15");
     const keys = @import("tui_keys.zig").session;
-    const undo_key = @import("vaxis").vxfw.Event{ .key_press = .{ .codepoint = 'z', .mods = .{ .ctrl = true } } };
+    const undo_key = vaxis.vxfw.Event{ .key_press = .{ .codepoint = 'z', .mods = .{ .ctrl = true } } };
     const admits = Admits{ .message = true, .command = true };
     try std.testing.expect(input.appEvent(keys, undo_key, false, admits).editor == .redraw);
     try std.testing.expectEqualStrings("recover this", input.composition().bytes);

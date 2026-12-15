@@ -1010,17 +1010,17 @@ fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     }
 }
 
-fn blurDraft(self: *Self, ctx: *vxfw.EventContext) void {
-    if (!self.input.isPasting()) return;
+fn blurDraft(self: *Self) bool {
+    if (!self.input.isPasting()) return false;
     const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
     if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
-    ctx.redraw = true;
+    return true;
 }
 
 fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (event == .focus_out) {
-        self.blurDraft(ctx);
+        if (self.blurDraft()) ctx.redraw = true;
         if (self.cancelSelections(.interaction)) ctx.redraw = true;
         return;
     }
@@ -1632,7 +1632,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         ctx.redraw = true;
     }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
-        self.blurDraft(ctx);
+        _ = self.blurDraft();
         try self.screen.showFile(self.init.io, self.files.action, .action);
         self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input().invalidateClipboardDestination();
@@ -1659,12 +1659,12 @@ pub fn deinit(self: *Self) void {
 }
 
 pub fn keepDraft(self: *Self) !void {
+    _ = self.blurDraft();
+    const kept = self.input.kept();
     if (self.prospective) |*draft| {
-        const kept = self.input.kept();
         if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, kept.snapshot, kept.images);
         return;
     }
-    const kept = self.input.kept();
     if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, kept.snapshot, kept.images);
 }
 
@@ -1672,7 +1672,6 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .leaving) {
         const outcome = self.presence.leaving;
         self.closePresentation();
-        self.blurDraft(ctx);
         try self.keepDraft();
         self.app_card.withdraw();
         self.stop();
@@ -1922,7 +1921,7 @@ test "App Session retains the draft across a permission card arriving during pas
     root.input.paste = .forwarding;
     try appKey(self, &ctx, .paste_start, pasted);
     try std.testing.expect(ctx.batch_paste);
-    try appKey(self, &ctx, .{ .key_press = .{ .codepoint = 0, .text = "12" } }, pasted);
+    try appKey(self, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "12" } }, pasted);
     try std.testing.expectEqualStrings("headTAIL", self.input.composition().bytes);
     self.app_consent.apply(.{ .prepared = 17 });
     self.live.work.first_action = 17;
