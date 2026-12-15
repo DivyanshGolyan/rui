@@ -720,8 +720,9 @@ test "core call writes roll back on injected faults and save every bound skill" 
             const arguments = try std.fmt.bufPrint(&arguments_buffer, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{receiver.slice()});
             var encoded_buffer: [192]u8 = undefined;
             const encoded = try std.fmt.bufPrint(&encoded_buffer, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"hello\\\"}}", .{receiver.slice()});
-            var calls: [6]TestingCall = undefined;
-            for (&calls, [_][]const u8{ "send", "fail", "succeed", "detail", "taken", "owed" }) |*call, name| call.* = .{ .item_id = name, .name = "message_agent", .encoded_call_id = name, .decoded_call_id = name, .encoded_arguments = encoded, .decoded_arguments = arguments };
+            const names = [_][]const u8{ "send", "fail", "succeed", "detail", "taken", "before-stop", "cancelled" };
+            var calls: [names.len]TestingCall = undefined;
+            for (&calls, names) |*call, name| call.* = .{ .item_id = name, .name = "message_agent", .encoded_call_id = name, .decoded_call_id = name, .encoded_arguments = encoded, .decoded_arguments = arguments };
             try settleCallsForTesting(&storage, &tmp, model, "faults-calls", &calls);
             const injected = [_]struct { Faults, anyerror }{
                 .{ .{ .content_import = true }, error.InjectedContentImportFailure },
@@ -774,10 +775,18 @@ test "core call writes roll back on injected faults and save every bound skill" 
             const taken_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{taken.binding.action_id});
             try expectContent(&storage, try testingContentReference(&storage, taken_id), "Rui could not send this Message: its command key is already taken. Nothing was sent.");
 
-            const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            const early = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             try stop(&storage, "faults-root-stop", root.slice());
-            try std.testing.expect(!try storage.failCoreCall(owed.binding, "too late", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{owed.binding.action_id}));
+            const mail = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings(sender.slice(), mail.target());
+            try std.testing.expect(try storage.failCoreCall(early.binding, "before receipt", .{}));
+            const late = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{late.binding.action_id}));
+            try std.testing.expectEqual(.applied, storage.receiveStop(&mail, .{}));
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.failCoreCall(late.binding, "too late", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{early.binding.action_id}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='cancelled'", .{late.binding.action_id}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
 
             try stop(&storage, "faults-sender-stop", sender.slice());
             try stop(&storage, "faults-receiver-stop", receiver.slice());
