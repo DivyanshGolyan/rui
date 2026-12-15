@@ -11,6 +11,7 @@ const rows = @import("mysql_row.zig");
 const Bounded = @import("../bounded.zig").Bounded;
 const rsql = @import("rsql.zig");
 const protocol = @import("../protocol.zig");
+const change_ring = @import("../change_ring.zig");
 const historical_domain = @import("domain/historical.zig");
 const os = @import("os");
 const dialect = @import("mysql_dialect_check.zig");
@@ -2264,16 +2265,12 @@ test "store.mysql live lone single writes send their COMMIT after their rows che
     try storage.close();
 }
 
-const WalkReads = struct { wide: u64, calls: u64 };
-
-fn walkReads(storage: *Store) !WalkReads {
-    return .{
-        .wide = try tableReads(storage, "'content','admission','model_output_page','turn','session_revision'"),
-        .calls = try tableReads(storage, "'model_call'"),
+fn coldHistoryReads(storage: *Store, comptime phase: enum { admission, page, calls }) !u64 {
+    const tables = switch (phase) {
+        .admission => "'turn','model_call'",
+        .page => "'content','admission','model_output_page','turn','session_revision'",
+        .calls => "'model_call'",
     };
-}
-
-fn tableReads(storage: *Store, comptime tables: []const u8) !u64 {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     const observer = try connection();
@@ -2283,9 +2280,22 @@ fn tableReads(storage: *Store, comptime tables: []const u8) !u64 {
     return readU64(observer);
 }
 
+fn readAdmissionFacts(storage: *Store, session: change_ring.Id) !void {
+    const Read = @import("domain/model_admission.zig").AdmitModel.Read;
+    var keys: Read.Args.Buffer = .{};
+    keys.add(.{ .id = 0, .session = session });
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    try sendTemplate("", Read.mysql, .{keys.args().rows});
+    try drain(&root, null);
+}
+
 test "store.mysql a cold history walk joins its wide columns and walks earlier calls for each page's rows only, however long the history" {
-    var costs: [2]WalkReads = undefined;
-    for ([_]usize{ 24, 96 }, &costs) |turns, *cost| {
+    var costs: [2]u64 = undefined;
+    var call_reads: [costs.len]u64 = undefined;
+    var admission_reads: [costs.len]u64 = undefined;
+    for ([_]usize{ 24, 96 }, &costs, &call_reads, &admission_reads) |turns, *cost, *calls, *selection| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -2300,12 +2310,16 @@ test "store.mysql a cold history walk joins its wide columns and walks earlier c
             try testing.settleItemsForTesting(&storage, &tmp, binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
         }
         try testing.submitTestMessage(&storage, &tmp, "cold-page-last", "cold-page-last", session.slice(), "question");
+        const before_admission = try coldHistoryReads(&storage, .admission);
+        try readAdmissionFacts(&storage, session.slice()[0..change_ring.id_bytes].*);
+        selection.* = try coldHistoryReads(&storage, .admission) - before_admission;
         const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         var view: testing.TestingPage = undefined;
         view.open(&storage, current);
         defer view.close();
         while (!try view.validateOutputsStep()) {}
-        const before = try walkReads(&storage);
+        const before = try coldHistoryReads(&storage, .page);
+        const calls_before = try coldHistoryReads(&storage, .calls);
         var position: u64 = 0;
         for (0..36) |index| {
             const entry = (try view.nextEntry(position)).?;
@@ -2318,11 +2332,13 @@ test "store.mysql a cold history walk joins its wide columns and walks earlier c
             try std.testing.expect(entry.position > position);
             position = entry.position;
         }
-        const after = try walkReads(&storage);
-        cost.* = .{ .wide = after.wide - before.wide, .calls = after.calls - before.calls };
+        cost.* = try coldHistoryReads(&storage, .page) - before;
+        calls.* = try coldHistoryReads(&storage, .calls) - calls_before;
     }
-    errdefer std.debug.print("cold history walk reads: {any}\n", .{costs});
-    try std.testing.expect(costs[0].wide > 0 and costs[0].calls > 0);
-    try std.testing.expect(costs[1].wide <= costs[0].wide + 16);
-    try std.testing.expect(costs[1].calls <= costs[0].calls + 16);
+    errdefer std.debug.print("cold history walk reads: admission {any}, wide {any}, earlier calls {any}\n", .{ admission_reads, costs, call_reads });
+    try std.testing.expect(admission_reads[0] > 0);
+    try std.testing.expectEqual(admission_reads[0], admission_reads[1]);
+    try std.testing.expect(costs[0] > 0 and call_reads[0] > 0);
+    try std.testing.expect(costs[1] <= costs[0] + 16);
+    try std.testing.expect(call_reads[1] <= call_reads[0] + 16);
 }

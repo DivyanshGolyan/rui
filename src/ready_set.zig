@@ -131,14 +131,30 @@ pub const ReadySet = struct {
     }
 
     pub fn pickModel(set: *const ReadySet, kind: ModelKind, admitted: Providers) ?Pick {
-        var best: ?Entry = null;
-        for (0..max_providers) |bucket| {
-            if (!admitted.isSet(bucket)) continue;
-            const items = set.models[@backingInt(kind)][bucket].slice();
-            if (items.len > 0) best = lesser(best, items[0]);
+        var picks: [1]Pick = undefined;
+        return if (set.oldestModels(kind, admitted, &picks).len != 0) picks[0] else null;
+    }
+
+    pub fn oldestModels(set: *const ReadySet, kind: ModelKind, admitted: Providers, into: []Pick) []Pick {
+        var used: [max_providers]usize = @splat(0);
+        for (into, 0..) |*pick, n| {
+            var best: ?Entry = null;
+            var source: usize = undefined;
+            for (0..max_providers) |bucket| {
+                if (!admitted.isSet(bucket)) continue;
+                const items = set.models[@backingInt(kind)][bucket].slice();
+                if (used[bucket] == items.len) continue;
+                const item = items[used[bucket]];
+                if (best == null or entryOrder(item, best.?) == .lt) {
+                    best = item;
+                    source = bucket;
+                }
+            }
+            const found = best orelse return into[0..n];
+            pick.* = .{ .session = set.slots.items[found.slot].session, .key = found.key };
+            used[source] += 1;
         }
-        const found = best orelse return null;
-        return .{ .session = set.slots.items[found.slot].session, .key = found.key };
+        return into;
     }
 
     pub fn pickDeclined(set: *const ReadySet) ?Pick {
@@ -371,11 +387,6 @@ fn entryOrder(a: Entry, b: Entry) std.math.Order {
     };
 }
 
-fn lesser(best: ?Entry, candidate: Entry) Entry {
-    const current = best orelse return candidate;
-    return if (entryOrder(candidate, current) == .lt) candidate else current;
-}
-
 fn lowerEntry(items: []const Entry, needle: Entry) usize {
     var low: usize = 0;
     var high = items.len;
@@ -593,6 +604,17 @@ fn expectSameState(set: *const ReadySet, model: *const Model, rng: *SplitMix) !v
     for (masks) |admitted| {
         for (std.enums.values(ModelKind)) |kind| {
             try std.testing.expect(std.meta.eql(set.pickModel(kind, admitted), model.pickModel(kind, admitted)));
+            var left = model.*;
+            var picks: [16]Pick = undefined;
+            const oldest = set.oldestModels(kind, admitted, &picks);
+            for (oldest) |pick| {
+                try std.testing.expect(std.meta.eql(left.pickModel(kind, admitted).?, pick));
+                for (&left.rows, 0..) |*row, i| if (row.* != null and std.mem.eql(u8, &pick.session, &sessionId(i))) {
+                    row.* = null;
+                    break;
+                };
+            }
+            if (oldest.len < picks.len) try std.testing.expect(left.pickModel(kind, admitted) == null);
         }
     }
     try std.testing.expect(std.meta.eql(set.pickDeclined(), model.pickDeclined()));
