@@ -1361,6 +1361,34 @@ test "Bash cohort keeps the ready set through consecutive full groups" {
     }.run);
 }
 
+test "Bash demand answers each ready Bash call up to the asked width, none when nothing is ready, and one while the ready set lags" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const width = @import("../transition.zig").cohort_max;
+            const capacity: action_domain.Capacity = .fromFree(width, true);
+            _ = try storage.dispatchWork(false, capacity);
+            try std.testing.expectEqual(@as(usize, 0), storage.bashDemand(capacity, width));
+            for (0..3) |i| {
+                var name: [32]u8 = undefined;
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, try std.fmt.bufPrint(&name, "demand-{d}", .{i}), "bypass");
+                _ = try NativePromotion.propose(&storage, &tmp, session.slice());
+                _ = try storage.dispatchWork(false, capacity);
+                try std.testing.expectEqual(i + 1, storage.bashDemand(capacity, width));
+            }
+            try std.testing.expectEqual(@as(usize, 2), storage.bashDemand(capacity, 2));
+            try std.testing.expectEqual(@as(usize, 0), storage.bashDemand(capacity, 0));
+            storage.identities().ready.distrust();
+            try std.testing.expectEqual(@as(usize, 1), storage.bashDemand(capacity, width));
+        }
+    }.run);
+}
+
 test "a Bash cohort admits the calls one-at-a-time admission admits and leaves the same rows, whole or with a call deleted after the survey" {
     try store_testing.forEachEngine(struct {
         const chats = 16;

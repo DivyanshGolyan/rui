@@ -606,14 +606,18 @@ fn freeBashLanes(run: *Run, into: *[store_module.cohort_max]u8) []u8 {
 }
 
 fn reservedBashLanes(run: *Run, workspace: *Workspace, wanted: usize, into: *[store_module.cohort_max]u8) []u8 {
+    return reserveLanes(&workspace.bash_lanes, freeBashLanes(run, into), wanted);
+}
+
+fn reserveLanes(memory: anytype, free: []u8, wanted: usize) []u8 {
     var usable: usize = 0;
-    for (freeBashLanes(run, into)) |lane| {
+    for (free) |lane| {
         if (usable == wanted) break;
-        if (!workspace.bash_lanes.reserve(lane)) continue;
-        into[usable] = lane;
+        if (!memory.reserve(lane)) continue;
+        free[usable] = lane;
         usable += 1;
     }
-    return into[0..usable];
+    return free[0..usable];
 }
 
 const bash_labels: action_attempt.Labels = .{
@@ -2807,7 +2811,7 @@ fn admitBashAttempt(
     workspace: *Workspace,
 ) execution_turn.Admission {
     var free: [store_module.cohort_max]u8 = undefined;
-    const lanes = reservedBashLanes(run, workspace, store_module.cohort_max, &free);
+    const lanes = reservedBashLanes(run, workspace, run.shared.store.bashDemand(capacity, store_module.cohort_max), &free);
     var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
     var outs: [store_module.cohort_max]*store_module.ActionExecutionInput = undefined;
     var width: usize = 0;
@@ -6379,6 +6383,39 @@ test "Bash lane memory beyond the first lane is mapped when a lane is reserved a
     try std.testing.expectEqual(@as(u64, 0), lanes.at(3).input.timeout_ms);
     lanes.releaseAll();
     for (lanes.mapped) |held| try std.testing.expect(held == null);
+}
+
+test "Bash admission maps lanes only for the ready demand, and a lane that cannot be mapped narrows the cohort" {
+    const Memory = struct {
+        refused: []const u8,
+        reserved: [store_module.cohort_max]bool = @splat(false),
+
+        fn reserve(memory: *@This(), lane: u8) bool {
+            if (lane != 0 and std.mem.indexOfScalar(u8, memory.refused, lane) != null) return false;
+            memory.reserved[lane] = true;
+            return true;
+        }
+    };
+    const Row = struct { free: []const u8, wanted: usize, refused: []const u8 = &.{}, lanes: []const u8 };
+    const rows = [_]Row{
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 0, .lanes = &.{} },
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 1, .lanes = &.{0} },
+        .{ .free = &.{ 2, 3, 4 }, .wanted = 1, .lanes = &.{2} },
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 3, .lanes = &.{ 0, 1, 2 } },
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 3, .refused = &.{ 1, 2, 3 }, .lanes = &.{0} },
+        .{ .free = &.{ 0, 1, 2, 3 }, .wanted = 3, .refused = &.{1}, .lanes = &.{ 0, 2, 3 } },
+        .{ .free = &.{ 1, 2 }, .wanted = 2, .refused = &.{ 1, 2 }, .lanes = &.{} },
+    };
+    for (rows) |row| {
+        var memory: Memory = .{ .refused = row.refused };
+        var free: [store_module.cohort_max]u8 = undefined;
+        @memcpy(free[0..row.free.len], row.free);
+        const lanes = reserveLanes(&memory, free[0..row.free.len], row.wanted);
+        try std.testing.expectEqualSlices(u8, row.lanes, lanes);
+        var mapped: usize = 0;
+        for (memory.reserved) |held| mapped += @intFromBool(held);
+        try std.testing.expectEqual(row.lanes.len, mapped);
+    }
 }
 
 test "preparing slots belong to their live preparations" {

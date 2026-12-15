@@ -1900,6 +1900,17 @@ pub const Store = struct {
         }
     };
 
+    pub fn bashDemand(self: *Store, capacity: action_domain.Capacity, most: usize) usize {
+        return self.queue().run(bashDemandHeld, .{ self, capacity, most }) catch @min(most, 1);
+    }
+
+    fn bashDemandHeld(self: *Store, capacity: action_domain.Capacity, most: usize) error{}!usize {
+        const ready = &self.identities().ready;
+        if (!ready.current(self.recordedGeneration())) return @min(most, 1);
+        var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
+        return ready.oldestBash(capacity, picks[0..@min(most, picks.len)]).len;
+    }
+
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         std.debug.assert(admissions.outs.len != 0 and admissions.outs.len <= transition.cohort_max);
         return self.queue().write(admitBashWatched, .{ self, capacity, timeout_ms, faults, admissions });
