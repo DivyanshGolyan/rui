@@ -3,6 +3,19 @@ const session_archive = @import("session_archive.zig");
 const session_id = @import("session_id.zig");
 const import_hold = @import("import_hold.zig");
 
+pub const Information = enum {
+    news,
+    confirmation,
+
+    pub fn fromCommand(decided_by_receiver: bool) Information {
+        return if (decided_by_receiver) .confirmation else .news;
+    }
+
+    pub fn wakes(self: Information) bool {
+        return self == .news;
+    }
+};
+
 pub const Rejection = enum {
     session_archiving,
     session_importing,

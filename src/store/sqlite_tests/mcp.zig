@@ -263,11 +263,8 @@ test "MCP work may settle before receipt of a parent stop" {
     try std.testing.expect((try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })) == null);
     const owed = (try storage.nextDelivery()).?;
     try store_testing.deliverStop(&storage, &owed);
-    const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
-    try std.testing.expect(ending.quiet);
-    try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
-    const forward = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
-    try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
+    try std.testing.expect(try store_testing.deliverChildEnding(&storage, model.turn_id, .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer=1", .{child.slice()}));

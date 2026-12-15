@@ -173,6 +173,8 @@ Select **Archived** on the **+ New Session** row to find archived Sessions.
 Archive keeps history, saved results, settings, and files.
 Opening an archived Session does not restore it.
 Sending a new Message restores it, but a Message sent while it is still archiving is rejected.
+A child’s result waits for the parent to finish archiving or importing, then restores the parent if archived and wakes it.
+A child’s confirmation of its parent’s Stop appears in Activity without waking the parent.
 
 From a script, use these commands.
 
