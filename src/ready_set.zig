@@ -22,24 +22,27 @@ pub const Readiness = struct {
     declined: ?u64 = null,
     actions: std.enums.EnumArray(Lane, ?Action) = .initFill(null),
     retrying: bool = false,
-    retry_waiting: bool = false,
+    retry_open: ?RetryWait = null,
 
     fn keyed(row: Readiness) Readiness {
         var out = row;
         out.retrying = false;
-        out.retry_waiting = false;
+        out.retry_open = null;
         return out;
     }
 
     pub fn empty(row: *const Readiness) bool {
         if (row.message != null or row.open_turn_message != null or row.continuation != null) return false;
-        if (row.declined != null or row.retrying or row.retry_waiting) return false;
+        if (row.declined != null or row.retrying or row.retry_open != null) return false;
         for (std.enums.values(Lane)) |lane| if (row.actions.get(lane) != null) return false;
         return true;
     }
 };
 
 pub const Pick = struct { session: Id, key: u64 };
+pub const RetryWait = struct { operation: u64, due_at_ms: u64 };
+pub const Waiting = struct { session: Id, operation: u64, due_at_ms: u64, provider: ?Bucket };
+pub const DueRetry = struct { session: Id, operation: u64 };
 pub const ActionPick = struct { session: Id, key: u64, lane: Lane, gone: bool };
 
 pub const ReadySet = struct {
@@ -50,14 +53,14 @@ pub const ReadySet = struct {
     declined: Vec(Entry) = .{},
     lanes: [lane_count]Vec(Entry) = @splat(Vec(Entry){}),
     retrying_ids: Vec(Id) = .{},
-    retry_waiting_ids: Vec(Id) = .{},
+    retries: Vec(Waiting) = .{},
 
     pub const empty: ReadySet = .{};
 
     pub fn deinit(set: *ReadySet, gpa: std.mem.Allocator) void {
         set.deinitSlots(gpa);
         set.retrying_ids.deinit(gpa);
-        set.retry_waiting_ids.deinit(gpa);
+        set.retries.deinit(gpa);
     }
 
     fn deinitSlots(set: *ReadySet, gpa: std.mem.Allocator) void {
@@ -78,7 +81,7 @@ pub const ReadySet = struct {
         const keyed: ?Readiness = if (row) |r| r.keyed() else null;
         const next: ?Readiness = if (keyed) |r| if (r.empty()) null else r else null;
         const retries: Membership = .of(&set.retrying_ids, session, if (row) |r| r.retrying else false);
-        const waits: Membership = .of(&set.retry_waiting_ids, session, if (row) |r| r.retry_waiting else false);
+        const waits: WaitingChange = .of(&set.retries, session, if (row) |r| if (r.retry_open) |wait| .{ .session = session, .operation = wait.operation, .due_at_ms = wait.due_at_ms, .provider = r.provider } else null else null);
 
         if (next) |r| {
             if (existing == null) {
@@ -92,7 +95,7 @@ pub const ReadySet = struct {
         try retries.reserve(gpa);
         try waits.reserve(gpa);
         retries.apply(session);
-        waits.apply(session);
+        waits.apply();
 
         if (existing) |slot| set.unindexRow(&set.slots.items[slot].row, slot);
         if (next) |r| {
@@ -109,7 +112,7 @@ pub const ReadySet = struct {
 
     fn trim(set: *ReadySet, gpa: std.mem.Allocator) void {
         set.retrying_ids.trim(gpa);
-        set.retry_waiting_ids.trim(gpa);
+        set.retries.trim(gpa);
         if (set.sessions.len == 0) return set.deinitSlots(gpa);
         set.sessions.trim(gpa);
         set.declined.trim(gpa);
@@ -127,7 +130,7 @@ pub const ReadySet = struct {
         };
         for (&set.lanes) |*vec| vec.len = 0;
         set.retrying_ids.len = 0;
-        set.retry_waiting_ids.len = 0;
+        set.retries.len = 0;
     }
 
     pub fn pickModel(set: *const ReadySet, kind: ModelKind, admitted: Providers) ?Pick {
@@ -198,7 +201,34 @@ pub const ReadySet = struct {
     }
 
     pub fn retryWaiting(set: *const ReadySet) bool {
-        return set.retry_waiting_ids.len > 0;
+        for (set.retries.slice()) |waiting| if (waiting.due_at_ms > 0) return true;
+        return false;
+    }
+
+    pub fn pickDueRetries(set: *const ReadySet, now_ms: u64, admitted: Providers, running: anytype, into: []DueRetry) []DueRetry {
+        var due: [max_due_picks]Waiting = undefined;
+        const limit = @min(into.len, due.len);
+        var taken: usize = 0;
+        if (limit == 0) return into[0..0];
+        for (set.retries.slice()) |waiting| {
+            if (waiting.due_at_ms > now_ms or !admits(admitted, waiting.provider) or running.contains(waiting.operation)) continue;
+            if (taken == limit and !olderCall(waiting, due[taken - 1])) continue;
+            var at = @min(taken, limit - 1);
+            while (at > 0 and olderCall(waiting, due[at - 1])) : (at -= 1) due[at] = due[at - 1];
+            due[at] = waiting;
+            if (taken < limit) taken += 1;
+        }
+        for (due[0..taken], into[0..taken]) |waiting, *pick| pick.* = .{ .session = waiting.session, .operation = waiting.operation };
+        return into[0..taken];
+    }
+
+    pub fn nextRetryDue(set: *const ReadySet, now_ms: u64, admitted: Providers) ?u64 {
+        var next: ?u64 = null;
+        for (set.retries.slice()) |waiting| {
+            if (waiting.due_at_ms <= now_ms or !admits(admitted, waiting.provider)) continue;
+            next = @min(next orelse waiting.due_at_ms, waiting.due_at_ms);
+        }
+        return next;
     }
 
     pub fn modelsReady(set: *const ReadySet) usize {
@@ -221,7 +251,7 @@ pub const ReadySet = struct {
     pub fn len(set: *const ReadySet) usize {
         var count = set.sessions.len;
         for (set.retrying_ids.slice()) |id| count += @intFromBool(set.rowOf(id) == null);
-        for (set.retry_waiting_ids.slice()) |id| count += @intFromBool(set.rowOf(id) == null and !sorted(set.retrying_ids.slice(), id));
+        for (set.retries.slice()) |waiting| count += @intFromBool(set.rowOf(waiting.session) == null and !sorted(set.retrying_ids.slice(), waiting.session));
         return count;
     }
 
@@ -232,8 +262,10 @@ pub const ReadySet = struct {
             const have = kept.rowOf(entry.session) orelse return false;
             if (!std.meta.eql(have.*, want.*)) return false;
         }
-        return std.mem.eql(Id, kept.retrying_ids.slice(), fresh.retrying_ids.slice()) and
-            std.mem.eql(Id, kept.retry_waiting_ids.slice(), fresh.retry_waiting_ids.slice());
+        if (!std.mem.eql(Id, kept.retrying_ids.slice(), fresh.retrying_ids.slice())) return false;
+        if (kept.retries.len != fresh.retries.len) return false;
+        for (kept.retries.slice(), fresh.retries.slice()) |a, b| if (!std.meta.eql(a, b)) return false;
+        return true;
     }
 
     fn rowOf(set: *const ReadySet, session: Id) ?*const Readiness {
@@ -310,6 +342,43 @@ const Membership = struct {
     fn apply(change: *const Membership, session: Id) void {
         if (change.wanted and !change.member) change.ids.insertAt(change.at, session);
         if (!change.wanted and change.member) change.ids.removeAt(change.at);
+    }
+};
+
+pub const max_due_picks = 16;
+
+fn admits(admitted: Providers, provider: ?Bucket) bool {
+    return if (provider) |bucket| admitted.isSet(bucket) else false;
+}
+
+fn olderCall(a: Waiting, b: Waiting) bool {
+    return a.operation < b.operation;
+}
+
+const WaitingChange = struct {
+    items: *Vec(Waiting),
+    at: usize,
+    member: bool,
+    wanted: ?Waiting,
+
+    fn of(items: *Vec(Waiting), session: Id, wanted: ?Waiting) WaitingChange {
+        var low: usize = 0;
+        var high = items.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (std.mem.order(u8, &items.items[middle].session, &session) == .lt) low = middle + 1 else high = middle;
+        }
+        return .{ .items = items, .at = low, .member = low < items.len and std.mem.eql(u8, &items.items[low].session, &session), .wanted = wanted };
+    }
+
+    fn reserve(change: *const WaitingChange, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+        if (change.wanted != null and !change.member) try change.items.reserve(gpa, 1);
+    }
+
+    fn apply(change: *const WaitingChange) void {
+        if (change.wanted) |waiting| {
+            if (change.member) change.items.items[change.at] = waiting else change.items.insertAt(change.at, waiting);
+        } else if (change.member) change.items.removeAt(change.at);
     }
 };
 
@@ -474,7 +543,7 @@ fn randomRow(rng: *SplitMix) ?Readiness {
         row.actions.set(lane, action);
     }
     row.retrying = rng.chance(15);
-    row.retry_waiting = rng.chance(15);
+    row.retry_open = if (rng.chance(15)) .{ .operation = rng.next(), .due_at_ms = rng.below(100) } else null;
     return row;
 }
 
@@ -499,6 +568,12 @@ fn lanesOf(bits: usize) Lanes {
     if ((bits & 8) != 0) open.insert(.bash);
     return open;
 }
+
+const Running = struct {
+    fn contains(_: Running, operation: u64) bool {
+        return operation % 3 == 0;
+    }
+};
 
 const Model = struct {
     rows: [session_count]?Readiness = @splat(null),
@@ -559,8 +634,41 @@ const Model = struct {
     }
 
     fn retryWaiting(model: *const Model) bool {
-        for (model.rows) |maybe| if (maybe) |row| if (row.retry_waiting) return true;
+        for (model.rows) |maybe| if (maybe) |row| if (if (row.retry_open) |wait| wait.due_at_ms > 0 else false) return true;
         return false;
+    }
+
+    fn waitingAt(model: *const Model, index: usize) ?Waiting {
+        const row = model.rows[index] orelse return null;
+        const wait = row.retry_open orelse return null;
+        return .{ .session = sessionId(index), .operation = wait.operation, .due_at_ms = wait.due_at_ms, .provider = row.provider };
+    }
+
+    fn pickDueRetries(model: *const Model, now_ms: u64, admitted: Providers, running: anytype, into: []DueRetry) []DueRetry {
+        var taken_rows: [session_count]bool = @splat(false);
+        var taken: usize = 0;
+        while (taken < @min(into.len, max_due_picks)) : (taken += 1) {
+            var best: ?usize = null;
+            for (0..session_count) |index| {
+                const waiting = model.waitingAt(index) orelse continue;
+                if (taken_rows[index] or waiting.due_at_ms > now_ms or !admits(admitted, waiting.provider) or running.contains(waiting.operation)) continue;
+                if (best == null or olderCall(waiting, model.waitingAt(best.?).?)) best = index;
+            }
+            const index = best orelse break;
+            taken_rows[index] = true;
+            into[taken] = .{ .session = sessionId(index), .operation = model.waitingAt(index).?.operation };
+        }
+        return into[0..taken];
+    }
+
+    fn nextRetryDue(model: *const Model, now_ms: u64, admitted: Providers) ?u64 {
+        var next: ?u64 = null;
+        for (0..session_count) |index| {
+            const waiting = model.waitingAt(index) orelse continue;
+            if (waiting.due_at_ms <= now_ms or !admits(admitted, waiting.provider)) continue;
+            next = @min(next orelse waiting.due_at_ms, waiting.due_at_ms);
+        }
+        return next;
     }
 
     fn len(model: *const Model) usize {
@@ -606,6 +714,16 @@ fn expectSameState(set: *const ReadySet, model: *const Model, rng: *SplitMix) !v
     }
     try std.testing.expectEqual(model.retrying(), set.retrying());
     try std.testing.expectEqual(model.retryWaiting(), set.retryWaiting());
+    const now_ms = rng.below(110);
+    const admitted = randomProviders(rng);
+    var due_found: [max_due_picks + 2]DueRetry = undefined;
+    var due_expected: [max_due_picks + 2]DueRetry = undefined;
+    const due_width: usize = @intCast(rng.below(due_found.len + 1));
+    const due = set.pickDueRetries(now_ms, admitted, Running{}, due_found[0..due_width]);
+    const due_modelled = model.pickDueRetries(now_ms, admitted, Running{}, due_expected[0..due_width]);
+    try std.testing.expectEqual(due_modelled.len, due.len);
+    for (due, due_modelled) |a, b| try std.testing.expect(std.meta.eql(a, b));
+    try std.testing.expectEqual(model.nextRetryDue(now_ms, admitted), set.nextRetryDue(now_ms, admitted));
     try std.testing.expectEqual(model.len(), set.len());
 }
 

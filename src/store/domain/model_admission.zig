@@ -23,6 +23,7 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
+const ready_set = @import("../../ready_set.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
@@ -179,10 +180,10 @@ pub fn retryingSql(comptime session: []const u8) []const u8 {
         "WHERE active.session_ref=" ++ session ++ " AND active.outcome_at=0 AND current.resolution_code IS NULL AND current.retry_due_at_ms IS NOT NULL)";
 }
 
-pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM turn waiting_turn JOIN model_call waiting ON waiting.operation_id=waiting_turn.operation_id " ++
+pub fn retryWaitSql(comptime column: []const u8, comptime session: []const u8) []const u8 {
+    return "(SELECT max(waiting." ++ column ++ ") FROM turn waiting_turn JOIN model_call waiting ON waiting.operation_id=waiting_turn.operation_id " ++
         "WHERE waiting_turn.session_ref=" ++ session ++ " AND waiting_turn.outcome_at=0 AND waiting.resolution_code IS NULL AND " ++
-        rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0)";
+        rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms IS NOT NULL AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
 const continuation_candidates = continuationCandidateSql("turn active @index(turn_open_operation)", "");
@@ -2390,117 +2391,107 @@ const next_scheduled_retry = rsql.Read(.{
 
 pub const retry_admission_select_sql = due_retries.sql;
 
-const retry_attempt = rsql.Write(.{
-    .sql = "UPDATE model_call SET " ++ model_attempt.replacement_sql ++ ",attempt_ordinal=?2,retry_due_at_ms=0,attempt_at=@now,retry_scheduled_at=NULL " ++
-        "WHERE operation_id=?1 AND session_ref=@session(?6) AND turn_id=?3 AND resolution_code IS NULL " ++
-        "AND attempt_ordinal=?4 AND " ++ rules.render(store_schema.retryAllowanceOpen("")) ++ " AND retry_due_at_ms<=?5",
-    .Args = struct { operation_id: u64, replacement: u64, turn_id: u64, attempt_ordinal: u64, now_ms: u64, session: rsql.SessionHead },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.RetryNoLongerDue } },
-});
-
-const RetryChoice = struct {
+const RetrySurvey = struct {
     active: ActiveOperationFilter,
     now_ms: u64,
+    found: []ready_set.DueRetry,
+    count: usize = 0,
     scanned: u64 = 0,
     page_rows: u64 = 0,
     after: u64 = 0,
-    chosen: ?due_retries.Row = null,
     corrupt: bool = false,
 
-    pub fn visit(choice: *RetryChoice, row: *const due_retries.Row) bool {
-        if (retry_policy.isFinal(row.attempt_ordinal.get()) or row.retry_due_at_ms > choice.now_ms) {
-            choice.corrupt = true;
+    pub fn visit(survey: *RetrySurvey, row: *const due_retries.Row) bool {
+        if (retry_policy.isFinal(row.attempt_ordinal.get()) or row.retry_due_at_ms > survey.now_ms) {
+            survey.corrupt = true;
             return false;
         }
-        choice.scanned += 1;
-        choice.page_rows += 1;
-        choice.after = row.operation_id.get();
-        if (choice.active.contains(row.operation_id.get())) return true;
-        choice.chosen = row.*;
-        return false;
+        survey.scanned += 1;
+        survey.page_rows += 1;
+        survey.after = row.operation_id.get();
+        if (survey.active.contains(row.operation_id.get())) return true;
+        survey.found[survey.count] = .{ .session = row.session.ref, .operation = row.operation_id.get() };
+        survey.count += 1;
+        return survey.count < survey.found.len;
     }
 
-    const Next = union(enum) { page, none, chosen: due_retries.Row };
+    const Next = enum { page, done };
 
-    fn next(choice: *const RetryChoice, limit: u64) error{CorruptStore}!Next {
-        if (choice.corrupt) return error.CorruptStore;
-        if (choice.chosen) |row| return .{ .chosen = row };
-        if (choice.scanned < limit and choice.page_rows >= retry_admission_page_rows) return .page;
-        return .none;
+    fn next(survey: *const RetrySurvey, limit: u64) error{CorruptStore}!Next {
+        if (survey.corrupt) return error.CorruptStore;
+        if (survey.count == survey.found.len) return .done;
+        if (survey.scanned < limit and survey.page_rows >= retry_admission_page_rows) return .page;
+        return .done;
     }
 };
 
+pub fn surveyDueRetries(a: anytype, active: ActiveOperationFilter, now_ms: u64, scheduled: ?*?u64, into: []ready_set.DueRetry) ![]ready_set.DueRetry {
+    const limit = try std.math.add(u64, active.maximum_exclusions, into.len);
+    var survey: RetrySurvey = .{ .active = active, .now_ms = now_ms, .found = into };
+    var next_scheduled: next_scheduled_retry.Result = null;
+    if (scheduled != null) a.read(next_scheduled_retry, .{ .now_ms = now_ms }, &next_scheduled);
+    while (true) {
+        survey.page_rows = 0;
+        a.readEach(due_retries, .{ .now_ms = now_ms, .after = survey.after }, limit - survey.scanned, &survey);
+        try store_access.runAs(a, error.RetrySelectionFailed);
+        if (try survey.next(limit) == .done) break;
+    }
+    if (scheduled) |out| out.* = if (next_scheduled) |row| row.retry_due_at_ms else null;
+    return into[0..survey.count];
+}
+
 pub const AdmitRetry = struct {
-    pub const rounds = transition.rounds(.{
-        .first_page = .{ .always, error.RetrySelectionFailed },
-        .next_page = .{ .paged, error.RetrySelectionFailed },
+    pub const Read = rsql.Read(.{
+        .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.retry_due_at_ms," ++
+            "o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " AS open," ++ rsql.session_head_columns ++
+            " FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.id AND o.session_ref=k.session " ++
+            "JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
+        .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
+        .Row = struct { id: u64, turn_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: ?u64, open: bool, head: rsql.SessionHead },
+        .cardinality = .each,
     });
-    pub const round_budget = 2;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = null;
-    pub const Input = struct { io: std.Io, active: ActiveOperationFilter, scheduled: ?*?u64 };
-    pub const Result = ?AttemptAdmission;
-    pub const Ordinary = store_core.Ordinary.none;
-    pub const Declined = error{RetryNoLongerDue};
-    pub const Guards = Declined;
+    const Started = struct { id: u64, session: change_ring.Id, turn_id: u64, attempt_ordinal: u64, replacement: u64, now_ms: u64 };
+    pub const writes = .{
+        rsql.Write(.{
+            .sql = "UPDATE model_call SET " ++ model_attempt.replacement_sql ++ ",attempt_ordinal=r.replacement,retry_due_at_ms=0,attempt_at=@now,retry_scheduled_at=NULL FROM @rows(?1) r " ++
+                "WHERE model_call.operation_id=r.id AND model_call.session_ref=r.session AND model_call.turn_id=r.turn_id AND model_call.resolution_code IS NULL " ++
+                "AND model_call.attempt_ordinal=r.attempt_ordinal AND " ++ rules.render(store_schema.retryAllowanceOpen("model_call")) ++ " AND model_call.retry_due_at_ms<=r.now_ms",
+            .Args = rsql.RowList(Started),
+            .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+        }),
+        store_access.HeadChange.Statement,
+    };
+    pub const Input = struct { id: u64, session: change_ring.Id, now_ms: u64 };
+    pub const Identities = struct {};
+    pub const Failure = error{ CorruptStore, SessionPositionExhausted };
+    pub const Effect = void;
+    pub const Result = AttemptAdmission;
+    pub const Values = struct { started: Started, change: ?store_access.HeadChange, admission: AttemptAdmission };
 
-    input: Input,
-    limit: u64 = 0,
-    choice: RetryChoice = undefined,
-    chosen: due_retries.Row = undefined,
-    next_scheduled: next_scheduled_retry.Result = null,
-
-    pub fn step(t: *AdmitRetry, r: *transition.Round(AdmitRetry), ran: ?rounds.At) !transition.Next(AdmitRetry) {
-        const page = ran orelse {
-            const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(t.input.io)) orelse return error.IntegerOutOfRange;
-            t.limit = try std.math.add(u64, t.input.active.maximum_exclusions, 1);
-            t.choice = .{ .active = t.input.active, .now_ms = now_ms };
-            t.queuePage(r);
-            if (t.input.scheduled != null) r.read(next_scheduled_retry, .{ .now_ms = now_ms }, &t.next_scheduled);
-            return .{ .round = .first_page };
-        };
-        if (page == .first_page) if (t.input.scheduled) |out| {
-            out.* = if (t.next_scheduled) |row| row.retry_due_at_ms else null;
-        };
-        const chosen = switch (try t.choice.next(t.limit)) {
-            .page => {
-                t.queuePage(r);
-                return .{ .round = .next_page };
-            },
-            .none => return .{ .done = null },
-            .chosen => |row| row,
-        };
-        t.chosen = chosen;
-        r.write(retry_attempt, .{
-            .operation_id = chosen.operation_id.get(),
-            .replacement = chosen.attempt_ordinal.get() + 1,
-            .turn_id = chosen.turn_id.get(),
-            .attempt_ordinal = chosen.attempt_ordinal.get(),
-            .now_ms = t.choice.now_ms,
-            .session = chosen.session,
-        });
-        (try r.positions(chosen.session)).event(.{ .attempt_started = .{ .operation = chosen.operation_id.get(), .attempt_ordinal = chosen.attempt_ordinal.get() + 1 } });
-        if (r.faults().attempt_before_commit) return error.InjectedAttemptCommitFailure;
-        return .commit;
+    pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
+        const due = row.retry_due_at_ms orelse return .declined;
+        if (!row.open or due > input.now_ms) return .declined;
+        const operation = row.id;
+        const ordinal = row.attempt_ordinal.get();
+        var positions = store_access.Positions.of(row.head, found);
+        positions.event(.{ .attempt_started = .{ .operation = operation, .attempt_ordinal = ordinal + 1 } });
+        const turn = row.turn_id.get();
+        return .{ .proceed = .{
+            .started = .{ .id = operation, .session = input.session, .turn_id = turn, .attempt_ordinal = ordinal, .replacement = ordinal + 1, .now_ms = input.now_ms },
+            .change = store_access.HeadChange.of(&positions) catch |err| return .{ .failed = err },
+            .admission = .{ .session = input.session, .permit = .{ .binding = .{ .turn_id = turn, .operation_id = operation, .attempt_ordinal = ordinal + 1 } } },
+        } };
     }
 
-    fn queuePage(t: *AdmitRetry, r: *transition.Round(AdmitRetry)) void {
-        t.choice.page_rows = 0;
-        r.readEach(due_retries, .{ .now_ms = t.choice.now_ms, .after = t.choice.after }, t.limit - t.choice.scanned, &t.choice);
+    pub fn rows(values: *const Values, _: Identities) transition.Plan(@This()).Writes {
+        return .{ values.started, values.change };
     }
 
-    pub fn committed(t: *const AdmitRetry) Result {
-        const chosen = t.chosen;
-        return .{ .session = chosen.session.ref, .permit = .{ .binding = .{
-            .turn_id = chosen.turn_id.get(),
-            .operation_id = chosen.operation_id.get(),
-            .attempt_ordinal = chosen.attempt_ordinal.get() + 1,
-        } } };
+    pub fn result(values: Values) Result {
+        return values.admission;
     }
 
-    pub fn declined(_: *const AdmitRetry, _: Declined) Result {
-        return null;
-    }
+    pub fn effect(_: Input, _: Identities) Effect {}
 };
 
 fn blockedOperationsSql(comptime filter: []const u8) []const u8 {
@@ -2674,29 +2665,25 @@ test "CompactionRead advance at the bytes stage finishes with the uncovered byte
     try std.testing.expectEqual(@as(u64, 42), read.facts.uncovered_bytes);
 }
 
-test "a retry scan refuses a corrupt row, takes the row it chose, and pages on only while a full page left budget to scan" {
-    var row: due_retries.Row = undefined;
-    row.operation_id = .of(7);
+test "a retry survey refuses a corrupt row, stops once it found enough, and pages on only while a full page left budget to scan" {
     const full = retry_admission_page_rows;
-    const Case = struct { corrupt: bool = false, chosen: bool = false, scanned: u64, page_rows: u64, limit: u64, want: ?std.meta.Tag(RetryChoice.Next) };
+    const Case = struct { corrupt: bool = false, found: usize = 0, scanned: u64, page_rows: u64, limit: u64, want: ?RetrySurvey.Next };
+    var into: [2]ready_set.DueRetry = undefined;
     for ([_]Case{
         .{ .corrupt = true, .scanned = 0, .page_rows = full, .limit = 300, .want = null },
-        .{ .corrupt = true, .chosen = true, .scanned = 1, .page_rows = 1, .limit = 300, .want = null },
-        .{ .chosen = true, .scanned = full, .page_rows = full, .limit = 300, .want = .chosen },
-        .{ .chosen = true, .scanned = 1, .page_rows = 1, .limit = 300, .want = .chosen },
+        .{ .corrupt = true, .found = 2, .scanned = 2, .page_rows = 2, .limit = 300, .want = null },
+        .{ .found = 2, .scanned = full, .page_rows = full, .limit = 300, .want = .done },
+        .{ .found = 1, .scanned = full, .page_rows = full, .limit = 300, .want = .page },
+        .{ .found = 1, .scanned = 1, .page_rows = 1, .limit = 300, .want = .done },
         .{ .scanned = full, .page_rows = full, .limit = 300, .want = .page },
         .{ .scanned = 2 * full, .page_rows = full, .limit = 2 * full + 1, .want = .page },
-        .{ .scanned = 2 * full, .page_rows = full, .limit = 2 * full, .want = .none },
-        .{ .scanned = full - 1, .page_rows = full - 1, .limit = 300, .want = .none },
-        .{ .scanned = 0, .page_rows = 0, .limit = 300, .want = .none },
+        .{ .scanned = 2 * full, .page_rows = full, .limit = 2 * full, .want = .done },
+        .{ .scanned = full - 1, .page_rows = full - 1, .limit = 300, .want = .done },
+        .{ .scanned = 0, .page_rows = 0, .limit = 300, .want = .done },
     }) |case| {
-        const choice: RetryChoice = .{ .active = undefined, .now_ms = 0, .scanned = case.scanned, .page_rows = case.page_rows, .chosen = if (case.chosen) row else null, .corrupt = case.corrupt };
-        const next = choice.next(case.limit);
-        if (case.want) |want| {
-            const got = try next;
-            try std.testing.expectEqual(want, std.meta.activeTag(got));
-            if (want == .chosen) try std.testing.expectEqual(@as(u64, 7), got.chosen.operation_id.get());
-        } else try std.testing.expectError(error.CorruptStore, next);
+        const survey: RetrySurvey = .{ .active = undefined, .now_ms = 0, .found = &into, .count = case.found, .scanned = case.scanned, .page_rows = case.page_rows, .corrupt = case.corrupt };
+        const next = survey.next(case.limit);
+        if (case.want) |want| try std.testing.expectEqual(want, try next) else try std.testing.expectError(error.CorruptStore, next);
     }
 }
 
