@@ -884,8 +884,8 @@ fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8,
     }) catch unreachable;
 }
 
-pub fn nextDelivery(a: anytype, out: *?peer.Envelope) !void {
-    out.* = try peer.next(a);
+pub fn nextDelivery(a: anytype, discovery: *peer.Discovery, out: *?peer.Envelope) !void {
+    out.* = try discovery.next(a);
     const mail = if (out.*) |*value| value else return;
     if (mail.row.kind == .stop) return;
     var row: ending_facts.Row = undefined;
@@ -917,6 +917,7 @@ fn endingPayload(row: *const ending_facts.Row, activity_only: bool) !peer.Ending
 }
 
 pub const DeliverChildEnding = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .skill = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -1014,6 +1015,7 @@ const insert_model_connection_choice = rsql.Write(.{
 });
 
 pub const StartAgent = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .lane = .{.branch},

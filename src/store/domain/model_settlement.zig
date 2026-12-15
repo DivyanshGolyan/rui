@@ -407,6 +407,7 @@ const FailureContent = struct {
 };
 
 pub const SettleFailure = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .refusal = .{ .branch, error.OperationReadFailed },
         .facts = .{ .always, error.OperationReadFailed },

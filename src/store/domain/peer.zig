@@ -43,6 +43,7 @@ pub fn propagate(a: anytype, sender: *const [session_id.bytes]u8, seq: u64, posi
 const Kind = enum { stop, ending, event, input };
 
 const publish_ending = rsql.Write(.{
+    .loop_debt = true,
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
         "SELECT s.session_ref,s.created_seq,s.parent_ref,coalesce(s.parent_seq,0),?2,?3,coalesce(?4,s.created_seq),?5,?6 " ++
         "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL",
@@ -94,9 +95,16 @@ comptime {
     }
 }
 
+const identity = rsql.Read(.{
+    .sql = "SELECT store_id FROM store WHERE slot=1",
+    .Args = struct {},
+    .Row = struct { store_id: Bounded(store_id_length) },
+    .cardinality = .one,
+});
+
 const pending = rsql.Read(.{
-    .sql = "SELECT sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind," ++
-        "(SELECT store_id FROM store WHERE slot=1) AS store_id FROM session_outbox @index(session_outbox_pending) " ++
+    .sql = "SELECT sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind " ++
+        "FROM session_outbox @index(session_outbox_pending) " ++
         "WHERE answer IS NULL ORDER BY outbox_id,sender_ref,sender_seq,target_ref,target_seq LIMIT 1",
     .Args = struct {},
     .Row = struct {
@@ -109,7 +117,6 @@ const pending = rsql.Read(.{
         origin_seq: u64,
         cause_position: rsql.Positive,
         kind: Kind,
-        store_id: Bounded(store_id_length),
     },
     .cardinality = .optional,
 });
@@ -118,10 +125,10 @@ pub const Receipt = enum { applied, replayed, gone, conflict, infrastructure_fai
 
 const Key = Bounded(idempotency_key.max_bytes);
 
-fn deliveryKey(row: *const pending.Row, prefix: []const u8) !Key {
+fn deliveryKey(row: *const pending.Row, store_id: []const u8, prefix: []const u8) !Key {
     var buffer: [idempotency_key.max_bytes]u8 = undefined;
     return Key.from(try std.fmt.bufPrint(&buffer, key_format, .{
-        prefix,                 @tagName(row.kind), row.store_id.slice(),     row.target_ref.slice(), row.target_seq,
+        prefix,                 @tagName(row.kind), store_id,                 row.target_ref.slice(), row.target_seq,
         row.origin_ref.slice(), row.origin_seq,     row.cause_position.get(),
     }));
 }
@@ -151,13 +158,21 @@ pub const Envelope = struct {
     }
 };
 
-pub fn next(a: anytype) !?Envelope {
-    var found: pending.Result = null;
-    a.read(pending, .{}, &found);
-    try a.run();
-    const row = found orelse return null;
-    return .{ .row = row, .key = try deliveryKey(&row, ""), .local_key = try deliveryKey(&row, local_prefix) };
-}
+pub const Discovery = struct {
+    store: ?identity.Row = null,
+
+    pub fn next(self: *Discovery, a: anytype) !?Envelope {
+        var loaded: identity.Row = undefined;
+        if (self.store == null) a.read(identity, .{}, &loaded);
+        var found: pending.Result = null;
+        a.read(pending, .{}, &found);
+        try a.run();
+        if (self.store == null) self.store = loaded;
+        const row = found orelse return null;
+        const id = self.store.?.store_id.slice();
+        return .{ .row = row, .key = try deliveryKey(&row, id, ""), .local_key = try deliveryKey(&row, id, local_prefix) };
+    }
+};
 
 pub const Evidence = struct {
     present: bool,

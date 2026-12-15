@@ -1364,7 +1364,7 @@ pub const Store = struct {
     fn readReceiptHeld(self: *Store, mail: *const peer.Envelope) !?command_domain.AcknowledgeDelivery.Input {
         const entry = try enter(self, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
+        var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, command_domain.AcknowledgeDelivery.readReceipt(&access, mail));
     }
@@ -2499,7 +2499,7 @@ pub const Store = struct {
         const seen = values.peer_mail.writes;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, out));
+        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, &values.discovery, out));
         values.peer_mail.found(seen, out.* != null);
     }
 
@@ -3813,6 +3813,7 @@ const HostValues = struct {
     admitted_len: u8 = 0,
     announce_peer: bool = false,
     peer_mail: link_probe.State = .{},
+    discovery: peer.Discovery = .{},
     survey: Survey = .{},
     app_call_waits: std.atomic.Value(u64) = .init(1),
     ready: readiness_domain.Ready = .{},
