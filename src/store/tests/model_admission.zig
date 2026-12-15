@@ -2383,40 +2383,31 @@ test "model admission rebuilds pending instructions and captures on reopen and p
     }.run);
 }
 
-test "settling a Bash result then admitting its continuation matches separate Store calls" {
+test "settling a Bash result commits independently before normal continuation admission" {
     try store_testing.forEachEngine(struct {
         const Case = enum { sole, first_of_two, second_of_two, stopped, settlement_fails, admission_fails };
-        const Answer = struct { outcome: ?ActionSettlement.Outcome, admitted: ?AttemptBinding, failure: ?anyerror, fenced: bool, digest: [32]u8 };
+        const Answer = struct { outcome: ?ActionSettlement.Outcome, admitted: ?AttemptBinding, failure: ?anyerror };
 
         fn run(store_case: *store_testing.Case) !void {
             for (std.enums.values(Case)) |case| {
-                const plain = try answer(store_case, case, false);
-                const chained = try answer(store_case, case, true);
+                const result = try answer(store_case, case);
                 errdefer std.debug.print("case {s}\n", .{@tagName(case)});
-                try std.testing.expectEqual(case == .sole or case == .second_of_two, chained.admitted != null);
-                try std.testing.expectEqual(plain.admitted, chained.admitted);
-                try std.testing.expectEqual(plain.fenced, chained.fenced);
+                try std.testing.expectEqual(case == .sole or case == .second_of_two, result.admitted != null);
                 switch (case) {
                     .settlement_fails => {
-                        try std.testing.expectEqual(error.InjectedCommitFailure, plain.failure.?);
-                        try std.testing.expectEqual(error.InjectedCommitFailure, chained.failure.?);
+                        try std.testing.expectEqual(error.InjectedCommitFailure, result.failure.?);
+                        try std.testing.expectEqual(null, result.outcome);
                     },
                     .admission_fails => {
-                        try std.testing.expectEqual(.effect, plain.outcome.?);
-                        try std.testing.expectEqual(error.InjectedAttemptCommitFailure, plain.failure.?);
-                        try std.testing.expectEqual(error.InjectedAttemptCommitFailure, chained.failure.?);
-                        try std.testing.expectEqual(null, chained.outcome);
+                        try std.testing.expectEqual(.effect, result.outcome.?);
+                        try std.testing.expectEqual(error.InjectedAttemptCommitFailure, result.failure.?);
                     },
-                    else => {
-                        try std.testing.expectEqual(plain.outcome, chained.outcome);
-                        try std.testing.expectEqual(null, chained.failure);
-                        try std.testing.expectEqualSlices(u8, &plain.digest, &chained.digest);
-                    },
+                    else => try std.testing.expectEqual(null, result.failure),
                 }
             }
         }
 
-        fn answer(store_case: *store_testing.Case, case: Case, chained: bool) !Answer {
+        fn answer(store_case: *store_testing.Case, case: Case) !Answer {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -2438,35 +2429,27 @@ test "settling a Bash result then admitting its continuation matches separate St
             if (case == .second_of_two) {
                 const second = (try storage.admitNextBash(capacity, 1234, .{}, &input)).?.permit.binding;
                 _ = try storage.settleActionAttempt(first, .succeeded, "first done", .{});
-                return settle(&storage, second, chained, store_case.rerun, faults);
+                return settle(&storage, second, faults);
             }
             if (case == .stopped) {
                 var stop = try completeSessionStop("chain-settle-stop", session.slice());
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             }
-            return settle(&storage, first, chained, store_case.rerun, faults);
+            return settle(&storage, first, faults);
         }
 
-        fn settle(storage: *Store, binding: ActionAttemptBinding, chained: bool, rerun: bool, faults: Faults) !Answer {
-            var answered: Answer = .{ .outcome = null, .admitted = null, .failure = null, .fenced = false, .digest = undefined };
-            if (chained) {
-                if (settle_admit.settleActionAttemptAdmitting(storage, binding, .succeeded, .{ .value = .{ .text = "done" } }, faults)) |settled| {
-                    answered.outcome = settled.settlement.outcome;
-                    answered.admitted = if (settled.admission) |admission| admission.permit.binding else null;
-                } else |err| answered.failure = err;
-            } else if (storage.settleActionAttempt(binding, .succeeded, "done", faults)) |settlement| {
+        fn settle(storage: *Store, binding: ActionAttemptBinding, faults: Faults) !Answer {
+            var answered: Answer = .{ .outcome = null, .admitted = null, .failure = null };
+            if (storage.settleActionAttempt(binding, .succeeded, "done", faults)) |settlement| {
                 answered.outcome = settlement.outcome;
                 if (storage.admitModelAttempt(.tool_continuation, faults)) |admission| {
                     answered.admitted = if (admission) |value| value.permit.binding else null;
                 } else |err| answered.failure = err;
             } else |err| answered.failure = err;
-            answered.fenced = storage.isFenced();
-            if (!answered.fenced) answered.digest = try store_testing.logicalDigest(storage, rerun);
             return answered;
         }
     }.run);
 }
-const settle_admit = @import("../settle_admit.zig");
 
 const DeferredAdmission = struct {
     const transition = @import("../transition.zig");

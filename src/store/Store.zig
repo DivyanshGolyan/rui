@@ -1745,6 +1745,7 @@ pub const Store = struct {
         return if (preparation.pending()) .progress else .{ .done = null };
     }
 
+    /// Supply start only while no request preparation is open.
     pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
         std.debug.assert(preparation.kind == null or preparation.kind == admission_kind);
         if (out.len == 0) return 0;
@@ -1759,11 +1760,6 @@ pub const Store = struct {
         };
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         return self.admitPrepared(admission_kind, faults, start, preparation, out, null);
-    }
-
-    pub fn admitContinuation(self: *Store, session: change_ring.Id, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
-        var one: [1]AttemptAdmission = undefined;
-        return if (try self.admitPrepared(.tool_continuation, faults, null, preparation, &one, session) != 0) one[0] else null;
     }
 
     fn admitPrepared(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, target: ?change_ring.Id) !usize {

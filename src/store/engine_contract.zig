@@ -2671,12 +2671,10 @@ fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store
     if (!case.rerun) try std.testing.expect(direct != null);
     const bash = if (direct) |launched| launched.permit.binding else (try storage.admitNextBash(capacity, 1234, .{}, &input)).?.permit.binding;
     _ = replies.keep(&input);
-    sample.start();
-    const settled = try replies.keep(settle_admit.settleActionAttemptAdmitting(&storage, bash, .succeeded, .{ .value = .{ .text = "Bash succeeded." } }, .{}));
-    try sample.stop(.settleActionAttemptAdmitting);
-    meter.measured.set(.settleActionAttemptAdmitting, sample.measured.get(.settleActionAttemptAdmitting));
-    try std.testing.expect(settled.settlement.outcome == .effect);
-    if (!case.rerun) try std.testing.expect(settled.admission != null);
+    const settled = try replies.keep(storage.settleActionAttempt(bash, .succeeded, "Bash succeeded.", .{}));
+    try std.testing.expect(settled.outcome == .effect);
+    const admission = try replies.keep(storage.admitModelAttempt(.tool_continuation, .{}));
+    if (!case.rerun) try std.testing.expect(admission != null);
 }
 
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {
@@ -4369,4 +4367,3 @@ test "a Store never issues an identity again after a database team deletes each 
         }
     }.run);
 }
-const settle_admit = @import("settle_admit.zig");

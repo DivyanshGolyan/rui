@@ -853,6 +853,7 @@ fn walkBoundary(a: *ReadAccess, view: *RequestPage) !void {
     if (!try checkOutputsStep(a, view)) return error.CorruptStore;
 }
 
+/// Supply only when no request preparation is open. The page may be uninitialized until open.
 pub const Start = struct {
     view: *RequestPage,
     settings: *HistoricalSettings,

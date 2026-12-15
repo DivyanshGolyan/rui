@@ -1263,11 +1263,6 @@ pub const SettleAttempt = struct {
         return .saved;
     }
 
-    pub fn continuation(t: *const SettleAttempt) ?change_ring.Id {
-        const found = t.facts orelse return null;
-        return if (found.stopped or found.background) null else found.session.ref;
-    }
-
     pub fn committed(t: *const SettleAttempt) Result {
         return .{ .outcome = if (t.facts.?.stopped) .session_stop else .effect, .kept = t.kept };
     }
