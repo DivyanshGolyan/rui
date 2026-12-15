@@ -145,7 +145,7 @@ pub fn readiness(session: Session, work: Work) ready_set.Readiness {
     out.declined = work.declined;
     if (turn.current) |current| if (current.resolution == .unresolved) {
         out.retrying = current.retry_due_at_ms != null;
-        if (current.retry_due_at_ms) |due| if (!retry_policy.isFinal(current.attempt_ordinal)) {
+        if (current.retry_due_at_ms) |due| if (!session.importing and !retry_policy.isFinal(current.attempt_ordinal)) {
             out.retry_open = .{ .operation = turn.operation, .due_at_ms = due };
         };
     };

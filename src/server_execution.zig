@@ -3275,14 +3275,10 @@ fn admitNewAttempt(
         return .no_work;
     }
     if (pending.pending() and !pending.pendingReady()) return .progress;
-    const lanes = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating));
-    var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
-    var width: usize = 0;
-    while (width < lanes) : (width += 1) {
-        if (!coverNextCall(run)) break;
-        tokens[width] = run.custody.reserve() orelse break;
-    }
-    if (width == 0) return if (lanes != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
+    const lanes: AdmissionLanes = .reserve(run);
+    if (lanes.width == 0) return lanes.idle(run);
+    const width = lanes.width;
+    const tokens = &lanes.tokens;
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
@@ -3302,6 +3298,25 @@ fn admitNewAttempt(
     return .admitted;
 }
 
+const AdmissionLanes = struct {
+    open: usize,
+    tokens: [store_module.cohort_max]execution.CustodyToken = undefined,
+    width: usize = 0,
+
+    fn reserve(run: *Run) AdmissionLanes {
+        var lanes: AdmissionLanes = .{ .open = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating)) };
+        while (lanes.width < lanes.open) : (lanes.width += 1) {
+            if (!coverNextCall(run)) break;
+            lanes.tokens[lanes.width] = run.custody.reserve() orelse break;
+        }
+        return lanes;
+    }
+
+    fn idle(lanes: *const AdmissionLanes, run: *Run) execution_turn.Admission {
+        return if (lanes.open != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
+    }
+};
+
 fn startOf(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
     return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&run.history_memos) };
 }
@@ -3313,14 +3328,10 @@ fn admitRetryAttempt(
     scanned: *bool,
     due_ms: *?u64,
 ) execution_turn.Admission {
-    const lanes = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating));
-    var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
-    var width: usize = 0;
-    while (width < lanes) : (width += 1) {
-        if (!coverNextCall(run)) break;
-        tokens[width] = run.custody.reserve() orelse break;
-    }
-    if (width == 0) return if (lanes != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
+    const lanes: AdmissionLanes = .reserve(run);
+    if (lanes.width == 0) return lanes.idle(run);
+    const width = lanes.width;
+    const tokens = &lanes.tokens;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     const admitted = run.shared.store.admitRetries(active, run.shared.probes.storeFaults(.attempt_admission), due_ms, admissions[0..width]) catch |err| {
         for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;

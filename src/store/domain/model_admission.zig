@@ -183,7 +183,7 @@ pub fn retryingSql(comptime session: []const u8) []const u8 {
 pub fn retryWaitSql(comptime column: []const u8, comptime session: []const u8) []const u8 {
     return "(SELECT max(waiting." ++ column ++ ") FROM turn waiting_turn JOIN model_call waiting ON waiting.operation_id=waiting_turn.operation_id " ++
         "WHERE waiting_turn.session_ref=" ++ session ++ " AND waiting_turn.outcome_at=0 AND waiting.resolution_code IS NULL AND " ++
-        rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms IS NOT NULL)";
+        rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms IS NOT NULL AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
 const continuation_candidates = continuationCandidateSql("turn active @index(turn_open_operation)", "");
@@ -2473,7 +2473,6 @@ pub const AdmitRetry = struct {
         if (!row.open or due > input.now_ms) return .declined;
         const operation = row.id;
         const ordinal = row.attempt_ordinal.get();
-        if (retry_policy.isFinal(ordinal)) return .{ .failed = error.CorruptStore };
         var positions = store_access.Positions.of(row.head, found);
         positions.event(.{ .attempt_started = .{ .operation = operation, .attempt_ordinal = ordinal + 1 } });
         const turn = row.turn_id.get();
