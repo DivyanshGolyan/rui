@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +29,16 @@ def installer_exit_witnesses(retry_codes):
 
 def git(*args, cwd=None):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def npm_package(name, version, dependencies, build="public"):
+    data = json.dumps(dict(name=name, version=version, optionalDependencies=dependencies, build=build)).encode()
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        manifest = tarfile.TarInfo("package/package.json")
+        manifest.size = len(data)
+        archive.addfile(manifest, io.BytesIO(data))
+    return output.getvalue()
 
 
 class PlanTest(unittest.TestCase):
@@ -211,6 +222,109 @@ class PlanTest(unittest.TestCase):
             release.publish("0.48.0", sha, directory, notes)
         self.assertEqual(git("ls-remote", "origin", "refs/heads/stable").split()[0], sha)
         self.assertEqual(mutations, [call for call in self.gh_calls if "--method" in call])
+
+    def test_npm_retry_requires_the_requested_public_version_and_commit(self):
+        first = self.commit(48)
+        second = self.commit(48)
+        self.main(second)
+        self.published("v0.48.0", second)
+        for version, sha in [("0.48.1", second), ("0.48.0", first)]:
+            with self.subTest(version=version, sha=sha), self.assertRaisesRegex(SystemExit, "identity changed"):
+                release.publish(version, sha, Path("missing"), Path("missing"))
+        self.assertEqual(git("ls-remote", "origin", "refs/heads/stable"), "")
+
+    def test_npm_retry_publishes_only_verified_public_bytes_dependencies_first(self):
+        sha = self.commit(48)
+        self.main(sha)
+        self.published("v0.48.0", sha)
+        files = self.assets["v0.48.0"]
+        root = "rui-0.48.0.tgz"
+        platforms = {name.replace("rui-", "ruicode-").removesuffix("-0.48.0.tgz"): "0.48.0"
+                     for name in files if name != root and name.endswith(".tgz")}
+        public = Path("public").resolve()
+        public.mkdir()
+        for name in [*platforms, "ruicode"]:
+            filename = name.replace("ruicode", "rui") + "-0.48.0.tgz"
+            files[filename] = npm_package(name, "0.48.0", platforms if filename == root else {})
+            (public / filename).write_bytes(files[filename])
+        files["SHA256SUMS"] = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
+            if name.endswith((".tar.gz", ".tgz"))).encode()
+        candidate = Path("dist")
+        candidate.mkdir()
+        for name, data in files.items():
+            (candidate / name).write_bytes(data)
+        rebuilt = npm_package("ruicode", "0.48.0", platforms, build="rebuilt")
+        (candidate / root).write_bytes(rebuilt)
+        (candidate / "SHA256SUMS").write_bytes(files["SHA256SUMS"].replace(
+            hashlib.sha256(files[root]).hexdigest().encode(), hashlib.sha256(rebuilt).hexdigest().encode()))
+        with patch.object(sys, "argv", ["release.py", "publish", "0.48.0", sha, "dist", "notes", "--npm-output", "output"]):
+            release.main()
+        digests = json.loads(Path("output").read_text().removeprefix("npm_digests="))
+        self.assertEqual(digests, {name: hashlib.sha256(data).hexdigest() for name, data in files.items()
+                                   if name.endswith(".tgz")})
+        run, log = self.npm_workflow(public)
+        result = run(digests)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        order = (log / "order").read_text().splitlines()
+        self.assertEqual(order[-1], root)
+        self.assertCountEqual(order, set(digests) - {"rui-linux-x64-0.48.0.tgz"})
+        for name in order:
+            self.assertEqual((log / name).read_bytes(), files[name])
+        (log / "order").unlink()
+        for case, name, data in [
+            ("missing root", root, None), ("extra", "extra.tgz", files[root]), ("changed bytes", root, rebuilt),
+            ("wrong version", root, npm_package("ruicode", "0.48.1", platforms)),
+            ("wrong platform", "rui-linux-x64-0.48.0.tgz", npm_package("other", "0.48.0", {})),
+            ("missing dependencies", root, npm_package("ruicode", "0.48.0", {})),
+        ]:
+            with self.subTest(case=case):
+                hashes = digests.copy()
+                if data is None:
+                    (public / name).unlink()
+                else:
+                    (public / name).write_bytes(data)
+                    if case != "changed bytes":
+                        hashes[name] = hashlib.sha256(data).hexdigest()
+                self.assertNotEqual(run(hashes).returncode, 0)
+                self.assertFalse((log / "order").exists())
+                if name in files:
+                    (public / name).write_bytes(files[name])
+                else:
+                    (public / name).unlink()
+
+    def npm_workflow(self, public):
+        tools = Path("tools").resolve()
+        tools.mkdir()
+        for tool in ("node", "tar", "rm", "cp"):
+            (tools / tool).symlink_to(shutil.which(tool))
+        (tools / "gh").write_text('''#!/bin/sh
+[ "$1 $2 $3" = "release download v0.48.0" ] || exit 1
+for dir do :; done
+cp -R "$PUBLIC" "$dir"
+''')
+        (tools / "npm").write_text('''#!/bin/sh
+case "$1" in
+    install) exit 0 ;;
+    view) [ "$2" = "$PUBLISHED" ] || exit 1; echo 0.48.0 ;;
+    publish) for file do :; done; cp "$file" "$LOG/"; echo "${file##*/}" >> "$LOG/order" ;;
+    *) exit 1 ;;
+esac
+''')
+        for tool in ("gh", "npm"):
+            (tools / tool).chmod(0o755)
+        log = Path("log").resolve()
+        log.mkdir()
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        step = workflow.split("  npm_publish:\n")[1].split("        run: |\n")[1]
+        environment = dict(PATH=str(tools), RUNNER_TEMP=str(Path.cwd()), PUBLIC=str(public), LOG=str(log),
+                           VERSION="0.48.0", GITHUB_REPOSITORY="test/rui", PUBLISHED="ruicode-linux-x64@0.48.0")
+
+        def run(hashes):
+            return subprocess.run(["/bin/bash", "-c", step], cwd=ROOT, env=dict(environment, DIGESTS=json.dumps(hashes)),
+                                  capture_output=True, text=True)
+
+        return run, log
 
     def test_refuses_divergent_release_history_and_outside_main_candidate(self):
         first = self.commit(48)

@@ -42,6 +42,10 @@ def artifacts(label="first"):
     return files
 
 
+def npm_digests(files):
+    return {name: hashlib.sha256(data).hexdigest() for name, data in files.items() if name.endswith(".tgz")}
+
+
 class RepositoryTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -281,7 +285,7 @@ class PublicationTest(RepositoryTest):
         return publication.publish(VERSION, sha or self.second, self.directory, self.notes)
 
     def test_new_release_is_verified_as_draft_before_publication(self):
-        self.assertIsNone(self.publish())
+        self.assertEqual(self.publish(), npm_digests(self.github.files[TAG]))
         self.assertFalse(self.github.record()["draft"])
         self.assertEqual(self.github.files[TAG], self.local)
         self.assertEqual(git("ls-remote", "origin", f"refs/tags/{TAG}").split()[0], self.second)
@@ -297,7 +301,7 @@ class PublicationTest(RepositoryTest):
 
     def test_created_release_does_not_require_collection_index_visibility(self):
         self.github.hide_created_from_inventory = True
-        self.assertIsNone(self.publish())
+        self.assertEqual(self.publish(), npm_digests(self.github.files[TAG]))
         self.assertFalse(self.github.record()["draft"])
         self.assertEqual(self.github.files[TAG], self.local)
         self.assertEqual(sum(self.github.action(call) == "inventory" for call in self.github.calls), 1)
@@ -431,7 +435,7 @@ class PublicationTest(RepositoryTest):
         self.tag(self.second)
         published = artifacts("published")
         self.github.add(self.second, published, draft=False)
-        self.assertIsNone(self.publish())
+        self.assertEqual(self.publish(), npm_digests(self.github.files[TAG]))
         self.assertEqual(self.github.files[TAG], published)
         self.assertEqual(self.github.mutations(), [])
         self.assertIn("download", [self.github.action(call) for call in self.github.calls])

@@ -6,6 +6,7 @@ N counts earlier releases with that schema. The target build owns its supported
 startup migration range; version punctuation is not migration policy. Runs from trusted main code.
 """
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -74,6 +75,12 @@ def release_state(sha):
     return sha, releases, records
 
 
+class VerifiedRelease(NamedTuple):
+    version: str
+    sha: str
+    npm_digests: dict[str, str]
+
+
 def covering_release(sha, releases, records):
     published = [tag for tag, record in records.items()
                  if not record["draft"] and not record["prerelease"]
@@ -81,15 +88,21 @@ def covering_release(sha, releases, records):
     if not published:
         return None
     tag = max(published, key=lambda tag: releases[tag][:2])
-    publication.verify_release(tag[1:], records[tag])
-    return tag
+    return VerifiedRelease(tag[1:], releases[tag][2], publication.verify_release(tag[1:], records[tag]))
 
 
 def plan(sha):
-    sha, releases, records = release_state(sha)
-    if tag := covering_release(sha, releases, records):
-        print(f"{tag} at {releases[tag][2]} already includes {sha}; nothing to release", file=sys.stderr)
+    decision = release_plan(sha)
+    if isinstance(decision, VerifiedRelease):
+        print(f"v{decision.version} at {decision.sha} already includes {sha}; nothing to release", file=sys.stderr)
         return None
+    return decision
+
+
+def release_plan(sha) -> str | VerifiedRelease:
+    sha, releases, records = release_state(sha)
+    if covered := covering_release(sha, releases, records):
+        return covered
     for tag, (_, _, commit) in releases.items():
         if commit != sha and contains(commit, sha):
             raise SystemExit(f"{sha} would rewind pending release {tag} at {commit}")
@@ -116,22 +129,25 @@ def plan(sha):
 
 def repair(sha):
     sha, releases, records = release_state(sha)
-    tag = covering_release(sha, releases, records)
-    if tag is None:
+    covered = covering_release(sha, releases, records)
+    if covered is None:
         raise SystemExit(f"{sha} has no completed public release to repair stable from")
-    publication.repair_stable(releases[tag][2])
+    publication.repair_stable(covered.sha)
 
 
 def publish(version, sha, directory, notes):
-    planned = plan(sha)
-    if planned is None:
-        repair(sha)
-        return
-    if planned != version:
-        raise SystemExit(f"release identity changed: planned {version}, now {planned}")
+    planned = release_plan(sha)
     sha = resolve_sha(sha)
-    publication.publish(version, sha, directory, notes)
+    if isinstance(planned, VerifiedRelease):
+        if planned.version != version or planned.sha != sha:
+            raise SystemExit(f"release identity changed: v{planned.version} at {planned.sha} covers {sha}")
+        digests = planned.npm_digests
+    else:
+        if planned != version:
+            raise SystemExit(f"release identity changed: planned {version}, now {planned}")
+        digests = publication.publish(version, sha, directory, notes)
     publication.repair_stable(sha)
+    return digests
 
 
 def store_format(sha):
@@ -217,6 +233,7 @@ def main():
     published.add_argument("sha")
     published.add_argument("directory", type=Path)
     published.add_argument("notes", type=Path)
+    published.add_argument("--npm-output", type=Path)
     repaired = commands.add_parser("repair", help="repair stable after an already completed release")
     repaired.add_argument("sha")
     assembled = commands.add_parser("installer", help="fill release/install.sh from SHA256SUMS")
@@ -231,7 +248,10 @@ def main():
         print(f"sha={resolve_sha(args.sha)}")
         return
     if args.command == "publish":
-        publish(args.version, args.sha, args.directory, args.notes)
+        digests = publish(args.version, args.sha, args.directory, args.notes)
+        if args.npm_output:
+            with args.npm_output.open("a") as output:
+                print(f"npm_digests={json.dumps(digests)}", file=output)
         return
     if args.command == "repair":
         repair(args.sha)
