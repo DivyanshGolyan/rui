@@ -4322,7 +4322,7 @@ fn feedReader(page: ?FeedPolicy.Page) Task.Run {
 fn holdPlace(self: *Self, pieces: u32) void {
     if (pieces < 2 or !self.screen.anchor.following()) return;
     const shown = self.screen.feed.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation());
-    const at = self.screen.anchor.visible(shown, self.screen.height);
+    const at = self.screen.anchor.visible(shown, self.screen.height, self.screen.feed.edges());
     if (at.first < shown.len) self.screen.anchor.apply(.{ .pin = .{ .key = shown[at.first].key, .line = at.line, .row = at.row } });
 }
 
@@ -4352,7 +4352,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
             error.OutOfMemory => return self.notice.update(.{ .post = Say.attention("Not enough memory to open this row.") }),
             error.WindowFull => {},
         }
-        const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
+        const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1, window.edges());
         if (trim.dropsNothing()) {
             self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
             break;
@@ -4366,7 +4366,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
     while (true) {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}
-        var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
+        var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1, window.edges());
         if (backward) trim.drop_front = 0 else trim.drop_back = 0;
         if (trim.dropsNothing()) {
             if (backward or window.count == 0 or !self.screen.anchor.following()) return false;
@@ -4461,6 +4461,37 @@ test "Activity reveal publishes only installed targets and discards superseded r
             },
             .stale_fatal => unreachable,
         }
+    }
+}
+
+test "Activity reveal at the end fills the chat through resize without following" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    const file = try held.tmp.dir.createFile(std.testing.io, "reveal", .{ .read = true });
+    defer file.close(std.testing.io);
+    self.files.inspection = file;
+    const key: feed_window.Key = .{ .position = 20 };
+    const history: [50][8]u8 = @splat("context\n".*);
+    const before = std.mem.asBytes(&history);
+    const target = "last reply\n";
+    try file.writePositionalAll(std.testing.io, before ++ target, 0);
+    self.job = .{ .request = .{ .reveal = key, .feed_read = .fill_below, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    self.job.result.rows[0] = .{ .key = .{ .position = 10 }, .offset = 0, .length = before.len, .tight = false };
+    self.job.result.rows[1] = .{ .key = key, .offset = before.len, .length = target.len, .tight = false };
+    self.job.result.row_count = 2;
+    self.job.result.low = .{ .position = 10 };
+    self.job.result.high = key;
+    self.job.result.at_end = true;
+    try self.showStaged();
+    self.landOn(key, false);
+    for ([_]vxfw.MaxSize{ .{ .width = 75, .height = 28 }, .{ .width = 140, .height = 40 } }) |size| {
+        held.size = size;
+        const shown = try held.shown();
+        errdefer std.debug.print("{s}\n", .{shown});
+        try std.testing.expect(std.mem.indexOf(u8, firstRows(shown, 1), "context") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "last reply") != null);
+        try std.testing.expect(!held.screen.anchor.following());
     }
 }
 
@@ -10067,7 +10098,7 @@ test "SessionFrontend feed opens full bottom aligned and page round trip is an i
     const held = fixture.held;
     const initial = try held.shown();
     errdefer std.debug.print("initial feed frame:\n{s}\nfinal feed frame:\n{s}\n", .{ initial, held.shown() catch "unavailable" });
-    try std.testing.expectEqual(@as(u32, 0), held.screen.anchor.visible(held.screen.feed.layoutEntries(held.screen.textLayout()), held.screen.height).pad);
+    try std.testing.expectEqual(@as(u32, 0), held.screen.anchor.visible(held.screen.feed.layoutEntries(held.screen.textLayout()), held.screen.height, held.screen.feed.edges()).pad);
     try std.testing.expect(std.mem.indexOf(u8, firstRows(initial, 2), "entry ") != null);
     try std.testing.expect(std.mem.indexOf(u8, initial, "entry 115 line 7") != null);
     for (0..3) |_| try held.keys("\x1b[5~");

@@ -52,21 +52,21 @@ pub fn Feed(comptime Key: type) type {
             self.apply(.follow);
         }
 
-        pub fn visible(self: Self, entries: []const Entry, height: u32) Visible {
+        pub fn visible(self: Self, entries: []const Entry, height: u32, edges: Edges) Visible {
             if (height == 0) return .{ .first = entries.len };
-            const layout = self.measure(entries, height);
+            const layout = self.measure(entries, height, edges);
             var view = locate(entries, layout.top);
-            if (self.following()) view.pad = @intCast(height -| layout.total);
+            view.pad = layout.pad;
             return view;
         }
 
         pub fn need(self: Self, entries: []const Entry, height: u32, edges: Edges) Need {
             if (height == 0) return .none;
-            const layout = self.measure(entries, height);
+            const layout = self.measure(entries, height, edges);
             if (self.banked_rows < 0 and !edges.start) return .{ .viewport = .above };
             if (self.banked_rows > 0 and !edges.end) return .{ .viewport = .below };
             if (layout.total - layout.top < height) {
-                if ((self.following() or layout.total == 0) and !edges.start) return .{ .viewport = .above };
+                if ((layout.pad != 0 or layout.total == 0) and !edges.start) return .{ .viewport = .above };
                 if (!edges.end) return .{ .viewport = .below };
             }
             const above = layout.top;
@@ -85,27 +85,37 @@ pub fn Feed(comptime Key: type) type {
             self.move(entries, height, amount, edges);
         }
 
-        pub fn show(self: *Self, entries: []const Entry, height: u32, key: Key, line: ?u32, edges: Edges) void {
+        pub const Selection = union(enum) { reveal: ?u32, click: Visible };
+
+        pub fn show(self: *Self, entries: []const Entry, height: u32, key: Key, selection: Selection, edges: Edges) void {
             if (height == 0) return;
-            const layout = self.measure(entries, height);
             var start: u64 = 0;
-            var rows = for (entries) |entry| {
-                if (order(entry.key, key) == .eq) break entryRows(entry);
+            const index = for (entries, 0..) |entry, i| {
+                if (order(entry.key, key) == .eq) break i;
                 start += entryRows(entry);
             } else return;
-            if (line) |index| if (rows > height) {
-                const entry = for (entries) |entry| {
-                    if (order(entry.key, key) == .eq) break entry;
-                } else unreachable;
-                if (index < entry.lines.len) {
-                    for (entry.lines[0..index]) |above| start += above;
-                    rows = entry.lines[index];
-                }
-            };
-            if (start >= layout.top and start + rows <= layout.top + height) return;
-            const top = if (start < layout.top or rows > height) start else start + rows - height;
-            self.banked_rows = 0;
-            self.move(entries, height, @as(i64, @intCast(top)) - @as(i64, @intCast(layout.top)), edges);
+            const entry = entries[index];
+            if (entry.lines.len == 0) return;
+            const layout = self.measure(entries, height, edges);
+            switch (selection) {
+                .click => |drawn| {
+                    if (index < drawn.first) return;
+                    if (index == drawn.first) start += offset(entry, drawn.line, drawn.row);
+                },
+                .reveal => |line| {
+                    var rows = entryRows(entry);
+                    if (line) |part| if (rows > height and part < entry.lines.len) {
+                        start += offset(entry, part, 0);
+                        rows = entry.lines[part];
+                    };
+                    if (start < layout.top or start + rows > layout.top + height) {
+                        const top = if (start < layout.top or rows > height) start else start + rows - height;
+                        self.banked_rows = 0;
+                        return self.move(entries, height, @as(i64, @intCast(top)) - @as(i64, @intCast(layout.top)), edges);
+                    }
+                },
+            }
+            if (layout.top <= start and start < layout.requested) self.pinAt(entries, start);
         }
 
         pub fn prepend(self: *Self, entries: []const Entry, height: u32, edges: Edges) void {
@@ -124,10 +134,10 @@ pub fn Feed(comptime Key: type) type {
             }
         }
 
-        pub fn trim(self: Self, entries: []const Entry, height: u32, max_entries: usize) Trim {
+        pub fn trim(self: Self, entries: []const Entry, height: u32, max_entries: usize, edges: Edges) Trim {
             var result: Trim = .{};
             if (height == 0 or entries.len <= max_entries) return result;
-            const layout = self.measure(entries, height);
+            const layout = self.measure(entries, height, edges);
             const margin = margin_screens * @as(u64, height);
             const keep_start = layout.top -| margin;
             const keep_end = @min(layout.total, layout.top + height + margin);
@@ -159,10 +169,10 @@ pub fn Feed(comptime Key: type) type {
         }
 
         fn move(self: *Self, entries: []const Entry, height: u32, rows: i64, edges: Edges) void {
-            const layout = self.measure(entries, height);
+            const layout = self.measure(entries, height, edges);
             const up = rows < 0;
             const amount: u64 = @intCast(if (up) -rows else rows);
-            const bottom = layout.total -| height;
+            const bottom = layout.bottom;
             const available = if (up) layout.top else bottom -| layout.top;
             const moved = @min(amount, available);
             const target = if (up) layout.top - moved else layout.top + moved;
@@ -170,15 +180,16 @@ pub fn Feed(comptime Key: type) type {
             const extra: i64 = @intCast(if (true_edge) 0 else @min(amount - moved, bank_screens * @as(u64, height)));
             self.banked_rows = if (up) -extra else extra;
             if (layout.total == 0) return;
-            if (!up and target >= bottom and edges.end) {
-                self.apply(.follow);
-            } else {
-                const view = locate(entries, target);
-                self.apply(.{ .pin = .{ .key = entries[view.first].key, .line = view.line, .row = view.row } });
-            }
+            if (!up and target >= bottom and edges.end) return self.apply(.follow);
+            self.pinAt(entries, target);
         }
 
-        const Layout = struct { top: u64, total: u64 };
+        fn pinAt(self: *Self, entries: []const Entry, position: u64) void {
+            const view = locate(entries, position);
+            self.apply(.{ .pin = .{ .key = entries[view.first].key, .line = view.line, .row = view.row } });
+        }
+
+        const Layout = struct { requested: u64, top: u64, bottom: u64, total: u64, pad: u32 };
         const Point = struct { line: u32, row: u32 };
 
         fn clamp(lines: []const u32, line: u32, row: u32) Point {
@@ -205,7 +216,7 @@ pub fn Feed(comptime Key: type) type {
             return result;
         }
 
-        fn measure(self: Self, entries: []const Entry, height: u32) Layout {
+        fn measure(self: Self, entries: []const Entry, height: u32, edges: Edges) Layout {
             var total: u64 = 0;
             var top: ?u64 = null;
             for (entries) |entry| {
@@ -213,14 +224,21 @@ pub fn Feed(comptime Key: type) type {
                     top = total + offset(entry, self.anchor.at.line, self.anchor.at.row);
                 total += entryRows(entry);
             }
-            if (self.following()) return .{ .top = total -| height, .total = total };
-            if (total == 0) return .{ .top = 0, .total = 0 };
-            var last_index = entries.len - 1;
-            while (entries[last_index].lines.len == 0) last_index -= 1;
-            const last = entries[last_index];
+            const bottom = total -| height;
+            const requested = top orelse fallback: {
+                if (self.following() or total == 0) break :fallback bottom;
+                var last_index = entries.len - 1;
+                while (entries[last_index].lines.len == 0) last_index -= 1;
+                const last = entries[last_index];
+                break :fallback total - entryRows(last) + offset(last, self.anchor.at.line, self.anchor.at.row);
+            };
+            const align_end = self.following() or edges.end;
             return .{
-                .top = top orelse (total - entryRows(last) + offset(last, self.anchor.at.line, self.anchor.at.row)),
+                .requested = requested,
+                .top = if (align_end) @min(requested, bottom) else requested,
+                .bottom = bottom,
                 .total = total,
+                .pad = if (align_end) @intCast(height -| total) else 0,
             };
         }
 
@@ -279,12 +297,12 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         .{ .name = "empty", .entries = &.{}, .key = null, .pad = 4 },
         .{ .name = "empty missing both edges", .entries = &.{}, .edges = neither, .key = null, .pad = 4, .need = .{ .viewport = .above } },
         .{ .name = "empty missing newest", .entries = &.{}, .edges = .{ .start = true, .end = false }, .key = null, .pad = 4, .need = .{ .viewport = .below } },
-        .{ .name = "empty keeps keyed anchor", .entries = &.{}, .anchor = middle, .move = 50, .key = null, .following = false },
+        .{ .name = "empty keeps keyed anchor", .entries = &.{}, .anchor = middle, .move = 50, .key = null, .pad = 4, .following = false },
         .{ .name = "short bottom alignment", .height = 10, .key = 20, .pad = 2 },
         .{ .name = "short following feed needs older rows", .height = 10, .edges = neither, .key = 20, .pad = 2, .need = .{ .viewport = .above } },
         .{ .name = "pin needs newer rows before older margin", .anchor = .{ .at = .{ .key = 20 } }, .height = 10, .edges = neither, .key = 20, .following = false, .need = .{ .viewport = .below } },
-        .{ .name = "older rows cannot fill below a pin at the true end", .anchor = middle, .height = 10, .edges = .{ .start = false, .end = true }, .key = 20, .line = 1, .row = 1, .following = false, .need = .{ .margin = .above } },
-        .{ .name = "pinned gap despite enough rows above", .anchor = .{ .at = .{ .key = 30 } }, .edges = neither, .key = 30, .following = false, .need = .{ .viewport = .below } },
+        .{ .name = "short page at the true end needs older rows now", .anchor = middle, .height = 10, .edges = .{ .start = false, .end = true }, .key = 20, .pad = 2, .following = false, .need = .{ .viewport = .above } },
+        .{ .name = "unknown end keeps a pin while newer rows load", .anchor = .{ .at = .{ .key = 30 } }, .edges = neither, .key = 30, .following = false, .need = .{ .viewport = .below } },
         .{ .name = "banked up before pinned gap", .entries = base, .height = 10, .edges = neither, .move = -3, .key = 20, .following = false, .bank = -3, .need = .{ .viewport = .above } },
         .{ .name = "exact screen", .height = 8, .key = 20 },
         .{ .name = "following before append", .key = 20, .line = 1, .row = 3 },
@@ -312,10 +330,13 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         .{ .name = "trim follows newest", .entries = long, .height = 2, .limit = 6, .key = 10, .drops = .{ .drop_front = 4 } },
         .{ .name = "trim protects loading margins over bound", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 5 } }, .limit = 0, .key = 5, .following = false, .drops = .{ .drop_front = 1, .drop_back = 2 } },
         .{ .name = "trim keeps partial entries", .entries = both, .anchor = middle, .height = 1, .limit = 0, .key = 20, .line = 1, .row = 1, .following = false, .drops = .{ .drop_back = 1 } },
-        .{ .name = "missing key uses successor", .entries = removed, .anchor = middle, .key = 30, .row = 1, .following = false },
+        .{ .name = "missing key uses successor", .height = 2, .entries = removed, .anchor = middle, .key = 30, .row = 1, .following = false },
+        .{ .name = "missing key near the end backfills before its successor", .entries = removed, .anchor = middle, .key = 10, .row = 3, .following = false },
         .{ .name = "missing before first", .anchor = .{ .at = .{ .key = 10, .row = 1 } }, .key = 20, .following = false },
-        .{ .name = "missing after last", .anchor = .{ .at = .{ .key = 40, .line = 10, .row = 10 } }, .key = 30, .row = 2, .following = false },
-        .{ .name = "taller view keeps anchored top", .anchor = middle, .height = 20, .key = 20, .line = 1, .row = 1, .following = false },
+        .{ .name = "missing after last", .height = 1, .anchor = .{ .at = .{ .key = 40, .line = 10, .row = 10 } }, .key = 30, .row = 2, .following = false },
+        .{ .name = "missing after last backfills the final screen", .anchor = .{ .at = .{ .key = 40, .line = 10, .row = 10 } }, .key = 20, .line = 1, .row = 3, .following = false },
+        .{ .name = "taller view keeps the short chat bottom aligned", .anchor = middle, .height = 20, .key = 20, .pad = 12, .following = false },
+        .{ .name = "trim keeps the margin above the backfilled viewport", .entries = long, .anchor = .{ .at = .{ .key = 10 } }, .height = 4, .limit = 0, .key = 9, .following = false, .drops = .{ .drop_front = 2 } },
         .{ .name = "zero height is inert", .anchor = middle, .height = 0, .move = 50, .edges = neither, .limit = 0, .key = null, .following = false },
     };
     for (cases) |case| {
@@ -323,7 +344,7 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         var feed: F = .{ .anchor = case.anchor };
         feed.scroll(case.entries, case.height, case.move, case.edges);
         const anchor = feed.anchor;
-        const view = feed.visible(case.entries, case.height);
+        const view = feed.visible(case.entries, case.height, case.edges);
         const key = if (view.first < case.entries.len) case.entries[view.first].key else null;
         try std.testing.expectEqual(case.key, key);
         try std.testing.expectEqual(case.line, view.line);
@@ -332,10 +353,10 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         try std.testing.expectEqual(case.following, feed.following());
         try std.testing.expectEqual(case.bank, feed.banked_rows);
         try std.testing.expectEqualDeep(case.need, feed.need(case.entries, case.height, case.edges));
-        const drops = feed.trim(case.entries, case.height, case.limit);
+        const drops = feed.trim(case.entries, case.height, case.limit, case.edges);
         try std.testing.expectEqualDeep(case.drops, drops);
         const retained = case.entries[drops.drop_front .. case.entries.len - drops.drop_back];
-        const after = feed.visible(retained, case.height);
+        const after = feed.visible(retained, case.height, case.edges);
         const after_key = if (after.first < retained.len) retained[after.first].key else null;
         try std.testing.expectEqual(case.key, after_key);
         try std.testing.expectEqual(view.line, after.line);
@@ -348,16 +369,17 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
 
 test "Feed resize preserves logical line within a long entry; replace clamps each anchor" {
     const F = Feed(u64);
+    const all: F.Edges = .{ .start = true, .end = true };
     const wide: F.Entry = .{ .key = 20, .lines = &.{ 2, 3, 4, 2 } };
     const narrow: F.Entry = .{ .key = 20, .lines = &.{ 20, 30, 40, 20 } };
     const shorter: F.Entry = .{ .key = 20, .lines = &.{ 1, 1, 2 } };
     const tiny: F.Entry = .{ .key = 20, .lines = &.{1} };
     const anchored: F.Anchor = .{ .at = .{ .key = 20, .line = 2, .row = 3 } };
     var feed: F = .{ .anchor = anchored };
-    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 2, .row = 3 }, feed.visible(&.{wide}, 4));
-    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 2, .row = 3 }, feed.visible(&.{narrow}, 8));
-    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 2, .row = 1 }, feed.visible(&.{shorter}, 4));
-    try std.testing.expectEqualDeep(F.Visible{ .first = 0 }, feed.visible(&.{tiny}, 4));
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 2, .row = 2 }, feed.visible(&.{wide}, 4, all));
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 2, .row = 3 }, feed.visible(&.{narrow}, 8, all));
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0 }, feed.visible(&.{shorter}, 4, all));
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .pad = 3 }, feed.visible(&.{tiny}, 4, all));
     try std.testing.expectEqualDeep(anchored, feed.anchor);
 
     const Case = struct { anchor: F.Anchor, replacement: F.Entry, expected: F.Anchor };
@@ -378,7 +400,7 @@ test "Feed resize preserves logical line within a long entry; replace clamps eac
     feed.follow();
     try std.testing.expect(feed.following());
     try std.testing.expectEqual(@as(i64, 0), feed.banked_rows);
-    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 3, .row = 12 }, feed.visible(&.{narrow}, 8));
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 3, .row = 12 }, feed.visible(&.{narrow}, 8, all));
 }
 
 test "SUI-203 Feed anchor apply: follow clears the pin and banked rows, a pin keeps them" {
@@ -471,7 +493,7 @@ test "Feed banks bounded overscroll, spends loaded rows, and clears reversal and
     try std.testing.expectEqualDeep(anchor, feed.anchor);
     feed.follow();
     feed.append(entries, 4, known);
-    try std.testing.expectEqualDeep(F.Visible{ .first = 3, .row = 6 }, feed.visible(entries, 4));
+    try std.testing.expectEqualDeep(F.Visible{ .first = 3, .row = 6 }, feed.visible(entries, 4, known));
 }
 
 test "Feed supports ordered compound keys and wide row totals" {
@@ -484,29 +506,31 @@ test "Feed supports ordered compound keys and wide row totals" {
         }
     };
     const F = Feed(Key);
+    const all: F.Edges = .{ .start = true, .end = true };
     const entries: []const F.Entry = &.{
         .{ .key = .{ .position = 10, .ordinal = 0 }, .lines = &.{std.math.maxInt(u32)} },
         .{ .key = .{ .position = 10, .ordinal = 2 }, .lines = &.{ std.math.maxInt(u32), 10 } },
         .{ .key = .{ .position = 11, .ordinal = 0 }, .lines = &.{10} },
     };
     var feed: F = .{ .anchor = .{ .at = .{ .key = .{ .position = 10, .ordinal = 1 }, .row = 7 } } };
-    try std.testing.expectEqualDeep(F.Visible{ .first = 1, .row = 7 }, feed.visible(entries, 4));
+    try std.testing.expectEqualDeep(F.Visible{ .first = 1, .row = 7 }, feed.visible(entries, 4, all));
     feed.follow();
-    try std.testing.expectEqualDeep(F.Visible{ .first = 2, .row = 6 }, feed.visible(entries, 4));
+    try std.testing.expectEqualDeep(F.Visible{ .first = 2, .row = 6 }, feed.visible(entries, 4, all));
     feed.scroll(entries, 4, -30, .{ .start = false, .end = true });
-    try std.testing.expectEqualDeep(F.Visible{ .first = 1, .row = std.math.maxInt(u32) - 14 }, feed.visible(entries, 4));
+    try std.testing.expectEqualDeep(F.Visible{ .first = 1, .row = std.math.maxInt(u32) - 14 }, feed.visible(entries, 4, all));
 }
 
 test "Feed hidden keyed entries have no height and never become scroll anchors" {
     const F = Feed(u64);
+    const all: F.Edges = .{ .start = true, .end = true };
     const entries: []const F.Entry = &.{ .{ .key = 1, .lines = &.{} }, .{ .key = 2, .lines = &.{4} }, .{ .key = 3, .lines = &.{} } };
     var view: F = .{};
-    try std.testing.expectEqual(@as(usize, 1), view.visible(entries, 2).first);
+    try std.testing.expectEqual(@as(usize, 1), view.visible(entries, 2, all).first);
     view.scroll(entries, 2, -1, .{ .start = false, .end = true });
     try std.testing.expectEqual(@as(u64, 2), view.anchor.at.key);
     view.scroll(entries[0..1], 2, -8, .{ .start = false, .end = false });
     try std.testing.expectEqual(@as(i64, -8), view.banked_rows);
-    try std.testing.expectEqual(@as(usize, 1), view.visible(entries[0..1], 2).first);
+    try std.testing.expectEqual(@as(usize, 1), view.visible(entries[0..1], 2, .{ .start = false, .end = false }).first);
 }
 
 test "Feed show scrolls the least that brings an entry into full view" {
@@ -530,8 +554,8 @@ test "Feed show scrolls the least that brings an entry into full view" {
         .{ .name = "a line of an entry that fits shows the whole entry", .anchor = .{ .at = .{ .key = 1 } }, .key = 5, .at_line = 0, .first = 3 },
     }) |case| {
         var feed: F = .{ .anchor = case.anchor };
-        feed.show(entries, 4, case.key, case.at_line, all);
-        const visible = feed.visible(entries, 4);
+        feed.show(entries, 4, case.key, .{ .reveal = case.at_line }, all);
+        const visible = feed.visible(entries, 4, all);
         std.testing.expectEqual(case.first, visible.first) catch |err| {
             std.debug.print("case: {s}\n", .{case.name});
             return err;
@@ -539,5 +563,90 @@ test "Feed show scrolls the least that brings an entry into full view" {
         try std.testing.expectEqual(case.line, visible.line);
         try std.testing.expectEqual(case.row, visible.row);
         try std.testing.expectEqual(case.follows, feed.following());
+    }
+}
+
+test "Feed pin uses the nearest full viewport at a known end" {
+    const F = Feed(u64);
+    const entries: []const F.Entry = &.{ .{ .key = 1, .lines = &.{ 2, 4 } }, .{ .key = 2, .lines = &.{} }, .{ .key = 3, .lines = &.{2} } };
+    const all: F.Edges = .{ .start = true, .end = true };
+    const pin: F.Anchor = .{ .at = .{ .key = 3 } };
+    var feed: F = .{ .anchor = pin };
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 1, .row = 2 }, feed.visible(entries, 4, all));
+    feed.show(entries, 4, 3, .{ .reveal = null }, all);
+    try std.testing.expectEqualDeep(pin, feed.anchor);
+    var down = feed;
+    down.scroll(entries, 4, 1, all);
+    try std.testing.expect(down.following());
+    try std.testing.expectEqualDeep(feed.visible(entries, 4, all), down.visible(entries, 4, all));
+    feed.scroll(entries, 4, -1, all);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 1, .row = 1 }, feed.visible(entries, 4, all));
+    feed.scroll(entries, 4, 1, all);
+    try std.testing.expect(feed.following());
+}
+
+test "Feed fills below a pin until the end, then above it, without following later output" {
+    const F = Feed(u64);
+    const entries: []const F.Entry = &.{ .{ .key = 1, .lines = &.{8} }, .{ .key = 2, .lines = &.{1} }, .{ .key = 3, .lines = &.{1} }, .{ .key = 4, .lines = &.{8} } };
+    const open: F.Edges = .{ .start = false, .end = false };
+    const end: F.Edges = .{ .start = false, .end = true };
+    var feed: F = .{ .anchor = .{ .at = .{ .key = 2 } } };
+    try std.testing.expectEqualDeep(F.Need{ .viewport = .below }, feed.need(entries[1..2], 5, open));
+    feed.append(entries[1..3], 5, end);
+    try std.testing.expectEqualDeep(F.Need{ .viewport = .above }, feed.need(entries[1..3], 5, end));
+    feed.prepend(entries[0..3], 5, end);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .row = 5 }, feed.visible(entries[0..3], 5, end));
+    feed.append(entries, 5, end);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 1 }, feed.visible(entries, 5, end));
+    try std.testing.expect(!feed.following());
+}
+
+test "Feed selecting an earlier row keeps it in view as it expands or newer rows arrive" {
+    const F = Feed(u64);
+    const edges: F.Edges = .{ .start = true, .end = true };
+    var entries = [_]F.Entry{ .{ .key = 1, .lines = &.{8} }, .{ .key = 2, .lines = &.{1} }, .{ .key = 3, .lines = &.{1} }, .{ .key = 4, .lines = &.{9} } };
+    var feed: F = .{ .anchor = .{ .at = .{ .key = 3 } } };
+    const before = feed.visible(entries[0..3], 4, edges);
+    feed.show(entries[0..3], 4, 2, .{ .reveal = null }, edges);
+    try std.testing.expectEqualDeep(before, feed.visible(entries[0..3], 4, edges));
+    entries[1].lines = &.{ 1, 7 };
+    feed.replace(entries[1]);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 1 }, feed.visible(entries[0..3], 4, edges));
+    feed.append(&entries, 4, edges);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 1 }, feed.visible(&entries, 4, edges));
+}
+
+test "Feed selecting an earlier part of the same entry keeps that part visible after reflow" {
+    const F = Feed(u64);
+    const all: F.Edges = .{ .start = true, .end = true };
+    const tool: F.Entry = .{ .key = 1, .lines = &.{ 5, 1, 1, 2 } };
+    var feed: F = .{ .anchor = .{ .at = .{ .key = 1, .line = 2 } } };
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 2 }, feed.visible(&.{tool}, 3, all));
+    const taller = feed.visible(&.{tool}, 5, all);
+    feed.show(&.{tool}, 5, 1, .{ .reveal = 1 }, all);
+    try std.testing.expectEqualDeep(taller, feed.visible(&.{tool}, 5, all));
+    const expanded: F.Entry = .{ .key = 1, .lines = &.{ 5, 8, 1, 2 } };
+    feed.replace(expanded);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 1 }, feed.visible(&.{expanded}, 5, all));
+}
+
+test "Feed clicks retain the clipped row and skip hidden entries without taking over follow" {
+    const F = Feed(u64);
+    const all: F.Edges = .{ .start = true, .end = true };
+    const entries: []const F.Entry = &.{ .{ .key = 1, .lines = &.{ 2, 5 } }, .{ .key = 2, .lines = &.{} }, .{ .key = 3, .lines = &.{1} }, .{ .key = 4, .lines = &.{8} } };
+    const first: F.Visible = .{ .first = 0, .line = 1, .row = 2 };
+    for ([_]bool{ false, true }) |follow| {
+        var feed: F = .{};
+        if (!follow) feed.apply(.{ .pin = .{ .key = 3 } });
+        try std.testing.expectEqualDeep(first, feed.visible(entries[0..3], 4, all));
+        for ([_]F.Selection{ .{ .reveal = null }, .{ .click = first } }) |selection| {
+            feed.show(entries[0..3], 4, 2, selection, all);
+            try std.testing.expectEqualDeep(first, feed.visible(entries[0..3], 4, all));
+        }
+        feed.show(entries[0..3], 4, 1, .{ .click = first }, all);
+        try std.testing.expectEqualDeep(first, feed.visible(entries[0..3], 4, all));
+        feed.append(entries, 4, all);
+        try std.testing.expectEqual(follow, feed.following());
+        try std.testing.expectEqualDeep(if (follow) F.Visible{ .first = 3, .row = 4 } else first, feed.visible(entries, 4, all));
     }
 }
