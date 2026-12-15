@@ -391,7 +391,7 @@ pub const CompactionRead = struct {
             },
             .compound_bytes => stage: {
                 const parts = pressure.?.total;
-                read.facts.uncovered_bytes = read.compound_bytes.uncovered_bytes - parts.manifest_bytes +| parts.text_bytes;
+                read.facts.uncovered_bytes = try parts.correctedBytes(read.compound_bytes.uncovered_bytes);
                 parts.apply(&read.facts, read.provider, read.model);
                 break :stage .done;
             },
@@ -471,13 +471,13 @@ fn historyBytesSql(comptime session: []const u8, comptime usage_position: []cons
         "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ usage_position ++ ")";
 }
 
-fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime entries: ?[]const u8, comptime batch_first: ?[]const u8, comptime require_parts: ?[]const u8) []const u8 {
+fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime batch_first: ?[]const u8, comptime classify: bool) []const u8 {
     const pending_prefix = " AND m.admission_id<=" ++ cutoff;
     const pending_rule = if (batch_first) |first| queued_input_sql ++ " AND m.admission_id>=" ++ first else runnable_eligibility_sql;
-    const aggregate = if (require_parts != null) "CASE WHEN @count_where(c.form<>0)=0 THEN coalesce(sum(c.byte_length),0) END" else "coalesce(sum(c.byte_length),0)";
+    const aggregate = if (classify) "CASE WHEN @count_where(c.form<>0)=0 THEN coalesce(sum(c.byte_length),0) END" else "coalesce(sum(c.byte_length),0)";
     const later = "max(" ++ usage_position ++ "," ++ frontier ++ ")";
     const terms = .{
-        entries orelse historyBytesSql(session, usage_position, aggregate),
+        historyBytesSql(session, usage_position, aggregate),
         "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
             "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
             "FROM model_call b @index(model_call_compaction_bases) CROSS JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
@@ -964,7 +964,7 @@ const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM a
 const report_cutoff = "(SELECT cutoff FROM batch)";
 
 const context_bytes = rsql.Read(.{
-    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, null, "classify") ++ " AS uncovered_bytes",
+    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, true) ++ " AS uncovered_bytes",
     .Args = struct { session: []const u8, covered: u64, frontier: u64, results: u64 },
     .Row = struct { uncovered_bytes: ?u64 },
     .cardinality = .one,
@@ -972,7 +972,7 @@ const context_bytes = rsql.Read(.{
 pub const context_bytes_sql = context_bytes.sql;
 
 const context_compound_bytes = rsql.Read(.{
-    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, null, null) ++ " AS uncovered_bytes",
+    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, false) ++ " AS uncovered_bytes",
     .Args = context_bytes.Args,
     .Row = struct { uncovered_bytes: u64 },
     .cardinality = .one,
@@ -1049,6 +1049,11 @@ pub const PartsPressure = struct {
     astra_impossible: u64 = 0,
     gpt41_unknown: u64 = 0,
     gpt41_tokens: u64 = 0,
+
+    fn correctedBytes(self: PartsPressure, raw: u64) error{CorruptStore}!u64 {
+        if (raw < self.manifest_bytes) return error.CorruptStore;
+        return raw - self.manifest_bytes +| self.text_bytes;
+    }
 
     fn apply(self: PartsPressure, facts: *turn_policy.CompactionFacts, provider: connection.Name, model: []const u8) void {
         facts.unknown_images = self.unknown_images;
@@ -1262,17 +1267,14 @@ const PressureKey = struct {
     results: u64,
     cutoff: u64,
     first: u64,
-    correction: ?struct { manifest: u64, text: u64 } = null,
+    prepared: bool = false,
 
     fn read(key: *const PressureKey, entry: *const store_core.Entry) !Measurement {
         var reader = store_access.Access(.read, error{}).open(entry);
         defer reader.deinit();
         var result: context_bytes.Result = undefined;
-        if (key.correction) |adjust| {
-            reader.read(prepared_bytes, .{ .session = &key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .cutoff = key.cutoff, .first = key.first, .manifest = adjust.manifest, .text = adjust.text }, &result);
-        } else {
-            reader.read(candidate_bytes, .{ .session = &key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .cutoff = key.cutoff, .first = key.first }, &result);
-        }
+        const args: candidate_bytes.Args = .{ .session = &key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .cutoff = key.cutoff, .first = key.first };
+        if (key.prepared) reader.read(prepared_bytes, args, &result) else reader.read(candidate_bytes, args, &result);
         try reader.run();
         return .{ .key = key.*, .bytes = result.uncovered_bytes };
     }
@@ -1282,7 +1284,7 @@ const Measurement = struct { key: PressureKey, bytes: ?u64 };
 
 const candidate_bytes = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", "?5", null, "?6", "classify") ++ " AS uncovered_bytes",
+    .sql = "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", "?5", "?6", true) ++ " AS uncovered_bytes",
     .Args = struct { session: []const u8, covered: u64, frontier: u64, results: u64, cutoff: u64, first: u64 },
     .Row = context_bytes.Row,
     .cardinality = .one,
@@ -1290,15 +1292,15 @@ const candidate_bytes = rsql.Read(.{
 
 const prepared_bytes = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", "?5", "(" ++ historyBytesSql("?1", "?2", "coalesce(sum(c.byte_length),0)") ++ "-?7+?8)", "?6", null) ++ " AS uncovered_bytes",
-    .Args = struct { session: []const u8, covered: u64, frontier: u64, results: u64, cutoff: u64, first: u64, manifest: u64, text: u64 },
+    .sql = "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", "?5", "?6", false) ++ " AS uncovered_bytes",
+    .Args = candidate_bytes.Args,
     .Row = context_bytes.Row,
     .cardinality = .one,
 });
 
 const pressure_oracle = rsql.Write(.{
     .sql = "UPDATE session_state SET state_version=state_version FROM @rows(?1) batch WHERE session_state.session_ref=batch.session AND EXISTS(SELECT 1 FROM session touched_oracle WHERE touched_oracle.session_ref=batch.session) AND @same(" ++
-        uncoveredBytesUsingSql("batch.session", "batch.covered", "batch.frontier", "batch.results", "batch.cutoff", null, "batch.first", "plain") ++ ",batch.uncovered)",
+        uncoveredBytesUsingSql("batch.session", "batch.covered", "batch.frontier", "batch.results", "batch.cutoff", "batch.first", true) ++ ",batch.uncovered)",
     .Args = rsql.RowList(struct { session: change_ring.Id, covered: u64, frontier: u64, results: u64, uncovered: ?u64, cutoff: u64, first: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
@@ -2055,9 +2057,9 @@ pub const AdmitModel = struct {
                         .compact => purpose = .compaction,
                         .parts => |limit| {
                             key.cutoff = selection.cutoff.get();
-                            key.correction = .{ .manifest = prepared.read.total.manifest_bytes, .text = prepared.read.total.text_bytes };
+                            key.prepared = true;
                             if (measured == null or !std.meta.eql(measured.?.key, key)) return .{ .deferred = .{ .measure = key } };
-                            if ((measured.?.bytes orelse return error.CorruptStore) >= limit) purpose = .compaction;
+                            if (try prepared.read.total.correctedBytes(measured.?.bytes orelse return error.CorruptStore) >= limit) purpose = .compaction;
                         },
                     }
                 },
