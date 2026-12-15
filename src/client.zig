@@ -2471,7 +2471,7 @@ const CapturedText = struct {
         if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
         var result: CapturedText = .{};
         var hash = protocol.contentHasher();
-        var utf8: Utf8Validator = .{};
+        var utf8: utf8_validation.State = .{};
         while (true) {
             const token = try source.next();
             const bytes: []const u8 = switch (token) {
@@ -2679,11 +2679,14 @@ fn readCapturedIdentity(io: std.Io, file: *std.Io.File, handle: []const u8) !pro
 const captured_header_bytes = 6 * (protocol.max_store_bytes + protocol.max_key_bytes + protocol.max_session_bytes) + 256;
 
 fn capturedIdentity(prefix: []const u8, handle: []const u8) !protocol_reply.MutationIdentity {
-    const count = prefix.len;
-    const kind_marker = std.mem.indexOf(u8, prefix, ",\"configuration\"") orelse
-        std.mem.indexOf(u8, prefix, ",\"text\"") orelse
-        std.mem.indexOf(u8, prefix, ",\"decision\"") orelse
-        if (count > 0 and prefix[count - 1] == '}') count - 1 else return error.InvalidRequestRecord;
+    var kind_marker = prefix.len;
+    for ([_][]const u8{ protocol.message_request.configuration[0], protocol.message_request.parts[0], ",\"text\"", ",\"decision\"" }) |field| {
+        if (std.mem.indexOf(u8, prefix[0..kind_marker], field)) |at| kind_marker = at;
+    }
+    if (kind_marker == prefix.len) {
+        if (!std.mem.endsWith(u8, prefix, "}")) return error.InvalidRequestRecord;
+        kind_marker -= 1;
+    }
     var head: [captured_header_bytes]u8 = undefined;
     if (kind_marker + 1 > head.len) return error.InvalidRequestRecord;
     @memcpy(head[0..kind_marker], prefix[0..kind_marker]);
@@ -2707,7 +2710,7 @@ fn capturedIdentity(prefix: []const u8, handle: []const u8) !protocol_reply.Muta
     const kind = std.meta.stringToEnum(protocol.CommandKind, parsed.value.kind) orelse return error.InvalidRequestRecord;
     var identity: protocol_reply.MutationIdentity = .{ .store = store, .key = key, .kind = kind };
     const creation = session.len == 0 and (kind == .configure or
-        kind == .message and std.mem.startsWith(u8, prefix[kind_marker..], ",\"configuration\":"));
+        kind == .message and std.mem.startsWith(u8, prefix[kind_marker..], protocol.message_request.configuration[0]));
     if (!creation and !protocol.validSessionId(session)) return error.InvalidRequestRecord;
     try identity.session.set(session);
     return identity;
@@ -3133,7 +3136,7 @@ const Capture = struct {
             }
         };
         var buffer: [protocol.content_window_bytes]u8 = undefined;
-        var validator = Utf8Validator{};
+        var validator = utf8_validation.State{};
         var decoded_bytes: u64 = 0;
         while (true) {
             const count = file.readStreaming(self.io, &.{&buffer}) catch |err| switch (err) {
@@ -3263,7 +3266,8 @@ const Capture = struct {
             try self.writeRequest(protocol.message_request.text_tail, .{});
             return;
         }
-        try self.write(",\"parts\":[");
+        try self.writeRequest(protocol.message_request.parts, .{});
+        try self.write("[");
         var separator: []const u8 = "";
         while (try cursor.next()) |part| {
             try self.write(separator);
@@ -3389,32 +3393,6 @@ const Capture = struct {
             try self.writeJsonString(name);
         }
         try self.write("]");
-    }
-};
-
-const Utf8Validator = struct {
-    bytes: [4]u8 = undefined,
-    used: u3 = 0,
-    expected: u3 = 0,
-
-    fn feed(self: *Utf8Validator, input: []const u8) !void {
-        for (input) |byte| {
-            if (self.used == 0) {
-                if (byte < 0x80) continue;
-                self.expected = std.unicode.utf8ByteSequenceLength(byte) catch return error.InvalidUtf8;
-            }
-            self.bytes[self.used] = byte;
-            self.used += 1;
-            if (self.used == self.expected) {
-                _ = std.unicode.utf8Decode(self.bytes[0..self.expected]) catch return error.InvalidUtf8;
-                self.used = 0;
-                self.expected = 0;
-            }
-        }
-    }
-
-    fn complete(self: *const Utf8Validator) bool {
-        return self.used == 0;
     }
 };
 
@@ -5574,6 +5552,52 @@ test "capture batches escaped file output and flushes before publication" {
         }
     }
     try std.testing.expectEqual(chunks * chunk.len + 2, offset);
+}
+
+test "capture maps split UTF-8 failures to the JSON and file input errors" {
+    const Tokens = struct {
+        first: ?[]const u8,
+        last: []const u8,
+
+        fn peekNextTokenType(_: *@This()) !std.json.TokenType {
+            return .string;
+        }
+
+        fn next(self: *@This()) !std.json.Token {
+            if (self.first) |bytes| {
+                self.first = null;
+                return .{ .partial_string = bytes };
+            }
+            return .{ .string = self.last };
+        }
+    };
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const source = try std.fmt.bufPrint(&path, "{s}/source", .{root});
+    for ([_][]const u8{ "é", "雪", "😀" }) |scalar| {
+        for (1..scalar.len) |split| {
+            for ([_][]const u8{ scalar[split..], "", "xxxx"[0 .. scalar.len - split] }, 0..) |tail, i| {
+                var tokens: Tokens = .{ .first = scalar[0..split], .last = tail };
+                const parsed = CapturedText.jsonParse(std.testing.allocator, &tokens, .{});
+                var data: [protocol.content_window_bytes + 3]u8 = @splat('x');
+                @memcpy(data[protocol.content_window_bytes - split .. protocol.content_window_bytes], scalar[0..split]);
+                @memcpy(data[protocol.content_window_bytes..][0..tail.len], tail);
+                try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = data[0 .. protocol.content_window_bytes + tail.len] });
+                const result = captureMessage(io, .{ .store = root, .session = "k7m2qx", .text_path = source }, .{ .generated = root }).get();
+                if (i == 0) {
+                    var record = try result;
+                    defer record.close(io);
+                    try std.testing.expectEqual(scalar.len, (try parsed).bytes);
+                } else {
+                    try std.testing.expectError(error.InvalidCharacter, parsed);
+                    try std.testing.expectError(error.InvalidUtf8, result);
+                }
+            }
+        }
+    }
 }
 
 test "capture validates split UTF8 and does not publish after final flush failure" {
@@ -7833,6 +7857,49 @@ test "ADM-24 frozen multipart request recovers canonical identity" {
     const bad = try std.fmt.bufPrint(&body, "[{{\"type\":\"image\",\"mime\":\"image/jpeg\",\"data\":\"{s}\"}}]", .{image});
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(CapturedParts, std.testing.allocator, bad, .{}));
     try std.testing.expectError(error.InvalidCharacter, std.json.parseFromSlice(CapturedParts, std.testing.allocator, "[{\"type\":\"image\",\"mime\":\"image/png\",\"data\":\"!\"}]", .{}));
+}
+
+test "capture inspection keeps the generated Message identity independent of payload size and order" {
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    const text: MessageOperand = .{ .text = "after" };
+    const image: MessageOperand = .{ .image_bytes = @embedFile("codecs/fixtures/image-input/pixel.png") };
+    const large: MessageOperand = .{ .image_bytes = @embedFile("codecs/fixtures/image-input/pixel-multi-window.png") };
+    for ([_][]const u8{ "", "k7m2qx" }) |session| {
+        for ([_][]const MessageOperand{ &.{text}, &.{image}, &.{large}, &.{ text, image, text }, &.{ image, text } }) |operands| {
+            var captured = try captureMessage(io, .{
+                .store = root,
+                .session = session,
+                .configuration = if (session.len == 0) .{ .store = root, .session = .create } else null,
+                .text_path = "",
+                .operands = operands,
+                .operand_stdin = .none,
+            }, .{ .generated = root }).get();
+            const saved = captured.identity().*;
+            captured.close(io);
+            const handle = saved.key.slice();
+            var replay = try openCaptured(io, .{ .generated = .{ .directory = root, .handle = handle } });
+            replay.close(io);
+            try std.testing.expectEqualStrings(session, (try inspectCaptured(io, root, handle)).session.slice());
+            var name: [64]u8 = undefined;
+            const filename = try std.fmt.bufPrint(&name, "{s}.json", .{handle});
+            const file = try tmp.dir.openFile(io, filename, .{ .mode = .write_only });
+            try file.writePositionalAll(io, ",\"configuration\":", (try file.length(io)) - 1);
+            file.close(io);
+            try std.testing.expectError(error.InvalidRequestRecord, openCaptured(io, .{ .generated = .{ .directory = root, .handle = handle } }));
+            const discovered = try inspectCaptured(io, root, handle);
+            const routed = try inspectCapturedRequest(io, root, handle);
+            try std.testing.expectEqualStrings(root, routed.paths.selector());
+            for ([_]protocol_reply.MutationIdentity{ discovered, routed.identity }) |identity| {
+                try std.testing.expectEqual(saved.kind, identity.kind);
+                try std.testing.expectEqualStrings(handle, identity.key.slice());
+                try std.testing.expectEqualStrings(session, identity.session.slice());
+                try std.testing.expectEqualStrings(saved.store.slice(), identity.store.slice());
+            }
+        }
+    }
 }
 
 test "ADM-25 image capture survives source replacement and reopen" {
