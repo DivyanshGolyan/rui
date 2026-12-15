@@ -1250,6 +1250,55 @@ test "Bash cohort fences a count miss that survives the solo retry and tolerates
     }.run);
 }
 
+test "a Bash cohort member that fails fences the Store and still answers every committed member, launched and watched, before or after it" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            for (0..3) |corrupt| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var actions: [3]u64 = undefined;
+                var bad_digest: [32]u8 = undefined;
+                for (&actions, 0..) |*action, i| {
+                    var name: [32]u8 = undefined;
+                    var text: [96]u8 = undefined;
+                    const session = try shared_fixtures.configureTestSessionWithMode(&storage, try std.fmt.bufPrint(&name, "member-{d}", .{i}), "bypass");
+                    const arguments = try std.fmt.bufPrint(&text, "{{\"description\":\"Member {d}\",\"cmd\":\"true {d}\"}}", .{ i, i });
+                    action.* = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), arguments);
+                    if (i == corrupt) bad_digest = protocol.contentDigest(arguments);
+                }
+                const digest: store_testing.Blob = .{ .bytes = &bad_digest };
+                try store_testing.exec(&storage, "UPDATE content SET form=1 WHERE digest=?1", .{digest});
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND form=1", .{digest}));
+                const capacity: action_domain.Capacity = .fromFree(actions.len, true);
+                _ = try storage.dispatchWork(false, capacity);
+                var inputs: [3]action_domain.ActionExecutionInput = undefined;
+                var admissions: Store.BashAdmissions = .{ .outs = &.{ &inputs[0], &inputs[1], &inputs[2] } };
+                try std.testing.expectError(error.CorruptStore, storage.admitBash(capacity, 30_000, .{}, &admissions));
+                try std.testing.expect(storage.isFenced());
+                var launched: usize = 0;
+                var refused: usize = 0;
+                for (admissions.answered(), &inputs) |answer, *input| {
+                    const admitted = answer catch |err| {
+                        try std.testing.expectEqual(error.CorruptStore, err);
+                        refused += 1;
+                        continue;
+                    } orelse continue;
+                    try std.testing.expect(admitted.permit.binding.action_id != actions[corrupt]);
+                    try std.testing.expectEqualDeep(admitted.permit.binding, input.binding);
+                    if (input.runner.bash.watch) |watch| try std.testing.expectEqual(storage.recordedGeneration(), watch.generation);
+                    launched += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 1), refused);
+                try std.testing.expectEqual(@as(usize, 2), launched);
+            }
+        }
+    }.run);
+}
+
 test "Bash cohort replays all, fewer or no candidates after a lost commit message" {
     try store_testing.forEachEngine(struct {
         const Replay = struct {
