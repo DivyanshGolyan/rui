@@ -23,7 +23,8 @@
 (* messages: each carries one Access's writes, with no savepoint (an      *)
 (* Access that fails after sending writes rolls the whole group back and  *)
 (* gives it up, as `rewind` below), and the last carries the fence and     *)
-(* COMMIT alone (`closeGroup`). Writes take no lock on the `store` row,   *)
+(* COMMIT alone (`closeGroup`), or with the last Access's writes when the  *)
+(* group's end is known first. Writes take no lock on the `store` row,    *)
 (* so another Host may open the Store while a group is open; the group's   *)
 (* fence then fails. A failed fence keeps the row locked until its        *)
 (* session ends.                                                           *)
@@ -241,7 +242,7 @@ HostCommitsGroup(h) ==
                    conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
 
 (* With GuardsInSql, a group whose end is known before its last Access     *)
-(* writes (the loop's capped pass, `closesAtWrite`) sends that Access's    *)
+(* writes (the loop's capped pass, `closeAtWrite`) sends that Access's    *)
 (* writes with the group's fence and COMMIT as one message.                *)
 HostCommitsGroupWithWrites(h) ==
     /\ GuardsInSql
@@ -337,17 +338,34 @@ HostGuardRefused(h) ==
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
                    held, batch, outlived, rerun, losses>>
 
-(* ROLLBACK's OK: nothing of the refused Access is saved, and the session  *)
-(* holds no transaction.                                                   *)
+(* `rewindLost` and the loop's redo: nothing of the group landed, so the    *)
+(* Host gives it up and writes its Accesses again, from the first one the   *)
+(* lost transaction held. Their callers were never told they were saved.    *)
+Redo(h) ==
+    /\ batch' = [batch EXCEPT ![h] = IF gfrom[h] = None THEN batch[h] ELSE gfrom[h]]
+    /\ gfrom' = [gfrom EXCEPT ![h] = None]
+    /\ gto' = [gto EXCEPT ![h] = None]
+    /\ outlived' = [outlived EXCEPT ![h] = FALSE]
+    /\ rerun' = [rerun EXCEPT ![h] = FALSE]
+    /\ pc' = [pc EXCEPT ![h] = "ready"]
+    /\ UNCHANGED <<outcome, seq, conn>>
+
+(* ROLLBACK's OK: nothing of the refused message is saved, and the session *)
+(* holds no transaction. A lone Access answers refused; a held group's     *)
+(* Accesses, which answered their callers already, are redone from the     *)
+(* Store (`rollBackGroup`, the loop's redo pass).                          *)
 HostRolledBack(h) ==
     /\ pc[h] = "rollingBack" /\ conn[h] # None /\ sess[conn[h]].reply = "ok"
     /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
-    /\ TellGroup(h, "refused")
-    /\ gfrom' = [gfrom EXCEPT ![h] = None]
-    /\ gto' = [gto EXCEPT ![h] = None]
-    /\ pc' = [pc EXCEPT ![h] = "ready"]
-    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
-                   held, batch, outlived, rerun, losses>>
+    /\ IF outlived[h]
+       THEN Redo(h)
+       ELSE /\ TellGroup(h, "refused")
+            /\ gfrom' = [gfrom EXCEPT ![h] = None]
+            /\ gto' = [gto EXCEPT ![h] = None]
+            /\ pc' = [pc EXCEPT ![h] = "ready"]
+            /\ UNCHANGED <<seq, conn, batch, outlived, rerun>>
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch,
+                   held, losses>>
 
 (* The server ends a session no Host reads: its open transaction rolls      *)
 (* back, an unrun message is dropped and GET_LOCK frees.                    *)
@@ -425,18 +443,6 @@ HostReclaimReads(h) ==
             /\ UNCHANGED outcome
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, owner, mode, epoch, seq, held,
                    batch, gfrom, gto, outlived, rerun, losses>>
-
-(* `rewindLost` and the loop's redo: nothing of the group landed, so the    *)
-(* Host gives it up and writes its Accesses again, from the first one the   *)
-(* lost transaction held. Their callers were never told they were saved.    *)
-Redo(h) ==
-    /\ batch' = [batch EXCEPT ![h] = IF gfrom[h] = None THEN batch[h] ELSE gfrom[h]]
-    /\ gfrom' = [gfrom EXCEPT ![h] = None]
-    /\ gto' = [gto EXCEPT ![h] = None]
-    /\ outlived' = [outlived EXCEPT ![h] = FALSE]
-    /\ rerun' = [rerun EXCEPT ![h] = FALSE]
-    /\ pc' = [pc EXCEPT ![h] = "ready"]
-    /\ UNCHANGED <<outcome, seq, conn>>
 
 Decide(h, readEpoch, readSeq) ==
     IF mode[h] = "settle"
