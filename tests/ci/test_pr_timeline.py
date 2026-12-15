@@ -416,6 +416,50 @@ class TimelineTest(unittest.TestCase):
                     self.assertIn("unknown", output.getvalue())
                     self.assertIn("'main-red' issues", output.getvalue())
 
+    def test_repeat_findings_pairs_the_first_two_reviewed_commits_per_file(self):
+        def root(number, path, sha):
+            return {"path": path, "original_commit_id": sha, "commit_id": "latest",
+                    "html_url": f"https://github.com/owner/repo/pull/1#discussion_r{number}"}
+
+        first = root(1, "a.zig", "old")
+        other = root(2, "b.zig", "new")
+        single = [first, other, root(3, "a.zig", "old"), dict(root(4, "a.zig", "new"), in_reply_to_id=1),
+                  root(5, "a.zig", None)]
+        self.assertEqual(timeline.repeat_findings(single), [])
+        second = root(6, "a.zig", "new")
+        third = root(7, "b.zig", "later")
+        self.assertEqual(timeline.repeat_findings(single + [second, root(8, "a.zig", "later"), third]), [
+            {"path": "a.zig", "first": first["html_url"], "second": second["html_url"]},
+            {"path": "b.zig", "first": other["html_url"], "second": third["html_url"]},
+        ])
+
+    def test_repeat_findings_reads_only_inline_comments_across_pages_and_never_gates(self):
+        comment = {"path": "a.zig", "original_commit_id": "old", "html_url": "first"}
+        calls = []
+
+        def api(method, path):
+            calls.append((method, path))
+            return [comment] * 100 if len(calls) == 1 else [dict(comment, original_commit_id="new", html_url="second")]
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(timeline.main(["--repeat-findings", "42"], api), 0)
+        self.assertEqual(calls, [("GET", f"repos/{timeline.REPO}/pulls/42/comments?sort=created&direction=asc&per_page=100&page={page}")
+                                 for page in (1, 2)])
+        self.assertEqual(json.loads(output.getvalue()), [{"path": "a.zig", "first": "first", "second": "second"}])
+
+    def test_repeat_findings_distinguishes_no_pair_from_unavailable_history(self):
+        def unavailable(method, path):
+            raise ValueError("missing page")
+
+        args = ["--repeat-findings", "42"]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(timeline.main(args, lambda method, path: []), 0)
+        self.assertEqual(json.loads(output.getvalue()), [])
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(timeline.main(args, unavailable), 1)
+        self.assertIn("missing page", errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
+
     def test_help_names_the_red_main_record(self):
         with patch("sys.argv", ["pr_timeline.py", "--help"]), contextlib.redirect_stdout(io.StringIO()) as output, \
                 self.assertRaises(SystemExit):
