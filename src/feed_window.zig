@@ -293,7 +293,17 @@ const step_heading_limit = 200;
 const fold_pad: [256]u8 = @splat(' ');
 const marker_cells = 4;
 
-const Copied = struct { at: usize, source: usize, len: usize };
+const Copied = struct {
+    at: usize,
+    source: usize,
+    len: usize,
+
+    fn sourceAt(copy: ?Copied, index: usize) ?usize {
+        const span = copy orelse return null;
+        if (index < span.at or index >= span.at + span.len) return null;
+        return span.source + (index - span.at);
+    }
+};
 
 const FoldLine = struct { doc: FoldDoc, copied: ?Copied = null };
 
@@ -843,7 +853,7 @@ pub const Window = struct {
         pub fn recordPin(self: *const Rows, pinned: *PinnedText, y: usize, position: viewport.Position, cells: []const vaxis.Cell) void {
             if (self.pin.count == 0 or y > self.pin.count) return;
             const entry = self.window.entries[self.index];
-            const row: selecting.RowFor(Document) = .{ .document = &self.window.document, .cells = cells, .line = position.offset };
+            const row: selecting.RowFor(Document) = .{ .document = &self.window.document, .cells = cells, .line = .{ .offset = position.offset } };
             const start = row.spot(0).start - entry.offset;
             if (y == self.pin.count) {
                 pinned.body = @intCast(start);
@@ -1085,9 +1095,9 @@ pub const Window = struct {
         return storage[0..count];
     }
 
-    pub fn selectionLine(self: *const Window, layout: viewport.Layout, position: viewport.Position, presentation: Presentation) usize {
+    pub fn selectionLine(self: *const Window, layout: viewport.Layout, position: viewport.Position, presentation: Presentation) viewport.SelectionLine {
         if (!self.document.tiled(position.offset)) return self.document.selectionLine(layout, position);
-        const point = self.pointAt(position.offset) orelse return position.offset;
+        const point = self.pointAt(position.offset) orelse return .{ .offset = position.offset };
         const entry = self.entries[self.indexOf(point.key).?];
         var inset = layout;
         inset.width -|= self.lineInset(position.offset, layout, presentation);
@@ -1142,18 +1152,23 @@ pub const Window = struct {
         const held = try arena.?.create(Doc);
         held.* = doc;
         const rows = held.printLine(window, top, 0, true, colour, plain, colours);
-        if (copied) |span| self.adopt(window, top, rows, &held.bytes, span);
+        if (copied != null or std.mem.indexOfScalar(u8, held.text(), '\t') != null) self.adopt(window, top, rows, held, copied);
         return rows;
     }
 
-    fn adopt(self: *const Window, window: vaxis.Window, top: i17, rows: u16, line: []const u8, copied: Copied) void {
-        const base = @intFromPtr(line.ptr) + copied.at;
+    fn adopt(self: *const Window, window: vaxis.Window, top: i17, rows: u16, held: anytype, copied: ?Copied) void {
+        const source_bytes = self.document.text();
         var row: i32 = @max(top, 0);
         while (row < @min(@as(i32, top) + rows, window.height)) : (row += 1) for (0..window.width) |col| {
             var cell = window.readCell(@intCast(col), @intCast(row)) orelse continue;
-            const at = @intFromPtr(cell.char.grapheme.ptr);
-            if (cell.char.grapheme.len == 0 or at < base or at >= base + copied.len) continue;
-            cell.char.grapheme = self.document.bytes[copied.source + (at - base) ..][0..cell.char.grapheme.len];
+            const at = held.cellOffset(cell) orelse continue;
+            if (Copied.sourceAt(copied, at)) |source| {
+                if (source_bytes[source] == '\t') {
+                    cell.char = .tab(source_bytes[source..][0..1], source_bytes);
+                } else cell.char.grapheme = source_bytes[source..][0..cell.char.grapheme.len];
+            } else if (held.bytes[at] == '\t') {
+                cell.char = .{};
+            } else continue;
             window.writeCell(@intCast(col), @intCast(row), cell);
         };
     }
@@ -3266,7 +3281,7 @@ test "feed_window pins a later piece of an open tool or message by the lines it 
         const to = TextSpot.point(window.document.lineEnd(window.offsetOf(.{ .key = key, .offset = pin.body.? }).?));
         const normal = window.selection(null, .point(0), null, .point(window.document.length)).?;
         var columns: [30]bool = undefined;
-        const row: selecting.RowFor(@TypeOf(window.document)) = .{ .document = &window.document, .cells = screen.cells[0..30], .line = from.start, .carried = pinned.carried(0) };
+        const row: selecting.RowFor(@TypeOf(window.document)) = .{ .document = &window.document, .cells = screen.cells[0..30], .line = .{ .offset = from.start }, .carried = pinned.carried(0) };
         normal.covered(row, null, &columns);
         try testing.expect(std.mem.indexOfScalar(bool, &columns, true) == null);
         const selected = window.selection(pin, from, null, to).?;

@@ -33,7 +33,10 @@ pub fn Baseline(comptime capacity: usize) type {
 
         pub fn dueKeys(self: *const Self, head: workflow.Digest, coverage: workflow.Coverage, current: []const Attempt, storage: []Key) Error![]const Key {
             if (coverage == .partial) return storage[0..0];
-            const previous = self.forHead(head);
+            return superseded(self.forHead(head), current, storage);
+        }
+
+        pub fn superseded(previous: []const Attempt, current: []const Attempt, storage: []Key) Error![]const Key {
             try validateAdmission(previous, current);
             std.debug.assert(storage.len >= previous.len);
             var len: usize = 0;
