@@ -1714,7 +1714,7 @@ test "a request start reads the first history round from where its caller rememb
 test "a cohort's request starts read together what each reads alone, whatever each member remembers" {
     try store_testing.forEachEngine(struct {
         const Remember = enum { right, stale, from_start, none };
-        const history = 12;
+        const history = 16;
 
         const Memory = struct {
             resume_from: ?historical_domain.Resume,
@@ -1791,7 +1791,7 @@ test "a cohort's request starts read together what each reads alone, whatever ea
                 &.{.right},
                 &.{ .right, .stale },
                 &.{ .from_start, .right, .none },
-                &.{ .from_start, .from_start, .right, .stale },
+                &.{ .from_start, .from_start, .from_start, .right },
             };
             for (cohorts, 0..) |cohort, index| {
                 var memories: [historical_domain.max_starts]Memory = undefined;
