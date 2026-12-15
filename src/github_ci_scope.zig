@@ -218,7 +218,7 @@ test "GitHub CI filters same-head runs for other PRs while a commit observes bot
     const a = storage.allocator();
     const parse = @import("github_target.zig").parse;
     var saved: ?[]const Observation = null;
-    const client = Fixture{ .saved = &saved, .body = "{\"total_count\":2,\"workflow_runs\":[" ++ linkedRun("1", "4") ++ "," ++ linkedRun("2", "3") ++ "]}" };
+    const client = Fixture{ .saved = &saved, .body = comptime "{\"total_count\":2,\"workflow_runs\":[" ++ linkedRun("1", "4") ++ "," ++ linkedRun("2", "3") ++ "]}" };
     const pr = try parse("https://github.com/a/b/pull/3");
     const runs = try observe(a, client, pr, "workflow_run", null);
     try std.testing.expectEqual(1, runs.len);
@@ -253,7 +253,7 @@ test "GitHub CI recovers a superseded PR attempt before the rerun and only once"
     defer storage.deinit();
     const a = storage.allocator();
     const pr = try @import("github_target.zig").parse("https://github.com/a/b/pull/3");
-    const first = linkedRun("2", "3");
+    const first = comptime linkedRun("2", "3");
     const page = "{\"total_count\":1,\"workflow_runs\":[" ++ first ++ "]}";
     const active = try std.mem.replaceOwned(u8, a, page, "\"completed\",\"conclusion\":\"success\"", "\"in_progress\",\"conclusion\":null");
     const initial = try observe(a, Fixture{ .body = active }, pr, "workflow_run", null);
