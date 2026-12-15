@@ -48,6 +48,8 @@ pub const longest_cluster = display_text.longest_cluster;
 
 pub const Position = @import("ViewportPosition.zig");
 
+pub const SelectionLine = struct { offset: usize, blank: bool = false };
+
 pub const Layout = struct {
     width: u16,
     method: gwidth.Method,
@@ -415,9 +417,10 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn cellOffset(self: *const Self, cell: vaxis.Cell) ?usize {
-            const at = @intFromPtr(cell.char.grapheme.ptr);
+            const text_bytes = self.text();
+            const at = @intFromPtr(cell.char.source(text_bytes).ptr);
             const base = @intFromPtr(&self.bytes);
-            if (cell.char.grapheme.len == 0 or at < base or at >= base + self.text().len) return null;
+            if (cell.char.grapheme.len == 0 or at < base or at >= base + text_bytes.len) return null;
             return at - base;
         }
 
@@ -907,7 +910,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 }
                 start = stop;
                 if (count == segments.len) {
-                    result = window.print(segments[0..count], .{ .wrap = wrap, .row_offset = result.row, .col_offset = result.col, .commit = commit });
+                    result = window.print(segments[0..count], .{ .source = self.text(), .wrap = wrap, .row_offset = result.row, .col_offset = result.col, .commit = commit });
                     count = 0;
                     if (result.overflow) return result;
                 }
@@ -916,22 +919,29 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 segments[count] = .{ .text = suffix, .style = plain };
                 count += 1;
             }
-            if (count != 0) result = window.print(segments[0..count], .{ .wrap = wrap, .row_offset = result.row, .col_offset = result.col, .commit = commit });
+            if (count != 0) result = window.print(segments[0..count], .{ .source = self.text(), .wrap = wrap, .row_offset = result.row, .col_offset = result.col, .commit = commit });
             return result;
         }
 
-        pub fn selectionLine(self: *const Self, layout: Layout, position: Position) usize {
+        pub fn selectionLine(self: *const Self, layout: Layout, position: Position) SelectionLine {
             return self.selectionLineWithTiles(layout, position, null);
         }
 
-        pub fn selectionLineWithTiles(self: *const Self, layout: Layout, position: Position, tile_rows: ?u16) usize {
-            if (!styled or position.offset >= self.length) return position.offset;
+        pub fn selectionLineWithTiles(self: *const Self, layout: Layout, position: Position, tile_rows: ?u16) SelectionLine {
+            const line: SelectionLine = .{ .offset = position.offset };
+            if (position.offset >= self.length) return line;
+            if (self.bytes[position.offset] == '\n') return .{
+                .offset = position.offset,
+                .blank = position.row == self.textRow(position.offset, tile_rows orelse self.labelRows(position.offset)),
+            };
+            if (!styled) return line;
             const end = self.lineEnd(position.offset);
             const after = end + @intFromBool(end < self.length);
             var lower = false;
             for (self.styles[position.offset..after]) |value| lower = lower or value & user_end_bit != 0;
             if (after == self.length and self.style & user_message_bit != 0) lower = true;
-            return if (lower and position.row + 1 == self.lineRowsWithSuffix(layout, position.offset, "", tile_rows orelse self.labelRows(position.offset))) end else position.offset;
+            if (lower and position.row + 1 == self.lineRowsWithSuffix(layout, position.offset, "", tile_rows orelse self.labelRows(position.offset))) return .{ .offset = end };
+            return line;
         }
 
         pub fn sentBand(self: *const Self, offset: usize, width: u16) ?Span {

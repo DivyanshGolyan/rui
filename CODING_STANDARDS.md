@@ -20,12 +20,27 @@ When a review finding falls under one of these, the fix names it and corrects ev
 Codex is the code review; request `@codex review for duplicated authority and braided concerns, and against the PR's Summary shape and against the linked issue's goal; group symptoms by owner` when production or operational changes invalidate the previous review.
 [Landing](docs/agents/landing.md#publish-and-merge) owns draft-first publication, clean review evidence and its reuse exceptions.
 The [Code Review Rules](AGENTS.md#code-review-rules) own how it groups and orders its findings; the rules it applies stay here.
-The author's own reviews are design reviews of the approved design, and a redesign when fixes keep producing new findings.
 Reviewers apply the rules below and the [product tenets](docs/verification/gates.md#product-tenets).
-The author fixes each finding at its class, or records in the PR why it stays.
 A person's signoff does not gate landing a green change with a clean review ([Landing](AGENTS.md#landing), [Review evidence](docs/agents/landing.md#review-evidence)).
 
-Review parity and failure paths as well as the diff:
+### Responding to findings
+
+Check the finding against the approved design and the code that owns the behavior.
+Fix the cause across the affected sites or record in the PR why the behavior should stay.
+
+When a later review finds another case, compare it with the earlier one before editing.
+For inline feedback, run `python3 tests/ci/pr_timeline.py --repeat-findings N` with your PR number in place of `N`.
+It links the first two threads on each file that refer to different commits.
+Check for a shared cause even when paths differ. Use the reviews directly for prose feedback or if the lookup fails.
+
+If the cases share an assumption, name it and test it with a failing input and a nearby input that should still work.
+For example, if collapsing a sidebar hides the selected chat, check which chat Enter opens after unpinning or refreshing the list too.
+Prefer an existing owner such as a parser or state transition. If the assumption fails, redesign the rule there and verify both outcomes before the next push.
+Handle independent findings separately.
+
+### What to review
+
+Review parity and failure paths as well as the diff.
 
 - **Intent.** Read the PR Goal and linked issue before the diff; identify drift from the issue, a wrong approach to its goal, and symptom patches where redesign of an earlier finding fits.
 - **Parity.** List what the change re-implements, replaces or drops: each sibling component, previous version and contract line it touches.
@@ -35,6 +50,7 @@ Review parity and failure paths as well as the diff:
   Route each to the main path's failure boundary, or justify it beside the code.
 - **In-flight effects.** Each effect the change emits has one record from emission to a definite answer.
   On every exit (return, error, cancel), the owner reports each still-open record to the caller's failure boundary.
+  For grouped work, verify that a failed member still leaves every committed member's result observable by its caller.
 - **Consumers.** When the change alters a shared value (a label, status text, column, step list, exit convention or file list), search for the old form. A test or fixture that restates it reads it from its owner instead; a consumer that cannot (a skill, helper script or document) changes in the same change.
 - **Runnable instructions.** A command in a skill, doc or script runs as written on the platforms it names: required inputs are supplied, nothing depends on one machine's paths or permissions, and a step that needs a person (such as a hardware check at the Mac) says so.
 - **Tests.** A change to production logic gets one owner test per promise at the lowest level that observes it, and the replaced legacy tests deleted. A new test that names no invariant, checks internals, waits on time or replays one bug is a finding.
