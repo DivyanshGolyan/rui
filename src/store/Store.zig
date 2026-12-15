@@ -3487,13 +3487,13 @@ pub fn commit(self: *Store) !void {
     try write_batch.executeCommit(&executor, self.batch);
 }
 
-pub fn commitsWithWrites(self: *Store) bool {
+pub fn commitsWithWrites(self: *Store, comptime why: enum { asked, committing }) bool {
     const state = self.batch;
     const armed = self.engine.commitArmed();
     if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
     const facts = self.groupFacts();
     const inline_commit = write_batch.commitsWithWrites(state, armed, facts);
-    if (inline_commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(facts, .standalone);
+    if (why == .committing and inline_commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(facts, .standalone);
     return inline_commit;
 }
 
