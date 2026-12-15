@@ -35,9 +35,8 @@ const labels: action_attempt.Labels = .{
 pub const Limits = struct {
     deadline_ms: u64 = 3_600_000,
     pacing: watch.Pacing = .{},
-    request_interval_ms: u64 = 1000,
 
-    pub const loopback: Limits = .{ .pacing = .loopback, .request_interval_ms = 5 };
+    pub const loopback: Limits = .{ .pacing = .loopback };
 };
 
 const step_ms = 30_000;
@@ -56,7 +55,6 @@ const Worker = struct {
     scratch: *retention.Queue = undefined,
     deadline: std.Io.Clock.Timestamp,
     origin: if (test_hooks) ?[]const u8 else void,
-    budget: fetch.Budget,
     graphql_backoff: fetch.SourceBackoff = .{},
     actions_rest_backoff: fetch.SourceBackoff = .{},
     next_source: u8 = 0,
@@ -300,9 +298,9 @@ const Worker = struct {
             const deadline = w.stepDeadline();
             const discussion_window: fetch.DiscussionWindow = if (comparison.hasDiscussionObservation()) .include_terminal else .open_only;
             if (comptime test_hooks) if (w.origin) |origin| {
-                return fetch.fetchForTest(w.allocator, w.io, self.secret, self.login, self.pr, observed_at, deadline, &w.cancel, origin, self.cache, &w.budget, metadata_sets, optional, discussion_window, comparison.attemptBaseline(), &w.graphql_backoff, retry_at);
+                return fetch.fetchForTest(w.allocator, w.io, self.secret, self.login, self.pr, observed_at, deadline, &w.cancel, origin, self.cache, metadata_sets, optional, discussion_window, comparison.attemptBaseline(), &w.graphql_backoff, retry_at);
             };
-            return fetch.fetch(w.allocator, w.io, self.secret, self.login, self.pr, observed_at, deadline, &w.cancel, self.cache, &w.budget, metadata_sets, optional, discussion_window, comparison.attemptBaseline(), &w.graphql_backoff, retry_at);
+            return fetch.fetch(w.allocator, w.io, self.secret, self.login, self.pr, observed_at, deadline, &w.cancel, self.cache, metadata_sets, optional, discussion_window, comparison.attemptBaseline(), &w.graphql_backoff, retry_at);
         }
     };
 
@@ -351,7 +349,6 @@ const Setup = struct {
     gh: []const u8,
     limits: Limits,
     origin: if (test_hooks) ?[]const u8 else void,
-    budget: *pressure.Budget,
 };
 
 const Arguments = struct {
@@ -403,7 +400,6 @@ const Active = struct {
             .account = arguments.account,
             .deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(limit_ms)), .clock = .awake }),
             .origin = setup.origin,
-            .budget = .{ .context = setup.budget, .acquire = pressure.Budget.acquireOpaque, .acquireOptional = pressure.Budget.acquireOptionalOpaque },
         };
         self.worker.scratch = results.retention;
         self.worker.schedule = .init(setup.limits.pacing, self.action());
@@ -503,7 +499,6 @@ pub const Calls = struct {
     environment: ?*const std.process.Environ.Map = null,
     gh: []const u8 = "gh",
     origin: if (test_hooks) ?[]const u8 else void = if (test_hooks) null else {},
-    budget: ?pressure.Budget = null,
 
     pub fn useFixtureOrigin(self: *Calls, fixture: ?[]const u8) void {
         if (comptime test_hooks) if (fixture) |origin| {
@@ -536,13 +531,11 @@ pub const Calls = struct {
             .active => |active| active,
             .answer => |answer| return answer,
         };
-        if (self.budget == null) self.budget = pressure.Budget.initEvery(results.io, @intCast(self.limits.request_interval_ms * std.time.ns_per_ms));
         active.begin(parts, results, .{
             .environment = self.environment,
             .gh = self.gh,
             .limits = self.limits,
             .origin = if (test_hooks) self.origin else {},
-            .budget = &self.budget.?,
         }) catch |err| {
             active.failStart(err);
             active.destroy(results);
@@ -1242,7 +1235,6 @@ test "PRW-81 a cancelled worker holds no Resolution and a finished one always do
         .account = try .from("alice"),
         .deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).addDuration(.{ .raw = .fromSeconds(60), .clock = .awake }),
         .origin = if (test_hooks) null else {},
-        .budget = undefined,
     };
     try std.testing.expect(worker.state() == .running);
     worker.requestCancel();

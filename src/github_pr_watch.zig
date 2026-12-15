@@ -268,9 +268,8 @@ pub const Pacing = struct {
     poll_ms: u64 = 60_000,
     poll_jitter_ms: u64 = 5000,
     second_ms: u64 = 1000,
-    budget_wait_ms: u64 = 40_000,
 
-    pub const loopback: Pacing = .{ .poll_ms = 100, .poll_jitter_ms = 10, .second_ms = 10, .budget_wait_ms = 300 };
+    pub const loopback: Pacing = .{ .poll_ms = 100, .poll_jitter_ms = 10, .second_ms = 10 };
 };
 
 pub const Watch = struct {
@@ -354,7 +353,6 @@ pub const Watch = struct {
     pub const Fault = enum {
         revoked,
         inaccessible,
-        budget_exhausted,
         rate_limited,
         transient,
 
@@ -363,7 +361,6 @@ pub const Watch = struct {
                 error.Cancelled => error.Cancelled,
                 error.AuthenticationFailed, error.IdentityMismatch => .revoked,
                 error.AccessDenied => .inaccessible,
-                error.RequestBudgetExhausted => .budget_exhausted,
                 error.RateLimited => .rate_limited,
                 else => .transient,
             };
@@ -820,7 +817,6 @@ pub const Schedule = struct {
         switch (fault) {
             .revoked => return self.finish(.{ .outcome = .revoked }),
             .inaccessible => return self.finish(.{ .outcome = .pr_inaccessible }),
-            .budget_exhausted => return .{ .wait_ms = self.pacing.budget_wait_ms + self.jitter(self.pacing.budget_wait_ms) },
             .rate_limited, .transient => {
                 self.failures +|= 1;
                 const limited = fault == .rate_limited;
@@ -1050,7 +1046,6 @@ test "a failed poll names its fault: rejected credentials are revoked, a denied 
         .{ .err = error.AuthenticationFailed, .fault = .revoked },
         .{ .err = error.IdentityMismatch, .fault = .revoked },
         .{ .err = error.AccessDenied, .fault = .inaccessible },
-        .{ .err = error.RequestBudgetExhausted, .fault = .budget_exhausted },
         .{ .err = error.RateLimited, .fault = .rate_limited },
         .{ .err = error.RequestFailed, .fault = .transient },
         .{ .err = error.InvalidPage, .fault = .transient },
