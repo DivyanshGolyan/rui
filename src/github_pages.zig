@@ -57,3 +57,76 @@ pub const Pages = struct {
         return rows;
     }
 };
+
+const Fixture = struct {
+    body: Text = "[]",
+    header: ?Text = null,
+    metadata: ?Text = null,
+    status: u16 = 200,
+
+    const path = "/repos/a/b/issues";
+    const named = "<https://api.github.com/repos/a/b/issues?per_page=100&page=2>; rel=\"next\"";
+    const numeric = "<https://api.github.com/repositories/44/issues?per_page=100&page=2>; rel=\"next\"";
+
+    fn pages(a: Allocator) !Pages {
+        return Pages.init(a, try @import("github_target.zig").parse("https://github.com/a/b"), path);
+    }
+
+    fn get(self: Fixture, a: Allocator, endpoint: transport.Endpoint) !transport.Response {
+        if (std.mem.eql(u8, endpoint.resource, "/repos/a/b")) {
+            return .{ .status = 200, .body = try a.dupe(u8, self.metadata orelse return error.UnexpectedLookup) };
+        }
+        if (!std.mem.startsWith(u8, endpoint.resource, path ++ "?per_page=100&page=")) return error.UnexpectedPath;
+        return .{ .status = self.status, .body = try a.dupe(u8, self.body), .link = if (self.header) |h| try a.dupe(u8, h) else null };
+    }
+};
+
+test "GitHub pages validate numeric aliases and retain decoded strings after wiping responses" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    for ([_]Fixture{
+        .{ .body = "[\"first\"]", .header = Fixture.named },
+        .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"A/B\"}" },
+    }) |client| {
+        var pages = try Fixture.pages(a);
+        const rows = (try pages.next(Text, client)).?;
+        try std.testing.expectEqualStrings("first", rows[0]);
+        try std.testing.expectEqual(0, (try pages.next(Text, Fixture{})).?.len);
+        try std.testing.expect(try pages.next(Text, Fixture{}) == null);
+    }
+    var pages = try Fixture.pages(a);
+    var client = Fixture{ .body = "[1]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"a/c\"}" };
+    try std.testing.expectError(invalid, pages.next(u8, client));
+    client.metadata = "{\"id\":43,\"full_name\":\"a/b\"}";
+    try std.testing.expectError(error.InvalidLink, pages.next(u8, client));
+}
+
+test "GitHub pages distinguish empty, full, oversized and incomplete lists" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const data: [link.page_size + 1]u8 = @splat(1);
+    const full = try std.json.Stringify.valueAlloc(a, data[0..link.page_size], .{ .emit_strings_as_arrays = true });
+    const large = try std.json.Stringify.valueAlloc(a, &data, .{ .emit_strings_as_arrays = true });
+    for ([_]?Text{ null, Fixture.named }) |header| {
+        var pages = try Fixture.pages(a);
+        try std.testing.expectError(invalid, pages.next(u8, Fixture{ .body = large, .header = header }));
+        try std.testing.expectEqual(link.page_size, (try pages.next(u8, Fixture{ .body = full, .header = header })).?.len);
+        try std.testing.expectEqual(0, (try pages.next(u8, Fixture{})).?.len);
+        try std.testing.expect(try pages.next(u8, Fixture{}) == null);
+    }
+    var pages = try Fixture.pages(a);
+    try std.testing.expectError(invalid, pages.next(u8, Fixture{ .header = Fixture.named }));
+    for (0..watch.observation_page_limit) |_| _ = try pages.next(u8, Fixture{ .body = full });
+    try std.testing.expectError(error.IncompleteObservation, pages.next(u8, Fixture{}));
+}
+
+test "GitHub pages reject HTTP failures and malformed JSON without advancing" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    var pages = try Fixture.pages(storage.allocator());
+    try std.testing.expectError(error.RateLimited, pages.next(u8, Fixture{ .status = 429 }));
+    try std.testing.expectError(invalid, pages.next(u8, Fixture{ .body = "[" }));
+    try std.testing.expectEqual(1, (try pages.next(u8, Fixture{ .body = "[1]", .header = Fixture.named })).?.len);
+}
