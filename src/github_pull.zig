@@ -119,11 +119,27 @@ fn pull(arena: Allocator, client: anytype, target: Target) ![]const Observation 
     var edited = try summary(arena, raw, status);
     var it = metadata.object.iterator();
     while (it.next()) |entry| try edited.object.put(arena, entry.key_ptr.*, entry.value_ptr.*);
-    const result = try arena.alloc(Observation, 3);
-    result[0] = try action(arena, item, "synchronize", "head", try field(item, "head"));
-    result[1] = try action(arena, item, if (status.lifecycle == .draft) "converted_to_draft" else "ready_for_review", "draft", try field(item, "draft"));
-    result[2] = try action(arena, edited, "edited", "metadata", metadata);
-    return result;
+    var result: std.ArrayList(Observation) = .empty;
+    try result.ensureTotalCapacityPrecise(arena, 3);
+    try headAndDraft(arena, &result, item, null);
+    try result.append(arena, try action(arena, edited, "edited", "metadata", metadata));
+    return result.items;
+}
+
+pub fn headAndDraft(arena: Allocator, result: *std.ArrayList(Observation), item: Value, previous_child: ?Value) !void {
+    const head = try field(item, "head");
+    const draft = try boolean(item, "draft");
+    const start = result.items.len;
+    if (previous_child == null or !std.mem.eql(u8, try text(head, "sha"), try text(try field(previous_child.?, "head"), "sha"))) {
+        try result.append(arena, try action(arena, item, "synchronize", "head", head));
+    }
+    if (previous_child == null or draft != try boolean(previous_child.?, "draft")) {
+        try result.append(arena, try action(arena, item, if (draft) "converted_to_draft" else "ready_for_review", "draft", .{ .bool = draft }));
+    }
+    if (previous_child != null) {
+        const number = (try field(item, "number")).integer;
+        for (result.items[start..]) |*change| change.identity = try std.fmt.allocPrint(arena, "pull_request/{d}/{s}", .{ number, change.identity });
+    }
 }
 
 pub fn queue(arena: Allocator, client: anytype, target: Target, previous: ?[]const Observation) ![]const Observation {

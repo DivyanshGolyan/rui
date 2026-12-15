@@ -145,53 +145,65 @@ fn repository(source: Source, client: anytype, comptime T: type) ![]const Observ
     const path = try fmt(arena, "{s}/{s}?state=all&sort=created&direction=desc", .{ source.base, if (T == Pull) "pulls" else "issues" });
     var pages = try Pages.init(arena, source.target, path);
     var result: std.ArrayList(Observation) = .empty;
-    var known: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var known: std.AutoHashMapUnmanaged(u64, Observation) = .empty;
+    var oldest: u64 = std.math.maxInt(u64);
     var newest: u64 = 0;
     var checkpoint: ?Observation = null;
     for (source.previous orelse &.{}) |old| {
         const entity = old.payload.object.get(if (T == Pull) "pull_request" else "issue").?;
         const number: u64 = @intCast(entity.object.get("number").?.integer);
-        try known.put(arena, number, {});
+        if (known.contains(number)) continue;
+        try known.put(arena, number, old);
+        oldest = @min(oldest, number);
         if (number > newest) {
             newest = number;
             checkpoint = old;
         }
     }
     while (try pages.next(T, client)) |rows| {
-        var reached_prior = false;
+        var reached_oldest = false;
         for (rows) |row| {
             if (T == Issue and row.pull_request != null) continue;
             if (row.number == 0 or !std.ascii.eqlIgnoreCase(row.html_url, try source.parentUrl(row.number, T == Pull))) return invalid;
-            if (row.number <= newest) {
-                reached_prior = true;
-                if (!known.contains(row.number)) continue;
-            }
+            if (newest != 0 and row.number <= oldest) reached_oldest = true;
+            const previous = known.get(row.number);
+            if (row.number <= newest and previous == null) continue;
             if (row.number >= newest) checkpoint = null;
-            const item = if (T == Issue) try source.issueItem(row, false) else try pullItem(source, row);
-            try result.append(arena, item);
+            if (T == Issue) {
+                try result.append(arena, try source.issueItem(row, false));
+            } else {
+                try pullItems(source, &result, row, previous);
+            }
         }
-        if (reached_prior or (source.previous == null and result.items.len > 0)) break;
+        if (reached_oldest or (source.previous == null and result.items.len > 0)) break;
     }
     if (checkpoint) |old| try result.append(arena, old);
     return result.items;
 }
 
-fn pullItem(source: Source, pull: Pull) !Observation {
+fn pullItems(source: Source, result: *std.ArrayList(Observation), pull: Pull, previous: ?Observation) !void {
     const closed = eql(pull.state, "closed");
     if (!closed and !eql(pull.state, "open")) return invalid;
     const action: Text = if (closed) "closed" else "opened";
-    return .{
-        .identity = try fmt(source.arena, "pull_request/{d}", .{pull.number}),
+    const arena = source.arena;
+    const data = try payload(arena, .{ .event = source.event, .action = action, .pull_request = .{
+        .number = pull.number,
+        .html_url = pull.html_url,
+        .title = pull.title,
+        .merged = pull.merged_at != null,
+        .draft = pull.draft,
+        .head = pull.head,
+    } });
+    try result.append(arena, .{
+        .identity = try fmt(arena, "pull_request/{d}", .{pull.number}),
         .on_change = if (closed) "closed" else "edited",
-        .payload = try payload(source.arena, .{ .event = source.event, .action = action, .pull_request = .{
-            .number = pull.number,
-            .html_url = pull.html_url,
-            .title = pull.title,
-            .merged = pull.merged_at != null,
-            .draft = pull.draft,
-            .head = pull.head,
-        } }),
-    };
+        .comparison = try payload(arena, .{ .state = pull.state, .title = pull.title }),
+        .payload = data,
+    });
+    if (!closed and previous != null) {
+        const old = previous.?.payload.object.get("pull_request").?;
+        try @import("github_pull.zig").headAndDraft(arena, result, data.object.get("pull_request").?, old);
+    }
 }
 
 const Actor = struct { login: Text, type: Text };
