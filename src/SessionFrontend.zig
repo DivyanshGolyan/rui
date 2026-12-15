@@ -3891,9 +3891,10 @@ fn awakeNs(self: *const Self) @FieldType(FeedPolicy.State, "now_ns") {
 
 fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) FeedPolicy.State {
     const screen = self.screen;
+    const pacing: feed_reads.Pacing = if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own;
     return .{
         .now_ns = now_ns,
-        .scan_due_ns = self.pace.due(if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own),
+        .scan_due_ns = self.pace.due(pacing, self.tools.shown()),
         .opening = self.reading.opening.presentation(),
         .opening_before = self.reading.opening.before(),
         .opening_epoch = self.reading.opening.epoch,
@@ -4889,7 +4890,16 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
         self.live.calls = adopted.calls;
         const cursor = adopted.cursor;
         self.after_upgrade.update(.read_landed);
-        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.shown() } });
+        self.pace.update(.{ .landed = .{
+            .asked = request.feed_page.?,
+            .position = cursor.position,
+            .ordinal = cursor.ordinal,
+            .end = cursor.end,
+            .now_ns = self.awakeNs(),
+            .status_owed = self.panel.statusRead().owed,
+            .tools_shown = self.tools.shown(),
+            .tools_received = adopted.tools != null,
+        } });
         self.reading.opening.landed(read, self.pace.scanCycle());
     }
     if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
@@ -9371,6 +9381,48 @@ const ChatLink = struct {
         return lent;
     }
 };
+
+test "running tools leave time for permissions and viewport history between refreshes" {
+    for ([_]bool{ false, true }) |linked| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const self = &fixture.held.self;
+        var link: ChatLink = .{};
+        if (linked) self.lender = link.lender();
+        try fixture.longPage(.opening, 100);
+        _ = try fixture.held.draw();
+        try self.scroll(false, 200);
+
+        _ = self.freeze(.activity);
+        self.tool_rows.add(.{ .action = 7, .words = try .from("Watch"), .line = .{}, .since = 1 });
+        try self.toolsEvent(.open);
+        try self.applyReader(.complete);
+        try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
+
+        const scan = self.freeze(.activity);
+        try std.testing.expect(scan.request.read_tools);
+        scan.result.tools = self.tool_rows;
+        scan.result.work.work.first_action = 1;
+        try self.applyReader(.complete);
+        try std.testing.expectEqual(feed_reads.Read.permission, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
+
+        const permission = self.freeze(.permission);
+        permission.result.tools = self.tool_rows;
+        try self.applyReader(.complete);
+        const due = self.pace.next_ns;
+        try std.testing.expectEqual(feed_reads.Read.fill_above, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
+        try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedStateAt(due), .defer_margin).?);
+        if (linked) {
+            link.owed = .{ .slot = .target0, .epoch = 2 };
+            try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
+            link.owed = null;
+            self.freeze(.activity).result.tools = .{};
+            try self.applyReader(.complete);
+            try std.testing.expect(!self.tools.shown());
+            try std.testing.expectEqual(feed_reads.Read.fill_above, FeedPolicy.nextRead(self.feedStateAt(self.pace.next_ns), .defer_margin).?);
+        }
+    }
+}
 
 test "a scan answers the read host_link owes only if it started after host_link asked and is no catch-up page, a departing chat drops it, and the next scan waits for host_link while it reads" {
     const fixture = try FeedFixture.create();
