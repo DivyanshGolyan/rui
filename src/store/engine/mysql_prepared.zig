@@ -4,13 +4,12 @@ const literal = @import("../mysql_literal.zig");
 const schema = @import("../schema.zig");
 const Connection = @import("../wire/mysql_connection.zig").Connection;
 
-// MySQL: planning a statement costs about the tables it references, not its length (measured 12-14 on every
-// plain read of a 100-agent run: reads of 4 or more tables ran 46-253 us faster prepared, single-table reads
-// flat or slower, a 1.2 KB single-table read included).
-const min_table_references = 4;
+// MySQL: parsing and optimizing a statement costs about its text length, and a small read gains nothing
+// from preparing (experiment 12-14: a 1.2 KB read ran flat, reads of 2 KB and up 35-55% faster).
+const min_text_bytes = 2048;
 
 pub fn eligible(comptime S: type) bool {
-    return S.kind == .read and tableReferences(S.mysql) >= min_table_references;
+    return S.kind == .read and textLength(S.mysql) >= min_text_bytes;
 }
 
 pub const Node = struct {
@@ -156,25 +155,10 @@ fn variableLength(number: u16) usize {
     return "@r".len + std.fmt.count("{d}", .{number});
 }
 
-fn tableReferences(comptime template: rsql.Template) usize {
-    @setEvalBranchQuota(10_000_000);
-    var count: usize = 0;
-    for (template.parts) |part| {
-        var in_literal = false;
-        for (part, 0..) |char, at| {
-            if (char == '\'') in_literal = !in_literal;
-            if (in_literal or (at != 0 and isWord(part[at - 1]))) continue;
-            for ([_][]const u8{ "FROM ", "JOIN " }) |keyword| {
-                const rest = part[at..];
-                if (rest.len > keyword.len and std.ascii.startsWithIgnoreCase(rest, keyword) and isWord(rest[keyword.len])) count += 1;
-            }
-        }
-    }
-    return count;
-}
-
-fn isWord(char: u8) bool {
-    return std.ascii.isAlphanumeric(char) or char == '_';
+fn textLength(comptime template: rsql.Template) usize {
+    var total: usize = 0;
+    for (template.parts) |part| total += part.len;
+    return total;
 }
 
 fn nameOf(comptime text: []const u8) []const u8 {
@@ -230,7 +214,7 @@ fn join(comptime pieces: []const []const u8) []const u8 {
 }
 
 test "a prepared read keeps each literal's meaning in its placeholder, quotes its text once, and counts as prepared only once its PREPARE is sent" {
-    const filler = " JOIN u ON 1 JOIN v ON 1 JOIN w ON 1";
+    const filler = "/*" ++ &@as([min_text_bytes]u8, @splat('x')) ++ "*/";
     const S = struct {
         pub const kind: rsql.StatementKind = .read;
         pub const Args = struct { name: []const u8, digest: [2]u8, id: u64, exact: []const u8 };
@@ -282,25 +266,4 @@ test "a connection opened on one thread and reconnected on another never reuses 
     }.run, .{&reconnected});
     thread.join();
     try std.testing.expect(reconnected != opened and reconnected != 0);
-}
-
-test "a read is prepared once it references four tables, however long or short its text" {
-    const Case = struct { sql: []const u8, tables: usize };
-    const long_single = "SELECT /*" ++ &@as([4096]u8, @splat('x')) ++ "*/ a FROM t WHERE b=1";
-    inline for ([_]Case{
-        .{ .sql = "SELECT a FROM t JOIN u ON 1 LEFT JOIN v ON 1 JOIN w ON 1", .tables = 4 },
-        .{ .sql = "select a from t join u on 1", .tables = 2 },
-        .{ .sql = "SELECT (SELECT x FROM u) FROM t WHERE EXISTS(SELECT 1 FROM v)", .tables = 3 },
-        .{ .sql = "SELECT a FROM (SELECT b FROM t) d JOIN JSON_TABLE(?k,'$[*]' COLUMNS(i INT PATH '$')) k ON 1", .tables = 2 },
-        .{ .sql = "SELECT 'FROM t JOIN u' AS label, a.xFROM_t FROM t", .tables = 1 },
-        .{ .sql = long_single, .tables = 1 },
-    }) |case| {
-        const template: rsql.Template = .{ .parts = &.{case.sql}, .slots = &.{} };
-        try std.testing.expectEqual(case.tables, comptime tableReferences(template));
-        const S = struct {
-            pub const kind: rsql.StatementKind = .read;
-            pub const mysql = template;
-        };
-        try std.testing.expectEqual(case.tables >= min_table_references, comptime eligible(S));
-    }
 }
