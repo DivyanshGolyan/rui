@@ -1,5 +1,6 @@
 test {
     _ = @import("github_ci.zig");
+    _ = @import("github_ci_scope.zig");
     _ = @import("github_delivery.zig");
     _ = @import("github_observation_fetch.zig");
     _ = @import("effort_facts.zig");
