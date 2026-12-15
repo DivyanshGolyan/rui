@@ -1,0 +1,5 @@
+{ fresh: true, posts: '', disk: true, session: 'pe39jb' }
+Reached fixture with relay offline
+{ fresh: false, posts: '', disk: true, session: 'pe39jb' }
+preserved, network restored {"bugs":{"url":"https://github.com/jonschlinkert/is-number/issues"},"dist":
+PASS

@@ -1,0 +1,44 @@
+[net] wisp connected: ws://127.0.0.1:18502/wisp/ (handshake 47 ms, buffer 64 packets)
+[net] tcp 198.18.0.1:443: wisp: blocked by the proxy
+[net] tcp 198.18.0.1:443: wisp: blocked by the proxy
+[net] tcp 198.18.0.2:443: wisp: blocked by the proxy
+trial [
+  'Explore Rui and invite me to ask a question.',
+  '✓ Explore Rui source',
+  'Rui runs your work in a Host and saves it in a Store.',
+  'What would you like to explore?',
+  'Trial check',
+  '× Out of quota · Settings · ctrl+r retries',
+  '╭───────────────────────────────────────── Explore Rui ─╮',
+  '│                                                       │',
+  '╰─ gateway · model-a · low ─────────────────────────────╯'
+]
+requests 0 0 "quota\n" ""
+registry 0 10700 "{\n  \"name\": \"is-number\",\n  \"description\": \"Returns true if a number or string value is a finite number. Useful for regex matches, parsing, user input, etc.\",\n" ""
+github 0 10694 "HTTP/2 200 \r\ndate: Tue, 15 Dec 2026 18:35:52 GMT\r\n" ""
+git install 0 28768159 "git version 2.47.3\n" ""
+clone 0 7097 "Hello World!\n" "Cloning into '/tmp/hello'...\n"
+[net] tcp 198.18.0.3:443: wisp: throttled
+busy 35 0 "" "curl: (35) Send failure: Connection reset by peer\n"
+retry 0 10700 "{\n  \"name\": \"is-number\",\n  \"description\": \"Returns true if a number or string value is a finite number. Useful for regex matches, parsing, user input, etc.\",\n" ""
+[net] wisp connection closed
+[net] tcp 198.18.0.5:443: wisp connection closed
+[net] tcp 198.18.0.3:443: wisp connection closed
+[net] wisp server ws://127.0.0.1:18502/wisp/ unavailable; guest network offline
+[net] tcp connect 198.18.0.3:443: wisp server unavailable
+outage 7 0 "" "curl: (7) Failed to connect to registry.npmjs.org port 443 after 7 ms: Could not connect to server\n"
+local during outage 0 0 "offline\n" ""
+[net] wisp connected: ws://127.0.0.1:18502/wisp/ (handshake 5 ms, buffer 64 packets)
+reconnect 0 10697 "{\n  \"name\": \"is-number\",\n  \"description\": \"Returns true if a number or string value is a finite number. Useful for regex matches, parsing, user input, etc.\",\n" ""
+still here 0 0 "quota\n" ""
+pass
+{
+  mode: 'open',
+  up: 14558,
+  down: 28803489,
+  streams: 7,
+  refused: 4,
+  hosts: { 'registry.npmjs.org': 3, 'github.com': 2, 'deb.debian.org': 2 },
+  connections: 2
+}
+[net] wisp connection closed
