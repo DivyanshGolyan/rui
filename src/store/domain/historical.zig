@@ -1779,14 +1779,7 @@ fn startScanSql() []const u8 {
         "ORDER BY 1,2,3,24 " ++ start_scan_limit;
 }
 
-const start_scan = rsql.Read(.{
-    .loop_debt = true,
-    .sql = startScanSql(),
-    .Args = rsql.RowListOf(struct { slot: u64, operation: u64, after: u64, floor: u64, first_message: u64, base: u64, anchor: u64, empty_digest: [32]u8 }, max_starts),
-    .Row = WithBoundary(struct { slot: u64 }, EntryRow),
-    .cardinality = .each,
-    .compound = true,
-});
+const start_scan = HistoricalEntries(.start);
 
 const result_entry_kind = 8;
 const page_and_results_limit = std.fmt.comptimePrint("LIMIT {d}", .{entry_batch + result_batch});
@@ -1807,14 +1800,27 @@ const result_rows_sql = std.fmt.comptimePrint("SELECT page_result.result_positio
     "JOIN conversation_entry item @index(conversation_entry_item) ON item.source_operation_id=source.operation_id AND item.source_item_ordinal=page_result.result_ordinal " ++
     groupResultJoins("content");
 
-const historical_entries = rsql.Read(.{
-    .loop_debt = true,
-    .sql = entriesSql(),
-    .Args = struct { operation: u64, after: u64, floor: u64, first_message: u64, base: u64, anchor: u64, empty_digest: [32]u8 },
-    .Row = EntryRow,
-    .cardinality = .each,
-    .compound = true,
-});
+const historical_entries = HistoricalEntries(.seek);
+
+fn HistoricalEntries(comptime scan: enum { seek, start }) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = switch (scan) {
+            .seek => entriesSql(),
+            .start => startScanSql(),
+        },
+        .Args = switch (scan) {
+            .seek => struct { operation: u64, after: u64, floor: u64, first_message: u64, base: u64, anchor: u64, empty_digest: [32]u8 },
+            .start => rsql.RowListOf(struct { slot: u64, operation: u64, after: u64, floor: u64, first_message: u64, base: u64, anchor: u64, empty_digest: [32]u8 }, max_starts),
+        },
+        .Row = switch (scan) {
+            .seek => EntryRow,
+            .start => WithBoundary(struct { slot: u64 }, EntryRow),
+        },
+        .cardinality = .each,
+        .compound = true,
+    });
+}
 
 const EntryRow = struct {
     session_position: rsql.Positive,
