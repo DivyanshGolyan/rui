@@ -3239,7 +3239,7 @@ test "model admission oracle deepens a failed compaction beside a continuation a
     }.run);
 }
 
-test "retry admission takes the same due calls from the ready set and from the survey, oldest first, skipping running ones" {
+test "retry admission takes the same due calls from the ready set and from the survey, oldest call first, skipping running ones" {
     try store_testing.forEachEngine(struct {
         fn run(store_case: *store_testing.Case) !void {
             for ([_]bool{ false, true }) |cold| {
@@ -3299,7 +3299,7 @@ test "retry admission takes the same due calls from the ready set and from the s
                     admitted[index] = true;
                     try std.testing.expectEqual(@as(u64, 2), admission.permit.binding.attempt_ordinal);
                 }
-                if (!cold) try std.testing.expectEqual(operations[2], out[0].permit.binding.operation_id);
+                try std.testing.expectEqual(operations[2], out[0].permit.binding.operation_id);
                 for (out[0..first]) |admission| held.add(admission.permit.binding.operation_id);
                 running.maximum_exclusions = held.len;
                 try std.testing.expect(!admitted[0] and !admitted[1] and !admitted[3]);

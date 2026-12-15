@@ -212,9 +212,9 @@ pub const ReadySet = struct {
         if (limit == 0) return into[0..0];
         for (set.retries.slice()) |waiting| {
             if (waiting.due_at_ms > now_ms or !admits(admitted, waiting.provider) or running.contains(waiting.operation)) continue;
-            if (taken == limit and !dueBefore(waiting, due[taken - 1])) continue;
+            if (taken == limit and !olderCall(waiting, due[taken - 1])) continue;
             var at = @min(taken, limit - 1);
-            while (at > 0 and dueBefore(waiting, due[at - 1])) : (at -= 1) due[at] = due[at - 1];
+            while (at > 0 and olderCall(waiting, due[at - 1])) : (at -= 1) due[at] = due[at - 1];
             due[at] = waiting;
             if (taken < limit) taken += 1;
         }
@@ -351,9 +351,8 @@ fn admits(admitted: Providers, provider: ?Bucket) bool {
     return if (provider) |bucket| admitted.isSet(bucket) else false;
 }
 
-fn dueBefore(a: Waiting, b: Waiting) bool {
-    if (a.due_at_ms != b.due_at_ms) return a.due_at_ms < b.due_at_ms;
-    return std.mem.order(u8, &a.session, &b.session) == .lt;
+fn olderCall(a: Waiting, b: Waiting) bool {
+    return a.operation < b.operation;
 }
 
 const WaitingChange = struct {
@@ -653,7 +652,7 @@ const Model = struct {
             for (0..session_count) |index| {
                 const waiting = model.waitingAt(index) orelse continue;
                 if (taken_rows[index] or waiting.due_at_ms > now_ms or !admits(admitted, waiting.provider) or running.contains(waiting.operation)) continue;
-                if (best == null or dueBefore(waiting, model.waitingAt(best.?).?)) best = index;
+                if (best == null or olderCall(waiting, model.waitingAt(best.?).?)) best = index;
             }
             const index = best orelse break;
             taken_rows[index] = true;
