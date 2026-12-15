@@ -57,7 +57,10 @@ CONSTANTS
     BreakLockWait,      \* reclaim reads commit_seq without waiting for GET_LOCK
     BreakSettleEpoch,   \* settleLostCommit ignores a changed epoch
     BreakGroupArm,      \* a group stays armed after it outlives its drain
-    BreakRedoCheck      \* a lost group COMMIT is redone without settling it
+    BreakRedoCheck,     \* a lost group COMMIT is redone without settling it
+    GuardsInSql,        \* a lone Access's row-count guards run inside its whole
+                        \* message, before the fence, so its COMMIT can ride it
+    BreakGuardRollback  \* a refused whole message is answered without ROLLBACK
 
 None == 0
 Hosts == {"A", "B"}
@@ -92,7 +95,7 @@ vars == <<dbEpoch, dbSeq, log, lock, sess, nextSid, owner, pc, mode, epoch,
 Sids == 1..MaxSessions
 NoTxn == [open |-> FALSE, row |-> FALSE, h |-> "none", e |-> 0, from |-> 0, to |-> 0]
 NoMsg == [k |-> "none", f |-> 0, t |-> 0, e |-> 0, c |-> 0, h |-> "none"]
-Outcomes == {"none", "saved", "notSaved", "unknown"}
+Outcomes == {"none", "saved", "notSaved", "refused", "unknown"}
 MaxWork == CHOOSE n \in {Work[h] : h \in Hosts} : \A h \in Hosts : Work[h] <= n
 
 Init ==
@@ -259,6 +262,15 @@ ServerRuns(s) ==
             [] m.k = "writes" /\ t.open ->
                  /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "ok", ![s].txn.to = m.t]
                  /\ UNCHANGED <<dbSeq, log>>
+            [] m.k = "rollback" ->
+                 /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "ok", ![s].txn = NoTxn]
+                 /\ UNCHANGED <<dbSeq, log>>
+            [] m.k = "whole" /\ t.open ->
+                 \* START TRANSACTION commits an open transaction implicitly,
+                 \* with no fence: what a missing ROLLBACK leaves behind.
+                 /\ sess' = [sess EXCEPT ![s].txn = NoTxn]
+                 /\ log' = LogGroup(log, t.h, t.from, t.to, t.e, dbEpoch)
+                 /\ UNCHANGED dbSeq
             [] m.k = "whole" \/ (m.k = "commit" /\ t.open) ->
                  /\ ~RowHeld(s)
                  /\ IF fenceHolds
@@ -274,6 +286,49 @@ ServerRuns(s) ==
                  /\ UNCHANGED <<dbSeq, log>>
        /\ UNCHANGED <<dbEpoch, lock, nextSid, owner, pc, mode, epoch, seq, conn,
                       held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
+
+(* With GuardsInSql, a whole message's row-count guard may fail inside it,  *)
+(* before the fence: its writes stay open and uncommitted, and the fence   *)
+(* and COMMIT after it never run. The Host must ROLLBACK before it sends   *)
+(* anything else on that session.                                          *)
+ServerRefuses(s) ==
+    LET m == sess[s].msg
+    IN /\ GuardsInSql /\ sess[s].alive /\ m.k = "whole" /\ ~sess[s].txn.open
+       /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "refused",
+                       ![s].txn = [open |-> TRUE, row |-> FALSE, h |-> m.h, e |-> m.e,
+                                   from |-> m.f, to |-> m.t]]
+       /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, pc, mode, epoch, seq, conn,
+                      held, batch, gfrom, gto, outlived, rerun, outcome, losses>>
+
+(* The guard's refusal arrives. The Host sends ROLLBACK alone and answers   *)
+(* only once it is done; BreakGuardRollback answers at once.               *)
+HostGuardRefused(h) ==
+    /\ pc[h] = "committing" /\ conn[h] # None /\ sess[conn[h]].reply = "refused"
+    /\ IF BreakGuardRollback
+       THEN /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
+            /\ TellGroup(h, "refused")
+            /\ gfrom' = [gfrom EXCEPT ![h] = None]
+            /\ gto' = [gto EXCEPT ![h] = None]
+            /\ pc' = [pc EXCEPT ![h] = "ready"]
+       ELSE /\ sess' = [sess EXCEPT ![conn[h]].reply = "none",
+                           ![conn[h]].msg = [k |-> "rollback", f |-> None, t |-> None,
+                                             e |-> epoch[h], c |-> seq[h], h |-> h]]
+            /\ pc' = [pc EXCEPT ![h] = "rollingBack"]
+            /\ UNCHANGED <<outcome, gfrom, gto>>
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
+                   held, batch, outlived, rerun, losses>>
+
+(* ROLLBACK's OK: nothing of the refused Access is saved, and the session  *)
+(* holds no transaction.                                                   *)
+HostRolledBack(h) ==
+    /\ pc[h] = "rollingBack" /\ conn[h] # None /\ sess[conn[h]].reply = "ok"
+    /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
+    /\ TellGroup(h, "refused")
+    /\ gfrom' = [gfrom EXCEPT ![h] = None]
+    /\ gto' = [gto EXCEPT ![h] = None]
+    /\ pc' = [pc EXCEPT ![h] = "ready"]
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
+                   held, batch, outlived, rerun, losses>>
 
 (* The server ends a session no Host reads: its open transaction rolls      *)
 (* back, an unrun message is dropped and GET_LOCK frees.                    *)
@@ -327,7 +382,7 @@ HostLosesConnection(h) ==
           /\ pc' = [pc EXCEPT ![h] = "reconnect"]
           /\ mode' = [mode EXCEPT ![h] = "settle"]
           /\ UNCHANGED outcome
-       \/ /\ pc[h] \in {"ready", "writing"}
+       \/ /\ pc[h] \in {"ready", "writing", "rollingBack"}
           /\ \/ gfrom[h] # None
              \/ batch[h] <= Work[h]
           /\ pc' = [pc EXCEPT ![h] = "reconnect"]
@@ -458,7 +513,8 @@ Next ==
           \/ HostCommitted(h) \/ HostFenceFailed(h) \/ HostLosesConnection(h)
           \/ HostReclaimReads(h) \/ HostReclaimsLock(h) \/ HostLockTimesOut(h)
           \/ HostLosesReclaim(h) \/ HostCloses(h)
-    \/ \E s \in Sids : ServerRuns(s) \/ ServerEndsSession(s)
+          \/ HostGuardRefused(h) \/ HostRolledBack(h)
+    \/ \E s \in Sids : ServerRuns(s) \/ ServerRefuses(s) \/ ServerEndsSession(s)
     \/ ServerForgetsLock
     \/ Finished
 
@@ -494,11 +550,16 @@ RerunOnlyUnsaved ==
         (rerun[h] /\ pc[h] = "ready" /\ gfrom[h] # None)
             => \A b \in gfrom[h]..gto[h] : ~InLog(h, b)
 
-\* A Host's saved Accesses are a prefix of its work: a group never lands later
-\* Accesses while losing earlier ones whose callers it already answered.
+\* A Host's saved Accesses are a prefix of its work, apart from Accesses a
+\* guard refused: a group never lands later Accesses while losing earlier ones
+\* whose callers it already answered.
 NoGapInSavedWork ==
     \A h \in Hosts : \A b \in 1..Work[h] :
-        InLog(h, b) => \A c \in 1..b : InLog(h, c)
+        InLog(h, b) => \A c \in 1..b : InLog(h, c) \/ outcome[h][c] = "refused"
+
+\* An Access its guard refused, answered as refused, is never saved later.
+RefusedMeansNotSaved ==
+    \A h \in Hosts : \A b \in 1..Work[h] : outcome[h][b] = "refused" => ~InLog(h, b)
 
 \* Only the Host that opened the Store last writes it: once another Host
 \* opens, nothing the earlier one sent can commit.

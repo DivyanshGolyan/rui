@@ -39,9 +39,9 @@ SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "NoGapInSavedWork", "OnlyLat
 
 CHECKS = (
     ("mysql ownership, exact lock", OWNERSHIP, "ExactLock.cfg",
-     SAFETY + ("NotSavedMeansNotSaved", "RerunOnlyUnsaved"), ()),
+     SAFETY + ("NotSavedMeansNotSaved", "RefusedMeansNotSaved", "RerunOnlyUnsaved"), ()),
     ("mysql ownership, advisory lock", OWNERSHIP, "AdvisoryLock.cfg",
-     SAFETY, ("RerunOnlyUnsaved",)),
+     SAFETY, ("RerunOnlyUnsaved", "RefusedMeansNotSaved")),
     ("background delivery, #1550", BACKGROUND, "Pr1550.cfg",
      DELIVERY + ("StopWins",), ()),
     ("background delivery, owed stop checked", BACKGROUND, "OwedStopChecked.cfg",
@@ -61,7 +61,8 @@ MUTATIONS = (
     (OWNERSHIP, "BreakLockWait", "ExactLock.cfg", "RerunOnlyUnsaved"),
     (OWNERSHIP, "BreakSettleEpoch", "ExactLock.cfg", "SavedMeansSaved"),
     (OWNERSHIP, "BreakGroupArm", "ExactLock.cfg", "NoGapInSavedWork"),
-    (OWNERSHIP, "BreakRedoCheck", "ExactLock.cfg", "SavedOnce"),
+    (OWNERSHIP, "BreakRedoCheck", "ExactLock.cfg", "RefusedMeansNotSaved"),
+    (OWNERSHIP, "BreakGuardRollback", "ExactLock.cfg", "RefusedMeansNotSaved"),
     (BACKGROUND, "BreakStoppedCheck", "OwedStopChecked.cfg", "StopWins"),
     (BACKGROUND, "BreakResolvedGuard", "OwedStopChecked.cfg", "ResolvedOnce"),
     (BACKGROUND, "BreakClaimOnce", "AppCalls.cfg", "ClaimedOnce"),
