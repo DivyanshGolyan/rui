@@ -330,6 +330,32 @@ const ReadyActionRow = struct {
     calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
 };
 
+const CertifiedReadyRow = struct {
+    action_id: rsql.Positive,
+    parent_operation_id: rsql.Positive,
+    turn_id: rsql.Positive,
+    session: rsql.SessionHead,
+    background: bool,
+    bash_timeout_override_ms: ?rsql.Positive,
+    runner: tool_defs.Runner,
+    name: Bounded(tool_defs.max_name_bytes),
+    server: Bounded(tool_defs.max_server_bytes),
+    arguments_gone: bool,
+    calling_connection: connection_name,
+    calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
+    consistent: bool,
+    field_metadata: activity_read.FieldCertificate.Bytes,
+    length0: ?u64,
+    digest0: ?[32]u8,
+    private0: ?bool,
+    length1: ?u64,
+    digest1: ?[32]u8,
+    private1: ?bool,
+    length2: ?u64,
+    digest2: ?[32]u8,
+    private2: ?bool,
+};
+
 const BashReadyRow = struct {
     id: u64,
     parent_operation_id: rsql.Positive,
@@ -376,22 +402,26 @@ fn ReadyRead(comptime query: ReadyQuery, comptime Args: type, comptime Row: type
     });
 }
 
-fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
+const Certified = enum { plain, certified };
+
+fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime certified: Certified) type {
     return ReadyRead(.{
         .key = "action.action_id",
         .fields = "action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++
-            " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model",
+            " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++
+            if (certified == .certified) "," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) else "",
         .source = "action_operation action" ++ from,
-        .offer = "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++ callOfferJoinsSql("operation"),
+        .offer = "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++ callOfferJoinsSql("operation") ++
+            if (certified == .certified) content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") else "",
         .scope = scope,
         .guard = offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " ORDER BY action.action_id LIMIT 1",
-    }, Args, ReadyActionRow, .optional);
+    }, Args, if (certified == .certified) CertifiedReadyRow else ReadyActionRow, .optional);
 }
 
-const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
-const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 });
+const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool }, .certified);
+const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 }, .certified);
 pub const next_ready_action_sql = next_ready_action.sql;
-const oldest_ready_bash = NextReadyAction(" @index(action_operation_ready)", runnerIs(.bash) ++ " AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
+const oldest_ready_bash = NextReadyAction(" @index(action_operation_ready)", runnerIs(.bash) ++ " AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool }, .plain);
 
 pub const OldestBash = oldest_ready_bash.Result;
 
@@ -525,6 +555,12 @@ fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child)
     return .{ .action_id = found.action_id.get(), .runner = found.runner, .background = found.background, .server = if (found.runner == .mcp) found.server else .{} };
 }
 
+fn certifiedArguments(found: anytype) error{CorruptStore}!ContentReference {
+    const fields = try reads_domain.certifiedFields(found);
+    const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
+    return .{ .length = arguments.length, .digest = arguments.digest };
+}
+
 pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?CoreWork {
     var selection: CoreSelection = .{};
     selection.queue(a, capacity, picks);
@@ -551,7 +587,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
                 .calling_connection = found.calling_connection,
                 .calling_model = found.calling_model,
                 .session = try .from(&found.session.ref),
-                .arguments = actionContent(a, &found.session.ref, found.action_id.get(), .arguments) catch |err| return if (err == error.ContentNotFound) error.CorruptStore else err,
+                .arguments = try certifiedArguments(found),
             },
         },
         .provider, .app, .imported => error.CorruptStore,
