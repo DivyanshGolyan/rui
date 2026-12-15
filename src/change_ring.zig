@@ -66,6 +66,10 @@ pub const Touched = struct {
         }
     }
 
+    pub fn markControl(self: *Touched, id: *const Id) void {
+        self.mark(if (self.everything or self.contains(id)) id else null, .{ .controlled = true });
+    }
+
     fn mayHave(self: *const Touched, id: *const Id, hint: Hint) bool {
         if (self.everything) return true;
         for (self.entries[0..self.count], 0..) |*entry, index| if (std.mem.eql(u8, &entry.session, id)) return switch (hint) {
@@ -598,6 +602,27 @@ test "the open batch's marks answer may-have beside the ring, for its own Sessio
     };
     for (cases) |case| try std.testing.expectEqual(case.may, ring.mayHave(case.session, 0, 1, case.hint, case.pending));
     try std.testing.expect(!ring.mayHave(&sibling, 1, 1, .control, &unmarked));
+}
+
+test "a row's control mark names its own touched Session, and a Session the batch never touched moves every Session's control" {
+    const own: Id = "k7m2qx".*;
+    const other: Id = "a00000".*;
+    const untouched: Id = "b00000".*;
+    const Case = struct { marked: *const Id, overflowed: bool, own: bool, other: bool, all: bool };
+    const cases = [_]Case{
+        .{ .marked = &own, .overflowed = false, .own = true, .other = false, .all = false },
+        .{ .marked = &untouched, .overflowed = false, .own = true, .other = true, .all = true },
+        .{ .marked = &untouched, .overflowed = true, .own = true, .other = true, .all = false },
+    };
+    for (cases) |case| {
+        var touched = if (case.overflowed) fullTouches() else touchedOf(1, &.{ &own, &other });
+        if (case.overflowed) touched.touch("extra0", 1);
+        touched.markControl(case.marked);
+        try std.testing.expectEqual(case.own, touched.mayHave(&own, .control));
+        try std.testing.expectEqual(case.other, touched.mayHave(&other, .control));
+        try std.testing.expectEqual(case.all, touched.controlled_all);
+        try std.testing.expect(case.overflowed or !touched.mayHave(&own, .message));
+    }
 }
 
 test "two batches are the same only when their control marks match, per Session and for every Session" {

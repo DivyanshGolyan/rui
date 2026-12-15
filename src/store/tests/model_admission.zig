@@ -766,7 +766,7 @@ test "a child model handoff is superseded at stop receipt" {
 }
 
 test "a model handoff trusts its admission until a control may have reached its Session, and then answers as its read does" {
-    const Between = enum { nothing, message, session_stop, parent_stop, interrupt, failed, retried, parent_stop_then_retry, ring_forgot, fenced };
+    const Between = enum { nothing, message, other_admitted, session_stop, parent_stop, interrupt, failed, retried, parent_stop_then_retry, ring_forgot, fenced };
     inline for (comptime std.enums.values(Between)) |between| {
         try store_testing.forEachEngine(struct {
             fn run(case: *store_testing.Case) !void {
@@ -801,6 +801,11 @@ test "a model handoff trusts its admission until a control may have reached its 
                 switch (between) {
                     .nothing, .fenced, .parent_stop_then_retry => {},
                     .message => try submitTestMessage(&storage, &tmp, "watch-later", "watch-later", child.slice(), "more"),
+                    .other_admitted => {
+                        const other = try configureTestSession(&storage, "watch-other");
+                        try submitTestMessage(&storage, &tmp, "watch-other-task", "watch-other-task", other.slice(), "work");
+                        try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
+                    },
                     .session_stop => {
                         var stop = try shared_fixtures.completeSessionStop("watch-stop", child.slice());
                         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
@@ -839,7 +844,7 @@ test "a model handoff trusts its admission until a control may have reached its 
                 const watched = storage.withDispatchHandoff(binding, admitted.watch, ticket, &watched_calls, Launch.run);
                 if (read) |_| try watched else |err| try std.testing.expectError(err, watched);
                 try std.testing.expectEqual(read_calls, watched_calls);
-                const trusted = between == .nothing or between == .message or between == .parent_stop;
+                const trusted = between == .nothing or between == .message or between == .other_admitted or between == .parent_stop;
                 if (trusted) try std.testing.expectEqual(@as(u16, 0), rounds.taken()) else if (between != .fenced) try std.testing.expect(rounds.taken() > 0);
                 try std.testing.expectEqual(trusted or between == .ring_forgot or between == .parent_stop_then_retry, read_calls == 1);
             }

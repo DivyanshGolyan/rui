@@ -647,7 +647,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {
             if (S.expect == .counted) @compileError("rsql: a .counted write states its rows through writeCount: " ++ S.sql);
-            a.queueWrite(S, &args, .{ .none = {} });
+            a.queueWrite(S, &args, .{ .none = {} }, .unnamed);
         }
 
         pub fn stopped(a: *Self, head: rsql.SessionHead) void {
@@ -671,26 +671,41 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn writeCount(a: *Self, comptime S: type, args: S.Args, rows: u64) void {
             if (S.expect != .counted) @compileError("rsql: writeCount queues only a .counted write: " ++ S.sql);
-            a.queueWrite(S, &args, .{ .counted = rows });
+            a.queueWrite(S, &args, .{ .counted = rows }, .unnamed);
+        }
+
+        pub fn writeStaged(a: *Self, comptime S: type, args: S.Args, rows: u64) void {
+            if (S.expect != .counted) @compileError("rsql: writeStaged queues only a .counted write: " ++ S.sql);
+            a.queueWrite(S, &args, .{ .counted = rows }, .staged);
         }
 
         pub fn stageRow(a: *Self, comptime S: type, list: *S.Args.Slice, value: anytype, count: u64, single: bool) void {
             var encoded: session_state.detail.Bytes = undefined;
             const row = if (comptime HeadChange.isStatement(S)) value.asRow(S, &encoded, a.heads_read.?) else value;
+            if (comptime session_facts.movesControl(S.sql)) a.markRowControl(row);
             if (!single or a.store.engine.batches()) return list.add(row);
             const target: @FieldType(Queued, "target") = .{ .counted = count };
             if (comptime rsql.sqliteOne(S) != null) {
                 if (comptime HeadChange.isStatement(S)) {
                     _ = a.queueStatement(S, &row, runWrite(S, .host), target);
-                } else a.queueWrite(S, &row, target);
+                } else a.queueWrite(S, &row, target, .staged);
             } else {
                 list.add(row);
-                a.writeCount(S, list.args(), count);
+                a.writeStaged(S, list.args(), count);
                 list.count = 0;
             }
         }
 
-        fn queueWrite(a: *Self, comptime S: type, args: anytype, target: @FieldType(Queued, "target")) void {
+        fn markRowControl(a: *Self, row: anytype) void {
+            const touched = a.store.touchedSessions();
+            if (comptime @hasField(@TypeOf(row), "session") and @FieldType(@TypeOf(row), "session") == change_ring.Id) {
+                touched.markControl(&row.session);
+            } else touched.mark(null, .{ .controlled = true });
+        }
+
+        const Rows = enum { unnamed, staged };
+
+        fn queueWrite(a: *Self, comptime S: type, args: anytype, target: @FieldType(Queued, "target"), comptime rows: Rows) void {
             comptime std.debug.assert(S.kind == .write and !reads_only and S.session_fields.len <= max_sessions);
             if (!reads_only and mode != .single and
                 a.obligation_count + S.session_fields.len > a.obligation_heads.len)
@@ -704,7 +719,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             const controls = comptime session_facts.movesControl(S.sql);
-            if (comptime controls and S.session_fields.len == 0) a.store.touchedSessions().mark(null, .{ .controlled = true });
+            if (comptime controls and S.session_fields.len == 0 and rows == .unnamed) a.store.touchedSessions().mark(null, .{ .controlled = true });
             if (comptime session_facts.movesHead(S.sql)) if (a.heads_read) |heads| {
                 heads.movedRows();
             };

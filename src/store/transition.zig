@@ -679,7 +679,7 @@ pub fn Plan(comptime T: type) type {
             inline for (T.writes, 0..) |S, w| {
                 const list = &plan.lists[w];
                 if (list.count != 0) {
-                    if (comptime Head.isStatement(S)) writer.writeHeads(list) else writer.writeCount(S, list.args(), counts[w]);
+                    if (comptime Head.isStatement(S)) writer.writeHeads(list) else writer.writeStaged(S, list.args(), counts[w]);
                 }
             }
             if (moves) {
