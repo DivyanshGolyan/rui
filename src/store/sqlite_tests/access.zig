@@ -57,7 +57,9 @@ test "SH-205 SQLite runs each plan statement once without full scans" {
     for ([_]usize{ 1, 16 }) |width| {
         try std.testing.expectEqual(width, (try transition.applyGroup(&storage, T, inputs[0..width], &answers, .{})).len);
         inline for (.{T.Read} ++ T.writes) |S| {
-            const statement = storage.engine.sqlite.statements.find(S.sql.ptr) orelse return error.StatementNotRun;
+            const one = comptime rsql.sqliteOne(S) orelse S.sql;
+            const sql = if (width == 1) one else S.sql;
+            const statement = storage.engine.sqlite.statements.find(sql.ptr) orelse return error.StatementNotRun;
             const touched = comptime S.kind == .write and for (sqlite.touch_oracle_tables) |table| {
                 if (std.mem.eql(u8, S.target, table)) break true;
             } else false;
