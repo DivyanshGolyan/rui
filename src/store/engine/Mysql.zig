@@ -470,6 +470,10 @@ fn keepFailure(self: *Mysql, err: Failure) Failure {
     return err;
 }
 
+pub fn boundWrite(self: *Mysql, comptime S: type, rows: u64) void {
+    if (comptime track_groups) self.state.group.bind(S.text, rows);
+}
+
 pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!void {
     try self.check();
     if (comptime S.kind == .read) {
@@ -481,7 +485,6 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
         }
     }
     try self.appendControls();
-    if (comptime track_groups and S.kind == .write) self.state.group.bind(S.text);
     const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
     const s = self.state;
     const entry = s.entries_bound;
