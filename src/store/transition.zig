@@ -641,6 +641,7 @@ pub fn Plan(comptime T: type) type {
                     .proceed => |decided| {
                         var values = decided;
                         if (comptime @hasField(T.Values, "contents")) try values.contents.save(writer);
+                        if (comptime @hasDecl(T, "stamp")) try T.stamp(&values, writer);
                         var issued: T.Identities = undefined;
                         inline for (comptime std.meta.fieldNames(T.Identities)) |name| {
                             @field(issued, name) = if (@FieldType(T.Identities, name) == ?u64 and !T.needsIdentity(&values, name)) null else try writer.identity(@field(store_core.Identity, name));

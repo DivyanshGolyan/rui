@@ -181,9 +181,15 @@ fn scalarArgs(level: *const Level) Args {
 }
 
 pub fn reconcile(a: anytype, changed: []const rsql.SessionHead) !void {
+    var refs: [obligation_rule.max_chains]change_ring.Id = undefined;
+    for (refs[0..changed.len], changed) |*ref, *head| ref.* = head.ref;
+    return reconcileRefs(a, refs[0..changed.len]);
+}
+
+pub fn reconcileRefs(a: anytype, changed: []const change_ring.Id) !void {
     std.debug.assert(changed.len > 0 and changed.len <= obligation_rule.max_chains);
     var chains: [obligation_rule.max_chains]obligation_rule.Chain = undefined;
-    for (chains[0..changed.len], changed) |*chain, *head| chain.* = .start(head.ref);
+    for (chains[0..changed.len], changed) |*chain, ref| chain.* = .start(ref);
     while (true) {
         var level = Level.gather(chains[0..changed.len]);
         if (level.count == 0) return;

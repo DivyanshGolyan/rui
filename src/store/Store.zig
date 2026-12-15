@@ -33,6 +33,7 @@ const app_call_domain = @import("domain/app_call.zig");
 const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
 const command_domain = @import("domain/command.zig");
+const submit_plan = @import("domain/submit_plan.zig");
 const configuration_domain = @import("domain/configuration.zig");
 const skills_domain = @import("domain/skills.zig");
 const content_domain = @import("domain/content.zig");
@@ -1264,6 +1265,9 @@ pub const Store = struct {
         receipt: ?*command_reply.CreationConfiguration,
         faults: Faults,
     ) MessageReply {
+        if (command.configuration == null and captured_skill == null and saving == null) {
+            if (submitPlainHeld(self, command, committed, faults)) |plain| return plain;
+        }
         var reply: MessageReply = undefined;
         transition.apply(self, command_domain.SubmitMessage, .{
             .io = self.io,
@@ -1280,6 +1284,27 @@ pub const Store = struct {
             reply = .infrastructure_failure;
         };
         return reply;
+    }
+
+    fn submitPlainHeld(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, faults: Faults) ?MessageReply {
+        const T = submit_plan.SubmitPlain;
+        const session = command.session.slice();
+        if (session.len != change_ring.id_bytes or !session_id.valid(session)) return null;
+        const inputs = [1]T.Input{.{ .id = 1, .session = session[0..change_ring.id_bytes].*, .command_key = command.key, .io = self.io, .served = self.servedSet(), .command = command, .faults = faults }};
+        var answers: [1]transition.Plan(T).Answer = undefined;
+        _ = transition.applyGroup(self, T, &inputs, &answers, .{ .cap = 1, .faults = faults, .before_commit = if (faults.before_commit) error.InjectedCommitFailure else null }) catch return .infrastructure_failure;
+        const admission_id = switch (answers[0].verdict) {
+            .committed => |id| id,
+            .declined, .gone, .deferred, .failed => return null,
+        };
+        if (committed) |callback| announce(self, .{ .message = .{ .callback = callback, .admission = .{ .session = &inputs[0].session, .admission_id = admission_id, .from_peer = false } } });
+        return .{ .accepted = .{
+            .replayed = false,
+            .admission_id = admission_id,
+            .configuration = null,
+            .content = .{ .text = .{ .length = command.text.length, .digest = command.text.digest } },
+            .session = command.session,
+        } };
     }
 
     pub fn stopSession(
