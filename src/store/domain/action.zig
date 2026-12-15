@@ -1290,7 +1290,7 @@ pub const SettlePlan = struct {
             rules.render(actionStopped("action", "operation")) ++ " AND EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=operation.turn_id AND t.session_ref=action.session_ref AND t.outcome_code IS NULL " ++
             "AND EXISTS(SELECT 1 FROM command stop WHERE stop.selected_turn_id=t.turn_id AND stop.target=action.session_ref) " ++
             "AND NOT EXISTS(SELECT 1 FROM action_operation pending WHERE pending.parent_operation_id=t.operation_id AND pending.session_ref=action.session_ref AND pending.resolution_code IS NULL AND pending.action_id<>action.action_id)) AS completes_stop," ++
-            "s.parent_ref IS NOT NULL AND " ++ session_inbox.present("s.parent_ref") ++ " AS forwards,s.parent_ref,CASE WHEN NOT " ++ session_inbox.stopOwed("s.session_ref") ++ " THEN 0 END AS forward_delivered " ++
+            "s.parent_ref IS NOT NULL AND " ++ session_inbox.present("s.parent_ref") ++ " AS forwards,s.parent_ref,EXISTS(SELECT 1 FROM session archived WHERE archived.session_ref=s.parent_ref AND archived.archive_seq IS NOT NULL) AS parent_archived,CASE WHEN NOT " ++ session_inbox.stopOwed("s.session_ref") ++ " THEN 0 END AS forward_delivered " ++
             "FROM @rows(?1) k JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id AND action.parent_operation_id=k.parent_operation_id " ++
             "AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL " ++
             "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
@@ -1309,12 +1309,23 @@ pub const SettlePlan = struct {
             completes_stop: bool,
             forwards: bool,
             parent_ref: ?Bounded(session_id.bytes),
+            parent_archived: bool,
             forward_delivered: ?u64,
         },
         .cardinality = .each,
     });
     pub const lookups = .{content_domain.PlanLookup};
     const counted: rsql.Expect = .{ .counted = .{ .otherwise = error.SetCountMiss } };
+    const Ending = enum {
+        owed,
+        delivered,
+        owed_quiet,
+        delivered_quiet,
+
+        fn of(delivered: bool, quiet: bool) Ending {
+            return if (quiet) (if (delivered) .delivered_quiet else .owed_quiet) else if (delivered) .delivered else .owed;
+        }
+    };
     const final_key_prefix = "rui.core/action-final/";
     const final_key_bytes = final_key_prefix.len + std.fmt.count("{d}", .{std.math.maxInt(u64)});
     pub const writes = .{
@@ -1350,11 +1361,10 @@ pub const SettlePlan = struct {
             .expect = counted,
         }),
         rsql.Write(.{
-            .loop_debt = true,
             .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message) " ++
-                "SELECT r.inbox_id,r.session,r.source_session,'ending',r.turn_id,NULL,r.delivered," ++
-                "CASE WHEN EXISTS(SELECT 1 FROM session archived WHERE archived.session_ref=r.session AND archived.archive_seq IS NOT NULL) THEN 1 ELSE 0 END FROM @rows(?1) r",
-            .Args = rsql.RowList(struct { session: change_ring.Id, source_session: change_ring.Id, inbox_id: u64, turn_id: u64, delivered: ?u64 }),
+                "SELECT r.inbox_id,r.session,r.source_session,'ending',r.turn_id,NULL,CASE WHEN r.ending IN ('delivered','delivered_quiet') THEN 0 END," ++
+                "CASE WHEN r.ending IN ('owed_quiet','delivered_quiet') THEN 1 ELSE 0 END FROM @rows(?1) r",
+            .Args = rsql.RowList(struct { session: change_ring.Id, source_session: change_ring.Id, inbox_id: u64, turn_id: u64, ending: Ending }),
             .expect = counted,
         }),
         store_access.HeadChange.Statement,
@@ -1389,7 +1399,7 @@ pub const SettlePlan = struct {
         kept: bool,
         group: ?u64,
         final: ?Final,
-        close: ?struct { position: u64, parent: ?change_ring.Id, delivered: ?u64 },
+        close: ?struct { position: u64, parent: ?change_ring.Id, ending: Ending },
         claim: store_access.Positions,
         sized: history_totals.Sized,
 
@@ -1483,7 +1493,7 @@ pub const SettlePlan = struct {
             values.final = final;
         }
         if (row.completes_stop) {
-            values.close = .{ .position = try claim.take(1), .parent = if (!row.forwards) null else if (row.parent_ref) |parent| (parent.slice()[0..change_ring.id_bytes].*) else return error.CorruptStore, .delivered = row.forward_delivered };
+            values.close = .{ .position = try claim.take(1), .parent = if (!row.forwards) null else if (row.parent_ref) |parent| (parent.slice()[0..change_ring.id_bytes].*) else return error.CorruptStore, .ending = Ending.of(row.forward_delivered != null, row.parent_archived) };
         }
         _ = try values.change(.{ .second = 1, .admission_id = 1, .command_seq = 1, .inbox_id = 1 });
         return .{ .proceed = values };
@@ -1503,7 +1513,7 @@ pub const SettlePlan = struct {
             if (values.final) |*final| .{ .session = input.session, .command_key = .{ .bytes = final.key.slice() }, .digest = final.digest, .content_id = content_id, .seq = ids.command_seq } else null,
             if (values.final) |*final| .{ .session = input.session, .admission_id = ids.admission_id, .seq = ids.command_seq, .position = final.position, .action_id = input.id } else null,
             if (values.close) |close| .{ .session = input.session, .turn_id = input.turn_id, .position = close.position } else null,
-            if (values.close) |close| if (close.parent) |parent| .{ .session = parent, .source_session = input.session, .inbox_id = ids.inbox_id, .turn_id = input.turn_id, .delivered = close.delivered } else null else null,
+            if (values.close) |close| if (close.parent) |parent| .{ .session = parent, .source_session = input.session, .inbox_id = ids.inbox_id, .turn_id = input.turn_id, .ending = close.ending } else null else null,
             values.change(ids) catch unreachable,
         };
     }

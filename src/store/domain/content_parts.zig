@@ -204,13 +204,13 @@ pub const Saving = struct {
 };
 
 const insert_part_by_digest = rsql.Write(.{
-    .loop_debt = true,
     .sql = "INSERT INTO content_part(content_id,ordinal,part_content_id) SELECT ?1,?2,c.content_id FROM content c WHERE c.digest=?3 AND c.byte_length=?4 AND c.private=0",
     .Args = struct { content_id: u64, ordinal: u32, digest: [32]u8, length: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 pub const ContentPlan = struct {
+    pub const path: transition.Path = .edge;
     pub const Read = rsql.Read(.{
         .sql = "SELECT k.id," ++ rsql.session_head_columns ++ " FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
         .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),

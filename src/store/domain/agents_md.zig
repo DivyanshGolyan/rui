@@ -155,8 +155,8 @@ pub const Saving = struct {
 };
 
 pub const CapturePlan = struct {
+    pub const path: transition.Path = .edge;
     pub const Read = rsql.Read(.{
-        .loop_debt = true,
         .sql = "SELECT k.id," ++ rsql.session_head_columns ++ ",(SELECT CASE WHEN body.private=1 THEN 2 WHEN body.digest=k.digest AND body.byte_length=k.length THEN 1 ELSE 0 END " ++
             "FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++ "WHERE c.session_ref=s.session_ref AND c.sequence=(SELECT max(x.sequence) FROM context_capture x WHERE x.session_ref=s.session_ref AND x.directory_digest=k.directory_digest)) AS held " ++
             "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
@@ -168,7 +168,6 @@ pub const CapturePlan = struct {
     pub const lookups = .{content.PlanLookup};
     pub const writes = .{
         rsql.Write(.{
-            .loop_debt = true,
             .sql = "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id,recorded_at) " ++
                 "SELECT r.session," ++ nextSequenceOf("r.session") ++ ",'agents_md',r.directory,r.directory_digest,r.content_id,@now FROM @rows(?1) r",
             .Args = rsql.RowListOf(struct { session: change_ring.Id, directory: rsql.RowText(workspace_path.max_bytes), directory_digest: [32]u8, content_id: u64 }, set_max),
