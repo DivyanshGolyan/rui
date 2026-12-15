@@ -2132,8 +2132,8 @@ pub const AdmitModel = struct {
     pub fn follow(member: Input, answer: *const Group.Answer) ?*historical_domain.SettingsRead {
         const starting = member.starting orelse return null;
         if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) return null;
+        starting.start.resumeFor(&member.session);
         starting.request = .init(starting.start.view, starting.start.settings, starting.selector);
-        starting.request.readAhead(starting.start, &member.session);
         return &starting.request;
     }
 

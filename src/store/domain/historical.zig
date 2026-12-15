@@ -232,6 +232,7 @@ pub const RequestPage = struct {
     compound_inputs: ?bool = null,
     session_head: ?rsql.SessionHead = null,
     message_cursor: ?Mapped(content_parts.Cursor) = null,
+    resumes_from: ?Resume = null,
 
     pub const ToolsAhead = enum { none, declared, all };
 
@@ -868,6 +869,11 @@ pub const Start = struct {
         start.view.allocatePage() catch return false;
         return true;
     }
+
+    pub fn resumeFor(start: Start, session: []const u8) void {
+        const remembered = start.remembered orelse return;
+        start.view.resumes_from = remembered.of(remembered.context, session);
+    }
 };
 
 pub const Resume = struct {
@@ -918,14 +924,10 @@ pub const SettingsRead = struct {
     ahead: ?ReadAhead = null,
 
     pub fn init(view: *RequestPage, out: *HistoricalSettings, selector: *const Bounded(store_path.max_bytes)) SettingsRead {
-        return .{ .view = view, .out = out, .selector = selector, .first = view.output_frontier == null };
-    }
-
-    pub fn readAhead(read: *SettingsRead, start: Start, session: []const u8) void {
-        std.debug.assert(read.first);
-        const remembered = start.remembered orelse return;
-        const from = remembered.of(remembered.context, session) orelse return;
-        read.ahead = .{ .from = from };
+        const first = view.output_frontier == null;
+        const from = if (first) view.resumes_from else null;
+        view.resumes_from = null;
+        return .{ .view = view, .out = out, .selector = selector, .first = first, .ahead = if (from) |found| .{ .from = found } else null };
     }
 
     pub fn queue(read: *SettingsRead, a: anytype) void {

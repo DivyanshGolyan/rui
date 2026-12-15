@@ -3255,11 +3255,7 @@ fn admitNewAttempt(
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
-    const progress = run.shared.store.admitModelAttemptStep(kind, faults, .{
-        .view = &preparation.page,
-        .settings = &preparation.settings,
-        .remembered = model_adapter.remembered(&run.history_memos),
-    }, pending) catch |err| {
+    const progress = run.shared.store.admitModelAttemptStep(kind, faults, startOf(run, preparation), pending) catch |err| {
         run.custody.releaseUnused(token) catch unreachable;
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
@@ -3277,6 +3273,10 @@ fn admitNewAttempt(
     };
     if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
     return beginAdmittedAttempt(run, token, &admission, preparation);
+}
+
+fn startOf(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
+    return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&run.history_memos) };
 }
 
 fn admitRetryAttempt(
@@ -3321,7 +3321,10 @@ fn beginAdmittedAttempt(
         return .admitted;
     };
     slot.model_preparing.watch = admission.watch;
-    if (!started) preparation.page.open(binding);
+    if (!started) {
+        preparation.page.open(binding);
+        if (admission.watch) |watch| startOf(run, preparation).resumeFor(&watch.session);
+    }
     var retained_scratch: ?named_scratch.Owner = null;
     preparation.init(
         run.shared.io,
