@@ -66,13 +66,8 @@ pub const Touched = struct {
         }
     }
 
-    /// Marks one Session's control moved; a Session this group never touched moves every Session's.
     pub fn markControl(self: *Touched, id: *const Id) void {
-        if (!self.everything and !self.contains(id)) {
-            self.controlled_all = true;
-            return;
-        }
-        self.mark(id, .{ .controlled = true });
+        self.mark(if (self.everything or self.contains(id)) id else null, .{ .controlled = true });
     }
 
     fn mayHave(self: *const Touched, id: *const Id, hint: Hint) bool {

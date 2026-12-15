@@ -672,7 +672,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.queueWrite(S, &args, .{ .counted = rows }, .unnamed);
         }
 
-        /// Queues a list that `stageRow` built, whose rows already marked their own Sessions' control.
         pub fn writeStaged(a: *Self, comptime S: type, args: S.Args, rows: u64) void {
             if (S.expect != .counted) @compileError("rsql: writeStaged queues only a .counted write: " ++ S.sql);
             a.queueWrite(S, &args, .{ .counted = rows }, .staged);
@@ -695,8 +694,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
         }
 
-        // rsql pins a set write's owning column to its row's `session`, so that Session is the one whose
-        // control the row moves.
         fn markRowControl(a: *Self, row: anytype) void {
             const touched = a.store.touchedSessions();
             if (comptime @hasField(@TypeOf(row), "session") and @FieldType(@TypeOf(row), "session") == change_ring.Id) {
