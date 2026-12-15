@@ -688,9 +688,21 @@ pub fn Plan(comptime T: type) type {
             }
             if (writer.phase == .lazy) return false;
             if (options.before_commit) |fault| return fault;
-            try writer.stepQueued();
-            if (moves) try T.Reconcile.run(writer, unknown[0..pending], Head.ObligationStatement);
+            if (moves and pending != 0) {
+                try writer.stepQueued();
+                try T.Reconcile.run(writer, unknown[0..pending], Head.ObligationStatement);
+            }
             return true;
+        }
+
+        fn stageAndCommit(plan: *Self, entry: *const store_core.Entry, options: Options, writer: *Writer) !void {
+            if (!try plan.stage(entry, plan.inputs, options, writer)) return;
+            if (comptime @hasDecl(T, "follow")) {
+                const follow = T.follow(plan.inputs[0], &plan.answers[0]);
+                errdefer T.followed(follow, null);
+                try writer.commitFollowed(follow);
+                T.followed(follow, &plan.answers[0]);
+            } else try writer.commit();
         }
 
         fn matches(plan: *const Self, id: u64) Matches {
@@ -734,7 +746,7 @@ pub fn Plan(comptime T: type) type {
                 for (selected.slice(), 0..) |index, i| plan.inputs[i] = inputs[index];
                 var writer = Writer.open(entry);
                 defer writer.deinit();
-                const save = plan.stage(entry, plan.inputs, options, &writer) catch |err| {
+                plan.stageAndCommit(entry, options, &writer) catch |err| {
                     try writer.abandon(options.faults);
                     if (err != error.StatementFailed and !store_core.Ordinary.contains(Guards, err)) return err;
                     if (attempt == 0) continue;
@@ -742,14 +754,6 @@ pub fn Plan(comptime T: type) type {
                     answer.* = .{ .verdict = .{ .failed = @errorCast(err) } };
                     return selected;
                 };
-                if (save) {
-                    if (comptime @hasDecl(T, "follow")) {
-                        const follow = T.follow(plan.inputs[0], &plan.answers[0]);
-                        errdefer T.followed(follow, null);
-                        try writer.end(options.faults, writer.commitFollowed(follow));
-                        T.followed(follow, &plan.answers[0]);
-                    } else try writer.end(options.faults, writer.commit());
-                }
                 if (Deferred != noreturn and options.stop_on_first_deferred and plan.answers[0].verdict == .deferred) {
                     answers[selected.indices[0]] = plan.answers[0];
                     return .{ .indices = selected.indices, .len = 1 };
