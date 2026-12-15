@@ -596,33 +596,32 @@ pub const Window = struct {
             return mask;
         }
 
-        fn matches(self: *const Measurement, window: *const Window, layout: viewport.Layout, presentation: Presentation) bool {
-            if (self.revision != window.revision or !std.meta.eql(self.layout, layout)) return false;
-            if (window.count != 0 and window.dimensions[0].lines.ptr != window.line_rows[0..].ptr) return false;
-            if (self.unicode != presentation.unicode or self.retry_turn != retryTurn(presentation)) return false;
-            if (self.note) |*note| {
-                if (!note.matches(presentation.message_note orelse return false)) return false;
-            } else if (presentation.message_note != null) return false;
-            var it = self.pictured.iterator(.{});
-            while (it.next()) |i| {
-                if (!std.meta.eql(self.cell, presentation.cell) or self.available[i] != previews(&window.entries[i].images, presentation)) return false;
-            }
-            return true;
-        }
-
         fn retryTurn(presentation: Presentation) ?u64 {
             return if (presentation.retry) |retry| retry.turn else null;
         }
     };
+
+    fn measuredFor(self: *const Window, layout: viewport.Layout, presentation: Presentation) bool {
+        const previous = if (self.measured) |*m| m else return false;
+        if (previous.revision != self.revision or !std.meta.eql(previous.layout, layout)) return false;
+        if (self.count != 0 and self.dimensions[0].lines.ptr != self.line_rows[0..].ptr) return false;
+        if (previous.unicode != presentation.unicode or previous.retry_turn != Measurement.retryTurn(presentation)) return false;
+        if (previous.note) |*note| {
+            if (!note.matches(presentation.message_note orelse return false)) return false;
+        } else if (presentation.message_note != null) return false;
+        var it = previous.pictured.iterator(.{});
+        while (it.next()) |i| {
+            if (!std.meta.eql(previous.cell, presentation.cell) or previous.available[i] != Measurement.previews(&self.entries[i].images, presentation)) return false;
+        }
+        return true;
+    }
 
     pub fn heights(self: *Window, layout: viewport.Layout) []const Feed.Entry {
         return self.heightsWith(layout, .{});
     }
 
     pub fn heightsWith(self: *Window, layout: viewport.Layout, presentation: Presentation) []const Feed.Entry {
-        if (self.measured) |*previous| {
-            if (previous.matches(self, layout, presentation)) return self.dimensions[0..self.count];
-        }
+        if (self.measuredFor(layout, presentation)) return self.dimensions[0..self.count];
         if (self.document.width_method != layout.method) self.document.adoptWidthMethod(layout.method);
         self.measured = .{
             .revision = self.revision,
