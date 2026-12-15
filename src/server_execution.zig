@@ -374,12 +374,10 @@ const AttemptOwner = struct {
     model: model_refusals.Model = .{},
 };
 
-const model_unavailable_code = "provider_model_unavailable";
-
 const ModelOutcome = enum { served, refused, unrelated, none };
 
 fn modelOutcome(code: []const u8) ModelOutcome {
-    return if (std.mem.eql(u8, code, model_unavailable_code)) .refused else .unrelated;
+    return if (failure_class.of(code) == .model) .refused else .unrelated;
 }
 
 fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
@@ -391,11 +389,12 @@ fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, mod
     });
 }
 
-fn refreshRefusedModel(run: *Run, routed: ?provider.TurnStateKey, outcome: ModelOutcome) void {
+fn recordModelOutcome(shared: Shared, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
+    noteModelOutcome(shared.usage, routed, model, outcome);
     if (outcome != .refused) return;
     const turn = routed orelse return;
-    _ = run.shared.model_lists.request(turn.provider);
-    run.shared.lifecycle.wakeDispatch();
+    _ = shared.model_lists.request(turn.provider);
+    shared.lifecycle.wakeDispatch();
 }
 
 test "MRF-11 a model outcome is recorded from the captured routed turn: a refusal at its epoch holds until the captured success clears it, and an unrouted attempt records nothing" {
@@ -415,28 +414,32 @@ test "MRF-11 a model outcome is recorded from the captured routed turn: a refusa
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
 }
 
-test "MRF-12 an HTTP refusal and a streamed refusal are one outcome; an unrelated rejection leaves the memory as it was; a served turn clears a refusal at its epoch" {
-    var usage: ConnectionUsage = .init(std.testing.io);
-    const codex = provider_route.nameOf(.codex);
+test "MRF-12 a routed refusal requests a refresh even if the connection has changed owner" {
+    const name = provider_route.nameOf(.codex);
+    var served: providers.Providers = .{};
+    try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    var host: Fixture = .{
+        .io = std.testing.io,
+        .allocator = std.testing.allocator,
+        .lease = undefined,
+        .store = undefined,
+        .model_lists = .init(std.testing.io, std.testing.allocator, &served, &.{}),
+    };
+    defer host.model_lists.deinit();
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    const shared = testing_parts.sharedOf(&host);
     var model: model_refusals.Model = .{};
     try model.set("gpt-6.1-sol");
-    usage.begin(codex, 4);
-    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
-    const http_refusal = modelOutcome(model_unavailable_code);
-    const streamed_refusal = modelOutcome(model_unavailable_code);
-    try std.testing.expectEqual(ModelOutcome.refused, http_refusal);
-    try std.testing.expectEqual(http_refusal, streamed_refusal);
-
-    noteModelOutcome(&usage, routed, model, http_refusal);
-    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelOutcome(&usage, routed, model, modelOutcome("malformed_provider_output"));
-    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelOutcome(&usage, routed, model, streamed_refusal);
-    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelOutcome(&usage, routed, model, .served);
-    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
-    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    const routed: provider.TurnStateKey = .{ .provider = name, .turn_id = 9, .epoch = 4 };
+    host.usage.begin(name, 5);
+    recordModelOutcome(shared, null, model, .refused);
+    recordModelOutcome(shared, routed, model, modelOutcome("provider_quota"));
+    try std.testing.expect(host.model_lists.startRefresh(name) == null);
+    recordModelOutcome(shared, routed, model, modelOutcome(transport_policy.refusalCode(.model_unavailable)));
+    try std.testing.expect(!host.usage.modelRefused(name, model.slice()));
+    try std.testing.expect(host.model_lists.startRefresh(name) != null);
+    try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
 }
 
 test "MRF-14 an outcome that is no evidence, or a decoded non-refusal, leaves a remembered refusal; accepted output clears it" {
@@ -446,13 +449,13 @@ test "MRF-14 an outcome that is no evidence, or a decoded non-refusal, leaves a 
     try model.set("gpt-6.1-sol");
     usage.begin(codex, 4);
     const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
-    const no_evidence = [_]ModelOutcome{ .none, .unrelated };
+    const no_evidence = [_]ModelOutcome{ .none, modelOutcome("malformed_provider_output"), modelOutcome("provider_quota") };
     for (no_evidence) |outcome| {
         usage.noteModelOutcome(codex, "gpt-6.1-sol", 4, .refused);
         noteModelOutcome(&usage, routed, model, outcome);
         try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
     }
-    noteModelOutcome(&usage, routed, model, modelOutcome(model_unavailable_code));
+    noteModelOutcome(&usage, routed, model, modelOutcome(transport_policy.refusalCode(.model_unavailable)));
     try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
     noteModelOutcome(&usage, routed, model, .served);
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
@@ -3904,8 +3907,7 @@ fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rou
     const active = &slot.provider;
     const owner = active.owner;
     var completed = completeSuccessfulTransfer(run, workspace, active, http_status);
-    noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
-    refreshRefusedModel(run, routed, completed.model);
+    recordModelOutcome(run.shared, routed, owner.model, completed.model);
     if (routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
     switch (completed.next) {
         .cleanup => finishCustodyNow(run, slot),
@@ -3928,8 +3930,7 @@ fn failTransfer(
     const active = &slot.provider;
     const owner = active.owner;
     const code = transferFailureCode(active.rejection, failure, code_buffer);
-    noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
-    refreshRefusedModel(run, routed, modelOutcome(code));
+    recordModelOutcome(run.shared, routed, owner.model, modelOutcome(code));
     const routed_name = if (routed) |key| key.provider.slice() else null;
     const plan = execution.failurePlan(failure, .{
         .routed = routed_name,
