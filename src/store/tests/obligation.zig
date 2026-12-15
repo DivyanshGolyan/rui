@@ -154,7 +154,7 @@ const TreeAdmission = struct {
         defer mapped.unmap();
         mapped.value.init();
         defer mapped.value.deinit();
-        return storage.admitModels(.message, .{}, null, mapped.value, out);
+        return storage.admitModels(.message, .{}, &.{}, mapped.value, out);
     }
 
     fn compare(case: *store_testing.Case) !void {

@@ -4279,7 +4279,7 @@ fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void
     const unread = (try storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
     try expectGroupCommit(state, .observed_write);
     try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
-    try std.testing.expect(!unread.request_started);
+    try std.testing.expect(!unread.requestStarted());
     try std.testing.expect(!view.isActive());
     try settleItemsForTesting(&storage, &tmp, unread.permit.binding, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
 

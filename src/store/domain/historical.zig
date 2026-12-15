@@ -906,13 +906,54 @@ pub const StartWhenIdle = struct {
         of: *const fn (context: *anyopaque, session: []const u8) ?Resume,
     };
 
-    pub fn open(start: StartWhenIdle, binding: AttemptBinding) bool {
-        start.view.open(binding);
-        start.view.allocatePage() catch {
-            start.view.close();
-            return false;
-        };
+    pub fn reserve(start: StartWhenIdle) bool {
+        start.view.* = .{ .binding = undefined, .active = false };
+        start.view.allocatePage() catch return false;
         return true;
+    }
+
+    pub fn open(start: StartWhenIdle, binding: AttemptBinding) bool {
+        const page = start.view.page orelse return false;
+        start.view.open(binding);
+        start.view.page = page;
+        return true;
+    }
+
+    pub fn release(start: StartWhenIdle) void {
+        const view = start.view;
+        if (view.active) return;
+        const page = view.page orelse return;
+        std.debug.assert(page.scratch == null);
+        std.heap.c_allocator.rawFree(std.mem.asBytes(page), .of(Page), @returnAddress());
+        view.page = null;
+    }
+
+    pub fn handOver(from: StartWhenIdle, to: StartWhenIdle) void {
+        const view = from.view;
+        std.debug.assert(view.active and view.readers == 0 and view.inline_readers == 0 and view.message_cursor == null and view.output_parts == null);
+        to.view.* = view.*;
+        to.settings.* = from.settings.*;
+        rebind(to.settings, to.view);
+        for (to.view.entries[0..to.view.entries_end]) |*entry| rebind(entry, to.view);
+        if (to.view.read) |read| switch (read.question) {
+            .settings => |out| if (out == from.settings) {
+                read.question = .{ .settings = to.settings };
+            },
+            else => {},
+        };
+        view.active = false;
+        view.page = null;
+    }
+
+    fn rebind(holder: anytype, view: *RequestPage) void {
+        const Holder = @TypeOf(holder.*);
+        inline for (@typeInfo(Holder).@"struct".field_names) |name| switch (@FieldType(Holder, name)) {
+            HistoricalContent, HistoricalInput => @field(holder, name).view = view,
+            ?HistoricalContent, ?HistoricalInput => if (@field(holder, name)) |*value| {
+                value.view = view;
+            },
+            else => {},
+        };
     }
 
     pub fn resumeFor(start: StartWhenIdle, session: []const u8) void {

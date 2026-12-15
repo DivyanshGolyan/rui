@@ -739,10 +739,11 @@ pub fn Plan(comptime T: type) type {
                 };
                 if (save) {
                     if (comptime @hasDecl(T, "follow")) {
-                        const follow = T.follow(plan.inputs[0], &plan.answers[0]);
-                        errdefer T.followed(follow, null);
+                        const members = plan.inputs[0..selected.len];
+                        const follow = T.follow(members, plan.answers[0..selected.len]);
+                        errdefer T.followed(members, follow, null);
                         try writer.end(options.faults, writer.commitFollowed(follow));
-                        T.followed(follow, &plan.answers[0]);
+                        T.followed(members, follow, plan.answers[0..selected.len]);
                     } else try writer.end(options.faults, writer.commit());
                 }
                 if (Deferred != noreturn and options.stop_on_first_deferred and plan.answers[0].verdict == .deferred) {

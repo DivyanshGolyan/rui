@@ -249,6 +249,7 @@ const Run = struct {
     credentials: provider.Credentials = undefined,
     turn_states: turn_states_module.PerConnection = .{},
     history_memos: model_adapter.HistoryMemos = .{},
+    staged: StagedStarts = .{},
     bash_work: Reserved(BashWork) = .empty,
     bash_ready: ?bash.ReadySet = null,
     bash_groups: ?*bash_group_scan.Scanner = null,
@@ -634,6 +635,57 @@ const bash_labels: action_attempt.Labels = .{
     .failure = "Bash failure settlement",
 };
 
+const StagedStart = struct {
+    page: store_module.RequestPage,
+    settings: store_module.HistoricalSettings,
+
+    fn create(run: *Run) ?*StagedStart {
+        const staged = std.heap.c_allocator.create(StagedStart) catch return null;
+        if (staged.start(run).reserve()) return staged;
+        std.heap.c_allocator.destroy(staged);
+        return null;
+    }
+
+    fn start(staged: *StagedStart, run: *Run) store_module.HistoricalStart {
+        return .{ .view = &staged.page, .settings = &staged.settings, .remembered = model_adapter.remembered(&run.history_memos) };
+    }
+
+    fn destroy(staged: *StagedStart) void {
+        if (staged.page.isActive()) staged.page.close();
+        const unused: store_module.HistoricalStart = .{ .view = &staged.page, .settings = &staged.settings };
+        unused.release();
+        std.heap.c_allocator.destroy(staged);
+    }
+};
+
+const StagedStarts = struct {
+    held: [store_module.max_request_starts - 1]?Held = @splat(null),
+
+    const Held = struct { slot: usize, start: *StagedStart };
+
+    fn room(staged: *const StagedStarts) usize {
+        var free: usize = 0;
+        for (staged.held) |held| free += @intFromBool(held == null);
+        return free;
+    }
+
+    fn keep(staged: *StagedStarts, slot: usize, start: *StagedStart) void {
+        for (&staged.held) |*held| if (held.* == null) {
+            held.* = .{ .slot = slot, .start = start };
+            return;
+        };
+        unreachable;
+    }
+
+    fn take(staged: *StagedStarts, slot: usize) ?*StagedStart {
+        for (&staged.held) |*held| if (held.*) |found| if (found.slot == slot) {
+            held.* = null;
+            return found.start;
+        };
+        return null;
+    }
+};
+
 const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
@@ -794,6 +846,7 @@ fn moveSlot(
     payload: @FieldType(ExecutionSlot, @tagName(arm)),
 ) void {
     const token = slotToken(slot);
+    if (slot.* == .model_preparing) if (run.staged.take(slot.model_preparing.token.index)) |unused| unused.destroy();
     const from = slotCustody(slot);
     const action = isActionSlot(slot) or comptime switch (arm) {
         .bash_preparing, .bash, .bash_prepared_cleanup => true,
@@ -3287,18 +3340,48 @@ fn admitNewAttempt(
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
     startOldestModel(run, preparation);
-    const start = run.requestStart(preparation);
+    var starts: [store_module.max_request_starts]store_module.HistoricalStart = undefined;
+    var staged: [store_module.max_request_starts]?*StagedStart = @splat(null);
+    var count: usize = 0;
+    var prepared: ?store_module.HistoricalStart = null;
+    if (run.shared.store.startsRideAdmission()) {
+        if (run.requestStart(preparation)) |start| if (start.reserve()) {
+            prepared = start;
+            starts[0] = start;
+            count = 1;
+        };
+        var room = run.staged.room();
+        while (count < @min(width, starts.len) and room != 0) : (room -= 1) {
+            const record = StagedStart.create(run) orelse break;
+            staged[count] = record;
+            starts[count] = record.start(run);
+            count += 1;
+        }
+    }
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
-    const admitted = run.shared.store.admitModels(kind, faults, start, pending, admissions[0..width]) catch |err| {
+    const outcome = run.shared.store.admitModels(kind, faults, starts[0..count], pending, admissions[0..width]);
+    if (prepared) |start| start.release();
+    const admitted = outcome catch |err| {
+        for (staged) |record| if (record) |unused| unused.destroy();
         for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
         return .retry_later;
     };
     for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
+    if (faults.admission_timing != null and admitted != 0) run.shared.probes.traceAdmission(admissions[0].permit.binding, faults.admission_timing.?.*);
+    for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| {
+        const record = for (&staged) |*held| {
+            const found = held.* orelse continue;
+            if (admission.request_page == &found.page) {
+                held.* = null;
+                break found;
+            }
+        } else null;
+        _ = beginAdmittedAttempt(run, token, admission, preparation, record);
+    }
+    for (staged) |record| if (record) |unused| unused.destroy();
     if (admitted == 0) return if (pending.pending()) .progress else .no_work;
-    if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admissions[0].permit.binding, sample.*);
-    for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation);
     return .admitted;
 }
 
@@ -3325,7 +3408,7 @@ fn admitRetryAttempt(
         run.custody.releaseUnused(token) catch unreachable;
         return .no_work;
     };
-    return beginAdmittedAttempt(run, token, &admission, preparation);
+    return beginAdmittedAttempt(run, token, &admission, preparation, null);
 }
 
 fn beginAdmittedAttempt(
@@ -3333,19 +3416,21 @@ fn beginAdmittedAttempt(
     token: execution.CustodyToken,
     admission: *store_module.AttemptAdmission,
     preparation: *model_adapter.Preparation,
+    staged: ?*StagedStart,
 ) execution_turn.Admission {
     const slot = run.slots.at(token.index);
-    const started = admission.request_started;
+    const started = admission.requestStarted();
     const binding = attachSlot(run, slot, token, &admission.permit) catch |err| {
-        if (started) preparation.page.close();
+        if (staged) |record| record.destroy() else if (started) preparation.page.close();
         run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("custody attachment", err);
         return .admitted;
     };
     slot.model_preparing.watch = admission.watch;
-    if (!started) {
+    if (staged != null or !started) {
         slot.model_preparing.queued = true;
         slot.model_preparing.session = admission.session;
+        if (staged) |record| run.staged.keep(token.index, record);
         startOldestModel(run, preparation);
         return .admitted;
     }
@@ -3400,8 +3485,13 @@ fn startOldestModel(run: *Run, preparation: *model_adapter.Preparation) void {
     std.debug.assert(slot.model_preparing.queued);
     slot.model_preparing.queued = false;
     const binding = slot.model_preparing.binding;
-    preparation.page.open(binding);
-    startOf(run, preparation).resumeFor(&slot.model_preparing.session);
+    if (run.staged.take(slot.model_preparing.token.index)) |staged| {
+        staged.start(run).handOver(startOf(run, preparation));
+        staged.destroy();
+    } else {
+        preparation.page.open(binding);
+        startOf(run, preparation).resumeFor(&slot.model_preparing.session);
+    }
     initModelPreparation(run, slot, binding, preparation);
 }
 

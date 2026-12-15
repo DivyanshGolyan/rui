@@ -286,7 +286,11 @@ pub const AttemptAdmission = struct {
     permit: DispatchPermit,
     session: change_ring.Id,
     watch: ?attempt.Watch = null,
-    request_started: bool = false,
+    request_page: ?*historical_domain.RequestPage = null,
+
+    pub fn requestStarted(admission: *const AttemptAdmission) bool {
+        return admission.request_page != null;
+    }
 };
 
 const latest_turn = rsql.Read(.{
@@ -1955,8 +1959,9 @@ pub const AdmitModel = struct {
     pub const Starting = struct {
         start: historical_domain.StartWhenIdle,
         selector: *const @FieldType(Store, "selector"),
+        group: *historical_domain.Starts,
         request: historical_domain.SettingsRead = undefined,
-        starts: historical_domain.Starts = .{},
+        added: bool = false,
     };
 
     pub const Effect = void;
@@ -2168,21 +2173,33 @@ pub const AdmitModel = struct {
         } };
     }
 
-    pub fn follow(member: Input, answer: *const Group.Answer) ?*historical_domain.Starts {
-        const starting = member.starting orelse return null;
-        if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) return null;
-        starting.start.resumeFor(&member.session);
-        starting.request = .init(starting.start.view, starting.start.settings, starting.selector);
-        starting.starts = .{};
-        starting.starts.add(&starting.request);
-        return &starting.starts;
+    pub fn follow(members: []const Input, answers: []const Group.Answer) ?*historical_domain.Starts {
+        var group: ?*historical_domain.Starts = null;
+        for (members, answers) |member, *answer| {
+            const starting = member.starting orelse continue;
+            starting.added = false;
+            if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) continue;
+            starting.start.resumeFor(&member.session);
+            starting.request = .init(starting.start.view, starting.start.settings, starting.selector);
+            const starts = group orelse first: {
+                starting.group.* = .{};
+                break :first starting.group;
+            };
+            starts.add(&starting.request);
+            starting.added = true;
+            group = starts;
+        }
+        return group;
     }
 
-    pub fn followed(maybe: ?*historical_domain.Starts, answer: ?*Group.Answer) void {
-        const starts = maybe orelse return;
-        const starting: *Starting = @fieldParentPtr("starts", starts);
-        const started = starting.request.finishStart(answer != null);
-        if (answer) |saved| saved.verdict.committed.request_started = started;
+    pub fn followed(members: []const Input, group: ?*historical_domain.Starts, answers: ?[]Group.Answer) void {
+        if (group == null) return;
+        for (members, 0..) |member, i| {
+            const starting = member.starting orelse continue;
+            if (!starting.added) continue;
+            const started = starting.request.finishStart(answers != null);
+            if (answers) |saved| saved[i].verdict.committed.request_page = if (started) starting.start.view else null;
+        }
     }
 
     pub fn survey(entry: *const store_core.Entry, kind: ModelAdmissionKind) !?change_ring.Id {

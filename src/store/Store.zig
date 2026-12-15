@@ -1786,7 +1786,9 @@ pub const Store = struct {
         defer mapped.unmap();
         mapped.value.init();
         defer mapped.value.deinit();
-        while (true) switch (try self.admitModelAttemptStep(admission_kind, faults, start, mapped.value)) {
+        const reserved = if (start) |into| if (into.reserve()) into else null else null;
+        defer if (reserved) |into| into.release();
+        while (true) switch (try self.admitModelAttemptStep(admission_kind, faults, reserved, mapped.value)) {
             .progress => {},
             .done => |selected_attempt| return selected_attempt,
         };
@@ -1794,11 +1796,17 @@ pub const Store = struct {
 
     pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
         var out: [1]AttemptAdmission = undefined;
-        if (try self.admitModels(admission_kind, faults, start, preparation, &out) != 0) return .{ .done = out[0] };
+        const one: [1]historical_domain.StartWhenIdle = if (start) |first| .{first} else undefined;
+        const starts: []const historical_domain.StartWhenIdle = if (start != null) &one else &.{};
+        if (try self.admitModels(admission_kind, faults, starts, preparation, &out) != 0) return .{ .done = out[0] };
         return if (preparation.pending()) .progress else .{ .done = null };
     }
 
-    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
+    pub fn startsRideAdmission(self: *const Store) bool {
+        return self.engine.batches();
+    }
+
+    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, starts: []const historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
         if (out.len == 0) return 0;
         errdefer preparation.deinit();
         const Work = model_admission_domain.AdmitModel.Work;
@@ -1818,7 +1826,7 @@ pub const Store = struct {
             }
         }
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        while (true) switch (try self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, start, preparation, out, work })) {
+        while (true) switch (try self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, starts, preparation, out, work })) {
             .done => |n| {
                 if (n != 0 or out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
                 work = .{ .select = .{ .skip = preparation.owner() } };
@@ -1842,12 +1850,12 @@ pub const Store = struct {
         return entry.finish(error{}, read.step(&access));
     }
 
-    noinline fn admitModelsWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+    noinline fn admitModelsWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, starts: []const historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
         defer if (faults.admission_timing) |timing| {
             timing.released_ns = Faults.AdmissionTiming.now(self.io);
         };
-        const pass = try self.admitModelsHeld(admission_kind, faults, start, preparation, out, work);
+        const pass = try self.admitModelsHeld(admission_kind, faults, starts, preparation, out, work);
         if (pass == .next) return pass;
         const n = pass.done;
         for (out[0..n]) |*answer| answer.* = self.watchedFrom(answer.*).?;
@@ -1861,11 +1869,14 @@ pub const Store = struct {
         return admission;
     }
 
-    fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+    fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, starts: []const historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         const entry = try enter(self, .none);
         defer entry.release();
-        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
-        const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, out, work);
+        var group: historical_domain.Starts = .{};
+        var startings: [historical_domain.max_starts]model_admission_domain.AdmitModel.Starting = undefined;
+        const count = if (self.startsRideAdmission()) @min(starts.len, startings.len) else 0;
+        for (starts[0..count], startings[0..count]) |start, *starting| starting.* = .{ .start = start, .selector = &self.selector, .group = &group };
+        const outcome = admitPicked(&entry, admission_kind, faults, startings[0..count], preparation, out, work);
         return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
@@ -1881,7 +1892,7 @@ pub const Store = struct {
         };
     }
 
-    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?*model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, startings: []model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         const T = model_admission_domain.AdmitModel;
         if (work == .freeze) {
             const offer = try T.FreezeOffer.run(entry, work.freeze.offered, faults);
@@ -1922,7 +1933,7 @@ pub const Store = struct {
                 if (count == 0) return .{ .done = 0 };
                 break :width count;
             };
-            inputs[0].starting = starting;
+            for (inputs[0..width], 0..) |*input, i| input.starting = if (i < startings.len) &startings[i] else null;
             var stale: T.Stale = .{};
             const pass = try T.admit(entry, inputs[0..width], preparation, faults, out, &stale);
             if (ready.trusted() and stale.indices.len != 0) {

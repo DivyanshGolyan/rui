@@ -1540,12 +1540,12 @@ test "an admission's commit reads the request's settings where its message carri
                 var settings: HistoricalSettings = undefined;
                 const admitted = (try storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
                 const binding = admitted.permit.binding;
-                if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
-                if (!admitted.request_started) view.open(&storage, binding);
+                if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.requestStarted());
+                if (!admitted.requestStarted()) view.open(&storage, binding);
                 defer view.close();
                 const before = storage.testing_content_work.rounds;
                 try view.settings(&settings);
-                try std.testing.expectEqual(before + @intFromBool(!admitted.request_started), storage.testing_content_work.rounds);
+                try std.testing.expectEqual(before + @intFromBool(!admitted.requestStarted()), storage.testing_content_work.rounds);
                 var plain_view: TestingPage = undefined;
                 var plain: HistoricalSettings = undefined;
                 plain_view.open(&storage, binding);
@@ -1645,9 +1645,9 @@ test "a request start reads the first history round from where its caller rememb
                 };
                 const admitted = (try storage.admitModelAttemptInto(.message, .{}, start)).?;
                 binding = admitted.permit.binding;
-                if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
+                if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.requestStarted());
                 try std.testing.expectEqualStrings(session.slice(), &admitted.session);
-                if (!admitted.request_started) {
+                if (!admitted.requestStarted()) {
                     view.open(&storage, binding);
                     start.resumeFor(&admitted.session);
                 }
@@ -1657,7 +1657,7 @@ test "a request start reads the first history round from where its caller rememb
                 try view.settings(&settings);
                 var buffer: [8 * 1024]u8 = undefined;
                 const read = try walk(&view, after, &buffer);
-                const ahead: u16 = (if (admitted.request_started) @as(u16, 0) else 1) + @intFromBool(variant != .right);
+                const ahead: u16 = (if (admitted.requestStarted()) @as(u16, 0) else 1) + @intFromBool(variant != .right);
                 try std.testing.expectEqual(ahead, rounds.taken().rounds);
 
                 var plain_view: TestingPage = undefined;
@@ -2694,7 +2694,7 @@ const DeferredAdmission = struct {
         preparation.init();
         defer preparation.deinit();
         if (cold) storage.identities().ready.distrust();
-        try std.testing.expectEqual(peers.len, try storage.admitModels(kind, .{}, null, preparation, &out));
+        try std.testing.expectEqual(peers.len, try storage.admitModels(kind, .{}, &.{}, preparation, &out));
         for (peers, out[0..peers.len]) |session, admission| {
             try std.testing.expectEqualStrings(session.slice(), &admission.watch.?.session);
             try ModelOracle.checkBinding(&storage, admission);
@@ -2704,7 +2704,7 @@ const DeferredAdmission = struct {
         try ModelOracle.submit(&storage, &tmp, peers[0], "during-preparation", 0);
         _ = try storage.dispatchWork(false, .fromFree(out.len, true));
         if (cold) storage.identities().ready.distrust();
-        try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, preparation, &out));
+        try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, &.{}, preparation, &out));
         try std.testing.expectEqualStrings(peers[0].slice(), &out[0].watch.?.session);
         try std.testing.expect(preparation.pending());
         try std.testing.expectEqualStrings(owner.slice(), &preparation.owner());
@@ -2720,7 +2720,7 @@ const DeferredAdmission = struct {
                 try std.testing.expect(preparation.phase != .idle);
                 try std.testing.expectEqualStrings(owner.slice(), &preparation.read.session);
             }
-            const count = try storage.admitModels(kind, .{}, null, preparation, &out);
+            const count = try storage.admitModels(kind, .{}, &.{}, preparation, &out);
             if (count == 0) {
                 try std.testing.expect(preparation.pending());
                 continue;
@@ -2838,7 +2838,7 @@ test "model admission oracle refreshes a deleted oldest input when a live third 
             mapped.value.init();
             defer mapped.value.deinit();
             var out: [3]ModelOracle.Admission = undefined;
-            try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
+            try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, &.{}, mapped.value, &out));
             const live_first = std.mem.eql(u8, peers[1].slice(), &out[0].watch.?.session);
             if (!case.rerun) {
                 try std.testing.expect(live_first);
@@ -2848,7 +2848,7 @@ test "model admission oracle refreshes a deleted oldest input when a live third 
                 try std.testing.expectEqual(1, remaining.len);
                 try std.testing.expectEqualStrings(second.slice(), &remaining[0].session);
             } else if (!live_first) try std.testing.expectEqualStrings(second.slice(), &out[0].watch.?.session);
-            try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
+            try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, &.{}, mapped.value, &out));
             try std.testing.expectEqualStrings(if (live_first) second.slice() else peers[1].slice(), &out[0].watch.?.session);
         }
     }.run);
@@ -2886,7 +2886,7 @@ const ModelOracle = struct {
         ));
     }
 
-    const Progress = struct { prepared: bool = false, started: usize = 0, first: usize = 0, stayed_trusted: bool = false };
+    const Progress = struct { prepared: bool = false, started: usize = 0, offered: usize = 0, first: usize = 0, stayed_trusted: bool = false };
 
     fn drain(storage: *Store, kind: ModelAdmissionKind, out: []Admission, cap: usize) !Progress {
         _ = try storage.dispatchWork(kind == .open_turn_message, .fromFree(cap, true));
@@ -2900,23 +2900,32 @@ const ModelOracle = struct {
         var steps: usize = 0;
         while (done < out.len or preparation.pending()) : (steps += 1) {
             try std.testing.expect(steps < 128 and done < out.len);
-            var view: TestingPage = undefined;
-            var settings: HistoricalSettings = undefined;
+            var views: [historical_domain.max_starts]TestingPage = undefined;
+            var settings: [historical_domain.max_starts]HistoricalSettings = undefined;
+            var starts: [historical_domain.max_starts]historical_domain.StartWhenIdle = undefined;
             const batch = out[done..][0..@min(cap, out.len - done)];
+            const offered = @min(batch.len, starts.len);
+            for (starts[0..offered], views[0..offered], settings[0..offered]) |*start, *view, *out_settings| {
+                start.* = .{ .view = view.pageFor(storage), .settings = out_settings };
+                try std.testing.expect(start.reserve());
+            }
+            defer for (starts[0..offered]) |start| start.release();
             const ready = &storage.identities().ready;
             const rebuilds = ready.rebuilds;
-            const count = try storage.admitModels(kind, .{}, .{ .view = view.pageFor(storage), .settings = &settings }, preparation, batch);
+            const count = try storage.admitModels(kind, .{}, starts[0..offered], preparation, batch);
             const trusted = ready.trusted();
             if (steps == 0) progress.first = count;
             if (preparation.pending()) progress.prepared = true;
+            progress.offered += @min(count, offered);
             try std.testing.expect(count <= batch.len and (count != 0 or preparation.pending()));
             for (batch[0..count], 0..) |admission, i| {
-                if (admission.request_started) {
+                if (admission.request_page) |page| {
+                    const view: *TestingPage = @fieldParentPtr("page", page);
                     defer view.close();
                     progress.started += 1;
-                    try std.testing.expectEqual(0, i);
                     try std.testing.expectEqualDeep(admission.permit.binding, view.page.binding);
-                    try view.settings(&settings);
+                    const slot = (@intFromPtr(view) - @intFromPtr(&views)) / @sizeOf(TestingPage);
+                    try view.settings(&settings[slot]);
                 }
                 try checkBinding(storage, admission);
                 for (out[0 .. done + i]) |earlier| try std.testing.expect(!std.mem.eql(u8, &earlier.watch.?.session, &admission.watch.?.session));
@@ -2928,7 +2937,7 @@ const ModelOracle = struct {
             done += count;
         }
         var extra: [1]Admission = undefined;
-        try std.testing.expectEqual(0, try storage.admitModels(kind, .{}, null, preparation, &extra));
+        try std.testing.expectEqual(0, try storage.admitModels(kind, .{}, &.{}, preparation, &extra));
         try std.testing.expect(!preparation.pending());
         return progress;
     }
@@ -2976,7 +2985,8 @@ const ModelOracle = struct {
             try std.testing.expectEqual(16, progress.first);
             try std.testing.expect(progress.stayed_trusted);
             try std.testing.expectEqual(generation + 2, storage.commitGeneration());
-            try std.testing.expectEqual(if (case.engine == .mysql) @as(usize, 2) else 0, progress.started);
+            try std.testing.expectEqual(if (case.engine == .mysql) progress.offered else 0, progress.started);
+            try std.testing.expect(case.engine != .mysql or progress.started > 2);
         }
         _ = try drain(&serial, .message, &expected, 1);
         try expectSameStore(&serial, &storage);
