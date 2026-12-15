@@ -17,6 +17,31 @@ pub const Client = struct {
     revoked: bool = false,
 
     runs: ?[]const @import("github_sample.zig").Observation = null,
+    workflow_state: ?@import("github_workflow_poll.zig").Checkpoint = null,
+
+    pub fn blockedUntil(self: *Client, now: i64) ?i64 {
+        if (self.retry_at) |deadline| {
+            if (now < deadline) return deadline;
+            self.retry_at = null;
+        }
+        return null;
+    }
+
+    fn currentTime(self: *Client) i64 {
+        return @intCast(std.Io.Clock.real.now(self.io).toSeconds());
+    }
+
+    pub fn endPoll(self: *Client) void {
+        self.runs = null;
+        self.workflow_state = null;
+        var it = self.cache.iterator();
+        while (it.next()) |entry| {
+            entry.value_ptr.deinit(self.memory);
+            self.memory.free(entry.key_ptr.*);
+        }
+        self.cache.deinit(self.memory);
+        self.cache = .empty;
+    }
 
     pub fn rememberRuns(self: *Client, runs: []const @import("github_sample.zig").Observation) void {
         self.runs = runs;
@@ -26,7 +51,22 @@ pub const Client = struct {
         var buffer: transport.Endpoint.PathBuffer = undefined;
         const path = try endpoint.path(&buffer);
         if (self.cache.get(path)) |saved| return clone(arena, saved);
-        if (self.retry_at != null) return error.RateLimited;
+        return self.fetch(arena, endpoint, path);
+    }
+
+    pub fn getFresh(self: *Client, arena: Allocator, endpoint: transport.Endpoint) !Response {
+        var buffer: transport.Endpoint.PathBuffer = undefined;
+        const path = try endpoint.path(&buffer);
+        if (self.cache.fetchRemove(path)) |old| {
+            var response = old.value;
+            response.deinit(self.memory);
+            self.memory.free(old.key);
+        }
+        return self.fetch(arena, endpoint, path);
+    }
+
+    fn fetch(self: *Client, arena: Allocator, endpoint: transport.Endpoint, path: []const u8) !Response {
+        if (self.blockedUntil(self.currentTime()) != null) return error.RateLimited;
         const response = if (test_hooks and self.origin != null)
             try transport.getForTest(arena, self.io, self.secret, endpoint, null, self.deadline, self.cancel, self.origin.?)
         else
@@ -43,7 +83,7 @@ pub const Client = struct {
     }
 
     pub fn graphql(self: *Client, arena: Allocator, request: transport.GraphqlRequest) !Response {
-        if (self.retry_at != null) return error.RateLimited;
+        if (self.blockedUntil(self.currentTime()) != null) return error.RateLimited;
         var response = if (test_hooks and self.origin != null)
             try transport.readGraphqlForTest(arena, self.io, self.secret, request, self.deadline, self.cancel, self.origin.?)
         else
@@ -66,7 +106,7 @@ pub const Client = struct {
         const reply: Reply = .{ .status = response.status, .retry_after = response.retry_after, .rate_remaining = response.rate_remaining, .rate_reset = response.rate_reset };
         if (response.status == 401) self.revoked = true;
         if (reply.exhausted() or response.status == 429 or response.retry_after != null) {
-            const now: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
+            const now = self.currentTime();
             self.retry_at = @max(self.retry_at orelse now, reply.retryAt(now) orelse now + 60);
         }
         if (@import("github_observation.zig").reflects(self.secret.bytes, &.{ response.body, response.link, response.etag })) return error.InvalidResponse;
@@ -96,6 +136,19 @@ test "GitHub exhausted REST response blocks uncached followup requests" {
         .origin = "http://127.0.0.1:1",
     };
     try client.inspect(.{ .status = 200, .body = try arena.dupe(u8, "{}"), .rate_remaining = try arena.dupe(u8, "0") });
+    const pull: transport.Endpoint = .{ .resource = "/repos/a/b/pulls/42" };
+    try client.cache.put(arena, try arena.dupe(u8, pull.resource), .{ .status = 200, .body = try arena.dupe(u8, "old head") });
+    const cached = try client.get(arena, pull);
+    try std.testing.expectEqualStrings("old head", cached.body);
+    try std.testing.expectError(error.RateLimited, client.getFresh(arena, pull));
+    try std.testing.expectError(error.RateLimited, client.get(arena, pull));
     try std.testing.expectError(error.RateLimited, client.get(arena, .identity));
     try std.testing.expectError(error.RateLimited, client.graphql(arena, .{ .merge_queue = .{ .owner = "org", .repo = "project", .number = 42 } }));
+    const deadline = client.retry_at.?;
+    try std.testing.expectEqual(deadline, client.blockedUntil(deadline - 1).?);
+    try std.testing.expect(client.blockedUntil(deadline) == null);
+    try std.testing.expect(client.blockedUntil(deadline + 1) == null);
+    try client.inspect(.{ .status = 429, .body = try arena.dupe(u8, "{}") });
+    try std.testing.expect(client.blockedUntil(client.currentTime()) != null);
+    client.endPoll();
 }

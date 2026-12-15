@@ -14,11 +14,30 @@ const Batch = struct { rows: []const sample.Observation, changes: sample.Changes
 fn read(arena: Allocator, client: *Client, target: Target, source: *const sources.Source, subscription: Subscription, previous: ?sources.Checkpoint) !Batch {
     const rows = if (previous) |p| p.rows else null;
     const runs = if (previous) |p| p.runs else null;
+    client.workflow_state = if (previous) |p| p.workflow_state else null;
     const current = try sources.observe(arena, client, target, source.name, rows, runs);
     return .{ .rows = current, .changes = try sample.compare(arena, subscription, rows, current) };
 }
 
+fn failure(arena: Allocator, source: *sources.Source, now: i64, err: anyerror, retry_at: ?i64, jitter: u32) !?Text {
+    if (!source.schedule.fail(now, err, retry_at, jitter)) return null;
+    return try std.json.Stringify.valueAlloc(arena, .{
+        .event = "watch.degraded",
+        .source = source.name,
+        .reason = @errorName(err),
+        .consecutive_failures = source.schedule.failures,
+        .retry_at = source.schedule.next,
+    }, .{});
+}
+
+fn incomplete(checkpoint: sources.Checkpoint) bool {
+    for (checkpoint.runs orelse checkpoint.rows) |row| if (row.workflow_pending) return true;
+    return false;
+}
+
 pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription: Subscription, plan: []sources.Source, sink: anytype, now: i64, seed: u64) !Outcome {
+    defer client.endPoll();
+    if (client.blockedUntil(now)) |deadline| return .{ .wait = deadline };
     var terminal: ?Text = null;
     var next: i64 = std.math.maxInt(i64);
     for (plan, 0..) |*source, i| {
@@ -35,14 +54,7 @@ pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription:
             const batch = read(arena, client, target, source, subscription, previous) catch |err| {
                 if (err == error.Cancelled or err == error.OutOfMemory) return err;
                 if (terminal != null) continue;
-                if (source.schedule.fail(@max(now, sink.now()), err, client.retry_at, jitter)) {
-                    const notice = try std.json.Stringify.valueAlloc(arena, .{
-                        .event = "watch.degraded",
-                        .source = source.name,
-                        .reason = @errorName(err),
-                        .consecutive_failures = source.schedule.failures,
-                        .retry_at = source.schedule.next,
-                    }, .{});
+                if (try failure(arena, source, @max(now, sink.now()), err, client.retry_at, jitter)) |notice| {
                     if (try sink.publish(notice)) return .{ .finish = try client.memory.dupe(u8, notice) };
                 }
                 next = @min(next, source.schedule.next);
@@ -50,7 +62,6 @@ pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription:
                 continue;
             };
             const changes = batch.changes;
-            const recovered = source.schedule.success(@max(now, sink.now()), changes.active, sources.running(batch.rows), jitter);
             for (changes.deliveries.items) |delivery| {
                 const encoded = try @import("github_delivery.zig").encode(arena, delivery, @import("github_pr_watch.zig").max_resolution_bytes);
                 if (delivery.end == .target_terminal and previous != null) {
@@ -62,11 +73,17 @@ pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription:
                 } else if (delivery.end != null or try sink.publish(encoded)) return .{ .finish = try client.memory.dupe(u8, encoded) };
             }
             if (terminal != null) continue;
-            if (recovered) {
+            const checkpoint: sources.Checkpoint = .{ .rows = batch.rows, .runs = client.runs, .workflow_state = client.workflow_state };
+            const finished = @max(now, sink.now());
+            if (incomplete(checkpoint)) {
+                if (try failure(arena, source, finished, error.ObservationGap, client.retry_at, jitter)) |notice| {
+                    if (try sink.publish(notice)) return .{ .finish = try client.memory.dupe(u8, notice) };
+                }
+            } else if (source.schedule.success(finished, changes.active, sources.running(batch.rows), jitter)) {
                 const notice = try std.json.Stringify.valueAlloc(arena, .{ .event = "watch.recovered", .source = source.name }, .{});
                 if (try sink.publish(notice)) return .{ .finish = try client.memory.dupe(u8, notice) };
             }
-            try source.save(allocator, .{ .rows = batch.rows, .runs = client.runs });
+            try source.save(allocator, checkpoint);
         }
         next = @min(next, source.schedule.next);
         if (client.retry_at != null) break;
@@ -112,13 +129,107 @@ test "GitHub shifted repository page retries from the last complete sample" {
     const second =
         \\{"number":2,"state":"open","title":"new","body":null,"html_url":"https://github.com/a/b/issues/2","assignees":[]}
     ;
-    try client.cache.put(arena, path ++ "2", .{ .status = 200, .body = try arena.dupe(u8, "[" ++ second ++ "," ++ first ++ "]") });
     const clean = "[" ++ second ++ "," ++ first ++ "]";
     for ([_]Text{ "[" ++ first ++ "]", "[" ++ second ++ "]", clean, clean }, 0..) |body, index| {
-        try client.cache.put(arena, path ++ "1", .{ .status = 200, .body = try arena.dupe(u8, body), .link = if (index == 1) try arena.dupe(u8, "<https://api.github.com" ++ path ++ "2>; rel=\"next\"") else null });
+        if (index == 1) try client.cache.put(arena, try arena.dupe(u8, path ++ "2"), .{ .status = 200, .body = try arena.dupe(u8, clean) });
+        try client.cache.put(arena, try arena.dupe(u8, path ++ "1"), .{ .status = 200, .body = try arena.dupe(u8, body), .link = if (index == 1) try arena.dupe(u8, "<https://api.github.com" ++ path ++ "2>; rel=\"next\"") else null });
         const outcome = try poll(arena, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
         try std.testing.expect(outcome == .wait);
         try std.testing.expectEqual(@as(u32, @intFromBool(index == 1)), plan[0].schedule.failures);
         try std.testing.expectEqual(@as(usize, @intFromBool(index >= 2)), sink.delivered);
+    }
+}
+
+test "GitHub poll shares reads within a cycle and observes a changed check after rate reset" {
+    const transport = @import("github_transport.zig");
+    const Peer = @import("http").testing.Peer;
+    const Fixture = struct {
+        peer: *Peer,
+        deadline: transport.Deadline,
+        done: std.atomic.Value(bool) = .init(false),
+        cancel: std.atomic.Value(bool) = .init(false),
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            if (peer.streams.items.len == 1) return peer.respond(stream, 200,
+                \\{"id":18,"name":"test","head_sha":"abc","status":"in_progress","conclusion":null,"html_url":"check-url"}
+            );
+            peer.respond(stream, 200,
+                \\{"id":18,"name":"test","head_sha":"abc","status":"completed","conclusion":"success","html_url":"check-url"}
+            );
+        }
+
+        fn now(_: *@This()) i64 {
+            return 0;
+        }
+        fn stepDeadline(self: *@This()) transport.Deadline {
+            return self.deadline;
+        }
+        fn publish(_: *@This(), _: Text) !bool {
+            return error.UnexpectedDelivery;
+        }
+        fn step(self: *@This()) !bool {
+            try self.peer.pump();
+            return self.done.load(.acquire);
+        }
+
+        fn run(self: *@This()) anyerror!void {
+            defer self.done.store(true, .release);
+            var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture-secret") };
+            const url = self.peer.url();
+            var client: Client = .{ .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = arena, .origin = url[0 .. url.len - "/v1/responses".len] };
+            const target = try @import("github_target.zig").parse("https://github.com/a/b/runs/18");
+            const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{}", .{});
+            const sub = (try @import("github_selector.zig").parse(arena, args, .check_run)).ok;
+            const plan = try sources.plan(arena, .check_run, sub);
+            var shared = try client.get(arena, .{ .resource = "/repos/a/b/check-runs/18" });
+            shared.deinit(arena);
+            const initial = try poll(arena, &client, target, sub, plan, self, 0, 0);
+            try std.testing.expect(initial == .wait);
+            const reset = initial.wait + 10;
+            client.retry_at = reset;
+            try std.testing.expectEqual(reset, (try poll(arena, &client, target, sub, plan, self, reset - 1, 0)).wait);
+            const last = try poll(arena, &client, target, sub, plan, self, reset, 0);
+            try std.testing.expect(last == .finish);
+            const result = try std.json.parseFromSliceLeaky(std.json.Value, arena, last.finish, .{});
+            try std.testing.expectEqualStrings("success", result.object.get("check_run").?.object.get("conclusion").?.string);
+        }
+    };
+    const io = std.testing.io;
+    const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond });
+    defer peer.stop();
+    var fixture: Fixture = .{ .peer = peer, .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) };
+    var pending = try std.Io.concurrent(io, Fixture.run, .{&fixture});
+    @import("test_poll").waitUntil(io, fixture.deadline, &fixture, Fixture.step) catch |err| {
+        fixture.cancel.store(true, .release);
+        pending.cancel(io) catch {};
+        return err;
+    };
+    try pending.await(io);
+    try std.testing.expectEqual(2, peer.streams.items.len);
+}
+
+test "GitHub incomplete attempts degrade run and job sources while preserving current deliveries" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const delayed: sample.Observation = .{ .identity = "workflow_run/1/1", .payload = .null, .workflow_pending = true };
+    const current: sample.Observation = .{ .identity = "workflow_run/1/2", .payload = .null };
+    const runs = [_]sample.Observation{ delayed, current };
+    for ([_]sources.Checkpoint{ .{ .rows = &runs, .runs = null }, .{ .rows = &.{}, .runs = &runs } }) |checkpoint| {
+        var source: sources.Source = .{ .name = if (checkpoint.runs == null) "workflow_run" else "workflow_job" };
+        defer source.deinit(std.testing.allocator);
+        try source.save(std.testing.allocator, checkpoint);
+        const saved = (try source.previous(arena)).?;
+        try std.testing.expect(incomplete(saved));
+        try std.testing.expectEqualStrings(current.identity, (saved.runs orelse saved.rows)[1].identity);
+        for (1..4) |i| {
+            const notice = try failure(arena, &source, source.schedule.next, error.ObservationGap, null, 0);
+            try std.testing.expectEqual(i == 3, notice != null);
+        }
+        try std.testing.expect(!incomplete(.{ .rows = &.{current}, .runs = null }));
+        try std.testing.expect(source.schedule.success(source.schedule.next, true, false, 0));
     }
 }

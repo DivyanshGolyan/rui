@@ -43,10 +43,14 @@ fn object(arena: Allocator, fields: anytype) !Value {
     return result;
 }
 
-fn getPull(arena: Allocator, client: anytype, target: Target) !Value {
+fn getPull(arena: Allocator, client: anytype, target: Target, mode: enum { cached, fresh }) !Value {
     const n = target.subject.pull_request;
     const path = try std.fmt.allocPrint(arena, "/repos/{s}/{s}/pulls/{d}", .{ target.owner, target.repo, n });
-    const raw = try json(arena, try client.get(arena, transport.Endpoint{ .resource = path }));
+    const endpoint: transport.Endpoint = .{ .resource = path };
+    const raw = try json(arena, switch (mode) {
+        .cached => try client.get(arena, endpoint),
+        .fresh => try client.getFresh(arena, endpoint),
+    });
     const number = try field(raw, "number");
     if (number != .integer or number.integer != n) return invalid;
     return raw;
@@ -93,7 +97,7 @@ fn action(arena: Allocator, item: Value, verb: Text, identity: Text, comparison:
 }
 
 fn pull(arena: Allocator, client: anytype, target: Target) ![]const Observation {
-    const raw = try getPull(arena, client, target);
+    const raw = try getPull(arena, client, target, .cached);
     const status = try parse.pull(raw);
     const item = try summary(arena, raw, status);
     if (status.lifecycle == .closed or status.lifecycle == .merged) {
@@ -115,32 +119,57 @@ fn pull(arena: Allocator, client: anytype, target: Target) ![]const Observation 
     var edited = try summary(arena, raw, status);
     var it = metadata.object.iterator();
     while (it.next()) |entry| try edited.object.put(arena, entry.key_ptr.*, entry.value_ptr.*);
-    const result = try arena.alloc(Observation, 3);
-    result[0] = try action(arena, item, "synchronize", "head", try field(item, "head"));
-    result[1] = try action(arena, item, if (status.lifecycle == .draft) "converted_to_draft" else "ready_for_review", "draft", try field(item, "draft"));
-    result[2] = try action(arena, edited, "edited", "metadata", metadata);
-    return result;
+    var result: std.ArrayList(Observation) = .empty;
+    try result.ensureTotalCapacityPrecise(arena, 3);
+    try headAndDraft(arena, &result, item, null);
+    try result.append(arena, try action(arena, edited, "edited", "metadata", metadata));
+    return result.items;
+}
+
+pub fn headAndDraft(arena: Allocator, result: *std.ArrayList(Observation), item: Value, previous_child: ?Value) !void {
+    const head = try field(item, "head");
+    const draft = try boolean(item, "draft");
+    const start = result.items.len;
+    if (previous_child == null or !std.mem.eql(u8, try text(head, "sha"), try text(try field(previous_child.?, "head"), "sha"))) {
+        try result.append(arena, try action(arena, item, "synchronize", "head", head));
+    }
+    if (previous_child == null or draft != try boolean(previous_child.?, "draft")) {
+        try result.append(arena, try action(arena, item, if (draft) "converted_to_draft" else "ready_for_review", "draft", .{ .bool = draft }));
+    }
+    if (previous_child != null) {
+        const number = (try field(item, "number")).integer;
+        for (result.items[start..]) |*change| change.identity = try std.fmt.allocPrint(arena, "pull_request/{d}/{s}", .{ number, change.identity });
+    }
 }
 
 pub fn queue(arena: Allocator, client: anytype, target: Target, previous: ?[]const Observation) ![]const Observation {
-    const raw = try getPull(arena, client, target);
+    const raw = try getPull(arena, client, target, .cached);
     const status = try parse.pull(raw);
     if (status.lifecycle == .merged or status.lifecycle == .closed) return &.{};
     var sets: watch.MetadataSets = .{};
     const base = parse.metadata(raw, &sets).base orelse return invalid;
     const pr: watch.PrKey = .{ .owner = target.owner, .repo = target.repo, .number = target.subject.pull_request };
     const root = try graphql(arena, client, .{ .merge_queue = pr });
-    const state: Value = switch (try parse.mergeQueue(root, status.head, base)) {
-        .absent => .null,
-        .entry => |entry| string(@tagName(entry.state)),
+    const membership = try parse.mergeQueue(root, status.head, base);
+    const id: Text = switch (membership) {
+        .absent => "absent",
+        .entry => |entry| try std.fmt.allocPrint(arena, "{s}", .{std.fmt.bytesToHex(entry.id, .lower)}),
     };
+    const last = previous orelse &.{};
+    const prior = if (last.len == 0) "absent" else last[last.len - 1].identity;
+    const replaced = membership == .entry and !std.mem.eql(u8, prior, "absent") and !std.mem.eql(u8, prior, id);
+    const result = try arena.alloc(Observation, if (replaced) 2 else 1);
+    if (replaced) {
+        var removed = try summary(arena, raw, status);
+        try removed.object.put(arena, "merge_queue", .null);
+        result[0] = try action(arena, removed, "dequeued", "removed", string(prior));
+    }
+    const state: Value = if (membership == .entry) string(@tagName(membership.entry.state)) else .null;
     var item = try summary(arena, raw, status);
     try item.object.put(arena, "merge_queue", state);
-    const last = previous orelse &.{};
-    const prior: Value = if (last.len == 0) .null else try field(last[0].comparison orelse return invalid, "state");
-    const verb: Text = if (state == .null) "dequeued" else if (prior == .null) "enqueued" else "edited";
-    const result = try arena.alloc(Observation, 1);
-    result[0] = try action(arena, item, verb, "queue", try object(arena, .{ .state = state }));
+    const current = &result[result.len - 1];
+    current.* = try action(arena, item, if (membership == .entry) "enqueued" else "dequeued", id, try object(arena, .{ .state = state }));
+    current.on_change = "edited";
     return result;
 }
 
@@ -152,6 +181,10 @@ const Fixture = struct {
         const path = endpoint.resource;
         const body = if (std.mem.eql(u8, path, "/repos/o/r/pulls/7")) self.pull_json else self.response;
         return .{ .status = 200, .body = try arena.dupe(u8, body) };
+    }
+
+    pub fn getFresh(self: Fixture, arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
+        return self.get(arena, endpoint);
     }
 
     pub fn graphql(self: Fixture, arena: Allocator, _: transport.GraphqlRequest) !transport.Response {
@@ -214,6 +247,19 @@ test "GitHub pull queue matches head and base and distinguishes membership from 
     try std.testing.expectEqualStrings("enqueued", try text((try deliveries(a, first, next))[0].payload, "action"));
     try std.testing.expectEqual(0, (try deliveries(a, next, same)).len);
     try std.testing.expectEqualStrings("dequeued", try text((try deliveries(a, same, first))[0].payload, "action"));
+    const locked = try std.mem.replaceOwned(u8, a, present, "QUEUED", "LOCKED");
+    const edited = try queue(a, Fixture{ .response = locked }, pr_target, same);
+    try std.testing.expectEqualStrings("edited", try text((try deliveries(a, same, edited))[0].payload, "action"));
+    for ([_]Text{ present, locked }) |body| {
+        const replacement = try std.mem.replaceOwned(u8, a, body, "\"Q\"", "\"R\"");
+        const renewed = try queue(a, Fixture{ .response = replacement }, pr_target, same);
+        const events = try deliveries(a, same, renewed);
+        try std.testing.expectEqual(2, events.len);
+        try std.testing.expectEqualStrings("dequeued", try text(events[0].payload, "action"));
+        try std.testing.expectEqualStrings("enqueued", try text(events[1].payload, "action"));
+        const quiet = try queue(a, Fixture{ .response = replacement }, pr_target, renewed);
+        try std.testing.expectEqual(0, (try deliveries(a, renewed, quiet)).len);
+    }
     const stale = try std.mem.replaceOwned(u8, a, present, sha_a, sha_b);
     try std.testing.expectError(invalid, queue(a, Fixture{ .response = stale }, pr_target, next));
 }
@@ -327,7 +373,7 @@ const Entry = struct {
 
 fn entries(arena: Allocator, client: anytype, target: Target) ![]const Observation {
     const reviews = target.kind() == .pull_request;
-    const head = if (reviews) try text(try field(try getPull(arena, client, target), "head"), "sha") else target.subject.commit;
+    const head = if (reviews) try text(try field(try getPull(arena, client, target, .cached), "head"), "sha") else target.subject.commit;
     const path = if (reviews)
         try std.fmt.allocPrint(arena, "/repos/{s}/{s}/pulls/{d}/reviews", .{ target.owner, target.repo, target.subject.pull_request })
     else
@@ -369,6 +415,10 @@ fn entries(arena: Allocator, client: anytype, target: Target) ![]const Observati
                 });
             }
         }
+    }
+    if (reviews) {
+        const final = try getPull(arena, client, target, .fresh);
+        if (!std.ascii.eqlIgnoreCase(head, try text(try field(final, "head"), "sha"))) return error.HeadChanged;
     }
     return result.items;
 }
@@ -429,4 +479,48 @@ test "GitHub pull adapter reports commit comments once and rejects mismatched co
     try std.testing.expectEqual(0, (try compare(a, sub, first, next)).deliveries.items.len);
     const mismatch = try std.mem.replaceOwned(u8, a, body, sha_a, sha_b);
     try std.testing.expectError(invalid, observe(a, Fixture{ .response = mismatch }, target, "commit_comment", first));
+}
+
+test "GitHub pull discards approvals if the head moves before or between review pages" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const Paged = struct {
+        moved: Text,
+        change: enum { never, before_first, between_pages },
+        changed: bool = false,
+
+        pub fn get(self: *@This(), arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
+            const path = endpoint.resource;
+            if (std.mem.eql(u8, path, "/repos/o/r/pulls/7")) return (Fixture{}).get(arena, endpoint);
+            const base = "/repos/o/r/pulls/7/reviews?per_page=100&page=";
+            if (std.mem.eql(u8, path, base ++ "1")) {
+                self.changed = self.change == .before_first;
+                return .{
+                    .status = 200,
+                    .body = try arena.dupe(u8, "[" ++ example_entry ++ "]"),
+                    .link = try arena.dupe(u8, "<https://api.github.com" ++ base ++ "2>; rel=\"next\""),
+                };
+            }
+            if (!std.mem.eql(u8, path, base ++ "2")) return error.UnexpectedPath;
+            if (self.change == .between_pages) self.changed = true;
+            return .{ .status = 200, .body = try arena.dupe(u8, "[]") };
+        }
+
+        pub fn getFresh(self: *@This(), arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
+            return (Fixture{ .pull_json = if (self.changed) self.moved else open_pull }).get(arena, endpoint);
+        }
+
+        pub fn graphql(_: *@This(), _: Allocator, _: transport.GraphqlRequest) !transport.Response {
+            return error.UnexpectedRequest;
+        }
+    };
+    const event = "pull_request_review";
+    var client: Paged = .{ .moved = try std.mem.replaceOwned(u8, a, open_pull, sha_a, sha_b), .change = .never };
+    const stable = try observe(a, &client, pr_target, event, &.{});
+    try std.testing.expectEqual(1, (try deliveries(a, &.{}, stable)).len);
+    client.change = .before_first;
+    try std.testing.expectError(error.HeadChanged, observe(a, &client, pr_target, event, &.{}));
+    client.change = .between_pages;
+    try std.testing.expectError(error.HeadChanged, observe(a, &client, pr_target, event, &.{}));
 }

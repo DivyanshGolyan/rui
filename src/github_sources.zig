@@ -11,6 +11,7 @@ const Text = []const u8;
 pub const Checkpoint = struct {
     rows: []const Observation,
     runs: ?[]const Observation,
+    workflow_state: ?@import("github_workflow_poll.zig").Checkpoint = null,
 };
 
 pub const Source = struct {
@@ -123,4 +124,53 @@ test "GitHub source restores the last good job and workflow snapshots together" 
     try std.testing.expectEqual(0, restored.rows.len);
     try std.testing.expectEqualStrings("workflow_run/17/2", restored.runs.?[0].identity);
     try std.testing.expect(running(restored.runs.?));
+}
+
+test "GitHub jobs-only selection ends with a direct run but follows future workflow runs" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"only":["workflow_job"]}
+    , .{});
+    const selector = @import("github_selector.zig");
+    const direct = (try selector.parse(arena, args, .workflow_run)).ok;
+    const run = try plan(arena, .workflow_run, direct);
+    try std.testing.expectEqual(2, run.len);
+    try std.testing.expectEqualStrings("workflow_run", run[0].name);
+    try std.testing.expectEqualStrings("workflow_job", run[1].name);
+    const ended: Observation = .{ .identity = "workflow_run/17/1", .terminal = true, .payload = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"event":"workflow_run","action":"completed","workflow_run":{"status":"completed","conclusion":"success"}}
+    , .{}) };
+    try std.testing.expect(!direct.selected(ended.payload));
+    const result = try sample.compare(arena, direct, null, &.{ended});
+    try std.testing.expectEqual(1, result.deliveries.items.len);
+    try std.testing.expect(result.deliveries.items[0].end == .target_terminal);
+    const workflow = try plan(arena, .workflow, (try selector.parse(arena, args, .workflow)).ok);
+    try std.testing.expectEqual(1, workflow.len);
+    try std.testing.expectEqualStrings("workflow_job", workflow[0].name);
+}
+
+test "GitHub workflow source preserves attribution across an empty run or job sample" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const identity: @import("github_workflow_attempt.zig").Identity = .{
+        .run = @fromBackingInt(37),
+        .digest = @splat(7),
+        .provenance = .revoked,
+    };
+    for ([_]Text{ "workflow_run", "workflow_job" }) |name| {
+        var source = Source{ .name = name };
+        defer source.deinit(std.testing.allocator);
+        try source.save(std.testing.allocator, .{
+            .rows = &.{},
+            .runs = if (std.mem.eql(u8, name, "workflow_job")) &.{} else null,
+            .workflow_state = .{ .head = @as(@import("github_workflow_attempt.zig").Digest, @splat(1)), .rotation = 2, .confirmed = &.{identity} },
+        });
+        const saved = (try source.previous(arena)).?;
+        try std.testing.expectEqual(0, saved.rows.len);
+        try std.testing.expectEqual(2, saved.workflow_state.?.rotation);
+        try std.testing.expect(std.meta.eql(identity, saved.workflow_state.?.confirmed[0]));
+    }
 }

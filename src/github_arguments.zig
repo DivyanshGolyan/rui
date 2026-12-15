@@ -30,12 +30,40 @@ pub fn validSource(source: anytype) !bool {
     }
     var memory: [4 * max_bytes]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&memory);
-    return parse(fixed.allocator(), bytes[0..length]) != null;
+    return validEnvelope(fixed.allocator(), bytes[0..length]) catch false;
+}
+
+fn validEnvelope(scratch: std.mem.Allocator, bytes: []const u8) !bool {
+    var scanner = std.json.Scanner.initCompleteInput(scratch, bytes);
+    defer scanner.deinit();
+    if (try scanner.next() != .object_begin) return false;
+    var args: std.json.Value = .{ .object = .empty };
+    const options: std.json.ParseOptions = .{ .max_value_len = max_bytes, .allocate = .alloc_if_needed };
+    while (try scanner.peekNextTokenType() != .object_end) {
+        const key = try std.json.innerParse([]const u8, scratch, &scanner, options);
+        const entry = try args.object.getOrPut(scratch, key);
+        if (entry.found_existing) return false;
+        const kind = try scanner.peekNextTokenType();
+        switch (kind) {
+            .object_begin, .array_begin => {
+                try scanner.skipValue();
+                entry.value_ptr.* = if (kind == .object_begin) .{ .object = .empty } else .null;
+            },
+            .number, .string, .true, .false, .null => entry.value_ptr.* = try std.json.innerParse(std.json.Value, scratch, &scanner, options),
+            else => return false,
+        }
+    }
+    _ = try scanner.next();
+    return try scanner.next() == .end_of_document and request(args) != null;
 }
 
 pub fn parse(arena: std.mem.Allocator, bytes: []const u8) ?Request {
     if (bytes.len > max_bytes) return null;
     const args = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return null;
+    return request(args);
+}
+
+fn request(args: std.json.Value) ?Request {
     if (args != .object) return null;
     if (args.object.get("describe")) |query| {
         if (query != .object or args.object.count() != 1) return null;
@@ -78,4 +106,47 @@ test "GitHub discovery and subscription are exclusive" {
         const bytes = try std.fmt.allocPrint(alloc, "{{{s},{s}}}", .{ url, extra });
         try std.testing.expect(parse(alloc, bytes) == null);
     }
+}
+
+fn expectAdmission(bytes: []const u8, accepted: bool) !void {
+    const Source = struct {
+        remaining: []const u8,
+        pub fn peek(self: *@This()) !?u8 {
+            return if (self.remaining.len == 0) null else self.remaining[0];
+        }
+        pub fn take(self: *@This()) !u8 {
+            defer self.remaining = self.remaining[1..];
+            return self.remaining[0];
+        }
+    };
+    var source: Source = .{ .remaining = bytes };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(accepted, parse(arena.allocator(), bytes) != null);
+    try std.testing.expectEqual(accepted, try validSource(&source));
+}
+
+test "GitHub discovery and subscription admission accept dense alternatives through the byte limit" {
+    var bytes: [max_bytes + 1]u8 = undefined;
+    for ([_]bool{ false, true }) |strings| {
+        var out = std.Io.Writer.fixed(&bytes);
+        try out.writeAll(
+            \\{"url":"https://github.com/a/b/runs/18","only":[{"event":"check_run","match":{"check_run":{
+        );
+        try out.writeAll(if (strings) "\"name\":[" else "\"id\":[");
+        for (0..3000) |i| {
+            if (i > 0) try out.writeByte(',');
+            if (strings) try out.writeAll("\"x\"") else try out.print("{d}", .{i});
+        }
+        try out.writeAll("]}}}]}");
+        try expectAdmission(out.buffered(), true);
+        @memset(bytes[out.buffered().len..], ' ');
+        try expectAdmission(bytes[0..max_bytes], true);
+        try expectAdmission(&bytes, false);
+    }
+    try expectAdmission("{\"describe\":{}}", true);
+    try expectAdmission("{\"describe\":[]}", false);
+    try expectAdmission("{\"describe\":{},\"describe\":{}}", false);
+    try expectAdmission("{\"describe\":{}}{}", false);
+    try expectAdmission("{\"url\":\"https://github.com/a/b\",\"only\":[1,]}", false);
 }

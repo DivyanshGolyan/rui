@@ -166,3 +166,114 @@ test "GitHub social pagination accepts repository aliases only for the named rep
     const other_repo = Client{ .pages = &.{ page, last, .{ .path = api, .body = "{\"id\":45,\"full_name\":\"a/b\"}" } } };
     try std.testing.expectError(error.InvalidLink, observe(a, other_repo, target, "pull_request_review_comment", null));
 }
+
+fn child(comptime n: Text) Text {
+    return "{\"number\":" ++ n ++ ",\"html_url\":\"https://github.com/a/b/issues/" ++ n ++ "\",\"title\":\"ticket\",\"state\":\"open\",\"body\":null,\"assignees\":[]}";
+}
+
+test "GitHub social repository page shifts never open older children after a checkpoint or an empty poll" {
+    const sample = @import("github_sample.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"until":[{"event":"issues","match":{"action":"opened"}}]}
+    , .{});
+    const sub = (try @import("github_selector.zig").parse(a, args, .repository)).ok;
+    const target = try parse(web);
+    const path = api ++ "/issues?state=all&sort=created&direction=desc&per_page=100&page=";
+    const next = "<https://api.github.com" ++ path ++ "2>; rel=\"next\"";
+    const mixed =
+        \\{"number":9,"pull_request":{},"state":"open","body":null,"assignees":[],"title":"PR","html_url":"https://github.com/a/b/pull/9"}
+    ;
+    const initial = Client{ .pages = &.{.{ .path = path ++ "1", .body = "[" ++ (comptime child("8")) ++ "," ++ open ++ "]", .link = next }} };
+    const baseline = try observe(a, initial, target, "issues", null);
+    const shifted = resource(path ++ "1", "[" ++ open ++ "," ++ (comptime child("6")) ++ "]");
+    const moved = try observe(a, shifted, target, "issues", baseline);
+    try expect(!(try sample.compare(a, sub, baseline, moved)).active);
+    const empty = try observe(a, resource(path ++ "1", "[]"), target, "issues", moved);
+    try expect(!(try sample.compare(a, sub, moved, empty)).active);
+    const bytes = try std.json.Stringify.valueAlloc(a, empty, .{});
+    const restored = try std.json.parseFromSliceLeaky([]const sample.Observation, a, bytes, .{});
+    const older = try observe(a, shifted, target, "issues", restored);
+    try expect(!(try sample.compare(a, sub, restored, older)).active);
+    const fresh = Client{ .pages = &.{
+        .{ .path = path ++ "1", .body = "[" ++ (comptime child("10")) ++ "," ++ mixed ++ "]", .link = next },
+        .{ .path = path ++ "2", .body = "[" ++ open ++ "]" },
+    } };
+    const current = try observe(a, fresh, target, "issues", older);
+    const changes = try sample.compare(a, sub, older, current);
+    try expect(changes.deliveries.items.len == 1);
+    const opened = changes.deliveries.items[0];
+    try expect(opened.end == .until_matched);
+    try expect(opened.payload.object.get("issue").?.object.get("number").?.integer == 10);
+    const initially_empty = try observe(a, resource(path ++ "1", "[]"), target, "issues", null);
+    const first_child = try observe(a, resource(path ++ "1", "[" ++ open ++ "]"), target, "issues", initially_empty);
+    try expect((try sample.compare(a, sub, initially_empty, first_child)).deliveries.items.len == 1);
+}
+
+fn pullChild(comptime n: Text, comptime sha: Text, comptime draft: Text, comptime state: Text) Text {
+    return "{\"number\":" ++ n ++ ",\"html_url\":\"https://github.com/a/b/pull/" ++ n ++ "\",\"title\":\"pr\",\"draft\":" ++ draft ++ ",\"state\":\"" ++ state ++ "\",\"merged_at\":null,\"head\":{\"sha\":\"" ++ sha ++ "\"}}";
+}
+
+test "GitHub social repository follows tracked issues and PRs onto later pages without replay" {
+    const sample = @import("github_sample.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"only":["issues","pull_request"]}
+    , .{});
+    const sub = (try @import("github_selector.zig").parse(a, args, .repository)).ok;
+    const target = try parse(web);
+    inline for (.{ false, true }) |pr| {
+        const event = if (pr) "pull_request" else "issues";
+        const path = api ++ (if (pr) "/pulls" else "/issues") ++ "?state=all&sort=created&direction=desc&per_page=100&page=";
+        const seven = comptime if (pr) pullChild("7", first, "false", "open") else open;
+        const eight = comptime if (pr) pullChild("8", first, "false", "open") else child("8");
+        const nine = comptime if (pr) pullChild("9", first, "true", "open") else child("9");
+        const ended = comptime if (pr) pullChild("7", first, "false", "closed") else closed;
+        const initial = try observe(a, resource(path ++ "1", "[" ++ eight ++ "," ++ seven ++ "]"), target, event, null);
+        const front: Page = .{ .path = path ++ "1", .body = "[" ++ nine ++ "," ++ eight ++ "]", .link = "<https://api.github.com" ++ path ++ "2>; rel=\"next\"" };
+        try std.testing.expectError(error.UnexpectedResource, observe(a, Client{ .pages = &.{front} }, target, event, initial));
+        const client = Client{ .pages = &.{ front, .{ .path = path ++ "2", .body = "[" ++ ended ++ "]" } } };
+        const grown = try observe(a, client, target, event, initial);
+        const changes = (try sample.compare(a, sub, initial, grown)).deliveries.items;
+        try expect(changes.len == 2);
+        try equal("opened", changes[0].payload.object.get("action").?.string);
+        try equal("closed", changes[1].payload.object.get("action").?.string);
+        try expect(changes[1].end == null);
+        const repeat = try observe(a, client, target, event, grown);
+        try expect(!(try sample.compare(a, sub, grown, repeat)).active);
+    }
+}
+
+test "GitHub social repository classifies simultaneous PR transitions separately and scopes by number" {
+    const sample = @import("github_sample.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"only":["pull_request"],"until":[{"event":"pull_request","match":{"action":"ready_for_review"}}]}
+    , .{});
+    const sub = (try @import("github_selector.zig").parse(a, args, .repository)).ok;
+    const target = try parse(web);
+    const path = api ++ "/pulls?state=all&sort=created&direction=desc&per_page=100&page=1";
+    const original = resource(path, "[" ++ (comptime pullChild("8", first, "false", "open")) ++ "," ++ (comptime pullChild("7", first, "false", "open")) ++ "]");
+    const changed = resource(path, "[" ++ (comptime pullChild("8", second, "true", "open")) ++ "," ++ (comptime pullChild("7", second, "false", "open")) ++ "]");
+    const event = "pull_request";
+    const initial = try observe(a, original, target, event, null);
+    const next = try observe(a, changed, target, event, initial);
+    const updates = (try sample.compare(a, sub, initial, next)).deliveries.items;
+    try expect(updates.len == 3);
+    try equal("synchronize", updates[0].payload.object.get("action").?.string);
+    try equal("converted_to_draft", updates[1].payload.object.get("action").?.string);
+    try equal("synchronize", updates[2].payload.object.get("action").?.string);
+    const repeat = try observe(a, changed, target, event, next);
+    try expect(!(try sample.compare(a, sub, next, repeat)).active);
+    const ready = resource(path, "[" ++ (comptime pullChild("8", second, "false", "open")) ++ "," ++ (comptime pullChild("7", second, "false", "open")) ++ "]");
+    const current = try observe(a, ready, target, event, repeat);
+    const delivered = (try sample.compare(a, sub, repeat, current)).deliveries.items;
+    try expect(delivered.len == 1 and delivered[0].end == .until_matched);
+    try equal("ready_for_review", delivered[0].payload.object.get("action").?.string);
+}
