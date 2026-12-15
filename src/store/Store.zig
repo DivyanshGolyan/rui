@@ -1836,6 +1836,14 @@ pub const Store = struct {
         }
         const store = entry.store;
         const ready = &store.identities().ready;
+        if (work.select.skip != null and out.len > 1 and !ready.current(store.recordedGeneration())) {
+            var reader = ReadAccess.open(entry);
+            defer reader.deinit();
+            errdefer ready.distrust();
+            const queued = store.catchUpReady(&reader, false, null);
+            try reader.run();
+            try ready.settle(queued, store.servedSet());
+        }
         var inputs: [transition.cohort_max]T.Input = undefined;
         var contexts: [inputs.len]T.Context = undefined;
         var picks: [inputs.len]ready_set.Pick = undefined;

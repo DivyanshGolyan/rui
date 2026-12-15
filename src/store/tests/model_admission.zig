@@ -2547,6 +2547,10 @@ const DeferredAdmission = struct {
 
     fn widePending(reason: Reason, case: *store_testing.Case) !void {
         if (case.rerun) return;
+        for ([_]bool{ false, true }) |cold| try pendingPeers(reason, cold, case);
+    }
+
+    fn pendingPeers(reason: Reason, cold: bool, case: *store_testing.Case) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -2592,6 +2596,7 @@ const DeferredAdmission = struct {
         const preparation = mapped.value;
         preparation.init();
         defer preparation.deinit();
+        if (cold) storage.identities().ready.distrust();
         try std.testing.expectEqual(peers.len, try storage.admitModels(kind, .{}, null, preparation, &out));
         for (peers, out[0..peers.len]) |session, admission| {
             try std.testing.expectEqualStrings(session.slice(), &admission.watch.?.session);
@@ -2601,6 +2606,7 @@ const DeferredAdmission = struct {
         try shared_fixtures.settleMessagesForTesting(&storage, &tmp, out[0].permit.binding, 1, false, null);
         try ModelOracle.submit(&storage, &tmp, peers[0], "during-preparation", 0);
         _ = try storage.dispatchWork(false, .fromFree(out.len, true));
+        if (cold) storage.identities().ready.distrust();
         try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, preparation, &out));
         try std.testing.expectEqualStrings(peers[0].slice(), &out[0].watch.?.session);
         try std.testing.expect(preparation.pending());
