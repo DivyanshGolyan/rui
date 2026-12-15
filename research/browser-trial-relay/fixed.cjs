@@ -1,7 +1,7 @@
 const { WebSocketServer } = require("ws");
 const { connect } = require("node:net");
 const hosts = new Set(["github.com", "registry.npmjs.org", "deb.debian.org"]);
-function relay() {
+function relay(trace = false) {
   const server = new WebSocketServer({
     host: "127.0.0.1",
     port: 18502,
@@ -42,6 +42,7 @@ function relay() {
       const old = streams.get(id);
       if (b[0] === 1 && b.length >= 9 && !old) {
         const host = b.subarray(8).toString();
+        if (trace) console.log("connect", host, b.readUInt16LE(6));
         if (state.mode === "busy" || streams.size >= 8) {
           state.refused++;
           return send(4, id, [73]);
