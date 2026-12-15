@@ -3,10 +3,8 @@ const store = @import("store.zig");
 
 pub const Value = store.Store.ActionValue;
 
-pub const AttemptDelivery = struct { binding: store.ActionAttemptBinding, agents_md: []const store.AgentsMdCandidate = &.{} };
-
 pub const Delivery = union(enum) {
-    attempt: AttemptDelivery,
+    attempt: struct { binding: store.ActionAttemptBinding, agents_md: []const store.AgentsMdCandidate = &.{} },
     core: store.ActionAttemptBinding,
 };
 
@@ -30,10 +28,6 @@ pub fn deliver(database: *store.Store, delivery: Delivery, code: store.ActionRes
             .agents_md = attempt.agents_md,
         }, faults) },
     };
-}
-
-pub fn deliverContinuing(database: *store.Store, attempt: AttemptDelivery, code: store.ActionResolutionCode, value: Value, faults: store.Faults) !store.SettledThenAdmitted {
-    return store.settleActionAttemptAdmitting(database, attempt.binding, code, .{ .value = value, .agents_md = attempt.agents_md }, faults);
 }
 
 test "core runners use the shared settlement boundary" {

@@ -221,14 +221,19 @@ pub const Engine = union(Kind) {
         }
     }
 
-    pub inline fn statementFor(e: *Engine, comptime S: type) Failure!?Statement {
+    pub inline fn statementFor(e: *Engine, comptime S: type, comptime one: bool) Failure!?Statement {
+        if (one) return try e.sqlite.statementForOne(S);
         return switch (e.*) {
             .sqlite => |*s| try s.statementFor(S),
             .mysql => null,
         };
     }
 
-    pub inline fn bind(e: *Engine, statement: ?Statement, comptime S: type, args: *const S.Args, now: i64) Failure!void {
+    pub inline fn bind(e: *Engine, statement: ?Statement, comptime S: type, args: anytype, now: i64) Failure!void {
+        if (@TypeOf(args.*) != S.Args) {
+            comptime std.debug.assert(@TypeOf(args.*) == S.Args.Row and S.bound_columns.len == 0);
+            return Sqlite.bindOne(statement, S, args, now);
+        }
         try admit(S, args);
         return switch (e.*) {
             .sqlite => Sqlite.bind(statement, S, args, now),
