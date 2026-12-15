@@ -1519,12 +1519,27 @@ const NativeTurn = struct {
         const store = self.run.shared.store;
         const mail = (store.nextDelivery() catch |err| return self.deliveryFailure(err)) orelse return false;
         const faults = self.run.shared.probes.storeFaults(.action_result);
-        switch (mail.row.kind) {
-            .stop => switch (store.receiveStop(&mail, faults)) {
-                .applied => self.run.shared.lifecycle.noteControlsChanged(),
-                .replayed, .gone => {},
-                .conflict, .infrastructure_failure => return self.deliveryFailure(error.CanonicalStoreFailure),
+        var arena: std.heap.ArenaAllocator = .init(self.run.shared.allocator);
+        defer arena.deinit();
+        const receipt = switch (mail.row.kind) {
+            .stop => store.receiveStop(&mail, faults),
+            .ending, .input, .event => blk: {
+                const answer = if (mail.ending) |*ending| ending.answer else null;
+                const captured: ?store_module.MessageCapture = if (answer) |reference|
+                    session_skills.bindTo(arena.allocator(), self.run.shared.io, store, mail.target(), .{ .stored = .{ .store = store, .reference = reference } }) catch |err| switch (err) {
+                        error.OutOfMemory => return false,
+                        else => return self.deliveryFailure(err),
+                    }
+                else
+                    null;
+                break :blk store.receiveEnding(&mail, if (captured) |*value| value else null, faults) catch |err| return self.deliveryFailure(err);
             },
+        };
+        switch (receipt) {
+            .applied => if (mail.row.kind == .stop) self.run.shared.lifecycle.noteControlsChanged(),
+            .replayed, .gone => {},
+            .deferred => return false,
+            .conflict, .infrastructure_failure => return self.deliveryFailure(error.CanonicalStoreFailure),
         }
         return store.acknowledgeDelivery(&mail, faults) catch |err| self.deliveryFailure(err);
     }
@@ -2454,7 +2469,6 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
         .read_image => |call| if (images) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .github_pr_watch => |call| if (watches) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .timer => |call| if (timers) |calls| calls.admit(attempts, run.shared.allocator, run.shared.io, call) else .retry_later,
-        .ending => |*owed| runOwedEnding(run, owed),
         .forward => |id| runSessionForward(run, id),
         .auto_deny => |decision| runMessageDecline(run, decision.action_id, decision.session.slice()),
         .unavailable_arguments => |call| runUnavailableArguments(run, call),
@@ -2492,27 +2506,6 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
             return .retry_later;
         },
     }
-}
-
-noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execution_turn.Admission {
-    if (owed.gone) return runSessionForward(run, owed.inbox_id);
-    var arena_state: std.heap.ArenaAllocator = .init(run.shared.allocator);
-    defer arena_state.deinit();
-    const captured: ?store_module.MessageCapture = if (owed.answer != null and !owed.quiet)
-        session_skills.bindTo(arena_state.allocator(), run.shared.io, run.shared.store, owed.parent.slice(), .{ .stored = .{ .store = run.shared.store, .reference = owed.answer.? } }) catch |err| switch (err) {
-            error.OutOfMemory => return .retry_later,
-            else => {
-                run.shared.lifecycle.fenceDispatch("child ending", err);
-                return .retry_later;
-            },
-        }
-    else
-        null;
-    _ = run.shared.store.deliverChildEndingBound(owed.turn_id, if (captured) |*value| value else null, run.shared.probes.storeFaults(.action_result)) catch |err| {
-        run.shared.lifecycle.fenceDispatch("child ending", err);
-        return .retry_later;
-    };
-    return .admitted;
 }
 
 noinline fn runSessionForward(run: *Run, inbox_id: u64) execution_turn.Admission {

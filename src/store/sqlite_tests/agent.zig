@@ -20,7 +20,6 @@ const testingContentReference = tests.testingContentReference;
 const testingSessionReportWithProfile = tests.testingSessionReportWithProfile;
 const testingStore = store_testing.testingSqliteStore;
 const expectDenseSessionPositions = shared_fixtures.expectDenseSessionPositions;
-const expectOnlyForwardsThenIdle = shared_fixtures.expectOnlyForwardsThenIdle;
 
 fn configureMessagingSession(storage: *Store, key: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
@@ -228,6 +227,11 @@ test "stop and context full propagate through idle children with the original ca
     try expectDenseSessionPositions(&storage, parent.slice());
 }
 
+fn expectNoDeliveryWork(storage: *Store) !void {
+    try std.testing.expect(try storage.nextDelivery() == null);
+    try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
+}
+
 test "child endings deliver once with their answer and sender; standalone endings owe nothing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -241,24 +245,24 @@ test "child endings deliver once with their answer and sender; standalone ending
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const item = "{\"type\":\"message\",\"id\":\"ending-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}";
     try settleItemsForTesting(&storage, &tmp, model, &.{item}, "hello");
-    const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
-    try std.testing.expectEqual(.done, ending.ending);
-    try std.testing.expect(!ending.quiet);
-    try expectContent(&storage, ending.answer.?, "hello");
-    try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
-    try std.testing.expect(!try storage.deliverChildEnding(ending.turn_id, .{}));
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND sender_session_ref=?2", .{ parent.slice(), child.slice() }));
-    try std.testing.expectEqual(
-        try store_testing.sqlite_only.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{ending.turn_id}),
-        try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{parent.slice()}),
-    );
-    try expectOnlyForwardsThenIdle(&storage);
+    const mail = (try storage.nextDelivery()).?;
+    try std.testing.expectEqual(.ending, mail.row.kind);
+    try std.testing.expectEqual(model.turn_id, mail.row.cause_position.get());
+    try std.testing.expectEqualStrings(parent.slice(), mail.target());
+    try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
+    try std.testing.expectEqual(.replayed, try storage.receiveEnding(&mail, null, .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND sender_session_ref=?2 AND command_key=?3", .{ parent.slice(), child.slice(), mail.local_key.slice() }));
+    const answer = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{parent.slice()});
+    try expectContent(&storage, try testingContentReference(&storage, answer), "hello");
+    try std.testing.expectEqual(try store_testing.sqlite_only.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id}), answer);
+    try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+    try expectNoDeliveryWork(&storage);
     const solo = try configureTestSession(&storage, "ending-solo");
     try submitTestMessage(&storage, &tmp, "solo-task", "solo-task", solo.slice(), "answer");
     while (try storage.admitNextModelAttempt(.{})) |attempt| {
         try settleItemsForTesting(&storage, &tmp, attempt.permit.binding, &.{item}, "hello");
     }
-    try expectOnlyForwardsThenIdle(&storage);
+    try expectNoDeliveryWork(&storage);
 }
 
 test "a child receives two distinct parent stops" {
@@ -294,7 +298,14 @@ test "a child receives two distinct parent stops" {
     try std.testing.expect(!storage.isFenced());
 }
 
-test "a client stopped child delivers a nonquiet stopped ending" {
+fn expectStoppedEnding(storage: *Store, parent: protocol.Bounded(protocol.max_session_bytes), turn_id: u64) !void {
+    try std.testing.expect(try store_testing.deliverChildEnding(storage, turn_id, .{}));
+    const page = try store_core.activityPageForTesting(storage, .{ .session = parent, .kinds = .initOne(.turn_ended) });
+    try std.testing.expectEqual(@as(usize, 1), page.count);
+    try std.testing.expectEqual(protocol.TurnEnding.stopped, page.items[0].value.turn_ended.ending);
+}
+
+test "a client stopped child wakes its parent with a stopped ending" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -304,13 +315,10 @@ test "a client stopped child delivers a nonquiet stopped ending" {
     const child = try configureTestSession(&storage, "client-ending-child");
     try store_testing.attach(&storage, parent.slice(), child.slice());
     try submitTestMessage(&storage, &tmp, "client-ending-task", "client-ending-task", child.slice(), "work");
-    _ = (try storage.admitNextModelAttempt(.{})).?;
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     var stop = try completeSessionStop("client-ending-stop", child.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-    const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
-    try std.testing.expectEqual(.stopped, ending.ending);
-    try std.testing.expect(!ending.quiet);
-    try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
+    try expectStoppedEnding(&storage, parent, model.turn_id);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND sender_session_ref=?2", .{ parent.slice(), child.slice() }));
 }
 
@@ -340,11 +348,9 @@ test "a child's core call selected before its parent stopped can deliver before 
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     const owed = (try storage.nextDelivery()).?;
     try store_testing.deliverStop(&storage, &owed);
-    const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
-    try std.testing.expect(ending.quiet);
-    try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
+    try expectStoppedEnding(&storage, parent, model.turn_id);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-    try expectOnlyForwardsThenIdle(&storage);
+    try expectNoDeliveryWork(&storage);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
 
@@ -406,7 +412,7 @@ test "a local stop does not consume mail and stale replay cannot select new work
     try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
     try submitTestMessage(&storage, &tmp, "stale-new", "stale-new", child.slice(), "fresh");
     try store_testing.deliverStop(&storage, &selected);
-    try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
 
     var again = try completeSessionStop("stale-stop-again", parent.slice());
     try std.testing.expect(storage.stopSession(&again, .{}) == .accepted);
@@ -415,10 +421,9 @@ test "a local stop does not consume mail and stale replay cannot select new work
     try store_testing.deliverStop(&storage, &selected);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL", .{}));
     try store_testing.deliverStop(&storage, &newer);
-    const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
-    try std.testing.expect(ending.quiet);
-    try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
-    try expectOnlyForwardsThenIdle(&storage);
+    try expectStoppedEnding(&storage, parent, model.turn_id);
+    try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+    try expectNoDeliveryWork(&storage);
     try std.testing.expect(!storage.isFenced());
 }
 

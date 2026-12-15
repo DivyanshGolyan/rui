@@ -278,6 +278,45 @@ fn copySqliteHistory(seed: *const Built, tmp: *std.testing.TmpDir, format: u32) 
     return copy;
 }
 
+test "schema 165 migrates only missing ending effects in sender position order" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const start: Start = comptime blk: {
+                @setEvalBranchQuota(100_000);
+                break :blk .{ .format = 164, .sql = FormatSql.neutral(
+                    "UPDATE session SET parent_ref='brhkcj' WHERE session_ref='d8mv7p';" ++
+                        "UPDATE session SET parent_ref='rhvzwc' WHERE session_ref='brhkcj';" ++
+                        "UPDATE turn SET outcome_code='completed',outcome_content_id=5,outcome_position=5,outcome_at=1793781720 WHERE turn_id=2;" ++
+                        "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at) VALUES(3,'brhkcj',2,2,3,'completed',5,7,1793781720);" ++
+                        "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,applied_at,outcome) VALUES" ++
+                        "(101,'brhkcj','d8mv7p','ending',1,6,0,0,0,NULL)," ++
+                        "(102,'rhvzwc','d8mv7p','ending',1,NULL,NULL,0,0,NULL)," ++
+                        "(103,'rhvzwc','brhkcj','ending',2,NULL,0,1,0,NULL)," ++
+                        "(104,'rhvzwc','brhkcj','ending',3,NULL,1,0,0,NULL)," ++
+                        "(105,'brhkcj','d8mv7p','approval',1,NULL,NULL,0,0,NULL)," ++
+                        "(106,'brhkcj','d8mv7p','ending',4,4,1,0,123,'applied');" ++
+                        "UPDATE session_inbox SET created_at=121,updated_at=123 WHERE inbox_id=106;",
+                ) };
+            };
+            var storage: store_core.Store = undefined;
+            try openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            const count = store_testing.queryU64;
+            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session WHERE (created_seq=1 AND parent_seq=2) OR (created_seq=2 AND parent_seq=3) OR (created_seq=3 AND parent_seq IS NULL)", .{}));
+            try std.testing.expectEqual(@as(u64, 4), try count(&storage, "SELECT count(*) FROM session_outbox", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try count(&storage, "SELECT count(*) FROM session_outbox WHERE sender_ref='d8mv7p' AND sender_seq=1 AND target_ref='brhkcj' AND target_seq=2 AND outbox_id=5 AND origin_ref='d8mv7p' AND origin_seq=1 AND cause_position=1 AND kind='input' AND answer IS NULL", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_outbox WHERE sender_ref='brhkcj' AND sender_seq=2 AND target_ref='rhvzwc' AND target_seq=3 AND answer IS NULL AND (" ++
+                "(outbox_id=5 AND origin_ref='brhkcj' AND origin_seq=2 AND cause_position=2 AND kind='ending') OR " ++
+                "(outbox_id=6 AND origin_ref='d8mv7p' AND origin_seq=1 AND cause_position=1 AND kind='event') OR " ++
+                "(outbox_id=7 AND origin_ref='brhkcj' AND origin_seq=2 AND cause_position=3 AND kind='event'))", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6 AND applied_at>0 AND outcome='applied' AND message_delivered=0) OR (inbox_id=105 AND kind='approval' AND applied_at=0) OR (inbox_id=106 AND position=4 AND applied_at=123 AND message_delivered=1 AND created_at=121 AND updated_at=123)", .{}));
+        }
+    }.run);
+}
+
 test "format 106 preserves bound and queued Messages and replays the queued receipt" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
