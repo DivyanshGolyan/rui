@@ -1773,6 +1773,27 @@ test "stop delivery resumes at every commit boundary and replay cannot cut off f
     }.run);
 }
 
+test "stop delivery keeps conflicting mail pending across restart and fences acknowledgment" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const mail = try shared_fixtures.conflictingStop(&storage);
+            try std.testing.expect(storage.receiveStop(&mail, .{}) == .conflict);
+            try storage.close();
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            const head = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings(mail.key.slice(), head.key.slice());
+            try std.testing.expect(storage.receiveStop(&head, .{}) == .conflict);
+            try std.testing.expectError(error.CorruptStore, storage.acknowledgeDelivery(&head, .{}));
+            try std.testing.expect(storage.isFenced());
+        }
+    }.run);
+}
+
 test "stop delivery survives deletion of the sender and retires a missing target" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -6095,44 +6095,28 @@ test "no-work admission restores only its temporary custody reservation" {
 }
 
 test "stop delivery fences dispatch on a conflicting receipt and still fences after restart" {
-    try store_module.testing.forEachEngine(struct {
-        fn run(case: *store_module.testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: store_module.Store = undefined;
-            try store_module.testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const parent = try store_module.testing.configureTestSession(&storage, "stop-parent");
-            const child = try store_module.testing.configureTestSession(&storage, "stop-child");
-            try store_module.testing.attach(&storage, parent.slice(), child.slice());
-            var stop = try store_module.testingCompleteSessionStop("stop-conflict", parent.slice());
-            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            const mail = (try storage.nextDelivery()).?;
-            try std.testing.expect(storage.receiveStop(&mail, .{}) == .applied);
-            try store_module.testing.exec(&storage, "UPDATE command SET input_digest=X'0000000000000000000000000000000000000000000000000000000000000000' WHERE command_key=?1", .{mail.key.slice()});
-            try expectFence(&storage);
-            try storage.close();
-            try store_module.testing.testingStore(case, &storage, &tmp, std.testing.io);
-            try expectFence(&storage);
-            const head = (try storage.nextDelivery()).?;
-            try std.testing.expectEqualStrings(mail.key.slice(), head.key.slice());
-            try std.testing.expectError(error.CorruptStore, storage.acknowledgeDelivery(&head, .{}));
-            try std.testing.expect(storage.isFenced());
-        }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    const case: store_module.testing.Case = .{ .engine = .sqlite };
+    try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    _ = try store_module.testingConflictingStop(&storage);
+    try expectDeliveryFence(&storage);
+    try storage.close();
+    try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    try expectDeliveryFence(&storage);
+}
 
-        fn expectFence(storage: *store_module.Store) !void {
-            const pending = (try storage.nextDelivery()).?;
-            try std.testing.expect(storage.receiveStop(&pending, .{}) == .conflict);
-            var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
-            var parts: TestParts = undefined;
-            parts.attach(&host, undefined);
-            var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
-            var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined, .fenced = false };
-            try std.testing.expectError(error.Fence, native.deliverOnePeerMessage());
-            try std.testing.expect(native.fenced);
-            try std.testing.expect(!host.lifecycle.launchAllowed());
-        }
-    }.run);
+fn expectDeliveryFence(storage: *store_module.Store) !void {
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined, .fenced = false };
+    try std.testing.expectError(error.Fence, native.deliverOnePeerMessage());
+    try std.testing.expect(native.fenced);
+    try std.testing.expect(!host.lifecycle.launchAllowed());
 }
 
 test "failed admission releases its reservation and fences the Store and dispatch" {

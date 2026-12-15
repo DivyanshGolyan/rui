@@ -996,6 +996,7 @@ const insert_model_connection_choice = rsql.Write(.{
 });
 
 pub const StartAgent = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .lane = .{.branch},

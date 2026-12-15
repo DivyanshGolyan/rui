@@ -148,6 +148,7 @@ pub const testingSessionList = store_test_fixtures.testingSessionList;
 pub const testingSqlite = @import("store/sqlite.zig");
 pub const testingBytesContent = store_test_fixtures.testingBytesContent;
 pub const testingContentReference = store_test_fixtures.testingContentReference;
+pub const testingConflictingStop = store_test_fixtures.conflictingStop;
 pub const testingCompleteSessionStop = store_test_fixtures.completeSessionStop;
 pub const ActionSettlement = action_domain.ActionSettlement;
 pub const ValidatedOutput = model_settlement_domain.ValidatedOutput;

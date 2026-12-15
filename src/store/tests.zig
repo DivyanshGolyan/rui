@@ -195,6 +195,18 @@ pub fn completeSessionStop(key: []const u8, session_ref: []const u8) !protocol.S
     return command;
 }
 
+pub fn conflictingStop(storage: *Store) !@import("domain/peer.zig").Envelope {
+    const parent = try configureTestSession(storage, "stop-parent");
+    const child = try configureTestSession(storage, "stop-child");
+    try store_testing.attach(storage, parent.slice(), child.slice());
+    var stop = try completeSessionStop("stop-conflict", parent.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    const mail = (try storage.nextDelivery()).?;
+    try std.testing.expect(storage.receiveStop(&mail, .{}) == .applied);
+    try store_testing.exec(storage, "UPDATE command SET input_digest=X'0000000000000000000000000000000000000000000000000000000000000000' WHERE command_key=?1", .{mail.key.slice()});
+    return mail;
+}
+
 pub fn completeModelInterruption(
     key: []const u8,
     session_ref: []const u8,
