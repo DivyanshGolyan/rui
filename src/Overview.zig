@@ -8311,7 +8311,7 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
     }
 }
 
-test "overview ignores printable ASCII Unicode unknown keys x r and bracketed paste at both widths" {
+test "overview ignores non-selection text and never takes bulk actions from paste at either width" {
     for ([_]u16{ 46, 140 }) |width| {
         const rig = try openListed();
         defer rig.close();
@@ -8321,7 +8321,7 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
         const count = rig.overview.state.order.items.len;
         const jobs = rig.overview.commands.queued().len;
         for ([_][]const u8{
-            " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+            "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
             "α你好🙂",
             "x",
             "r",
@@ -8337,6 +8337,14 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
             try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
         }
+        _ = try rig.press(" ");
+        try std.testing.expect(rig.overview.state.marked(selected.session));
+        _ = try rig.press("\x1b[200~ apxAPX\x1b[201~");
+        try std.testing.expect(rig.overview.state.marked(selected.session));
+        try std.testing.expectEqual(jobs, rig.overview.commands.queued().len);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.pins + Seen.now.archives + Seen.now.stops);
+        _ = try rig.press(" ");
+        try std.testing.expect(!rig.overview.state.hasMarks());
         var after = try rig.shown(width, 24);
         defer after.deinit();
         try std.testing.expectEqualStrings(try before.text(), try after.text());
