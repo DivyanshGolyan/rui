@@ -15,13 +15,15 @@ pub fn register(a: anytype, parent: *const [session_id.bytes]u8, child: *const [
     a.write(attach, .{ .parent = parent, .child = child, .created_seq = created_seq });
 }
 
+const active_children = " FROM session_child c WHERE c.retired=0 AND c.sender_ref=";
+
 pub fn countSql(comptime parent: []const u8, comptime birth: []const u8) []const u8 {
-    return "(SELECT count(*) FROM session_child c WHERE c.sender_ref=" ++ parent ++ " AND c.sender_seq=" ++ birth ++ ")";
+    return "(SELECT count(*)" ++ active_children ++ parent ++ " AND c.sender_seq=" ++ birth ++ ")";
 }
 
 const send = rsql.Write(.{
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
-        "SELECT sender_ref,sender_seq,child_ref,child_seq,?3,?4,?5,?6,'stop' FROM session_child WHERE sender_ref=?1 AND sender_seq=?2",
+        "SELECT sender_ref,sender_seq,child_ref,child_seq,?3,?4,?5,?6,'stop'" ++ active_children ++ "?1 AND c.sender_seq=?2",
     .Args = struct { sender: []const u8, sender_seq: u64, position: u64, origin: []const u8, origin_seq: u64, cause: u64 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
@@ -113,7 +115,7 @@ const answer = rsql.Write(.{
 });
 
 const retire = rsql.Write(.{
-    .sql = "DELETE FROM session_child WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4",
+    .sql = "UPDATE session_child SET retired=1 WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4 AND retired=0",
     .Args = struct { sender: Ref, sender_seq: u64, child: Ref, child_seq: u64 },
     .expect = .{ .at_most = 1 },
 });

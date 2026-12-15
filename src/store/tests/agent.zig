@@ -1748,11 +1748,8 @@ test "stop delivery survives deletion of the sender and retires a missing target
             const missing = (try storage.nextDelivery()).?;
             try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{missing.target()});
             try std.testing.expect(storage.receiveStop(&missing, .{}) == .gone);
-            try std.testing.expect(storage.acknowledgeDelivery(&missing, .{}) catch |err| {
-                std.debug.print("missing target acknowledgment failed with {s}{f}\n", .{ @errorName(err), storage.engine.lastError() });
-                return err;
-            });
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child", .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&missing, .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
             try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{parent.slice()});
             const next = (try storage.nextDelivery()).?;
             try store_testing.deliverStop(&storage, &next);
@@ -1827,7 +1824,7 @@ test "a missing stop command with surviving onward mail cannot select a second t
             const forward = (try storage.nextDelivery()).?;
             try store_testing.deliverStop(&storage, &forward);
             try std.testing.expect(try storage.nextDelivery() == null);
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer=0", .{}));
         }
     }.run);

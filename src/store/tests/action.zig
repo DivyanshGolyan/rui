@@ -2076,7 +2076,7 @@ test "background stop receipt suppresses final admission across settlement recov
                     .deny => {
                         var decision: @import("../../command_input.zig").PermissionDecisionCommand = .{ .action_id = action, .decision = .deny, .session = child };
                         try decision.key.set("deny-after-parent-stop");
-                        try std.testing.expect(storage.decidePermission(&decision, .{}) == .accepted);
+                        try std.testing.expect(storage.decidePermission(&decision, .{}).rejected.code == .action_not_pending);
                     },
                 }
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{action}));

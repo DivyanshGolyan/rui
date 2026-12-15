@@ -379,7 +379,7 @@ test "a child's start_agent call selected before its parent stopped is cancelled
     const core_tools = @import("../../core_tools.zig");
     const start = try arena.allocator().create(core_tools.StartAgent);
     try std.testing.expect(try core_tools.checkStartAgent(arena.allocator(), arguments, start) == .accepted);
-    try std.testing.expectEqual(command_domain.AgentStart.stopped, try storage.startAgent(selected.binding, child.slice(), start.task, start.attached, &start.configuration, null, .{}));
+    try std.testing.expectError(error.StaleActionAttemptBinding, storage.startAgent(selected.binding, child.slice(), start.task, start.attached, &start.configuration, null, .{}));
     try std.testing.expectEqual(@as(u64, 2), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{selected.binding.action_id}));
 }

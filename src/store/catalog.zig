@@ -671,6 +671,7 @@ const written_tables = blk: {
                 .{ .name = "sender_seq", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "child_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .text_role = .exact },
                 .{ .name = "child_seq", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "retired", .type = .flag, .default = "0" },
             },
             .primary_key = &.{ "sender_ref", "sender_seq", "child_ref", "child_seq" },
             .owned_through = &.{references("sender_ref", "session", session_reference)},

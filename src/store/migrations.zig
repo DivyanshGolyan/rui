@@ -2754,7 +2754,7 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
-            "CREATE TABLE session_child(\n sender_ref TEXT NOT NULL CHECK(length(CAST(sender_ref AS BLOB))=6),\n sender_seq INTEGER NOT NULL CHECK(sender_seq>=0),\n child_ref TEXT NOT NULL CHECK(length(CAST(child_ref AS BLOB))=6),\n child_seq INTEGER NOT NULL CHECK(child_seq>0),\n PRIMARY KEY(sender_ref,sender_seq,child_ref,child_seq)\n) STRICT, WITHOUT ROWID",
+            "CREATE TABLE session_child(\n sender_ref TEXT NOT NULL CHECK(length(CAST(sender_ref AS BLOB))=6),\n sender_seq INTEGER NOT NULL CHECK(sender_seq>=0),\n child_ref TEXT NOT NULL CHECK(length(CAST(child_ref AS BLOB))=6),\n child_seq INTEGER NOT NULL CHECK(child_seq>0),\n retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)),\n PRIMARY KEY(sender_ref,sender_seq,child_ref,child_seq)\n) STRICT, WITHOUT ROWID",
             "ALTER TABLE session_child ADD COLUMN created_at INTEGER",
             "ALTER TABLE session_child ADD COLUMN updated_at INTEGER",
             "CREATE TABLE session_outbox(\n sender_ref TEXT NOT NULL CHECK(length(CAST(sender_ref AS BLOB))=6),\n sender_seq INTEGER NOT NULL CHECK(sender_seq>=0),\n target_ref TEXT NOT NULL CHECK(length(CAST(target_ref AS BLOB))=6),\n target_seq INTEGER NOT NULL CHECK(target_seq>=0),\n outbox_id INTEGER NOT NULL CHECK(outbox_id>0),\n origin_ref TEXT NOT NULL CHECK(length(CAST(origin_ref AS BLOB))=6),\n origin_seq INTEGER NOT NULL CHECK(origin_seq>=0),\n cause_position INTEGER NOT NULL CHECK(cause_position>0),\n kind TEXT NOT NULL CHECK(length(CAST(kind AS BLOB)) BETWEEN 1 AND 16),\n answer INTEGER CHECK(answer IS NULL OR answer IN (0,1)),\n PRIMARY KEY(sender_ref,sender_seq,target_ref,target_seq,outbox_id)\n) STRICT, WITHOUT ROWID",
@@ -2773,7 +2773,7 @@ pub const steps = [_]Step{
             "DELETE FROM session_inbox WHERE kind='stop'",
         },
         .mysql = &.{
-            "CREATE TABLE session_child(\n sender_ref VARBINARY(6) NOT NULL,\n sender_seq BIGINT NOT NULL,\n child_ref VARBINARY(6) NOT NULL,\n child_seq BIGINT NOT NULL,\n PRIMARY KEY(sender_ref,sender_seq,child_ref,child_seq)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE session_child(\n sender_ref VARBINARY(6) NOT NULL,\n sender_seq BIGINT NOT NULL,\n child_ref VARBINARY(6) NOT NULL,\n child_seq BIGINT NOT NULL,\n retired TINYINT NOT NULL DEFAULT 0,\n PRIMARY KEY(sender_ref,sender_seq,child_ref,child_seq)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
             "ALTER TABLE session_child ADD COLUMN created_at BIGINT, ADD COLUMN updated_at BIGINT",
             "CREATE TABLE session_outbox(\n sender_ref VARBINARY(6) NOT NULL,\n sender_seq BIGINT NOT NULL,\n target_ref VARBINARY(6) NOT NULL,\n target_seq BIGINT NOT NULL,\n outbox_id BIGINT NOT NULL,\n origin_ref VARBINARY(6) NOT NULL,\n origin_seq BIGINT NOT NULL,\n cause_position BIGINT NOT NULL,\n kind VARBINARY(16) NOT NULL,\n answer TINYINT,\n PRIMARY KEY(sender_ref,sender_seq,target_ref,target_seq,outbox_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
             "ALTER TABLE session_outbox ADD COLUMN created_at BIGINT, ADD COLUMN updated_at BIGINT",
