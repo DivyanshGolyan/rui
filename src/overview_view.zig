@@ -14614,3 +14614,26 @@ test "multi-select retains a root marked between full traversal pages" {
     try std.testing.expect(state.marked(root.reference));
     try std.testing.expect(state.multi.roster.contains(root.reference));
 }
+
+test "sidebar stationary disclosure survives focus between press and release" {
+    const parent = session("a1b2c3", .{ .finished = ago(10) }, .{ .label = "Project timeline review", .descendant_count = 19 });
+    var state = try opened(&.{parent});
+    defer testRelease(&state);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days };
+    _ = try step(&state, .{ .layout = frame });
+    state.cursor.selected = .{ .session = parent.reference };
+    const before = (try Lines.at(a, &state, 1, 34, .{}, 0)).?;
+    const pressed_region = before.regions[0];
+    try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = pressed_region.target } }));
+    frame.list_focused = true;
+    _ = try step(&state, .{ .layout = frame });
+    const after = (try Lines.at(a, &state, 1, 34, .{}, 0)).?;
+    const released_region = after.regions[0];
+    const over = if (pressed_region.start >= released_region.start and pressed_region.start < released_region.end) released_region.target else after.target.?;
+    try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = over } }));
+    try std.testing.expect(!isFolded(&state, parent.reference));
+    try std.testing.expectEqual(pressed_region, released_region);
+}
