@@ -1101,13 +1101,7 @@ pub const SettlePlan = struct {
             .Args = rsql.RowList(struct { session: change_ring.Id, admission_id: u64, command_key: rsql.RowText(final_key_bytes), content_id: u64, position: u64, action_id: u64 }),
             .expect = counted,
         }),
-        rsql.Write(.{
-            .sql = "UPDATE turn SET outcome_code='" ++ (turn_domain.TurnOutcome{ .cancelled = {} }).code() ++ "',outcome_content_id=NULL,outcome_position=r.position,outcome_at=@now," ++
-                "outcome_report_code=NULL,outcome_report_message=NULL,outcome_report_code_cut=0,outcome_report_message_cut=0 FROM @rows(?1) r " ++
-                "WHERE turn.turn_id=r.turn_id AND turn.session_ref=r.session AND turn.outcome_code IS NULL",
-            .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position: u64 }),
-            .expect = counted,
-        }),
+        turn_domain.cancel_set,
         rsql.Write(.{
             .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
                 "SELECT r.session,s.created_seq,s.parent_ref,coalesce(s.parent_seq,0),r.position,r.session,s.created_seq,r.turn_id,'ending' " ++

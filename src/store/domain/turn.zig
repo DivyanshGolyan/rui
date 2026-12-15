@@ -126,6 +126,14 @@ pub const stopped_turn = rsql.Read(.{
     .cardinality = .optional,
 });
 
+pub const cancel_set = rsql.Write(.{
+    .sql = "UPDATE turn SET outcome_code='" ++ (TurnOutcome{ .cancelled = {} }).code() ++ "',outcome_content_id=NULL,outcome_position=r.position,outcome_at=@now," ++
+        "outcome_report_code=NULL,outcome_report_message=NULL,outcome_report_code_cut=0,outcome_report_message_cut=0 FROM @rows(?1) r " ++
+        "WHERE turn.turn_id=r.turn_id AND turn.session_ref=r.session AND turn.outcome_code IS NULL",
+    .Args = rsql.RowList(struct { session: @import("../../change_ring.zig").Id, turn_id: u64, position: u64 }),
+    .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+});
+
 fn CloseTurn(comptime otherwise: anyerror) type {
     return rsql.Write(.{
         .sql = "UPDATE turn SET outcome_code=?2,outcome_content_id=?3,outcome_position=?4,outcome_at=@now," ++
